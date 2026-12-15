@@ -92,6 +92,7 @@ public class BigQueryExecutorFix20261214Test extends BigQueryExecutorTestSupport
 
     @Data
     public static class WrapperArrays {
+        private Optional<Box<Long>>[] records;
         private Optional<Long>[] numbers;
         private Long[] plainNumbers;
         private Holder<Instant>[] stamps;
@@ -126,6 +127,10 @@ public class BigQueryExecutorFix20261214Test extends BigQueryExecutorTestSupport
 
     @Data
     public static class IterableHolders {
+        private Nullable<Iterable<Long>> nullable;
+        private Holder<Iterable<Long>> holder;
+        private java.util.Optional<Iterable<Long>> jdk;
+        private Set<Iterable<Long>> longSet;
         private Iterable<Object> plain;
         private Optional<Iterable<Object>> wrapped;
         private Optional<Iterable<Long>> numbers;
@@ -161,6 +166,37 @@ public class BigQueryExecutorFix20261214Test extends BigQueryExecutorTestSupport
         when(result.iterateAll()).thenReturn(Arrays.asList(rows));
         when(result.getValues()).thenReturn(Arrays.asList(rows));
         return result;
+    }
+
+    @Test
+    void nestedStructFieldsAreDecodedBeforeWrappingArrayElements() {
+        final FieldList inner = FieldList.of(Field.newBuilder("item", StandardSQLTypeName.STRUCT, ONE).build());
+        final FieldList fields = FieldList.of(Field.newBuilder("records", StandardSQLTypeName.STRUCT, inner).build(),
+                Field.newBuilder("objects", StandardSQLTypeName.STRUCT, inner).build());
+        final FieldValue nested = struct(inner, struct(ONE, verifyCell("42")));
+        final FieldValueList row = FieldValueList.of(List.of(nested, nested), fields);
+        final WrapperArrays bean = BigQueryExecutor.toEntity(fields, row, WrapperArrays.class);
+
+        assertEquals(42L, bean.getRecords()[0].get().getA());
+        // A single-field STRUCT with no declared content type unwraps to the field's text.
+        assertEquals("42", bean.getObjects()[0].get());
+    }
+
+    @Test
+    void typedIterableWrappersAndSetsConvertRepeatedNumbersAndPreserveOrder() {
+        final FieldList children = FieldList.of(fixBqRepeatedField("r", StandardSQLTypeName.INT64));
+        final FieldList fields = FieldList.of(fixBqRepeatedField("nullable", StandardSQLTypeName.INT64),
+                fixBqRepeatedField("holder", StandardSQLTypeName.INT64), fixBqRepeatedField("jdk", StandardSQLTypeName.INT64),
+                Field.newBuilder("longSet", StandardSQLTypeName.STRUCT, children).build());
+        final FieldValue repeated = fixBqRepeated(verifyCell("2"), verifyCell("1"));
+        final FieldValueList row = FieldValueList.of(List.of(repeated, repeated, repeated, struct(children, repeated)), fields);
+        final IterableHolders bean = BigQueryExecutor.toEntity(fields, row, IterableHolders.class);
+        final List<Long> expected = List.of(2L, 1L);
+
+        assertEquals(expected, bean.getNullable().get());
+        assertEquals(expected, bean.getHolder().value());
+        assertEquals(expected, bean.getJdk().orElseThrow());
+        assertEquals(Set.of(expected), bean.getLongSet());
     }
 
     private static FieldValue pairElement(final String a, final String b) {

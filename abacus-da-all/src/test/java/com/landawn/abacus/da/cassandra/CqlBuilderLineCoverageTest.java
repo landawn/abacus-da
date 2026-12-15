@@ -6,8 +6,12 @@ import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.SCCB;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.lang.reflect.Method;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -22,6 +26,7 @@ import com.landawn.abacus.query.condition.And;
 import com.landawn.abacus.query.condition.Cell;
 import com.landawn.abacus.query.condition.Clause;
 import com.landawn.abacus.query.condition.Condition;
+import com.landawn.abacus.query.condition.In;
 import com.landawn.abacus.query.condition.On;
 import com.landawn.abacus.query.condition.Operator;
 import com.landawn.abacus.util.ImmutableList;
@@ -32,6 +37,31 @@ class CqlBuilderLineCoverageTest extends TestBase {
     private static final String FOR_UPDATE_MESSAGE = "Cassandra CQL does not support FOR UPDATE (row locking); use a lightweight transaction (onlyIf(...)/ifExists()) for a conditional write instead";
 
     private static final String BLANK_SORT_TEXT = "   ";
+
+    @Test
+    void whereClauseWithOneConjunctRendersOneRelationAndOneParameter() {
+        final CqlBuilder query = PSC.select("id").from("items");
+        query.appendCondition(Filters.where(new And(List.of(Filters.eq("price", 9)))));
+        final var statement = query.build();
+        assertEquals("SELECT id FROM items WHERE price = ?", statement.query());
+        assertEquals(List.of(9), statement.parameters());
+    }
+
+    @Test
+    void malformedInValuesAreRejectedBeforeTheColumnOrAnyParameterIsAppended() {
+        final In in = mock(In.class);
+        when(in.propName()).thenReturn("price");
+        final CqlBuilder query = PSC.select("id").from("items");
+        doReturn(ImmutableList.empty()).when(in).values();
+        assertEquals("A Cassandra CQL IN relation requires at least one value",
+                assertThrows(IllegalArgumentException.class, () -> query.appendCondition(in)).getMessage());
+        doReturn(ImmutableList.of(1, null)).when(in).values();
+        assertEquals("A Cassandra CQL IN relation cannot contain null values",
+                assertThrows(IllegalArgumentException.class, () -> query.appendCondition(in)).getMessage());
+        final var statement = query.where(Filters.eq("id", 3)).build();
+        assertEquals("SELECT id FROM items WHERE id = ?", statement.query());
+        assertEquals(List.of(3), statement.parameters());
+    }
 
     @Test
     public void insertRejectsABeanWhosePropertiesAreAllNull() {

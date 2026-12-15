@@ -341,6 +341,15 @@ public class CassandraV3Fix20261214Test {
         private Map<String, List<String>> uml;
         private Map<String, String> ums;
         private List<Map<String, String>> lm;
+        private Map<String, Map<String, String>> fields;
+
+        public Map<String, Map<String, String>> getFields() {
+            return fields;
+        }
+
+        public void setFields(final Map<String, Map<String, String>> fields) {
+            this.fields = fields;
+        }
 
         public List<Map<String, String>> getLm() {
             return lm;
@@ -405,6 +414,19 @@ public class CassandraV3Fix20261214Test {
         public void setUms(final Map<String, String> ums) {
             this.ums = ums;
         }
+    }
+
+    @Test
+    void timeKeysAndValuesInUdtMapsUseLocalTimeTextInsteadOfNanosecondCounts() {
+        final UserType schedule = userType(REGISTRY, "schedule", "starts", DataType.map(DataType.time(), DataType.text()), "ends",
+                DataType.map(DataType.text(), DataType.time()), "empty", DataType.map(DataType.text(), DataType.time()));
+        final UDTValue row = schedule.newValue()
+                .setMap("starts", Map.of(NANOS, "open"), Long.class, String.class)
+                .setMap("ends", Map.of("close", NANOS + 1), String.class, Long.class)
+                .setMap("empty", Map.of(), String.class, Long.class);
+
+        assertEquals(Map.of("starts", Map.of("01:02:03", "open"), "ends", Map.of("close", "01:02:03.000000001"), "empty", Map.of()),
+                read(schedule, row, "fields"));
     }
 
     // The property name read from one column of CQL type cqlType holding value, by toEntity and by extractData, which must agree.

@@ -8,11 +8,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -20,9 +23,12 @@ import java.time.OffsetDateTime;
 import java.time.OffsetTime;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.BiFunction;
 import java.util.logging.Level;
 
@@ -30,6 +36,7 @@ import org.junit.jupiter.api.Test;
 
 import com.datastax.oss.driver.api.core.CqlIdentifier;
 import com.datastax.oss.driver.api.core.CqlSession;
+import com.datastax.oss.driver.api.core.ProtocolVersion;
 import com.datastax.oss.driver.api.core.context.DriverContext;
 import com.datastax.oss.driver.api.core.cql.BoundStatement;
 import com.datastax.oss.driver.api.core.cql.ColumnDefinition;
@@ -40,13 +47,19 @@ import com.datastax.oss.driver.api.core.cql.Row;
 import com.datastax.oss.driver.api.core.cql.Statement;
 import com.datastax.oss.driver.api.core.type.DataType;
 import com.datastax.oss.driver.api.core.type.DataTypes;
+import com.datastax.oss.driver.api.core.type.codec.CodecNotFoundException;
+import com.datastax.oss.driver.api.core.type.codec.TypeCodec;
 import com.datastax.oss.driver.api.core.type.codec.registry.CodecRegistry;
 import com.landawn.abacus.annotation.Column;
 import com.landawn.abacus.annotation.JsonXmlField;
 import com.landawn.abacus.da.MockitoTestBase;
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
+import com.landawn.abacus.query.condition.SqlExpression;
+import com.landawn.abacus.util.function.Function;
 import com.landawn.abacus.util.u.Optional;
+
+import lombok.Data;
 
 /**
  * Driver 4 line coverage for {@link CassandraExecutor}: row-converter registration, blob and map binding,
@@ -56,6 +69,130 @@ class CassandraExecutorLineCoverageTest extends MockitoTestBase {
 
     private static final LocalTime TIME_OF_DAY = LocalTime.of(1, 2, 3);
     private static final String PARAMETERLESS = "SELECT 1";
+
+    @Test
+    void nestedDateParametersAreCheckedBeforeTheDriverCanTruncateThem() {
+        final DataType nested = DataTypes.listOf(DataTypes.mapOf(DataTypes.TEXT, DataTypes.setOf(DataTypes.listOf(DataTypes.DATE))));
+        try (SessionFixture fixture = new SessionFixture(nested)) {
+            final var outside = LocalDate.ofEpochDay((long) Integer.MAX_VALUE + 1);
+            final var error = assertThrows(IllegalArgumentException.class,
+                    () -> fixture.executor.bind(fixture.prepared, List.of(Map.of("a", Set.of(List.of(outside))))));
+            assertTrue(error.getMessage().contains(outside.toString()), error::getMessage);
+            assertTrue(fixture.binds.isEmpty());
+
+            final var inside = List.of(Map.of("b", Set.of(List.of(LocalDate.ofEpochDay(Integer.MAX_VALUE)))));
+            fixture.executor.bind(fixture.prepared, inside);
+            assertSame(inside, fixture.binds.getFirst()[0]);
+        }
+    }
+
+    @Test
+    void bindKeepsTheOriginalCastFailureWhenMetadataIsMissingOrDoesNotExplainIt() {
+        try (SessionFixture fixture = new SessionFixture(DataTypes.TEXT)) {
+            final ClassCastException failure = new ClassCastException("driver");
+            doThrow(failure).when(fixture.prepared).bind(any(Object[].class));
+            assertSame(failure, assertThrows(ClassCastException.class, () -> fixture.executor.bind(fixture.prepared, "valid")));
+            assertSame(failure, assertThrows(ClassCastException.class, () -> fixture.executor.bind(fixture.prepared, new Object())));
+            assertSame(failure, assertThrows(ClassCastException.class, () -> fixture.executor.bind(fixture.prepared, (Object) null)));
+            when(fixture.prepared.getVariableDefinitions().get(0)).thenReturn(null);
+            assertSame(failure, assertThrows(ClassCastException.class, () -> fixture.executor.bind(fixture.prepared, List.of(1))));
+            when(fixture.prepared.getVariableDefinitions()).thenReturn(null);
+            assertSame(failure, assertThrows(ClassCastException.class, () -> fixture.executor.bind(fixture.prepared, LocalDate.EPOCH)));
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void bindDistinguishesCodecFailureFromAnIncompatibleContainer() {
+        final CodecRegistry registry = mock(CodecRegistry.class);
+        final TypeCodec<Object> codec = mock(TypeCodec.class);
+        final DataType type = DataTypes.listOf(DataTypes.INT);
+        final Object value = List.of("wrong");
+        try (SessionFixture fixture = new SessionFixture(registry, type)) {
+            final ClassCastException failure = new ClassCastException("driver");
+            doThrow(failure).when(fixture.prepared).bind(any(Object[].class));
+            when(registry.codecFor(type, value)).thenReturn(codec);
+            when(codec.encode(value, ProtocolVersion.DEFAULT)).thenThrow(new IllegalStateException("encode")).thenThrow(new ClassCastException());
+            when(codec.accepts(value)).thenThrow(new IllegalArgumentException("element"));
+
+            assertSame(failure, assertThrows(ClassCastException.class, () -> fixture.executor.bind(fixture.prepared, value)));
+            final var error = assertThrows(CodecNotFoundException.class, () -> fixture.executor.bind(fixture.prepared, value));
+            assertSame(failure, error.getCause());
+            assertEquals(type, error.getCqlType());
+        }
+    }
+
+    @Test
+    void generatedInsertDistinguishesLiteralValuesFromExplicitNulls() {
+        try (SessionFixture fixture = new SessionFixture()) {
+            fixture.executor.prepareBatchInsertStatement(ContainerBean.class, List.of(Map.of("labels", SqlExpression.of("now()"))), null);
+            assertEquals(1, fixture.binds.size());
+            assertEquals(0, fixture.binds.getFirst().length);
+        }
+
+        try (SessionFixture fixture = new SessionFixture(DataTypes.TEXT)) {
+            fixture.executor.prepareBatchInsertStatement(ContainerBean.class, List.of(Collections.singletonMap("labels", null)), null);
+            assertEquals(1, fixture.binds.size());
+            assertEquals(1, fixture.binds.getFirst().length);
+            assertNull(fixture.binds.getFirst()[0]);
+        }
+    }
+
+    @Test
+    void generatedInsertRejectsMismatchedDriverMetadataBeforeBinding() {
+        final Map<String, Object> one = Map.of("labels", "a");
+        try (SessionFixture fixture = new SessionFixture()) {
+            final var error = assertThrows(IllegalArgumentException.class,
+                    () -> fixture.executor.prepareBatchInsertStatement(ContainerBean.class, List.of(one), null));
+            assertTrue(error.getMessage().startsWith("Too many parameters for parameterless query: expected 0 but got 1"), error::getMessage);
+            assertTrue(fixture.binds.isEmpty());
+        }
+        try (SessionFixture fixture = new SessionFixture(DataTypes.TEXT)) {
+            final var error = assertThrows(IllegalArgumentException.class,
+                    () -> fixture.executor.prepareBatchInsertStatement(ContainerBean.class, List.of(Map.of("labels", "a", "notes", "b")), null));
+            assertTrue(error.getMessage().startsWith("Too many parameters for parameterized query: expected 1 but got 2"), error::getMessage);
+            assertTrue(fixture.binds.isEmpty());
+        }
+        try (SessionFixture fixture = new SessionFixture(DataTypes.TEXT, DataTypes.TEXT)) {
+            final var error = assertThrows(IllegalArgumentException.class,
+                    () -> fixture.executor.prepareBatchInsertStatement(ContainerBean.class, List.of(one), null));
+            assertTrue(error.getMessage().startsWith("Not enough parameters for parameterized query: expected 2 but got 1"), error::getMessage);
+            assertTrue(fixture.binds.isEmpty());
+        }
+    }
+
+    @Test
+    void textColumnDecodesReadableBuffersInNullableAndOptionalLists() {
+        final Row source = row(new String[] { "buffers", "wrapped" }, "[\"QQ==\", null, \"Qg==\"]", "[\"QQ==\", \"Qg==\"]");
+        final BinaryRow binary = CassandraExecutor.toEntity(source, BinaryRow.class);
+        final ByteBuffer a = ByteBuffer.wrap(new byte[] { 65 });
+        final ByteBuffer b = ByteBuffer.wrap(new byte[] { 66 });
+
+        assertEquals(Arrays.asList(a, null, b), binary.getBuffers());
+        assertEquals(List.of(java.util.Optional.of(a), java.util.Optional.of(b)), binary.getWrapped());
+    }
+
+    @Test
+    void collectionOfCodecDecodedBytesUsesBase64Text() {
+        final Row source = row(new String[] { "text" }, List.of(new byte[] { 65, 66 }, new byte[0]));
+        assertEquals("[\"QUI=\", \"\"]", CassandraExecutor.toEntity(source, BinaryRow.class).getText());
+    }
+
+    @Test
+    void rawRowMapperReturnsTheDriverRowWithoutReadingAnyColumns() throws Exception {
+        // toList and stream both have a fast path before this metadata-based mapper.
+        final Method factory = CassandraExecutor.class.getDeclaredMethod("createRowMapper", Class.class, ColumnDefinitions.class);
+        factory.setAccessible(true);
+        final Row row = mock(Row.class);
+        final ColumnDefinitions columns = mock(ColumnDefinitions.class);
+
+        for (final Class<?> target : List.of(Row.class, Object.class)) {
+            @SuppressWarnings("unchecked")
+            final Function<Row, ?> mapper = (Function<Row, ?>) factory.invoke(null, target, columns);
+            assertSame(row, mapper.apply(row));
+        }
+        verifyNoInteractions(row, columns);
+    }
 
     @Test
     void registerRowConverterReturnsWhenTheDriverRowClassIsAbsent() throws Exception {
@@ -273,6 +410,7 @@ class CassandraExecutorLineCoverageTest extends MockitoTestBase {
 
     private static final class SessionFixture implements AutoCloseable {
         final CqlSession session = mock(CqlSession.class);
+        final PreparedStatement prepared = mock(PreparedStatement.class);
         final List<Object[]> binds = new ArrayList<>();
         final CassandraExecutor executor;
 
@@ -281,10 +419,17 @@ class CassandraExecutorLineCoverageTest extends MockitoTestBase {
         }
 
         SessionFixture(final CqlIdentifier[] names, final DataType... variableTypes) {
+            this(CodecRegistry.DEFAULT, names, variableTypes);
+        }
+
+        SessionFixture(final CodecRegistry registry, final DataType... variableTypes) {
+            this(registry, defaultNames(variableTypes.length), variableTypes);
+        }
+
+        SessionFixture(final CodecRegistry registry, final CqlIdentifier[] names, final DataType... variableTypes) {
             final DriverContext context = mock(DriverContext.class);
             when(session.getContext()).thenReturn(context);
-            when(context.getCodecRegistry()).thenReturn(CodecRegistry.DEFAULT);
-            final PreparedStatement prepared = mock(PreparedStatement.class);
+            when(context.getCodecRegistry()).thenReturn(registry);
             final ColumnDefinitions variables = mock(ColumnDefinitions.class);
             when(variables.size()).thenReturn(variableTypes.length);
 
@@ -319,6 +464,13 @@ class CassandraExecutorLineCoverageTest extends MockitoTestBase {
 
             return names;
         }
+    }
+
+    @Data
+    public static class BinaryRow {
+        private List<ByteBuffer> buffers;
+        private List<java.util.Optional<ByteBuffer>> wrapped;
+        private String text;
     }
 
     public static class ContainerBean {

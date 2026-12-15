@@ -5,12 +5,15 @@
 package com.landawn.abacus.da.mongodb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.lang.reflect.Method;
 import java.util.Collections;
 import java.util.List;
 import java.util.logging.Level;
@@ -22,11 +25,24 @@ import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.da.aws.dynamodb.DynamoDBExecutorLineCoverageTest;
 import com.landawn.abacus.logging.LoggerFactory;
+import com.landawn.abacus.util.function.Function;
 import com.landawn.abacus.util.stream.Stream;
 import com.landawn.abacus.util.u.Optional;
 import com.mongodb.MongoNamespace;
 
 class MongoCollectionExecutorLineCoverageTest extends MongoCollectionExecutorTestSupport {
+
+    @Test
+    void scalarMapperDefersNullPropertyValidationUntilARealRowArrives() throws Exception {
+        final Method factory = MongoCollectionExecutor.class.getDeclaredMethod("singleFieldScalarMapper", String.class, Class.class);
+        factory.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        final Function<Document, String> mapper = (Function<Document, String>) factory.invoke(null, null, String.class);
+
+        assertNull(mapper.apply(null));
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> mapper.apply(new Document("name", "Ada")));
+        assertTrue(failure.getMessage().contains("propName"));
+    }
 
     @Test
     void findFirstOfANullIterableIsEmpty() {

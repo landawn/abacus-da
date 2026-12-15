@@ -699,6 +699,24 @@ public class DynamoDBFix20261214Test {
     }
 
     @Test
+    public void nestedCollectionSkipsUndecodableAttributeWhenElementHasNoWritableOwner() {
+        final AttributeValue mids = new AttributeValue().withL(m(item("s", s("first"))));
+        final CollWrap result = DynamoDBExecutor.toEntity(item("h", m(item("id", s("x"), "mids", mids)), "h.mids.roBox.items.n", s("not-a-number")),
+                CollWrap.class);
+
+        assertEquals("x", result.getH().getId());
+        assertEquals("first", result.getH().getMids().getFirst().getS());
+        assertNull(result.getH().getMids().getFirst().getRoBox());
+    }
+
+    @Test
+    public void dottedAttributeCreatesTheFirstElementInAnExistingEmptyList() {
+        final CollHolder result = DynamoDBExecutor.toEntity(item("mids", new AttributeValue().withL(List.of()), "mids.s", s("first")), CollHolder.class);
+        assertEquals(1, result.getMids().size());
+        assertEquals("first", result.getMids().getFirst().getS());
+    }
+
+    @Test
     public void pathThroughACollectionStillWritesIntoItsFirstElement() {
         final CollHolder read = DynamoDBExecutor.toEntity(item("box.items.a", s("A"), "box.items.n", n("7")), CollHolder.class);
 

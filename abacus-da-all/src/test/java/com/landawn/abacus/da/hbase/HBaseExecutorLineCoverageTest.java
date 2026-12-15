@@ -53,6 +53,7 @@ import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.HBaseColumn;
 import com.landawn.abacus.util.Tuple;
 import com.landawn.abacus.util.Tuple.Tuple2;
+import com.landawn.abacus.util.function.Function;
 
 import lombok.Data;
 import lombok.NoArgsConstructor;
@@ -204,6 +205,27 @@ public class HBaseExecutorLineCoverageTest extends MockitoTestBase {
             Logger.getLogger(HBaseExecutor.class.getName()).setLevel(previous);
             executor.close();
         }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void scalarScanMapperHandlesEmptyAndFailedRowsAfterInitialization() throws Exception {
+        final Function<Result, String> mapper = invoke(Function.class, "createRowMapper", new Class<?>[] { Class.class }, String.class);
+        final IOException failure = new IOException("next cell");
+        final Result broken = resultWhoseScannerFails(failure);
+
+        assertNull(mapper.apply(Result.EMPTY_RESULT));
+        assertEquals("Ada", mapper.apply(oneCell("r", "f", "name", "Ada")));
+        assertSame(failure, assertThrows(UncheckedIOException.class, () -> mapper.apply(broken)).getCause());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void scanMapperRejectsMapMetadataOnTheFirstRow() throws Exception {
+        final Function<Result, ?> mapper = invoke(Function.class, "createRowMapper", new Class<?>[] { Class.class }, Map.class);
+        final Result row = oneCell("r", "f", "name", "Ada");
+        assertEquals("Map type is not supported for HBase result conversion",
+                assertThrows(IllegalArgumentException.class, () -> mapper.apply(row)).getMessage());
     }
 
     @Test

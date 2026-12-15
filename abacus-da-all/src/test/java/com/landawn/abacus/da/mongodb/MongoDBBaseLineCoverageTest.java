@@ -37,6 +37,32 @@ import com.mongodb.client.MongoIterable;
 class MongoDBBaseLineCoverageTest extends MockitoTestBase {
 
     @Test
+    void substitutedGenericArrayAndInnerClassHaveTheSameTypeNamesAsJavaDeclarations() throws Exception {
+        final Method substitute = MongoDBBase.class.getDeclaredMethod("substituteTypeVariables", java.lang.reflect.Type.class, Map.class, boolean.class);
+        substitute.setAccessible(true);
+        final var bindings = Map.of(GenericFields.class.getTypeParameters()[0], Long.class);
+
+        for (final String field : List.of("entries", "rows", "keys", "lower")) {
+            final var template = GenericFields.class.getDeclaredField(field).getGenericType();
+            final var expected = ConcreteFields.class.getDeclaredField(field).getGenericType();
+            final var resolved = (java.lang.reflect.Type) substitute.invoke(null, template, bindings, true);
+            assertEquals(expected.getTypeName(), resolved.getTypeName(), field);
+        }
+    }
+
+    @Test
+    void recursiveTypeBoundsStopAtTheRawClassAndIndependentBoundsRetainTheirArguments() throws Exception {
+        final Method substitute = MongoDBBase.class.getDeclaredMethod("substituteTypeVariables", java.lang.reflect.Type.class, Map.class, boolean.class);
+        substitute.setAccessible(true);
+        final var bounds = Bounds.class.getTypeParameters();
+        for (int i = 0; i < 3; i++) {
+            assertEquals(Comparable.class, substitute.invoke(null, bounds[i], Map.of(), true));
+        }
+        final var independent = (java.lang.reflect.Type) substitute.invoke(null, bounds[3], Map.of(), true);
+        assertEquals("java.util.List<java.lang.Number>", independent.getTypeName());
+    }
+
+    @Test
     void toDocumentRejectsABeanThatHasNoGetters() {
         final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toDocument(new PublicFieldOnlyBean()));
 
@@ -165,6 +191,26 @@ class MongoDBBaseLineCoverageTest extends MockitoTestBase {
 
         assertEquals(N.toJson(mapObject), MongoDBBase.toJson(mapObject));
         assertEquals(N.toJson(asMap), MongoDBBase.toJson(custom));
+    }
+
+    private static class GenericFields<T> {
+        Map<String, List<T>>[] entries;
+        GenericFields<T>.Rows rows;
+        T[] keys;
+        List<? super T> lower;
+
+        class Rows {
+        }
+    }
+
+    private static class ConcreteFields {
+        Map<String, List<Long>>[] entries;
+        GenericFields<Long>.Rows rows;
+        Long[] keys;
+        List<Object> lower;
+    }
+
+    private static class Bounds<A extends Comparable<A[]>, B extends Comparable<? extends B>, C extends Comparable<? super C>, D extends List<? extends Number>> {
     }
 
     @SuppressWarnings("unchecked")

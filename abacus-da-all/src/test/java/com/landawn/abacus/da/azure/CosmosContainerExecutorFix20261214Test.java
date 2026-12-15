@@ -336,6 +336,34 @@ public class CosmosContainerExecutorFix20261214Test extends MockitoTestBase {
                 () -> assertEquals("SELECT * FROM b c WHERE NOT (c.x = true)", where(CAMEL, B.class, Filters.not(Filters.isTrue("x")))));
     }
 
+    @Test
+    public void memberAfterASpacedDotIsNotQualifiedTwice() {
+        assertEquals("SELECT * FROM q c WHERE c.meta . firstName = c.id", where(CAMEL, Q.class, Filters.expr("meta . c.firstName = id")));
+        assertEquals("SELECT * FROM q c WHERE c.meta. firstName = c.id", where(CAMEL, Q.class, Filters.expr("meta. c.firstName = id")));
+    }
+
+    @Test
+    public void bracketedMembersAndObjectKeysKeepTheirOwnNamingRules() {
+        assertEquals("SELECT * FROM q c WHERE c.meta [\"k\"].first_name = [c.foo_bar]",
+                where(SNAKE, Q.class, Filters.expr("meta [\"k\"].firstName = [fooBar]")));
+        assertEquals("SELECT * FROM q c WHERE c.meta [\"k\"].name = [c.foo_bar]", where(SNAKE, Q.class, Filters.expr("meta [\"k\"].name = [fooBar]")));
+        assertEquals("SELECT * FROM q c WHERE EXISTS(SELECT value {id: t, fooBar: t} FROM t IN c.tags)",
+                where(CAMEL, Q.class, Filters.expr("EXISTS(SELECT VALUE {c.id: t, c.fooBar: t} FROM t IN c.tags)")));
+    }
+
+    @Test
+    public void fallbackRestoresTheOuterClauseContextAfterDeeplyNestedSubqueries() {
+        // A quote in a column name prevents a side-by-side read of the two renderings. The fallback
+        // still has to distinguish a clause from an operand after returning from the nested queries.
+        final String nested = "(SELECT * FROM t WHERE EXISTS".repeat(6) + "(SELECT * FROM t WHERE t.x = 'order')" + ")".repeat(6);
+        final String subQuery = "(SELECT * FROM t WHERE EXISTS" + nested + " AND (t.x = order) order BY t.x)";
+        final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+                () -> where(CAMEL, VK.class, Filters.expr("[o'clock] = tags AND EXISTS" + subQuery)));
+
+        assertTrue(ex.getMessage().startsWith("Cannot send the sub-query '" + subQuery + "' as written: VK has a property or column spelled 'order'"),
+                ex::getMessage);
+    }
+
     private String selectionRejection(final NamingPolicy namingPolicy, final Class<?> type, final String selection) {
         return assertThrows(IllegalArgumentException.class,
                 () -> new CosmosContainerExecutor(container, namingPolicy).streamItems(List.of("id", selection), null, type)).getMessage();

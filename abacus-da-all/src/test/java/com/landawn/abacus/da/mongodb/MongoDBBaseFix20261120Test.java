@@ -155,6 +155,20 @@ public class MongoDBBaseFix20261120Test {
         }
     }
 
+    public static class ValidatedBinary extends Binary {
+        private static final long serialVersionUID = 1L;
+
+        public ValidatedBinary(final byte[] data) throws java.io.IOException {
+            super(data);
+            if (data.length == 0) {
+                throw new IllegalArgumentException("empty binary");
+            }
+            if (data[0] != 1) {
+                throw new java.io.IOException("unknown format");
+            }
+        }
+    }
+
     public static class MyBinary extends Binary {
         public MyBinary(final byte[] data) {
             super(data);
@@ -474,6 +488,16 @@ public class MongoDBBaseFix20261120Test {
         writer.writeEndDocument();
 
         return document.get("v");
+    }
+
+    @Test
+    public void binarySubclassConstructorFailuresKeepTheirOriginalDetail() {
+        final var empty = assertThrows(IllegalArgumentException.class, () -> decode(ValidatedBinary.class, new BsonBinary(new byte[0])));
+        assertEquals("empty binary", empty.getMessage());
+
+        final var unsupported = assertThrows(IllegalArgumentException.class, () -> decode(ValidatedBinary.class, new BsonBinary(new byte[] { 2 })));
+        assertEquals("unknown format", assertInstanceOf(java.io.IOException.class, unsupported.getCause()).getMessage());
+        assertArrayEquals(new byte[] { 1 }, decode(ValidatedBinary.class, new BsonBinary(new byte[] { 1 })).getData());
     }
 
     private static <T> T decode(final Class<T> cls, final BsonValue value) {

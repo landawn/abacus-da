@@ -13,6 +13,10 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
@@ -740,6 +744,26 @@ class HBaseFix20261214Test extends TestBase {
         assertEquals(List.of("-5", "9", "10", "100", "010", "99999999999999999999", "x"), new ArrayList<>(treeStrings.keySet()));
     }
 
+    @Test
+    void versionOrderSurvivesSerializationAndDistinguishesNonCanonicalNumbers() throws Exception {
+        final List<Cell> cells = new ArrayList<>();
+        addCells(cells, "f", "treeStrings", VERSIONS);
+        final var order = HBaseExecutor.toEntity(result(cells.toArray(new Cell[0])), VersionKeys.class).getTreeStrings().comparator();
+
+        final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (ObjectOutputStream out = new ObjectOutputStream(bytes)) {
+            out.writeObject(order);
+        }
+        try (ObjectInputStream in = new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+            assertSame(order, in.readObject());
+        }
+
+        final TreeSet<String> keys = new TreeSet<>(order);
+        keys.addAll(List.of("10", "9", "0", "-0", "-", "", "+1", "-9223372036854775809", "9223372036854775808", "-9223372036854775808", "9223372036854775807"));
+        assertEquals(List.of("-9223372036854775808", "0", "9", "10", "9223372036854775807", "", "+1", "-", "-0", "-9223372036854775809", "9223372036854775808"),
+                new ArrayList<>(keys));
+    }
+
     /**
      * The keys of a versioned map are not written: each value is written at its own version, and reading the row back holds each
      * version under the key its declared key type makes of it.
@@ -800,6 +824,18 @@ class HBaseFix20261214Test extends TestBase {
         private Map<String, HBaseColumn<String>> strings;
         @ColumnFamily("g")
         private Box<Map<Short, HBaseColumn<String>>> generic;
+    }
+
+    @Test
+    void explicitVersionAtDoubleIntegerPrecisionLimitRoundTrips() {
+        final long version = 1L << 53;
+        final BadVersionKeys entity = new BadVersionKeys();
+        entity.setId("r");
+        entity.setDoubles(Map.of(0d, HBaseColumn.valueOf("value", version)));
+        final BadVersionKeys read = HBaseExecutor.toEntity(Result.create(cellsOf(AnyPut.create(entity))), BadVersionKeys.class);
+
+        assertEquals(java.util.Set.of((double) version), read.getDoubles().keySet());
+        assertEquals("value", read.getDoubles().get((double) version).value());
     }
 
     private static void assertReadFails(final String family, final String qualifier, final long version, final String... messageParts) {

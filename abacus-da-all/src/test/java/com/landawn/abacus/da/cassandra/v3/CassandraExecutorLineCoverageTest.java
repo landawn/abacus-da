@@ -11,10 +11,13 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
+import java.net.InetAddress;
+import java.nio.ByteBuffer;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -25,8 +28,10 @@ import java.time.OffsetTime;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
-import java.util.Date;
+import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -36,6 +41,8 @@ import java.util.function.BiFunction;
 import java.util.logging.Level;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import com.datastax.driver.core.Cluster;
 import com.datastax.driver.core.CodecRegistry;
@@ -53,19 +60,24 @@ import com.datastax.driver.core.TupleType;
 import com.datastax.driver.core.TupleValue;
 import com.datastax.driver.core.UDTValue;
 import com.datastax.driver.core.UserType;
+import com.datastax.driver.core.exceptions.CodecNotFoundException;
 import com.datastax.driver.mapping.annotations.Table;
 import com.landawn.abacus.annotation.Column;
 import com.landawn.abacus.annotation.JsonXmlField;
 import com.landawn.abacus.da.MockitoTestBase;
+import com.landawn.abacus.logging.Logger;
+import com.landawn.abacus.logging.LoggerFactory;
+import com.landawn.abacus.query.condition.SqlExpression;
+import com.landawn.abacus.util.ContinuableFuture;
+import com.landawn.abacus.util.function.Function;
 import com.landawn.abacus.util.u.OptionalByte;
 import com.landawn.abacus.util.u.OptionalChar;
 import com.landawn.abacus.util.u.OptionalDouble;
 import com.landawn.abacus.util.u.OptionalFloat;
 import com.landawn.abacus.util.u.OptionalInt;
 import com.landawn.abacus.util.u.OptionalShort;
-import com.landawn.abacus.logging.Logger;
-import com.landawn.abacus.logging.LoggerFactory;
-import com.landawn.abacus.util.ContinuableFuture;
+
+import lombok.Data;
 
 /**
  * Driver 3 line coverage for {@link CassandraExecutor} and the memoized failure in {@link AsyncCassandraExecutor}.
@@ -74,6 +86,81 @@ class CassandraExecutorLineCoverageTest extends MockitoTestBase {
 
     private static final LocalTime TIME_OF_DAY = LocalTime.of(1, 2, 3);
     private static final String PARAMETERLESS = "SELECT 1";
+
+    @Test
+    void generatedInsertDistinguishesLiteralValuesFromExplicitNulls() {
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            fixture.executor.prepareBatchInsertStatement(ContainerBean.class, List.of(Map.of("labels", SqlExpression.of("now()"))), null);
+            assertEquals(1, fixture.values.size());
+            assertEquals(0, fixture.values.getFirst().length);
+        }
+
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            fixture.columns(DataType.text(), "labels");
+            fixture.executor.prepareBatchInsertStatement(ContainerBean.class, List.of(Collections.singletonMap("labels", null)), null);
+            assertEquals(1, fixture.values.size());
+            assertEquals(1, fixture.values.getFirst().length);
+            assertNull(fixture.values.getFirst()[0]);
+        }
+    }
+
+    @Test
+    void generatedInsertRejectsMismatchedDriverMetadataBeforeBinding() {
+        final Map<String, Object> one = Map.of("labels", "a");
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            final var error = assertThrows(IllegalArgumentException.class,
+                    () -> fixture.executor.prepareBatchInsertStatement(ContainerBean.class, List.of(one), null));
+            assertTrue(error.getMessage().startsWith("Too many parameters for parameterless query: expected 0 but got 1"), error::getMessage);
+            assertTrue(fixture.values.isEmpty());
+        }
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            fixture.columns(DataType.text(), "labels");
+            final var error = assertThrows(IllegalArgumentException.class,
+                    () -> fixture.executor.prepareBatchInsertStatement(ContainerBean.class, List.of(Map.of("labels", "a", "notes", "b")), null));
+            assertTrue(error.getMessage().startsWith("Too many parameters for parameterized query: expected 1 but got 2"), error::getMessage);
+            assertTrue(fixture.values.isEmpty());
+        }
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            fixture.columns(DataType.text(), "labels", "notes");
+            final var error = assertThrows(IllegalArgumentException.class,
+                    () -> fixture.executor.prepareBatchInsertStatement(ContainerBean.class, List.of(one), null));
+            assertTrue(error.getMessage().startsWith("Not enough parameters for parameterized query: expected 2 but got 1"), error::getMessage);
+            assertTrue(fixture.values.isEmpty());
+        }
+    }
+
+    @Test
+    void textColumnDecodesReadableBuffersInNullableAndOptionalLists() {
+        final Row source = row(DataType.text(), new String[] { "buffers", "wrapped" }, "[\"QQ==\", null, \"Qg==\"]", "[\"QQ==\", \"Qg==\"]");
+        final BinaryRow binary = CassandraExecutor.toEntity(source, BinaryRow.class);
+        final ByteBuffer a = ByteBuffer.wrap(new byte[] { 65 });
+        final ByteBuffer b = ByteBuffer.wrap(new byte[] { 66 });
+
+        assertEquals(Arrays.asList(a, null, b), binary.getBuffers());
+        assertEquals(List.of(java.util.Optional.of(a), java.util.Optional.of(b)), binary.getWrapped());
+    }
+
+    @Test
+    void collectionOfCodecDecodedBytesUsesBase64Text() {
+        final Row source = row(DataType.list(DataType.blob()), new String[] { "text" }, List.of(new byte[] { 65, 66 }, new byte[0]));
+        assertEquals("[\"QUI=\", \"\"]", CassandraExecutor.toEntity(source, BinaryRow.class).getText());
+    }
+
+    @Test
+    void rawRowMapperReturnsTheDriverRowWithoutReadingAnyColumns() throws Exception {
+        // toList and stream both have a fast path before this metadata-based mapper.
+        final Method factory = CassandraExecutor.class.getDeclaredMethod("createRowMapper", Class.class, ColumnDefinitions.class);
+        factory.setAccessible(true);
+        final Row row = mock(Row.class);
+        final ColumnDefinitions columns = mock(ColumnDefinitions.class);
+
+        for (final Class<?> target : List.of(Row.class, Object.class)) {
+            @SuppressWarnings("unchecked")
+            final Function<Row, ?> mapper = (Function<Row, ?>) factory.invoke(null, target, columns);
+            assertSame(row, mapper.apply(row));
+        }
+        verifyNoInteractions(row, columns);
+    }
 
     @Test
     void registerRowConverterReturnsWhenTheDriverRowClassIsAbsent() throws Exception {
@@ -189,6 +276,44 @@ class CassandraExecutorLineCoverageTest extends MockitoTestBase {
     }
 
     @Test
+    void missingRegistryUsesTheNativeUdtCollectionSetters() throws Exception {
+        final UDTValue value = mock(UDTValue.class);
+        final Method set = CassandraExecutor.class.getDeclaredMethod("setUdtField", UDTValue.class, int.class, DataType.class, Object.class, boolean.class);
+        set.setAccessible(true);
+        final List<String> labels = List.of("b", "a", "b");
+        final Map<String, Integer> counts = Map.of("b", 2, "a", 1);
+
+        set.invoke(null, value, 0, DataType.list(DataType.text()), labels, false);
+        set.invoke(null, value, 1, DataType.set(DataType.text()), labels, false);
+        set.invoke(null, value, 2, DataType.map(DataType.text(), DataType.cint()), counts, false);
+
+        verify(value).setList(0, labels);
+        verify(value).setSet(1, Set.of("a", "b"));
+        verify(value).setMap(2, counts);
+    }
+
+    @Test
+    void exactClassCodecMissFallsBackToNativeAddressTimeAndNestedFields() throws Exception {
+        final CodecRegistry registry = new CodecRegistry();
+        final UserType nested = userType(registry, "contact", "name", DataType.text());
+        final UserType type = userType(registry, "profile", "host", DataType.inet(), "start", DataType.time(), "contact", nested);
+        final UDTValue value = type.newValue();
+        final InetAddress address = InetAddress.getByAddress(new byte[] { 127, 0, 0, 1 });
+        final Method fallback = CassandraExecutor.class.getDeclaredMethod("setUdtFieldFallback", UDTValue.class, int.class, DataType.class, Object.class,
+                CodecNotFoundException.class, DataType.class, boolean.class);
+        fallback.setAccessible(true);
+
+        assertEquals(false, fallback.invoke(null, value, 0, DataType.inet(), address, null, null, false));
+        assertTrue(value.isNull(0));
+        assertEquals(true, fallback.invoke(null, value, 0, DataType.inet(), address, null, DataType.inet(), false));
+        assertEquals(true, fallback.invoke(null, value, 1, DataType.time(), TIME_OF_DAY, null, DataType.time(), false));
+        assertEquals(true, fallback.invoke(null, value, 2, nested, Map.of("name", "Ada"), null, nested, false));
+        assertEquals(address, value.getInet(0));
+        assertEquals(TIME_OF_DAY.toNanoOfDay(), value.getTime(1));
+        assertEquals("Ada", value.getUDTValue(2).getString("name"));
+    }
+
+    @Test
     void udtFieldDescriptionNamesAnIndexPastTheLastField() throws Exception {
         final UserType userType = userType(new CodecRegistry(), "line_one", "name", DataType.text());
         final Method describe = CassandraExecutor.class.getDeclaredMethod("udtFieldDescription", UDTValue.class, int.class);
@@ -225,12 +350,18 @@ class CassandraExecutorLineCoverageTest extends MockitoTestBase {
         assertEquals("'javaClazz' cannot be null", missingClass.getMessage());
     }
 
-    @Test
-    void streamReplaysTheCachedIteratorFailure() throws Exception {
+    static List<Throwable> cursorFailures() {
+        return List.of(new IllegalStateException("cursor failed"), new AssertionError("cursor error"), new Throwable("cursor failure"));
+    }
+
+    @ParameterizedTest
+    @MethodSource("cursorFailures")
+    void streamReplaysTheCachedIteratorFailure(final Throwable cursorFailed) throws Exception {
         try (CassandraTestFixture fixture = new CassandraTestFixture()) {
             final ResultSet rows = mock(ResultSet.class);
-            final IllegalStateException cursorFailed = new IllegalStateException("cursor failed");
-            when(rows.iterator()).thenThrow(cursorFailed);
+            when(rows.iterator()).thenAnswer(invocation -> {
+                throw cursorFailed;
+            });
             final ResultSetFuture future = mock(ResultSetFuture.class);
             when(future.get()).thenReturn(rows);
             when(future.isDone()).thenReturn(true);
@@ -398,6 +529,13 @@ class CassandraExecutorLineCoverageTest extends MockitoTestBase {
         public void setId(final Long id) {
             this.id = id;
         }
+    }
+
+    @Data
+    public static class BinaryRow {
+        private List<ByteBuffer> buffers;
+        private List<java.util.Optional<ByteBuffer>> wrapped;
+        private String text;
     }
 
     public static class ContainerBean {

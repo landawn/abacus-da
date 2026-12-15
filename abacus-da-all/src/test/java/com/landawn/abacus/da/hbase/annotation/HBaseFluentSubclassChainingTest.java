@@ -4,19 +4,23 @@
 
 package com.landawn.abacus.da.hbase.annotation;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 import org.apache.hadoop.hbase.client.Consistency;
 import org.apache.hadoop.hbase.client.Durability;
 import org.apache.hadoop.hbase.client.IsolationLevel;
+import org.apache.hadoop.hbase.client.Scan;
 import org.apache.hadoop.hbase.filter.Filter;
 import org.apache.hadoop.hbase.security.access.Permission;
 import org.apache.hadoop.hbase.security.visibility.Authorizations;
@@ -115,6 +119,47 @@ public class HBaseFluentSubclassChainingTest extends TestBase {
                 .addColumn("cf", "counter", 1L);
         assertSame(inc, inc.setPriority(1));
         assertEquals(2000L, inc.getTTL());
+    }
+
+    @Test
+    public void metadataSettersKeepTheConcreteMutationAndStoreTheSuppliedValues() {
+        final List<UUID> clusters = List.of(new UUID(1, 2), new UUID(3, 4));
+        final AnyAppend append = AnyAppend.of("row");
+        final AnyIncrement increment = AnyIncrement.of("row");
+        final AnyDelete delete = AnyDelete.of("row");
+
+        assertSame(append, append.setAttribute("trace", "abc").setClusterIds(clusters));
+        assertSame(increment, increment.setAttribute("trace", "abc").setClusterIds(clusters));
+        assertSame(delete, delete.setAttribute("trace", "abc").setClusterIds(clusters));
+        assertArrayEquals(Bytes.toBytes("abc"), append.getAttribute("trace"));
+        assertArrayEquals(Bytes.toBytes("abc"), increment.getAttribute("trace"));
+        assertArrayEquals(Bytes.toBytes("abc"), delete.getAttribute("trace"));
+        assertEquals(clusters, append.getClusterIds());
+        assertEquals(clusters, increment.getClusterIds());
+        assertEquals(clusters, delete.getClusterIds());
+        assertThrows(UnsupportedOperationException.class, () -> delete.setTTL(1000));
+    }
+
+    @Test
+    public void singleAndMultiUserAclsMatchTheDriverEncoding() {
+        final Permission read = new Permission(Permission.Action.READ);
+        final Map<String, Permission> permissions = Map.of("alice", read, "bob", new Permission(Permission.Action.WRITE));
+        final AnyScan scan = AnyScan.create();
+        final AnyAppend append = AnyAppend.of("row");
+        final AnyIncrement increment = AnyIncrement.of("row");
+        final AnyDelete delete = AnyDelete.of("row");
+
+        final byte[] single = new Scan().setACL("alice", read).getACL();
+        assertArrayEquals(single, scan.setACL("alice", read).getACL());
+        assertArrayEquals(single, append.setACL("alice", read).getACL());
+        assertArrayEquals(single, increment.setACL("alice", read).getACL());
+        assertArrayEquals(single, delete.setACL("alice", read).getACL());
+
+        final byte[] multiple = new Scan().setACL(permissions).getACL();
+        assertArrayEquals(multiple, scan.setACL(permissions).getACL());
+        assertArrayEquals(multiple, append.setACL(permissions).getACL());
+        assertArrayEquals(multiple, increment.setACL(permissions).getACL());
+        assertArrayEquals(multiple, delete.setACL(permissions).getACL());
     }
 
     @Test

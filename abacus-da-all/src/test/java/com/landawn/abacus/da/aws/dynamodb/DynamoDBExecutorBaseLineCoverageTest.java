@@ -12,6 +12,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
@@ -98,6 +99,25 @@ class DynamoDBExecutorBaseLineCoverageTest extends MockitoTestBase {
         assertEquals(42, whole.intValue());
         assertEquals(Double.class, suffixed.getClass());
         assertEquals(1.0d, suffixed.doubleValue());
+    }
+
+    @Test
+    void emptyItemsInTheRequestedSliceDoNotInferColumnsFromOtherRows() {
+        final Map<String, AttributeValue> other = Map.of("id", new AttributeValue("outside"));
+        final var dataset = DynamoDBExecutor.extractData(List.of(other, Map.of(), Map.of(), other), 1, 2);
+        assertEquals(0, dataset.size());
+        assertEquals(0, dataset.columnCount());
+    }
+
+    @Test
+    void numericAndArrayTextRequireCompleteTokens() {
+        assertFalse(DynamoDBExecutorBase.isDecimalNumberText(null));
+        assertTrue(DynamoDBExecutorBase.isDecimalNumberText("-.5e-2"));
+        assertFalse(DynamoDBExecutorBase.isDecimalNumberText("1E2x"));
+        assertFalse(DynamoDBExecutorBase.isJsonArrayText("["));
+        assertFalse(DynamoDBExecutorBase.isJsonArrayText("[1}"));
+        assertFalse(DynamoDBExecutorBase.isJsonArrayText("1]"));
+        assertTrue(DynamoDBExecutorBase.isJsonArrayText(" [1] "));
     }
 
     @Test

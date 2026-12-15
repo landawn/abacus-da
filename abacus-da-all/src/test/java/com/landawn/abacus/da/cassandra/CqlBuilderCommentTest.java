@@ -2,10 +2,13 @@ package com.landawn.abacus.da.cassandra;
 
 import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.SCCB;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
 import java.util.Map;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -14,6 +17,41 @@ import org.junit.jupiter.params.provider.ValueSource;
 import com.landawn.abacus.query.condition.SqlExpression;
 
 class CqlBuilderCommentTest {
+
+    @ParameterizedTest
+    @ValueSource(strings = { "x = 1 -- // remains a line comment\n", "x = 1 -- // remains a line comment\r\n", "x = 1 /* // and ' */ " })
+    void doubleSlashesInsideAnotherCommentDoNotHideTheNextCondition(final String start) {
+        final String query = SCCB.select("id").from("items").where(start + "AND y = 2").limit(5).build().query();
+        assertEquals("SELECT id FROM items WHERE x = 1 AND y = 2 LIMIT 5", query);
+    }
+
+    @Test
+    void unclosedBlockCommentContainingSlashesIsStillRejected() {
+        final CqlBuilder query = SCCB.select("id").from("items");
+        final var error = assertThrows(IllegalArgumentException.class, () -> query.where("x = 1 /* // unfinished"));
+        assertTrue(error.getMessage().contains("unclosed CQL block comment"), error::getMessage);
+        assertEquals("SELECT id FROM items WHERE x = 2", query.where("x = 2").build().query());
+    }
+
+    @Test
+    void commentsFollowingDollarQuotedColumnArgumentsAreRejectedWithoutChangingTheQuery() {
+        final CqlBuilder query = SCCB.select("id").from("items");
+        final String sort = "rank($$alpha$$)";
+        assertThrows(IllegalArgumentException.class, () -> query.orderBy(sort + " // trailing"));
+        assertThrows(IllegalArgumentException.class, () -> query.orderBy("rank($$// unfinished)"));
+        assertEquals("SELECT id FROM items ORDER BY " + sort, query.orderBy(sort).build().query());
+    }
+
+    @Test
+    void dollarStringsStillRenderWhenEveryPrivateUseCharacterIsInTheLiteral() {
+        final StringBuilder literal = new StringBuilder("$$");
+        for (int ch = 0xe000; ch <= 0xf8ff; ch++) {
+            literal.append((char) ch);
+        }
+        literal.append("$$");
+        final String query = SCCB.select("id").from("items").where("v = " + literal).limit(1).build().query();
+        assertEquals("SELECT id FROM items WHERE v = " + literal + " LIMIT 1", query);
+    }
 
     @ParameterizedTest
     @MethodSource("batchExpressions")

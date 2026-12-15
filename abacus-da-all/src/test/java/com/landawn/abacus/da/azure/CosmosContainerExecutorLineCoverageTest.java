@@ -1,33 +1,45 @@
 package com.landawn.abacus.da.azure;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 
 import com.azure.cosmos.CosmosContainer;
+import com.azure.cosmos.models.FeedResponse;
 import com.azure.cosmos.models.SqlQuerySpec;
 import com.azure.cosmos.util.CosmosPagedIterable;
+import com.landawn.abacus.annotation.Column;
 import com.landawn.abacus.annotation.Table;
 import com.landawn.abacus.da.MockitoTestBase;
 import com.landawn.abacus.query.AbstractQueryBuilder.SP;
 import com.landawn.abacus.query.Filters;
+import com.landawn.abacus.query.QueryUtil.ColumnInfo;
 import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.util.ImmutableList;
+import com.landawn.abacus.util.ImmutableMap;
 import com.landawn.abacus.util.NamingPolicy;
 
 /**
@@ -207,6 +219,138 @@ public class CosmosContainerExecutorLineCoverageTest extends MockitoTestBase {
         assertEquals("Unexpected generated SELECT query: SELECT 1", error.getMessage());
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    public void failedPageIteratorClosesTheStreamAndPreservesBothErrors() {
+        final java.util.stream.Stream<FeedResponse<Item>> pages = mock(java.util.stream.Stream.class);
+        final var readFailure = new IllegalStateException("iterator");
+        final var closeFailure = new IllegalStateException("close");
+        when(rows.streamByPage()).thenReturn(pages);
+        when(pages.iterator()).thenThrow(readFailure);
+        doThrow(closeFailure).when(pages).close();
+
+        final var stream = executor.streamItems(Filters.eq("id", "1"), Item.class);
+        assertSame(readFailure, assertThrows(IllegalStateException.class, stream::toList));
+        assertArrayEquals(new Throwable[] { closeFailure }, readFailure.getSuppressed());
+        verify(pages).close();
+    }
+
+    // Only a word in clause position may be restored if the SQL builder rendered it as a property.
+    @ParameterizedTest(name = "{0} in {1}")
+    @CsvSource(delimiter = '|', quoteCharacter = '~', value = { "SELECT | ( /* projection */ SELECT id FROM t) | true",
+            "SELECT | (SELECT SELECT FROM t) | false", "BY | (SELECT id FROM t ORDER BY id) | true", "BY | (SELECT id FROM t GROUP   BY id) | true",
+            "BY | (SELECT BY FROM t) | false", "BY | (SELECT t.ORDER BY FROM t) | false", "BY | (SELECT @GROUP BY FROM t) | false",
+            "FROM | (SELECT * FROM t) | true", "FROM | (SELECT price * FROM) | false", "FROM | (SELECT ? FROM t) | true", "FROM | (SELECT TOP ? FROM) | false",
+            "FROM | (SELECT flag ? FROM : id) | false", "FROM | (SELECT flag ?? FROM) | false", "FROM | (SELECT t.id FROM t) | true",
+            "FROM | (SELECT @name FROM t) | true", "FROM | (SELECT t[0] FROM t) | true", "FROM | (SELECT {id: 1} FROM t) | true",
+            "FROM | (SELECT 'name' FROM t) | true", "FROM | (SELECT \"name\" FROM t) | true", "FROM | (SELECT COUNT(1) FROM t) | true", "FROM | (FROM) | false",
+            "DISTINCT | (SELECT DISTINCT id FROM t) | true", "TOP | (SELECT TOP 3 id FROM t) | true", "VALUE | (SELECT TOP 1 VALUE FROM t) | false" })
+    void keywordRecognitionDependsOnTheSurroundingExpression(final String word, final String text, final boolean expected) throws Exception {
+        final Method keyword = CosmosContainerExecutor.class.getDeclaredMethod("isCosmosSubQueryClauseKeyword", String.class, int.class, String.class,
+                int.class, boolean.class);
+        keyword.setAccessible(true);
+        assertEquals(expected, keyword.invoke(null, text, text.lastIndexOf(word), word, 0, true));
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', quoteCharacter = '~', value = { "c.address[0].city | true", "c['a\\'b'] | true", "c[\"a]b\"].x | true", "c[a[b]] | false",
+            "c[0 | false", "c[] | false", "c['unterminated] | false", "c. | false", "c.[0] | false" })
+    void columnPathsRequireCompleteNonNestedSubscripts(final String path, final boolean expected) throws Exception {
+        final Method check = CosmosContainerExecutor.class.getDeclaredMethod("isCosmosPathExpression", String.class);
+        check.setAccessible(true);
+        assertEquals(expected, check.invoke(null, path));
+    }
+
+    @Test
+    void subscriptEndsOnlyAfterUnquotedAndUncommentedClosingBracket() throws Exception {
+        final Method end = CosmosContainerExecutor.class.getDeclaredMethod("sqlSubscriptEnd", String.class, int.class);
+        end.setAccessible(true);
+        for (final String inner : List.of("'it''s ]'", "\"a\\\"]b\"", "a['key']", "`a]b`", "i /* ] */", "i -- ]\r\n", "i -- ]\n")) {
+            final String text = "a[" + inner + "].name";
+            assertEquals(text.lastIndexOf(']'), end.invoke(null, text, 2), text);
+        }
+        for (final String text : List.of("a['open]", "a[\"a\"\"", "a[i /* ]", "a[i -- ]", "a[b[0]", "a[-", "a[/")) {
+            assertEquals(text.length(), end.invoke(null, text, 2), text);
+        }
+    }
+
+    @Test
+    void escapedQuotesCannotTerminateTheSourceOrHideAnUnbalancedParenthesis() throws Exception {
+        final Method source = CosmosContainerExecutor.class.getDeclaredMethod("isParenthesizedCosmosSource", String.class);
+        final Method balanced = CosmosContainerExecutor.class.getDeclaredMethod("closesCosmosQuotes", String.class);
+        source.setAccessible(true);
+        balanced.setAccessible(true);
+        final String queryText = "(SELECT * FROM t WHERE t.name = 'a\\')b')";
+        assertEquals(true, balanced.invoke(null, queryText));
+        assertEquals(true, source.invoke(null, queryText));
+        assertEquals(false, balanced.invoke(null, "'a\\'"));
+        assertEquals(false, source.invoke(null, "(SELECT 'a\\')"));
+        assertEquals(false, source.invoke(null, queryText + " (SELECT 1)"));
+    }
+
+    @Test
+    void projectionIgnoresPaddingAndKeepsTheWildcardAndBoundParameters() throws Exception {
+        final Method project = CosmosContainerExecutor.class.getDeclaredMethod("toCosmosProjection", SP.class, Collection.class, List.class,
+                NamingPolicy.class);
+        project.setAccessible(true);
+        final SP wildcard = new SP("SELECT   *   FROM users c", ImmutableList.empty());
+        assertSame(wildcard, project.invoke(null, wildcard, List.of("*"), null, NamingPolicy.CAMEL_CASE));
+
+        final SP named = new SP("SELECT   id  ,  name   FROM users c WHERE c.id = ?", ImmutableList.of(7));
+        final SP actual = (SP) project.invoke(null, named, List.of("id", "name"), null, NamingPolicy.CAMEL_CASE);
+        assertEquals("SELECT VALUE { \"id\": c.id, \"name\": c.name } FROM users c WHERE c.id = ?", actual.query());
+        assertEquals(List.of(7), actual.parameters());
+    }
+
+    @Test
+    public void pathLookupUsesDefaultsOnlyForUnmappedNames() throws Exception {
+        final Class<?> builder = Class.forName(CosmosContainerExecutor.class.getName() + "$CosmosSqlBuilder");
+        final Method mapping = builder.getDeclaredMethod("mapping", Class.class, NamingPolicy.class);
+        mapping.setAccessible(true);
+        final Object metadata = mapping.invoke(null, Shipment.class, NamingPolicy.CAMEL_CASE);
+        final Method arrayPathMap = metadata.getClass().getDeclaredMethod("arrayPathMap");
+        arrayPathMap.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        final Map<String, ColumnInfo> paths = (Map<String, ColumnInfo>) arrayPathMap.invoke(metadata);
+        final ColumnInfo fallback = new ColumnInfo("fallback", true);
+
+        assertSame(fallback, paths.getOrDefault("unknown", fallback));
+        assertEquals("id", paths.getOrDefault("id", fallback).columnName());
+        assertEquals("c.m.city", paths.getOrDefault("meta.city", fallback).columnName());
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> paths.getOrDefault("items.id", fallback)).getMessage().contains("items.id"));
+        for (final Class<?> type : new Class<?>[] { null, Map.class, String.class }) {
+            assertNull(arrayPathMap.invoke(mapping.invoke(null, type, NamingPolicy.CAMEL_CASE)));
+        }
+    }
+
+    @Test
+    public void optionalSecondRenderingRejectsABlankSelectionAndKeepsTheOriginalLimit() throws Exception {
+        final Method render = CosmosContainerExecutor.class.getDeclaredMethod("asWrittenCosmosQuery", Collection.class, Condition.class, int.class);
+        render.setAccessible(true);
+        assertNull(render.invoke(null, List.of("id", " "), null, 1));
+        final Object result = render.invoke(null, List.of("id"), Filters.eq("name", "Ada"), 3);
+        final Method text = result.getClass().getDeclaredMethod("query");
+        text.setAccessible(true);
+        assertEquals("SELECT id FROM t c WHERE name = ? LIMIT 3", text.invoke(result));
+    }
+
+    @Test
+    public void subqueryComparisonSkipsAccessorsAndCommentsButRejectsChangedStringValues() throws Exception {
+        final Method check = CosmosContainerExecutor.class.getDeclaredMethod("checkNoCosmosLiteralChangedInSubQuery", String.class, int.class, int.class,
+                String.class, int.class, int.class, ImmutableMap.class, NamingPolicy.class);
+        check.setAccessible(true);
+        final ImmutableMap<String, ColumnInfo> names = ImmutableMap.wrap(Map.of("geo", new ColumnInfo("c[\"geo.city\"]", false)));
+        final String written = "(SELECT geo[\"k\"] /* 'x' */ FROM t WHERE t.x = 'New York')";
+        final String mapped = written.replace("geo", "c[\"geo.city\"]");
+        final String changed = mapped.replace("New York", "new_york");
+        assertNull(check.invoke(null, written, 0, written.length(), mapped, 0, mapped.length(), names, NamingPolicy.SNAKE_CASE));
+
+        final InvocationTargetException thrown = assertThrows(InvocationTargetException.class,
+                () -> check.invoke(null, written, 0, written.length(), changed, 0, changed.length(), names, NamingPolicy.SNAKE_CASE));
+        final IllegalArgumentException error = assertInstanceOf(IllegalArgumentException.class, thrown.getCause());
+        assertTrue(error.getMessage().contains("the string literal 'New York': the SQL builder changed it to 'new_york'"), error::getMessage);
+    }
+
     private String capture(final Condition condition) {
         return capture(condition, Item.class);
     }
@@ -220,6 +364,13 @@ public class CosmosContainerExecutorLineCoverageTest extends MockitoTestBase {
         final Method method = CosmosContainerExecutor.class.getDeclaredMethod("prepareQuery", Class.class, Collection.class, Condition.class, int.class);
         method.setAccessible(true);
         return method;
+    }
+
+    public static class Shipment {
+        public String id;
+        @Column("m")
+        public Map<String, Object> meta;
+        public List<Item> items;
     }
 
     public static class Item {

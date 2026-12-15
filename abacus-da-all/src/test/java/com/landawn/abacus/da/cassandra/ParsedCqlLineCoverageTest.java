@@ -15,6 +15,28 @@ import com.landawn.abacus.pool.PoolableAdapter;
 class ParsedCqlLineCoverageTest extends MockitoTestBase {
 
     @Test
+    void doubledQuotesBackslashesAndApparentMarkersStayInsideTheLiteral() {
+        final String text = "'a\\b''{:fake}''c'";
+        final String cql = "UPDATE t SET v = " + text + " WHERE id = :id";
+        final ParsedCql parsed = ParsedCql.parse(cql);
+        assertEquals(cql, parsed.originalCql());
+        assertEquals("UPDATE t SET v = " + text + " WHERE id = ?", parsed.parameterizedCql());
+        assertEquals(1, parsed.parameterCount());
+        assertEquals("id", parsed.namedParameters().get(0));
+    }
+
+    @Test
+    void literalMarkerScanIgnoresDoubledAndEscapedQuotesBeforeARealEntry() throws Exception {
+        final var marker = ParsedCql.class.getDeclaredMethod("indexOfGluedLiteralEntryMarker", String.class, int.class);
+        marker.setAccessible(true);
+        for (final String literal : java.util.List.of("'a''{:fake}b'", "\"a\"\"{:fake}b\"", "'a\\'{:fake}b'")) {
+            final String token = literal + "{:real}";
+            assertEquals(token.indexOf(":real"), marker.invoke(null, token, 0));
+            assertEquals(-1, marker.invoke(null, literal, 0));
+        }
+    }
+
+    @Test
     public void aQuotedLiteralInsideBracesClosesTheQuoteScan() {
         final ParsedCql parsed = ParsedCql.parse("UPDATE t SET m = {'k': 'v'} WHERE id = 1");
 
