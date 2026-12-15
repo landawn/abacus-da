@@ -45,7 +45,9 @@ import com.mongodb.client.MongoDatabase;
  *
  * <p><strong>Important:</strong> Define a {@code String}- or {@code ObjectId}-typed "id" property (or one annotated with
  * {@code @Id}) in Java entities to map to MongoDB's "_id" field; an id property of any other type (such as {@code long}) is
- * stored as an ordinary field under its own name, and MongoDB assigns a separate "_id". The type is the one the entity class
+ * stored as an ordinary field under its own name, and MongoDB assigns a separate "_id". Writing an entity's id property as
+ * "_id" requires a setter method (records and other setter-less immutable beans store a non-null {@code id} component under
+ * its own field name on write and fall back to "_id" on read when that field is absent). The type is the one the entity class
  * gives the property, so an id declared by a generic superclass ({@code class Base<K> { @Id K id; }}) maps to "_id" for
  * {@code Entity extends Base<String>}.</p>
  *

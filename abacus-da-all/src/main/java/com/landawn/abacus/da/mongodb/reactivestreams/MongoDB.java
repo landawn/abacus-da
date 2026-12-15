@@ -90,7 +90,7 @@ import com.mongodb.reactivestreams.client.MongoDatabase;
  * MongoCollectionExecutor executor = reactiveMongoDB.collectionExecutor("users");
  * 
  * // With Project Reactor:
- * Flux<String> flux = Flux.from(executor.list(Filters.eq("status", "active")))
+ * Flux<String> flux = executor.list(Filters.eq("status", "active"))
  *     .filter(doc -> doc.getInteger("age") > 18)
  *     .map(doc -> doc.getString("name"))
  *     .doOnNext(System.out::println);
@@ -104,7 +104,7 @@ import com.mongodb.reactivestreams.client.MongoDatabase;
  *
  * // Type-safe reactive mapping:
  * MongoCollectionMapper<User> mapper = reactiveMongoDB.collectionMapper(User.class);
- * Flux<User> users = Flux.from(mapper.list(Filters.eq("department", "Engineering")))
+ * Flux<User> users = mapper.list(Filters.eq("department", "Engineering"))
  *     .take(100)  // Limit processing
  *     .buffer(10) // Process in batches
  *     .flatMap(batch -> processBatch(batch));
@@ -112,8 +112,11 @@ import com.mongodb.reactivestreams.client.MongoDatabase;
  *
  * <p><strong>Important:</strong> Define a {@code String}- or {@code ObjectId}-typed "id" property (or one
  * annotated with {@code @Id}) in Java entities to map to MongoDB's "_id" field; an id property of any
- * other type is stored as an ordinary field. The type is the one the entity class gives the property, so an id declared by a
- * generic superclass ({@code class Base<K> { @Id K id; }}) maps to "_id" for {@code Entity extends Base<String>}.</p>
+ * other type is stored as an ordinary field. Writing an entity's id property as "_id" requires a setter method
+ * (records and other setter-less immutable beans store a non-null {@code id} component under its own field name on
+ * write and fall back to "_id" on read when that field is absent). The type is the one the entity class gives the
+ * property, so an id declared by a generic superclass ({@code class Base<K> { @Id K id; }}) maps to "_id" for
+ * {@code Entity extends Base<String>}.</p>
  *
  * @see com.landawn.abacus.da.mongodb.MongoDB
  * @see MongoDBBase
@@ -285,8 +288,8 @@ public final class MongoDB extends MongoDBBase {
      * MongoCollectionExecutor executor = reactiveMongoDB.collectionExecutor("users");  // returns a new executor wrapping the "users" collection (never null)
      *
      * // Reactive operations return Reactive Streams Publishers (Flux/Mono), not abacus Stream:
-     * Flux<Document> findPublisher = Flux.from(executor.list(Filters.eq("status", "active")));    // cold Flux; query runs on subscription
-     * Mono<InsertOneResult> insertPublisher = Mono.from(executor.insertOne(newUser));             // cold Mono; insert runs on subscription
+     * Flux<Document> findPublisher = executor.list(Filters.eq("status", "active"));    // cold Flux; query runs on subscription
+     * Mono<InsertOneResult> insertPublisher = executor.insertOne(newUser);             // cold Mono; insert runs on subscription
      *
      * // Chain reactive operations:
      * executor.list(Filters.eq("priority", "high"))
@@ -372,7 +375,7 @@ public final class MongoDB extends MongoDBBase {
      * MongoCollectionMapper<User> userMapper = reactiveMongoDB.collectionMapper(User.class);  // returns a mapper bound to the "User" collection (simple class name)
      *
      * // Reactive operations return a Reactive Streams Publisher (Flux/Mono), not abacus Stream:
-     * Flux<User> userFlux = Flux.from(userMapper.list(Filters.eq("active", true)));            // cold Flux; query runs on subscription
+     * Flux<User> userFlux = userMapper.list(Filters.eq("active", true));            // cold Flux; query runs on subscription
      * userFlux
      *     .doOnNext(user -> System.out.println("Active user: " + user.getName()))
      *     .subscribe();
@@ -412,8 +415,8 @@ public final class MongoDB extends MongoDBBase {
      * MongoCollectionMapper<User> userMapper = reactiveMongoDB.collectionMapper("users", User.class);  // returns a mapper bound to the "users" collection (never null)
      *
      * // Reactive type-safe operations return Reactive Streams Publishers (Flux/Mono), not abacus Stream:
-     * Flux<User> activeUsers = Flux.from(userMapper.list(Filters.eq("status", "active")));  // cold Flux; query runs on subscription
-     * Mono<InsertOneResult> insertResult = Mono.from(userMapper.insertOne(newUser));        // cold Mono; insert runs on subscription
+     * Flux<User> activeUsers = userMapper.list(Filters.eq("status", "active"));  // cold Flux; query runs on subscription
+     * Mono<InsertOneResult> insertResult = userMapper.insertOne(newUser);        // cold Mono; insert runs on subscription
      *
      * // Process with backpressure:
      * activeUsers
@@ -473,7 +476,7 @@ public final class MongoDB extends MongoDBBase {
      * boolean same = (mapper.collectionExecutor().coll() == customCollection);                            // returns true
      *
      * // All operations use custom collection settings; results are Reactive Streams Publishers, not abacus Stream:
-     * Flux<User> users = Flux.from(mapper.list(Filters.eq("department", "Engineering")));                  // cold Flux; query runs on subscription
+     * Flux<User> users = mapper.list(Filters.eq("department", "Engineering"));                  // cold Flux; query runs on subscription
      *
      * // Edge case - null collection is rejected eagerly:
      * reactiveMongoDB.collectionMapper((MongoCollection<Document>) null, User.class);                    // throws IllegalArgumentException: 'collection' cannot be null
@@ -519,7 +522,8 @@ public final class MongoDB extends MongoDBBase {
      *         a {@code TreeSet} cannot compare, for example), if a bean {@code rowType} cannot be populated from the row, if a scalar {@code rowType} is requested for a row with multiple
      *         non-{@code _id} fields, if {@code rowType} is a {@code BsonArray} or {@code BsonDocument} subclass other than
      *         {@link org.bson.RawBsonArray} and {@link org.bson.RawBsonDocument}, or if a field value cannot be converted to {@code rowType}
-     * @throws ArrayStoreException if {@code rowType} is a reference-array type and a row value is incompatible with its component type
+     * @throws ArrayStoreException if {@code rowType} is a reference-array type and a row value converted to its component type is
+     *         still not an instance of it (a value that cannot be converted to it fails with {@link IllegalArgumentException})
      * @throws org.bson.codecs.configuration.CodecConfigurationException if {@code rowType} is {@link org.bson.BsonDocument},
      *         {@link org.bson.RawBsonDocument}, {@link org.bson.BsonArray}, {@link org.bson.RawBsonArray} or a {@link org.bson.BsonValue}
      *         class and a value has no usable codec (for example a
@@ -537,6 +541,14 @@ public final class MongoDB extends MongoDBBase {
      * {@link MongoDBBase#convertBsonValue(Object, Class)}, so binary data becomes readable {@code byte[]} or
      * {@code ByteBuffer} values, a {@link java.util.Date} requested as {@link java.time.LocalDate},
      * {@link java.time.LocalDateTime} or {@link java.time.LocalTime} is read in UTC, as the driver's codecs write those types,
+     * one requested as {@link java.time.ZonedDateTime}, {@link java.time.OffsetDateTime}, {@link java.time.OffsetTime},
+     * {@link java.util.Calendar} or {@link javax.xml.datatype.XMLGregorianCalendar} is read in UTC as well, and so is a number
+     * requested as one of these classes other than {@code OffsetTime} (the instant of its epoch milliseconds), while text is
+     * read by the library's text conversion (see {@linkplain MongoDBBase##date-time Date-Time Conversion}),
+     * a {@link org.bson.BsonRegularExpression} requested as {@link java.util.regex.Pattern} is compiled with its options as flags,
+     * stored JSON array literals for string-element array types and text stored for {@link Number} itself are parsed back,
+     * {@link org.bson.BsonDocument} / {@link org.bson.BsonArray} and Java containers/documents requested as
+     * {@link org.bson.RawBsonDocument} or {@link org.bson.RawBsonArray} are encoded into their raw forms,
      * a decoded Java value requested as a {@link org.bson.BsonValue} class is encoded into it, an embedded document requested
      * as a bean class (a record too) is read as an embedded bean document is, and a collection or array requested as an
      * object-array type has each element converted to its component type by the same rules.
@@ -557,6 +569,21 @@ public final class MongoDB extends MongoDBBase {
      */
     protected static <T> T convertBsonValue(final Object value, final Class<T> targetType) throws IllegalArgumentException, RuntimeException {
         return MongoDBBase.convertBsonValue(value, targetType);
+    }
+
+    /**
+     * Validates supported {@link com.landawn.abacus.util.Dataset} row types for reactive query overloads by delegating to
+     * {@link MongoDBBase#checkResultClass(Class)}.
+     *
+     * @param rowType the requested row type
+     * @throws IllegalArgumentException if {@code rowType} is {@code null}, or is neither a class {@code Beans.isBeanClass} accepts (an entity,
+     *         or a single-value class accepted for its getters, such as {@link org.bson.types.Binary} or {@code Holder}) nor assignable to
+     *         {@link java.util.Map}, or is a {@link java.util.TimeZone} subclass that no stored time zone id is read as (such as
+     *         {@link java.util.SimpleTimeZone}: only the id of a time zone is stored, and it is read as the zone
+     *         {@code TimeZone.getTimeZone(id)} gives; use {@code TimeZone} as the row type)
+     */
+    protected static void checkResultClass(final Class<?> rowType) throws IllegalArgumentException {
+        MongoDBBase.checkResultClass(rowType);
     }
 
 }

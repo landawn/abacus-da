@@ -212,7 +212,7 @@ public class BigQueryExecutorDottedPathReview20261102Test {
 
     @Test
     public void testDottedColumns_BuilderTarget_WriteIntoOneNestedBean() {
-        // Before this fix (and on HEAD): ClassCastException "Cannot cast BuiltPerson$Builder to BuiltPerson", from the bean's
+        // Before this fix (and in earlier versions): ClassCastException "Cannot cast BuiltPerson$Builder to BuiltPerson", from the bean's
         // getter invoked on the builder.
         final BuiltPerson person = read(BuiltPerson.class, "id", "1", "address.city", "Paris", "address.zip", 75001L);
 
@@ -244,7 +244,7 @@ public class BigQueryExecutorDottedPathReview20261102Test {
         final CopyingPerson person = read(CopyingPerson.class, "id", "1", "address.city", "Paris", "address.zip", 75001L);
 
         assertEquals("1", person.getId());
-        // HEAD: the path setter wrote "Paris" into the Address it created, not into the copy the setter stored.
+        // Before the fix: the path setter wrote "Paris" into the Address it created, not into the copy the setter stored.
         assertEquals("Paris", person.getAddress().getCity());
         assertEquals(75001L, person.getAddress().getZip());
     }
@@ -292,7 +292,7 @@ public class BigQueryExecutorDottedPathReview20261102Test {
         final CopyingGetterPerson person = read(CopyingGetterPerson.class, "address.city", "Paris", "address.zip", 75001L);
 
         // The value written while the bean is created is kept, as by the dependency's path setter. A later column reaches only
-        // the getter's copy: HEAD (and the previous fix) wrote into that detached copy and lost 75001; the copy is now set on
+        // the getter's copy: the earlier code (and the previous fix) wrote into that detached copy and lost 75001; the copy is now set on
         // the owner again after the write.
         assertEquals("Paris", person.storedAddress().getCity());
         assertEquals(75001L, person.storedAddress().getZip());
@@ -318,7 +318,7 @@ public class BigQueryExecutorDottedPathReview20261102Test {
 
     @Test
     public void testDottedColumns_CopyingAccessors_KeepEveryValue() {
-        // HEAD (and the previous fix) wrote into a detached instance and kept an empty intermediate; the written instance is now
+        // The earlier code (and the previous fix) wrote into a detached instance and kept an empty intermediate; the written instance is now
         // set again, and the setter stores a copy holding the value.
         final CopyingAccessorsPerson person = read(CopyingAccessorsPerson.class, "address.city", "Paris", "address.zip", 75001L);
 
@@ -377,7 +377,7 @@ public class BigQueryExecutorDottedPathReview20261102Test {
         }
     }
 
-    // Guard (passes on HEAD): a path through a collection is left whole to the dependency's path setter, which creates the book
+    // Guard (passes on the earlier code): a path through a collection is left whole to the dependency's path setter, which creates the book
     // and a list holding one Address that takes the value. Creating the book here first and leaving only the collection to the
     // path setter made it walk again through the copying getter, so the list went into a detached copy and the value was lost.
     @Test

@@ -84,7 +84,9 @@ public class CassandraUdtTimeRegressionTest extends TestBase {
             assertEquals(marker, mapCodec.serialize(Map.of("time", value)).getTime(0), value.getClass().getName());
             assertEquals(marker, listCodec.serialize(List.of(value)).getTime(0), value.getClass().getName());
             assertEquals(marker, beanCodec.serialize(bean).getTime(0), value.getClass().getName());
-            assertEquals(marker, mapCodec.parse(mapCodec.format(Map.of("time", value))).get("time"));
+            // A UDTCodec<Map> reads a time field as its LocalTime (as a Map<String, Object> property of the UDT holds it); before
+            // this change it kept the driver's Long nanoseconds.
+            assertEquals(LocalTime.ofNanoOfDay(marker), mapCodec.parse(mapCodec.format(Map.of("time", value))).get("time"));
         }
     }
 
@@ -316,7 +318,9 @@ public class CassandraUdtTimeRegressionTest extends TestBase {
             final var encoded = beanCodec.serialize(bean);
             assertEquals(time.toNanoOfDay(), encoded.getTime(0));
             assertEquals(time, beanCodec.deserialize(encoded).getTime());
-            assertEquals(time.toNanoOfDay(), mapCodec.deserialize(encoded).get("time"));
+            // A UDTCodec<Map> reads a time field as its LocalTime (before this change: the Long nanoseconds); a UDTCodec<List>
+            // still reads the driver's Long.
+            assertEquals(time, mapCodec.deserialize(encoded).get("time"));
             assertEquals(time.toNanoOfDay(), listCodec.deserialize(encoded).get(0));
         }
 

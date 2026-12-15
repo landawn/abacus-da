@@ -15,6 +15,8 @@ import java.util.Date;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.SimpleTimeZone;
+import java.util.TimeZone;
 
 import org.bson.BsonArray;
 import org.bson.BsonDocument;
@@ -80,7 +82,7 @@ public class MongoCollectionMapperReview20261102Test extends MockitoTestBase {
 
     /**
      * A {@code BsonDocument} or {@code RawBsonDocument} mapper is a Map row type: its {@code distinct} rows are re-projected
-     * under the field name and arrive holding BSON values. On HEAD the rows failed with {@code ClassCastException}
+     * under the field name and arrive holding BSON values. In earlier versions the rows failed with {@code ClassCastException}
      * ("Document cannot be cast to BsonValue") and {@code RawBsonDocument} could not be created at all.
      */
     @Test
@@ -141,7 +143,7 @@ public class MongoCollectionMapperReview20261102Test extends MockitoTestBase {
         final List<Class<?>> types = Arrays.asList(String.class, int.class, Integer.class, boolean.class, Date.class, byte[].class, ObjectId.class,
                 Decimal128.class, Binary.class, Code.class, Symbol.class, BsonString.class, BsonInt32.class, BsonValue.class, BsonArray.class,
                 BsonDocument.class, RawBsonDocument.class, Document.class, Map.class, Object.class, Bson.class, Object[].class, String[].class, List.class,
-                Item.class);
+                TimeZone.class, SimpleTimeZone.class, Item.class);
 
         for (final Class<?> type : types) {
             final boolean expected = !type.isAssignableFrom(Document.class) && (Boolean) executorRule.invoke(null, type);
@@ -150,6 +152,9 @@ public class MongoCollectionMapperReview20261102Test extends MockitoTestBase {
 
         assertEquals(Boolean.TRUE, mapperRule.invoke(null, Code.class));
         assertEquals(Boolean.TRUE, mapperRule.invoke(null, BsonString.class));
+        // A TimeZone is read from its stored id (a single value), although its Type is a bean.
+        assertEquals(Boolean.TRUE, mapperRule.invoke(null, TimeZone.class));
+        assertEquals(Boolean.TRUE, mapperRule.invoke(null, SimpleTimeZone.class));
         assertEquals(Boolean.FALSE, mapperRule.invoke(null, BsonDocument.class));
         assertEquals(Boolean.FALSE, mapperRule.invoke(null, BsonArray.class));
         assertEquals(Boolean.FALSE, mapperRule.invoke(null, Item.class));

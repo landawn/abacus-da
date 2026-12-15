@@ -122,7 +122,8 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
      * }</pre>
      *
      * @param query the CQL query to execute
-     * @param parameters the positional query parameters
+     * @param parameters the parameter values to bind (positional values, or a single {@code Object[]}, {@code Collection},
+     *                   {@code Map}, or JavaBean parameter bundle)
      * @return a future that completes with a Stream of {@code Object[]} rows; further result pages are fetched
      *         (blocking) while the stream is consumed, so a page-fetch or row-mapping failure is thrown by the stream's terminal
      *         operation rather than reported by the future
@@ -167,7 +168,8 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
      * @param <T> the type of objects in the returned stream
      * @param query the CQL query to execute
      * @param rowMapper a function that maps the column definitions and each row to a result object
-     * @param parameters the positional query parameters
+     * @param parameters the parameter values to bind (positional values, or a single {@code Object[]}, {@code Collection},
+     *                   {@code Map}, or JavaBean parameter bundle)
      * @return a future that completes with a Stream of mapped objects; further result pages are fetched (blocking)
      *         while the stream is consumed, so a page-fetch or row-mapping failure is thrown by the stream's terminal operation
      *         rather than reported by the future
@@ -262,7 +264,8 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
      * @param <T> the result type
      * @param targetClass the class to map the first row to (must not be {@code null})
      * @param query the CQL query to execute
-     * @param parameters the positional query parameters
+     * @param parameters the parameter values to bind (positional values, or a single {@code Object[]}, {@code Collection},
+     *                   {@code Map}, or JavaBean parameter bundle)
      * @return a future that completes with an {@code Optional} of the first mapped row, or empty
      *         if no row exists; if the first row maps to {@code null} (for example, a {@code NULL} column
      *         read into a single-value reference type), {@code get()} throws an {@code ExecutionException}
@@ -321,7 +324,8 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
      * @param <V> the value type
      * @param valueClass the class to convert the single value to (must not be {@code null})
      * @param query the CQL query to execute
-     * @param parameters the positional query parameters
+     * @param parameters the parameter values to bind (positional values, or a single {@code Object[]}, {@code Collection},
+     *                   {@code Map}, or JavaBean parameter bundle)
      * @return a future that completes with a <i>present</i> {@code Nullable} holding the converted column value (the
      *         default value of {@code valueClass}, as described above, for a {@code NULL} column) when at least one row
      *         is returned, or {@code Nullable.empty()} if no row exists
@@ -378,7 +382,8 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
      * @param <V> the value type
      * @param valueClass the class to convert the single value to (must not be {@code null})
      * @param query the CQL query to execute
-     * @param parameters the positional query parameters
+     * @param parameters the parameter values to bind (positional values, or a single {@code Object[]}, {@code Collection},
+     *                   {@code Map}, or JavaBean parameter bundle)
      * @return a future that completes with an {@code Optional} of the converted non-null value, or empty
      *         if no row exists; if a row exists but the converted value is {@code null}, {@code get()} throws
      *         an {@code ExecutionException} whose cause is a {@link NullPointerException}
@@ -442,7 +447,7 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
     }
 
     /**
-     * Asynchronously executes a CQL query with positional parameters. The driver's
+     * Asynchronously executes a parameterized CQL query (see <i>Parameter Binding</i> in {@link CassandraExecutorBase}). The driver's
      * {@link com.datastax.oss.driver.api.core.cql.AsyncResultSet AsyncResultSet} is wrapped via
      * {@link ResultSets#wrap(com.datastax.oss.driver.api.core.cql.AsyncResultSet)}.
      *
@@ -475,7 +480,8 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
      * }</pre>
      *
      * @param query the CQL query to execute
-     * @param parameters the positional query parameters
+     * @param parameters the parameter values to bind (positional values, or a single {@code Object[]}, {@code Collection},
+     *                   {@code Map}, or JavaBean parameter bundle)
      * @return a future that completes with a synchronous-style {@link ResultSet}
      * @throws IllegalArgumentException if {@code query} is {@code null}, the CQL contains malformed or mixed
      *         parameter markers, the supplied parameter count or names do not match the prepared statement, or a parameter value is

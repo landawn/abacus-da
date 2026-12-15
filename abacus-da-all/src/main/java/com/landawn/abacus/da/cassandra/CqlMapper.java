@@ -30,6 +30,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
+import javax.xml.parsers.DocumentBuilder;
+
 import org.w3c.dom.DOMException;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
@@ -67,8 +69,9 @@ import com.landawn.abacus.util.XmlUtil;
  * responsibility lies with {@link CassandraExecutor} and the underlying DataStax driver codecs,
  * which translate Java values to and from CQL types ({@code text}, {@code int}, {@code timestamp},
  * {@code uuid}, {@code list}, {@code map}, user-defined types, and so on) at bind / decode time.
- * The CQL text returned from {@link #get(String)} is opaque to this class — it is held as
- * configured and handed to the executor unchanged.</p>
+ * While {@link #add(String, String, Map)} and {@code loadFrom} parse placeholder syntax into
+ * {@link ParsedCql} (accessible via {@link #get(String)}), Cassandra types and CQL grammar are
+ * opaque to this class.</p>
  *
  * <p>Storing CQL externally in XML rather than inline in Java offers:</p>
  *
@@ -374,12 +377,20 @@ public final class CqlMapper {
         try {
             // DOM parsers may close the stream on success or failure. Shield caller-owned input; loadFile's
             // try-with-resources still closes the original stream when this class opened it.
-            final Document doc = XmlUtil.createDOMParser(true, true).parse(new FilterInputStream(is) {
-                @Override
-                public void close() {
-                    // The caller owns the underlying stream.
-                }
-            });
+            final Document doc;
+            final DocumentBuilder parser = XmlUtil.createContentParser();
+
+            try {
+                doc = parser.parse(new FilterInputStream(is) {
+                    @Override
+                    public void close() {
+                        // The caller owns the underlying stream.
+                    }
+                });
+            } finally {
+                XmlUtil.recycleContentParser(parser);
+            }
+
             final Element cqlMapperElement = requireCqlMapperRoot(doc, sourceLabel);
 
             final List<Element> cqlElementList = XmlUtil.getElementsByTagName(cqlMapperElement, CQL);
@@ -566,18 +577,24 @@ public final class CqlMapper {
      *
      * @param id the non-empty unique identifier for this CQL statement
      * @param parsedCql the pre-parsed CQL statement object (must not be null)
-     * @param attrs optional attributes map for statement metadata (may be null or empty)
+     * @param attrs optional attributes map for statement metadata (may be null or empty); an {@code id} entry is ignored
+     *         ({@code id} names the statement), as when loading XML
      * @throws IllegalArgumentException if {@code id} is null or empty, {@code parsedCql} is null,
-     *         or the id already exists
+     *         the id already exists, an attribute name is {@code null}, or an attribute other than {@code id} has a
+     *         {@code null} value (XML cannot hold either)
      * @see ParsedCql
      */
     public void add(final String id, final ParsedCql parsedCql, final Map<String, String> attrs) throws IllegalArgumentException {
         N.checkArgNotEmpty(id, cs.id);
         N.checkArgNotNull(parsedCql, cs.parsedCql);
         checkDuplicateId(id);
+        final ImmutableMap<String, String> storedAttrs = copyAttributes(id, attrs);
 
         cqlMap.put(id, parsedCql);
-        attrsMap.put(id, N.isEmpty(attrs) ? ImmutableMap.empty() : ImmutableMap.copyOf(attrs));
+
+        if (storedAttrs != null) {
+            attrsMap.put(id, storedAttrs);
+        }
     }
 
     /**
@@ -630,17 +647,65 @@ public final class CqlMapper {
      *
      * @param id the non-empty unique identifier for this CQL statement
      * @param cql the CQL statement string to be parsed and stored
-     * @param attrs optional attributes map for statement metadata (can be null)
+     * @param attrs optional attributes map for statement metadata (can be null); an {@code id} entry is ignored
+     *         ({@code id} names the statement), as when loading XML
      * @throws IllegalArgumentException if {@code id} is null or empty, {@code cql} is null, the ID already exists,
-     *         or the CQL is invalid (see {@link ParsedCql#parse(String)})
+     *         an attribute name is {@code null}, an attribute other than {@code id} has a {@code null} value (XML cannot
+     *         hold either), or the CQL is invalid (see {@link ParsedCql#parse(String)})
      */
     public void add(final String id, final String cql, final Map<String, String> attrs) throws IllegalArgumentException {
         N.checkArgNotEmpty(id, cs.id);
         N.checkArgNotNull(cql, cs.cql);
         checkDuplicateId(id);
+        final ImmutableMap<String, String> storedAttrs = copyAttributes(id, attrs);
 
         cqlMap.put(id, ParsedCql.parse(cql));
-        attrsMap.put(id, N.isEmpty(attrs) ? ImmutableMap.empty() : ImmutableMap.copyOf(attrs));
+
+        if (storedAttrs != null) {
+            attrsMap.put(id, storedAttrs);
+        }
+    }
+
+    /**
+     * Returns the attributes to store for {@code id}: an immutable copy of {@code attrs} without an {@code id} entry, or
+     * {@code null} if nothing remains.
+     *
+     * <p>WHY: {@link #saveTo(OutputStream)} never writes a stray {@code id} attribute and XML cannot hold a {@code null}
+     * value (it was written as {@code ""}), so such entries made a saved and reloaded mapper differ from the original.
+     * {@code id} is dropped as the XML loader drops it; a {@code null} value is rejected.</p>
+     *
+     * <p>WHY: a {@code null} attribute name (a {@code HashMap}/{@code LinkedHashMap} may hold a {@code null} key) cannot be
+     * written as XML either; it used to be stored and failed only later, at {@link #saveTo(OutputStream)}, with a
+     * {@code DOMException}. It is rejected here, when the statement is added.</p>
+     *
+     * @throws IllegalArgumentException if an attribute name is {@code null}, or an attribute other than {@code id} has a
+     *         {@code null} value
+     */
+    private static ImmutableMap<String, String> copyAttributes(final String id, final Map<String, String> attrs) throws IllegalArgumentException {
+        if (N.isEmpty(attrs)) {
+            return null;
+        }
+
+        boolean hasIdAttribute = false;
+
+        for (final Map.Entry<String, String> attr : attrs.entrySet()) {
+            if (attr.getKey() == null) {
+                throw new IllegalArgumentException("An attribute name for '" + id + "' is null; XML attribute names cannot be null");
+            } else if (ID.equals(attr.getKey())) {
+                hasIdAttribute = true;
+            } else if (attr.getValue() == null) {
+                throw new IllegalArgumentException("Attribute '" + attr.getKey() + "' for '" + id + "' has a null value; XML attributes cannot be null");
+            }
+        }
+
+        if (!hasIdAttribute) {
+            return ImmutableMap.copyOf(attrs);
+        }
+
+        final Map<String, String> copy = new LinkedHashMap<>(attrs);
+        copy.remove(ID);
+
+        return copy.isEmpty() ? null : ImmutableMap.copyOf(copy);
     }
 
     /**
@@ -685,7 +750,9 @@ public final class CqlMapper {
      *         or {@code null} if the id is not present in this mapper
      */
     public ImmutableMap<String, String> getAttributes(final String id) {
-        return attrsMap.get(id);
+        final ImmutableMap<String, String> attrs = attrsMap.get(id);
+
+        return attrs != null ? attrs : (cqlMap.containsKey(id) ? ImmutableMap.empty() : null);
     }
 
     /**
@@ -769,15 +836,13 @@ public final class CqlMapper {
      *
      * <p>Text is escaped as XML requires; the serializer may also write a line feed inside a CQL body as the platform
      * line separator and a carriage return as a character reference. Loading the output reads every statement back
-     * with the same original CQL. XML cannot hold a {@code null} attribute value: an attribute added with a
-     * {@code null} value is written as an empty value and reads back as {@code ""}.</p>
+     * with the same original CQL. XML cannot hold a {@code null} attribute value, so {@code add(...)} rejects one.</p>
      *
      * <p>If the parent directory of {@code file} does not yet exist, this method attempts to
      * create it.</p>
      *
-     * <p>The registered identifier (the map key) is always written as the {@code id} attribute and is
-     * protected from being overridden: any stray {@code id} entry in a statement's attributes map is
-     * ignored when emitting attributes.</p>
+     * <p>The registered identifier (the map key) is always written as the {@code id} attribute; {@code add(...)} drops
+     * an {@code id} entry from the attributes it is given, as the XML loader does.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -803,7 +868,8 @@ public final class CqlMapper {
      * @throws RuntimeException if the XML parser cannot be created, or the DOM document cannot be transformed into XML
      *         (for example, an attribute name with an undeclared namespace prefix); the document is serialized in memory
      *         before the file is opened, so an existing file is left unchanged
-     * @throws DOMException if a stored attribute name is not a valid XML name; like the XML-character check, this is
+     * @throws DOMException if a stored attribute name is not a valid XML name ({@code add(...)} rejects a {@code null} name);
+     *         like the XML-character check, this is
      *         detected before the file is opened, so an existing file is left unchanged
      * @see #saveTo(OutputStream)
      * @see #loadFrom(String)
@@ -814,7 +880,7 @@ public final class CqlMapper {
         // invalid XML character, an invalid attribute name (DOMException), a missing XML runtime or a serializer
         // failure (for example an attribute "p:t" whose namespace prefix was declared on the root element of the file
         // it was loaded from) would otherwise fail only after opening the file, leaving the previous file destroyed.
-        final ByteArrayOutputStream xml = new ByteArrayOutputStream();
+        final ByteArrayOutputStream xml = new ByteArrayOutputStream(Math.max(256, cqlMap.size() * 128));
         write(toDocument(), xml);
 
         final File parentFile = file.getParentFile();
@@ -838,9 +904,8 @@ public final class CqlMapper {
      * flushed but <i>not</i> closed by this method; the caller retains ownership and is responsible for
      * closing it.</p>
      *
-     * <p>The registered identifier (the map key) is always written as the {@code id} attribute and is
-     * protected from being overridden: any stray {@code id} entry in a statement's attributes map is
-     * ignored when emitting attributes.</p>
+     * <p>The registered identifier (the map key) is always written as the {@code id} attribute; {@code add(...)} drops
+     * an {@code id} entry from the attributes it is given, as the XML loader does.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -857,7 +922,7 @@ public final class CqlMapper {
      *         allowed in XML 1.0 (such as most control characters below U+0020) or an unpaired surrogate; this is
      *         checked before anything is written
      * @throws RuntimeException if the XML parser cannot be created, or the DOM document cannot be transformed into XML
-     * @throws DOMException if a stored attribute name is not a valid XML name
+     * @throws DOMException if a stored attribute name is not a valid XML name ({@code add(...)} rejects a {@code null} name)
      * @throws UncheckedIOException if writing to or flushing the stream fails; its cause is the stream's
      *         {@code IOException}
      * @see #saveTo(File)
@@ -876,12 +941,20 @@ public final class CqlMapper {
      * @throws IllegalStateException if a stored id, CQL statement or attribute value contains a character that is not
      *         allowed in XML 1.0
      * @throws RuntimeException if the XML parser cannot be created
-     * @throws DOMException if a stored attribute name is not a valid XML name
+     * @throws DOMException if a stored attribute name is {@code null} or not a valid XML name
      */
     private Document toDocument() throws IllegalStateException, RuntimeException, DOMException {
         checkXmlContent();
 
-        final Document doc = XmlUtil.createDOMParser(true, true).newDocument();
+        final Document doc;
+        final DocumentBuilder parser = XmlUtil.createContentParser();
+
+        try {
+            doc = parser.newDocument();
+        } finally {
+            XmlUtil.recycleContentParser(parser);
+        }
+
         final Element cqlMapperNode = doc.createElement(CqlMapper.CQL_MAPPER);
 
         for (final Map.Entry<String, ParsedCql> cqlEntry : cqlMap.entrySet()) { //NOSONAR
@@ -894,12 +967,23 @@ public final class CqlMapper {
 
             if (!N.isEmpty(attrs)) {
                 for (final Map.Entry<String, String> attrEntry : attrs.entrySet()) {
-                    // Skip any stray "id" attribute so it cannot overwrite the canonical id set below.
-                    if (ID.equals(attrEntry.getKey())) {
+                    final String attrName = attrEntry.getKey();
+
+                    // Defensive (add(...) already drops an "id" entry): never let one overwrite the canonical id set below.
+                    if (ID.equals(attrName)) {
                         continue;
                     }
 
-                    cqlNode.setAttribute(attrEntry.getKey(), attrEntry.getValue());
+                    // Defensive (add(...) already rejects a null attribute name, so only a corrupted attrsMap reaches here).
+                    // WHY: the DOM's reaction to setAttribute(null, ...) depends on what the element already holds: on an
+                    // element without attributes it is a DOMException, but after a real attribute the JDK's DOM compares
+                    // names and throws a bare NullPointerException. Reject it up front so saveTo(...) fails the same way,
+                    // naming the statement.
+                    if (attrName == null) {
+                        throw new DOMException(DOMException.INVALID_CHARACTER_ERR, "Attribute name cannot be null for '" + id + "'");
+                    }
+
+                    cqlNode.setAttribute(attrName, attrEntry.getValue());
                 }
             }
 

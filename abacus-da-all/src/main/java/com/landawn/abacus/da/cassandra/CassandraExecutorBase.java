@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -30,6 +31,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.da.cs;
@@ -110,6 +112,14 @@ import com.landawn.abacus.util.stream.Stream;
  *     explicitly renders the columns of its class under that class's table name (for a property of class
  *     {@code Addr}, {@code addr.street}), not a column of this table. Annotate a bean property that maps to a
  *     UDT (through a {@code UDTCodec}) or to a column of a registered type codec with {@code @Column}.</li>
+ * <li><strong>{@code @Entity} Map subclasses:</strong> an {@code @Entity}-annotated {@link Map} subclass is treated as a
+ *     Map, not a bean: its entries are its columns. {@code insert}/{@code update} write its entries (an entry key is a
+ *     property name, mapped to a column through the naming policy), and a query that selects all properties for it
+ *     renders {@code SELECT *}. Its getters are not columns, except that a key accessor (for example {@code getId()})
+ *     still identifies the primary key. Reading rows into such a class does not map names back: each row's entries are
+ *     keyed by the column names the server returns (under {@code SNAKE_CASE}, {@code first_name}, not the entry key
+ *     {@code firstName} that was written), and {@code @Column} on the class's fields is not applied, so a getter that reads
+ *     an entry under its property name, such as a key accessor of a renamed column, may return {@code null} after a read.</li>
  * </ul>
  *
  * <h2>Generic Type Parameters</h2>
@@ -129,7 +139,10 @@ import com.landawn.abacus.util.stream.Stream;
  * <h2>Parameter Binding</h2>
  * <ul>
  * <li><strong>Positional parameters:</strong> {@code SELECT * FROM users WHERE id = ?}</li>
- * <li><strong>Named parameters:</strong> {@code SELECT * FROM users WHERE id = :userId}</li>
+ * <li><strong>Named parameters:</strong> {@code SELECT * FROM users WHERE id = :userId} (or {@code #{userId}}); values
+ *     passed as separate arguments bind to the markers in their order, as positional ones do.</li>
+ * <li><strong>Mapped queries:</strong> a query string that is the ID of a query in the executor's {@link CqlMapper} runs
+ *     that query.</li>
  * <li><strong>Entity binding:</strong> a single bean argument supplies values for named placeholders
  *     by property name.</li>
  * <li><strong>Map binding:</strong> a single {@code Map<String, Object>} supplies values for named
@@ -143,7 +156,9 @@ import com.landawn.abacus.util.stream.Stream;
  * property written by {@code insert}/{@code update}) that its column's codec does not accept to the column's type, and reject
  * with {@link IllegalArgumentException} a conversion that would change the value instead of binding it: a number with a
  * fractional part for an integer column (for example {@code 1.5} for an {@code int} column), a finite number beyond the range
- * of a {@code float} or {@code double} column, and text that is not valid base64 for a {@code blob} column. A number out of an
+ * of a {@code float} or {@code double} column, a number for a {@code timestamp} column that is not a whole number of epoch
+ * milliseconds within the {@code long} range (for example {@code 1.5}, {@code NaN} or {@code 1e30}), and text that is not valid
+ * base64 for a {@code blob} column. A number out of an
  * integer column's range, or a {@code NaN} or infinite value for it or for a {@code decimal} column, fails with
  * {@link ArithmeticException}. A JDK or abacus value for a {@code blob} column other than a {@code ByteBuffer}, a {@code byte[]}
  * or base64 text (a {@code Boolean} or a number, for example) is not converted: it is bound unchanged, and the driver rejects it
@@ -264,47 +279,83 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
     protected static final int POOLABLE_LENGTH = 1024;
 
     /**
+     * Returns the simple name of the class of {@code value} for an error message, or, for a value of a JDK collection class
+     * that is not public ({@code List.of(1, 2)}, {@code Collections.unmodifiableMap(...)}), the name of the public interface it
+     * implements: {@code List}, {@code Set}, {@code Map} or {@code Collection}.
+     *
+     * <p><b>WHY:</b> the bind and UDT-field messages named such a value by its internal class ("Cannot bind List12 value [1, 2]
+     * to ..."), which does not tell what was given.</p>
+     *
+     * @param value the value, not {@code null}
+     * @return the class name to show for {@code value}
+     */
+    protected static String valueClassName(final Object value) {
+        final Class<?> cls = value.getClass();
+
+        if (!java.lang.reflect.Modifier.isPublic(cls.getModifiers()) && cls.getName().startsWith("java.")) {
+            if (value instanceof List) {
+                return "List";
+            } else if (value instanceof Set) {
+                return "Set";
+            } else if (value instanceof Map) {
+                return "Map";
+            } else if (value instanceof Collection) {
+                return "Collection";
+            }
+        }
+
+        return ClassUtil.getSimpleClassName(cls);
+    }
+
+    /**
      * Adapts a single-value {@code Nullable<Boolean>} result to {@link OptionalBoolean}, unboxing a
      * present value (a present {@code null} unboxes to {@code false}) and mapping an absent one to
-     * {@link OptionalBoolean#empty()}. Used by the {@code queryForBoolean} family.
+     * {@link OptionalBoolean#empty()}. Used by the async {@code queryForBoolean} methods in {@link AsyncCassandraExecutorBase}.
      */
     protected static final Throwables.Function<Nullable<Boolean>, OptionalBoolean, RuntimeException> boolean_mapper = t -> t
             .mapToBoolean(ToBooleanFunction.UNBOX);
 
-    /** {@link #boolean_mapper} counterpart for {@code char}; used by the {@code queryForChar} family. */
+    /** {@link #boolean_mapper} counterpart for {@code char}; used by {@link AsyncCassandraExecutorBase}'s {@code queryForChar} methods. */
     protected static final Throwables.Function<Nullable<Character>, OptionalChar, RuntimeException> char_mapper = t -> t.mapToChar(ToCharFunction.UNBOX);
 
-    /** {@link #boolean_mapper} counterpart for {@code byte}; used by the {@code queryForByte} family. */
+    /** {@link #boolean_mapper} counterpart for {@code byte}; used by {@link AsyncCassandraExecutorBase}'s {@code queryForByte} methods. */
     protected static final Throwables.Function<Nullable<Byte>, OptionalByte, RuntimeException> byte_mapper = t -> t.mapToByte(ToByteFunction.UNBOX);
 
-    /** {@link #boolean_mapper} counterpart for {@code short}; used by the {@code queryForShort} family. */
+    /** {@link #boolean_mapper} counterpart for {@code short}; used by {@link AsyncCassandraExecutorBase}'s {@code queryForShort} methods. */
     protected static final Throwables.Function<Nullable<Short>, OptionalShort, RuntimeException> short_mapper = t -> t.mapToShort(ToShortFunction.UNBOX);
 
-    /** {@link #boolean_mapper} counterpart for {@code int}; used by the {@code queryForInt} family. */
+    /** {@link #boolean_mapper} counterpart for {@code int}; used by {@link AsyncCassandraExecutorBase}'s {@code queryForInt} methods. */
     protected static final Throwables.Function<Nullable<Integer>, OptionalInt, RuntimeException> int_mapper = t -> t.mapToInt(ToIntFunction.UNBOX);
 
-    /** {@link #boolean_mapper} counterpart for {@code long}; used by the {@code queryForLong} family. */
+    /** {@link #boolean_mapper} counterpart for {@code long}; used by {@link AsyncCassandraExecutorBase}'s {@code queryForLong} methods. */
     protected static final Throwables.Function<Nullable<Long>, OptionalLong, RuntimeException> long_mapper = t -> t.mapToLong(ToLongFunction.UNBOX);
 
     /**
      * Maps a single-value {@code Nullable<Long>} result to a plain {@code Long}, substituting
-     * {@code 0} when the value is absent or {@code null}. Used by the {@code count(...)} family, where
+     * {@code 0} when the value is absent or {@code null}. Used by {@link AsyncCassandraExecutorBase}'s {@code count(...)} methods, where
      * "no row" and "zero rows counted" are the same answer — unlike {@link #long_mapper}, which
      * preserves absence.
      */
     protected static final Throwables.Function<Nullable<Long>, Long, RuntimeException> long_secondMapper = t -> t.mapToLong(ToLongFunction.UNBOX).orElse(0);
 
-    /** {@link #boolean_mapper} counterpart for {@code float}; used by the {@code queryForFloat} family. */
+    /** {@link #boolean_mapper} counterpart for {@code float}; used by {@link AsyncCassandraExecutorBase}'s {@code queryForFloat} methods. */
     protected static final Throwables.Function<Nullable<Float>, OptionalFloat, RuntimeException> float_mapper = t -> t.mapToFloat(ToFloatFunction.UNBOX);
 
-    /** {@link #boolean_mapper} counterpart for {@code double}; used by the {@code queryForDouble} family. */
+    /** {@link #boolean_mapper} counterpart for {@code double}; used by {@link AsyncCassandraExecutorBase}'s {@code queryForDouble} methods. */
     protected static final Throwables.Function<Nullable<Double>, OptionalDouble, RuntimeException> double_mapper = t -> t.mapToDouble(ToDoubleFunction.UNBOX);
 
     /**
      * Reports whether a driver result set yielded at least one row, by advancing its iterator once.
-     * Used by the {@code exists(...)} family.
+     * Used by {@link AsyncCassandraExecutorBase}'s {@code exists(...)} methods.
      */
     protected static final Throwables.Function<Iterable<?>, Boolean, RuntimeException> exists_mapper = resultSet -> resultSet.iterator().hasNext();
+
+    /**
+     * Marks a synchronous statement-preparation scope entered from an {@link SP} built by {@link CqlBuilder}, whose
+     * {@code cp.parameters()} list already corresponds 1-to-1 to the generated bind markers and must not undergo
+     * single-argument container/bean unpacking in {@code prepareStatement(String, Object...)}.
+     */
+    private static final ThreadLocal<Boolean> POSITIONAL_SP_PARAMETERS = new ThreadLocal<>();
 
     /**
      * Process-wide cache of entity class to its primary-key property names, held both as an ordered
@@ -313,6 +364,28 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * a {@link ConcurrentHashMap}, so it is safe for concurrent access.
      */
     protected static final Map<Class<?>, Tuple2<ImmutableList<String>, ImmutableSet<String>>> entityKeyNamesMap = new ConcurrentHashMap<>();
+
+    /**
+     * Cache of {@link #canonicalKeyPropNames(Class)} per entity class, each entry tagged with the {@link #entityKeyNamesMap}
+     * entry it was derived from: an entry whose source is no longer the class's current {@code entityKeyNamesMap} entry (after
+     * {@code registerKeys(...)}, or an entry removed and resolved again) is recomputed, so the two caches never disagree.
+     */
+    private static final Map<Class<?>, CanonicalKeyNames> canonicalKeyNamesPool = new ConcurrentHashMap<>();
+
+    /** The canonical key names of a class, as a list and a set, and the key-name entry they were derived from. */
+    private record CanonicalKeyNames(Tuple2<ImmutableList<String>, ImmutableSet<String>> source, ImmutableList<String> list, ImmutableSet<String> set) {
+    }
+
+    /**
+     * Process-wide cache of entity class to the place of each of its properties in its {@code BeanInfo.propInfoList} (see
+     * {@code propPlaces}), tagged with the {@code BeanInfo} it was built from: an entry of another {@code BeanInfo} instance is
+     * rebuilt. The map is never modified after it is published.
+     */
+    private static final Map<Class<?>, PropPlaces> propPlacesPool = new ConcurrentHashMap<>();
+
+    /** The places of a class's properties, and the bean info they were derived from. */
+    private record PropPlaces(BeanInfo source, Map<PropInfo, Integer> places) {
+    }
 
     /** Process-wide cache of bean class to the property name of each of its getters (see {@code ownPropNameOf}). */
     private static final Map<Class<?>, Map<Method, String>> getterPropNamesPool = new ConcurrentHashMap<>();
@@ -360,6 +433,81 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
     }
 
     /**
+     * Returns whether the current thread is inside a {@link #withPositionalSpParameters(Supplier)} scope, i.e. preparing a
+     * statement from a {@link CqlBuilder}-generated {@link SP} whose parameter list matches the bind markers 1-to-1.
+     *
+     * <p>{@code prepareStatement(String, Object...)} consults this flag: when it is set, a single parameter that is a
+     * {@code Map}, {@code Collection}, array or bean is bound as the value of the one marker (for example a {@code list<text>}
+     * column value) instead of being unpacked as a container of named or positional parameters. It is {@code false} while
+     * a {@link #withoutPositionalSpParameters(Supplier)} action (row mapping) runs inside such a scope.</p>
+     *
+     * @return {@code true} if the calling thread is preparing the parameters of a builder-generated {@code SP}
+     */
+    protected static boolean isPositionalSpParameters() {
+        return Boolean.TRUE.equals(POSITIONAL_SP_PARAMETERS.get());
+    }
+
+    /**
+     * Runs {@code action} with {@link #isPositionalSpParameters()} set on the calling thread, restoring the previous state
+     * afterwards, whether {@code action} returns or throws: a nested scope leaves the flag set for the rest of the outer one,
+     * and the outermost scope removes the thread-local value, so neither a failed statement nor a pooled thread leaks the flag
+     * into a later caller-supplied query.
+     *
+     * <p>Only the synchronous part of {@code action} runs in the scope: the asynchronous executors prepare and bind before
+     * submitting the statement, so the flag covers their binding as well, while their result mapping runs later, inside
+     * {@code get()} on the returned future, outside the scope. The synchronous row mapping that this class runs itself
+     * ({@code list(Class, String, Object...)}, {@code query(Class, String, Object...)}) leaves the scope through
+     * {@link #withoutPositionalSpParameters(Supplier)}; a stream maps its rows lazily, after the scope has ended.</p>
+     *
+     * @param <R> the result type
+     * @param action the statement preparation and execution to run; must not be {@code null}
+     * @return the result of {@code action}
+     */
+    static <R> R withPositionalSpParameters(final Supplier<R> action) {
+        final Boolean previous = POSITIONAL_SP_PARAMETERS.get();
+        POSITIONAL_SP_PARAMETERS.set(Boolean.TRUE);
+
+        try {
+            return action.get();
+        } finally {
+            if (Boolean.TRUE.equals(previous)) {
+                POSITIONAL_SP_PARAMETERS.set(Boolean.TRUE);
+            } else {
+                POSITIONAL_SP_PARAMETERS.remove();
+            }
+        }
+    }
+
+    /**
+     * Runs {@code action} with {@link #isPositionalSpParameters()} cleared on the calling thread, restoring the previous state
+     * afterwards, whether {@code action} returns or throws. Outside a {@link #withPositionalSpParameters(Supplier)} scope it just
+     * runs {@code action}.
+     *
+     * <p>WHY: the positional-{@code SP} scope is meant for preparing and binding the builder-generated statement only. Mapping
+     * its result rows runs user code (bean setters, {@code Type} converters, codecs), and a call such code makes to this
+     * executor with a single {@code Map}, {@code Collection}, array or bean parameter must unpack that parameter as usual,
+     * not bind it as one value because the outer statement happened to come from an {@code SP}. Row mapping that runs inside
+     * the scope (for example in a subclass's {@code findFirst(Class, String, Object...)}) is wrapped in this method.</p>
+     *
+     * @param <R> the result type
+     * @param action the work to run outside the positional-{@code SP} scope, typically row mapping; must not be {@code null}
+     * @return the result of {@code action}
+     */
+    protected static <R> R withoutPositionalSpParameters(final Supplier<R> action) {
+        if (!Boolean.TRUE.equals(POSITIONAL_SP_PARAMETERS.get())) {
+            return action.get();
+        }
+
+        POSITIONAL_SP_PARAMETERS.remove();
+
+        try {
+            return action.get();
+        } finally {
+            POSITIONAL_SP_PARAMETERS.set(Boolean.TRUE);
+        }
+    }
+
+    /**
      * Registers primary key field names for the specified entity class.
      *
      * <p>This method allows manual registration of key fields for entity classes that do not
@@ -400,7 +548,13 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      *         field-only property (for example {@code isActive}) is that property even when a getter-backed one answers it only
      *         through a get/set/is/has-prefixed spelling (a getter {@code getActive()}), or, for a name naming it exactly (such as
      *         {@code ID}), only by ignoring case; a getter-backed property is not resolved through an {@code @JsonXmlField} name or
-     *         alias
+     *         alias. The key name stored (and returned by {@code getKeyNames}) is the resolved property's own name, the name the
+     *         entity's bean properties (and so the column lists of its statements) know it by, not necessarily the spelling
+     *         passed in: {@code "URL"} for {@code getURL()} over a field {@code URL}, whether {@code "URL"} or {@code "url"} is
+     *         passed, and {@code "userID"} for {@code getUserId()} over a field {@code userID}, whether {@code "userID"} or
+     *         {@code "userId"} is passed (unless the bean also has a field-only property {@code userId}, which {@code "userId"}
+     *         then names). Every statement built from the registered keys therefore names a key column as it names that
+     *         property's column everywhere else (its {@code @Column} name, or the naming policy applied to the property name)
      * @throws IllegalArgumentException if {@code entityClass} is {@code null}, or {@code keyNames} is null or empty,
      *         contains a {@code null} name, or contains a name that cannot be resolved to a readable property of
      *         {@code entityClass} (including when {@code entityClass} is not a bean class)
@@ -423,7 +577,20 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
                 // took the key name "isActive" of a field-only property isActive (and "children" took "hasChildren"). A field-only
                 // property that the BeanInfo resolves the name to is preferred over a getter found only through such an alias.
                 final PropInfo fieldOnlyPropInfo = fieldOnlyPropInfoShadowedByGetterAlias(entityClass, keyName, getter);
-                keyNameSet.add(fieldOnlyPropInfo != null ? fieldOnlyPropInfo.name : Beans.getPropNameByMethod(getter));
+
+                if (fieldOnlyPropInfo != null) {
+                    keyNameSet.add(fieldOnlyPropInfo.name);
+                } else {
+                    // WHY: the name derived from the getter method (Beans.getPropNameByMethod) was stored here, which is not the
+                    // property's name when the backing field is spelled differently from the method: "userId" for getUserId()
+                    // over a field userID (and "url" for getURL() over a field Url), whose property is userID. Every condition
+                    // built from the key names then named the column by that other spelling, so a property with
+                    // @Column("uid") was selected and inserted as uid but looked up by "WHERE user_id = ..." (and exists()
+                    // selected a column user_id), a column the table does not have, or another property's. The property's own
+                    // name is what the column lists resolve, so it is the key name.
+                    keyNameSet.add(ownPropNameOf(entityClass, getter));
+                }
+
                 continue;
             }
 
@@ -457,8 +624,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * has a field-only property {@code isActive} (and {@code children} answers {@code haschildren}, the lower-cased column of a
      * field-only {@code hasChildren}). The bean's {@code BeanInfo.getPropInfo} ranks every property by how closely it matches
      * and so resolves such a name to the field-only property. When the getter's own property name (the name
-     * {@code Beans.getPropGetters(beanClass)} holds it under, which for {@code getURL()} of a {@code private Integer URL} is
-     * {@code URL}, not the {@code url} derived from the method name) is not exactly {@code name} and the BeanInfo resolves
+     * {@code Beans.getPropGetters(beanClass)} holds it under, which for {@code getUserId()} of a {@code private Integer userID}
+     * is {@code userID}, not the {@code userId} derived from the method name) is not exactly {@code name} and the BeanInfo resolves
      * {@code name} to a property without its own getter (see {@link #withoutOwnGetter(Class, PropInfo)}), that property is
      * returned; a getter whose property {@code name} names exactly, or a name the BeanInfo resolves to a getter-backed property,
      * keeps the getter.</p>
@@ -479,10 +646,12 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
             return null;
         }
 
-        // WHY: the name derived from the method (Beans.getPropNameByMethod) is not the getter's property name for an acronym getter:
-        // getURL() of a private Integer URL derives "url", so beside a field-only public String url the name "url" counted as the
-        // getter's own and the column/marker url was typed and bound by getURL(), while toEntity writes the field-only url (the
-        // exact-name field-only property this method is meant to prefer). Compare against the getter's own property name.
+        // WHY: the name derived from the method (Beans.getPropNameByMethod) is not the getter's property name when the backing
+        // field is spelled differently from the method: getUserId() of a private Integer userID derives "userId" (and, with
+        // abacus-common before 8.3.5, getURL() of a private Integer URL derived "url"), so beside a field-only public String
+        // userId the name "userId" counted as the getter's own and the column/marker userId was typed and bound by getUserId(),
+        // while toEntity writes the field-only userId (the exact-name field-only property this method is meant to prefer).
+        // Compare against the getter's own property name.
         final String getterPropName = ownPropNameOf(beanClass, getter);
 
         if (getterPropName.equals(name)) {
@@ -543,16 +712,18 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * field-only {@code isActive} beside a getter-backed {@code active} gets {@code getActive()} as its {@code getMethod} (and
      * {@code setActive} as its {@code setMethod}) while {@code PropInfo.getPropValue}/{@code setPropValue} still read and write the
      * {@code isActive} field; such a property counts as field-only here. Comparing the {@code getMethod}'s derived name instead
-     * would misjudge a getter-backed property named after a field that differs from it only by case ({@code private String URL}
-     * with {@code getURL()} is the property {@code URL}, while the getter's derived name is {@code url}).</p>
+     * would misjudge a getter-backed property named after a field that is spelled differently from its getter
+     * ({@code private String userID} with {@code getUserId()} is the property {@code userID}, while the getter's derived name is
+     * {@code userId}).</p>
      *
      * @param beanClass the bean class {@code propInfo} belongs to
      * @param propInfo the property, may be {@code null}
      * @return {@code propInfo} when it has no getter of its own, otherwise {@code null}
      */
     protected static PropInfo withoutOwnGetter(final Class<?> beanClass, final PropInfo propInfo) {
-        // WHY: the derived-name comparison (getPropNameByMethod(getMethod).equals(name)) took URL/getURL(), ID/getID() and
-        // Name/getName() for field-only, so an @JsonXmlField name/alias of such a property bound its raw field past the getter.
+        // WHY: the derived-name comparison (getPropNameByMethod(getMethod).equals(name)) took every property whose getter derives
+        // another spelling for field-only (userID/getUserId(), and with abacus-common before 8.3.5 also URL/getURL(), ID/getID()
+        // and Name/getName()), so an @JsonXmlField name/alias of such a property bound its raw field past the getter.
         return propInfo != null && (propInfo.getMethod == null || Beans.getPropGetters(beanClass).get(propInfo.name) == null) ? propInfo : null;
     }
 
@@ -575,6 +746,16 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * @throws IllegalArgumentException if {@code entityClass} is {@code null} or is not a bean class
      */
     protected static ImmutableList<String> getKeyNames(final Class<?> entityClass) throws IllegalArgumentException {
+        return keyNamesEntry(entityClass)._1;
+    }
+
+    /**
+     * Returns the {@link #entityKeyNamesMap} entry of {@code entityClass}, resolving and caching its {@code @Id} properties
+     * on first use.
+     *
+     * @throws IllegalArgumentException if {@code entityClass} is {@code null} or is not a bean class
+     */
+    private static Tuple2<ImmutableList<String>, ImmutableSet<String>> keyNamesEntry(final Class<?> entityClass) throws IllegalArgumentException {
         N.checkArgNotNull(entityClass, cs.entityClass);
 
         Tuple2<ImmutableList<String>, ImmutableSet<String>> tp = entityKeyNamesMap.get(entityClass);
@@ -588,7 +769,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
             }
         }
 
-        return tp._1;
+        return tp;
     }
 
     /**
@@ -605,20 +786,94 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * @see #getKeyNames(Class)
      */
     protected static Set<String> getKeyNameSet(final Class<?> entityClass) throws IllegalArgumentException {
-        N.checkArgNotNull(entityClass, cs.entityClass);
+        return keyNamesEntry(entityClass)._2;
+    }
 
-        Tuple2<ImmutableList<String>, ImmutableSet<String>> tp = entityKeyNamesMap.get(entityClass);
+    /**
+     * Returns the primary-key property names of {@code entityClass} as {@link #getKeyNames(Class)} does, plus, for each key
+     * name that the bean's {@code BeanInfo} resolves to a property of a different spelling (a key name {@code "userId"} for
+     * the property {@code userID} of a getter {@code getUserId()} over a field {@code userID}), that property name, so
+     * SET/column-DELETE exclusion and primary-key checks match both spellings. {@link #registerKeys(Class, Collection)} and the
+     * {@code @Id} lookup store property names, so only an entry put into {@link #entityKeyNamesMap} directly can hold such a key
+     * name; without one this is {@code getKeyNames(entityClass)} itself.
+     *
+     * <p>The result is cached per class next to its {@link #entityKeyNamesMap} entry and recomputed when that entry changes
+     * (see {@link #registerKeys(Class, Collection)}).</p>
+     *
+     * @param entityClass the entity class
+     * @return an immutable list of the key names followed by any additional canonical property names (empty if the class has
+     *         no key)
+     * @throws IllegalArgumentException if {@code entityClass} is {@code null} or is not a bean class
+     */
+    static List<String> canonicalKeyPropNames(final Class<?> entityClass) throws IllegalArgumentException {
+        return canonicalKeyNames(entityClass).list();
+    }
 
-        if (tp == null) {
-            final List<String> idPropNames = QueryUtil.idPropNames(entityClass);
-            tp = Tuple.of(ImmutableList.copyOf(idPropNames), ImmutableSet.copyOf(idPropNames));
-            final Tuple2<ImmutableList<String>, ImmutableSet<String>> existing = entityKeyNamesMap.putIfAbsent(entityClass, tp);
-            if (existing != null) {
-                tp = existing;
+    /**
+     * Returns the names of {@link #canonicalKeyPropNames(Class)} as an immutable set (the {@link #getKeyNameSet(Class)} set
+     * itself when no key name has another canonical spelling).
+     *
+     * @param entityClass the entity class
+     * @return the canonical key names as a set
+     * @throws IllegalArgumentException if {@code entityClass} is {@code null} or is not a bean class
+     */
+    static Set<String> canonicalKeyPropNameSet(final Class<?> entityClass) throws IllegalArgumentException {
+        return canonicalKeyNames(entityClass).set();
+    }
+
+    private static CanonicalKeyNames canonicalKeyNames(final Class<?> entityClass) throws IllegalArgumentException {
+        final Tuple2<ImmutableList<String>, ImmutableSet<String>> keyNamesEntry = keyNamesEntry(entityClass);
+        final CanonicalKeyNames cached = canonicalKeyNamesPool.get(entityClass);
+
+        // Identity, not equality: registerKeys(...) always installs a new entry, and an entry removed from entityKeyNamesMap is
+        // resolved into a new one, so a cached value derived from any earlier entry is never served.
+        if (cached != null && cached.source() == keyNamesEntry) {
+            return cached;
+        }
+
+        final List<String> canonicalKeys = computeCanonicalKeyPropNames(entityClass, keyNamesEntry._1);
+        final CanonicalKeyNames result = canonicalKeys == keyNamesEntry._1 ? new CanonicalKeyNames(keyNamesEntry, keyNamesEntry._1, keyNamesEntry._2)
+                : new CanonicalKeyNames(keyNamesEntry, ImmutableList.copyOf(canonicalKeys), ImmutableSet.copyOf(canonicalKeys));
+
+        canonicalKeyNamesPool.put(entityClass, result);
+
+        return result;
+    }
+
+    private static List<String> computeCanonicalKeyPropNames(final Class<?> entityClass, final ImmutableList<String> keyNames) {
+        if (keyNames.isEmpty()) {
+            return keyNames;
+        }
+
+        BeanInfo beanInfo = null;
+        List<String> expanded = null;
+
+        for (int i = 0, size = keyNames.size(); i < size; i++) {
+            final String keyName = keyNames.get(i);
+
+            if (beanInfo == null) {
+                beanInfo = ParserUtil.getBeanInfo(entityClass);
+            }
+
+            final PropInfo propInfo = beanInfo != null ? beanInfo.getPropInfo(keyName) : null;
+
+            // A key name of another spelling than its property ("userId" for the property userID of getUserId() over a field
+            // userID; registerKeys stores the property name, so only an entry installed directly holds one) resolves to
+            // PropInfo.name "userID"; include both spellings so SET/DELETE exclusion and primary-key checks match canonical
+            // bean properties.
+            if (propInfo != null && !propInfo.name.equals(keyName)) {
+                if (expanded == null) {
+                    expanded = new ArrayList<>(size * 2);
+                    expanded.addAll(keyNames);
+                }
+
+                if (!expanded.contains(propInfo.name)) {
+                    expanded.add(propInfo.name);
+                }
             }
         }
 
-        return tp._2;
+        return expanded != null ? expanded : keyNames;
     }
 
     /**
@@ -733,22 +988,15 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
             return Filters.eq(keyName, propVal);
         } else {
             final List<Condition> conds = new ArrayList<>(keyNames.size());
-            Object propVal = null;
-            String missingKeyName = null;
 
             for (final String keyName : keyNames) {
-                propVal = Beans.getPropValue(entity, keyName);
+                final Object propVal = Beans.getPropValue(entity, keyName);
 
-                if (propVal == null || (propVal instanceof CharSequence) && Strings.isEmpty(((CharSequence) propVal))) {
-                    missingKeyName = keyName;
-                    continue;
+                if (propVal == null || (propVal instanceof CharSequence && Strings.isEmpty((CharSequence) propVal))) {
+                    throw new IllegalArgumentException("No property value specified in entity for key name: " + keyName);
                 }
 
                 conds.add(Filters.eq(keyName, propVal));
-            }
-
-            if (missingKeyName != null || conds.size() != keyNames.size()) {
-                throw new IllegalArgumentException("No property value specified in entity for key name: " + missingKeyName);
             }
 
             return Filters.and(conds);
@@ -805,16 +1053,25 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
                         it.getClass().getName());
             }
 
+            final BeanInfo beanInfo = ParserUtil.getBeanInfo(entityClass);
+            final PropInfo keyPropInfo = beanInfo != null ? beanInfo.getPropInfo(keyName) : null;
             final List<Object> keys = new ArrayList<>(entities.size());
 
             for (final Object entity : entities) {
-                keys.add(Beans.getPropValue(entity, keyName));
-            }
+                // WHY: Beans.getPropValue(entity, keyName) reads the key through the BeanInfo of entity.getClass(), looking the
+                // name up for every entity. For an instance of exactly entityClass that is keyPropInfo, resolved once above, so
+                // reading it directly gives the same value without the per-entity lookup. A subclass instance has a BeanInfo of
+                // its own, which can resolve keyName to a different property (one the subclass declares or re-declares), so it
+                // keeps the per-entity read that entityToCondition(Object) uses, as does a key name the BeanInfo resolves to no
+                // property (keyPropInfo == null), which Beans.getPropValue resolves by its own rules (as a nested path, say).
+                final Object key = entity.getClass() == entityClass && keyPropInfo != null ? keyPropInfo.getPropValue(entity)
+                        : Beans.getPropValue(entity, keyName);
 
-            for (final Object key : keys) {
                 if (key == null || (key instanceof CharSequence && Strings.isEmpty((CharSequence) key))) {
                     throw new IllegalArgumentException("No property value specified in entity for key name: " + keyName);
                 }
+
+                keys.add(key);
             }
 
             cond = Filters.in(keyName, keys);
@@ -1499,19 +1756,40 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
         // WHY: Beans.isBeanClass accepts an @Entity-annotated Map subclass, so the class-based list is the Map's own getters (a
         // bogus "empty" column from isEmpty(), next to a typed key accessor) and the entries were lost. As for insert, a Map
         // entity's entries are its columns: every entry that is not a key is set.
+        // WHY: a key is recognised by the rule update's primary-key check (checkNoPrimaryKeyProperties) applies, as the bean
+        // branch does (defaultUpdatePropNames excludes canonicalKeyPropNames): matching only the registered spellings set the entry
+        // "URL" of a Map entity with an accessor getURL() and registerKeys(["URL"]) (the key is stored as "url", the accessor's
+        // property, which the entry "URL" names in another case), and update(entity) failed with "must not contain primary-key
+        // property: URL". So an entry is a key if its name, or the property it resolves to (any case or snake_case, as
+        // BeanInfo.getPropInfo resolves it), is one of the canonical key names.
         final Class<?> entityClass = entity.getClass();
-        final Set<String> keyNames = getKeyNameSet(entityClass);
+        final Set<String> keyNames = canonicalKeyPropNameSet(entityClass);
         final List<String> updatePropNames = new ArrayList<>(((Map<?, ?>) entity).size());
+        BeanInfo beanInfo = null;
 
         for (final Object entryKey : ((Map<?, ?>) entity).keySet()) {
-            if (!(entryKey instanceof String)) {
+            if (!(entryKey instanceof final String entryName)) {
                 throw new IllegalArgumentException("Map entity keys must be property names, but found: " + entryKey + " in Map entity of class: "
                         + ClassUtil.getCanonicalClassName(entityClass));
             }
 
-            if (!keyNames.contains(entryKey)) {
-                updatePropNames.add((String) entryKey);
+            if (keyNames.contains(entryName)) {
+                continue;
             }
+
+            if (!keyNames.isEmpty()) {
+                if (beanInfo == null) {
+                    beanInfo = ParserUtil.getBeanInfo(entityClass);
+                }
+
+                final PropInfo propInfo = beanInfo.getPropInfo(entryName);
+
+                if (propInfo != null && keyNames.contains(propInfo.name)) {
+                    continue;
+                }
+            }
+
+            updatePropNames.add(entryName);
         }
 
         if (updatePropNames.isEmpty()) {
@@ -1529,7 +1807,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * @throws IllegalArgumentException if {@code entityClass} is not a bean class or has no updatable non-key property
      */
     static Collection<String> defaultUpdatePropNames(final Class<?> entityClass) throws IllegalArgumentException {
-        final Collection<String> updatePropNames = QueryUtil.updatePropNames(entityClass, getKeyNameSet(entityClass));
+        final Set<String> excludedKeyNames = canonicalKeyPropNameSet(entityClass);
+        final Collection<String> updatePropNames = QueryUtil.updatePropNames(entityClass, excludedKeyNames);
 
         // Report the class here: the (entity, propNamesToUpdate) overloads would otherwise blame a 'propNamesToUpdate'
         // argument that the caller of update(entity) / batchUpdate(entities, type) never passed.
@@ -1627,7 +1906,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * Executes a custom UPDATE query with parameters.
      *
      * <p>This method executes a user-provided UPDATE query with the specified parameters.
-     * Parameters are bound positionally to the query's placeholders.</p>
+     * Parameters bind as described under <i>Parameter Binding</i> in the class documentation.</p>
      *
      * <p><b>Overload resolution:</b> a call that passes only the query, or the query and a single
      * {@code Collection<String>} of values, compiles to {@link #update(Object)} or {@link #update(Object, Collection)}
@@ -2200,7 +2479,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
         // aggregated result rows, not to the rows counted ("SELECT count(*) ... LIMIT 1" over 3 rows returns 3).
         final SP cp = prepareQuery(targetClass, COUNT_SELECT_PROP_NAMES, whereClause, 0);
 
-        return queryForSingleValue(long.class, cp.query(), cp.parameters().toArray()).orElse(0L);
+        return withPositionalSpParameters(() -> queryForSingleValue(long.class, cp.query(), cp.parameters().toArray())).orElse(0L);
     }
 
     /**
@@ -2285,7 +2564,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
             throws IllegalArgumentException, RuntimeException {
         final SP cp = prepareQuery(targetClass, selectPropNames, whereClause, 1);
 
-        return findFirst(targetClass, cp.query(), cp.parameters().toArray());
+        return withPositionalSpParameters(() -> findFirst(targetClass, cp.query(), cp.parameters().toArray()));
     }
 
     /**
@@ -2346,7 +2625,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
             throws IllegalArgumentException, RuntimeException {
         final SP cp = prepareQuery(targetClass, selectPropNames, whereClause);
 
-        return list(targetClass, cp.query(), cp.parameters().toArray());
+        return withPositionalSpParameters(() -> list(targetClass, cp.query(), cp.parameters().toArray()));
     }
 
     /**
@@ -2407,7 +2686,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
             throws IllegalArgumentException, RuntimeException {
         final SP cp = prepareQuery(targetClass, selectPropNames, whereClause);
 
-        return query(targetClass, cp.query(), cp.parameters().toArray());
+        return withPositionalSpParameters(() -> query(targetClass, cp.query(), cp.parameters().toArray()));
     }
 
     /**
@@ -2904,7 +3183,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
 
         final SP cp = prepareQuery(targetClass, List.of(propName), whereClause, 1);
 
-        return queryForSingleValue(valueClass, cp.query(), cp.parameters().toArray());
+        return withPositionalSpParameters(() -> queryForSingleValue(valueClass, cp.query(), cp.parameters().toArray()));
     }
 
     /**
@@ -2961,7 +3240,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
 
         final SP cp = prepareQuery(targetClass, List.of(propName), whereClause, 1);
 
-        return queryForSingleNonNull(valueClass, cp.query(), cp.parameters().toArray());
+        return withPositionalSpParameters(() -> queryForSingleNonNull(valueClass, cp.query(), cp.parameters().toArray()));
     }
 
     /**
@@ -3021,7 +3300,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
             throws IllegalArgumentException, RuntimeException {
         final SP cp = prepareQuery(targetClass, selectPropNames, whereClause);
 
-        return stream(targetClass, cp.query(), cp.parameters().toArray());
+        return withPositionalSpParameters(() -> stream(targetClass, cp.query(), cp.parameters().toArray()));
     }
 
     /**
@@ -3029,8 +3308,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      *
      * <p>This method only consults {@code resultSet.iterator().hasNext()}, so adding
      * {@code LIMIT 1} to the CQL is strongly recommended to avoid the server materializing a
-     * larger result set than necessary. Parameters are bound positionally to {@code ?}
-     * placeholders.</p>
+     * larger result set than necessary. Parameters may be positional values, a single collection/array
+     * parameter bundle, or a single {@code Map}/entity bean for named markers (see the class documentation).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3039,8 +3318,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      *     "user@example.com"); // returns true if the query yields at least one row, else false
      * }</pre>
      *
-     * @param query the CQL query string with {@code ?} placeholders for parameters
-     * @param parameters the values to bind, in declaration order
+     * @param query the parameterized CQL query (or {@link CqlMapper} query ID)
+     * @param parameters the parameter values to bind
      * @return {@code true} if the query returned at least one row, {@code false} otherwise
      * @throws IllegalArgumentException if {@code query} is {@code null}, the CQL contains malformed or mixed
      *         parameter markers, the supplied parameter count or names do not match the prepared statement, or a parameter value
@@ -3059,8 +3338,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * or similar single-value aggregate) and returns the first column of the first row as a
      * {@code long}.
      *
-     * <p>Parameters are bound positionally to {@code ?} placeholders. If the query produces no rows
-     * (or the aggregate returns {@code NULL}) this method returns {@code 0L}.</p>
+     * <p>If the query produces no rows (or the aggregate returns {@code NULL}) this method returns {@code 0L}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3068,8 +3346,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      *     "SELECT count(*) FROM users WHERE status = ?", "active"); // returns the COUNT(*) value, or 0L if no row/NULL
      * }</pre>
      *
-     * @param query the CQL query to execute (typically a {@code COUNT(*)} aggregate)
-     * @param parameters the values to bind, in declaration order
+     * @param query the parameterized CQL query to execute (typically a {@code COUNT(*)} aggregate, or {@link CqlMapper} query ID)
+     * @param parameters the parameter values to bind
      * @return the aggregate value, or {@code 0L} if no row is returned
      * @throws IllegalArgumentException if {@code query} is {@code null}, the CQL contains malformed or mixed
      *         parameter markers, the supplied parameter count or names do not match the prepared statement, or a parameter value
@@ -3091,7 +3369,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * Executes the given CQL query and returns the first column of the first row as a boolean.
      *
      * <p>Only the first column of the first row of the {@code ResultSet} is read; remaining rows and
-     * columns are ignored. Parameters are bound positionally to {@code ?} placeholders.</p>
+     * columns are ignored. Parameters bind as described under <i>Parameter Binding</i> in the class documentation.</p>
      *
      * <p><b>Empty vs. present semantics:</b> {@code OptionalBoolean.empty()} is returned <i>only</i> when
      * the query produces no rows. If a row exists but the column is {@code NULL}, the returned
@@ -3105,8 +3383,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      *     "SELECT is_active FROM users WHERE id = ?", userId); // returns present OptionalBoolean (false when NULL); empty when no row matches
      * }</pre>
      *
-     * @param query the CQL query string with {@code ?} placeholders for parameters
-     * @param parameters the values to bind, in declaration order
+     * @param query the parameterized CQL query (or {@link CqlMapper} query ID)
+     * @param parameters the parameter values to bind
      * @return a <i>present</i> {@code OptionalBoolean} holding the column value (or {@code false} for
      *         {@code NULL}) when at least one row is returned; {@code OptionalBoolean.empty()} when the
      *         query returns no rows
@@ -3131,7 +3409,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * Executes the given CQL query and returns the first column of the first row as a char.
      *
      * <p>Only the first column of the first row of the {@code ResultSet} is read; remaining rows and
-     * columns are ignored. Parameters are bound positionally to {@code ?} placeholders.</p>
+     * columns are ignored. Parameters bind as described under <i>Parameter Binding</i> in the class documentation.</p>
      *
      * <p><b>Empty vs. present semantics:</b> {@code OptionalChar.empty()} is returned <i>only</i> when
      * the query produces no rows. If a row exists but the column is {@code NULL}, the returned
@@ -3145,8 +3423,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      *     "SELECT grade FROM students WHERE id = ?", studentId); // returns present OptionalChar ((char) 0 when NULL); empty when no row matches
      * }</pre>
      *
-     * @param query the CQL query string with {@code ?} placeholders for parameters
-     * @param parameters the values to bind, in declaration order
+     * @param query the parameterized CQL query (or {@link CqlMapper} query ID)
+     * @param parameters the parameter values to bind
      * @return a <i>present</i> {@code OptionalChar} holding the column value (or the default {@code char}
      *         for {@code NULL}) when at least one row is returned; {@code OptionalChar.empty()} when the
      *         query returns no rows
@@ -3167,7 +3445,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * Executes the given CQL query and returns the first column of the first row as a byte.
      *
      * <p>Only the first column of the first row of the {@code ResultSet} is read; remaining rows and
-     * columns are ignored. Parameters are bound positionally to {@code ?} placeholders.</p>
+     * columns are ignored. Parameters bind as described under <i>Parameter Binding</i> in the class documentation.</p>
      *
      * <p><b>Empty vs. present semantics:</b> {@code OptionalByte.empty()} is returned <i>only</i> when
      * the query produces no rows. If a row exists but the column is {@code NULL}, the returned
@@ -3181,8 +3459,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      *     "SELECT status_code FROM records WHERE id = ?", recordId); // returns present OptionalByte (0 when NULL); empty when no row matches
      * }</pre>
      *
-     * @param query the CQL query string with {@code ?} placeholders for parameters
-     * @param parameters the values to bind, in declaration order
+     * @param query the parameterized CQL query (or {@link CqlMapper} query ID)
+     * @param parameters the parameter values to bind
      * @return a <i>present</i> {@code OptionalByte} holding the column value (or {@code 0} for
      *         {@code NULL}) when at least one row is returned; {@code OptionalByte.empty()} when the
      *         query returns no rows
@@ -3203,7 +3481,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * Executes the given CQL query and returns the first column of the first row as a short.
      *
      * <p>Only the first column of the first row of the {@code ResultSet} is read; remaining rows and
-     * columns are ignored. Parameters are bound positionally to {@code ?} placeholders.</p>
+     * columns are ignored. Parameters bind as described under <i>Parameter Binding</i> in the class documentation.</p>
      *
      * <p><b>Empty vs. present semantics:</b> {@code OptionalShort.empty()} is returned <i>only</i> when
      * the query produces no rows. If a row exists but the column is {@code NULL}, the returned
@@ -3217,8 +3495,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      *     "SELECT release_year FROM movies WHERE id = ?", movieId); // returns present OptionalShort (0 when NULL); empty when no row matches
      * }</pre>
      *
-     * @param query the CQL query string with {@code ?} placeholders for parameters
-     * @param parameters the values to bind, in declaration order
+     * @param query the parameterized CQL query (or {@link CqlMapper} query ID)
+     * @param parameters the parameter values to bind
      * @return a <i>present</i> {@code OptionalShort} holding the column value (or {@code 0} for
      *         {@code NULL}) when at least one row is returned; {@code OptionalShort.empty()} when the
      *         query returns no rows
@@ -3239,7 +3517,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * Executes the given CQL query and returns the first column of the first row as an int.
      *
      * <p>Only the first column of the first row of the {@code ResultSet} is read; remaining rows and
-     * columns are ignored. Parameters are bound positionally to {@code ?} placeholders. Commonly used
+     * columns are ignored. Parameters bind as described under <i>Parameter Binding</i> in the class documentation. Commonly used
      * for {@code COUNT(*)} queries.</p>
      *
      * <p><b>Empty vs. present semantics:</b> {@code OptionalInt.empty()} is returned <i>only</i> when the
@@ -3254,8 +3532,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      *     "SELECT count(*) FROM users WHERE status = ?", "active"); // returns present OptionalInt with the count (an aggregate without GROUP BY always returns one row)
      * }</pre>
      *
-     * @param query the CQL query string with {@code ?} placeholders for parameters
-     * @param parameters the values to bind, in declaration order
+     * @param query the parameterized CQL query (or {@link CqlMapper} query ID)
+     * @param parameters the parameter values to bind
      * @return a <i>present</i> {@code OptionalInt} holding the column value (or {@code 0} for
      *         {@code NULL}) when at least one row is returned; {@code OptionalInt.empty()} when the
      *         query returns no rows
@@ -3276,7 +3554,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * Executes the given CQL query and returns the first column of the first row as a long.
      *
      * <p>Only the first column of the first row of the {@code ResultSet} is read; remaining rows and
-     * columns are ignored. Parameters are bound positionally to {@code ?} placeholders.</p>
+     * columns are ignored. Parameters bind as described under <i>Parameter Binding</i> in the class documentation.</p>
      *
      * <p><b>Empty vs. present semantics:</b> {@code OptionalLong.empty()} is returned <i>only</i> when
      * the query produces no rows. If a row exists but the column is {@code NULL}, the returned
@@ -3290,8 +3568,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      *     "SELECT sum(amount) FROM sales WHERE year = ?", year); // returns present OptionalLong with the sum, 0L when no row matches (an aggregate without GROUP BY always returns one row)
      * }</pre>
      *
-     * @param query the CQL query string with {@code ?} placeholders for parameters
-     * @param parameters the values to bind, in declaration order
+     * @param query the parameterized CQL query (or {@link CqlMapper} query ID)
+     * @param parameters the parameter values to bind
      * @return a <i>present</i> {@code OptionalLong} holding the column value (or {@code 0L} for
      *         {@code NULL}) when at least one row is returned; {@code OptionalLong.empty()} when the
      *         query returns no rows
@@ -3312,7 +3590,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * Executes the given CQL query and returns the first column of the first row as a float.
      *
      * <p>Only the first column of the first row of the {@code ResultSet} is read; remaining rows and
-     * columns are ignored. Parameters are bound positionally to {@code ?} placeholders.</p>
+     * columns are ignored. Parameters bind as described under <i>Parameter Binding</i> in the class documentation.</p>
      *
      * <p><b>Empty vs. present semantics:</b> {@code OptionalFloat.empty()} is returned <i>only</i> when
      * the query produces no rows. If a row exists but the column is {@code NULL}, the returned
@@ -3326,8 +3604,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      *     "SELECT avg_rating FROM products WHERE id = ?", productId); // returns present OptionalFloat (0.0f when NULL); empty when no row matches
      * }</pre>
      *
-     * @param query the CQL query string with {@code ?} placeholders for parameters
-     * @param parameters the values to bind, in declaration order
+     * @param query the parameterized CQL query (or {@link CqlMapper} query ID)
+     * @param parameters the parameter values to bind
      * @return a <i>present</i> {@code OptionalFloat} holding the column value (or {@code 0.0f} for
      *         {@code NULL}) when at least one row is returned; {@code OptionalFloat.empty()} when the
      *         query returns no rows
@@ -3348,7 +3626,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * Executes the given CQL query and returns the first column of the first row as a double.
      *
      * <p>Only the first column of the first row of the {@code ResultSet} is read; remaining rows and
-     * columns are ignored. Parameters are bound positionally to {@code ?} placeholders.</p>
+     * columns are ignored. Parameters bind as described under <i>Parameter Binding</i> in the class documentation.</p>
      *
      * <p><b>Empty vs. present semantics:</b> {@code OptionalDouble.empty()} is returned <i>only</i> when
      * the query produces no rows. If a row exists but the column is {@code NULL}, the returned
@@ -3362,8 +3640,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      *     "SELECT avg(salary) FROM employees WHERE dept = ?", "Engineering"); // returns present OptionalDouble with the average, 0.0d when no row matches (an aggregate without GROUP BY always returns one row)
      * }</pre>
      *
-     * @param query the CQL query string with {@code ?} placeholders for parameters
-     * @param parameters the values to bind, in declaration order
+     * @param query the parameterized CQL query (or {@link CqlMapper} query ID)
+     * @param parameters the parameter values to bind
      * @return a <i>present</i> {@code OptionalDouble} holding the column value (or {@code 0.0d} for
      *         {@code NULL}) when at least one row is returned; {@code OptionalDouble.empty()} when the
      *         query returns no rows
@@ -3384,7 +3662,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * Executes the given CQL query and returns the first column of the first row as a String.
      *
      * <p>Only the first column of the first row of the {@code ResultSet} is read; remaining rows and
-     * columns are ignored. Parameters are bound positionally to {@code ?} placeholders.</p>
+     * columns are ignored. Parameters bind as described under <i>Parameter Binding</i> in the class documentation.</p>
      *
      * <p><b>Empty vs. present semantics:</b> {@code Nullable.empty()} is returned <i>only</i> when the
      * query produces no rows. If a row exists but the column is {@code NULL}, the returned
@@ -3397,8 +3675,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      *     "SELECT name FROM users WHERE id = ?", userId); // returns present Nullable (may hold null when the column is NULL); empty when no row matches
      * }</pre>
      *
-     * @param query the CQL query string with {@code ?} placeholders for parameters
-     * @param parameters the values to bind, in declaration order
+     * @param query the parameterized CQL query (or {@link CqlMapper} query ID)
+     * @param parameters the parameter values to bind
      * @return a <i>present</i> {@code Nullable<String>} holding the column value (possibly {@code null}
      *         for {@code NULL}) when at least one row is returned; {@code Nullable.empty()} when the
      *         query returns no rows
@@ -3419,7 +3697,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * Executes the given CQL query and returns the first column of the first row as a {@link Date}.
      *
      * <p>Only the first column of the first row of the {@code ResultSet} is read; remaining rows and
-     * columns are ignored. Parameters are bound positionally to {@code ?} placeholders.</p>
+     * columns are ignored. Parameters bind as described under <i>Parameter Binding</i> in the class documentation.</p>
      *
      * <p><b>Empty vs. present semantics:</b> {@code Nullable.empty()} is returned <i>only</i> when the
      * query produces no rows. If a row exists but the column is {@code NULL}, the returned
@@ -3432,8 +3710,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      *     "SELECT created_at FROM users WHERE id = ?", userId); // returns present Nullable (may hold null when the column is NULL); empty when no row matches
      * }</pre>
      *
-     * @param query the CQL query string with {@code ?} placeholders for parameters
-     * @param parameters the values to bind, in declaration order
+     * @param query the parameterized CQL query (or {@link CqlMapper} query ID)
+     * @param parameters the parameter values to bind
      * @return a <i>present</i> {@code Nullable<Date>} holding the column value (possibly {@code null}
      *         for {@code NULL}) when at least one row is returned; {@code Nullable.empty()} when the
      *         query returns no rows
@@ -3456,7 +3734,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * specified {@link Date} subclass (e.g. {@code java.sql.Timestamp}).
      *
      * <p>Only the first column of the first row of the {@code ResultSet} is read; remaining rows and
-     * columns are ignored. Parameters are bound positionally to {@code ?} placeholders.</p>
+     * columns are ignored. Parameters bind as described under <i>Parameter Binding</i> in the class documentation.</p>
      *
      * <p><b>Empty vs. present semantics:</b> {@code Nullable.empty()} is returned <i>only</i> when the
      * query produces no rows. If a row exists but the column is {@code NULL}, the returned
@@ -3471,8 +3749,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      *
      * @param <E> the concrete {@code Date} subtype to be returned
      * @param valueClass the {@code Date} subclass the column value is converted to
-     * @param query the CQL query string with {@code ?} placeholders for parameters
-     * @param parameters the values to bind, in declaration order
+     * @param query the parameterized CQL query (or {@link CqlMapper} query ID)
+     * @param parameters the parameter values to bind
      * @return a <i>present</i> {@code Nullable<E>} holding the column value (possibly {@code null}
      *         for {@code NULL}) when at least one row is returned; {@code Nullable.empty()} when the
      *         query returns no rows
@@ -3497,7 +3775,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      *
      * <p>This method is designed for queries that return a single column and a single row, such as
      * aggregate functions ({@code COUNT}, {@code SUM}, {@code MAX}, ...) or lookup queries that are
-     * expected to return at most one value. Parameters are bound positionally to {@code ?} placeholders;
+     * expected to return at most one value. Parameters bind as described under <i>Parameter Binding</i> in the class documentation;
      * only the first column of the first row of the {@code ResultSet} is consumed.</p>
      *
      * <p><b>Empty vs. present semantics:</b> {@code Nullable.empty()} is returned <i>only</i> when the
@@ -3522,8 +3800,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      *
      * @param <V> the type of the single result value to be returned
      * @param valueClass the Java class the column value is converted to (must not be {@code null})
-     * @param query the CQL query string with {@code ?} placeholders for parameters
-     * @param parameters the values to bind, in declaration order
+     * @param query the parameterized CQL query (or {@link CqlMapper} query ID)
+     * @param parameters the parameter values to bind
      * @return a <i>present</i> {@code Nullable<V>} holding the column value (possibly {@code null} for
      *         {@code NULL}) when at least one row is returned; {@code Nullable.empty()} when the query
      *         returns no rows
@@ -3542,7 +3820,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * {@code valueClass}, wrapped in an {@link Optional} that is guaranteed to be non-null when present.
      *
      * <p>Only the first column of the first row of the {@code ResultSet} is read; remaining rows and
-     * columns are ignored. Parameters are bound positionally to {@code ?} placeholders.</p>
+     * columns are ignored. Parameters bind as described under <i>Parameter Binding</i> in the class documentation.</p>
      *
      * <p><b>Empty vs. present semantics:</b> {@code Optional.empty()} is returned <i>only</i> when the
      * query produces no rows. When a row is returned, the column value is wrapped in the
@@ -3567,8 +3845,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      *
      * @param <V> the type of the single result value to be returned
      * @param valueClass the Java class the column value is converted to (must not be {@code null})
-     * @param query the CQL query string with {@code ?} placeholders for parameters
-     * @param parameters the values to bind, in declaration order
+     * @param query the parameterized CQL query (or {@link CqlMapper} query ID)
+     * @param parameters the parameter values to bind
      * @return a <i>present</i> {@code Optional<V>} holding the converted non-null value when a row is returned;
      *         {@code Optional.empty()} when the query returns no rows
      * @throws IllegalArgumentException if {@code valueClass} or {@code query} is {@code null}, the CQL contains malformed or mixed
@@ -3587,8 +3865,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * Executes the given CQL query and returns the first row as a {@code Map<String, Object>} keyed by
      * column name.
      *
-     * <p>Only the first row of the {@code ResultSet} is read; remaining rows are ignored. Parameters are
-     * bound positionally to {@code ?} placeholders.</p>
+     * <p>Only the first row of the {@code ResultSet} is read; remaining rows are ignored. Parameters bind as
+     * described under <i>Parameter Binding</i> in the class documentation.</p>
      *
      * <p><b>Empty vs. present semantics:</b> {@code Optional.empty()} is returned <i>only</i> when the
      * query produces no rows. When a row is found, the map is returned as a <i>present</i>
@@ -3600,8 +3878,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      *     "SELECT * FROM users WHERE status = ? LIMIT 1", "active"); // returns present Optional holding the first row as a Map; empty when no row matches
      * }</pre>
      *
-     * @param query the CQL query string with {@code ?} placeholders for parameters
-     * @param parameters the values to bind, in declaration order
+     * @param query the parameterized CQL query (or {@link CqlMapper} query ID)
+     * @param parameters the parameter values to bind
      * @return a <i>present</i> {@code Optional} holding the first row as a {@code Map<String, Object>}
      *         when at least one row is returned; {@code Optional.empty()} when the query returns no rows
      * @throws IllegalArgumentException if {@code query} is {@code null}, the CQL contains malformed or mixed
@@ -3618,8 +3896,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
     /**
      * Executes the given CQL query and returns the first row mapped to an instance of {@code targetClass}.
      *
-     * <p>Only the first row of the {@code ResultSet} is read; remaining rows are ignored. Parameters are
-     * bound positionally to {@code ?} placeholders.</p>
+     * <p>Only the first row of the {@code ResultSet} is read; remaining rows are ignored. Parameters bind as
+     * described under <i>Parameter Binding</i> in the class documentation.</p>
      *
      * <p>{@code targetClass} can be:</p>
      * <ul>
@@ -3629,6 +3907,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * <li><strong>Array class:</strong> Results mapped to {@code Object[]} or typed object arrays such as {@code String[]},
      *     one element per column; a primitive array class such as {@code long[]} is a single-value type, filled from a
      *     one-column row's value</li>
+     * <li><strong>Raw driver row type:</strong> {@code Row.class} (or a supertype), returning the driver row directly</li>
      * </ul>
      *
      * <p><b>Empty vs. present semantics:</b> {@code Optional.empty()} is returned <i>only</i> when the
@@ -3653,9 +3932,10 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      *
      * @param <T> the type to map the result row to
      * @param targetClass an entity class with getter/setter methods, {@code Map.class}, a collection, an object
-     *        array class, or a single-value type (including a primitive array class) (must not be {@code null})
-     * @param query the CQL query string with {@code ?} placeholders for parameters
-     * @param parameters the values to bind, in declaration order
+     *        array class, the raw driver {@code Row} type, or a single-value type (including a primitive array class)
+     *        (must not be {@code null})
+     * @param query the parameterized CQL query (or {@link CqlMapper} query ID)
+     * @param parameters the parameter values to bind
      * @return a <i>present</i> {@code Optional<T>} holding the first mapped row when at least one row is
      *         returned; {@code Optional.empty()} when the query returns no rows
      * @throws IllegalArgumentException if {@code targetClass} or {@code query} is {@code null}, the CQL contains malformed or mixed parameter
@@ -3675,7 +3955,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * Executes the given CQL query and returns every row as a {@code Map<String, Object>} keyed by
      * column name.
      *
-     * <p>Parameters are bound positionally to {@code ?} placeholders. The returned list is mutable
+     * <p>Parameters bind as described under <i>Parameter Binding</i> in the class documentation. The returned list is mutable
      * and never {@code null}; an empty list signals "no rows".</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -3684,8 +3964,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      *     "SELECT name, email FROM users WHERE status = ?", "active"); // returns a (possibly empty) mutable List of row maps
      * }</pre>
      *
-     * @param query the CQL query string with {@code ?} placeholders for parameters
-     * @param parameters the values to bind, in declaration order
+     * @param query the parameterized CQL query (or {@link CqlMapper} query ID)
+     * @param parameters the parameter values to bind
      * @return a list of result rows, each as a {@code Map<String, Object>} keyed by column name
      * @throws IllegalArgumentException if {@code query} is {@code null}, the CQL contains malformed or mixed
      *         parameter markers, the supplied parameter count or names do not match the prepared statement, or a parameter value
@@ -3701,7 +3981,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
     /**
      * Executes the given CQL query and returns every row mapped to an instance of {@code targetClass}.
      *
-     * <p>Parameters are bound positionally to {@code ?} placeholders. The returned list is mutable
+     * <p>Parameters bind as described under <i>Parameter Binding</i> in the class documentation. The returned list is mutable
      * and never {@code null}; an empty list signals "no rows".</p>
      *
      * <p>For a single-value target, a {@code NULL} column maps to the default value of {@code targetClass}: the
@@ -3716,10 +3996,11 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * }</pre>
      *
      * @param <T> the target type
-     * @param targetClass an entity class with getter/setter methods matching column names,
-     *        {@code Map.class}, or a basic single-value type (must not be {@code null})
-     * @param query the CQL query string with {@code ?} placeholders for parameters
-     * @param parameters the values to bind, in declaration order
+     * @param targetClass an entity class with getter/setter methods matching column names, {@code Map.class},
+     *        a collection, an object array class, the raw driver {@code Row} type, or a single-value type
+     *        (must not be {@code null})
+     * @param query the parameterized CQL query (or {@link CqlMapper} query ID)
+     * @param parameters the parameter values to bind
      * @return a list of result rows mapped to {@code targetClass}
      * @throws IllegalArgumentException if {@code targetClass} or {@code query} is {@code null}, the CQL contains malformed or mixed parameter
      *         markers, the supplied parameter count or names do not match the prepared statement, a parameter value is rejected when
@@ -3732,7 +4013,9 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
             throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        final List<T> result = toList(targetClass, execute(query, parameters));
+        final RS resultSet = execute(query, parameters);
+        // Rows are mapped outside a positional-SP scope (list(Class, Condition)): see withoutPositionalSpParameters.
+        final List<T> result = withoutPositionalSpParameters(() -> toList(targetClass, resultSet));
 
         // WHY: for a raw-row target (Row.class or a supertype) the executors return the driver's ResultSet.all() list, which
         // drivers 3 and 4 return as the immutable Collections.emptyList() when there is no row; this method promises a mutable
@@ -3743,9 +4026,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
     /**
      * Executes the given CQL query and returns the result rows as a {@link Dataset}.
      *
-     * <p>Each row is converted to a {@code Map<String, Object>} entry. Parameters are bound
-     * positionally to {@code ?} placeholders. The returned Dataset is never {@code null};
-     * an empty Dataset signals "no rows".</p>
+     * <p>Columns and row values are extracted directly into a columnar {@link Dataset}. The returned Dataset
+     * is never {@code null}; an empty Dataset signals "no rows".</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3753,8 +4035,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      *     "SELECT * FROM users WHERE status = ?", "active"); // returns a non-null Dataset (empty when no rows)
      * }</pre>
      *
-     * @param query the CQL query string with {@code ?} placeholders for parameters
-     * @param parameters the values to bind, in declaration order
+     * @param query the parameterized CQL query (or {@link CqlMapper} query ID)
+     * @param parameters the parameter values to bind
      * @return a Dataset containing all result rows
      * @throws IllegalArgumentException if {@code query} is {@code null}, the CQL contains malformed or mixed
      *         parameter markers, the supplied parameter count or names do not match the prepared statement, or a parameter value
@@ -3771,7 +4053,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * Executes the given CQL query and returns the result rows as a {@link Dataset} with rows
      * shaped according to {@code targetClass}.
      *
-     * <p>Parameters are bound positionally to {@code ?} placeholders. The returned Dataset is
+     * <p>Parameters bind as described under <i>Parameter Binding</i> in the class documentation. The returned Dataset is
      * never {@code null}; an empty Dataset signals "no rows".</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -3783,8 +4065,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * @param targetClass an entity class with getter/setter methods matching column names, whose property types the
      *        column values are converted to; {@code Map.class}, another non-bean type or {@code null} keeps the raw driver
      *        column values
-     * @param query the CQL query string with {@code ?} placeholders for parameters
-     * @param parameters the values to bind, in declaration order
+     * @param query the parameterized CQL query (or {@link CqlMapper} query ID)
+     * @param parameters the parameter values to bind
      * @return a Dataset containing all result rows shaped according to {@code targetClass}
      * @throws IllegalArgumentException if {@code query} is {@code null}, the CQL contains malformed or mixed
      *         parameter markers, the supplied parameter count or names do not match the prepared statement, or a parameter value
@@ -3793,14 +4075,17 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      *         be converted to the requested Java type or assigned to a mapped bean property
      */
     public final Dataset query(final Class<?> targetClass, final String query, final Object... parameters) throws IllegalArgumentException, RuntimeException {
-        return extractData(targetClass, execute(query, parameters));
+        final RS resultSet = execute(query, parameters);
+
+        // Rows are mapped outside a positional-SP scope (query(Class, Condition)): see withoutPositionalSpParameters.
+        return withoutPositionalSpParameters(() -> extractData(targetClass, resultSet));
     }
 
     /**
      * Executes the given CQL query and returns the result rows as a lazy stream of {@code Object[]}.
      *
      * <p>Each emitted array has one element per selected column, ordered by the column index in the
-     * result set. Parameters are bound positionally to {@code ?} placeholders.</p>
+     * result set. Parameters bind as described under <i>Parameter Binding</i> in the class documentation.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3808,8 +4093,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      *     "SELECT id, name FROM users WHERE status = ?", "active"); // returns a lazy Stream where each element is {id, name}
      * }</pre>
      *
-     * @param query the CQL query string with {@code ?} placeholders for parameters
-     * @param parameters the values to bind, in declaration order
+     * @param query the parameterized CQL query (or {@link CqlMapper} query ID)
+     * @param parameters the parameter values to bind
      * @return a stream of result rows, each as an {@code Object[]} of column values
      * @throws IllegalArgumentException if {@code query} is {@code null}, the CQL contains malformed or mixed
      *         parameter markers, the supplied parameter count or names do not match the prepared statement, or a parameter value
@@ -3827,7 +4112,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * {@code targetClass} instances.
      *
      * <p>Rows are mapped on demand by the row mapper returned from
-     * {@link #createRowMapper(Class)}. Parameters are bound positionally to {@code ?} placeholders.</p>
+     * {@link #createRowMapper(Class)}. Parameters bind as described under <i>Parameter Binding</i> in the class documentation.</p>
      *
      * <p>For a single-value target, a {@code NULL} column maps to the default value of {@code targetClass}: the
      * primitive default for a primitive class token (for example, {@code 0} for {@code int.class}), an empty value for
@@ -3842,11 +4127,13 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * }</pre>
      *
      * @param <T> the target type
-     * @param targetClass an entity class with getter/setter methods matching column names,
-     *        {@code Map.class}, or a basic single-value type (must not be {@code null})
-     * @param query the CQL query string with {@code ?} placeholders for parameters
-     * @param parameters the values to bind, in declaration order
-     * @return a stream of result rows mapped to {@code targetClass}
+     * @param targetClass an entity class with getter/setter methods matching column names, {@code Map.class},
+     *        a collection, an object array class, the raw driver {@code Row} type, or a single-value type
+     *        (must not be {@code null})
+     * @param query the parameterized CQL query (or {@link CqlMapper} query ID)
+     * @param parameters the parameter values to bind
+     * @return a stream of result rows mapped to {@code targetClass}; if {@code targetClass} is a single-value type
+     *         and the result does not have a single column, consuming a row throws {@link IllegalArgumentException}
      * @throws IllegalArgumentException if {@code targetClass} or {@code query} is {@code null}, the CQL contains malformed or mixed
      *         parameter markers, the supplied parameter count or names do not match the prepared statement, or a parameter value
      *         is rejected when converted to its column's type (see <i>Bind Value Conversion</i> in the class documentation)
@@ -3879,10 +4166,12 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * }</pre>
      *
      * @param <T> the target type
-     * @param targetClass an entity class with getter/setter methods matching column names,
-     *        {@code Map.class}, or a basic single-value type (must not be {@code null})
+     * @param targetClass an entity class with getter/setter methods matching column names, {@code Map.class},
+     *        a collection, an object array class, the raw driver {@code Row} type, or a single-value type
+     *        (must not be {@code null})
      * @param statement the driver statement to execute (for example a bound or batch statement)
-     * @return a stream of result rows mapped to {@code targetClass}
+     * @return a stream of result rows mapped to {@code targetClass}; if {@code targetClass} is a single-value type
+     *         but a row does not have exactly one column, consuming the stream throws {@link IllegalArgumentException}
      * @throws IllegalArgumentException if {@code targetClass} or {@code statement} is {@code null}; the shipped executors reject a null
      *         statement eagerly
      * @throws RuntimeException if the session is closed or the driver rejects request submission or statement execution
@@ -4082,7 +4371,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
     protected RS execute(final SP cp) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(cp, cs.cp);
 
-        return execute(cp.query(), cp.parameters().toArray());
+        return withPositionalSpParameters(() -> execute(cp.query(), cp.parameters().toArray()));
     }
 
     /**
@@ -4346,7 +4635,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      */
     private static void checkNoPrimaryKeyProperties(final Class<?> targetClass, final Collection<String> propNames, final String argumentName)
             throws IllegalArgumentException {
-        final Set<String> keyNames = getKeyNameSet(targetClass);
+        final Set<String> keyNames = canonicalKeyPropNameSet(targetClass);
 
         if (keyNames.isEmpty()) {
             return;
@@ -4416,7 +4705,9 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      *
      * @param targetClass entity class defining the table and primary-key properties
      * @param props key and update properties for one batch row
-     * @return a parameterized UPDATE statement for this row
+     * @return a parameterized UPDATE statement for this row; its SET clause lists the non-key properties in a canonical order
+     *         (entity property order, then the other names sorted), whatever the order of {@code props}, so rows with the same
+     *         keys share one CQL text
      * @throws IllegalArgumentException if {@code targetClass} or {@code props} is null, the class is not a bean or has no key, a key is
      *         absent/null/empty, or no update property remains
      */
@@ -4430,28 +4721,171 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
             throw new IllegalArgumentException("No key names defined for entity class: " + targetClass.getSimpleName());
         }
 
-        final Map<String, Object> updateProps = new HashMap<>(props);
-        final List<Condition> conditions = new ArrayList<>(primaryKeyNames.size());
+        // WHY a LinkedHashMap: removeKeyPropValue takes the first entry naming a key in the copy's iteration order, so that order
+        // must be the caller's (deterministic), not a hash order. The SET order is made canonical separately (canonicalSetOrder).
+        final Map<String, Object> updateProps = new LinkedHashMap<>(props);
+        final BeanInfo beanInfo = ParserUtil.getBeanInfo(targetClass);
+        final Condition whereCondition;
 
-        for (final String keyName : primaryKeyNames) {
-            if (!updateProps.containsKey(keyName)) {
-                throw new IllegalArgumentException("Missing required key property: " + keyName);
-            }
-
-            final Object keyValue = updateProps.remove(keyName);
+        if (primaryKeyNames.size() == 1) {
+            final String keyName = primaryKeyNames.iterator().next();
+            final Object keyValue = removeKeyPropValue(updateProps, keyName, beanInfo);
 
             if (keyValue == null || (keyValue instanceof CharSequence && Strings.isEmpty((CharSequence) keyValue))) {
                 throw new IllegalArgumentException("No property value specified for key name: " + keyName);
             }
 
-            conditions.add(Filters.eq(keyName, keyValue));
+            whereCondition = Filters.eq(keyName, keyValue);
+        } else {
+            final List<Condition> conditions = new ArrayList<>(primaryKeyNames.size());
+
+            for (final String keyName : primaryKeyNames) {
+                final Object keyValue = removeKeyPropValue(updateProps, keyName, beanInfo);
+
+                if (keyValue == null || (keyValue instanceof CharSequence && Strings.isEmpty((CharSequence) keyValue))) {
+                    throw new IllegalArgumentException("No property value specified for key name: " + keyName);
+                }
+
+                conditions.add(Filters.eq(keyName, keyValue));
+            }
+
+            whereCondition = Filters.and(conditions);
         }
 
         if (updateProps.isEmpty()) {
             throw new IllegalArgumentException("No non-key properties specified for batch update");
         }
 
-        return prepareUpdate(targetClass, updateProps, Filters.and(conditions));
+        return prepareUpdate(targetClass, canonicalSetOrder(targetClass, updateProps, beanInfo), whereCondition);
+    }
+
+    /**
+     * Returns the non-key assignments of one batch row in a canonical order: entity properties in {@code BeanInfo} order
+     * (a name {@code BeanInfo.getPropInfo} resolves to a property of the entity takes that property's place), then the
+     * remaining names in natural order; names that share a place are ordered by name.
+     *
+     * <p>WHY: the row's copy keeps the caller's order, so that the key lookup in {@link #removeKeyPropValue} is deterministic.
+     * Rendering the SET clause in that order would give rows with the same keys in another order different CQL texts, each
+     * missing the cached template and prepared statement of the others; the canonical order yields one CQL text, and one
+     * prepared statement, per set of keys.</p>
+     */
+    private static Map<String, Object> canonicalSetOrder(final Class<?> targetClass, final Map<String, Object> updateProps, final BeanInfo beanInfo) {
+        if (updateProps.size() <= 1) {
+            return updateProps;
+        }
+
+        // WHY: the place of a property was found with beanInfo.propInfoList.indexOf(propInfo) for every assignment of every batch
+        // row, a linear scan of PropInfo.equals each: quadratic work per row for a bean with many updated properties. The places
+        // are looked up in a per-class map built once (propPlaces), and a row already in canonical order (the usual case: rows
+        // built in property order) is returned as is, without sorting or copying.
+        final Map<PropInfo, Integer> propPlaces = propPlaces(targetClass, beanInfo);
+        final Map<String, Integer> ranks = N.newHashMap(updateProps.size());
+        boolean canonical = true;
+        boolean first = true;
+        String prevName = null;
+        int prevRank = 0;
+
+        for (final String name : updateProps.keySet()) {
+            final PropInfo propInfo = name == null ? null : beanInfo.getPropInfo(name);
+            final Integer index = propInfo == null ? null : propPlaces.get(propInfo);
+            final int rank = index == null ? Integer.MAX_VALUE : index;
+
+            if (!first && (prevRank > rank || (prevRank == rank && N.compare(prevName, name) > 0))) {
+                canonical = false;
+            }
+
+            ranks.put(name, rank);
+            first = false;
+            prevName = name;
+            prevRank = rank;
+        }
+
+        if (canonical) {
+            return updateProps;
+        }
+
+        final List<Map.Entry<String, Object>> entries = new ArrayList<>(updateProps.entrySet());
+
+        entries.sort((a, b) -> {
+            final int c = Integer.compare(ranks.get(a.getKey()), ranks.get(b.getKey()));
+
+            return c != 0 ? c : N.compare(a.getKey(), b.getKey());
+        });
+
+        final Map<String, Object> result = N.newLinkedHashMap(entries.size());
+
+        for (final Map.Entry<String, Object> entry : entries) {
+            result.put(entry.getKey(), entry.getValue());
+        }
+
+        return result;
+    }
+
+    /**
+     * Returns the place of each property of {@code beanInfo} in its {@code propInfoList}: for any {@code PropInfo p},
+     * {@code get(p)} is {@code propInfoList.indexOf(p)}, or {@code null} where that is {@code -1} (the map is keyed by
+     * {@code PropInfo.equals}, as {@code indexOf} compares, and keeps the first index of equal entries). Cached per class.
+     */
+    private static Map<PropInfo, Integer> propPlaces(final Class<?> targetClass, final BeanInfo beanInfo) {
+        PropPlaces cached = propPlacesPool.get(targetClass);
+
+        if (cached == null || cached.source() != beanInfo) {
+            final List<PropInfo> propInfoList = beanInfo.propInfoList;
+            final Map<PropInfo, Integer> places = N.newHashMap(propInfoList.size());
+
+            for (int i = 0, size = propInfoList.size(); i < size; i++) {
+                places.putIfAbsent(propInfoList.get(i), i);
+            }
+
+            cached = new PropPlaces(beanInfo, places);
+            propPlacesPool.put(targetClass, cached);
+        }
+
+        return cached.places();
+    }
+
+    /**
+     * Removes the value of the key property {@code keyName} from {@code updateProps} and returns it.
+     *
+     * <p>The entry named exactly {@code keyName} is taken first. Otherwise an entry is the key's when its name is the key's
+     * canonical {@code PropInfo} name, or {@code BeanInfo.getPropInfo} resolves its name to the key or to that canonical name,
+     * the same spellings {@link #checkNoPrimaryKeyProperties(Class, Collection, String)} treats as a key.</p>
+     *
+     * @param updateProps the mutable copy of one batch row
+     * @param keyName a registered/annotated key name, as {@link #getKeyNameSet(Class)} holds it
+     * @param beanInfo the entity's bean info
+     * @return the key value (possibly {@code null})
+     * @throws IllegalArgumentException if no entry names the key property
+     */
+    private static Object removeKeyPropValue(final Map<String, Object> updateProps, final String keyName, final BeanInfo beanInfo)
+            throws IllegalArgumentException {
+        if (updateProps.containsKey(keyName)) {
+            return updateProps.remove(keyName);
+        }
+
+        // WHY: a row may name the key property by another spelling than the key name: prepareUpdate's key check takes every
+        // spelling BeanInfo.getPropInfo resolves to the key property for that key ("userId" or "user_id" for the key "userID" of
+        // getUserId() over a field userID; "URL" for a key name "url"). Matching the exact spelling only rejected such a row with
+        // "Missing required key property: userID" although prepareUpdate(cls, {"userId": ..}) treats "userId" as that key.
+        final PropInfo keyPropInfo = beanInfo.getPropInfo(keyName);
+        final String canonicalName = keyPropInfo == null ? keyName : keyPropInfo.name;
+
+        for (final Map.Entry<String, Object> entry : updateProps.entrySet()) {
+            final String propName = entry.getKey();
+
+            if (propName == null) {
+                continue;
+            }
+
+            final PropInfo propInfo = propName.equals(canonicalName) ? null : beanInfo.getPropInfo(propName);
+
+            if (propName.equals(canonicalName) || (propInfo != null && (propInfo.name.equals(keyName) || propInfo.name.equals(canonicalName)))) {
+                // Returning right after the removal, so the iteration never resumes on the modified map.
+                return updateProps.remove(propName);
+            }
+        }
+
+        throw new IllegalArgumentException("Missing required key property: " + keyName);
     }
 
     /**

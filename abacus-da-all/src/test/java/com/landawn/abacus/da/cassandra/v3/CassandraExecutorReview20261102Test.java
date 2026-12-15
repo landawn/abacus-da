@@ -197,7 +197,7 @@ public class CassandraExecutorReview20261102Test {
 
     @Test
     public void testDottedPath_BuilderTarget_WritesIntoOneNestedBean() {
-        // Before this fix (and on HEAD): ClassCastException "Cannot cast BuiltPerson$Builder to BuiltPerson", from the bean's
+        // Before this fix (and in earlier versions): ClassCastException "Cannot cast BuiltPerson$Builder to BuiltPerson", from the bean's
         // getter invoked on the builder.
         final BuiltPerson person = CassandraExecutor.toEntity(row(new String[] { "id", "address.city", "address.zip" }, "1", "Paris", "75001"),
                 BuiltPerson.class);
@@ -208,7 +208,7 @@ public class CassandraExecutorReview20261102Test {
     }
 
     // The value written while the intermediate bean is created is kept, as by the dependency's path setter. A later column
-    // reaches only the getter's copy: HEAD (and the previous fix) wrote into that detached copy and lost "75001"; the copy is
+    // reaches only the getter's copy: the earlier code (and the previous fix) wrote into that detached copy and lost "75001"; the copy is
     // now set on the owner again after the write.
     @Test
     public void testDottedPath_CopyingGetter_KeepsValueOfCreatedBean() {
@@ -238,7 +238,7 @@ public class CassandraExecutorReview20261102Test {
         }
     }
 
-    // HEAD (and the previous fix) wrote into a detached instance and kept an empty intermediate; the written instance is now set
+    // The earlier code (and the previous fix) wrote into a detached instance and kept an empty intermediate; the written instance is now set
     // again, and the setter stores a copy holding the value.
     @Test
     public void testDottedPath_CopyingAccessors_KeepEveryValue() {
@@ -300,7 +300,7 @@ public class CassandraExecutorReview20261102Test {
         }
     }
 
-    // Guard (passes on HEAD): a path through a collection is left whole to the dependency's path setter, which creates the book
+    // Guard (passes on the earlier code): a path through a collection is left whole to the dependency's path setter, which creates the book
     // and a list holding one Address that takes the value. Creating the book here first and leaving only the collection to the
     // path setter made it walk again through the copying getter, so the list went into a detached copy and the value was lost.
     @Test
@@ -352,7 +352,7 @@ public class CassandraExecutorReview20261102Test {
         return result;
     }
 
-    // HEAD: the dependency's path setter assigned the new Address through the copying setter, then wrote "Paris" into its own
+    // Before the fix: the dependency's path setter assigned the new Address through the copying setter, then wrote "Paris" into its own
     // detached instance, so the city was lost: Address(null, 75001).
     @Test
     public void testDottedPath_CopyingSetter_KeepsFirstValue() {
@@ -390,7 +390,7 @@ public class CassandraExecutorReview20261102Test {
         assertEquals("75001", person.getAddress().getZip());
     }
 
-    // HEAD: N.newCollection needs a no-args constructor, so a row read as an ArrayBlockingQueue failed with
+    // Before the fix: N.newCollection needs a no-args constructor, so a row read as an ArrayBlockingQueue failed with
     // IllegalArgumentException("Not able to create instance for collection").
     @Test
     @SuppressWarnings("rawtypes")

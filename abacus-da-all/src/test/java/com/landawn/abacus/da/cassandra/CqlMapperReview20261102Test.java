@@ -1,49 +1,22 @@
 package com.landawn.abacus.da.cassandra;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Random;
 
 import org.junit.jupiter.api.Test;
 
 /**
  * Review 2026-11-02 (slice s15): pins documented {@link CqlMapper} XML behaviors and a seeded marker-count invariant of
- * {@link ParsedCql}. No behavior change was made in this round; these guard the documented contracts.
+ * {@link ParsedCql}. No behavior change was needed here; these guard the documented contracts.
  */
 class CqlMapperReview20261102Test {
 
     private static CqlMapper load(final String xml) {
         return CqlMapper.loadFrom(new ByteArrayInputStream(xml.getBytes(StandardCharsets.UTF_8)));
-    }
-
-    private static String save(final CqlMapper mapper) {
-        final ByteArrayOutputStream os = new ByteArrayOutputStream();
-        mapper.saveTo(os);
-        return os.toString(StandardCharsets.UTF_8);
-    }
-
-    @Test
-    void nullAttributeValueIsSavedAsEmptyValue() {
-        final CqlMapper mapper = new CqlMapper();
-        final Map<String, String> attrs = new HashMap<>();
-        attrs.put("timeout", null);
-        mapper.add("a", "SELECT 1 FROM t", attrs);
-
-        assertTrue(mapper.getAttributes("a").containsKey("timeout"));
-        assertNull(mapper.getAttributes("a").get("timeout"));
-
-        final CqlMapper reloaded = load(save(mapper));
-        assertEquals("", reloaded.getAttributes("a").get("timeout"));
-        assertFalse(reloaded.equals(mapper));
     }
 
     @Test

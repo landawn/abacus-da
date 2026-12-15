@@ -15,6 +15,7 @@
 
 package com.landawn.abacus.da.aws.dynamodb;
 
+import java.lang.reflect.Modifier;
 import java.nio.ByteBuffer;
 import java.text.DecimalFormat;
 import java.text.DecimalFormatSymbols;
@@ -23,6 +24,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -31,6 +33,7 @@ import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Supplier;
 
 import com.landawn.abacus.annotation.JsonXmlConfig;
 import com.landawn.abacus.annotation.JsonXmlField;
@@ -41,6 +44,7 @@ import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
 import com.landawn.abacus.query.QueryUtil;
 import com.landawn.abacus.type.Type;
+import com.landawn.abacus.util.Beans;
 import com.landawn.abacus.util.BiMap;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.Clazz;
@@ -103,6 +107,10 @@ public abstract class DynamoDBExecutorBase {
     // Scope property flags by the complete owning bean type, which also distinguishes inherited class formats.
     protected static final Map<java.lang.reflect.Type, Map<PropInfo, Boolean>> jsonScalarFormatPool = new ConcurrentHashMap<>();
     protected static final Map<java.lang.reflect.Type, Map<PropInfo, Boolean>> jsonDateFormatPool = new ConcurrentHashMap<>();
+    private static final JsonDeserConfig STRING_MAP_VALUE_DESER_CONFIG = JsonDeserConfig.create().setMapValueType(String.class);
+    private static final JsonDeserConfig STRING_ELEMENT_DESER_CONFIG = JsonDeserConfig.create().setElementType(String.class);
+    private static final String[] OPTIONAL_DATE_FORMAT_ANNOTATIONS = { "com.alibaba.fastjson2.annotation.JSONField",
+            "com.fasterxml.jackson.annotation.JsonFormat" };
 
     /**
      * Constructor for SDK-specific subclasses.
@@ -124,13 +132,25 @@ public abstract class DynamoDBExecutorBase {
      * a setter), skip read-only properties ({@code PropInfo.isReadOnlyProperty}, including getter-only properties of an
      * {@code @AccessFieldByMethod} bean), and resolve dotted paths, converting their values as for the last property of the
      * path named directly. A missing intermediate bean is created through its no-args constructor and assigned first, and the
-     * value is then written into the instance its owner holds; an existing one is assigned into in place. An intermediate whose
+     * value is then written into the instance its owner holds; an existing one is assigned into in place. A read-only
+     * intermediate property whose getter returns {@code null} cannot be assigned one, so such an attribute is ignored without
+     * its value being decoded, as the property named directly is. An intermediate whose
      * accessors copy it (a getter returning a copy, a setter storing one) is written and then set on its owner again, so the
-     * value is kept. In a builder-based target bean, whose builder has no getters, the first intermediate of a path is the one
-     * created for an earlier dotted attribute of the item (a plain attribute of that property before it is replaced). A path
-     * through a collection property is left whole to the dependency's path setter, which writes into the first element of the
-     * collection, or into a new bean it adds when the collection is missing or empty; in a builder-based target bean it reads
-     * the first property of the path from the builder and fails the item with {@link ClassCastException}. A path
+     * value is kept. A dotted attribute that matches no property chain, or whose path ends at a read-only property, is skipped
+     * before its value is decoded, as an unmatched or read-only plain attribute is, so a value that cannot be decoded there does
+     * not fail the item (it did before the path was resolved first). In a mutable target bean, a dotted attribute after a plain
+     * attribute for the same property writes into the bean the plain attribute set, and a plain attribute after dotted ones
+     * replaces that bean. In a builder-based target bean, whose builder has no getters, the first intermediate of a path is the
+     * one created for the first dotted attribute of the item through that property, and every later dotted attribute through
+     * it is written into that same instance, which is then set on the builder again. A plain attribute for that property is
+     * therefore kept only when no dotted attribute through it follows in map iteration order: a later dotted attribute replaces
+     * it with that intermediate, which still holds the values of the earlier dotted attributes. From its first collection
+     * property on, a path is written by the dependency's path setter, which writes into the first element of the collection,
+     * or into a new bean it adds when the collection is missing or empty; the properties before the collection are resolved
+     * as above. A read-only property that returns {@code null} on that part of the path drops the attribute too, except in a
+     * bean the path setter creates (a new element, or a bean it creates for a {@code null} property after the collection),
+     * where it still fails the item with {@link UnsupportedOperationException}. In a builder-based target bean, a path whose
+     * first property is the collection reads it from the builder and fails the item with {@link ClassCastException}. A path
      * through a nested record or another bean without a no-args constructor fails the item ({@link IllegalArgumentException}
      * when the intermediate value is missing, {@link ClassCastException} when an earlier attribute already set it); such a
      * nested bean is read from an {@code M} attribute instead. A read-only property is skipped in every context,
@@ -141,6 +161,16 @@ public abstract class DynamoDBExecutorBase {
      * {@link UnsupportedOperationException}. Direct beans additionally retain the full-Type
      * conversions of the dependency's map-to-bean mapper; those conversions differ from both item scalar conversion and
      * JSON reads.</p>
+     *
+     * <p>An immutable target bean (a record, a bean built through a constructor over its field-backed properties, or a
+     * builder-based bean) is filled through its constructor arguments or its builder. A property it is not built from
+     * ({@code PropInfo.isSkippedOnWrite()}): a record's helper getter ({@code getX()}/{@code isX()}/{@code hasX()}) or another
+     * computed getter, which has no constructor argument, or a property the builder has no setter for, is skipped in every
+     * context like a read-only property. Its attribute is not decoded or converted, so a stored value that cannot be converted
+     * to the getter's type does not fail the item. The same holds for a dotted attribute whose path starts at such a property
+     * of an immutable target bean, or ends at such a property of a nested immutable bean. Only a bean parsed from the JSON text
+     * of an {@code S} attribute is read by abacus-common's JSON parser, which converts such a value before it drops it and so
+     * fails on one that cannot be converted.</p>
      *
      * @param <T> the bean type
      * @param <V> the type of the raw attribute values in {@code item}
@@ -171,7 +201,8 @@ public abstract class DynamoDBExecutorBase {
         final Map<String, String> column2FieldNameMap = QueryUtil.columnToPropNameMap(targetType.javaType());
         final BeanInfo entityInfo = ParserUtil.getBeanInfo(targetType.reflectType());
         final Object entity = entityInfo.createBeanResult();
-        final Map<PropInfo, Object> builderIntermediates = newBuilderIntermediates(entityInfo, entity);
+        final boolean usesBuilderIntermediates = needsBuilderIntermediates(entityInfo, entity);
+        Map<PropInfo, Object> builderIntermediates = null;
         final boolean jsonRead = context == MappingContext.JSON;
         PropInfo propInfo = null;
         String propName = null;
@@ -194,16 +225,21 @@ public abstract class DynamoDBExecutorBase {
 
             if (propInfo == null) {
                 if (!jsonRead && propName.indexOf(SK._PERIOD) > 0) { //NOSONAR
-                    final Object rawValue = valueDecoder.apply(propValue);
-                    // Convert a dotted path's value as the same property is converted at top level. The dependency's path
-                    // setter only applies its raw conversion: an SDK v1 buffer became "" or null, an SDK v2 byte[] for a
-                    // ByteBuffer an empty write-mode buffer, and typed containers, wrappers and enum codes skipped the item
-                    // rules. Paths it ignores (unresolvable, or ending at a read-only property) still pass the value unchanged.
+                    // Resolve the path before decoding propValue so unmatched or read-only dotted attributes skip nested
+                    // container decoding and match top-level unmatched/read-only behavior.
                     final List<PropInfo> chain = entityInfo.getPropInfoChain(propName);
-                    final PropInfo leafPropInfo = writableLeafOfPath(chain);
-                    final Object value = leafPropInfo == null ? rawValue : readPropertyValue(leafPropInfo, rawValue, context);
-                    if (leafPropInfo == null || !setDottedPathValue(entity, chain, value, builderIntermediates)) {
-                        entityInfo.setPropValue(entity, propName, value, true);
+                    final PropInfo leafPropInfo = writableLeafOfPath(chain, entityInfo.isImmutable);
+                    if (leafPropInfo != null) {
+                        if (usesBuilderIntermediates && builderIntermediates == null) {
+                            builderIntermediates = new HashMap<>();
+                        }
+                        final V rawValue = propValue;
+                        // Decoded only when it is written: a path through a read-only property whose getter returns null drops
+                        // the value, so a value that cannot be decoded must not fail the item there either.
+                        final Supplier<Object> value = () -> readPropertyValue(leafPropInfo, valueDecoder.apply(rawValue), context);
+                        if (!setDottedPathValue(entity, chain, value, builderIntermediates)) {
+                            entityInfo.setPropValue(entity, propName, value.get(), true);
+                        }
                     }
                 }
 
@@ -214,7 +250,13 @@ public abstract class DynamoDBExecutorBase {
             // isReadOnlyProperty (abacus-common 8.2+) also covers a field-backed getter-only property of an
             // @AccessFieldByMethod bean, whose setPropValue throws UnsupportedOperationException; testing only
             // field == null missed it and failed the whole item.
-            if (propInfo.isReadOnlyProperty || (jsonRead && propInfo.jsonXmlExpose == JsonXmlField.Direction.SERIALIZE_ONLY)) {
+            // WHY isSkippedOnWrite (abacus-common 8.3.5+) rather than isReadOnlyProperty alone: it also covers a property of an
+            // immutable bean that the bean is not built from, which is not "read-only" to abacus-common: a record's helper getter
+            // (getX()/isX()/hasX()) or a computed getter of a bean built through a constructor has no constructor slot, and a
+            // property the builder has no setter for has nowhere to go. setPropValue silently drops such a value, but only
+            // after it was decoded and converted here, so a stored value that no longer converts (the getter's return type
+            // changed, or the attribute was written by something else) failed the whole item for a value that is never used.
+            if (propInfo.isSkippedOnWrite() || (jsonRead && propInfo.jsonXmlExpose == JsonXmlField.Direction.SERIALIZE_ONLY)) {
                 continue;
             }
 
@@ -257,9 +299,14 @@ public abstract class DynamoDBExecutorBase {
      */
     private static Object readPropertyValue(final PropInfo propInfo, final Object rawValue, final MappingContext context) {
         final Type<?> propType = propInfo.jsonXmlType;
+        // Use propType.javaType() (the class of jsonXmlType) rather than propInfo.clazz (the class of propInfo.type) so one type
+        // drives parameterized JSON text, assignability, enum codes, and scalar conversion. Both already honour
+        // @JsonXmlField(type = ...); they differ only when the property also carries a different @Type (scope ALL or
+        // SERIALIZATION), which propInfo.type prefers while jsonXmlType prefers the @JsonXmlField type.
+        final Class<?> targetClass = propType.javaType();
 
         if (context == MappingContext.MAPPED_BEAN
-                || isGenericWrapper(propType) && (rawValue != null || context == MappingContext.ITEM && propType.javaType() == Holder.class)) {
+                || isGenericWrapper(propType) && (rawValue != null || context == MappingContext.ITEM && targetClass == Holder.class)) {
             final Object converted = convertContainerElement(rawValue, propType, context);
 
             if (context == MappingContext.ITEM && rawValue instanceof String && wrappedBinary(converted) instanceof final ByteBuffer buffer) {
@@ -271,7 +318,7 @@ public abstract class DynamoDBExecutorBase {
             return converted;
         } else if ((rawValue instanceof Collection && (propType.isCollection() || propType.isObjectArray())) || (rawValue instanceof Map && propType.isMap())) {
             return convertNativeContainer(rawValue, propType, context);
-        } else if (rawValue instanceof String && !propInfo.clazz.isInstance(rawValue) && isParameterizedValueType(propType)) {
+        } else if (rawValue instanceof String && !targetClass.isInstance(rawValue) && isParameterizedValueType(propType)) {
             // Text for a parameterized type, or for an array of one, is read with the complete type. Raw-class conversion
             // parsed "[1, 2]" into a Pair<Long, Long> or an Optional<Long>[] with Integer contents.
             return readJsonText((String) rawValue, propType);
@@ -281,35 +328,55 @@ public abstract class DynamoDBExecutorBase {
             return convertMismatchedValue(rawValue, propType, context);
         } else if (rawValue instanceof Map && propType.isBean()) {
             return convertContainerElement(rawValue, propType, context);
-        } else if (rawValue == null || propInfo.clazz.isAssignableFrom(rawValue.getClass())) {
+        } else if (rawValue == null || targetClass.isAssignableFrom(rawValue.getClass())) {
             return rawValue;
-        } else if (rawValue instanceof String && propType.javaType().isEnum()) {
+        } else if (rawValue instanceof String && targetClass.isEnum()) {
             // Use the property's enum representation: a CODE enum accepts both the constant names that toItem
             // writes and numeric codes, instead of the raw enum class reading a numeric code as an ordinal.
             return propType.valueOf((String) rawValue);
         } else {
-            return convertValue(rawValue, propInfo.clazz);
+            return convertValue(rawValue, targetClass);
         }
     }
 
     /**
      * Returns the last property of a dotted path, or {@code null} when the dependency's path setter ignores the path: no
-     * property chain matches it, or the chain ends at a read-only property.
+     * property chain matches it, or the chain ends at a read-only property; and when the value could not be kept: the chain
+     * ends at a property its immutable bean is not built from, or starts at such a property of the immutable target bean.
+     *
+     * @param chain the properties of the path, outermost first; empty when no property chain matches
+     * @param immutableTarget whether the target bean is immutable, so that it is filled through its constructor arguments or
+     *        its builder, which have none of the bean's getters
      */
-    private static PropInfo writableLeafOfPath(final List<PropInfo> chain) {
+    private static PropInfo writableLeafOfPath(final List<PropInfo> chain, final boolean immutableTarget) {
         if (chain.isEmpty()) {
             return null;
         }
 
+        // WHY: a record's helper getter or a computed getter of an immutable bean (no constructor slot, or no builder setter)
+        // is not read-only to abacus-common, so a path through or to one was decoded and converted, and the value then silently
+        // dropped: the first property of the path reads as null from the constructor arguments or the builder and its setter
+        // stores nothing. As for the same attribute named directly, a value that cannot be converted must not fail the item
+        // for a value that is never kept. A getter-only first property of a MUTABLE target is different: the path is written
+        // into the instance its getter returns (and dropped by setDottedPathValue when it returns none), so only the immutable
+        // target is tested.
+        if (immutableTarget && chain.get(0).isSkippedOnWrite()) {
+            return null;
+        }
+
         final PropInfo leaf = chain.get(chain.size() - 1);
-        return leaf.isReadOnlyProperty ? null : leaf;
+        return leaf.isSkippedOnWrite() ? null : leaf;
     }
 
     /**
-     * Writes {@code value} to the last property of the writable dotted path {@code chain} on {@code entity}, creating and
-     * assigning each missing intermediate bean as the dependency's path setter does (no-argument constructor, then the
-     * property's setter). Returns {@code false} without creating anything when an intermediate is a collection: such a path is
-     * left to the path setter, which adds the bean it creates to the collection before assigning the collection.
+     * Writes the value {@code value} supplies (decoded only then) to the last property of the writable dotted path
+     * {@code chain} on {@code entity}, creating and assigning each missing intermediate bean as the dependency's path setter
+     * does (no-argument constructor, then the property's setter). From the first collection property of the path on, the rest
+     * of the path is written by the path setter into the bean that holds the collection (it writes into the first element, or
+     * into a new bean it adds to the collection); when that collection is the first property of the path, {@code false} is
+     * returned without creating anything and the caller leaves the whole path to the path setter. Before the path setter is
+     * used, the values it would walk are read: if it would reach a read-only property whose getter returns {@code null}, the
+     * value is dropped instead, as below (a read-only property of a bean the path setter creates is not seen and still fails).
      * <p>
      * The path setter writes the rest of the path into the instance it created, or into whatever the getter returns, so the
      * value was silently lost when an accessor copies: a setter that stores a copy of its argument (PropInfo calls the setter of
@@ -318,36 +385,50 @@ public abstract class DynamoDBExecutorBase {
      * the same instance twice is written in place; any other is written and then set on its owner again, innermost first, so
      * the owner stores it through its setter (a copying setter stores a copy that holds the value). A getter's copy replaces the
      * stored instance this way, so it must copy every property. A read-only intermediate whose getter copies cannot be set
-     * again, and the value is lost there as before.
+     * again, and the value is lost there as before. A read-only intermediate whose getter returns {@code null} cannot be
+     * assigned at all, so the value is dropped there (nothing is created for that property).
      * <p>
      * For an immutable bean built through its builder, {@code entity} is the builder, which has none of the bean's getters, so
      * the first intermediate of each path is the one created for an earlier dotted column of the same row, kept in
-     * {@code builderIntermediates} (see {@link #newBuilderIntermediates(BeanInfo, Object)}) and set on the builder after each
-     * write; a plain column of that property read before the dotted column is replaced by it.
+     * {@code builderIntermediates} (see {@link #needsBuilderIntermediates(BeanInfo, Object)}) and set on the builder after each
+     * write. A plain column for that property does not replace the kept intermediate: it is kept only when no dotted column
+     * through the property follows it in iteration order, since the next one sets the kept intermediate (holding the values of
+     * the earlier dotted columns) on the builder again.
      *
-     * @return {@code true} if the value was written, {@code false} if the path is left to the path setter
+     * @return {@code true} if the value was written, or dropped at a read-only intermediate whose getter returns {@code null};
+     *         {@code false} if the whole path is left to the path setter (its first property is a collection)
      * @throws RuntimeException if reading or writing a property, or creating an intermediate bean, fails (as in the path setter)
      */
-    private static boolean setDottedPathValue(final Object entity, final List<PropInfo> chain, final Object value,
+    private static boolean setDottedPathValue(final Object entity, final List<PropInfo> chain, final Supplier<?> value,
             final Map<PropInfo, Object> builderIntermediates) {
         final int last = chain.size() - 1;
+        // The first collection property of the path (last when there is none). From it on, the path is left to the path setter,
+        // which picks the element bean (the first one, or a new one it adds) and keeps a Set consistent while the element changes.
+        int end = last;
 
-        // A collection intermediate leaves the whole path to the path setter before anything is created here: stopping part-way
-        // left beans created here for the path setter to walk again through getters, and a getter that returns a copy then
-        // lost the value the path setter alone used to keep.
         for (int i = 0; i < last; i++) {
             if (chain.get(i).type.isCollection()) {
-                return false;
+                end = i;
+                break;
             }
         }
 
-        // path[i] holds path[i + 1] through chain.get(i); bit i of setAgain marks an intermediate that is not known to be the
-        // instance its owner stores, which must be set on its owner again once the value is written into it.
-        final Object[] path = new Object[last + 1];
-        long setAgain = 0;
+        if (end == 0) {
+            // WHY: the path setter fails the item with UnsupportedOperationException at a read-only property that returns null
+            // (it cannot assign the bean or collection it creates there), where the same property named directly is skipped:
+            // drop the value there too, before it is decoded. A builder has none of the bean's getters to walk (the path setter
+            // reads the first property from it and fails with ClassCastException, as documented).
+            return builderIntermediates == null && reachesNullReadOnlyProperty(entity, chain, 0, last);
+        }
+
+        // path[i] holds path[i + 1] through chain.get(i); setAgain[i] marks an intermediate that is not known to be the
+        // instance its owner stores, which must be set on its owner again once the value is written into it. A lazy boolean[]
+        // avoids both allocation in the common non-copying case and 64-bit shift wrap-around (1L << i) on deep paths.
+        final Object[] path = new Object[end + 1];
+        boolean[] setAgain = null;
         path[0] = entity;
 
-        for (int i = 0; i < last; i++) {
+        for (int i = 0; i < end; i++) {
             final PropInfo propInfo = chain.get(i);
             final Object owner = path[i];
             Object intermediate;
@@ -362,11 +443,25 @@ public abstract class DynamoDBExecutorBase {
                     builderIntermediates.put(propInfo, intermediate);
                 }
 
-                setAgain |= 1L << i;
+                if (setAgain == null) {
+                    setAgain = new boolean[end];
+                }
+                setAgain[i] = true;
             } else {
                 intermediate = propInfo.getPropValue(owner);
 
                 if (intermediate == null) {
+                    if (propInfo.isReadOnlyProperty) {
+                        // WHY: a read-only property (a getter-only computed property of an @Entity bean) that returns null has no
+                        // instance to write into and cannot be assigned one: setPropValue throws UnsupportedOperationException,
+                        // which failed the whole item, while the same property named directly (an M attribute) is skipped. The
+                        // value is dropped instead, before it is decoded. An intermediate created above for a shallower property
+                        // of the same path stays assigned (empty) to its mutable owner, as when that property is read from an M
+                        // attribute holding the read-only one; a builder's first intermediate is still set on the builder only
+                        // by a write.
+                        return true;
+                    }
+
                     final Object created = N.newInstance(propInfo.clazz);
                     propInfo.setPropValue(owner, created);
                     intermediate = propInfo.getPropValue(owner);
@@ -375,22 +470,49 @@ public abstract class DynamoDBExecutorBase {
                     // getter copies (or returns nothing), and the created instance is written and then set again.
                     if (intermediate != created && (intermediate == null || propInfo.getPropValue(owner) != intermediate)) {
                         intermediate = created;
-                        setAgain |= 1L << i;
+                        if (setAgain == null) {
+                            setAgain = new boolean[end];
+                        }
+                        setAgain[i] = true;
                     }
                 } else if (propInfo.getPropValue(owner) != intermediate) {
                     // A copying getter: the copy read first is written and then set again.
-                    setAgain |= 1L << i;
+                    if (setAgain == null) {
+                        setAgain = new boolean[end];
+                    }
+                    setAgain[i] = true;
                 }
             }
 
             path[i + 1] = intermediate;
         }
 
-        chain.get(last).setPropValue(path[last], value);
+        if (end == last) {
+            chain.get(last).setPropValue(path[last], value.get());
+        } else {
+            // WHY: the rest of the path, from the collection property on, is written by the path setter into the bean that holds
+            // the collection, not from the entity: walking again from the entity through the getters of the beans created or
+            // read above gave a getter that returns a copy a detached instance, and lost the value. The same read-only check
+            // as above applies to the part the path setter walks.
+            if (reachesNullReadOnlyProperty(path[end], chain, end, last)) {
+                return true;
+            }
 
-        for (int i = last - 1; setAgain != 0 && i >= 0; i--) {
-            if ((setAgain & (1L << i)) != 0 && !chain.get(i).isReadOnlyProperty) {
-                chain.get(i).setPropValue(path[i], path[i + 1]);
+            final StringBuilder rest = new StringBuilder(chain.get(end).name);
+
+            for (int i = end + 1; i <= last; i++) {
+                rest.append(SK._PERIOD).append(chain.get(i).name);
+            }
+
+            // The owner's bean info is the one getPropInfoChain resolved the rest of the chain through (the property's full type).
+            ParserUtil.getBeanInfo(chain.get(end - 1).type.reflectType()).setPropValue(path[end], rest.toString(), value.get(), true);
+        }
+
+        if (setAgain != null) {
+            for (int i = end - 1; i >= 0; i--) {
+                if (setAgain[i] && !chain.get(i).isReadOnlyProperty) {
+                    chain.get(i).setPropValue(path[i], path[i + 1]);
+                }
             }
         }
 
@@ -398,12 +520,59 @@ public abstract class DynamoDBExecutorBase {
     }
 
     /**
-     * Returns the map in which {@link #setDottedPathValue(Object, List, Object, Map)} keeps the first intermediates of the
-     * dotted paths of one row when {@code entity}, the result of {@link BeanInfo#createBeanResult()}, is the builder of an
-     * immutable bean, or {@code null} for any other result (a mutable bean, or the constructor arguments of a record).
+     * Returns whether the dependency's path setter, writing the path {@code chain} from property {@code from} on into
+     * {@code owner}, would reach a read-only property whose getter returns {@code null}, where it fails with
+     * {@link UnsupportedOperationException}. Only existing values are read (nothing is created or changed): a collection is
+     * followed into its first element, the one the path setter writes into, and the walk stops where the path setter would
+     * create a bean (a {@code null} writable property, an empty collection or a {@code null} first element), whose properties
+     * are not known before it exists.
+     *
+     * @param owner the bean that holds {@code chain.get(from)}
+     * @param chain the properties of the path, outermost first
+     * @param from the index of the first property to read from {@code owner}
+     * @param last the index of the last property of the path, which is not read
      */
-    private static Map<PropInfo, Object> newBuilderIntermediates(final BeanInfo entityInfo, final Object entity) {
-        return entityInfo.isImmutable && !(entity instanceof Object[]) ? new HashMap<>() : null;
+    private static boolean reachesNullReadOnlyProperty(Object owner, final List<PropInfo> chain, final int from, final int last) {
+        for (int i = from; i < last; i++) {
+            final PropInfo propInfo = chain.get(i);
+            final Object propValue = propInfo.getPropValue(owner);
+
+            if (propValue == null) {
+                return propInfo.isReadOnlyProperty;
+            }
+
+            if (propInfo.type.isCollection()) {
+                final Iterator<?> iter = ((Collection<?>) propValue).iterator();
+
+                if (!iter.hasNext() || (owner = iter.next()) == null) {
+                    return false;
+                }
+            } else {
+                owner = propValue;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Returns whether {@code entity}, the result of {@link BeanInfo#createBeanResult()}, is the builder of an immutable bean
+     * that requires a per-row map of first intermediates when {@link #setDottedPathValue(Object, List, Supplier, Map)} writes
+     * dotted paths (as opposed to a mutable bean or the constructor arguments {@code Object[]} of a record).
+     */
+    private static boolean needsBuilderIntermediates(final BeanInfo entityInfo, final Object entity) {
+        return entityInfo.isImmutable && !(entity instanceof Object[]);
+    }
+
+    /**
+     * Reads {@link JsonXmlField} from {@code property.field} only, the same place PropInfo reads dateFormat, numberFormat and
+     * hasFormat from, so the annotation always agrees with the formats PropInfo applies. {@code @JsonXmlField} is
+     * {@code @Target(FIELD)}, so this returns exactly what {@code property.getAnnotation} would (abacus-common merges the field,
+     * getter and setter annotations into one map when it builds the PropInfo, and that lookup is no slower); the choice is about
+     * the source, not speed, and does not change which annotation is found.
+     */
+    private static JsonXmlField fieldJsonXmlAnnotation(final PropInfo property) {
+        return property.field == null ? null : property.field.getAnnotation(JsonXmlField.class);
     }
 
     /**
@@ -421,18 +590,13 @@ public abstract class DynamoDBExecutorBase {
         }
 
         if (Number.class.equals(propInfo.jsonXmlType.javaType())) {
-            final JsonXmlField fieldConfig = propInfo.getAnnotation(JsonXmlField.class);
-            final JsonXmlConfig beanConfig = beanInfo.getAnnotation(JsonXmlConfig.class);
-            final String numberFormat = fieldConfig != null && Strings.isNotEmpty(fieldConfig.numberFormat()) ? fieldConfig.numberFormat()
-                    : beanConfig == null ? null : beanConfig.numberFormat();
-
-            if (Strings.isBlank(numberFormat) && (fieldConfig == null || Strings.isBlank(fieldConfig.dateFormat()))) {
+            if (!hasJsonScalarFormat(beanInfo, propInfo)) {
                 // Number is abstract and its Type has no String factory. Use the JSON parser's numeric
                 // inference, as before, unless PropInfo has an explicit format to apply or reject.
                 return readNumberText(value);
             }
         } else if (isNumericWrapper(propInfo.jsonXmlType)) {
-            final JsonXmlField fieldConfig = propInfo.getAnnotation(JsonXmlField.class);
+            final JsonXmlField fieldConfig = fieldJsonXmlAnnotation(propInfo);
 
             if (hasJsonDateFormat(beanInfo, propInfo)) {
                 // Honor every date-format annotation recognized by PropInfo before specializing numeric wrappers.
@@ -444,7 +608,7 @@ public abstract class DynamoDBExecutorBase {
             // and its pattern trimming so native containers read the same values as serialized JSON containers.
             final String numberFormat = fieldConfig == null ? null : Strings.trim(fieldConfig.numberFormat());
 
-            if (!Strings.isBlank(numberFormat)) {
+            if (Strings.isNotEmpty(numberFormat)) {
                 return parseFormattedNumber(value, numberFormat, propInfo.jsonXmlType);
             } else if (needsNumberInference(propInfo.jsonXmlType)) {
                 return readJsonScalar(value, propInfo.jsonXmlType);
@@ -471,9 +635,9 @@ public abstract class DynamoDBExecutorBase {
         final BeanInfo beanInfo = ParserUtil.getBeanInfo(type.reflectType());
         // Check the current instantiation first; its resolved properties may already contain a numeric wrapper.
         for (final PropInfo property : beanInfo.propInfoList) {
-            final JsonXmlField config = property.getAnnotation(JsonXmlField.class);
+            final JsonXmlField config = fieldJsonXmlAnnotation(property);
             if (property.jsonXmlExpose != JsonXmlField.Direction.SERIALIZE_ONLY && isNumericWrapper(property.jsonXmlType) && config != null
-                    && !Strings.isBlank(config.numberFormat())) {
+                    && Strings.isNotEmpty(Strings.trim(config.numberFormat()))) {
                 return true;
             }
         }
@@ -536,8 +700,8 @@ public abstract class DynamoDBExecutorBase {
             if (property.jsonXmlExpose == JsonXmlField.Direction.SERIALIZE_ONLY) {
                 continue;
             }
-            final JsonXmlField config = property.getAnnotation(JsonXmlField.class);
-            if (config != null && !Strings.isBlank(config.numberFormat()) || hasReachableJsonNumberFormat(property.jsonXmlType, visited)) {
+            final JsonXmlField config = fieldJsonXmlAnnotation(property);
+            if (config != null && Strings.isNotEmpty(Strings.trim(config.numberFormat())) || hasReachableJsonNumberFormat(property.jsonXmlType, visited)) {
                 return true;
             }
         }
@@ -560,18 +724,20 @@ public abstract class DynamoDBExecutorBase {
         final Object decoded;
         if (text.charAt(0) == '{') {
             final JsonObject values = N.fromJson(text, JsonObject.class);
-            final JsonObject fragments = N.fromJson(text, JsonDeserConfig.create().setMapValueType(String.class), JsonObject.class);
-            final JsonObject result = new JsonObject();
-            for (int i = 0; i < values.entries.size(); i++) {
+            final JsonObject fragments = N.fromJson(text, STRING_MAP_VALUE_DESER_CONFIG, JsonObject.class);
+            final int entryCount = values.entries.size();
+            final JsonObject result = new JsonObject(entryCount);
+            for (int i = 0; i < entryCount; i++) {
                 final Map.Entry<String, Object> entry = values.entries.get(i);
                 result.put(entry.getKey(), new JsonValue((String) fragments.entries.get(i).getValue(), entry.getValue()));
             }
             decoded = result;
         } else {
             final List<?> values = N.fromJson(text, List.class);
-            final List<String> fragments = N.fromJson(text, JsonDeserConfig.create().setElementType(String.class), List.class);
-            final List<Object> result = new ArrayList<>(values.size());
-            for (int i = 0; i < values.size(); i++) {
+            final List<String> fragments = N.fromJson(text, STRING_ELEMENT_DESER_CONFIG, List.class);
+            final int elementCount = values.size();
+            final List<Object> result = new ArrayList<>(elementCount);
+            for (int i = 0; i < elementCount; i++) {
                 result.add(new JsonValue(fragments.get(i), values.get(i)));
             }
             decoded = result;
@@ -583,7 +749,19 @@ public abstract class DynamoDBExecutorBase {
     /** Maps keep their usual last-value-wins behavior; beans additionally need every name in source order. */
     protected static final class JsonObject extends LinkedHashMap<String, Object> {
         private static final long serialVersionUID = 1L;
-        private final List<Map.Entry<String, Object>> entries = new ArrayList<>();
+        private final List<Map.Entry<String, Object>> entries;
+
+        /**
+         * Creates an empty JSON object that records every entry in source order.
+         */
+        public JsonObject() {
+            this.entries = new ArrayList<>();
+        }
+
+        JsonObject(final int expectedSize) {
+            super(Math.max(4, (int) (expectedSize / 0.75f) + 1));
+            this.entries = new ArrayList<>(expectedSize);
+        }
 
         @Override
         public Object put(final String key, final Object value) {
@@ -598,8 +776,9 @@ public abstract class DynamoDBExecutorBase {
      *
      * <p>The input array is interpreted as alternating key-value pairs in the form
      * {@code [name1, value1, name2, value2, ...]}. Each name element must be a
-     * {@link String}; a non-String (or {@code null}) name causes an
-     * {@link IllegalArgumentException} to be thrown. The corresponding value is
+     * non-empty {@link String}; a non-String, {@code null} or empty name causes an
+     * {@link IllegalArgumentException} to be thrown (the names become DynamoDB
+     * attribute names, which must not be empty). The corresponding value is
      * stored as-is. The returned map is a {@link LinkedHashMap}, so iteration
      * order matches the order of the pairs in the input array. If a name occurs
      * more than once, the later value overwrites the earlier one (but the original
@@ -613,6 +792,10 @@ public abstract class DynamoDBExecutorBase {
      *
      * // Negative: a non-String name is rejected.
      * DynamoDBExecutorBase.asProps(new Object[] { 100, "hundred" });
+     * // throws IllegalArgumentException
+     *
+     * // Negative: an empty name is rejected.
+     * DynamoDBExecutorBase.asProps(new Object[] { "", "blank" });
      * // throws IllegalArgumentException
      *
      * // Duplicate name: later value overwrites, original position retained.
@@ -641,7 +824,7 @@ public abstract class DynamoDBExecutorBase {
      * @return a new {@link LinkedHashMap} containing the supplied pairs in order;
      *         an empty map if {@code propNameAndValues} is {@code null}
      * @throws IllegalArgumentException if {@code propNameAndValues} has an odd length,
-     *         or if any property name is not a {@link String}
+     *         or if any property name is not a {@link String} or is empty
      */
     public static Map<String, Object> asProps(final Object[] propNameAndValues) throws IllegalArgumentException {
         if (propNameAndValues == null) {
@@ -656,6 +839,12 @@ public abstract class DynamoDBExecutorBase {
             if (!(propNameAndValues[i] instanceof String)) {
                 throw new IllegalArgumentException("Parameters must be property name-value pairs whose names are Strings, but found "
                         + (propNameAndValues[i] == null ? "null" : propNameAndValues[i].getClass().getName()) + " at index " + i);
+            }
+
+            // The names become DynamoDB attribute names (toItem/toUpdateItem of an Object[]), which DynamoDB rejects when empty;
+            // asItem/asUpdateItem reject an empty name locally too.
+            if (((String) propNameAndValues[i]).isEmpty()) {
+                throw new IllegalArgumentException("Property name must not be empty, but found an empty name at index " + i);
             }
         }
 
@@ -693,11 +882,11 @@ public abstract class DynamoDBExecutorBase {
     }
 
     protected static boolean findJsonScalarFormat(final BeanInfo beanInfo, final PropInfo property) {
-        final JsonXmlField field = property.getAnnotation(JsonXmlField.class);
+        final JsonXmlField field = fieldJsonXmlAnnotation(property);
         final JsonXmlConfig bean = beanInfo.getAnnotation(JsonXmlConfig.class);
         final String numberFormat = field != null && Strings.isNotEmpty(field.numberFormat()) ? field.numberFormat()
                 : bean != null && property.type.isNumber() ? bean.numberFormat() : null;
-        return !Strings.isBlank(numberFormat) || hasJsonDateFormat(beanInfo, property);
+        return Strings.isNotEmpty(Strings.trim(numberFormat)) || hasJsonDateFormat(beanInfo, property);
     }
 
     protected static boolean hasJsonDateFormat(final BeanInfo beanInfo, final PropInfo property) {
@@ -710,7 +899,7 @@ public abstract class DynamoDBExecutorBase {
      * suppress lower-priority formats. Use trim rather than isBlank: control characters and Unicode spaces differ.
      */
     protected static boolean findJsonDateFormat(final BeanInfo beanInfo, final PropInfo property) {
-        final JsonXmlField field = property.getAnnotation(JsonXmlField.class);
+        final JsonXmlField field = fieldJsonXmlAnnotation(property);
         if (field != null && Strings.isNotEmpty(field.dateFormat())) {
             return Strings.isNotEmpty(Strings.trim(field.dateFormat()));
         }
@@ -718,8 +907,9 @@ public abstract class DynamoDBExecutorBase {
         // PropInfo also recognizes these optional annotation APIs. Inspect their pattern without
         // making either JSON library a required runtime dependency of the DynamoDB executors.
         if (property.field != null) {
-            for (final String name : List.of("com.alibaba.fastjson2.annotation.JSONField", "com.fasterxml.jackson.annotation.JsonFormat")) {
-                for (final java.lang.annotation.Annotation annotation : property.field.getAnnotations()) {
+            final java.lang.annotation.Annotation[] annotations = property.field.getAnnotations();
+            for (final String name : OPTIONAL_DATE_FORMAT_ANNOTATIONS) {
+                for (final java.lang.annotation.Annotation annotation : annotations) {
                     if (!annotation.annotationType().getName().equals(name)) {
                         continue;
                     }
@@ -817,8 +1007,9 @@ public abstract class DynamoDBExecutorBase {
      */
     protected static Object readNestedBoolean(final BeanInfo beanInfo, final PropInfo propInfo, final Boolean value) {
         final String text = value.toString();
+        final Class<?> targetClass = propInfo.jsonXmlType.javaType();
 
-        if (Boolean.class.equals(propInfo.clazz) || !propInfo.clazz.isAssignableFrom(Boolean.class)) {
+        if (Boolean.class.equals(targetClass) || !targetClass.isAssignableFrom(Boolean.class)) {
             return readNestedPropValue(beanInfo, propInfo, text);
         }
 
@@ -1022,10 +1213,20 @@ public abstract class DynamoDBExecutorBase {
      * any other value, and for a target that can hold the buffer: its own type or a supertype, a collection, or an object array
      * whose elements can be the buffer (these receive the buffer as is, or as their single element).
      *
-     * <p>abacus-common converts a ByteBuffer to another type only through its write-mode text form, which is empty for the
-     * read-mode buffer of a {@code B} attribute: a String became {@code ""}, and a number, date, UUID, enum, bean, map or typed
-     * array {@code null} (a primitive its default), silently losing the attribute that SDK v2 converts from its bytes (failing,
-     * for example, for a number, and keeping the bytes' text {@code "[1, 2, 3]"} for a String).</p>
+     * <p>abacus-common converts a ByteBuffer to another scalar, bean, map or typed-array type only through its write-mode text
+     * form, which is empty for the read-mode buffer of a {@code B} attribute: a String became {@code ""}, and a number, date,
+     * UUID, enum, bean, map or typed array {@code null} (a primitive its default), silently losing the attribute that SDK v2
+     * converts from its bytes (failing, for example, for a number, and keeping the bytes' text {@code "[1, 2, 3]"} for a
+     * String).</p>
+     *
+     * <p>A raw {@code Optional}, {@code Nullable} or {@code Holder} class (or one with an {@code Object} element) is the
+     * exception on the abacus-common side: it is not converted through text but holds the value it is given as is (a
+     * {@code Boolean}, a {@code List}, a {@code Map}, a {@code byte[]}). The buffer is still copied to its readable bytes for
+     * such a target, although the wrapper could hold the buffer: a raw wrapper row class
+     * ({@code toValue}/{@code toList}/{@code getItem} with {@code Optional.class}, for example) then holds a {@code byte[]}
+     * for a {@code B} attribute with both SDKs, instead of a {@code ByteBuffer} with SDK v1 and a {@code byte[]} with SDK v2.
+     * (A wrapper declared as a bean property does not come through here for a {@code B} attribute of an item: it keeps the
+     * SDK's own value, a {@code ByteBuffer} with SDK v1.)</p>
      *
      * @param value the decoded value
      * @param targetClass the class the value is converted to
@@ -1351,7 +1552,7 @@ public abstract class DynamoDBExecutorBase {
                 // Number has no String factory, so the dependency rejects every Number key text. Infer those keys as
                 // JSON does, and keep its collision check for keys inferred to the same value.
                 final boolean inferNumberKeys = needsNumberInference(keyType);
-                final Map<Object, Object> convertedValues = new LinkedHashMap<>();
+                final Map<Object, Object> convertedValues = N.newLinkedHashMap(((Map<?, ?>) value).size());
 
                 for (final Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
                     final Object key = inferNumberKeys && entry.getKey() instanceof String ? readJsonScalar((String) entry.getKey(), keyType) : entry.getKey();
@@ -1624,12 +1825,83 @@ public abstract class DynamoDBExecutorBase {
     protected static String getAttrName(final PropInfo propInfo, final NamingPolicy namingPolicy) {
         if (propInfo.columnName.isPresent()) {
             return propInfo.columnName.get();
-        } else if (namingPolicy == NamingPolicy.CAMEL_CASE) {
+        } else if (namingPolicy == NamingPolicy.CAMEL_CASE || namingPolicy == NamingPolicy.NO_CHANGE) {
             return propInfo.name;
         } else {
             // Called for every property of every written entity; NamingPolicy.convert is pure but uncached (~100 ns and
             // an allocation per call). Keys are bean property names, so each cache is bounded by the bean metadata.
             return attrNamePool.get(namingPolicy).computeIfAbsent(propInfo.name, namingPolicy::convert);
+        }
+    }
+
+    /**
+     * Rejects an entity class in which a property other than an ID property maps to one of the mapper's primary-key attribute
+     * names (an {@code @Column} name equal to the key attribute, or a property name the naming policy turns into it).
+     *
+     * <p>Such a mapping is ambiguous: an item has one attribute per name, so a put would write that property's value over the
+     * validated key value, bypassing the key checks, while an update would have to drop the property. The mapper therefore
+     * refuses the class instead of picking one meaning.</p>
+     *
+     * @param beanInfo the metadata of the entity class (the mapper's class, or the runtime subclass of a mapped entity)
+     * @param keyPropInfos the mapper's ID properties; matched by property name, so the same-named property of a subclass counts as
+     *        the ID property
+     * @param keyAttrNames the DynamoDB key attribute names of {@code keyPropInfos}, in the same order
+     * @param namingPolicy the mapper's naming policy
+     * @throws IllegalArgumentException if a non-ID property of {@code beanInfo} maps to a key attribute name
+     */
+    protected static void checkNoKeyAttributeAlias(final BeanInfo beanInfo, final List<PropInfo> keyPropInfos, final List<String> keyAttrNames,
+            final NamingPolicy namingPolicy) throws IllegalArgumentException {
+        for (final PropInfo propInfo : beanInfo.propInfoList) {
+            if (propInfo.name.equals(keyPropInfos.get(0).name) || (keyPropInfos.size() == 2 && propInfo.name.equals(keyPropInfos.get(1).name))) {
+                continue;
+            }
+
+            final int keyIndex = keyAttrNames.indexOf(getAttrName(propInfo, namingPolicy));
+
+            if (keyIndex >= 0) {
+                throw new IllegalArgumentException("Property '" + propInfo.name + "' of " + ClassUtil.getCanonicalClassName(beanInfo.clazz)
+                        + " maps to DynamoDB key attribute '" + keyAttrNames.get(keyIndex) + "' of ID property '" + keyPropInfos.get(keyIndex).name
+                        + "'; a put would write its value over the key. Give it another @Column name");
+            }
+        }
+    }
+
+    /**
+     * Rejects a read into a concrete entity class that abacus-common can create no instance of, with an
+     * {@link IllegalArgumentException} that names the class and the remedy instead of abacus-common's
+     * {@link UnsupportedOperationException}. A mapper calls it before its first read (writes do not need an instance).
+     *
+     * <p>abacus-common creates a bean through its no-args constructor (a private one included) only when the class also has a
+     * setter or a public non-final field, and the constructor can be invoked. Any other class is immutable to it, even with a
+     * no-args constructor, and is built through a builder, a record's canonical constructor, or a constructor taking all its
+     * properties (or, failing that, if it has computed getter-only properties, its field-backed properties) in declaration
+     * order. An immutable class with none of these fails every read with {@link UnsupportedOperationException}, whatever the
+     * item holds. An abstract class or an interface is not checked here.</p>
+     *
+     * @param beanInfo the metadata of the mapper's entity class
+     * @throws IllegalArgumentException if the class is concrete and no item can be read into it
+     */
+    protected static void checkReadableEntityClass(final BeanInfo beanInfo) throws IllegalArgumentException {
+        final Class<?> cls = beanInfo.clazz;
+
+        // WHY: a class with getters only and a no-args constructor (the common JPA-style entity) is written by putItem, while
+        // every read of it failed with abacus-common's "No all arguments constructor found". The test is the read's own first
+        // step: for an immutable class without a builder, createBeanResult() runs no application code (it copies the default
+        // constructor arguments) and throws UnsupportedOperationException exactly when no constructor over the properties
+        // exists. A mutable class, a builder-based one (whose builder factory is application code) and an abstract one are
+        // never refused here.
+        if (!beanInfo.isImmutable || Modifier.isAbstract(cls.getModifiers()) || Beans.getBuilderInfo(cls) != null) {
+            return;
+        }
+
+        try {
+            beanInfo.createBeanResult();
+        } catch (final UnsupportedOperationException e) {
+            throw new IllegalArgumentException("No item can be read into entity class " + ClassUtil.getCanonicalClassName(cls)
+                    + ": abacus-common treats it as immutable (it has neither a setter nor a public non-final field, or no no-args"
+                    + " constructor that can be invoked), and it has neither a builder nor a constructor taking all its properties (or,"
+                    + " if it has computed getter-only properties, its field-backed properties) in declaration order. Add setters with a"
+                    + " no-args constructor (which may be private) that does not throw, a builder, or such a constructor", e);
         }
     }
 

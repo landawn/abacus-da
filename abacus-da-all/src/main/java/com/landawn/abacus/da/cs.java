@@ -207,9 +207,19 @@ public final class cs { // NOSONAR
     public static final String codecRegistry = "codecRegistry";
 
     /**
+     * Parameter name for a MongoDB {@code MongoCollection} instance.
+     */
+    public static final String coll = "coll";
+
+    /**
      * Parameter name for a collection of elements.
      */
     public static final String collection = "collection";
+
+    /**
+     * Parameter name for a {@code MongoCollectionExecutor} instance (synchronous or reactive-streams).
+     */
+    public static final String collectionExecutor = "collectionExecutor";
 
     /**
      * Parameter name for the name of a MongoDB collection.
@@ -255,6 +265,11 @@ public final class cs { // NOSONAR
      * Parameter name for a Cypher query string.
      */
     public static final String cypher = "cypher";
+
+    /**
+     * Parameter name for a synchronous {@code DynamoDBExecutor} instance.
+     */
+    public static final String dbExecutor = "dbExecutor";
 
     /**
      * Parameter name for an HBase {@code Delete} operation.
@@ -410,6 +425,11 @@ public final class cs { // NOSONAR
      * Parameter name for the complete text emitted after a FROM keyword.
      */
     public static final String fromClause = "fromClause";
+
+    /**
+     * Parameter name for a function callback.
+     */
+    public static final String func = "func";
 
     /**
      * Parameter name for an HBase {@code Get} operation.
@@ -712,6 +732,11 @@ public final class cs { // NOSONAR
     public static final String result = "result";
 
     /**
+     * Parameter name for the result class mapped by a collection mapper.
+     */
+    public static final String resultClass = "resultClass";
+
+    /**
      * Parameter name for an HBase result scanner.
      */
     public static final String resultScanner = "resultScanner";
@@ -870,6 +895,11 @@ public final class cs { // NOSONAR
      * Parameter name for the name of a Cassandra user-defined type.
      */
     public static final String userTypeName = "userTypeName";
+
+    /**
+     * Parameter name for a MongoDB UUID representation.
+     */
+    public static final String uuidRepresentation = "uuidRepresentation";
 
     /**
      * Parameter name for a value to encode or convert.

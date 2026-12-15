@@ -651,37 +651,55 @@ public class AnyDeleteTest extends TestBase {
 
     /**
      * Verifies the failed-add cleanup for the other failure the {@code @throws} names ("the cell exceeds HBase's maximum size"):
-     * of(rowKey, ts, familyMap) does not check the row length, so every add* then fails building its KeyValue ("Row &gt; 32767").
+     * a copied native delete built with HBase's {@code Delete(byte[], long, NavigableMap)}, which does not check the row length,
+     * makes every add* fail building its KeyValue ("Row &gt; 32767"). (of(rowKey, ts, familyMap) itself now rejects such a row.)
      * The entry the call created is removed for a named family and for a {@code null} family (a {@code null} key in the
-     * BYTES_COMPARATOR map), and the exception is HBase's own, unwrapped.
+     * BYTES_COMPARATOR map), the exception carries HBase's message, and a cell already queued for the family is kept (before this fix
+     * the addFamily overloads emptied it before failing).
      */
     @Test
     public void testFailedAdd_oversizedRowFromFamilyMapFactory_removesTheNewEntry_r2sliceP() {
         final byte[] longRow = new byte[Short.MAX_VALUE + 1];
         Arrays.fill(longRow, (byte) 'r');
 
+        assertThrows(IllegalArgumentException.class, () -> AnyDelete.of(longRow, 7L, new TreeMap<byte[], List<Cell>>(Bytes.BYTES_COMPARATOR)));
+
         final List<java.util.function.Consumer<AnyDelete>> adders = new java.util.ArrayList<>(addersFor("cf"));
         adders.addAll(nullFamilyAdders());
 
         org.junit.jupiter.api.Assertions.assertAll(adders.stream().map(adder -> (org.junit.jupiter.api.function.Executable) () -> {
-            final AnyDelete delete = AnyDelete.of(longRow, 7L, new TreeMap<byte[], List<Cell>>(Bytes.BYTES_COMPARATOR));
+            final AnyDelete delete = AnyDelete.of(new Delete(longRow, 7L, new TreeMap<byte[], List<Cell>>(Bytes.BYTES_COMPARATOR)));
             final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> adder.accept(delete));
 
             assertEquals("Row > " + Short.MAX_VALUE, e.getMessage());
-            assertEquals(org.apache.hadoop.hbase.KeyValue.class.getName(), e.getStackTrace()[0].getClassName());
             assertTrue(delete.isEmpty());
             assertEquals(0, delete.numFamilies());
+
+            // with a cell already queued for "cf", the failed call leaves it in place (no family emptied into a whole-row delete)
+            final NavigableMap<byte[], List<Cell>> familyMap = new TreeMap<>(Bytes.BYTES_COMPARATOR);
+            final List<Cell> queued = new java.util.ArrayList<>();
+            queued.add(new org.apache.hadoop.hbase.KeyValue(Bytes.toBytes("row"), Bytes.toBytes("cf"), Bytes.toBytes("x"), 3L,
+                    org.apache.hadoop.hbase.KeyValue.Type.DeleteColumn));
+            familyMap.put(Bytes.toBytes("cf"), queued);
+            final AnyDelete withQueued = AnyDelete.of(new Delete(longRow, 7L, familyMap));
+
+            final IllegalArgumentException e2 = assertThrows(IllegalArgumentException.class, () -> adder.accept(withQueued));
+            assertEquals("Row > " + Short.MAX_VALUE, e2.getMessage());
+            assertEquals(1, withQueued.numFamilies(), "adder #" + adders.indexOf(adder));
+            assertEquals(1, withQueued.size(), "adder #" + adders.indexOf(adder));
+            assertEquals(queued, withQueued.getFamilyCellMap().get(Bytes.toBytes("cf")), "adder #" + adders.indexOf(adder));
         }));
     }
 
     /**
-     * Pins the addFamily {@code @throws} wording "cells already queued for the family may already have been discarded": HBase's
-     * addFamily clears an existing family's cells BEFORE it builds the family marker (as a successful call replaces them), so when
-     * that build fails (here a row the family-map factory accepted unchecked) the family stays, emptied; the wrapper leaves such a
-     * pre-existing entry as HBase leaves it. The column/version adders only append, so a failure leaves the queued cell in place.
+     * HBase's addFamily clears an existing family's cells BEFORE it builds the family marker (as a successful call replaces them),
+     * so when that build failed (here the oversized row of a copied native delete built with HBase's unchecking family-map
+     * constructor) the family stayed, EMPTIED: sent anyway, its empty cell list decodes as a phantom whole-row delete on the
+     * server. The addFamily overloads now check the row (and family) before delegating, so a failed call leaves the queued cells
+     * in place, like the column/version adders, which only append. (Before this fix the addFamily overloads left size() 0.)
      */
     @Test
-    public void testFailedAddFamily_onFamilyWithQueuedCells_discardsThemAsHBaseDoes_r2sliceP() {
+    public void testFailedAddFamily_onFamilyWithQueuedCells_keepsThem() {
         final byte[] longRow = new byte[Short.MAX_VALUE + 1];
         Arrays.fill(longRow, (byte) 'r');
         final List<java.util.function.Consumer<AnyDelete>> adders = addersFor("cf");
@@ -693,14 +711,48 @@ public class AnyDeleteTest extends TestBase {
                     queued.add(new org.apache.hadoop.hbase.KeyValue(Bytes.toBytes("row"), Bytes.toBytes("cf"), Bytes.toBytes("x"), 3L,
                             org.apache.hadoop.hbase.KeyValue.Type.DeleteColumn));
                     familyMap.put(Bytes.toBytes("cf"), queued);
-                    final AnyDelete delete = AnyDelete.of(longRow, 7L, familyMap);
+                    final AnyDelete delete = AnyDelete.of(new Delete(longRow, 7L, familyMap));
+                    final List<Cell> copiedQueued = delete.getFamilyCellMap().get(Bytes.toBytes("cf"));
+                    assertEquals(queued, copiedQueued);
 
                     assertThrows(IllegalArgumentException.class, () -> adders.get(i).accept(delete));
-                    assertSame(queued, delete.getFamilyCellMap().get(Bytes.toBytes("cf")));
+                    assertSame(copiedQueued, delete.getFamilyCellMap().get(Bytes.toBytes("cf")));
                     assertEquals(1, delete.numFamilies());
-                    // addersFor: indexes 0-3 are the addFamily overloads
-                    assertEquals(i < 4 ? 0 : 1, delete.size(), "adder #" + i);
+                    assertEquals(1, delete.size(), "adder #" + i);
+                    assertEquals(queued, delete.getFamilyCellMap().get(Bytes.toBytes("cf")), "adder #" + i);
                 }));
+
+        // the same for a family over 127 bytes that the family-map factory accepted as a key (with a queued cell): the addFamily
+        // overloads (String and byte[], with and without timestamp) fail with HBase's message and leave the cell in place
+        final String longFamily = "f".repeat(Byte.MAX_VALUE + 1);
+        final List<java.util.function.Consumer<AnyDelete>> familyAdders = addersFor(longFamily).subList(0, 4);
+
+        org.junit.jupiter.api.Assertions
+                .assertAll(java.util.stream.IntStream.range(0, familyAdders.size()).mapToObj(i -> (org.junit.jupiter.api.function.Executable) () -> {
+                    final NavigableMap<byte[], List<Cell>> familyMap = new TreeMap<>(Bytes.BYTES_COMPARATOR);
+                    final List<Cell> queued = new java.util.ArrayList<>();
+                    queued.add(new org.apache.hadoop.hbase.KeyValue(Bytes.toBytes("row"), Bytes.toBytes("cf"), Bytes.toBytes("x"), 3L,
+                            org.apache.hadoop.hbase.KeyValue.Type.DeleteColumn));
+                    familyMap.put(Bytes.toBytes(longFamily), queued);
+                    final AnyDelete delete = AnyDelete.of("row", 7L, familyMap);
+
+                    final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> familyAdders.get(i).accept(delete));
+                    assertEquals("Family > " + Byte.MAX_VALUE, e.getMessage());
+                    assertSame(queued, delete.getFamilyCellMap().get(Bytes.toBytes(longFamily)), "adder #" + i);
+                    assertEquals(1, delete.size(), "adder #" + i);
+                }));
+
+        // a negative timestamp is still HBase's own check, which runs before the family is touched
+        final AnyDelete delete = AnyDelete.of("row").addColumn("cf", "x");
+        final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> delete.addFamily(Bytes.toBytes("f".repeat(200)), -1L));
+        assertTrue(e.getMessage().startsWith("Timestamp cannot be negative"), e.getMessage());
+        assertEquals(1, delete.size());
+
+        // valid calls behave as before: the family marker replaces the queued cells
+        delete.addFamily(Bytes.toBytes("cf"));
+        assertEquals(1, delete.size());
+        assertEquals(org.apache.hadoop.hbase.KeyValue.Type.DeleteFamily.getCode(), delete.getFamilyCellMap().get(Bytes.toBytes("cf")).get(0).getTypeByte());
+        assertEquals(1, AnyDelete.of(new byte[org.apache.hadoop.hbase.HConstants.MAX_ROW_LENGTH]).addFamily("f".repeat(Byte.MAX_VALUE)).size());
     }
 
     /**

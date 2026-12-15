@@ -22,11 +22,10 @@ import com.datastax.driver.core.PreparedStatement;
 import com.datastax.driver.core.ResultSet;
 import com.datastax.driver.core.Row;
 import com.datastax.driver.core.Statement;
-import com.landawn.abacus.da.cassandra.AsyncCassandraExecutorBase;
 import com.landawn.abacus.da.cs;
+import com.landawn.abacus.da.cassandra.AsyncCassandraExecutorBase;
 import com.landawn.abacus.util.ContinuableFuture;
 import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.u.Nullable;
 import com.landawn.abacus.util.u.Optional;
 import com.landawn.abacus.util.stream.Stream;
@@ -127,7 +126,8 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
      * }</pre>
      *
      * @param query the CQL query to execute
-     * @param parameters the positional query parameters
+     * @param parameters the parameter values to bind (positional values, or a single {@code Object[]}, {@code Collection},
+     *                   {@code Map}, or JavaBean parameter bundle)
      * @return a future that completes with a Stream of {@code Object[]} rows; further result pages are fetched
      *         (blocking) while the stream is consumed, so a page-fetch or row-mapping failure is thrown by the stream's terminal
      *         operation rather than reported by the future
@@ -173,7 +173,8 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
      * @param <T> the type of objects in the returned stream
      * @param query the CQL query to execute
      * @param rowMapper a function that maps the column definitions and each row to a result object
-     * @param parameters the positional query parameters
+     * @param parameters the parameter values to bind (positional values, or a single {@code Object[]}, {@code Collection},
+     *                   {@code Map}, or JavaBean parameter bundle)
      * @return a future that completes with a Stream of mapped objects; further result pages are fetched (blocking)
      *         while the stream is consumed, so a page-fetch or row-mapping failure is thrown by the stream's terminal operation
      *         rather than reported by the future
@@ -269,7 +270,8 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
      * @param <T> the result type
      * @param targetClass the class to map the first row to (must not be {@code null})
      * @param query the CQL query to execute
-     * @param parameters the positional query parameters
+     * @param parameters the parameter values to bind (positional values, or a single {@code Object[]}, {@code Collection},
+     *                   {@code Map}, or JavaBean parameter bundle)
      * @return a future that completes with an {@code Optional} of the first mapped row, or empty
      *         if no row exists; if the first row maps to {@code null} (for example, a {@code NULL} column
      *         read into a single-value reference type), {@code get()} throws an {@code ExecutionException}
@@ -329,7 +331,8 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
      * @param <V> the value type
      * @param valueClass the class to convert the single value to (must not be {@code null})
      * @param query the CQL query to execute
-     * @param parameters the positional query parameters
+     * @param parameters the parameter values to bind (positional values, or a single {@code Object[]}, {@code Collection},
+     *                   {@code Map}, or JavaBean parameter bundle)
      * @return a future that completes with a <i>present</i> {@code Nullable} holding the converted column value (the
      *         default value of {@code valueClass}, as described above, for a {@code NULL} column) when at least one row
      *         is returned, or {@code Nullable.empty()} if no row exists
@@ -387,7 +390,8 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
      * @param <V> the value type
      * @param valueClass the class to convert the single value to (must not be {@code null})
      * @param query the CQL query to execute
-     * @param parameters the positional query parameters
+     * @param parameters the parameter values to bind (positional values, or a single {@code Object[]}, {@code Collection},
+     *                   {@code Map}, or JavaBean parameter bundle)
      * @return a future that completes with an {@code Optional} of the non-null value, or empty
      *         if no row exists; primitive targets receive their default for {@code NULL}; if the converted value is
      *         {@code null}, {@code get()} throws an {@code ExecutionException} whose cause is a {@link NullPointerException}
@@ -446,7 +450,7 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
     }
 
     /**
-     * Asynchronously executes a CQL query with positional parameters.
+     * Asynchronously executes a parameterized CQL query.
      *
      * <p>The returned {@code ResultSet} is the driver's own: consuming it past the rows already fetched fetches the next page
      * synchronously, so a failure to fetch a later page (for example a read timeout) is thrown by the consuming call
@@ -475,7 +479,8 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
      * }</pre>
      *
      * @param query the CQL query to execute
-     * @param parameters the positional query parameters
+     * @param parameters the parameter values to bind (positional values, or a single {@code Object[]}, {@code Collection},
+     *                   {@code Map}, or JavaBean parameter bundle)
      * @return a future that completes with the {@link ResultSet} produced by the driver
      * @throws IllegalArgumentException if {@code query} is {@code null}, the CQL contains malformed or mixed
      *         parameter markers, the supplied parameter count or names do not match the prepared statement, or a parameter value is
@@ -572,55 +577,5 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
         N.checkArgNotNull(statement, cs.statement);
 
         return ContinuableFuture.wrap(cassandraExecutor.session().executeAsync(statement));
-    }
-
-    /**
-     * Wraps {@code func} so that it is applied at most once: every later call returns the outcome of
-     * the first call (the same result, or the same exception or error rethrown).
-     *
-     * <p>{@link ContinuableFuture#map} re-applies its function inside <i>every</i> {@code get()} call on the
-     * returned future. The row-mapper {@code stream(...)} functions of this class consume the one-shot driver
-     * {@link ResultSet} cursor, so without this memoization a second {@code get()} on the same future would
-     * build a new {@code Stream} over the already (partially) drained cursor. This mirrors the package-private
-     * helper in {@link AsyncCassandraExecutorBase}, which is not accessible from this package.</p>
-     *
-     * @param <T> the input type
-     * @param <R> the result type
-     * @param func the function to apply at most once
-     * @return a thread-safe function that applies {@code func} on its first call and replays that outcome
-     */
-    private static <T, R> Throwables.Function<T, R, Exception> memoize(final Throwables.Function<? super T, ? extends R, ? extends Exception> func) {
-        return new Throwables.Function<>() {
-            private boolean applied = false;
-            private R result = null;
-            private Throwable failure = null;
-
-            /**
-             * @throws Exception if the wrapped function throws on its first invocation; later invocations rethrow the same cached
-             *         exception (a cached {@link Error} is rethrown the same way)
-             */
-            @Override
-            public synchronized R apply(final T t) throws Exception {
-                if (!applied) {
-                    try {
-                        result = func.apply(t);
-                    } catch (final Exception | Error e) {
-                        // Errors are cached too: ContinuableFuture.map reports any Throwable through get(), and re-running
-                        // func after an Error would re-read the partially drained cursor and report a different outcome.
-                        failure = e;
-                    }
-
-                    applied = true;
-                }
-
-                if (failure instanceof final Error error) {
-                    throw error;
-                } else if (failure != null) {
-                    throw (Exception) failure;
-                }
-
-                return result;
-            }
-        };
     }
 }

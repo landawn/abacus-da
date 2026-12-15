@@ -14,6 +14,8 @@ import org.bson.Document;
 import org.bson.conversions.Bson;
 import org.junit.jupiter.api.Test;
 
+import com.landawn.abacus.da.mongodb.NullGroupKeyStages;
+
 import reactor.test.StepVerifier;
 
 public class ReactiveMongoCollectionExecutorDeepReview2026PrimitiveGroupNullTest extends MongoCollectionExecutorTestSupport {
@@ -80,7 +82,7 @@ public class ReactiveMongoCollectionExecutorDeepReview2026PrimitiveGroupNullTest
     }
 
     private static Document nonNullMatch(final String path) {
-        return new Document("$match", new Document(path, new Document("$ne", null)));
+        return NullGroupKeyStages.nonNullKeyMatch(path);
     }
 
     private static Document groupRow(final List<? extends Bson> pipeline, final Object key) {
@@ -106,25 +108,7 @@ public class ReactiveMongoCollectionExecutorDeepReview2026PrimitiveGroupNullTest
     }
 
     private static boolean matches(final Document groupRow, final List<? extends Bson> pipeline) {
-        for (final Bson stage : pipeline) {
-            final Document match = ((Document) stage).get("$match", Document.class);
-
-            if (match != null) {
-                for (final Map.Entry<String, Object> entry : match.entrySet()) {
-                    final Document condition = (Document) entry.getValue();
-
-                    if (condition.get("$ne") == null && getPath(groupRow, entry.getKey()) == null) {
-                        return false;
-                    }
-                }
-            }
-        }
-
-        return true;
-    }
-
-    private static Object getPath(final Document document, final String path) {
-        return path.indexOf('.') < 0 ? document.get(path) : document.getEmbedded(Arrays.asList(path.split("\\.")), Object.class);
+        return NullGroupKeyStages.passesMatchStages(groupRow, pipeline);
     }
 
     private static Document resultRow(final List<? extends Bson> pipeline, final Object key) {

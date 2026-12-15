@@ -742,7 +742,7 @@ public class BigQueryQueryTest extends BigQueryExecutorTestSupport {
      * ImmutableList, ImmutableSet) got a mutable stand-in (HashMap, TreeMap, ArrayList, HashSet) as the row: toList/list/stream
      * returned a List&lt;ImmutableMap&gt; holding HashMaps (ClassCastException where the caller read a row), a STRUCT cell read by
      * queryForSingleValue(ImmutableList.class) was an ArrayList, and N.convert(row, ImmutableMap.class) rejected the converter's
-     * own result. Each row is now of the requested class, with the raw cell values. RED on HEAD for every case.
+     * own result. Each row is now of the requested class, with the raw cell values. RED on the earlier code for every case.
      */
     @Test
     @SuppressWarnings({ "rawtypes", "unchecked" })
@@ -804,7 +804,7 @@ public class BigQueryQueryTest extends BigQueryExecutorTestSupport {
      * Review 2026-10-27 r2E: the remaining row-class cases of the immutable-row fix. A NULL cell keeps its null in an immutable row;
      * a row class that the factories cannot create and N.convert cannot wrap ({@code EnumMap}, whose keys must be enums, and
      * {@code AbstractQueue}) fails with IllegalArgumentException instead of returning {@code HashMap} / {@code LinkedList} rows (RED on
-     * HEAD); a mutable row class keeps the factory's own instance ({@code LinkedHashMap} in column order, {@code TreeMap},
+     * the earlier code); a mutable row class keeps the factory's own instance ({@code LinkedHashMap} in column order, {@code TreeMap},
      * {@code LinkedList}), as before.
      */
     @Test

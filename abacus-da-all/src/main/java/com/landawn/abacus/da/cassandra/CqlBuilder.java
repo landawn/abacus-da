@@ -34,6 +34,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Date;
 import java.util.EnumMap;
 import java.util.HexFormat;
@@ -65,7 +66,6 @@ import com.landawn.abacus.query.condition.Clause;
 import com.landawn.abacus.query.condition.ComposableCell;
 import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.query.condition.Criteria;
-import com.landawn.abacus.query.condition.SqlExpression;
 import com.landawn.abacus.query.condition.Having;
 import com.landawn.abacus.query.condition.In;
 import com.landawn.abacus.query.condition.InSubQuery;
@@ -75,6 +75,7 @@ import com.landawn.abacus.query.condition.NotBetween;
 import com.landawn.abacus.query.condition.NotIn;
 import com.landawn.abacus.query.condition.NotInSubQuery;
 import com.landawn.abacus.query.condition.Operator;
+import com.landawn.abacus.query.condition.SqlExpression;
 import com.landawn.abacus.query.condition.SubQuery;
 import com.landawn.abacus.query.condition.Where;
 import com.landawn.abacus.util.Array;
@@ -175,7 +176,8 @@ import com.landawn.abacus.util.u.Optional;
  * {@code groupBy(...)} overloads that take a {@link SortDirection} ({@code groupBy(String, SortDirection)},
  * {@code groupBy(Collection, SortDirection)} and {@code groupBy(Map)}), with the inherited {@code groupByAsc(...)} and
  * {@code groupByDesc(...)} shortcuts that delegate to them, because CQL GROUP BY has no ASC/DESC; and
- * {@code distinctOn(...)} and {@code distinctRow()} (CQL has only a plain {@code DISTINCT}, see {@code distinct()}). These throw
+ * {@code distinctOn(...)} and {@code distinctRow()} (CQL has only a plain {@code DISTINCT}, see {@code distinct()}); and
+ * {@code toSubQuery()}, because CQL has no subqueries. These throw
  * {@link IllegalArgumentException}: a condition passed to {@code append(...)} (hence {@code appendIf(...)} and
  * {@code appendIfOrElse(...)}), {@code where(...)} or {@code Dsl.renderCondition(...)} that is a HAVING clause, a set-operation
  * clause ({@code Union}, {@code UnionAll}, {@code Intersect}, {@code Except} or {@code Minus}), a {@code GroupBy} clause whose
@@ -184,9 +186,28 @@ import com.landawn.abacus.util.u.Optional;
  * {@code from(CqlBuilder, alias)} (a derived table). On an UPDATE or DELETE statement, whose CQL grammar ends with the WHERE
  * and IF clauses, {@code limit(count)}, every {@code orderBy(...)} method and an appended {@code Limit} or {@code OrderBy}
  * clause (standalone or inside a {@code Criteria}) throw {@link IllegalStateException}, as the parent builder already does for
- * GROUP BY there. Nothing else is rejected by this builder: on a SELECT, {@code groupBy(String...)}/{@code groupBy(Collection)},
+ * GROUP BY there.</p>
+ *
+ * <p>Raw CQL text that the builder splices into the statement is checked before anything is written, and rejected with
+ * {@link IllegalArgumentException} (the builder is then left unchanged) when it contains a {@code ;} statement separator
+ * outside quotes and comments (a trailing one included), ends inside an unclosed string literal, quoted identifier,
+ * {@code $$} string or block comment, or contains nothing but comments. This covers raw expressions ({@code where(String)},
+ * {@code onlyIf(String)}, {@code Filters.expr(...)}, a {@code SqlExpression} condition or value, for example in
+ * {@code set(Map)}, the sort list of an appended {@code OrderBy}/{@code GroupBy} clause, and {@code selectModifier(String)}),
+ * the values of {@code usingTTL(...)}/{@code usingTimestamp(...)}, column names and expressions ({@code select(...)},
+ * {@code orderBy(...)}, {@code groupBy(...)}), which must not contain a comment token at all, and the raw fragments of
+ * {@code append(String)}, {@code appendIf(boolean, String)} and {@code appendIfOrElse(boolean, String, String)}, which
+ * may hold only comments; so {@code where("a = 1;")}, {@code Filters.expr("a = 1;")}, {@code orderBy("a;")} and
+ * {@code append("WHERE a = 1;")} throw. Apart from these checks an appended fragment is emitted as written, without the
+ * naming-policy conversion that a raw expression gets, and followed by a line break when it ends inside a {@code --} or
+ * {@code //} line comment (a CQL line comment must end with one).</p>
+ *
+ * <p>Nothing else is rejected by this builder: on a SELECT, {@code groupBy(String...)}/{@code groupBy(Collection)},
  * {@code limit(count)} and {@code orderBy(...)} (with or without a direction) render as usual; a raw
- * {@code selectModifier(String)} is rendered as written; and in particular the {@code join(...)}/{@code leftJoin(...)}/...
+ * {@code selectModifier(String)} that passes the checks above is inserted as written when it is set after
+ * {@code from(...)}, while one set before {@code from(...)} is rendered later like a {@code where(String)} expression, its
+ * comments dropped and its identifier tokens normalized by the naming policy ({@code "JSON"} renders {@code json} under
+ * {@code PSC}; see {@link #selectModifier(String)}); and in particular the {@code join(...)}/{@code leftJoin(...)}/...
  * methods still render a JOIN clause exactly as written, which Cassandra rejects only when the statement is executed.</p>
  *
  * <h2>Thread Safety</h2>
@@ -232,8 +253,9 @@ import com.landawn.abacus.util.u.Optional;
  * whose {@code home} property is an {@code Addr} bean, {@code PSC.select("home")} renders
  * {@code addr.street AS "home.street", addr.desc AS "home.desc"} (the expanded list is not keyword-quoted, whereas
  * {@code select(entityClass, true)}, which lists each nested property, renders {@code addr."desc" AS "home.desc"}), and
- * the dotted name {@code "home.street"} renders {@code addr.street} in every clause ({@code SELECT}, {@code WHERE},
- * {@code SET}, {@code INSERT}, column {@code DELETE}), not the UDT-field reference {@code home.street}. A bean property mapped with
+ * the dotted name {@code "home.street"} renders {@code addr.street} in {@code SELECT}, {@code WHERE} and column
+ * {@code DELETE}, not the UDT-field reference {@code home.street}; as a {@code SET} or {@code INSERT} target it is rejected
+ * with an {@code IllegalArgumentException}, since its column belongs to the sub-entity's table. A bean property mapped with
  * {@code @Column} is a plain column instead ({@code "home.street"} then renders {@code home.street}), as is any dotted
  * name rendered without that entity class.</p>
  *
@@ -338,10 +360,10 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
     static final char[] _SPACE_IF_SPACE = " IF ".toCharArray();
 
     /** Pre-rendered {@code " IF EXISTS"} clause for conditional UPDATE/DELETE statements. */
-    static final char[] _SPACE_IF_EXISTS = " IF EXISTS".toCharArray();
+    static final String SPACE_IF_EXISTS = " IF EXISTS";
 
     /** Pre-rendered {@code " IF NOT EXISTS"} clause for conditional INSERT statements. */
-    static final char[] _SPACE_IF_NOT_EXISTS = " IF NOT EXISTS".toCharArray();
+    static final String SPACE_IF_NOT_EXISTS = " IF NOT EXISTS";
 
     /** Pre-rendered {@code " ALLOW FILTERING"} clause for SELECT statements. */
     static final char[] _SPACE_ALLOW_FILTERING = " ALLOW FILTERING".toCharArray();
@@ -360,10 +382,87 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
      * Constructs a new CqlBuilder with the specified dialect (naming policy + parameter style).
      *
      * @param sqlDialect the dialect for this builder; {@code null} is accepted and, as in the parent builder, treated as
-     *        an all-defaults dialect ({@code SNAKE_CASE} naming, {@code RAW_SQL} parameter style)
+     *        an all-defaults dialect ({@code SNAKE_CASE} naming, {@code PARAMETERIZED_SQL} parameter style)
+     * @throws IllegalArgumentException if {@code sqlDialect} specifies backtick identifier quoting or a relational (non-CQL)
+     *         SQL product such as MySQL, MariaDB, PostgreSQL, SQL Server, Oracle, DB2, H2, or SQLite; CQL-compatible
+     *         products such as ScyllaDB or Amazon Keyspaces are accepted, and a product name with a word (delimited by
+     *         non-alphanumerics) "cassandra", "scylla", "keyspaces" or "astra", optionally followed by "db" and digits
+     *         (ignoring case), is accepted even if it also contains a relational product's name (such as
+     *         {@code "ScyllaDB-h2c"} or {@code "ScyllaDB-mysql"}; {@code "Pastrami-H2"} is still rejected). Such a name
+     *         selects no relational rendering: the statements are the plain CQL built for a dialect naming no product, and
+     *         {@link #sqlDialect()} of this builder then returns {@code sqlDialect} without its product info
      */
     protected CqlBuilder(final SqlDialect sqlDialect) {
-        super(sqlDialect);
+        super(validateCqlDialect(sqlDialect));
+    }
+
+    /**
+     * Constructs a CqlBuilder for a dialect that {@code validateCqlDialect} has already returned.
+     *
+     * <p>WHY: every {@link Dsl} validates its (immutable) dialect once when it is created, so re-running the product-name
+     * checks for each builder the {@code Dsl} hands out only added work to every statement (about twice the build time for a
+     * dialect carrying a {@code ProductInfo}). Only {@link Dsl} calls this; the protected constructor still validates.</p>
+     *
+     * @param preValidatedDialect a dialect returned by {@code validateCqlDialect}
+     * @param alreadyValidated marker distinguishing this constructor; always {@code true}
+     */
+    private CqlBuilder(final SqlDialect preValidatedDialect, @SuppressWarnings("unused") final boolean alreadyValidated) {
+        super(preValidatedDialect);
+    }
+
+    /**
+     * Checks that {@code sqlDialect} can describe a CQL statement and returns the dialect the parent builder is to render
+     * with: {@code sqlDialect} itself, or, for an accepted CQL product name that also contains a relational product's name,
+     * a copy of it without the product info.
+     *
+     * @param sqlDialect the caller's dialect; may be {@code null}
+     * @return the dialect to construct the parent builder with ({@code null} for {@code null})
+     * @throws IllegalArgumentException if {@code sqlDialect} specifies backtick identifier quoting or a relational product
+     */
+    private static SqlDialect validateCqlDialect(final SqlDialect sqlDialect) throws IllegalArgumentException {
+        if (sqlDialect != null) {
+            if (sqlDialect.identifierQuote() == SqlDialect.IdentifierQuote.BACKTICK) {
+                throw new IllegalArgumentException("Cassandra CQL does not support backtick identifier quoting");
+            }
+
+            // WHY: reject only products the parent builder is known to render a non-CQL SQL flavour for. A
+            // "must contain 'cassandra'" rule also rejected CQL-compatible products (ScyllaDB, Amazon Keyspaces,
+            // DataStax Astra) that worked before; any product not recognised as a relational SQL database is accepted.
+            final SqlDialect.ProductInfo productInfo = sqlDialect.productInfo();
+
+            if (productInfo != null && (productInfo.isMySQL() || productInfo.isMariaDB() || productInfo.isPostgreSQL() || productInfo.isSQLServer()
+                    || productInfo.isOracle() || productInfo.isDB2() || productInfo.isH2() || productInfo.isSQLite())) {
+                // WHY: the ProductInfo.isXxx() checks are case-insensitive substring matches ("h2", "db2", "oracle"), so a CQL
+                // product name that merely contains one ("ScyllaDB-h2c") was rejected. A name naming a CQL product is accepted.
+                if (!isCqlProductName(productInfo.name())) {
+                    throw new IllegalArgumentException("Cassandra CQL does not support non-CQL SQL product dialect: " + productInfo.name());
+                }
+
+                // WHY: the parent builder chooses its SQL flavour by the same substring matches, so an accepted name was still
+                // rendered as the relational product it contains: "ScyllaDB-mysql" quoted SELECT aliases with backticks,
+                // "AstraDB2" rendered limit(n) as FETCH FIRST n ROWS ONLY, "Cassandra on SQL Server" inlined booleans as 1/0 and
+                // rejected limit(n) without ORDER BY, "ScyllaDB-h2c" read raw text by H2's lexical rules. None of that is CQL.
+                // The parent reads the product info for nothing else, so it gets the dialect without it and renders exactly
+                // what it renders for a dialect naming no product.
+                return sqlDialect.toBuilder().productInfo(null).build();
+            }
+        }
+
+        return sqlDialect;
+    }
+
+    /**
+     * A word of a product name (delimited by anything but an ASCII letter or digit) naming a CQL-speaking product whose
+     * dialect is accepted whatever else the name contains (see {@code validateCqlDialect}): {@code cassandra}, {@code scylla},
+     * {@code keyspaces} or {@code astra}, optionally followed by {@code db} and a version number ({@code ScyllaDB},
+     * {@code Cassandra4}, {@code AstraDB}), ignoring case. A whole word, not a substring, so that "Pastrami-H2" is not
+     * taken for Astra.
+     */
+    private static final Pattern CQL_PRODUCT_NAME_WORD = Pattern.compile("(?<![A-Za-z0-9])(?:cassandra|scylla|keyspaces|astra)(?:db)?[0-9]*(?![A-Za-z0-9])",
+            Pattern.CASE_INSENSITIVE);
+
+    private static boolean isCqlProductName(final String productName) {
+        return productName != null && CQL_PRODUCT_NAME_WORD.matcher(productName).find();
     }
 
     /**
@@ -375,8 +474,10 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
      *         been staged, or CQL was already emitted (for example
      *         by a previous {@code into(...)} call)
      * @throws IllegalArgumentException if {@code tableName} is not exactly one CQL table reference, a staged column
-     *         name is blank or contains a CQL comment token, or a batch INSERT row is empty or does not expose the
-     *         same property names as its first row
+     *         name (as rendered, so after any {@code @Column} mapping) is blank, contains a CQL comment token, or ends
+     *         inside an unclosed string literal, quoted identifier or {@code $$} string, or contains a {@code ;} outside quotes
+     *         and comments, or a batch INSERT row is empty or
+     *         does not expose the same property names as its first row
      */
     @Override
     public CqlBuilder into(final String tableName) throws IllegalStateException, IllegalArgumentException {
@@ -469,8 +570,9 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
      *         been staged, or CQL was already emitted (for example
      *         by a previous {@code into(...)} call)
      * @throws IllegalArgumentException if {@code entityClass} is {@code null}, the derived table name is not exactly
-     *         one CQL table reference, a staged column name is blank or contains a CQL comment token, or a batch
-     *         INSERT row is empty or does not expose the same property names as its first row
+     *         one CQL table reference, a staged column name (as rendered, so after any {@code @Column} mapping) is blank,
+     *         contains a CQL comment token, ends inside an unclosed string literal, quoted identifier or {@code $$}
+     *         string, or contains a {@code ;} outside quotes and comments, or a batch INSERT row is empty or does not expose the same property names as its first row
      * @see #into(String)
      */
     @Override
@@ -498,8 +600,10 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
      *         been staged, or CQL was already emitted (for example
      *         by a previous {@code into(...)} call)
      * @throws IllegalArgumentException if {@code tableName} is not exactly one CQL table reference, a staged column
-     *         name is blank or contains a CQL comment token, or a batch INSERT row is empty or does not expose the
-     *         same property names as its first row
+     *         name (as rendered, so after any {@code @Column} mapping) is blank, contains a CQL comment token, or ends
+     *         inside an unclosed string literal, quoted identifier or {@code $$} string, or contains a {@code ;} outside quotes
+     *         and comments, or a batch INSERT row is empty or
+     *         does not expose the same property names as its first row
      * @see #into(String)
      */
     @Override
@@ -688,12 +792,22 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
      *                 .build().query();
      * }</pre>
      *
+     * <p>The string is appended as-is into the generated CQL (typically an integer number of seconds, a bind marker
+     * {@code ?}, or a named parameter such as {@code :ttl}). If it ends inside an unterminated {@code --} or {@code //}
+     * line comment, a line break is emitted right after it so the comment does not swallow the clauses that follow
+     * (for a batch INSERT, the remaining rows and {@code APPLY BATCH}). A value that ends inside an unclosed
+     * <code>/*</code> block comment, {@code '...'} string literal, {@code "..."} quoted identifier or {@code $$...$$}
+     * string cannot be repaired that way and is rejected. Comment tokens inside quotes, closed comments and quotes, and
+     * newline-terminated line comments are rendered as given.</p>
+     *
      * @param ttl the TTL value as a string (should represent seconds)
      * @return this CqlBuilder instance for method chaining
      * @throws IllegalStateException if this builder is closed, the table has not been specified, this builder
      *         represents a SELECT or DELETE statement, TTL was already specified, or this is an UPDATE statement whose
      *         {@code set(...)} columns have not been specified
-     * @throws IllegalArgumentException if {@code ttl} is {@code null}, empty, or blank
+     * @throws IllegalArgumentException if {@code ttl} is {@code null}, empty, or blank, contains nothing but comments,
+     *         ends inside an unclosed CQL block comment, string literal, quoted identifier or {@code $$} string, or contains
+     *         a {@code ;} (statement separator) outside quotes and comments
      * @see #usingTTL(long)
      */
     public CqlBuilder usingTTL(final String ttl) throws IllegalStateException, IllegalArgumentException {
@@ -813,7 +927,12 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
      * <p><b>Note:</b> The string is appended as-is into the generated CQL; no unit conversion is
      * performed here. The caller is responsible for supplying a value in microseconds (unlike the
      * {@link #usingTimestamp(long)} and {@link #usingTimestamp(Date)} overloads which convert
-     * milliseconds to microseconds internally).</p>
+     * milliseconds to microseconds internally). If the value ends inside an unterminated {@code --} or {@code //}
+     * line comment, a line break is emitted right after it so the comment does not swallow the clauses that follow
+     * (for a batch INSERT, the remaining rows and {@code APPLY BATCH}). A value that ends inside an unclosed
+     * <code>/*</code> block comment, {@code '...'} string literal, {@code "..."} quoted identifier or {@code $$...$$}
+     * string cannot be repaired that way and is rejected. Comment tokens inside quotes, closed comments and quotes, and
+     * newline-terminated line comments are rendered as given.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -832,7 +951,9 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
      *         represents a SELECT statement, a timestamp was already specified, an IF clause was already specified
      *         (Cassandra does not allow a custom timestamp on a conditional write), or this is an UPDATE statement
      *         whose {@code set(...)} columns have not been specified
-     * @throws IllegalArgumentException if {@code timestamp} is {@code null}, empty, or blank
+     * @throws IllegalArgumentException if {@code timestamp} is {@code null}, empty, or blank, contains nothing but
+     *         comments, ends inside an unclosed CQL block comment, string literal, quoted identifier or {@code $$} string, or
+     *         contains a {@code ;} (statement separator) outside quotes and comments
      * @see #usingTimestamp(Date)
      * @see #usingTimestamp(long)
      * @see #usingTimestampMicros(long)
@@ -868,29 +989,179 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
     /**
      * @throws IllegalStateException if this builder is closed, its operation or staged clauses do not permit the option, or the table or
      *         required UPDATE columns have not been specified
-     * @throws IllegalArgumentException if {@code optionValue} is null, empty, or blank
+     * @throws IllegalArgumentException if {@code optionValue} is null, empty, or blank, contains nothing but comments, ends
+     *         inside an unclosed CQL block comment, string literal, quoted identifier or {@code $$} string, or contains a
+     *         {@code ;} outside quotes and comments
      */
     private void appendUsingOption(final String optionName, final String optionValue) throws IllegalStateException, IllegalArgumentException {
         checkCanAppendUsingOption(optionName);
         N.checkArgument(Strings.isNotBlank(optionValue), "'" + optionName + "' can't be null or blank");
 
+        // The value is spliced into the CQL verbatim, so a comment or quote it leaves open would swallow everything
+        // rendered after it: the next option's " AND ...", the SET/WHERE/IF tail of an UPDATE/DELETE, or the later rows
+        // and "APPLY BATCH" of a batch INSERT (whose per-row scan would also skip the later rows' ';' and drop the next
+        // option from them). An unterminated '--'/'//' line comment is repaired by ending the line right after the value
+        // (once, here, so it also covers every per-row batch clause); an unclosed block comment, string literal, quoted
+        // identifier or $$ string cannot be closed without changing the value's meaning, so it is rejected before
+        // anything is written. Closed comments/quotes and newline-terminated line comments are left exactly as given.
+        final String unclosed = unclosedConstructAtEnd(optionValue);
+
+        if (unclosed != null) {
+            throw new IllegalArgumentException("'" + optionName + "' value must not end inside an unclosed CQL " + unclosed + ": " + optionValue);
+        }
+
+        // A comment-only value ("// c", "/* c */") passes the blank check above but renders "USING TTL // c\n": an option
+        // with no value, which Cassandra rejects with a syntax error far from the call that caused it.
+        if (isBlankOutsideComments(optionValue)) {
+            throw new IllegalArgumentException("'" + optionName + "' value must contain more than comments: " + optionValue);
+        }
+
+        if (containsTopLevelSemicolon(optionValue, 0, optionValue.length())) {
+            throw new IllegalArgumentException("'" + optionName + "' value must not contain a ';' statement separator: " + optionValue);
+        }
+
+        final String renderedValue = endsInLineComment(optionValue) ? optionValue + '\n' : optionValue;
+
         // An update(entityClass) without an explicit set(...) yet renders only "UPDATE t SET " here and keeps its
         // implicit SET list pending: a later set(...) then replaces that list (as documented) instead of being appended
         // to it, and otherwise init(true) expands it when where()/build() finalizes the statement (see init). Every
-        // other statement uses init(true), which also rejects an UPDATE that has no SET columns at all.
-        init(_op != OperationType.UPDATE || _setListStarted || N.isEmpty(_propOrColumnNames));
-
-        final String option = optionName + _SPACE + optionValue;
+        // other statement uses init(true), which also rejects an UPDATE that has no SET columns at all. update(mapEntityClass)
+        // keeps the pending state too although its implicit list is empty (a Map entity class has no fixed columns): the
+        // documented update(entityClass).usingTTL(...).set(...) chain must work, and init(true) rejects it if no set(...) follows.
+        init(_op != OperationType.UPDATE || _setListStarted || (N.isEmpty(_propOrColumnNames) && !isMapEntityClass(_entityClass)));
 
         if (isBatchInsert()) {
-            appendBatchClause(option, true);
+            appendBatchClause(optionName + _SPACE + renderedValue, true);
         } else {
             final int insertionIndex = findUsingInsertionIndex(_sb);
-            final int usingIndex = indexOfOutsideQuotes(_sb, SPACE_USING, 0, _sb.length());
-            _sb.insert(insertionIndex, (usingIndex >= 0 && usingIndex < insertionIndex ? " AND " : SPACE_USING) + option);
+            final int usingIndex = indexOfOutsideQuotes(_sb, SPACE_USING, 0, insertionIndex);
+            final String prefix = usingIndex >= 0 ? " AND " : SPACE_USING;
+
+            if (insertionIndex == _sb.length()) {
+                _sb.append(prefix).append(optionName).append(_SPACE).append(renderedValue);
+            } else {
+                _sb.insert(insertionIndex, prefix + optionName + _SPACE + renderedValue);
+            }
         }
 
         markUsingOptionSpecified(optionName);
+    }
+
+    /** What {@link #unclosedConstructAtEnd(CharSequence)} reports for an unclosed block comment. */
+    private static final String UNCLOSED_BLOCK_COMMENT = "block comment ('/*')";
+
+    /** The select list of {@code select(mapEntityClass)}: a Map entity's columns are all the columns of its row. */
+    private static final String ALL_COLUMNS = "*";
+
+    /**
+     * Returns a description of the CQL construct {@code cql} ends inside of and leaves unclosed (a block comment, a
+     * {@code '...'} string literal, a {@code "..."} quoted identifier or a {@code $$...$$} string), or {@code null} if
+     * every such construct is closed. Line comments are skipped to their line break, as in
+     * {@link #endsInLineComment(CharSequence)}; an unterminated one is not reported here.
+     */
+    private static String unclosedConstructAtEnd(final CharSequence cql) {
+        return unclosedConstructAtEnd(cql, 0, cql.length());
+    }
+
+    /**
+     * {@link #unclosedConstructAtEnd(CharSequence)} for {@code cql[fromIndex, toIndex)}, read as if it were the whole text
+     * (so a column just rendered into the live buffer is checked without copying it out).
+     */
+    private static String unclosedConstructAtEnd(final CharSequence cql, final int fromIndex, final int toIndex) {
+        final int len = toIndex;
+
+        for (int i = fromIndex; i < len; i++) {
+            final char ch = cql.charAt(i);
+
+            if (ch == '\'' || ch == '"') {
+                // Not skipQuoted: it returns the last index for both a closing quote there and no closing quote at all.
+                int j = i + 1;
+
+                for (; j < len; j++) {
+                    if (cql.charAt(j) == ch) {
+                        if (j + 1 < len && cql.charAt(j + 1) == ch) {
+                            j++;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+
+                if (j >= len) {
+                    return ch == '\'' ? "string literal (')" : "quoted identifier (\")";
+                }
+
+                i = j;
+            } else if (ch == '$' && i + 1 < len && cql.charAt(i + 1) == '$') {
+                final int closingIndex = indexOf(cql, "$$", i + 2, len);
+
+                if (closingIndex < 0) {
+                    return "dollar-quoted string ('$$')";
+                }
+
+                i = closingIndex + 1;
+            } else if ((ch == '-' && i + 1 < len && cql.charAt(i + 1) == '-') || (ch == '/' && i + 1 < len && cql.charAt(i + 1) == '/')) {
+                i = skipLineComment(cql, i, len);
+            } else if (ch == '/' && i + 1 < len && cql.charAt(i + 1) == '*') {
+                final int closingIndex = indexOf(cql, "*/", i + 2, len);
+
+                if (closingIndex < 0) {
+                    return UNCLOSED_BLOCK_COMMENT;
+                }
+
+                i = closingIndex + 1;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Returns {@code true} if {@code cql[fromIndex, toIndex)} contains a {@code ;} outside string literals, quoted
+     * identifiers, {@code $$} strings and comments, i.e. a CQL statement separator.
+     *
+     * <p>WHY: a USING value, raw expression or column is spliced into the middle of one statement, and the driver executes one
+     * statement per request. A {@code ;} there either splits the statement in two or, even at the end of the text (where a
+     * {@code ;} terminating a whole statement would be valid CQL), puts whatever the builder renders after it (the next
+     * operand, an IF, LIMIT or ALLOW FILTERING clause, the rest of the column list) behind a terminator, which Cassandra
+     * rejects; whether anything follows depends on later builder calls, so the text is rejected whatever its position, not
+     * only when it would be invalid. Worse, a batch INSERT is rewritten per row at every such
+     * {@code ;} (see {@code appendBatchClause}): {@code usingTTL("5;")} or a column {@code "a;b"} put the next USING/IF
+     * clause inside the value or the column list ({@code INSERT INTO t (a USING TTL 5;b) ...}). It is rejected before
+     * anything is written, like an unclosed quote.</p>
+     */
+    private static boolean containsTopLevelSemicolon(final CharSequence cql, final int fromIndex, final int toIndex) {
+        for (int i = fromIndex; i < toIndex; i++) {
+            if (cql.charAt(i) == ';') {
+                // Only text holding a ';' at all is scanned for quotes and comments (every rendered column passes here).
+                return indexOfOutsideQuotes(cql, ";", fromIndex, toIndex) >= 0;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Returns {@code true} if {@code cql} holds nothing but whitespace and CQL comments ({@code --}/{@code //} line
+     * comments and block comments, an unclosed one included). Any quoted literal, quoted identifier or {@code $$} string
+     * counts as content.
+     */
+    private static boolean isBlankOutsideComments(final CharSequence cql) {
+        final int len = cql.length();
+
+        for (int i = 0; i < len; i++) {
+            final char ch = cql.charAt(i);
+
+            if ((ch == '-' && i + 1 < len && cql.charAt(i + 1) == '-') || (ch == '/' && i + 1 < len && cql.charAt(i + 1) == '/')) {
+                i = skipLineComment(cql, i, len);
+            } else if (ch == '/' && i + 1 < len && cql.charAt(i + 1) == '*') {
+                i = skipBlockComment(cql, i, len);
+            } else if (!Character.isWhitespace(ch)) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private void markUsingOptionSpecified(final String optionName) {
@@ -911,19 +1182,19 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
         }
 
         int insertionIndex = cql.length();
-        int clauseIndex = indexOfOutsideQuotes(cql, SPACE_WHERE, 0, cql.length());
+        int clauseIndex = indexOfOutsideQuotes(cql, SPACE_WHERE, 0, insertionIndex);
 
         if (clauseIndex >= 0) {
-            insertionIndex = Math.min(insertionIndex, clauseIndex);
+            insertionIndex = clauseIndex;
         }
 
         // For INSERT the CQL grammar is "... VALUES (...) [IF NOT EXISTS] [USING ...]": USING goes
         // after the IF clause, so only reposition before " IF " for UPDATE/DELETE.
         if (_op != OperationType.ADD) {
-            clauseIndex = indexOfOutsideQuotes(cql, SPACE_IF, 0, cql.length());
+            clauseIndex = indexOfOutsideQuotes(cql, SPACE_IF, 0, insertionIndex);
 
             if (clauseIndex >= 0) {
-                insertionIndex = Math.min(insertionIndex, clauseIndex);
+                insertionIndex = clauseIndex;
             }
         }
 
@@ -1016,8 +1287,14 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
         // A USING clause appended to update(entityClass) before any set(...) renders "UPDATE t USING ... SET " and leaves
         // the implicit SET list pending (see appendUsingOption); expand it now, as the parent does for an UPDATE whose
         // prefix has not been rendered yet.
-        if (setForUpdate && _op == OperationType.UPDATE && !_sb.isEmpty() && !_setListStarted && N.notEmpty(_propOrColumnNames)) {
-            set(_propOrColumnNames);
+        if (setForUpdate && _op == OperationType.UPDATE && !_sb.isEmpty() && !_setListStarted) {
+            if (N.notEmpty(_propOrColumnNames)) {
+                set(_propOrColumnNames);
+            } else if (isMapEntityClass(_entityClass)) {
+                // update(mapEntityClass).usingTTL(...) without set(...): nothing to expand, and "UPDATE t USING ... SET " must
+                // not be finalized as is. Same exception as an UPDATE whose prefix has not been rendered yet.
+                throw new IllegalStateException("set() must be called to specify the columns to update before building an UPDATE statement");
+            }
         }
 
         super.init(setForUpdate);
@@ -1126,7 +1403,7 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
         } else if (propValue instanceof final InetAddress inetAddress) {
             // InetAddress.toString() renders "hostname/address" ('/127.0.0.1'), which Cassandra rejects for an inet
             // column; the literal must be the bare address text.
-            // WHY (verify8): a scoped IPv6 host address ends in "%zone"; live Cassandra rejects an interface-name zone
+            // WHY: a scoped IPv6 host address ends in "%zone"; live Cassandra rejects an interface-name zone
             // ("Unable to make inet address from 'fe80:0:0:0:0:0:0:1%eth0'") and drops a numeric one, and a bound
             // InetAddress sends only the address bytes. Render the unscoped address so both forms store the same value.
             final String hostAddress = inetAddress.getHostAddress();
@@ -1266,9 +1543,9 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
         }
     }
 
-    private void appendIfClause(final char[] ifClause) {
+    private void appendIfClause(final String ifClause) {
         if (isBatchInsert()) {
-            appendBatchClause(new String(ifClause), false);
+            appendBatchClause(ifClause, false);
             return;
         }
 
@@ -1333,6 +1610,380 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
         } finally {
             Objectory.recycle(result);
         }
+    }
+
+    /**
+     * Checks whether {@code cql} ends inside an unterminated CQL {@code --} or {@code //} line comment (read as CQL reads it:
+     * a {@code \r} or {@code \n} ends the comment), so a line break can be written after it before anything else is.
+     */
+    private static boolean endsInLineComment(final CharSequence cql) {
+        final int len = cql.length();
+
+        for (int i = 0; i < len; i++) {
+            final char ch = cql.charAt(i);
+
+            if (ch == '\'' || ch == '"') {
+                i = skipQuoted(cql, i, ch);
+            } else if (ch == '$' && i + 1 < len && cql.charAt(i + 1) == '$') {
+                i = skipDollarQuoted(cql, i);
+            } else if ((ch == '-' && i + 1 < len && cql.charAt(i + 1) == '-') || (ch == '/' && i + 1 < len && cql.charAt(i + 1) == '/')) {
+                for (i += 2; i < len; i++) {
+                    final char c = cql.charAt(i);
+
+                    if (c == '\r' || c == '\n') {
+                        break;
+                    }
+                }
+
+                if (i >= len) {
+                    return true;
+                }
+            } else if (ch == '/' && i + 1 < len && cql.charAt(i + 1) == '*') {
+                i = skipBlockComment(cql, i, len);
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Returns {@code true} if {@code cql[fromIndex, toIndex)} contains a CQL comment token ({@code --}, {@code //},
+     * {@code /*}, or {@code *&#47;}) outside closed CQL {@code '...'}, {@code "..."}, and {@code $$...$$} literals.
+     * Unlike the parent SQL check, {@code [...]} (CQL subscripts/lists) and backticks are not treated as quotes, and
+     * backslashes do not escape quotes.
+     */
+    private static boolean containsCqlCommentToken(final CharSequence cql, final int fromIndex, final int toIndex) {
+        for (int i = fromIndex; i < toIndex; i++) {
+            final char ch = cql.charAt(i);
+
+            if (ch == '\'' || ch == '"') {
+                final int closedQuote = findClosingCqlQuote(cql, i, toIndex, ch);
+
+                if (closedQuote >= 0) {
+                    i = closedQuote;
+                }
+            } else if (ch == '$' && i + 1 < toIndex && cql.charAt(i + 1) == '$') {
+                final int closingDollar = indexOf(cql, "$$", i + 2, toIndex);
+
+                if (closingDollar >= 0) {
+                    i = closingDollar + 1;
+                } else {
+                    i++;
+                }
+            } else if (i + 1 < toIndex && ((ch == '-' && cql.charAt(i + 1) == '-') || (ch == '/' && (cql.charAt(i + 1) == '/' || cql.charAt(i + 1) == '*'))
+                    || (ch == '*' && cql.charAt(i + 1) == '/'))) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static boolean containsCqlCommentToken(final String expr) {
+        if (expr == null || (!expr.contains("--") && !expr.contains("//") && !expr.contains("/*") && !expr.contains("*/"))) {
+            return false;
+        }
+
+        return containsCqlCommentToken(expr, 0, expr.length());
+    }
+
+    private static int findClosingCqlQuote(final CharSequence cql, int index, final int toIndex, final char quoteChar) {
+        for (index++; index < toIndex; index++) {
+            if (cql.charAt(index) == quoteChar) {
+                if (index + 1 < toIndex && cql.charAt(index + 1) == quoteChar) {
+                    index++;
+                } else {
+                    return index;
+                }
+            }
+        }
+
+        return -1;
+    }
+
+    /**
+     * Removes CQL {@code //} line comments outside quoted literals/identifiers, {@code $$...$$} constants, {@code --}
+     * line comments, and block comments, replacing each {@code //} comment body with a space while preserving its line
+     * terminator so the parent SQL tokenizer handles CQL {@code //} comments identically to {@code --}.
+     */
+    private static String stripCqlDoubleSlashComments(final String expr) {
+        if (!expr.contains("//")) {
+            return expr;
+        }
+
+        final int len = expr.length();
+        final StringBuilder sb = new StringBuilder(len);
+        boolean strippedAny = false;
+
+        for (int i = 0; i < len; i++) {
+            final char ch = expr.charAt(i);
+
+            if (ch == '\'' || ch == '"') {
+                final int end = skipQuoted(expr, i, ch);
+                sb.append(expr, i, end + 1);
+                i = end;
+            } else if (ch == '$' && i + 1 < len && expr.charAt(i + 1) == '$') {
+                final int closingIndex = expr.indexOf("$$", i + 2);
+                final int end = closingIndex < 0 ? len : closingIndex + 2;
+                sb.append(expr, i, end);
+                i = end - 1;
+            } else if (ch == '-' && i + 1 < len && expr.charAt(i + 1) == '-') {
+                final int start = i;
+
+                for (i += 2; i < len && expr.charAt(i) != '\r' && expr.charAt(i) != '\n'; i++) {
+                    // scan to end of '--' comment
+                }
+
+                sb.append(expr, start, i);
+
+                if (i < len) {
+                    sb.append(expr.charAt(i));
+                }
+            } else if (ch == '/' && i + 1 < len && expr.charAt(i + 1) == '*') {
+                final int closingIndex = expr.indexOf("*/", i + 2);
+                final int end = closingIndex < 0 ? len : closingIndex + 2;
+                sb.append(expr, i, end);
+                i = end - 1;
+            } else if (ch == '/' && i + 1 < len && expr.charAt(i + 1) == '/') {
+                strippedAny = true;
+                sb.append(' ');
+
+                for (i += 2; i < len && expr.charAt(i) != '\r' && expr.charAt(i) != '\n'; i++) {
+                    // skip '//' comment text
+                }
+
+                if (i < len) {
+                    sb.append(expr.charAt(i));
+                }
+            } else {
+                sb.append(ch);
+            }
+        }
+
+        if (!strippedAny) {
+            return expr;
+        }
+
+        // A comment-only expression never gets here: appendStringExpr rejects it first, quoting the caller's text.
+        return sb.toString();
+    }
+
+    /**
+     * Renders a raw expression ({@code where(String)}, {@code onlyIf(String)}, {@code Filters.expr(...)}, a
+     * {@code SqlExpression} condition or value, an appended sort list, a select modifier set before {@code from(...)}) or,
+     * when {@code isColumn} is {@code true}, a column name or expression ({@code orderBy(...)}, {@code groupBy(...)}), after
+     * checking it as CQL (see the class documentation). A blank {@code expr} is left to the parent builder. A raw
+     * expression whose rendered text ends inside a line comment is followed by a line break, so the comment cannot swallow
+     * what is written after it.
+     *
+     * @param expr the expression or column text
+     * @param isColumn {@code true} for a column name or expression, {@code false} for a raw expression
+     * @throws IllegalStateException if this builder is closed
+     * @throws IllegalArgumentException if {@code expr} contains a {@code ;} statement separator outside quotes and comments (a
+     *         trailing one included), ends inside an unclosed CQL string literal, quoted identifier, {@code $$} string or
+     *         block comment, or, for a raw expression, contains nothing but comments, or, for a column, contains a comment
+     *         token; nothing is written then
+     */
+    @Override
+    protected void appendStringExpr(final String expr, final boolean isColumn) {
+        assertNotClosed();
+
+        if (Strings.isBlank(expr)) {
+            super.appendStringExpr(expr, isColumn);
+            return;
+        }
+
+        if (isColumn) {
+            if (containsCqlCommentToken(expr)) {
+                throw new IllegalArgumentException("Column expression must not contain CQL comment tokens: " + expr);
+            }
+
+            // An ORDER BY / GROUP BY column is followed by builder output (LIMIT, ALLOW FILTERING, the next column); a
+            // quote it leaves open would swallow it, as in the raw-expression branch below. (Comments are rejected above.)
+            final String unclosed = unclosedConstructAtEnd(expr);
+
+            if (unclosed != null) {
+                throw new IllegalArgumentException("Column expression must not end inside an unclosed CQL " + unclosed + ": " + expr);
+            }
+
+            if (containsTopLevelSemicolon(expr, 0, expr.length())) {
+                throw new IllegalArgumentException("Column expression must not contain a ';' statement separator: " + expr);
+            }
+
+            super.appendStringExpr(expr, true);
+        } else {
+            // Checked here, against the caller's text: the parent's own comment-only check only sees the '//'-stripped
+            // string, so its message would quote a blank (or, before this check, a "--" stand-in) instead of what
+            // where(...)/onlyIf(...)/Filters.expr(...) was given.
+            if (isBlankOutsideComments(expr)) {
+                throw new IllegalArgumentException("CQL expression must contain more than comments: " + expr);
+            }
+
+            final String stripped = stripCqlDoubleSlashComments(expr);
+
+            // A raw expression (where(String), onlyIf(String), Filters.expr(...), an SqlExpression condition or value) is
+            // followed by builder output: the next AND operand, an IF/IF EXISTS clause, LIMIT, ALLOW FILTERING. A quote or
+            // block comment it leaves open would swallow all of that on the server. That cannot be repaired, so reject it
+            // before anything is written. The scan reads the text as CQL does (quotes escaped only by doubling, so 'C:\'
+            // is a complete literal).
+            // WHY: an unclosed '/*' is rejected too, although the parent's tokenizer usually drops it ("a = 1 /* x" ->
+            // "a = 1"): from the first quote preceded by a backslash ('C:\'), which the tokenizer reads as an escape, the
+            // parent emits the rest of the expression as written (a $$ string, whatever it holds, does not trigger this:
+            // see appendRawExpressionProtectingDollarStrings), so "a = 'C:\' /* x" rendered "... /* x LIMIT 1" and
+            // Filters.and(expr, eq("z", 1)) commented out "AND z = ?". Rejecting every unclosed '/*' keeps the outcome
+            // independent of that tokenizer detail, as for USING values and column expressions.
+            final String unclosed = unclosedConstructAtEnd(stripped);
+
+            if (unclosed != null) {
+                throw new IllegalArgumentException("Expression must not end inside an unclosed CQL " + unclosed + ": " + expr);
+            }
+
+            if (containsTopLevelSemicolon(stripped, 0, stripped.length())) {
+                throw new IllegalArgumentException("Expression must not contain a ';' statement separator: " + expr);
+            }
+
+            final int renderStart = _sb.length();
+
+            appendRawExpressionProtectingDollarStrings(stripped);
+
+            // WHY: the parent drops a raw expression's comments or ends a trailing '--' comment with a line break only where
+            // its SQL tokenizer reads the text as CQL does. It reads "[...]" as a bracket-quoted identifier, so in
+            // "fl = [']'] -- c" the identifier ends inside the string and the rest, the comment included, is emitted as
+            // written with no line break (as is everything after a backslash-ended literal such as 'C:\'): the LIMIT, IF
+            // or "AND ..." written next became comment text, and where("... -- c").onlyIf(...) ran an unconditional DELETE.
+            // End such a comment here, as append(String) does.
+            if (_sb.length() > renderStart && _sb.charAt(_sb.length() - 1) != '\n' && endsInLineComment(_sb.subSequence(renderStart, _sb.length()))) {
+                _sb.append('\n');
+            }
+        }
+    }
+
+    /**
+     * The first character of the Unicode private-use area. The delimiters of the stand-in that replaces a {@code $$...$$}
+     * string while the parent builder renders a raw expression are the first two characters from here on that the
+     * expression does not hold.
+     */
+    private static final char PRIVATE_USE_FIRST = (char) 0xE000;
+
+    /** The last character of the Unicode private-use area (see {@link #PRIVATE_USE_FIRST}). */
+    private static final char PRIVATE_USE_LAST = (char) 0xF8FF;
+
+    /**
+     * Renders the checked raw expression {@code expr} through the parent builder, which normalizes its identifier tokens by
+     * the naming policy, with every {@code $$...$$} string kept as written.
+     *
+     * <p>WHY: the abacus-query tokenizer reads the text of a {@code $$...$$} string that holds a {@code '}, {@code "},
+     * backtick, {@code [} or {@code #}, or opens a {@code --} or block comment, as a server without dollar quotes would,
+     * and so emits the rest of the expression as written: under {@code PSC}, {@code "firstName = $$it's$$ AND lastName = 1"}
+     * rendered {@code lastName} instead of {@code last_name}, a column Cassandra reads as {@code lastname}, and a
+     * {@code $$a -- b$$} got a line break appended after the expression. The parent also rewrites the text of a
+     * {@code $$} string glued to the character before it, as in the CQL map/UDT literal {@code {k:$$Hello  World$$}}, after
+     * an identifier or after a {@code .}: it collapsed the double space and converted the words ({@code $$Hello world$$}),
+     * silently changing the value written. CQL always reads {@code $$...$$} as a string, so every such string is handed to
+     * the parent as a plain {@code '...'} literal standing in for it, which the parent keeps as written in every position,
+     * and put back into the rendered text afterwards.</p>
+     *
+     * <p>An expression that holds all, or all but one, of the Unicode private-use characters (U+E000 to U+F8FF) leaves no
+     * room for the two stand-in
+     * delimiters and is rendered unmasked by the parent, as is the caller's text if a stand-in is ever not found in the
+     * rendered text.</p>
+     */
+    private void appendRawExpressionProtectingDollarStrings(final String expr) {
+        if (expr.indexOf("$$") < 0) {
+            super.appendStringExpr(expr, false);
+            return;
+        }
+
+        final int open = unusedPrivateUseChar(expr, PRIVATE_USE_FIRST);
+        final int close = open < 0 ? -1 : unusedPrivateUseChar(expr, open + 1);
+
+        if (close < 0) {
+            super.appendStringExpr(expr, false);
+            return;
+        }
+
+        final List<String> dollarStrings = new ArrayList<>();
+        final String masked = maskDollarStrings(expr, (char) open, (char) close, dollarStrings);
+
+        if (masked == null) {
+            super.appendStringExpr(expr, false);
+            return;
+        }
+
+        final int renderStart = _sb.length();
+
+        super.appendStringExpr(masked, false);
+
+        int searchFrom = renderStart;
+
+        for (int k = 0, size = dollarStrings.size(); k < size; k++) {
+            final String standIn = dollarStringStandIn(k, (char) open, (char) close);
+            final int standInIndex = _sb.indexOf(standIn, searchFrom);
+
+            if (standInIndex < 0) {
+                // The parent rendered a stand-in differently than as written: render the caller's text unmasked instead.
+                _sb.setLength(renderStart);
+                super.appendStringExpr(expr, false);
+                return;
+            }
+
+            final String dollarString = dollarStrings.get(k);
+            _sb.replace(standInIndex, standInIndex + standIn.length(), dollarString);
+            searchFrom = standInIndex + dollarString.length();
+        }
+    }
+
+    /** Returns the first private-use character at or after {@code from} that {@code expr} does not hold, or {@code -1}. */
+    private static int unusedPrivateUseChar(final String expr, final int from) {
+        for (int ch = from; ch <= PRIVATE_USE_LAST; ch++) {
+            if (expr.indexOf(ch) < 0) {
+                return ch;
+            }
+        }
+
+        return -1;
+    }
+
+    private static String dollarStringStandIn(final int index, final char open, final char close) {
+        return "'" + open + index + close + "'";
+    }
+
+    /**
+     * Returns {@code expr} with each {@code $$...$$} string (outside quotes and comments, as CQL reads it) replaced by
+     * {@link #dollarStringStandIn(int, char, char) a stand-in literal} delimited by {@code open} and {@code close}, which
+     * {@code expr} does not hold, the replaced strings being added to {@code dollarStrings} in order; or {@code null} if
+     * {@code expr} holds no such string (a {@code $$} only inside quotes or comments). Every {@code $$} string in
+     * {@code expr} is closed (an unclosed one is rejected before).
+     */
+    private static String maskDollarStrings(final String expr, final char open, final char close, final List<String> dollarStrings) {
+        final int len = expr.length();
+        StringBuilder sb = null;
+        int copiedTo = 0;
+
+        for (int i = 0; i < len; i++) {
+            final char ch = expr.charAt(i);
+
+            if (ch == '\'' || ch == '"') {
+                i = skipQuoted(expr, i, ch);
+            } else if ((ch == '-' || ch == '/') && i + 1 < len && expr.charAt(i + 1) == ch) {
+                i = skipLineComment(expr, i, len);
+            } else if (ch == '/' && i + 1 < len && expr.charAt(i + 1) == '*') {
+                i = skipBlockComment(expr, i, len);
+            } else if (ch == '$' && i + 1 < len && expr.charAt(i + 1) == '$') {
+                final int end = skipDollarQuoted(expr, i);
+
+                if (sb == null) {
+                    sb = new StringBuilder(len);
+                }
+
+                sb.append(expr, copiedTo, i).append(dollarStringStandIn(dollarStrings.size(), open, close));
+                dollarStrings.add(expr.substring(i, end + 1));
+                copiedTo = end + 1;
+                i = end;
+            }
+        }
+
+        return sb == null ? null : sb.append(expr, copiedTo, len).toString();
     }
 
     /** Finds a clause token outside quoted literals, quoted identifiers, and comments in the specified range. */
@@ -1443,7 +2094,7 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // UPDATE with a raw expression (appended verbatim)
+     * // UPDATE with a raw expression (its identifiers converted by the naming policy, its literals kept as written)
      * String cql = PSC.update("users")
      *                 .set("status")
      *                 .where(Filters.eq("id", 123))
@@ -1464,8 +2115,23 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
      * @throws IllegalStateException if this builder is closed, this builder is not an UPDATE or DELETE statement, or if
      *         the table or required {@code where(...)} clause has not yet been supplied, an IF clause already exists,
      *         or USING TIMESTAMP was specified
-     * @throws IllegalArgumentException if {@code expr} is {@code null}, empty, or blank, or contains nothing but comments
-     *         (the builder is then left unchanged)
+     * @throws IllegalArgumentException if {@code expr} is {@code null}, empty, or blank, contains nothing but comments,
+     *         or ends inside an unclosed CQL block comment, string literal, quoted identifier or {@code $$} string (read as
+     *         CQL reads it: a quote is escaped only by doubling, so {@code 'C:\'} is a complete literal), which would
+     *         swallow the rest of the statement, or contains a {@code ;} statement separator outside quotes and comments;
+     *         the builder is then left unchanged. Of the comments that remain allowed,
+     *         every {@code //} comment is replaced by a space by this builder, and {@code --} and closed block comments are
+     *         dropped by the abacus-query tokenizer that renders the expression, except from the first quote preceded by a
+     *         backslash on (as in {@code 'C:\'}, which that tokenizer reads as an escaped quote), or from a {@code [...]}
+     *         whose string literal holds a {@code ]} on (as in {@code [']']}, which it reads as a bracket-quoted identifier
+     *         that ends inside the string): the rest of {@code expr} is then emitted as written, its identifiers not
+     *         converted by the naming policy and its {@code --} and block comments kept, a trailing {@code --} comment
+     *         being ended with a line break by this builder. A
+     *         {@code $$...$$} string does not start this: its text is kept as written byte for byte, whatever it holds
+     *         ({@code '}, {@code --}, <code>/*</code>, runs of spaces, upper-case letters, ...) and wherever it stands
+     *         ({@code {k:$$v$$}} included), and the text after it is rendered as usual (except in an expression that
+     *         holds all, or all but one, of the Unicode private-use characters, U+E000 to U+F8FF, which is rendered
+     *         by the abacus-query tokenizer alone)
      * @see #onlyIf(Condition)
      */
     public CqlBuilder onlyIf(final String expr) throws IllegalStateException, IllegalArgumentException {
@@ -1484,9 +2150,7 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
         // since abacus-query 4.9.4) after " IF " was emitted, which left a dangling "... IF " behind.
         return mutateAtomically(() -> {
             init(true);
-
             _sb.append(_SPACE_IF_SPACE);
-
             appendStringExpr(expr, false);
             _ifClauseSpecified = true;
         });
@@ -1608,7 +2272,7 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
         checkIfClauseNotSpecified();
         init(true);
 
-        appendIfClause(_SPACE_IF_EXISTS);
+        appendIfClause(SPACE_IF_EXISTS);
         _ifClauseSpecified = true;
 
         return this;
@@ -1653,7 +2317,7 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
         checkIfClauseNotSpecified();
         init(true);
 
-        appendIfClause(_SPACE_IF_NOT_EXISTS);
+        appendIfClause(SPACE_IF_NOT_EXISTS);
         _ifClauseSpecified = true;
 
         return this;
@@ -1744,6 +2408,7 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
         }
 
         final int lengthBeforeAllowFiltering = _sb.length();
+
         _sb.append(_SPACE_ALLOW_FILTERING);
 
         try {
@@ -1768,7 +2433,9 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
      * the WHERE clause. A {@code String} (column name) or {@code Map} (property values) entity is handed to the
      * parent builder, which sets every map entry (keys included) that {@code excludedPropNames} does not exclude; as for a
      * bean, a map key is excluded when {@code excludedPropNames.contains(key)}, so a {@code SortedSet} such as
-     * {@code new TreeSet<>(String.CASE_INSENSITIVE_ORDER)} keeps its comparator.</p>
+     * {@code new TreeSet<>(String.CASE_INSENSITIVE_ORDER)} keeps its comparator, and a set whose {@code contains} throws a
+     * {@code ClassCastException} or {@code NullPointerException} for a key excludes nothing. A {@code null} or non-String
+     * key is rejected even when {@code excludedPropNames} contains it.</p>
      *
      * @param entity the entity bean whose updatable properties supply the SET values, or a column name / property map
      * @param excludedPropNames properties to exclude from the update (may be {@code null})
@@ -1783,11 +2450,21 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
     @Override
     public CqlBuilder set(final Object entity, final Set<String> excludedPropNames) throws IllegalStateException, IllegalArgumentException {
         if (entity instanceof final Map<?, ?> props && N.notEmpty(excludedPropNames)) {
-            // WHY: the parent drops excluded map keys by looking each excluded name up in its copy of the map (Maps.removeKeys),
-            // which ignores a SortedSet's comparator: a case-insensitive TreeSet holding "FIRSTNAME" left the key firstName
-            // in, while insert(map, excluded) and set(bean, excluded) ask the set. The keys the set itself matches are added to
-            // the names handed over, so the parent still runs its state checks first and keeps its column order and errors.
-            return super.set(entity, withMatchedMapKeys(props, excludedPropNames));
+            // WHY: since abacus-query 4.10 the parent asks the set about each map key itself (a SortedSet keeps its comparator),
+            // but lets the set's ClassCastException or NullPointerException escape, so a set that cannot compare a String (a
+            // TreeSet<Integer> passed as a raw Set) failed set(map, excluded), while insert(map, excluded) and
+            // set(bean, excluded) treat it as excluding nothing (4.10.0 also failed a non-String key with a
+            // ClassCastException). The keys are therefore filtered here with the tolerant probe. The parent still runs its
+            // state checks first: a map with a null or non-String key goes
+            // to it without exclusions, so that it rejects the key, and a map with nothing left goes to it with the exclusions,
+            // so that it reports "No properties remain after exclusions are applied" (its probe drops the same keys).
+            final Map<String, Object> remaining = remainingMapEntries(props, excludedPropNames);
+
+            if (remaining == null) {
+                return super.set(entity, null);
+            }
+
+            return remaining.isEmpty() ? super.set(entity, excludedPropNames) : super.set(remaining, null);
         }
 
         // Anything but an entity bean goes to the parent unchanged, so that its state checks (closed / not UPDATE)
@@ -1814,7 +2491,7 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
      * @throws IllegalStateException if this builder is closed or is not an UPDATE statement, or {@code where(...)} (or
      *         another clause that follows SET) has already been called
      * @throws IllegalArgumentException if {@code entityClass} is {@code null} or is not an entity bean class, or no
-     *         updatable (non-key) property is left after the exclusions are applied
+     *         updatable (non-key) property is left after the exclusions are applied, or {@code entityClass} is a {@code Map} entity class (its columns are its entries: use {@code set(Object)})
      */
     @Override
     public CqlBuilder set(final Class<?> entityClass, final Set<String> excludedPropNames) throws IllegalStateException, IllegalArgumentException {
@@ -1824,20 +2501,33 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
             return super.set(entityClass, excludedPropNames);
         }
 
+        if (isMapEntityClass(entityClass)) {
+            // A Map entity class has no SET columns (see isMapEntityClass); the parent would set its getters ("SET empty = ?").
+            // Map.class makes the parent run its own state checks (closed / not UPDATE / after WHERE) first, as for any other
+            // non-bean class, and then reject the class as a Map, which is reported here with the entity class named.
+            try {
+                return super.set(Map.class, excludedPropNames);
+            } catch (final IllegalArgumentException e) {
+                throw new IllegalArgumentException("A Map entity class has no fixed columns to set: " + entityClass.getName()
+                        + "; pass the entity (its entries) or a Map to set(Object) instead", e);
+            }
+        }
+
         return super.set(entityClass, withIdPropNames(entityClass, excludedPropNames));
     }
 
     /**
-     * @return the key property names of {@code entityClass} plus every updatable property name that
-     *         {@code excludedPropNames} itself reports as contained, or {@code excludedPropNames} itself when the class
-     *         declares no key property
+     * @return {@code null} when {@code entityClass} declares no key property and {@code excludedPropNames} is null or
+     *         empty; otherwise a new {@code HashSet} holding the key property names of {@code entityClass} plus every
+     *         updatable property name that {@code excludedPropNames} itself reports as contained (never
+     *         {@code excludedPropNames} itself)
      * @throws IllegalArgumentException if {@code entityClass} is not an entity bean class
      */
     private static Set<String> withIdPropNames(final Class<?> entityClass, final Set<String> excludedPropNames) throws IllegalArgumentException {
-        final List<String> idPropNames = keyPropNames(entityClass);
+        final List<String> idPropNames = canonicalKeyPropNames(entityClass);
 
-        if (N.isEmpty(idPropNames)) {
-            return excludedPropNames;
+        if (N.isEmpty(idPropNames) && N.isEmpty(excludedPropNames)) {
+            return null;
         }
 
         final Set<String> result = N.newHashSet(idPropNames);
@@ -1845,9 +2535,10 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
         if (N.notEmpty(excludedPropNames)) {
             // WHY: the parent asks the exclusion set itself (QueryUtil.updatePropNames -> N.excludeAll), so a set with its own
             // membership rule, such as new TreeSet<>(String.CASE_INSENSITIVE_ORDER) holding "FIRSTNAME" or an unmodifiable or
-            // synchronized view of one, excludes firstName from a class without keys. Copying it (into a HashSet, or into a
-            // TreeSet only when it is itself a SortedSet) lost that rule for a class with keys; ask the caller's set about each
-            // name the parent checks instead, as set(Map, Set) does for map keys.
+            // synchronized view of one, excludes firstName from a class without keys. Copying it into a new set to add the key
+            // names lost that rule for a class with keys; instead ask the caller's set via excludes(...) about each name the
+            // parent checks, as set(Map, Set) does for map keys, and hand the parent one plain HashSet of the matched names, so
+            // the class-with-keys and class-without-keys paths exclude the same updatable properties.
             for (final String propName : QueryUtil.updatePropNames(entityClass, null)) {
                 if (excludes(excludedPropNames, propName)) {
                     result.add(propName);
@@ -1859,29 +2550,27 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
     }
 
     /**
-     * Returns {@code excludedPropNames} plus every String key of {@code props} that {@code excludedPropNames} itself reports
-     * as contained, for the parent's map-lookup removal; or {@code excludedPropNames} itself if it matches no key.
+     * Returns the entries of {@code props} whose keys {@code excludedPropNames} does not exclude, in the map's order, or
+     * {@code null} if a key of {@code props} is {@code null} or not a String.
      *
      * @param props the SET property map
      * @param excludedPropNames the non-empty excluded names
-     * @return the names whose map-lookup removal drops exactly the keys the set matches (and what the parent dropped before)
+     * @return a new map of the entries left, or {@code null} if {@code props} has a key the parent must reject
      */
-    private static Set<String> withMatchedMapKeys(final Map<?, ?> props, final Set<String> excludedPropNames) {
-        Set<String> result = null;
+    private static Map<String, Object> remainingMapEntries(final Map<?, ?> props, final Set<String> excludedPropNames) {
+        final Map<String, Object> result = N.newLinkedHashMap(props.size());
 
-        for (final Object key : props.keySet()) {
-            // Only String keys are asked about: a null or non-String key is the parent's to validate (or to drop, when it
-            // equals an excluded element).
-            if (key instanceof final String propName && excludes(excludedPropNames, propName)) {
-                if (result == null) {
-                    result = N.newHashSet(excludedPropNames);
-                }
+        for (final Map.Entry<?, ?> entry : props.entrySet()) {
+            if (!(entry.getKey() instanceof final String propName)) {
+                return null;
+            }
 
-                result.add(propName);
+            if (!excludes(excludedPropNames, propName)) {
+                result.put(propName, entry.getValue());
             }
         }
 
-        return result == null ? excludedPropNames : result;
+        return result;
     }
 
     /**
@@ -1905,6 +2594,42 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
     }
 
     /**
+     * Returns {@code propNames} without the names that {@code excludedPropNames} {@link #excludes(Set, String) excludes}:
+     * {@code propNames} itself if none is excluded, otherwise a new immutable list in the same order.
+     *
+     * @param propNames the property names of a class, as {@code QueryUtil} lists them with no exclusion
+     * @param excludedPropNames the caller's excluded names (may be {@code null})
+     * @return the names left
+     */
+    private static List<String> withoutExcluded(final List<String> propNames, final Set<String> excludedPropNames) {
+        // WHY: since abacus-query 4.10.1 QueryUtil.insertPropNames/updatePropNames/selectPropNames(Class, false, ...) call the
+        // set's contains(...) without catching what it throws, so a set that cannot compare a String (a TreeSet<Integer>
+        // passed as a raw Set, a comparator or contains(...) throwing NullPointerException) failed insert(Class|bean),
+        // update(Class) and select(Class), while every other exclusion path of this builder treats it as excluding nothing.
+        // QueryUtil's list without exclusions is filtered here instead; the same list instance is kept when nothing is
+        // excluded, for the builders' identity-based fast paths.
+        if (N.isEmpty(excludedPropNames)) {
+            return propNames;
+        }
+
+        List<String> result = null;
+
+        for (int i = 0, size = propNames.size(); i < size; i++) {
+            final String propName = propNames.get(i);
+
+            if (excludes(excludedPropNames, propName)) {
+                if (result == null) {
+                    result = new ArrayList<>(propNames.subList(0, i));
+                }
+            } else if (result != null) {
+                result.add(propName);
+            }
+        }
+
+        return result == null ? propNames : Collections.unmodifiableList(result);
+    }
+
+    /**
      * Sets the FROM clause to one Cassandra table.
      *
      * <p>CQL SELECT and column-DELETE statements operate on exactly one table. The table may be
@@ -1922,7 +2647,9 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
      * @throws IllegalStateException if this builder is closed, the current operation is not SELECT or DELETE, if no columns have
      *         been set for a SELECT, or if the table was already supplied by {@code from(...)} or {@code deleteFrom(...)}
      * @throws IllegalArgumentException if {@code expr} is not exactly one CQL table reference, or a column name
-     *         staged by {@code select(...)} or {@code delete(...)} is blank or contains a CQL comment token
+     *         staged by {@code select(...)} or {@code delete(...)} (as rendered, so after any {@code @Column} mapping) is
+     *         blank, contains a CQL comment token, ends inside an unclosed string literal, quoted identifier or
+     *         {@code $$} string, or contains a {@code ;} outside quotes and comments
      */
     @Override
     public CqlBuilder from(final String expr) throws IllegalStateException, IllegalArgumentException {
@@ -1978,10 +2705,30 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
      * Returns {@code true} if any of {@code propNames}, rendered as a column of the current entity, is an identifier or
      * dotted identifier chain (of unquoted and quoted parts, as {@code quoteReservedKeywordColumn} reads it) with an
      * unquoted reserved-keyword part.
+     *
+     * @throws IllegalArgumentException if a rendered column name contains a CQL comment token, ends inside an unclosed
+     *         string literal, quoted identifier or {@code $$} string, or contains a {@code ;} outside quotes (the checks of the {@code appendColumnName} hook, which
+     *         the parent's cached select list never reaches)
      */
     private boolean hasReservedKeywordColumn(final Collection<String> propNames) {
         for (final String propName : propNames) {
             final String columnName = normalizeColumnName(_propColumnNameMap, propName);
+
+            if (containsCqlCommentToken(columnName)) {
+                throw new IllegalArgumentException("Column expression must not contain CQL comment tokens: " + columnName);
+            }
+
+            // Same rule as the appendColumnName hook, which the parent's cached select list bypasses (see from(String)).
+            final String unclosed = unclosedConstructAtEnd(columnName);
+
+            if (unclosed != null) {
+                throw new IllegalArgumentException("Column expression must not end inside an unclosed CQL " + unclosed + ": " + columnName);
+            }
+
+            if (containsTopLevelSemicolon(columnName, 0, columnName.length())) {
+                throw new IllegalArgumentException("Column expression must not contain a ';' statement separator: " + columnName);
+            }
+
             int index = 0;
 
             while (index < columnName.length()) {
@@ -2040,7 +2787,9 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
      * @param isForSelect whether this column is being appended in a SELECT clause (adds an AS alias)
      * @param quotePropAlias whether to wrap the property alias in the identifier quote
      * @throws IllegalStateException if this builder is closed
-     * @throws IllegalArgumentException if the parent builder rejects {@code propName} or its alias (see the parent method)
+     * @throws IllegalArgumentException if the parent builder rejects {@code propName} or its alias (see the parent method), or
+     *         the rendered column reference (after any {@code @Column} mapping) contains a CQL comment token, ends inside an
+     *         unclosed string literal, quoted identifier or {@code $$} string, or contains a {@code ;} outside quotes
      */
     @Override
     protected void appendColumnName(final Class<?> entityClass, final BeanInfo entityInfo, final ImmutableMap<String, ColumnInfo> propColumnNameMap,
@@ -2050,6 +2799,32 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
 
         super.appendColumnName(entityClass, entityInfo, propColumnNameMap, tableAlias, propName, propAlias, withClassAlias, classAlias, isForSelect,
                 quotePropAlias);
+
+        if (containsCqlCommentToken(_sb, start, _sb.length())) {
+            final String rendered = _sb.substring(start);
+            _sb.setLength(start);
+            throw new IllegalArgumentException("Column expression must not contain CQL comment tokens: " + rendered);
+        }
+
+        // WHY: checked on the rendered reference, not on the caller's name, so a name mapped by @Column ("it's") is covered as
+        // well as a string column name: its open quote would swallow everything rendered after it (the rest of the column
+        // list, VALUES, SET/WHERE, LIMIT), and a batch INSERT's per-row scan would then skip the later rows' ';' and add a
+        // USING/IF clause to the last row only. Every statement kind renders its columns through this hook.
+        final String unclosed = unclosedConstructAtEnd(_sb, start, _sb.length());
+
+        if (unclosed != null) {
+            final String rendered = _sb.substring(start);
+            _sb.setLength(start);
+            throw new IllegalArgumentException("Column expression must not end inside an unclosed CQL " + unclosed + ": " + rendered);
+        }
+
+        // A ';' in the rendered reference ("a;b") ends the statement, and a batch INSERT's per-row scan would put a later
+        // USING/IF clause inside the column list (see containsTopLevelSemicolon).
+        if (containsTopLevelSemicolon(_sb, start, _sb.length())) {
+            final String rendered = _sb.substring(start);
+            _sb.setLength(start);
+            throw new IllegalArgumentException("Column expression must not contain a ';' statement separator: " + rendered);
+        }
 
         // WHY: names are rendered unquoted, and Cassandra rejects a reserved keyword there ("SELECT desc FROM t": no viable
         // alternative at input 'desc'). The column names come from the parent's static, shared mapping caches (and static
@@ -2064,7 +2839,9 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
      * no partial statement behind.
      *
      * @param tableName the single, already validated and trimmed table reference
-     * @throws IllegalArgumentException if a column name staged by {@code delete(...)} is blank or contains a CQL comment token
+     * @throws IllegalArgumentException if a column name staged by {@code delete(...)} is blank, contains a CQL comment token, or
+     *         ends inside an unclosed string literal, quoted identifier or {@code $$} string, or contains a {@code ;} outside
+     *         quotes and comments
      */
     private void appendDeleteColumnsAndFromClause(final String tableName) throws IllegalArgumentException {
         appendOperationBeforeFrom(tableName);
@@ -2097,7 +2874,10 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
      * @throws IllegalStateException if this builder is closed, the current operation is not SELECT or DELETE, if no columns have
      *         been set for a SELECT, or if the table was already supplied by {@code from(...)} or {@code deleteFrom(...)}
      * @throws IllegalArgumentException if the array does not contain exactly one CQL table reference, or a column name
-     *         staged by {@code select(...)} or {@code delete(...)} is blank or contains a CQL comment token
+     *         staged by {@code select(...)} or {@code delete(...)} (as rendered, so after any {@code @Column} mapping) is
+     *         blank, contains a CQL comment token, or
+     *         ends inside an unclosed string literal, quoted identifier or {@code $$} string, or contains a {@code ;} outside
+     *         quotes and comments
      */
     @Override
     public CqlBuilder from(final String... tableNames) throws IllegalStateException, IllegalArgumentException {
@@ -2120,7 +2900,10 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
      * @throws IllegalStateException if this builder is closed, the current operation is not SELECT or DELETE, if no columns have
      *         been set for a SELECT, or if the table was already supplied by {@code from(...)} or {@code deleteFrom(...)}
      * @throws IllegalArgumentException if the collection does not contain exactly one CQL table reference, or a column
-     *         name staged by {@code select(...)} or {@code delete(...)} is blank or contains a CQL comment token
+     *         name staged by {@code select(...)} or {@code delete(...)} (as rendered, so after any {@code @Column} mapping)
+     *         is blank, contains a CQL comment token, or
+     *         ends inside an unclosed string literal, quoted identifier or {@code $$} string, or contains a {@code ;} outside
+     *         quotes and comments
      */
     @Override
     public CqlBuilder from(final Collection<String> tableNames) throws IllegalStateException, IllegalArgumentException {
@@ -2153,7 +2936,9 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
      * @throws IllegalStateException if this builder is closed, the current operation is not SELECT or DELETE, if no columns have
      *         been set for a SELECT, or if the table was already supplied by {@code from(...)} or {@code deleteFrom(...)}
      * @throws IllegalArgumentException if {@code entityClass} is {@code null} or is not an entity bean class, its derived table name is not
-     *         exactly one CQL table reference, or a column name staged by {@code select(...)} or {@code delete(...)} is blank or contains a CQL comment token
+     *         exactly one CQL table reference, or a column name staged by {@code select(...)} or {@code delete(...)} is blank, contains a CQL comment token, or
+     *         ends inside an unclosed string literal, quoted identifier or {@code $$} string, or contains a {@code ;} outside
+     *         quotes and comments
      */
     @Override
     public CqlBuilder from(final Class<?> entityClass) throws IllegalStateException, IllegalArgumentException {
@@ -2175,7 +2960,8 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
      *         been set for a SELECT, or if the table was already supplied by {@code from(...)} or {@code deleteFrom(...)}
      * @throws IllegalArgumentException if {@code entityClass} is {@code null}, {@code alias} is non-empty, {@code entityClass} is not an entity bean class,
      *         its derived table name is not exactly one CQL table reference, or a column name staged by {@code select(...)} or {@code delete(...)}
-     *         is blank or contains a CQL comment token
+     *         is blank, contains a CQL comment token, ends inside an unclosed string literal, quoted identifier or
+     *         {@code $$} string, or contains a {@code ;} outside quotes and comments
      */
     @Override
     public CqlBuilder from(final Class<?> entityClass, final String alias) throws IllegalStateException, IllegalArgumentException {
@@ -2207,7 +2993,9 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
      * @throws IllegalStateException if this builder is closed, the current operation is not SELECT or DELETE, if no columns have
      *         been set for a SELECT, or if the table was already supplied by {@code from(...)} or {@code deleteFrom(...)}
      * @throws IllegalArgumentException if {@code expr} is not exactly one CQL table reference, or a column name
-     *         staged by {@code select(...)} or {@code delete(...)} is blank or contains a CQL comment token
+     *         staged by {@code select(...)} or {@code delete(...)} is blank, contains a CQL comment token, or
+     *         ends inside an unclosed string literal, quoted identifier or {@code $$} string, or contains a {@code ;} outside
+     *         quotes and comments
      */
     @Override
     public CqlBuilder from(final String expr, final Class<?> entityClass) throws IllegalStateException, IllegalArgumentException {
@@ -2732,6 +3520,70 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
     }
 
     /**
+     * Sets a raw SELECT modifier (such as {@code DISTINCT} or {@code JSON}), rendered right after {@code SELECT}.
+     *
+     * <p>The modifier is checked like a raw expression ({@code where(String)}), whether it is set before or after
+     * {@code from(...)}. A modifier that contains nothing but comments, ends inside an unclosed block comment, string literal,
+     * quoted identifier or {@code $$} string, or contains a {@code ;} outside quotes and comments is rejected. Set after
+     * {@code from(...)}, the modifier is inserted into the rendered statement as written, so one ending in an unterminated
+     * {@code --} or {@code //} line comment is followed by a line break there (otherwise the comment would swallow the select
+     * list); set before, it is rendered later with the raw-expression rules of {@code where(String)}: its comments are dropped
+     * and its identifier tokens are normalized by the naming policy ({@code "JSON"} renders {@code json} under {@code PSC}, the
+     * same keyword to CQL).</p>
+     *
+     * @param selectModifier the modifier; {@code null} or empty sets nothing
+     * @return this CqlBuilder instance for method chaining
+     * @throws IllegalStateException if this builder is closed, is not a SELECT statement, or already has a modifier
+     * @throws IllegalArgumentException if {@code selectModifier} is blank (but not empty), contains nothing but comments,
+     *         ends inside an unclosed CQL block comment, string literal, quoted identifier or {@code $$} string, or contains a
+     *         {@code ;} outside quotes and comments; the builder is then left unchanged
+     */
+    @Override
+    public CqlBuilder selectModifier(final String selectModifier) throws IllegalStateException, IllegalArgumentException {
+        assertNotClosed();
+
+        if (Strings.isBlank(selectModifier) || _op != OperationType.QUERY || _isForConditionOnly || Strings.isNotEmpty(_selectModifier)) {
+            // The parent's null/empty no-op, its blank rejection and its state checks (IllegalStateException) come first.
+            return super.selectModifier(selectModifier);
+        }
+
+        // WHY: set before from(), the modifier is rendered through appendStringExpr, which applies these checks; set after it,
+        // the parent inserts it into the statement directly (appendSqlFragment), so "DISTINCT;" rendered "SELECT DISTINCT; a
+        // FROM t", an open quote swallowed the select list, and "DISTINCT -- c" commented it out. The same checks now run first,
+        // in both orders, so the outcome no longer depends on the call order.
+        if (isBlankOutsideComments(selectModifier)) {
+            throw new IllegalArgumentException("Select modifier must contain more than comments: " + selectModifier);
+        }
+
+        final String unclosed = unclosedConstructAtEnd(selectModifier);
+
+        if (unclosed != null) {
+            throw new IllegalArgumentException("Select modifier must not end inside an unclosed CQL " + unclosed + ": " + selectModifier);
+        }
+
+        if (containsTopLevelSemicolon(selectModifier, 0, selectModifier.length())) {
+            throw new IllegalArgumentException("Select modifier must not contain a ';' statement separator: " + selectModifier);
+        }
+
+        return super.selectModifier(_selectKeywordEndIdx >= 0 && endsInLineComment(selectModifier) ? selectModifier + '\n' : selectModifier);
+    }
+
+    /**
+     * Unsupported: Cassandra CQL has no subqueries, so this inherited method always fails instead of snapshotting this
+     * builder as an SQL {@link SubQuery}.
+     *
+     * @return never returns normally
+     * @throws IllegalStateException if this builder is closed
+     * @throws UnsupportedOperationException otherwise, because CQL does not support subqueries
+     */
+    @Override
+    public SubQuery toSubQuery() throws IllegalStateException, UnsupportedOperationException {
+        assertNotClosed();
+
+        throw new UnsupportedOperationException("Cassandra CQL does not support subqueries");
+    }
+
+    /**
      * Applies the parent builder's clause-placement checks, after rejecting a {@code LIMIT} or {@code ORDER BY} clause on an
      * UPDATE or DELETE statement. Every {@code limit(count)} and {@code orderBy(...)} call, and every appended {@code Limit}
      * or {@code OrderBy} clause (standalone or inside a {@code Criteria}), claims its clause slot here before it renders.
@@ -2789,6 +3641,81 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
         }
 
         return super.append(condition);
+    }
+
+    /**
+     * Appends the raw CQL fragment {@code expr} as the parent builder does: as written, with no naming-policy conversion
+     * and no other CQL syntax validation, a separating space being inserted when neither side has one. A fragment ending
+     * inside a {@code --} or {@code //} line comment is followed by a line break, so the comment cannot swallow what is
+     * written after it, and a statement ending in it is still valid CQL (a CQL line comment must end with a line break).
+     * Before anything is written, a fragment is rejected that contains a {@code ;} statement separator outside quotes and
+     * comments (a trailing one included), or ends inside an unclosed string literal, quoted identifier, {@code $$} string
+     * or block comment (read as CQL reads it: a quote is escaped only by doubling, so {@code 'C:\'} is a complete literal);
+     * each fragment must be complete on its own, a literal cannot be split across two {@code append} calls. A fragment
+     * holding only comments is accepted. {@code appendIf(boolean, String)} and
+     * {@code appendIfOrElse(boolean, String, String)} append through this method.
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * String cql = PSC.select("a").from("t").where("a = 1").append("ALLOW FILTERING").build().query();
+     * // Output: SELECT a FROM t WHERE a = 1 ALLOW FILTERING
+     *
+     * PSC.select("a").from("t").append("WHERE a = 1;");   // throws IllegalArgumentException
+     * PSC.select("a").from("t").append("WHERE a = 'x");   // throws IllegalArgumentException
+     * }</pre>
+     *
+     * @param expr the raw CQL fragment to append
+     * @return this CqlBuilder instance for method chaining
+     * @throws IllegalStateException if this builder is closed, or the statement prefix cannot be rendered yet (see the
+     *         parent builder's {@code append(String)})
+     * @throws IllegalArgumentException if {@code expr} is {@code null}, empty, or blank, contains a {@code ;} outside quotes
+     *         and comments, or ends inside an unclosed CQL string literal, quoted identifier, {@code $$} string or block
+     *         comment; the builder is then left unchanged
+     */
+    @Override
+    public CqlBuilder append(final String expr) throws IllegalStateException, IllegalArgumentException {
+        assertNotClosed();
+
+        // WHY: the parent emits the fragment as written and checks only for an unclosed block comment, so
+        // append(" WHERE a = 1;") rendered "SELECT a FROM t WHERE a = 1;", whose ';' puts any later clause behind a
+        // statement terminator, and append(" WHERE a = 'x") left a quote open that swallows every clause appended after it.
+        // These are the checks applied to every other raw CQL text this builder splices in (see appendStringExpr). As in the
+        // parent's own block-comment check (left to it, with its message), they run after init, so an error init reports
+        // takes precedence, and inside a checkpoint that undoes whatever init emitted.
+        if (expr != null && !Strings.isBlank(expr)) {
+            final String unclosed = unclosedConstructAtEnd(expr);
+            final String error;
+
+            if (unclosed != null && !UNCLOSED_BLOCK_COMMENT.equals(unclosed)) {
+                error = "Appended CQL fragment must not end inside an unclosed CQL " + unclosed + ": " + expr;
+            } else if (unclosed == null && containsTopLevelSemicolon(expr, 0, expr.length())) {
+                error = "Appended CQL fragment must not contain a ';' statement separator: " + expr;
+            } else {
+                error = null;
+            }
+
+            if (error != null) {
+                mutateAtomically(() -> {
+                    init(true);
+                    throw new IllegalArgumentException(error);
+                });
+            }
+        }
+
+        super.append(expr);
+
+        // WHY: a CQL line comment ends only at a line break: Cassandra rejects a statement that ends inside one ("mismatched
+        // character '<EOF>'"), and reads everything written after it on the same line as part of the comment. The parent
+        // breaks the line after a fragment's trailing line comment only for the '--' it knows as a comment opener, so
+        // append("// c") made build() return a statement the server rejects, append("// c").set(...) rendered
+        // "SET a = ? // c, b = ?" (the server dropped "b" without an error) and append("// c").append("LIMIT 5") lost the
+        // LIMIT. Break the line right after the fragment, as the parent does for '--' (whose break is already there then);
+        // appendIf/appendIfOrElse append through here. Adding a character cannot fail, so no checkpoint is needed.
+        if (endsInLineComment(expr) && _sb.charAt(_sb.length() - 1) != '\n') {
+            _sb.append('\n');
+        }
+
+        return this;
     }
 
     /**
@@ -2960,8 +3887,9 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
      * @throws IllegalStateException if this builder is closed, the current operation is not SELECT or DELETE, if no columns have
      *         been set for a SELECT, or if the table was already supplied by {@code from(...)} or {@code deleteFrom(...)}
      * @throws IllegalArgumentException if {@code entityClass} is {@code null}, the collection does not contain exactly one
-     *         CQL table reference, or a column name staged by {@code select(...)} or {@code delete(...)} is blank or
-     *         contains a CQL comment token
+     *         CQL table reference, or a column name staged by {@code select(...)} or {@code delete(...)} is blank,
+     *         contains a CQL comment token, ends inside an unclosed string literal, quoted identifier or {@code $$}
+     *         string, or contains a {@code ;} outside quotes and comments
      */
     @Override
     protected CqlBuilder from(final Class<?> entityClass, final Collection<String> tableNames) throws IllegalStateException, IllegalArgumentException {
@@ -2986,7 +3914,9 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
      * @throws IllegalStateException if this builder is closed, the operation is not SELECT or DELETE, FROM was already specified (for a
      *         DELETE, also by {@code deleteFrom(...)}), or a SELECT has no columns
      * @throws IllegalArgumentException if either argument is not the same single CQL table reference, or a column name
-     *         staged by {@code select(...)} or {@code delete(...)} is blank or contains a CQL comment token
+     *         staged by {@code select(...)} or {@code delete(...)} is blank, contains a CQL comment token, or
+     *         ends inside an unclosed string literal, quoted identifier or {@code $$} string, or contains a {@code ;} outside
+     *         quotes and comments
      */
     @Override
     protected CqlBuilder from(final String tableName, final String fromClause) throws IllegalStateException, IllegalArgumentException {
@@ -3381,7 +4311,8 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
      *         condition, including a WHERE clause in an IF clause; a composable predicate such as NOT or EXISTS; an OR
      *         junction; or an unrecognized condition type), compares a column with {@code null} (allowed only with {@code =} or {@code !=} in an IF clause),
      *         has an empty junction or IN list or a {@code null} IN value, or references a blank column name or one
-     *         containing a CQL comment token
+     *         containing a CQL comment token, ending inside an unclosed string literal, quoted identifier or
+     *         {@code $$} string, or containing a {@code ;} outside quotes and comments
      */
     @Override
     protected void appendCondition(final Condition cond) throws IllegalStateException, IllegalArgumentException {
@@ -3520,24 +4451,44 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
     private static void validateColumnAliases(final Map<String, String> propOrColumnNameAliases) throws IllegalArgumentException {
         for (final String alias : propOrColumnNameAliases.values()) {
             if (Strings.isBlank(alias) || alias.indexOf('"') >= 0 || alias.indexOf('`') >= 0 || alias.indexOf('\r') >= 0 || alias.indexOf('\n') >= 0
-                    || alias.contains("--") || alias.contains("/*") || alias.contains("*/")) {
+                    || alias.contains("--") || alias.contains("//") || alias.contains("/*") || alias.contains("*/")) {
                 throw new IllegalArgumentException("Column alias must not be null, blank, quoted, or contain CQL comment tokens");
             }
         }
     }
 
     /**
-     * @throws IllegalArgumentException if {@code entityClass} is null, is not an entity bean class, or has no deletable
-     *         non-key property after exclusions
+     * Returns {@code true} for an {@code @Entity}-annotated {@link Map} subclass. {@code Beans.isBeanClass} accepts it, but its
+     * only bean-like getters are the Map's own ({@code isEmpty()} became an {@code empty} column) plus any key accessors:
+     * a Map entity's columns are its entries, as {@code insert(entity)} and the executors treat them, so no class-based
+     * path may derive a column list from its getters. A plain Map class is not a bean class and is rejected as before.
+     * The executors read rows into such a class keyed by the column names the server returns for {@code SELECT *}
+     * ({@code first_name} under {@code SNAKE_CASE}, not the entry key {@code firstName}), without applying {@code @Column}
+     * (see the "@Entity Map subclasses" note of {@link CassandraExecutorBase}).
+     */
+    private static boolean isMapEntityClass(final Class<?> entityClass) {
+        return entityClass != null && Map.class.isAssignableFrom(entityClass) && Beans.isBeanClass(entityClass);
+    }
+
+    /**
+     * @throws IllegalArgumentException if {@code entityClass} is null, is not an entity bean class, is a {@code Map} entity
+     *         class, or has no deletable non-key property after exclusions
      */
     private static Collection<String> getDeletePropNamesByClass(final Class<?> entityClass, final Set<String> excludedPropNames)
             throws IllegalArgumentException {
+        if (isMapEntityClass(entityClass)) {
+            // No column list can be derived (see isMapEntityClass), and an empty one would turn this column delete into a
+            // whole-row delete, which the check below rejects for a bean class as well.
+            throw new IllegalArgumentException("A Map entity class has no fixed columns to delete: " + entityClass.getName()
+                    + "; use deleteFrom(...) to delete entire rows, or delete(columnNames...) for specific columns");
+        }
+
         final Collection<String>[] val = loadPropNamesByClass(entityClass);
         // val[2] (writable props: @ReadOnly/@ReadOnlyId/@Transient removed, no dotted sub-entity props):
         // the documented contract for delete(Class). Id props are removed as well because Cassandra
         // rejects DELETE on primary-key columns.
         final List<String> propNames = new ArrayList<>(val[2]);
-        propNames.removeAll(keyPropNames(entityClass));
+        propNames.removeAll(canonicalKeyPropNames(entityClass));
 
         if (N.notEmpty(excludedPropNames)) {
             // Same membership test as ArrayList.removeAll (the set is asked about each column), but a probe the set rejects
@@ -3553,27 +4504,45 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
     }
 
     /**
-     * @throws IllegalArgumentException if {@code entityClass} is null or is not an entity bean class
+     * @throws IllegalArgumentException if {@code entityClass} is null or is not an entity bean class, or is a {@code Map}
+     *         entity class and {@code excludedPropNames} is not empty
      */
     private static Collection<String> getUpdatePropNamesByClass(final Class<?> entityClass, final Set<String> excludedPropNames)
             throws IllegalArgumentException {
+        if (isMapEntityClass(entityClass)) {
+            // No implicit SET list (see isMapEntityClass): update(mapEntityClass) names the table only, and an explicit
+            // set(...) supplies the columns, as CassandraExecutorBase.prepareUpdate does with the entity's entries. Without
+            // one, build() rejects the statement ("set() must be called ...") as for update(tableName, entityClass).
+            // WHY: as select(mapEntityClass, excludedPropNames) does, exclusions are rejected rather than silently ignored:
+            // there is no implicit column list for them to narrow.
+            if (N.notEmpty(excludedPropNames)) {
+                throw new IllegalArgumentException("A Map entity class has no fixed columns to exclude from: " + entityClass.getName()
+                        + "; name the columns to update with set(...) instead");
+            }
+
+            return new ArrayList<>(0);
+        }
+
         // Id props are removed from the implicit SET list because Cassandra rejects SET on primary-key columns
         // ("PRIMARY KEY part ... found in SET part"); they belong in the WHERE clause, like delete(Class).
-        final List<String> propNames = new ArrayList<>(QueryUtil.updatePropNames(entityClass, excludedPropNames));
-        propNames.removeAll(keyPropNames(entityClass));
+        // The caller's set is asked about each name, and a probe it fails excludes nothing (withoutExcluded). The (immutable,
+        // possibly cached) list is copied once for removeAll.
+        final List<String> propNames = new ArrayList<>(withoutExcluded(QueryUtil.updatePropNames(entityClass, null), excludedPropNames));
+        propNames.removeAll(canonicalKeyPropNames(entityClass));
 
         return propNames;
     }
 
     /**
-     * @return the primary-key property names of {@code entityClass}: the keys registered with
+     * @return the primary-key property names of {@code entityClass} (including the canonical {@code BeanInfo} property name
+     *         of a key registered under another spelling): the keys registered with
      *         {@link CassandraExecutorBase#registerKeys(Class, Collection)}, otherwise its {@code @Id} properties
      * @throws IllegalArgumentException if {@code entityClass} is not an entity bean class
      */
-    private static List<String> keyPropNames(final Class<?> entityClass) throws IllegalArgumentException {
+    private static List<String> canonicalKeyPropNames(final Class<?> entityClass) throws IllegalArgumentException {
         // Same key resolution as the executor: QueryUtil.idPropNames alone misses keys declared via registerKeys(...),
         // whose columns Cassandra rejects in SET or a column DELETE just like @Id ones.
-        return CassandraExecutorBase.getKeyNames(entityClass);
+        return CassandraExecutorBase.canonicalKeyPropNames(entityClass);
     }
 
     /**
@@ -3684,14 +4653,22 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
         final NamingPolicy namingPolicy;
 
         /**
+         * The dialect this DSL's builders are constructed with, as {@code validateCqlDialect} returned it: {@link #sqlDialect}
+         * itself unless its product name is a CQL product's that also contains a relational product's name.
+         */
+        private final SqlDialect builderDialect;
+
+        /**
          * Constructs a {@code Dsl} bound to the given dialect.
          *
          * @param sqlDialect the dialect (naming policy + parameter style) to bind
-         * @throws IllegalArgumentException if {@code sqlDialect} is null
+         * @throws IllegalArgumentException if {@code sqlDialect} is null, specifies backtick identifier quoting, or specifies
+         *         a relational (non-CQL) SQL product such as MySQL or PostgreSQL (see {@link #forDialect(SqlDialect)})
          */
         Dsl(final SqlDialect sqlDialect) throws IllegalArgumentException {
             N.checkArgNotNull(sqlDialect, cs.sqlDialect);
 
+            builderDialect = validateCqlDialect(sqlDialect);
             this.sqlDialect = sqlDialect;
             namingPolicy = sqlDialect.namingPolicy() == null ? NamingPolicy.SNAKE_CASE : sqlDialect.namingPolicy();
         }
@@ -3705,16 +4682,27 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * factory to obtain a DSL for a combination that is not predefined. The returned {@code Dsl} is
          * immutable and thread-safe, so it is typically stored in a {@code static final} field and reused.</p>
          *
-         * <p>A dialect whose naming policy is {@code NamingPolicy.KEBAB_CASE} is accepted here, but every statement
-         * method of the returned {@code Dsl} then throws {@code IllegalArgumentException}, because hyphenated names
-         * such as {@code first-name} are not valid unquoted CQL identifiers.</p>
+         * <p>There is no {@code NamingPolicy.KEBAB_CASE} dialect to pass: {@code SqlDialect}'s builder rejects that naming
+         * policy with an {@code IllegalArgumentException}, because hyphenated names such as {@code first-name} are not valid
+         * unquoted CQL identifiers.</p>
+         *
+         * <p>The dialect's product info only decides whether the dialect is accepted; it never changes the CQL that is
+         * built. A product name with a word "cassandra", "scylla", "keyspaces" or "astra" (optionally followed by "db" and
+         * digits, ignoring case) is accepted even when it also contains a relational product's name
+         * ({@code "ScyllaDB-mysql"}, {@code "AstraDB2"}, {@code "Cassandra on SQL Server"}), and the builders of such a
+         * {@code Dsl} render the same plain CQL as those of a dialect naming no product (double-quoted aliases,
+         * {@code LIMIT n}, {@code true}/{@code false} literals); their {@code sqlDialect()} returns the dialect without its
+         * product info.</p>
          *
          * @param sqlDialect the dialect (naming policy + parameter style) the DSL is bound to
          * @return a {@code Dsl} that produces {@link CqlBuilder} instances using the given dialect
-         * @throws IllegalArgumentException if {@code sqlDialect} is {@code null}
+         * @throws IllegalArgumentException if {@code sqlDialect} is {@code null}, specifies backtick identifier quoting
+         *         (whatever its product name), or specifies a relational (non-CQL) SQL product such as MySQL or PostgreSQL
+         *         whose name has no CQL product word as described above; see the {@link CqlBuilder} constructor
          */
         public static Dsl forDialect(final SqlDialect sqlDialect) throws IllegalArgumentException {
             N.checkArgNotNull(sqlDialect, cs.sqlDialect);
+            validateCqlDialect(sqlDialect);
 
             final Dsl dsl = dslCache.get(sqlDialect);
 
@@ -3726,7 +4714,8 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
         }
 
         private CqlBuilder createCqlBuilderInstance() {
-            return new CqlBuilder(sqlDialect);
+            // The dialect was validated once by the Dsl constructor.
+            return new CqlBuilder(builderDialect, true);
         }
 
         /**
@@ -3799,7 +4788,9 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
             final CqlBuilder instance = createCqlBuilderInstance();
 
             instance._op = OperationType.ADD;
-            instance._propOrColumnNames = Array.asList(propOrColumnNames);
+            // WHY: copied, like the Collection overload: Array.asList is a view of the caller's array, so changing an element
+            // after this call (before into(...)/build()) changed the columns of the statement.
+            instance._propOrColumnNames = new ArrayList<>(Arrays.asList(propOrColumnNames));
 
             return instance;
         }
@@ -3824,10 +4815,13 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
         public CqlBuilder insert(final Collection<String> propOrColumnNames) throws IllegalArgumentException {
             N.checkArgNotEmpty(propOrColumnNames, INSERTION_PART_MSG);
 
+            final List<String> copiedColumns = new ArrayList<>(propOrColumnNames);
+            N.checkArgNotEmpty(copiedColumns, INSERTION_PART_MSG);
+
             final CqlBuilder instance = createCqlBuilderInstance();
 
             instance._op = OperationType.ADD;
-            instance._propOrColumnNames = new ArrayList<>(propOrColumnNames);
+            instance._propOrColumnNames = copiedColumns;
 
             return instance;
         }
@@ -3857,10 +4851,13 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
         public CqlBuilder insert(final Map<String, Object> props) throws IllegalArgumentException {
             N.checkArgNotEmpty(props, INSERTION_PART_MSG);
 
+            final Map<String, Object> copiedProps = new LinkedHashMap<>(props);
+            N.checkArgNotEmpty(copiedProps, INSERTION_PART_MSG);
+
             final CqlBuilder instance = createCqlBuilderInstance();
 
             instance._op = OperationType.ADD;
-            instance._props = new LinkedHashMap<>(props);
+            instance._props = copiedProps;
 
             return instance;
         }
@@ -3890,7 +4887,9 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * @param entity the entity object to insert
          * @return a new CqlBuilder instance for method chaining
          * @throws IllegalArgumentException if entity is null; if a String entity is blank; if a Map entity is empty or
-         *         has a non-String or blank key; or if any other entity is not an instance of an entity bean class
+         *         has a non-String or blank key; if any other entity is not an instance of an entity bean class; or if an
+         *         entity bean has no insertable property with a non-null value (only {@code @ReadOnly}/{@code @Transient}
+         *         properties, or every insertable value {@code null})
          */
         public CqlBuilder insert(final Object entity) throws IllegalArgumentException {
             return insert(entity, null);
@@ -3924,8 +4923,10 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * @param excludedPropNames properties to exclude from the insert
          * @return a new CqlBuilder instance for method chaining
          * @throws IllegalArgumentException if entity is null; if a String entity is blank; if a Map entity is empty,
-         *         has a non-String or blank key, or has no entries left after exclusions are applied; or if any other
-         *         entity is not an instance of an entity bean class
+         *         has a non-String or blank key, or has no entries left after exclusions are applied; if any other
+         *         entity is not an instance of an entity bean class; or if an entity bean has no insertable property with
+         *         a non-null value left after exclusions (every property excluded, only {@code @ReadOnly}/{@code @Transient}
+         *         properties, or every remaining value {@code null})
          */
         public CqlBuilder insert(final Object entity, final Set<String> excludedPropNames) throws IllegalArgumentException {
             N.checkArgNotNull(entity, INSERTION_PART_MSG);
@@ -3949,8 +4950,23 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
                     parseInsertEntity(instance, entity, excludedPropNames);
                 } else {
                     instance._props = insertPropsOf(entity, excludedPropNames);
+
+                    // An INSERT without columns can never be built, and into(...) would report it as an IllegalStateException
+                    // ("Column names must be set by insert() ...") blaming a call the caller made correctly. Rejected here
+                    // instead, like an empty Map entity and insert(Class, Set): every property excluded, only
+                    // @ReadOnly/@Transient properties, or every insertable value null.
+                    N.checkArgument(!instance._props.isEmpty(),
+                            noInsertablePropsMessage("No insertable property with a non-null value", entity.getClass(), excludedPropNames));
                 }
             });
+        }
+
+        /**
+         * Returns {@code "<prefix> for: <class name>"}, with {@code " remains after exclusions"} after the prefix only when
+         * exclusions were given (an entity class with only {@code @ReadOnly}/{@code @Transient} properties has none to exclude).
+         */
+        private static String noInsertablePropsMessage(final String prefix, final Class<?> entityClass, final Set<String> excludedPropNames) {
+            return prefix + (N.isEmpty(excludedPropNames) ? "" : " remains after exclusions") + " for: " + entityClass.getName();
         }
 
         /**
@@ -3969,7 +4985,7 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
             // missing"), so an entity whose key is a legitimate 0 could not be inserted. Only null values are left out here;
             // every other column, and the column order, is the parent's (QueryUtil.insertPropNames(Class, ...) is the same
             // property list with the id properties always included).
-            final Collection<String> propNames = QueryUtil.insertPropNames(entity.getClass(), excludedPropNames);
+            final Collection<String> propNames = withoutExcluded(QueryUtil.insertPropNames(entity.getClass(), null), excludedPropNames);
             final BeanInfo beanInfo = ParserUtil.getBeanInfo(entity.getClass());
             final Map<String, Object> props = N.newLinkedHashMap(propNames.size());
 
@@ -4066,12 +5082,13 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * String cql = PSC.insert(Account.class).into("account").build().query();
-         * // Output: INSERT INTO account (first_name, last_name, email, created_date) VALUES (?, ?, ?, ?)
+         * // Output: INSERT INTO account (id, first_name, last_name, email, created_date) VALUES (?, ?, ?, ?, ?)
          * }</pre>
          *
          * @param entityClass the entity class
          * @return a new CqlBuilder instance for method chaining
-         * @throws IllegalArgumentException if entityClass is null or is not an entity bean class
+         * @throws IllegalArgumentException if entityClass is null, is not an entity bean class, is a {@code Map} entity class
+         *         (its columns are its entries: use {@link #insert(Object)}), or has no insertable property
          */
         public CqlBuilder insert(final Class<?> entityClass) throws IllegalArgumentException {
             return insert(entityClass, null);
@@ -4088,23 +5105,37 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * <pre>{@code
          * Set<String> excluded = N.asSet("createdDate", "modifiedDate");
          * String cql = PSC.insert(Account.class, excluded).into("account").build().query();
-         * // Output: INSERT INTO account (first_name, last_name, email) VALUES (?, ?, ?)
+         * // Output: INSERT INTO account (id, first_name, last_name, email) VALUES (?, ?, ?, ?)
          * }</pre>
          *
          * @param entityClass the entity class
          * @param excludedPropNames properties to exclude from the insert
          * @return a new CqlBuilder instance for method chaining
-         * @throws IllegalArgumentException if entityClass is null or is not an entity bean class
+         * @throws IllegalArgumentException if entityClass is null, is not an entity bean class, is a {@code Map} entity class
+         *         (its columns are its entries: use {@link #insert(Object, Set)}), or if no insertable property remains
+         *         after exclusions
          */
         public CqlBuilder insert(final Class<?> entityClass, final Set<String> excludedPropNames) throws IllegalArgumentException {
             N.checkArgNotNull(entityClass, INSERTION_PART_MSG);
+
+            // WHY: Beans.isBeanClass accepts an @Entity-annotated Map subclass, whose only "property" is the isEmpty() getter,
+            // so this rendered "INSERT INTO t (empty) VALUES (?)". A Map entity's columns are its entries (as insert(entity)
+            // and the executors treat it), which a class does not have: reject it, as a plain Map class already is.
+            if (isMapEntityClass(entityClass)) {
+                throw new IllegalArgumentException(
+                        "A Map entity class has no fixed columns to insert: " + entityClass.getName() + "; pass a Map instance to insert(Object) instead");
+            }
 
             final CqlBuilder instance = createCqlBuilderInstance();
 
             return setUpOrRelease(instance, () -> {
                 instance._op = OperationType.ADD;
                 instance.setEntityClass(entityClass);
-                instance._propOrColumnNames = QueryUtil.insertPropNames(entityClass, excludedPropNames);
+                instance._propOrColumnNames = withoutExcluded(QueryUtil.insertPropNames(entityClass, null), excludedPropNames);
+
+                // Rejected here, as insertInto(...) does, rather than by the later into(...), whose IllegalStateException
+                // ("Column names must be set by insert() ...") blames a call the caller made correctly.
+                N.checkArgument(N.notEmpty(instance._propOrColumnNames), noInsertablePropsMessage("No insertable property", entityClass, excludedPropNames));
             });
         }
 
@@ -4118,13 +5149,13 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * String cql = PSC.insertInto(Account.class).build().query();
-         * // Output: INSERT INTO account (first_name, last_name, email, created_date) VALUES (?, ?, ?, ?)
+         * // Output: INSERT INTO account (id, first_name, last_name, email, created_date) VALUES (?, ?, ?, ?, ?)
          * }</pre>
          *
          * @param entityClass the entity class
          * @return a new CqlBuilder instance for method chaining
-         * @throws IllegalArgumentException if entityClass is null or is not an entity bean class, or its derived table name is not
-         *         exactly one CQL table reference
+         * @throws IllegalArgumentException if entityClass is null, is not an entity bean class, is a {@code Map} entity class,
+         *         has no insertable property, or its derived table name is not exactly one CQL table reference
          */
         public CqlBuilder insertInto(final Class<?> entityClass) throws IllegalArgumentException {
             return insertInto(entityClass, null);
@@ -4146,10 +5177,12 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * @param entityClass the entity class
          * @param excludedPropNames properties to exclude from the insert
          * @return a new CqlBuilder instance for method chaining
-         * @throws IllegalArgumentException if entityClass is null or is not an entity bean class, or its derived table name is not
-         *         exactly one CQL table reference
+         * @throws IllegalArgumentException if entityClass is null, is not an entity bean class, is a {@code Map} entity class,
+         *         if no insertable property remains after exclusions, or if its derived table name is not exactly one CQL
+         *         table reference
          */
         public CqlBuilder insertInto(final Class<?> entityClass, final Set<String> excludedPropNames) throws IllegalArgumentException {
+            // insert(...) already rejects an entity class with no insertable property left after the exclusions.
             final CqlBuilder instance = insert(entityClass, excludedPropNames);
 
             return setUpOrRelease(instance, () -> instance.into(entityClass));
@@ -4255,6 +5288,12 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * // Output: UPDATE account SET first_name = ?, last_modified = ? WHERE id = ?
          * }</pre>
          *
+         * <p>No implicit SET list is derived here, so with a bean class {@code set(...)} must come before
+         * {@code usingTTL(...)}/{@code usingTimestamp(...)}: a USING option called first throws
+         * {@code IllegalStateException}, as for {@link #update(String)}. An {@code @Entity}-annotated {@code Map} subclass
+         * instead keeps the SET list pending, as {@link #update(Class)} does, so {@code update(table, MapEntity.class)
+         * .usingTTL(10).set("a")} renders {@code UPDATE table USING TTL 10 SET a = ?}; {@code set(...)} is still required.</p>
+         *
          * @param tableName the name of the table to update
          * @param entityClass the entity class for property mapping
          * @return a new CqlBuilder instance for method chaining
@@ -4291,6 +5330,10 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * // Output: UPDATE account SET status = ? WHERE id = ?
          * }</pre>
          *
+         * <p>An {@code @Entity}-annotated {@code Map} subclass has no fixed columns, so it names the table only: there is no
+         * implicit SET list, and an explicit {@code set(...)} is required (a USING option may precede it); without one,
+         * {@code where(...)} or {@code build()} throws {@code IllegalStateException} ("set() must be called ...").</p>
+         *
          * @param entityClass the entity class
          * @return a new CqlBuilder instance for method chaining
          * @throws IllegalArgumentException if entityClass is null or is not an entity bean class, or if its table name
@@ -4318,11 +5361,16 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * // Output: UPDATE account SET first_name = ?, last_name = ?, email = ? WHERE id = ?
          * }</pre>
          *
+         * <p>An {@code @Entity}-annotated {@code Map} subclass has no fixed columns, so it names the table only and an explicit
+         * {@code set(...)} is required (a USING option may precede it); it accepts no exclusions, as in
+         * {@link #select(Class, Set)}.</p>
+         *
          * @param entityClass the entity class
          * @param excludedPropNames properties to exclude from the update
          * @return a new CqlBuilder instance for method chaining
-         * @throws IllegalArgumentException if entityClass is null or is not an entity bean class, or if its table name
-         *         is not exactly one CQL table reference
+         * @throws IllegalArgumentException if entityClass is null or is not an entity bean class, if its table name
+         *         is not exactly one CQL table reference, or if entityClass is a {@code Map} entity class and
+         *         excludedPropNames is not empty
          */
         public CqlBuilder update(final Class<?> entityClass, final Set<String> excludedPropNames) throws IllegalArgumentException {
             N.checkArgNotNull(entityClass, UPDATE_PART_MSG);
@@ -4393,7 +5441,7 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
             final CqlBuilder instance = createCqlBuilderInstance();
 
             instance._op = OperationType.DELETE;
-            instance._propOrColumnNames = Array.asList(columnNames);
+            instance._propOrColumnNames = new ArrayList<>(Arrays.asList(columnNames)); // a copy, as in insert(String...)
 
             return instance;
         }
@@ -4422,10 +5470,13 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
         public CqlBuilder delete(final Collection<String> columnNames) throws IllegalArgumentException {
             N.checkArgNotEmpty(columnNames, DELETION_PART_MSG);
 
+            final List<String> copiedColumns = new ArrayList<>(columnNames);
+            N.checkArgNotEmpty(copiedColumns, DELETION_PART_MSG);
+
             final CqlBuilder instance = createCqlBuilderInstance();
 
             instance._op = OperationType.DELETE;
-            instance._propOrColumnNames = new ArrayList<>(columnNames);
+            instance._propOrColumnNames = copiedColumns;
 
             return instance;
         }
@@ -4452,7 +5503,7 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * @param entityClass the entity class
          * @return a new CqlBuilder instance configured for DELETE operation
          * @throws IllegalArgumentException if entityClass is null, is not an entity bean class, or has no deletable
-         *         non-key property
+         *         non-key property, or is a {@code Map} entity class (it has no fixed columns: use {@code deleteFrom(...)} to delete entire rows)
          */
         public CqlBuilder delete(final Class<?> entityClass) throws IllegalArgumentException {
             return delete(entityClass, null);
@@ -4481,7 +5532,7 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * @param excludedPropNames properties to exclude from the delete
          * @return a new CqlBuilder instance configured for DELETE operation
          * @throws IllegalArgumentException if entityClass is null, is not an entity bean class, or has no deletable
-         *         non-key property after exclusions
+         *         non-key property after exclusions, or is a {@code Map} entity class (it has no fixed columns: use {@code deleteFrom(...)} to delete entire rows)
          */
         public CqlBuilder delete(final Class<?> entityClass, final Set<String> excludedPropNames) throws IllegalArgumentException {
             N.checkArgNotNull(entityClass, DELETION_PART_MSG);
@@ -4658,7 +5709,7 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
             final CqlBuilder instance = createCqlBuilderInstance();
 
             instance._op = OperationType.QUERY;
-            instance._propOrColumnNames = Array.asList(propOrColumnNames);
+            instance._propOrColumnNames = new ArrayList<>(Arrays.asList(propOrColumnNames)); // a copy, as in insert(String...)
 
             return instance;
         }
@@ -4685,10 +5736,13 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
         public CqlBuilder select(final Collection<String> propOrColumnNames) throws IllegalArgumentException {
             N.checkArgNotEmpty(propOrColumnNames, SELECTION_PART_MSG);
 
+            final List<String> copiedColumns = new ArrayList<>(propOrColumnNames);
+            N.checkArgNotEmpty(copiedColumns, SELECTION_PART_MSG);
+
             final CqlBuilder instance = createCqlBuilderInstance();
 
             instance._op = OperationType.QUERY;
-            instance._propOrColumnNames = new ArrayList<>(propOrColumnNames);
+            instance._propOrColumnNames = copiedColumns;
 
             return instance;
         }
@@ -4720,12 +5774,15 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          */
         public CqlBuilder select(final Map<String, String> propOrColumnNameAliases) throws IllegalArgumentException {
             N.checkArgNotEmpty(propOrColumnNameAliases, SELECTION_PART_MSG);
-            validateColumnAliases(propOrColumnNameAliases);
+
+            final Map<String, String> copiedAliases = new LinkedHashMap<>(propOrColumnNameAliases);
+            N.checkArgNotEmpty(copiedAliases, SELECTION_PART_MSG);
+            validateColumnAliases(copiedAliases);
 
             final CqlBuilder instance = createCqlBuilderInstance();
 
             instance._op = OperationType.QUERY;
-            instance._propOrColumnNameAliases = new LinkedHashMap<>(propOrColumnNameAliases);
+            instance._propOrColumnNameAliases = copiedAliases;
 
             return instance;
         }
@@ -4744,6 +5801,8 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          *                 .build().query();
          * // Output: SELECT id AS "id", first_name AS "firstName", last_name AS "lastName", email AS "email", created_date AS "createdDate" FROM account
          * }</pre>
+         *
+         * <p>For an {@code @Entity}-annotated {@code Map} subclass, whose columns are its entries, every column is selected: {@code SELECT *}.</p>
          *
          * @param entityClass the entity class
          * @return a new CqlBuilder instance for method chaining
@@ -4802,7 +5861,7 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * @param entityClass the entity class
          * @param excludedPropNames properties to exclude from selection
          * @return a new CqlBuilder instance for method chaining
-         * @throws IllegalArgumentException if entityClass is null or is not an entity bean class
+         * @throws IllegalArgumentException if entityClass is null or is not an entity bean class, or entityClass is a {@code Map} entity class (which selects {@code *}) and excludedPropNames is not empty
          */
         public CqlBuilder select(final Class<?> entityClass, final Set<String> excludedPropNames) throws IllegalArgumentException {
             return select(entityClass, false, excludedPropNames);
@@ -4831,20 +5890,35 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * @param includeSubEntityProperties Whether to include properties of nested entity objects
          * @param excludedPropNames properties to exclude from selection
          * @return a new CqlBuilder instance for method chaining
-         * @throws IllegalArgumentException if entityClass is null or is not an entity bean class
+         * @throws IllegalArgumentException if entityClass is null or is not an entity bean class, or entityClass is a {@code Map} entity class (which selects {@code *}) and excludedPropNames is not empty
          */
         public CqlBuilder select(final Class<?> entityClass, final boolean includeSubEntityProperties, final Set<String> excludedPropNames)
                 throws IllegalArgumentException {
             N.checkArgNotNull(entityClass, SELECTION_PART_MSG);
+
+            final boolean mapEntityClass = isMapEntityClass(entityClass);
+
+            if (mapEntityClass && N.notEmpty(excludedPropNames)) {
+                throw new IllegalArgumentException(
+                        "A Map entity class has no fixed columns to exclude from: " + entityClass.getName() + "; select the wanted columns by name instead");
+            }
 
             final CqlBuilder instance = createCqlBuilderInstance();
 
             return setUpOrRelease(instance, () -> {
                 instance._op = OperationType.QUERY;
                 instance.setEntityClass(entityClass);
-                instance._propOrColumnNames = includeSubEntityProperties && N.notEmpty(excludedPropNames)
-                        ? selectPropNamesWithSubEntities(entityClass, excludedPropNames)
-                        : QueryUtil.selectPropNames(entityClass, includeSubEntityProperties, excludedPropNames);
+
+                if (mapEntityClass) {
+                    // A Map entity's columns are its entries, i.e. every column of the row (see isMapEntityClass): SELECT *,
+                    // not its getters ("SELECT empty AS \"empty\"").
+                    instance._propOrColumnNames = List.of(ALL_COLUMNS);
+                } else if (N.isEmpty(excludedPropNames)) {
+                    instance._propOrColumnNames = QueryUtil.selectPropNames(entityClass, includeSubEntityProperties, null);
+                } else {
+                    instance._propOrColumnNames = includeSubEntityProperties ? selectPropNamesWithSubEntities(entityClass, excludedPropNames)
+                            : withoutExcluded(QueryUtil.selectPropNames(entityClass, false, null), excludedPropNames);
+                }
             });
         }
 
@@ -4896,6 +5970,8 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          *                 .build().query();
          * // Output: SELECT id AS "id", first_name AS "firstName", last_name AS "lastName", email AS "email", created_date AS "createdDate" FROM account WHERE status = ?
          * }</pre>
+         *
+         * <p>For an {@code @Entity}-annotated {@code Map} subclass, whose columns are its entries, every column is selected: {@code SELECT *}.</p>
          *
          * @param entityClass the entity class
          * @return a new CqlBuilder instance for method chaining
@@ -4993,7 +6069,7 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * @param excludedPropNames properties to exclude from selection
          * @return a new CqlBuilder instance for method chaining
          * @throws IllegalArgumentException if entityClass is null or is not an entity bean class, or if its table name
-         *         is not exactly one CQL table reference
+         *         is not exactly one CQL table reference, or entityClass is a {@code Map} entity class (which selects {@code *}) and excludedPropNames is not empty
          */
         public CqlBuilder selectFrom(final Class<?> entityClass, final Set<String> excludedPropNames) throws IllegalArgumentException {
             return selectFrom(entityClass, false, excludedPropNames);
@@ -5015,7 +6091,7 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * @param excludedPropNames properties to exclude from selection
          * @return a new CqlBuilder instance for method chaining
          * @throws IllegalArgumentException if entityClass is null, alias is non-empty, or entityClass is not an entity
-         *         bean class, or if its table name is not exactly one CQL table reference
+         *         bean class, or if its table name is not exactly one CQL table reference, or entityClass is a {@code Map} entity class (which selects {@code *}) and excludedPropNames is not empty
          */
         public CqlBuilder selectFrom(final Class<?> entityClass, final String alias, final Set<String> excludedPropNames) throws IllegalArgumentException {
             return selectFrom(entityClass, alias, false, excludedPropNames);
@@ -5041,7 +6117,7 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * @param excludedPropNames properties to exclude from selection
          * @return a new CqlBuilder instance for method chaining
          * @throws IllegalArgumentException if entityClass is null or is not an entity bean class, or nested entity
-         *         tables would be required, or if its table name is not exactly one CQL table reference
+         *         tables would be required, or if its table name is not exactly one CQL table reference, or entityClass is a {@code Map} entity class (which selects {@code *}) and excludedPropNames is not empty
          */
         public CqlBuilder selectFrom(final Class<?> entityClass, final boolean includeSubEntityProperties, final Set<String> excludedPropNames)
                 throws IllegalArgumentException {
@@ -5068,7 +6144,7 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * @return a new CqlBuilder instance for method chaining
          * @throws IllegalArgumentException if entityClass is null, alias is non-empty, entityClass is not an entity
          *         bean class, or nested entity tables would be required, or if its table name is not exactly one CQL
-         *         table reference
+         *         table reference, or entityClass is a {@code Map} entity class (which selects {@code *}) and excludedPropNames is not empty
          */
         public CqlBuilder selectFrom(final Class<?> entityClass, final String alias, final boolean includeSubEntityProperties,
                 final Set<String> excludedPropNames) throws IllegalArgumentException {
@@ -5091,7 +6167,7 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * Creates a COUNT(*) query for a table.
          *
          * <p>Convenience method for generating count queries. This is equivalent to
-         * {@code select("COUNT(*)").from(tableName)} but more expressive.</p>
+         * {@code select("count(*)").from(tableName)} but more expressive.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code

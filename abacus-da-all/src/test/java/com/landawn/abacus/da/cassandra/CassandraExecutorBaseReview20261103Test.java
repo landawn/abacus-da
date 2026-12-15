@@ -100,7 +100,7 @@ public class CassandraExecutorBaseReview20261103Test extends CassandraExecutorBa
         assertAll(() -> assertEquals(2, map.size()), () -> assertTrue(map.containsKey("b")), () -> assertNull(map.get("b")));
     }
 
-    // HEAD: a null collection failed inside the catch block while building the message, with a NullPointerException about
+    // Before the fix: a null collection failed inside the catch block while building the message, with a NullPointerException about
     // Collection.getClass() that hid the original one (putRowValue rethrows the original for a null map). Now the same as putRowValue.
     @Test
     public void test_addRowValueRethrowsTheNullPointerExceptionOfANullCollection() {
@@ -160,7 +160,7 @@ public class CassandraExecutorBaseReview20261103Test extends CassandraExecutorBa
         assertEquals(List.of(), recording.recorded);
     }
 
-    // HEAD: registerKeys resolved a key only through Beans.getPropGetter, so a key property backed by a public field alone (which
+    // Before the fix: registerKeys resolved a key only through Beans.getPropGetter, so a key property backed by a public field alone (which
     // BeanInfo, @Id, insert/update and entityToCondition all read) was rejected with "No readable property found". Now a name
     // the getter lookup misses falls back to the bean's own property of that name when that property has no getter; a getter
     // bean, and a name that is no property, are treated as before.
@@ -193,7 +193,7 @@ public class CassandraExecutorBaseReview20261103Test extends CassandraExecutorBa
     }
 
     /**
-     * RED on HEAD: registerKeys asked the getter lookup first, which also accepts is/has-prefixed spellings, so the key name
+     * RED before the fix: registerKeys asked the getter lookup first, which also accepts is/has-prefixed spellings, so the key name
      * {@code isActive} of a field-only property registered the getter-backed {@code active} (getActive()), and {@code haschildren}
      * (the lower-cased column of the field-only {@code hasChildren}) registered {@code children}. A field-only property the bean's
      * properties resolve the name to is now preferred; exact getter names, and a getter-backed property reached only through an
@@ -226,10 +226,14 @@ public class CassandraExecutorBaseReview20261103Test extends CassandraExecutorBa
     }
 
     /**
-     * RED before this fix (verifier follow-up): {@code URL}/{@code getURL()} and {@code ID}/{@code getID()} counted as field-only
-     * (the getter's derived name differs from the property name by case), so their {@code @JsonXmlField} name or alias was accepted
-     * as a key name; it is rejected again, as on HEAD. A field-only {@code ID} beside a getter-backed {@code id} is registered by its
-     * exact name, and {@code id} still registers the getter-backed property.
+     * RED before this fix (verifier follow-up): a getter-backed property whose getter derives another spelling than the
+     * property name ({@code userID}/{@code getUserId()}; with abacus-common before 8.3.5 also {@code URL}/{@code getURL()} and
+     * {@code ID}/{@code getID()}) counted as field-only, so its {@code @JsonXmlField} name or alias was accepted as a key name; it
+     * is rejected again, as in earlier versions. A getter-resolved key is registered under the property's own name, whatever
+     * spelling is passed: {@code URL}/{@code ID} for {@code getURL()}/{@code getID()} over fields of those names, and
+     * {@code userID} for {@code getUserId()} over a field {@code userID} (it was the method-derived {@code userId}, a spelling
+     * the column lists do not know the property by). A field-only {@code ID} beside a getter-backed {@code id} is registered by
+     * its exact name, and {@code id} still registers the getter-backed property.
      */
     @Test
     @SuppressWarnings("deprecation")
@@ -240,9 +244,25 @@ public class CassandraExecutorBaseReview20261103Test extends CassandraExecutorBa
                         () -> CassandraExecutorBase.registerKeys(AcronymKeyEntity.class, List.of("theId")));
                 assertTrue(e.getMessage().startsWith("No readable property found for key name: theId"), e.getMessage());
             }, () -> assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.registerKeys(AcronymKeyEntity.class, List.of("link"))), () -> {
-                // Unchanged from HEAD: a getter-resolved key is registered under the getter's derived name.
+                // A getter-resolved key is stored under the property name, whatever spelling is passed.
                 CassandraExecutorBase.registerKeys(AcronymKeyEntity.class, List.of("URL", "ID"));
-                assertEquals(List.of("url", "id"), CassandraExecutorBase.getKeyNames(AcronymKeyEntity.class));
+                assertEquals(List.of("URL", "ID"), CassandraExecutorBase.getKeyNames(AcronymKeyEntity.class));
+                CassandraExecutorBase.registerKeys(AcronymKeyEntity.class, List.of("url", "id"));
+                assertEquals(List.of("URL", "ID"), CassandraExecutorBase.getKeyNames(AcronymKeyEntity.class));
+            }, () -> {
+                // getUserId() derives "userId", not the property name "userID": still getter-backed, so its alias is no key name.
+                assertEquals("userID", ParserUtil.getBeanInfo(MismatchedGetterKeyEntity.class).getPropInfo("userID").name);
+                final IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                        () -> CassandraExecutorBase.registerKeys(MismatchedGetterKeyEntity.class, List.of("theUser")));
+                assertTrue(e.getMessage().startsWith("No readable property found for key name: theUser"), e.getMessage());
+                assertNull(CassandraExecutorBase.withoutOwnGetter(MismatchedGetterKeyEntity.class,
+                        ParserUtil.getBeanInfo(MismatchedGetterKeyEntity.class).getPropInfo("userID")));
+
+                // The key is stored under the property name for either spelling, not under the getter's derived name.
+                CassandraExecutorBase.registerKeys(MismatchedGetterKeyEntity.class, List.of("userID"));
+                assertEquals(List.of("userID"), CassandraExecutorBase.getKeyNames(MismatchedGetterKeyEntity.class));
+                CassandraExecutorBase.registerKeys(MismatchedGetterKeyEntity.class, List.of("userId"));
+                assertEquals(List.of("userID"), CassandraExecutorBase.getKeyNames(MismatchedGetterKeyEntity.class));
             }, () -> {
                 CassandraExecutorBase.registerKeys(CaseSiblingKeyEntity.class, List.of("ID"));
                 assertEquals(List.of("ID"), CassandraExecutorBase.getKeyNames(CaseSiblingKeyEntity.class));
@@ -251,20 +271,24 @@ public class CassandraExecutorBaseReview20261103Test extends CassandraExecutorBa
             });
         } finally {
             CassandraExecutorBase.entityKeyNamesMap.remove(AcronymKeyEntity.class);
+            CassandraExecutorBase.entityKeyNamesMap.remove(MismatchedGetterKeyEntity.class);
             CassandraExecutorBase.entityKeyNamesMap.remove(CaseSiblingKeyEntity.class);
         }
     }
 
     /**
-     * RED before this fix: the guard compared the name with the getter's derived name, and {@code getURL()} (the getter of the
-     * property {@code URL}) derives {@code url}, so for the name {@code url} it kept the getter although the bean's exact property
-     * {@code url} is a field-only one. It now compares with the getter's own property name; {@code URL} still keeps its getter, and
-     * registerKeys registers {@code url} for either spelling (unchanged: a getter-resolved key keeps the getter's derived name).
+     * RED before this fix: the guard compared the name with the getter's derived name, and {@code getUserId()} (the getter of
+     * the property {@code userID}) derives {@code userId}, so for the name {@code userId} it kept the getter although the bean's
+     * exact property {@code userId} is a field-only one (as {@code getURL()} of the property {@code URL} did for {@code url}
+     * while abacus-common derived {@code url} from it, before 8.3.5). It now compares with the getter's own property name;
+     * {@code userID}/{@code URL} still keep their getters, and registerKeys registers each spelling as the property it names
+     * exactly.
      */
     @Test
     @SuppressWarnings("deprecation")
     public void test_exactNameFieldOnlyPropertyWinsOverAnAcronymGetterOfTheSameDerivedName() throws Exception {
         final java.lang.reflect.Method getURL = AcronymSiblingKeyEntity.class.getMethod("getURL");
+        final java.lang.reflect.Method getUserId = MismatchedSiblingKeyEntity.class.getMethod("getUserId");
 
         try {
             assertAll(() -> {
@@ -275,13 +299,36 @@ public class CassandraExecutorBaseReview20261103Test extends CassandraExecutorBa
                     () -> assertNull(CassandraExecutorBase.fieldOnlyPropInfoShadowedByGetterAlias(AcronymSiblingKeyEntity.class, "Url", getURL)), () -> {
                         CassandraExecutorBase.registerKeys(AcronymSiblingKeyEntity.class, List.of("url"));
                         assertEquals(List.of("url"), CassandraExecutorBase.getKeyNames(AcronymSiblingKeyEntity.class));
+                        CassandraExecutorBase.registerKeys(AcronymSiblingKeyEntity.class, List.of("URL"));
+                        assertEquals(List.of("URL"), CassandraExecutorBase.getKeyNames(AcronymSiblingKeyEntity.class));
+                    }, () -> {
+                        // The getter's derived name "userId" is not its property name "userID" here, whatever the library version.
+                        assertEquals("userId", com.landawn.abacus.util.Beans.getPropNameByMethod(getUserId));
+                        final PropInfo propInfo = CassandraExecutorBase.fieldOnlyPropInfoShadowedByGetterAlias(MismatchedSiblingKeyEntity.class, "userId",
+                                getUserId);
+                        assertEquals("userId", propInfo == null ? null : propInfo.name);
+                        assertEquals(String.class, propInfo.clazz);
+                    }, () -> assertNull(CassandraExecutorBase.fieldOnlyPropInfoShadowedByGetterAlias(MismatchedSiblingKeyEntity.class, "userID", getUserId)),
+                    () -> assertNull(CassandraExecutorBase.fieldOnlyPropInfoShadowedByGetterAlias(MismatchedSiblingKeyEntity.class, "UserId", getUserId)),
+                    () -> {
+                        CassandraExecutorBase.registerKeys(MismatchedSiblingKeyEntity.class, List.of("userId"));
+                        assertEquals(List.of("userId"), CassandraExecutorBase.getKeyNames(MismatchedSiblingKeyEntity.class));
+                        // The getter-backed key is stored under its own property name, not the derived name of the sibling.
+                        CassandraExecutorBase.registerKeys(MismatchedSiblingKeyEntity.class, List.of("userID"));
+                        assertEquals(List.of("userID"), CassandraExecutorBase.getKeyNames(MismatchedSiblingKeyEntity.class));
+
+                        final MismatchedSiblingKeyEntity entity = new MismatchedSiblingKeyEntity();
+                        entity.setUserId(7);
+                        entity.userId = "fieldVal";
+                        assertEquals(Filters.eq("userID", 7), CassandraExecutorBase.entityToCondition(entity));
                     });
         } finally {
             CassandraExecutorBase.entityKeyNamesMap.remove(AcronymSiblingKeyEntity.class);
+            CassandraExecutorBase.entityKeyNamesMap.remove(MismatchedSiblingKeyEntity.class);
         }
     }
 
-    /** A field-only {@code url} beside the getter-backed {@code URL} whose getter {@code getURL()} derives the name {@code url}. */
+    /** A field-only {@code url} beside the getter-backed {@code URL} (getter {@code getURL()}). */
     public static class AcronymSiblingKeyEntity {
         public String url;
         private Integer URL;
@@ -292,6 +339,34 @@ public class CassandraExecutorBaseReview20261103Test extends CassandraExecutorBa
 
         public void setURL(final Integer url) {
             URL = url;
+        }
+    }
+
+    /** A field-only {@code userId} beside the getter-backed {@code userID} whose getter {@code getUserId()} derives the name {@code userId}. */
+    public static class MismatchedSiblingKeyEntity {
+        public String userId;
+        private Integer userID;
+
+        public Integer getUserId() {
+            return userID;
+        }
+
+        public void setUserId(final Integer userId) {
+            userID = userId;
+        }
+    }
+
+    /** The getter-backed property {@code userID}: its getter {@code getUserId()} derives the name {@code userId}. */
+    public static class MismatchedGetterKeyEntity {
+        @com.landawn.abacus.annotation.JsonXmlField(name = "theUser")
+        private String userID;
+
+        public String getUserId() {
+            return userID;
+        }
+
+        public void setUserId(final String userId) {
+            userID = userId;
         }
     }
 

@@ -417,6 +417,8 @@ public class CassandraExecutorTest extends TestBase {
         when(mockResultSet.iterator()).thenAnswer(invocation -> List.of(mockRow).iterator());
         when(mockRow.getObject(0)).thenReturn(1);
         when(mockRow.getObject(1)).thenReturn(null);
+        // A driver row carries its result set's ColumnDefinitions; a row with other definitions is read by its own (readRow).
+        when(mockRow.getColumnDefinitions()).thenReturn(mockColumnDefinitions);
 
         final List<String[]> strings = CassandraExecutor.toList(mockResultSet, String[].class);
         assertEquals(1, strings.size());
@@ -427,7 +429,6 @@ public class CassandraExecutorTest extends TestBase {
 
         // Single-row path (findFirst/gett) goes through readRow.
         when(mockResultSet.iterator()).thenReturn(List.of(mockRow).iterator());
-        when(mockRow.getColumnDefinitions()).thenReturn(mockColumnDefinitions);
         final Long[] longs = executor.fetchOnlyOne(Long[].class, mockResultSet);
         assertEquals(Arrays.asList(1L, null), Arrays.asList(longs));
     }

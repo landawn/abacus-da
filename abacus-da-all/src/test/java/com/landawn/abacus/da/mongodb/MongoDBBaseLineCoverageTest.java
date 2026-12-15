@@ -54,12 +54,27 @@ class MongoDBBaseLineCoverageTest extends MockitoTestBase {
         assertNull(conversions);
     }
 
+    // A computed getter-only property (no field, no setter) is read-only: abacus-common 8.3.5 builds such an entity through its
+    // no-argument constructor, so the stored value is skipped like that of any other read-only property (abacus-common up to
+    // 8.3.4 rejected the class: "No all arguments constructor found"). The property is still resolved while the row is read.
     @Test
-    void getterOnlyPropertyIsResolvedWhileReadingTheEntity() {
-        final UnsupportedOperationException ex = assertThrows(UnsupportedOperationException.class,
-                () -> MongoDBBase.toEntity(new Document("code", 1L), GetterOnlyEntity.class));
+    void getterOnlyComputedPropertyIsSkippedWhileReadingTheEntity() {
+        final GetterOnlyEntity entity = MongoDBBase.toEntity(new Document("code", 7L).append("_id", "x"), GetterOnlyEntity.class);
 
-        assertEquals("No all arguments constructor found in class: " + GetterOnlyEntity.class.getCanonicalName(), ex.getMessage());
+        assertNotNull(entity);
+        assertEquals(1L, entity.getCode());
+        // written back, the computed value is the one stored
+        assertEquals(new Document("code", 1L), MongoDBBase.toDocument(entity));
+    }
+
+    // A getter-only property backed by a field makes the entity immutable, and without a constructor taking that property it
+    // cannot be built at all (the same with abacus-common 8.3.4 and 8.3.5).
+    @Test
+    void fieldBackedGetterOnlyEntityWithoutAMatchingConstructorIsRejected() {
+        final UnsupportedOperationException ex = assertThrows(UnsupportedOperationException.class,
+                () -> MongoDBBase.toEntity(new Document("code", 7L), GetterOnlyFieldEntity.class));
+
+        assertEquals("No all arguments constructor found in class: " + GetterOnlyFieldEntity.class.getCanonicalName(), ex.getMessage());
     }
 
     @Test
@@ -171,6 +186,15 @@ class MongoDBBaseLineCoverageTest extends MockitoTestBase {
     public static class GetterOnlyEntity {
         public Long getCode() {
             return 1L;
+        }
+    }
+
+    @Entity
+    public static class GetterOnlyFieldEntity {
+        private Long code = 1L;
+
+        public Long getCode() {
+            return code;
         }
     }
 

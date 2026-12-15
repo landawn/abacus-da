@@ -821,7 +821,7 @@ public class CosmosContainerExecutorIT extends TestBase {
 
     /**
      * Live end-to-end check of the coalesce fix: a raw {@code ??} expression combined with a bound condition executes on the real
-     * query engine and filters correctly (HEAD rejected both queries client-side with "Query parameter count mismatch"). Only
+     * query engine and filters correctly (the earlier code rejected both queries client-side with "Query parameter count mismatch"). Only
      * indexed paths ({@code id}, partition key {@code name}) are filtered/projected, so this runs on the vNext emulator too; a
      * coalesce over a property the items lack ({@code missing}) is accepted by the emulator and yields the fallback value.
      */
@@ -856,7 +856,7 @@ public class CosmosContainerExecutorIT extends TestBase {
     /**
      * Live end-to-end check of the ESCAPE fix: {@code id LIKE 'esc!_%' ESCAPE '!'} next to a bound partition-key condition executes on
      * the real query engine and matches only the id with a literal underscore, while the same pattern without ESCAPE also matches the
-     * id where {@code _} is a wildcard. HEAD rendered {@code c.id LIKE 'esc!_%' c.escape '!'}, which the engine rejects with 400.
+     * id where {@code _} is a wildcard. The earlier code rendered {@code c.id LIKE 'esc!_%' c.escape '!'}, which the engine rejects with 400.
      */
     @Test
     public void testLikeEscapeWithBoundConditionRunsOnEmulator_coverageDC() {

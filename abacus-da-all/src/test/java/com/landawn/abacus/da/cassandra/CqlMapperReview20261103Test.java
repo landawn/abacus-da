@@ -18,7 +18,7 @@ import org.junit.jupiter.api.Test;
 
 /**
  * Review 2026-11-03 (slice s10): {@link CqlMapper} load-time id message and a round trip of the statement forms whose
- * {@link ParsedCql} handling was fixed this round.
+ * {@link ParsedCql} handling was fixed in this change.
  */
 class CqlMapperReview20261103Test {
 

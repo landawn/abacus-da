@@ -145,7 +145,7 @@ class MongoDBBaseReview20261102Test {
         final ObjectId id = new ObjectId();
         final BsonDocument row = MongoDBBase.readRow(new Document("_id", id).append("a", 1).append("s", "x"), BsonDocument.class);
 
-        // HEAD: ClassCastException (ObjectId cannot be cast to BsonValue).
+        // Before the fix: ClassCastException (ObjectId cannot be cast to BsonValue).
         assertEquals(new BsonObjectId(id), row.get("_id"));
         assertEquals(new BsonInt32(1), row.get("a"));
         assertEquals(new BsonString("x"), row.get("s"));
@@ -156,7 +156,7 @@ class MongoDBBaseReview20261102Test {
         final ObjectId id = new ObjectId();
         final RawBsonDocument row = MongoDBBase.readRow(new Document("_id", id).append("a", 1), RawBsonDocument.class);
 
-        // HEAD: IllegalArgumentException "Not able to create instance for Map".
+        // Before the fix: IllegalArgumentException "Not able to create instance for Map".
         assertEquals(new BsonObjectId(id), row.get("_id"));
         assertEquals(new BsonInt32(1), row.get("a"));
     }
@@ -187,17 +187,17 @@ class MongoDBBaseReview20261102Test {
 
     @Test
     void convertBsonValue_embeddedDocumentToBsonValueType_throwsIllegalArgument() {
-        // HEAD: NullPointerException ("data" is null) from Binary's constructor.
+        // Before the fix: NullPointerException ("data" is null) from Binary's constructor.
         assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(new Document("x", 1), Binary.class));
         assertThrows(IllegalArgumentException.class, () -> MongoDBBase.readRow(new Document("c", new Document("x", 1)), Code.class));
 
         final Binary binary = new Binary(new byte[] { 1 });
         assertSame(binary, MongoDBBase.convertBsonValue(binary, Binary.class));
 
-        // Neither an empty document nor a null property value builds an empty value (HEAD: Code{code=null}).
+        // Neither an empty document nor a null property value builds an empty value (earlier versions: Code{code=null}).
         assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(new Document(), Code.class));
         assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(new Document("code", null), Code.class));
-        // Binary's own properties without its data: the conversion failure (HEAD: NullPointerException) becomes an IAE.
+        // Binary's own properties without its data: the conversion failure (earlier versions: NullPointerException) becomes an IAE.
         final IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
                 () -> MongoDBBase.convertBsonValue(new Document("type", (byte) 0), Binary.class));
         assertInstanceOf(NullPointerException.class, e.getCause());
@@ -207,7 +207,7 @@ class MongoDBBaseReview20261102Test {
 
     @Test
     void convertBsonValue_embeddedDocumentOfTheClassProperties_stillConverts() {
-        // HEAD converted these through N.convert; only documents that do not describe the class are rejected.
+        // The earlier code converted these through N.convert; only documents that do not describe the class are rejected.
         assertEquals(new Code("x"), MongoDBBase.convertBsonValue(new Document("code", "x"), Code.class));
         assertEquals(new Code("x"), MongoDBBase.readRow(new Document("c", new Document("code", "x")), Code.class));
 
@@ -220,7 +220,7 @@ class MongoDBBaseReview20261102Test {
 
     @Test
     void convertBsonValue_javaValueToMatchingBsonValueClass_isEncoded() {
-        // HEAD: ParsingException "Can't parse: a" / IllegalArgumentException "Conversion returned java.lang.String".
+        // Before the fix: ParsingException "Can't parse: a" / IllegalArgumentException "Conversion returned java.lang.String".
         assertEquals(new BsonString("a"), MongoDBBase.convertBsonValue("a", BsonString.class));
         assertEquals(new BsonInt32(7), MongoDBBase.convertBsonValue(7, BsonInt32.class));
         assertEquals(new BsonInt32(7), MongoDBBase.convertBsonValue(7, BsonValue.class));
@@ -237,7 +237,7 @@ class MongoDBBaseReview20261102Test {
 
     @Test
     void convertBsonValue_bsonValueOfAnotherClass_keepsTheRegularConversion() {
-        // A BsonDocument row holds BsonValues, and MongoDB mixes int32/int64 for one field: HEAD converted these through
+        // A BsonDocument row holds BsonValues, and MongoDB mixes int32/int64 for one field: the earlier code converted these through
         // N.convert; encoding a BsonValue yields itself, so the encode branch must not reject them.
         assertEquals(new BsonInt64(5L), MongoDBBase.convertBsonValue(new BsonInt32(5), BsonInt64.class));
         assertEquals(new BsonInt32(5), MongoDBBase.convertBsonValue(new BsonInt64(5L), BsonInt32.class));
@@ -250,7 +250,7 @@ class MongoDBBaseReview20261102Test {
     @Test
     void convertBsonValue_javaNumberOfAnotherNumericBsonClass_converts() {
         // A field of ordinary Document rows mixes Integer and Long values. Before this fix: IllegalArgumentException
-        // "it is stored as a BSON INT32" (HEAD: ParsingException), while the same BsonInt32 of a BsonDocument row converted.
+        // "it is stored as a BSON INT32" (earlier versions: ParsingException), while the same BsonInt32 of a BsonDocument row converted.
         assertEquals(new BsonInt64(1L), MongoDBBase.convertBsonValue(1, BsonInt64.class));
         assertEquals(new BsonInt32(2), MongoDBBase.convertBsonValue(2L, BsonInt32.class));
         assertEquals(new BsonDouble(3.0), MongoDBBase.convertBsonValue(3, BsonDouble.class));
@@ -301,7 +301,7 @@ class MongoDBBaseReview20261102Test {
         // GeneralCodec writes a BigInteger (no driver codec) as its text.
         assertEquals("12345678901234567890", stored.get("num"));
 
-        // HEAD: UnsupportedOperationException "No public static method or constructor found in java.lang.Number".
+        // Before the fix: UnsupportedOperationException "No public static method or constructor found in java.lang.Number".
         final NumberHolder back = MongoDBBase.toEntity(stored, NumberHolder.class);
         assertEquals(new BigInteger("12345678901234567890"), back.getNum());
         assertEquals(List.of(5, 7L), back.getNums());
@@ -332,7 +332,7 @@ class MongoDBBaseReview20261102Test {
         reader.readStartDocument();
         reader.readName();
 
-        // HEAD: UnsupportedOperationException from N.valueOf(String, Number.class).
+        // Before the fix: UnsupportedOperationException from N.valueOf(String, Number.class).
         assertEquals(new BigInteger("123456789012345678901"), codec.decode(reader, DecoderContext.builder().build()));
     }
 

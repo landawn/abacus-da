@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
@@ -20,6 +21,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.neo4j.ogm.context.MappingContext;
 import org.neo4j.ogm.driver.Driver;
 import org.neo4j.ogm.exception.core.TransactionManagerException;
@@ -555,5 +557,309 @@ public class Neo4jExecutorDeepReview2026TransactionCleanupTest {
         assertAll(() -> assertSame(actionFailure, thrown), () -> assertEquals(0, thrown.getSuppressed().length),
                 // the session whose clear failed was discarded: the second borrow opened a new one
                 () -> verify(sessionFactory, times(2)).openSession());
+    }
+
+    @Test
+    public void testPooledSessionClearsBookmarkOnRelease() {
+        final Driver driver = mock(Driver.class);
+        when(driver.getTypeSystem()).thenCallRealMethod();
+        when(driver.getTransactionFactorySupplier()).thenReturn(manager -> (type, bookmarks) -> new org.neo4j.ogm.transaction.AbstractTransaction(manager) {
+            @Override
+            protected void rollback0() {
+            }
+
+            @Override
+            protected void commit0() {
+            }
+        });
+        final SessionFactory realFactory = new SessionFactory(driver, Neo4jExecutorDeepReview2026OgmContractTest.NativeIdNode.class.getName());
+        final Neo4jExecutor realExecutor = new Neo4jExecutor(realFactory);
+
+        final Session first = realExecutor.call(s -> {
+            s.withBookmark("neo4j:bookmark:v1:tx42");
+            return s;
+        });
+
+        final String bookmarkOnNextBorrow = realExecutor.call(Session::getLastBookmark);
+        final Session second = realExecutor.call(s -> s);
+
+        assertAll(() -> assertSame(first, second), () -> assertNull(bookmarkOnNextBorrow));
+    }
+
+    // ---- transaction-unwind bound and the status()/withBookmark cleanup paths ----
+
+    /**
+     * Mirrors {@code Neo4jExecutor.MAX_TX_UNWIND_DEPTH}; hard-coded so a build without the bound times out instead of failing to link.
+     * The bound counts every unwind of a transaction that is not Neo4j-OGM's {@code AbstractTransaction} (a Mockito {@code Transaction}
+     * mock is not one), so the tests below exercise it; the nested levels of one {@code AbstractTransaction} are unwound without a
+     * bound (see {@code Neo4jExecutorFix20261214Test}).
+     */
+    private static final int MAX_TX_UNWIND_DEPTH = 4096;
+
+    /**
+     * Makes {@code session.getTransaction()} keep returning {@link #transaction} (a transaction that never detaches), but
+     * fail with an {@code AssertionError} once the clean-up has asked for it far more often than the unwind bound allows.
+     * Without the bound the clean-up loops forever (and the mocks record every call); this turns that into a prompt,
+     * readable failure, and {@code @Timeout} is the backstop. An {@code Error} is not caught by the clean-up.
+     */
+    private void stuckTransactionWithLoopGuard() {
+        final AtomicInteger getTransactionCalls = new AtomicInteger();
+        when(session.getTransaction()).thenAnswer(invocation -> {
+            if (getTransactionCalls.incrementAndGet() > 4 * MAX_TX_UNWIND_DEPTH) {
+                throw new AssertionError("closeSession kept unwinding a transaction that never detaches");
+            }
+
+            return transaction;
+        });
+    }
+
+    @Test
+    @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    public void testTransactionThatStaysOpenAndAttachedIsRolledBackAtMostMaxUnwindDepthTimesThenDiscarded() {
+        stuckTransactionWithLoopGuard();
+        when(transaction.status()).thenReturn(Transaction.Status.OPEN);
+
+        executor.run(s -> {
+        });
+
+        assertAll(() -> verify(transaction, times(MAX_TX_UNWIND_DEPTH)).rollback(), () -> verify(transaction, times(MAX_TX_UNWIND_DEPTH)).close(),
+                // discarded (cleared to release its mapping context), never reset for pooling
+                () -> verify(session).clear(), () -> verify(session, never()).withBookmark(any()));
+
+        when(session.getTransaction()).thenReturn(null);
+        executor.run(s -> {
+        });
+
+        verify(sessionFactory, times(2)).openSession();
+    }
+
+    @Test
+    @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    public void testStatusFailureDiscardsSessionWithoutRollback() {
+        stuckTransactionWithLoopGuard();
+        when(transaction.status()).thenThrow(new RuntimeException("status failed"));
+
+        executor.run(s -> {
+        });
+
+        assertAll(() -> verify(transaction, never()).rollback(), () -> verify(transaction, never()).close(), () -> verify(session).clear(),
+                () -> verify(session, never()).withBookmark(any()));
+
+        when(session.getTransaction()).thenReturn(null);
+        executor.run(s -> {
+        });
+
+        verify(sessionFactory, times(2)).openSession();
+    }
+
+    @Test
+    @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    public void testBookmarkResetFailureDiscardsSessionAndNextRunOpensNewSession() {
+        when(session.getTransaction()).thenReturn(null);
+        doThrow(new RuntimeException("withBookmark failed")).when(session).withBookmark(null);
+
+        executor.run(s -> {
+        });
+        executor.run(s -> {
+        });
+
+        assertAll(() -> verify(session, times(2)).withBookmark(null),
+                // the session whose bookmark reset failed was not pooled: the second run opened a new one
+                () -> verify(sessionFactory, times(2)).openSession());
+    }
+
+    @Test
+    @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    public void testTerminalCommittedOrStuckClosedTransactionDiscardsSessionWithoutRollbackOrInfiniteLoop() {
+        stuckTransactionWithLoopGuard();
+        when(transaction.status()).thenReturn(Transaction.Status.COMMITTED);
+
+        executor.run(s -> {
+        });
+
+        when(session.getTransaction()).thenReturn(null);
+        executor.run(s -> {
+        });
+
+        assertAll(() -> verify(transaction, never()).rollback(), () -> verify(session, times(2)).clear(), () -> verify(sessionFactory, times(2)).openSession());
+    }
+
+    /**
+     * A transaction that stays attached in the terminal {@code ROLLEDBACK} state must not receive another
+     * {@code rollback()} (OGM throws on a rolled-back transaction) nor be unwound until the loop cap: the session is
+     * discarded at once. Fails on the earlier code, which kept rolling back the stuck transaction (the loop guard trips).
+     */
+    @Test
+    @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    public void testTerminalRolledBackTransactionDiscardsSessionWithoutRollbackOrInfiniteLoop() {
+        stuckTransactionWithLoopGuard();
+        when(transaction.status()).thenReturn(Transaction.Status.ROLLEDBACK);
+
+        executor.run(s -> {
+        });
+
+        assertAll(() -> verify(transaction, never()).rollback(), () -> verify(transaction, never()).close(),
+                // discarded (cleared to release its mapping context), never reset for pooling
+                () -> verify(session).clear(), () -> verify(session, never()).withBookmark(any()));
+
+        when(session.getTransaction()).thenReturn(null);
+        executor.run(s -> {
+        });
+
+        assertAll(() -> verify(transaction, never()).rollback(), () -> verify(session, times(2)).clear(), () -> verify(sessionFactory, times(2)).openSession());
+    }
+
+    /**
+     * The discard warning names what actually failed: only a failed {@code rollback()} is logged as a rollback failure;
+     * a status that cannot be read, or a transaction stuck in a terminal state, never had a rollback attempted. Fails on
+     * pre-fix code, which logged "Failed to roll back..." for every discard.
+     */
+    @Test
+    @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    public void testDiscardWarningStatesTheRealReasonPerCleanupFailure() {
+        final java.util.logging.Logger julLogger = java.util.logging.Logger.getLogger(Neo4jExecutor.class.getName());
+        final List<java.util.logging.LogRecord> records = new java.util.concurrent.CopyOnWriteArrayList<>();
+        final java.util.logging.Handler handler = new java.util.logging.Handler() {
+            @Override
+            public void publish(final java.util.logging.LogRecord record) {
+                records.add(record);
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        julLogger.addHandler(handler);
+
+        try {
+            // 1) status() throws: no rollback attempted
+            stuckTransactionWithLoopGuard();
+            when(transaction.status()).thenThrow(new RuntimeException("status failed"));
+            executor.run(s -> {
+            });
+            final String statusWarning = lastWarning(records, "status failed");
+
+            // 2) terminal state stays attached: no rollback attempted
+            final Transaction terminal = mock(Transaction.class);
+            when(terminal.status()).thenReturn(Transaction.Status.COMMITTED);
+            when(session.getTransaction()).thenReturn(terminal);
+            executor.run(s -> {
+            });
+            final String terminalWarning = lastWarning(records, "did not detach");
+
+            // 3) rollback() throws: the only case that is a rollback failure
+            final Transaction failingRollback = mock(Transaction.class);
+            when(failingRollback.status()).thenReturn(Transaction.Status.OPEN);
+            doThrow(new RuntimeException("rollback failed")).when(failingRollback).rollback();
+            when(session.getTransaction()).thenReturn(failingRollback);
+            executor.run(s -> {
+            });
+            final String rollbackWarning = lastWarning(records, "rollback failed");
+
+            // 4) rollback() succeeds but close() throws
+            final Transaction failingClose = mock(Transaction.class);
+            when(failingClose.status()).thenReturn(Transaction.Status.OPEN);
+            doThrow(new RuntimeException("close failed")).when(failingClose).close();
+            when(session.getTransaction()).thenReturn(failingClose);
+            executor.run(s -> {
+            });
+            final String closeWarning = lastWarning(records, "close failed");
+
+            assertAll(() -> assertTrue(!statusWarning.contains("Failed to roll back") && statusWarning.contains("status"), statusWarning),
+                    () -> assertTrue(!terminalWarning.contains("Failed to roll back") && terminalWarning.contains("terminal state"), terminalWarning),
+                    () -> assertTrue(rollbackWarning.contains("Failed to roll back"), rollbackWarning),
+                    () -> assertTrue(!closeWarning.contains("Failed to roll back") && closeWarning.contains("close"), closeWarning));
+        } finally {
+            julLogger.removeHandler(handler);
+        }
+    }
+
+    /**
+     * A failed {@code withBookmark(null)} reset is logged as a bookmark-reset failure, and a failed {@code clear()} as a
+     * clear failure; neither names the other. Fails without this fix, where both shared one catch and a bookmark-reset failure was
+     * logged as "Failed to clear a returned session".
+     */
+    @Test
+    @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    public void testBookmarkResetAndClearFailuresAreLoggedWithTheirOwnReason() {
+        final java.util.logging.Logger julLogger = java.util.logging.Logger.getLogger(Neo4jExecutor.class.getName());
+        final List<java.util.logging.LogRecord> records = new java.util.concurrent.CopyOnWriteArrayList<>();
+        final java.util.logging.Handler handler = new java.util.logging.Handler() {
+            @Override
+            public void publish(final java.util.logging.LogRecord record) {
+                records.add(record);
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        julLogger.addHandler(handler);
+
+        try {
+            when(session.getTransaction()).thenReturn(null);
+
+            // 1) clear() succeeds, withBookmark(null) throws
+            doThrow(new RuntimeException("withBookmark failed")).when(session).withBookmark(null);
+            executor.run(s -> {
+            });
+            final String bookmarkWarning = lastWarning(records, "withBookmark failed");
+
+            // 2) clear() throws: the bookmark reset is never reached
+            final Session failingClear = mock(Session.class);
+            when(failingClear.getTransaction()).thenReturn(null);
+            doThrow(new RuntimeException("clear failed")).when(failingClear).clear();
+            when(sessionFactory.openSession()).thenReturn(failingClear);
+            executor.run(s -> {
+            });
+            final String clearWarning = lastWarning(records, "clear failed");
+
+            assertAll(() -> assertTrue(bookmarkWarning.contains("bookmark") && !bookmarkWarning.contains("Failed to clear"), bookmarkWarning),
+                    () -> assertTrue(clearWarning.contains("Failed to clear") && !clearWarning.contains("bookmark"), clearWarning),
+                    () -> verify(failingClear, never()).withBookmark(any()),
+                    // neither session was pooled
+                    () -> verify(sessionFactory, times(2)).openSession());
+        } finally {
+            julLogger.removeHandler(handler);
+        }
+    }
+
+    private static String lastWarning(final List<java.util.logging.LogRecord> records, final String failureMessage) {
+        for (int i = records.size() - 1; i >= 0; i--) {
+            final java.util.logging.LogRecord record = records.get(i);
+
+            if (record.getLevel() == java.util.logging.Level.WARNING && record.getThrown() != null && record.getThrown().getMessage() != null
+                    && record.getThrown().getMessage().contains(failureMessage)) {
+                return String.valueOf(record.getMessage());
+            }
+        }
+
+        throw new AssertionError("no warning logged for failure '" + failureMessage + "' in " + records.size() + " records");
+    }
+
+    @Test
+    @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    public void testStuckClosedTransactionDiscardsSessionInsteadOfSpinning() {
+        stuckTransactionWithLoopGuard();
+        when(transaction.status()).thenReturn(Transaction.Status.CLOSED);
+
+        executor.run(s -> {
+        });
+
+        when(session.getTransaction()).thenReturn(null);
+        executor.run(s -> {
+        });
+
+        assertAll(() -> verify(transaction, never()).rollback(), () -> verify(session, times(2)).clear(), () -> verify(sessionFactory, times(2)).openSession());
     }
 }

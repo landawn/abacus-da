@@ -75,6 +75,48 @@ class Neo4jExecutorLineCoverageTest extends MockitoTestBase {
         return result;
     }
 
+    /**
+     * Coverage/guard test for the row-stream helper's {@code queryResults()} read and its defensive {@code null}-Result branches.
+     * It does not guard a behaviour fix: with OGM's only {@code Result} implementation ({@code QueryResultModel}),
+     * {@code iterator()} and {@code queryResults()} yield the same rows. It fails on the earlier code only because that code streams
+     * {@code iterator()}, which this Mockito mock does not stub (an empty iterator).
+     */
+    @Test
+    void streamHandlesQueryResultsCollectionAndNullResult() {
+        final Map<String, Object> row = Map.of("name", "Ada");
+        final Result collectionBacked = mock(Result.class);
+        when(collectionBacked.queryResults()).thenReturn(List.of(row));
+        when(session.query(eq(CYPHER), eq(Map.of()))).thenReturn(collectionBacked);
+        when(session.query(eq(CYPHER), eq(Map.of()), eq(false))).thenReturn(null);
+        when(session.query(eq(String.class), eq(CYPHER), eq(Map.of()))).thenReturn(null);
+
+        assertEquals(List.of(row), executor.stream(CYPHER, Map.of()).toList());
+        assertEquals(List.of(), executor.stream(CYPHER, Map.of(), false).toList());
+        assertEquals(List.of(), executor.stream(String.class, CYPHER, Map.of()).toList());
+    }
+
+    /**
+     * Coverage/guard test for the row-stream helper's defensive fallback: a custom {@code Result} whose
+     * {@code queryResults()} returns {@code null} is streamed through its own {@code iterator()}, with several rows and on
+     * both untyped {@code stream} overloads. (OGM's only implementation never returns {@code null} there; the other tests
+     * in this class reach the fallback only implicitly, because an unstubbed Mockito {@code queryResults()} returns
+     * {@code null}.)
+     */
+    @Test
+    void streamFallsBackToTheResultIteratorWhenQueryResultsIsNull() {
+        final Map<String, Object> first = Map.of("name", "Ada");
+        final Map<String, Object> second = Map.of("name", "Bob");
+        final Result custom = mock(Result.class);
+        when(custom.queryResults()).thenReturn(null);
+        when(custom.iterator()).thenAnswer(invocation -> List.of(first, second).iterator());
+        when(session.query(eq(CYPHER), eq(Map.of()))).thenReturn(custom);
+        when(session.query(eq(CYPHER), eq(Map.of()), eq(true))).thenReturn(custom);
+
+        assertEquals(List.of(first, second), executor.stream(CYPHER, Map.of()).toList());
+        assertEquals(List.of(first, second), executor.stream(CYPHER, Map.of(), true).toList());
+        verify(custom, times(2)).queryResults();
+    }
+
     private static void withDebug(final Class<?> type, final Runnable action) {
         final java.util.logging.Logger jul = java.util.logging.Logger.getLogger(type.getName());
         final java.util.logging.Level previous = jul.getLevel();

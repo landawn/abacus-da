@@ -102,7 +102,7 @@ public class AsyncDynamoDBExecutorTest extends MockitoTestBase {
     }
 
     // The Mapper-constructor message on its own: testMapper_ErrorMessagesNameClassOnce fails at its first (@Table) assertion on
-    // HEAD, so it never proved this second site, which rendered "class java.lang.Integer is not an entity class ...".
+    // the earlier code, so it never proved this second site, which rendered "class java.lang.Integer is not an entity class ...".
     @Test
     public void testMapperConstructor_NonBeanMessageNamesClassOnce_coverageDC() {
         final IllegalArgumentException notBean = assertThrows(IllegalArgumentException.class, () -> asyncExecutor.mapper(Integer.class, "t", null));
@@ -2804,7 +2804,7 @@ public class AsyncDynamoDBExecutorTest extends MockitoTestBase {
 
     /**
      * The async executor reads rows through the synchronous executor's readRow (getItem) and row mapper (list, stream, scan,
-     * batchGetItem), so an abacus immutable row class completes with rows of that class (HEAD: the HashMap/ArrayList/HashSet/TreeMap
+     * batchGetItem), so an abacus immutable row class completes with rows of that class (earlier versions: the HashMap/ArrayList/HashSet/TreeMap
      * stand-in).
      */
     @Test

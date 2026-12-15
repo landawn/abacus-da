@@ -55,6 +55,8 @@ import com.landawn.abacus.util.N;
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
+ * AnyGet anyQuery = AnyGet.of("user123");
+ *
  * // Basic query with filtering
  * anyQuery.setFilter(new SingleColumnValueFilter(family, qualifier, CompareOperator.EQUAL, value))
  *         .setConsistency(Consistency.STRONG)
@@ -62,6 +64,8 @@ import com.landawn.abacus.util.N;
  *
  * // Performance-optimized query
  * anyQuery.setLoadColumnFamiliesOnDemand(true)
+ *         .setConsistency(Consistency.TIMELINE)   // a Get honours the replica id only for a TIMELINE read (a STRONG get
+ *                                                 // reads the primary); a Scan reads a pinned replica under either consistency
  *         .setReplicaId(1)  // Read from a specific replica
  *         .setIsolationLevel(IsolationLevel.READ_COMMITTED);
  *
@@ -95,23 +99,18 @@ import com.landawn.abacus.util.N;
 abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttributes<AQ> {
 
     /**
-     * The underlying HBase {@link Query} that every getter / setter in this wrapper delegates to.
-     * Stored as a {@code Query} reference so that {@code Get}- and {@code Scan}-specific
-     * functionality is exposed only by the concrete subclasses ({@link AnyGet} / {@link AnyScan}).
-     */
-    protected final Query query;
-
-    /**
      * Constructs a new {@code AnyQuery} that delegates to the supplied HBase {@link Query}. The
-     * wrapped query is also passed to the {@link AnyOperationWithAttributes} constructor as the
-     * underlying operation.
+     * wrapped query is stored in the superclass {@link AnyOperation#op} field.
      *
      * @param query the HBase {@link Query} to wrap; must not be {@code null}
      * @throws IllegalArgumentException if {@code query} is {@code null}
      */
     protected AnyQuery(final Query query) throws IllegalArgumentException {
         super(query);
-        this.query = query;
+    }
+
+    private Query query() {
+        return (Query) op;
     }
 
     /**
@@ -123,7 +122,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
      * @see Filter
      */
     public Filter getFilter() {
-        return query.getFilter();
+        return query().getFilter();
     }
 
     /**
@@ -142,6 +141,8 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
+     * AnyScan query = AnyScan.create();
+     *
      * // Filter rows where age column equals 30
      * Filter filter = new SingleColumnValueFilter(
      *     family, qualifier,
@@ -166,7 +167,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
      * @see Filter
      */
     public AQ setFilter(final Filter filter) throws IncompatibleFilterException {
-        query.setFilter(filter);
+        query().setFilter(filter);
 
         return (AQ) this;
     }
@@ -187,7 +188,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
      * @see Authorizations
      */
     public Authorizations getAuthorizations() throws DeserializationException {
-        return query.getAuthorizations();
+        return query().getAuthorizations();
     }
 
     /**
@@ -196,6 +197,8 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
+     * AnyGet query = AnyGet.of("user123");
+     *
      * // User has PUBLIC and INTERNAL clearance
      * Authorizations auths = new Authorizations("PUBLIC", "INTERNAL");
      * query.setAuthorizations(auths);
@@ -215,7 +218,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
     public AQ setAuthorizations(final Authorizations authorizations) throws IllegalArgumentException, NullPointerException {
         N.checkArgNotNull(authorizations, cs.authorizations);
 
-        query.setAuthorizations(authorizations);
+        query().setAuthorizations(authorizations);
 
         return (AQ) this;
     }
@@ -231,7 +234,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
      * @see Permission
      */
     public byte[] getACL() {
-        return query.getACL();
+        return query().getACL();
     }
 
     /**
@@ -240,6 +243,8 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
+     * AnyGet query = AnyGet.of("user123");
+     *
      * // Grant read permission to a specific user
      * query.setACL("alice", new Permission(Permission.Action.READ));
      *
@@ -260,7 +265,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
         N.checkArgNotNull(user, cs.user);
         N.checkArgNotNull(perms, cs.perms);
 
-        query.setACL(user, perms);
+        query().setACL(user, perms);
 
         return (AQ) this;
     }
@@ -271,6 +276,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
+     * AnyGet query = AnyGet.of("user123");
      * Map<String, Permission> acl = new HashMap<>();
      * acl.put("alice", new Permission(Permission.Action.READ));
      * acl.put("bob", new Permission(Permission.Action.READ));
@@ -293,7 +299,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
     public AQ setACL(final Map<String, Permission> perms) throws IllegalArgumentException, NullPointerException {
         N.checkArgNotNull(perms, cs.perms);
 
-        query.setACL(perms);
+        query().setACL(perms);
 
         return (AQ) this;
     }
@@ -310,7 +316,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
      * @see Consistency
      */
     public Consistency getConsistency() {
-        return query.getConsistency();
+        return query().getConsistency();
     }
 
     /**
@@ -330,7 +336,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
      * @see Consistency
      */
     public AQ setConsistency(final Consistency consistency) {
-        query.setConsistency(consistency);
+        query().setConsistency(consistency);
 
         return (AQ) this;
     }
@@ -345,7 +351,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
      * @see #setConsistency(Consistency)
      */
     public int getReplicaId() {
-        return query.getReplicaId();
+        return query().getReplicaId();
     }
 
     /**
@@ -355,6 +361,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
+     * AnyGet query = AnyGet.of("user123");
      * query.setConsistency(Consistency.TIMELINE)
      *      .setReplicaId(1);   // Read from replica 1 instead of primary (0)
      * }</pre>
@@ -366,7 +373,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
      * @see Consistency#TIMELINE
      */
     public AQ setReplicaId(final int id) {
-        query.setReplicaId(id);
+        query().setReplicaId(id);
 
         return (AQ) this;
     }
@@ -386,7 +393,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
      * @see IsolationLevel
      */
     public IsolationLevel getIsolationLevel() throws ArrayIndexOutOfBoundsException {
-        return query.getIsolationLevel();
+        return query().getIsolationLevel();
     }
 
     /**
@@ -407,7 +414,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
     public AQ setIsolationLevel(final IsolationLevel level) throws IllegalArgumentException {
         N.checkArgNotNull(level, cs.level);
 
-        query.setIsolationLevel(level);
+        query().setIsolationLevel(level);
 
         return (AQ) this;
     }
@@ -423,7 +430,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
      * @see #doLoadColumnFamiliesOnDemand()
      */
     public Boolean getLoadColumnFamiliesOnDemandValue() {
-        return query.getLoadColumnFamiliesOnDemandValue();
+        return query().getLoadColumnFamiliesOnDemandValue();
     }
 
     /**
@@ -455,6 +462,8 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
+     * AnyScan query = AnyScan.create();
+     *
      * // Enable on-demand loading for performance
      * query.setLoadColumnFamiliesOnDemand(true)
      *      .setFilter(new SingleColumnValueFilter(
@@ -471,7 +480,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
      * @see #getLoadColumnFamiliesOnDemandValue()
      */
     public AQ setLoadColumnFamiliesOnDemand(final boolean value) {
-        query.setLoadColumnFamiliesOnDemand(value);
+        query().setLoadColumnFamiliesOnDemand(value);
 
         return (AQ) this;
     }
@@ -486,7 +495,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
      * @see #getLoadColumnFamiliesOnDemandValue()
      */
     public boolean doLoadColumnFamiliesOnDemand() {
-        return query.doLoadColumnFamiliesOnDemand();
+        return query().doLoadColumnFamiliesOnDemand();
     }
 
     /**
@@ -500,7 +509,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
      * @see TimeRange
      */
     public Map<byte[], TimeRange> getColumnFamilyTimeRange() {
-        return query.getColumnFamilyTimeRange();
+        return query().getColumnFamilyTimeRange();
     }
 
     /**
@@ -523,6 +532,8 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
+     * AnyGet query = AnyGet.of("user123");
+     *
      * // Get data from the last hour for "metrics" column family
      * long endTime = System.currentTimeMillis();
      * long startTime = endTime - TimeUnit.HOURS.toMillis(1);
@@ -551,7 +562,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
      * @see TimeRange
      */
     public AQ setColumnFamilyTimeRange(final String cf, final long minStamp, final long maxStamp) throws IllegalArgumentException {
-        query.setColumnFamilyTimeRange(toFamilyQualifierBytes(cf), minStamp, maxStamp);
+        query().setColumnFamilyTimeRange(toFamilyQualifierBytes(cf), minStamp, maxStamp);
 
         return (AQ) this;
     }
@@ -575,6 +586,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
+     * AnyGet query = AnyGet.of("user123");
      * byte[] cfBytes = Bytes.toBytes("metrics");
      * long endTime = System.currentTimeMillis();
      * long startTime = endTime - TimeUnit.HOURS.toMillis(1);
@@ -594,7 +606,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
      * @see TimeRange
      */
     public AQ setColumnFamilyTimeRange(final byte[] cf, final long minStamp, final long maxStamp) throws IllegalArgumentException {
-        query.setColumnFamilyTimeRange(cf, minStamp, maxStamp);
+        query().setColumnFamilyTimeRange(cf, minStamp, maxStamp);
 
         return (AQ) this;
     }

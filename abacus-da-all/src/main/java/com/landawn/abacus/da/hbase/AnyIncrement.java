@@ -15,16 +15,21 @@
 package com.landawn.abacus.da.hbase;
 
 import static com.landawn.abacus.da.hbase.HBaseExecutor.toFamilyQualifierBytes;
+import static com.landawn.abacus.da.hbase.HBaseExecutor.toNonNullRowKeyBytes;
 import static com.landawn.abacus.da.hbase.HBaseExecutor.toRowKeyBytes;
 
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
+import java.util.UUID;
 
 import org.apache.hadoop.hbase.Cell;
+import org.apache.hadoop.hbase.client.Durability;
 import org.apache.hadoop.hbase.client.Increment;
 import org.apache.hadoop.hbase.io.TimeRange;
+import org.apache.hadoop.hbase.security.access.Permission;
+import org.apache.hadoop.hbase.security.visibility.CellVisibility;
 
 import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.da.cs;
@@ -32,7 +37,7 @@ import com.landawn.abacus.util.N;
 
 /**
  * Wrapper around HBase's {@link Increment} that exposes the same fluent / type-converting API as
- * the other {@code AnyMutation} subclasses. Each {@link #addColumn} call queues an atomic counter
+ * {@link AnyPut}, {@link AnyDelete}, and {@link AnyAppend}. Each {@link #addColumn} call queues an atomic counter
  * increment that the region server applies in a single read-modify-write — without needing the
  * client to hold a lock.
  *
@@ -65,11 +70,9 @@ import com.landawn.abacus.util.N;
  *
  * @see <a href="https://hbase.apache.org/devapidocs/index.html">Apache HBase Java API Documentation</a>
  * @see org.apache.hadoop.hbase.client.Increment
- * @see AnyMutation
+ * @see AnyAppend
  */
 public final class AnyIncrement extends AnyMutation<AnyIncrement> {
-
-    private final Increment increment;
 
     /**
      * Package-private constructor: prefer {@link #of(Object)}. Wraps a new HBase {@link Increment}
@@ -84,20 +87,6 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      */
     AnyIncrement(final Object rowKey) throws IllegalArgumentException, RuntimeException {
         super(new Increment(toNonNullRowKeyBytes(rowKey)));
-        increment = (Increment) mutation;
-    }
-
-    // WHY: an empty value wrapper (an empty Optional, a Nullable or Holder of null...) passes the null check but converts to
-    // null bytes, on which the Increment(byte[]) constructor failed with a NullPointerException on row.length, while the
-    // sliced overload of(Object, int, int) rejects the same key with an IllegalArgumentException.
-    private static byte[] toNonNullRowKeyBytes(final Object rowKey) throws IllegalArgumentException, RuntimeException {
-        final byte[] row = toRowKeyBytes(N.checkArgNotNull(rowKey, cs.rowKey));
-
-        if (row == null) {
-            throw new IllegalArgumentException("Row key has no byte representation (an empty value wrapper converts to no bytes): " + rowKey);
-        }
-
-        return row;
     }
 
     /**
@@ -109,7 +98,6 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      */
     AnyIncrement(final byte[] rowKey) throws IllegalArgumentException {
         super(new Increment(N.checkArgNotNull(rowKey, cs.rowKey)));
-        increment = (Increment) mutation;
     }
 
     /**
@@ -126,7 +114,6 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
     AnyIncrement(final byte[] rowKey, final int rowOffset, final int rowLength)
             throws IllegalArgumentException, NegativeArraySizeException, ArrayIndexOutOfBoundsException {
         super(new Increment(rowKey, rowOffset, rowLength));
-        increment = (Increment) mutation;
     }
 
     /**
@@ -145,8 +132,15 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      */
     AnyIncrement(final Object rowKey, final int rowOffset, final int rowLength)
             throws IllegalArgumentException, NegativeArraySizeException, ArrayIndexOutOfBoundsException, RuntimeException {
-        super(new Increment(toRowKeyBytes(rowKey), rowOffset, rowLength));
-        increment = (Increment) mutation;
+        super(createSlicedIncrement(rowKey, rowOffset, rowLength));
+    }
+
+    // A valid slice of a ByteBuffer row key copies only rowLength bytes (see slicedByteBufferRowOrNull); otherwise the row key
+    // is converted with toRowKeyBytes and that copy is sliced.
+    private static Increment createSlicedIncrement(final Object rowKey, final int rowOffset, final int rowLength) {
+        final byte[] slice = slicedByteBufferRowOrNull(rowKey, rowOffset, rowLength);
+
+        return slice != null ? new Increment(slice, 0, rowLength) : new Increment(toRowKeyBytes(rowKey), rowOffset, rowLength);
     }
 
     /**
@@ -157,13 +151,14 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      * @param timestamp the increment's default timestamp; existing cells retain their own timestamps; a negative
      *                  value is retained without validation, unlike {@link #setTimestamp(long)}
      * @param familyMap a pre-populated map of column families to their cells, ordered by {@code Bytes.BYTES_COMPARATOR} (with a
-     *                  naturally ordered map, every later {@code addColumn}, {@code add}, {@code has} and {@code get} call throws
-     *                  {@link ClassCastException})
-     * @throws IllegalArgumentException if {@code rowKey} or {@code familyMap} is {@code null}, or {@code rowKey} is empty
+     *                  naturally ordered map, every later {@code has} and {@code get} call throws {@link ClassCastException}, and
+     *                  so does every {@code addColumn} and {@code add} call that passes HBase's own argument checks: a null
+     *                  family, for example, is still an {@code IllegalArgumentException})
+     * @throws IllegalArgumentException if {@code rowKey} or {@code familyMap} is {@code null}, or {@code rowKey} is empty or longer than
+     *         32,767 bytes
      */
     AnyIncrement(final byte[] rowKey, final long timestamp, final NavigableMap<byte[], List<Cell>> familyMap) throws IllegalArgumentException {
-        super(new Increment(N.checkArgNotNull(rowKey, cs.rowKey), timestamp, N.checkArgNotNull(familyMap, cs.familyMap)));
-        increment = (Increment) mutation;
+        super(new Increment(checkRowLength(N.checkArgNotNull(rowKey, cs.rowKey)), timestamp, N.checkArgNotNull(familyMap, cs.familyMap)));
     }
 
     /**
@@ -172,12 +167,15 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      *
      * @param incrementToCopy the existing {@link Increment} to copy
      * @throws IllegalArgumentException if {@code incrementToCopy} is {@code null}
-     * @throws NullPointerException if {@code incrementToCopy}'s mutable family-cell map contains a null cell list, or it carries an
-     *         attribute with a {@code null} name
+     * @throws NullPointerException if {@code incrementToCopy}'s family cell map is {@code null} (see {@code Mutation.setFamilyCellMap}) or
+     *         contains a null cell list, or it carries an attribute with a {@code null} name
      */
     AnyIncrement(final Increment incrementToCopy) throws IllegalArgumentException, NullPointerException {
         super(new Increment(N.checkArgNotNull(incrementToCopy, cs.incrementToCopy)));
-        increment = (Increment) mutation;
+    }
+
+    private Increment increment() {
+        return (Increment) op;
     }
 
     /**
@@ -356,10 +354,12 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      *                  validation, unlike {@link #setTimestamp(long)}
      * @param familyMap a pre-populated NavigableMap of column families to their Cell lists; retained by reference. Order it by
      *                  {@code Bytes.BYTES_COMPARATOR}, as HBase's own family maps are: with a naturally ordered map (a plain
-     *                  {@code new TreeMap<>()}) every later {@code addColumn}, {@code add}, {@code has} and {@code get} call throws
-     *                  {@link ClassCastException}
+     *                  {@code new TreeMap<>()}) every later {@code has} and {@code get} call throws {@link ClassCastException},
+     *                  and so does every {@code addColumn} and {@code add} call that passes HBase's own argument checks (a null
+     *                  family, for example, is still an {@code IllegalArgumentException})
      * @return a new AnyIncrement instance with the specified configuration
-     * @throws IllegalArgumentException if {@code rowKey} or {@code familyMap} is {@code null}, or {@code rowKey} is empty
+     * @throws IllegalArgumentException if {@code rowKey} or {@code familyMap} is {@code null}, or {@code rowKey} is empty or longer than
+     *         32,767 bytes
      * @see #of(Increment)
      */
     public static AnyIncrement of(final byte[] rowKey, final long timestamp, final NavigableMap<byte[], List<Cell>> familyMap) throws IllegalArgumentException {
@@ -400,8 +400,8 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      * @param incrementToCopy the HBase Increment object to copy; must not be {@code null}
      * @return a new AnyIncrement instance backed by a fresh Increment copied from {@code incrementToCopy}
      * @throws IllegalArgumentException if {@code incrementToCopy} is {@code null}
-     * @throws NullPointerException if {@code incrementToCopy}'s mutable family-cell map contains a null cell list, or it carries an
-     *         attribute with a {@code null} name
+     * @throws NullPointerException if {@code incrementToCopy}'s family cell map is {@code null} (see {@code Mutation.setFamilyCellMap}) or
+     *         contains a null cell list, or it carries an attribute with a {@code null} name
      * @see Increment
      */
     public static AnyIncrement of(final Increment incrementToCopy) throws IllegalArgumentException, NullPointerException {
@@ -429,7 +429,62 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      * @see Increment
      */
     public Increment val() {
-        return increment;
+        return increment();
+    }
+
+    // Covariant overrides for fluent setters inherited from package-private AnyOperationWithAttributes / AnyMutation.
+    // Chaining already worked without them (javac synthesises public bridge methods on this public subclass); declaring
+    // them gives these setters public, non-erased return types of this class for Javadoc, IDEs and reflection, without
+    // relying on compiler-synthesised bridges. Binary compatible: bridges with the old erased descriptors are still emitted.
+
+    @Override
+    public AnyIncrement setAttribute(final String name, final Object value) throws RuntimeException {
+        return super.setAttribute(name, value);
+    }
+
+    @Override
+    public AnyIncrement setId(final String id) throws IllegalArgumentException {
+        return super.setId(id);
+    }
+
+    @Override
+    public AnyIncrement setPriority(final int priority) {
+        return super.setPriority(priority);
+    }
+
+    @Override
+    public AnyIncrement setDurability(final Durability durability) throws IllegalArgumentException {
+        return super.setDurability(durability);
+    }
+
+    @Override
+    public AnyIncrement setTimestamp(final long timestamp) throws IllegalArgumentException {
+        return super.setTimestamp(timestamp);
+    }
+
+    @Override
+    public AnyIncrement setClusterIds(final List<UUID> clusterIds) throws IllegalArgumentException, NullPointerException {
+        return super.setClusterIds(clusterIds);
+    }
+
+    @Override
+    public AnyIncrement setCellVisibility(final CellVisibility expression) throws IllegalArgumentException, NullPointerException {
+        return super.setCellVisibility(expression);
+    }
+
+    @Override
+    public AnyIncrement setACL(final String user, final Permission perms) throws IllegalArgumentException {
+        return super.setACL(user, perms);
+    }
+
+    @Override
+    public AnyIncrement setACL(final Map<String, Permission> perms) throws IllegalArgumentException, NullPointerException {
+        return super.setACL(perms);
+    }
+
+    @Override
+    public AnyIncrement setTTL(final long ttl) throws UnsupportedOperationException {
+        return super.setTTL(ttl);
     }
 
     /**
@@ -470,7 +525,7 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
     public AnyIncrement add(final Cell cell) throws IllegalArgumentException, IOException {
         N.checkArgNotNull(cell, cs.cell);
 
-        increment.add(cell);
+        increment().add(cell);
 
         return this;
     }
@@ -507,7 +562,19 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      * @see #addColumn(String, String, long)
      */
     public AnyIncrement addColumn(final byte[] family, final byte[] qualifier, final long amount) throws IllegalArgumentException {
-        return addCell(family, () -> increment.addColumn(family, qualifier, amount));
+        // WHY the cleanup: see AnyMutation.cleanupAddedEmptyFamily (a failed Increment.addColumn leaves an empty family entry).
+        final Increment increment = increment();
+        final NavigableMap<byte[], List<Cell>> familyCellMap = increment.getFamilyCellMap();
+        final int familyCount = familyCellMap.size();
+
+        try {
+            increment.addColumn(family, qualifier, amount);
+        } catch (final RuntimeException e) {
+            cleanupAddedEmptyFamily(familyCellMap, familyCount, family);
+            throw e;
+        }
+
+        return this;
     }
 
     /**
@@ -553,33 +620,6 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
         return addColumn(toFamilyQualifierBytes(family), toFamilyQualifierBytes(qualifier), amount);
     }
 
-    // WHY: Increment.addColumn registers the family's cell list BEFORE it builds the cell, so a call that failed there (a family
-    // over 127 bytes) left an empty family entry behind: hasFamilies() and numFamilies() then reported a family without a cell,
-    // and HBase's client check that rejects an increment without columns ("zero columns specified") let it through. A family
-    // entry the failed call added is removed again, as in AnyPut and AnyDelete; an entry that existed before is never touched.
-    // As in AnyPut, the family count (not a key lookup) detects the added entry: free on this per-cell path, and it never
-    // throws, so a null family stays HBase's IllegalArgumentException even on a naturally ordered family map.
-    private AnyIncrement addCell(final byte[] family, final Runnable adder) {
-        final NavigableMap<byte[], List<Cell>> familyCellMap = increment.getFamilyCellMap();
-        final int familyCount = familyCellMap.size();
-
-        try {
-            adder.run();
-        } catch (final RuntimeException e) {
-            if (familyCellMap.size() != familyCount) {
-                final List<Cell> cells = familyCellMap.get(family);
-
-                if (cells != null && cells.isEmpty()) {
-                    familyCellMap.remove(family);
-                }
-            }
-
-            throw e;
-        }
-
-        return this;
-    }
-
     /**
      * Returns the TimeRange currently set for this increment operation.
      * <p>
@@ -607,7 +647,7 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      * @see TimeRange
      */
     public TimeRange getTimeRange() {
-        return increment.getTimeRange();
+        return increment().getTimeRange();
     }
 
     /**
@@ -651,7 +691,7 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      */
     public AnyIncrement setTimeRange(final long minStamp, final long maxStamp) throws IllegalArgumentException {
         try {
-            increment.setTimeRange(minStamp, maxStamp);
+            increment().setTimeRange(minStamp, maxStamp);
         } catch (final IOException e) {
             throw new IllegalArgumentException(e);
         }
@@ -701,7 +741,7 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      * @see #isReturnResults()
      */
     public AnyIncrement setReturnResults(final boolean returnResults) {
-        increment.setReturnResults(returnResults);
+        increment().setReturnResults(returnResults);
 
         return this;
     }
@@ -732,7 +772,7 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      * @see #setReturnResults(boolean)
      */
     public boolean isReturnResults() throws IllegalArgumentException {
-        return increment.isReturnResults();
+        return increment().isReturnResults();
     }
 
     /**
@@ -754,11 +794,12 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      * }</pre>
      *
      * @return {@code true} if column families have been added to this increment, {@code false} otherwise
+     * @throws NullPointerException if the wrapped increment has a {@code null} family cell map (see {@code Mutation.setFamilyCellMap})
      * @see #addColumn(String, String, long)
      * @see #getFamilyMapOfLongs()
      */
-    public boolean hasFamilies() {
-        return increment.hasFamilies();
+    public boolean hasFamilies() throws NullPointerException {
+        return increment().hasFamilies();
     }
 
     /**
@@ -804,22 +845,23 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      * }</pre>
      *
      * @return a Map of column families to their qualifier-value mappings; never null but may be empty
-     * @throws NullPointerException if the mutable family-cell map contains a null cell list or a null cell
+     * @throws NullPointerException if the wrapped increment has a {@code null} family cell map (see {@code Mutation.setFamilyCellMap}),
+     *         or the mutable family-cell map contains a null cell list or a null cell
      * @throws IllegalArgumentException if a queued cell value is not exactly eight bytes and cannot be decoded as a long
      * @see #hasFamilies()
      * @see #addColumn(String, String, long)
      */
     public Map<byte[], NavigableMap<byte[], Long>> getFamilyMapOfLongs() throws NullPointerException, IllegalArgumentException {
-        return increment.getFamilyMapOfLongs();
+        return increment().getFamilyMapOfLongs();
     }
 
     /**
      * Sets a custom attribute on this increment using a raw byte-array value. This overload
-     * bypasses {@link HBaseExecutor#toValueBytes(Object)} and stores the supplied array directly
+     * bypasses {@link HBaseExecutor#toRawBytes(Object)} and stores the supplied array directly
      * on the wrapped HBase {@link Increment}; a {@code null} value clears the attribute.
      *
      * <p>For a {@code byte[]} argument, this is observationally equivalent to
-     * {@link AnyOperationWithAttributes#setAttribute(String, Object)} (since {@code toValueBytes}
+     * {@link #setAttribute(String, Object)} (since {@code toRawBytes}
      * returns {@code byte[]} arguments as-is), but its presence avoids the {@code Object}-overload
      * dispatch path and makes the byte-array intent explicit at the call site.</p>
      *
@@ -842,10 +884,10 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      * @return this AnyIncrement instance, to allow fluent method chaining
      * @see #getAttribute(String)
      * @see #getAttributesMap()
-     * @see AnyOperationWithAttributes#setAttribute(String, Object)
+     * @see #setAttribute(String, Object)
      */
     public AnyIncrement setAttribute(final String name, final byte[] value) {
-        increment.setAttribute(name, value);
+        increment().setAttribute(name, value);
 
         return this;
     }
@@ -875,7 +917,7 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
     @SuppressWarnings("deprecation")
     @Override
     public int hashCode() {
-        return increment.hashCode();
+        return increment().hashCode();
     }
 
     /**
@@ -914,7 +956,7 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
         }
 
         if (obj instanceof final AnyIncrement other) {
-            return increment.equals(other.increment);
+            return increment().equals(other.increment());
         }
 
         return false;
@@ -936,11 +978,11 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      * }</pre>
      *
      * @return a string representation of the increment operation
-     * @throws NullPointerException if the mutable family-cell map contains a null cell
+     * @throws NullPointerException if the mutable family-cell map is {@code null} or contains a null cell
      * @throws IllegalArgumentException if a queued cell value is not exactly eight bytes and cannot be decoded as a long
      */
     @Override
     public String toString() throws NullPointerException, IllegalArgumentException {
-        return increment.toString();
+        return increment().toString();
     }
 }

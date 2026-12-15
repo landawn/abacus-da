@@ -66,13 +66,21 @@ public class DynamoDBExecutorBaseDeepReview2026BinaryScalarTest {
     /** Renders a result or the failure's class, so that both SDKs' outcomes can be compared. */
     private static String outcome(final Supplier<?> read) {
         try {
-            final Object value = read.get();
-            return value instanceof final long[] array ? "long" + java.util.Arrays.toString(array)
-                    : value instanceof final byte[] array ? "byte" + java.util.Arrays.toString(array)
-                            : value instanceof final Object[] array ? java.util.Arrays.toString(array) : String.valueOf(value);
+            return render(read.get());
         } catch (final RuntimeException e) {
             return e.getClass().getName();
         }
+    }
+
+    /**
+     * Renders arrays by their contents, also inside an {@code Optional}: {@code String.valueOf} of an array (or of an Optional
+     * holding one) is its identity text, which differs for two equal arrays.
+     */
+    private static String render(final Object value) {
+        return value instanceof final Optional<?> optional ? "Optional[" + render(optional.orElse(null)) + "]"
+                : value instanceof final long[] array ? "long" + java.util.Arrays.toString(array)
+                        : value instanceof final byte[] array ? "byte" + java.util.Arrays.toString(array)
+                                : value instanceof final Object[] array ? java.util.Arrays.toString(array) : String.valueOf(value);
     }
 
     @Test
@@ -229,8 +237,9 @@ public class DynamoDBExecutorBaseDeepReview2026BinaryScalarTest {
                         () -> v2Parent("children", v2ListOf(v2MapOf("strings", v2ListOf(v2Binary())))).getChildren().get(0).getStrings()),
                 sameAsV2(numberFormat, () -> v1Parent("children", v1ListOf(v1MapOf("longMap", v1MapOf("k", v1Binary())))),
                         () -> v2Parent("children", v2ListOf(v2MapOf("longMap", v2MapOf("k", v2Binary()))))),
-                // A raw Optional row class.
-                sameAsV2("Optional[[1, 2, 3]]", () -> v1Single(java.util.Optional.class), () -> v2Single(java.util.Optional.class)));
+                // A raw Optional row class holds the value it is given (abacus-common 8.3.5; the bytes' text "[1, 2, 3]" before):
+                // the bytes themselves under both SDKs, SDK v1's buffer being copied to its readable bytes first.
+                sameAsV2("Optional[byte[1, 2, 3]]", () -> v1Single(java.util.Optional.class), () -> v2Single(java.util.Optional.class)));
     }
 
     /**

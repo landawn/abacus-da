@@ -3,8 +3,6 @@ package com.landawn.abacus.da.cassandra;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -87,7 +85,7 @@ public class CassandraBatchRegressionTest extends TestBase {
 
     @Test
     void batchBuilderKeepsTheProtocolStatementLimit() {
-        final BoundStatement shared = mock(BoundStatement.class, Answers.RETURNS_SELF);
+        final BoundStatement shared = standIn(BoundStatement.class, (method, args) -> NO_ANSWER);
         final CassandraExecutor executor = executor(shared);
         try {
             final List<Object[]> parameters = new ArrayList<>(65_536);
@@ -107,38 +105,82 @@ public class CassandraBatchRegressionTest extends TestBase {
     }
 
     private static CassandraExecutor executor(final BoundStatement shared) {
-        // Bind every statement to one mock: a batch may repeat a statement, and 65,536 mocks would dominate the test.
-        return executor(invocation -> shared);
+        // Bind every statement to one stand-in: a batch may repeat a statement, and 65,536 mocks would dominate the test.
+        return executor(values -> shared);
     }
 
     private static CassandraExecutor executor(final Collection<BoundStatement> boundStatements) {
-        return executor(invocation -> {
+        return executor(values -> {
             final BoundStatement statement = mock(BoundStatement.class, Answers.RETURNS_SELF);
             boundStatements.add(statement);
             return statement;
         });
     }
 
-    private static CassandraExecutor executor(final org.mockito.stubbing.Answer<BoundStatement> bind) {
+    private static CassandraExecutor executor(final Function<Object[], BoundStatement> bind) {
         final CqlSession session = mock(CqlSession.class);
         final DriverContext context = mock(DriverContext.class);
-        final PreparedStatement prepared = mock(PreparedStatement.class);
-        final ColumnDefinitions columns = mock(ColumnDefinitions.class);
-        final ColumnDefinition column = mock(ColumnDefinition.class);
+        // The prepared statement is a stand-in, not a Mockito mock: batchBuilderKeepsTheProtocolStatementLimit binds 131,071
+        // statements, and Mockito spends far more than the executor on each call (it walks the stack to record the caller,
+        // and matched each bind against an any(Object[].class) stub through a class lookup that misses on the class path):
+        // minutes instead of a few seconds. Column definitions are read for date values only.
+        final ColumnDefinition column = standIn(ColumnDefinition.class, (method, args) -> "getType".equals(method.getName()) ? DataTypes.BIGINT : NO_ANSWER);
+        final ColumnDefinitions columns = standIn(ColumnDefinitions.class, (method, args) -> switch (method.getName()) {
+            case "size" -> 2;
+            case "get" -> method.getParameterTypes()[0] == int.class ? column : NO_ANSWER;
+            default -> NO_ANSWER;
+        });
+        final PreparedStatement prepared = standIn(PreparedStatement.class, (method, args) -> switch (method.getName()) {
+            case "getVariableDefinitions" -> columns;
+            case "bind" -> bind.apply((Object[]) args[0]);
+            default -> NO_ANSWER;
+        });
         when(session.getContext()).thenReturn(context);
         when(context.getCodecRegistry()).thenReturn(CodecRegistry.DEFAULT);
         when(session.prepare(anyString())).thenReturn(prepared);
-        when(prepared.getVariableDefinitions()).thenReturn(columns);
-        when(columns.size()).thenReturn(2);
-        when(columns.get(anyInt())).thenReturn(column);
-        when(column.getType()).thenReturn(DataTypes.BIGINT);
-        when(prepared.bind(any(Object[].class))).thenAnswer(bind);
         return new CassandraExecutor(session,
                 new CassandraExecutor.StatementSettings().consistency(ConsistencyLevel.LOCAL_QUORUM)
                         .serialConsistency(ConsistencyLevel.LOCAL_SERIAL)
                         .fetchSize(128)
                         .timeout(Duration.ofSeconds(3))
                         .traceQuery(true));
+    }
+
+    private static final Object NO_ANSWER = new Object();
+
+    /**
+     * A {@link java.lang.reflect.Proxy} of {@code type} that answers with {@code answer}, or, where it returns {@link #NO_ANSWER},
+     * as a Mockito {@code RETURNS_SELF} mock would for the calls these tests make: itself for a method returning its own type
+     * (the statement setters), otherwise {@code null}, {@code false} or zero.
+     */
+    private static <T> T standIn(final Class<T> type, final java.util.function.BiFunction<java.lang.reflect.Method, Object[], Object> answer) {
+        return type.cast(java.lang.reflect.Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] { type }, (proxy, method, args) -> {
+            switch (method.getName()) {
+                case "equals":
+                    return method.getParameterCount() == 1 && proxy == args[0];
+                case "hashCode":
+                    return method.getParameterCount() == 0 ? System.identityHashCode(proxy) : 0;
+                case "toString":
+                    return method.getParameterCount() == 0 ? type.getSimpleName() + " stand-in" : null;
+                default:
+                    break;
+            }
+
+            final Object result = answer.apply(method, args);
+
+            if (result != NO_ANSWER) {
+                return result;
+            }
+
+            final Class<?> returnType = method.getReturnType();
+
+            if (returnType.isInstance(proxy)) {
+                return proxy;
+            }
+
+            return returnType.isPrimitive() && returnType != void.class ? java.lang.reflect.Array.get(java.lang.reflect.Array.newInstance(returnType, 1), 0)
+                    : null;
+        }));
     }
 
     public static final class Item {

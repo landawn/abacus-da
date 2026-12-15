@@ -656,7 +656,9 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
                 new Object[][] { { buffers, instants, buffers, instants, texts, udts } }).one(), Fits.class);
 
         assertAll(() -> assertSame(buffers, fits.buffers), () -> assertSame(instants, fits.instants), () -> assertSame(buffers, fits.raw),
-                () -> assertSame(instants, fits.objects), () -> assertSame(texts, fits.texts), () -> assertSame(udts, fits.udts));
+                () -> assertSame(instants, fits.objects), () -> assertSame(texts, fits.texts),
+                // g3: a UDT element does not fit a List<Text>: it is read into a Text bean (it was kept as the driver's UDT value).
+                () -> assertEquals(List.of("x"), fits.udts.stream().map(Text::getV).toList()));
     }
 
     @Test
@@ -747,7 +749,7 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
     // ---- 2026-10-24 r2 verify5 ----
 
     // A scalar element for a parameterized container element type was converted to the raw class (N.convert(3, List.class)), so
-    // a set<int> column into a List<List<Long>> property became [[3], [1]] holding Integers, where the HEAD code (setPropValue's
+    // a set<int> column into a List<List<Long>> property became [[3], [1]] holding Integers, where the earlier code (setPropValue's
     // N.convert of the whole set to the declared type) gave [[3L], [1L]]; likewise a map<text, int> into a Map<String, List<Long>>.
     @Test
     void r2verify5_scalarElementsForContainerElementTypesGetTheFullDeclaredType() {
@@ -801,7 +803,7 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
 
     // N.convert(value, ByteBuffer.class) base64-decodes the value's text into a buffer positioned at its limit: a value whose text
     // happens to be base64 (true, 1234, a StringBuilder "AQID") was bound to a blob column as an EMPTY blob. Of the JDK and abacus
-    // classes only byte[] and text (a String, StringBuilder or StringBuffer, see sbfix below) have a blob form; any other such value,
+    // classes only byte[] and text (a String, StringBuilder or StringBuffer, see the StringBuilder/StringBuffer tests below) have a blob form; any other such value,
     // a CharBuffer included, is bound unchanged, so the driver rejects it (application values and Optional-like wrappers follow their
     // own rules, tested below).
     @Test
@@ -822,7 +824,7 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
 
     // The same empty text made a blob read into a number, date/time, UUID, Map, Optional-like or String[] target (or bean property) null,
     // 0 or empty, silently. Such a target has no blob form and is rejected; a CharSequence target gets the base64 text like a String.
-    // (fixD: an Optional, Nullable or Holder target now holds the blob converted to its element type; a primitive Optional is rejected.)
+    // (An Optional, Nullable or Holder target now holds the blob converted to its element type; a primitive Optional is rejected.)
     @Test
     void sliceH_blobReadIntoATargetWithoutABlobFormIsRejected() {
         final Class<?>[] targets = { Long.class, long.class, Integer.class, java.util.UUID.class, Instant.class, java.time.LocalDate.class,
@@ -959,7 +961,7 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
         assertAll(checks);
     }
 
-    // verify1 (regression in this round's blob-column bind rule): a value of an application class with a converter to ByteBuffer
+    // Regression in an intermediate version of this change's blob-column bind rule: a value of an application class with a converter to ByteBuffer
     // registered with abacus (a protobuf ByteString-like wrapper) went through N.convert, which applies the converter, and bound
     // its bytes; the new rule bound it unchanged (CodecNotFoundException). Only JDK and abacus values, which cannot have a
     // converter, are bound unchanged.
@@ -977,7 +979,7 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
         }
     }
 
-    // verify1 (regression in this round's blob read rule): a class whose abacus Type the application registered may build its
+    // Regression in an intermediate version of this change's blob read rule: a class whose abacus Type the application registered may build its
     // value from the ByteBuffer itself (N.convert hands it the buffer); the new rule rejected every non-blob target.
     @Test
     void sliceH_applicationTypesBuildTheirValueFromABlob() {
@@ -992,7 +994,7 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
                                 SliceHTypedBoxes.class).v.get(0).bytes()));
     }
 
-    // verify1 (pre-existing): a blob read into a property declared as a collection of an element type (List<byte[]>, List<String>,
+    // Pre-existing: a blob read into a property declared as a collection of an element type (List<byte[]>, List<String>,
     // Set<String>, List<List<byte[]>> elements) went through N.convert's empty-text path and became null ([null] for an element).
     // It is now the collection of that one blob, converted to the element type as a top-level blob is.
     @Test
@@ -1016,7 +1018,7 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
                         "List<Long>"));
     }
 
-    // verify1 (pre-existing heap pollution): a scalar element for a parameterized element type other than a collection or map was
+    // Pre-existing heap pollution: a scalar element for a parameterized element type other than a collection or map was
     // converted to the raw class, so a list<int> column read into a List<Optional<Long>> held Optional values of the wrong element
     // type (Optional<String> "7"), where a top-level Optional<Long> property holds an Optional<Long>.
     @Test
@@ -1033,7 +1035,7 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
                 () -> assertEquals(java.util.Optional.of(7L), e.single));
     }
 
-    // verify1 (delta): a value of an application class goes through convertValue so that a registered converter applies; without
+    // A value of an application class goes through convertValue so that a registered converter applies; without
     // one, N.convert base64-decodes the value's text into a buffer positioned at its limit, so a driver CqlDuration ("1h"), a Guava
     // UnsignedLong (1234) or a BSON ObjectId (24 hex digits) was bound as an EMPTY blob again. Such a buffer has no blob content: the
     // value is bound unchanged and the driver rejects it.
@@ -1065,7 +1067,7 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
         assertAll(checks);
     }
 
-    // verify2 (regression in this round's blob-column bind rule): an EMPTY Optional-like value bound to a blob or custom column was
+    // Regression in an intermediate version of this change's blob-column bind rule: an EMPTY Optional-like value bound to a blob or custom column was
     // bound as NULL (N.convert maps it to null, as for an int or text column); the rule binding JDK and abacus values unchanged made
     // it fail with CodecNotFoundException, also for an entity insert with an empty Optional<ByteBuffer> or Nullable<byte[]> property.
     // An empty wrapper binds NULL again, and a present one binds its content by the blob rules (N.convert had bound an empty blob).
@@ -1135,7 +1137,7 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
         }
 
         // A JDK enum whose name is valid base64 ("NEW") is built-in and kept; a driver enum ("ANY") is an application class, converted
-        // from its text and then kept by the position guard (HEAD bound both as an EMPTY blob).
+        // from its text and then kept by the position guard (the earlier code bound both as an EMPTY blob).
         for (final Object value : new Object[] { Thread.State.NEW, com.datastax.oss.driver.api.core.DefaultConsistencyLevel.ANY }) {
             checks.add(() -> assertSame(value, boundWithKey(DataTypes.BLOB, value), String.valueOf(value)));
         }
@@ -1153,9 +1155,9 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
 
     // r2H (second-pass review): TypeFactory.registerType(Class, Function, Function) builds the Type itself (an anonymous class in
     // com.landawn.abacus.type) that converts a value from its text only; for a blob that text is the empty base64 of the bytes before
-    // the buffer's position, which HEAD handed to the from-string function (a TextBox of ""). Such a Type counts as an abacus one, so
+    // the buffer's position, which the earlier code handed to the from-string function (a TextBox of ""). Such a Type counts as an abacus one, so
     // the blob is rejected; only a Type class of the application's own (TypedBox, above) receives the buffer. A Serializable target,
-    // which a String satisfies, gets the base64 text as a CharSequence does (HEAD: "").
+    // which a String satisfies, gets the base64 text as a CharSequence does (earlier versions: "").
     @Test
     void r2H_aBlobIsRejectedForATypeRegisteredFromStringFunctions() {
         example.cassandra.BlobFixtures.register();
@@ -1172,7 +1174,7 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
 
     // r2X (second-pass cross-check): a row class the factories cannot create and N.convert cannot copy their stand-in into (EnumMap,
     // whose keys must be enums; AbstractQueue) fails with IllegalArgumentException from asRowClass, through toList (createRowMapper)
-    // and findFirst (readRow), where HEAD returned the HashMap / LinkedList stand-in typed as that class. Same as BigQuery/DynamoDB.
+    // and findFirst (readRow), where the earlier code returned the HashMap / LinkedList stand-in typed as that class. Same as BigQuery/DynamoDB.
     @Test
     void r2X_aRowClassTheStandInCannotBecomeFailsWithIllegalArgumentException() {
         final String[] names = { "name", "age" };
@@ -1197,9 +1199,9 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
 
     // ---- 2026-10-27 fixD ----
 
-    // fixD (decision G): the blob-column bind rule binds a present Optional-like value's content (an Optional<ByteBuffer>, a
+    // The blob-column bind rule binds a present Optional-like value's content (an Optional<ByteBuffer>, a
     // Nullable<byte[]>, a Holder<ByteBuffer>, the base64 text of an Optional<String>), but a blob read into such a property was
-    // rejected with IllegalArgumentException (HEAD: an EMPTY value), so an entity written through that rule could not be read back.
+    // rejected with IllegalArgumentException (earlier versions: an EMPTY value), so an entity written through that rule could not be read back.
     // The blob is now converted to the wrapper's declared element type by the top-level blob rules and wrapped; NULL stays empty.
     @Test
     void fixD_optionalLikePropertiesReadBackTheBlobTheirValueWasBoundFrom() {
@@ -1232,7 +1234,7 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
                 () -> assertEquals(com.landawn.abacus.util.u.Optional.empty(), nulls.getText()));
     }
 
-    // fixD (decision G): every read path that knows the declared wrapper type converts the blob to that element type: a dotted column, a
+    // Every read path that knows the declared wrapper type converts the blob to that element type: a dotted column, a
     // UDT field read into a bean, a collection element, a nested wrapper, extractData (the getter's declared type) and a wrapper of a
     // collection or a StringBuilder. A single-value target without a declared element type (Optional.class, Nullable.class, ...) holds
     // the buffer. An element type without a blob form (Optional<Long>, List<Optional<Long>>) and a primitive Optional (OptionalInt,
@@ -1295,8 +1297,8 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
         assertAll(checks);
     }
 
-    // fixD (finding D): the blob read rule gave the base64 text to a target that a String is an instance of (CharSequence,
-    // Serializable, ...), but rejected a StringBuilder or StringBuffer, which are CharSequences too (HEAD: an empty one). They now get
+    // The blob read rule gave the base64 text to a target that a String is an instance of (CharSequence,
+    // Serializable, ...), but rejected a StringBuilder or StringBuffer, which are CharSequences too (earlier versions: an empty one). They now get
     // the base64 text in their own type; a CharSequence class abacus does not build from text (CharBuffer) stays rejected. A target the
     // buffer itself is (Comparable, Object) keeps the buffer.
     @Test
@@ -1330,7 +1332,7 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
         assertAll(checks);
     }
 
-    // vfixD: extractData took a wrapper property's element type from the getter's generic return type alone, which keeps the type
+    // extractData took a wrapper property's element type from the getter's generic return type alone, which keeps the type
     // variable of a generic superclass (Optional<T> on a class extending a Base<String>) and has none for a raw Optional getter of an
     // Optional<String> field, so its Dataset column held an Optional of the buffer where toEntity holds the Optional<String> of the
     // base64 text (and an Optional<Long> declared through Base<Long> was not rejected). It now uses the property's type, as toEntity
@@ -1356,7 +1358,7 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
         assertAll(checks);
     }
 
-    // sbfix (outside review, issue 2): a blob reads into a StringBuilder or StringBuffer as its base64 text (fixD), but binding one
+    // A blob reads into a StringBuilder or StringBuffer as its base64 text, but binding one
     // back to a blob column (or a custom-type column, or a blob UDT field) left it unchanged, so the driver rejected it
     // (CodecNotFoundException): only a String was decoded. Such text is now decoded like a String, in a wrapper too, and text that
     // is not base64 is rejected the same way. A CharBuffer, which abacus does not build from text, still has no blob form.
@@ -1435,7 +1437,7 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
         assertAll(checks);
     }
 
-    // sbfix: a StringBuilder or StringBuffer written to a blob UDT field is decoded as a String is (it failed with
+    // A StringBuilder or StringBuffer written to a blob UDT field is decoded as a String is (it failed with
     // CodecNotFoundException); invalid text is rejected naming the field.
     @Test
     void sbfix_aStringBuilderOrStringBufferWrittenToABlobUdtFieldIsDecoded() {
@@ -1465,7 +1467,7 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
                         () -> mapCodec.encode(Map.of("v", java.nio.CharBuffer.wrap(BASE64)), ProtocolVersion.V4)));
     }
 
-    // sbfix (outside review): the rejection message for a blob read into a target without a blob form claimed a complete list of
+    // The rejection message for a blob read into a target without a blob form claimed a complete list of
     // the targets a blob converts to ("converts only to byte[], ByteBuffer or String"; then a longer list that still missed
     // collections, wrappers of containers, Object/Comparable and application types). It now names the rejected type and gives
     // examples without claiming the list is complete; the class documentation has the full rule.
@@ -1483,7 +1485,7 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
                 () -> org.junit.jupiter.api.Assertions.assertFalse(e.getMessage().contains("only"), e.getMessage()));
     }
 
-    // wrapcodec (outside review): codec acceptance was checked only on the wrapper, and a present Optional/Nullable/Holder was then
+    // Codec acceptance was checked only on the wrapper, and a present Optional/Nullable/Holder was then
     // converted by abacus rules alone. An Optional<WrapPayload> was therefore bound as the wrapper to a blob or custom-type column (the
     // driver has no codec for it: CodecNotFoundException) although a registered TypeCodec<WrapPayload> binds the bare value, and for
     // a text column it was silently stored as abacus's text of the value (JSON: {"n": 7}) instead of the codec's ("P:7"). The
@@ -1535,7 +1537,7 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
         assertAll(checks);
     }
 
-    // wrapcodec: a codec registered for the wrapper class itself is still asked first, so it keeps receiving the wrapper.
+    // A codec registered for the wrapper class itself is still asked first, so it keeps receiving the wrapper.
     @Test
     void wrapcodec_aCodecRegisteredForTheWrapperItselfStillTakesPrecedence() {
         final MutableCodecRegistry registry = payloadRegistry(DataTypes.custom("com.example.PayloadType"));
@@ -1556,7 +1558,7 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
         assertSame(wrapped, boundWithKey(registry, DataTypes.TEXT, wrapped));
     }
 
-    // wrapcodec: a present wrapper's content goes through the same conversion rules as a bare value, so a wrapped number that the
+    // A present wrapper's content goes through the same conversion rules as a bare value, so a wrapped number that the
     // column would change is rejected (Optional.of(1.5) was bound to an int column as 1; a bare 1.5 was already rejected).
     @Test
     void wrapcodec_aWrappedValueIsConvertedByTheBareValueRules() {

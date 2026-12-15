@@ -20,6 +20,7 @@ import org.mockito.Mock;
 
 import com.landawn.abacus.da.MockitoTestBase;
 import com.landawn.abacus.da.mongodb.MongoMappingFixtures;
+import com.landawn.abacus.da.mongodb.NullGroupKeyStages;
 import com.landawn.abacus.util.Dataset;
 import com.mongodb.bulk.BulkWriteResult;
 import com.mongodb.client.model.BulkWriteOptions;
@@ -1506,7 +1507,7 @@ public class MongoCollectionMapperTest extends MockitoTestBase {
 
                         switch ((String) c[1]) {
                             case "none" -> assertEquals(new Document("$group", new Document("_id", "$" + field)), last, label);
-                            case "match" -> assertEquals(new Document("$match", new Document("_id", new Document("$ne", null))), last, label);
+                            case "match" -> assertEquals(NullGroupKeyStages.nonNullKeyMatch("_id"), last, label);
                             default -> org.junit.jupiter.api.Assertions.assertTrue(((Document) last).containsKey("$project"), label);
                         }
                     }

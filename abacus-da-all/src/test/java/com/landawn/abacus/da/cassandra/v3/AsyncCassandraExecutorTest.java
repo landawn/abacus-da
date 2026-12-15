@@ -953,9 +953,11 @@ public class AsyncCassandraExecutorTest extends TestBase {
         assertEquals(com.landawn.abacus.util.N.convert(nanos, java.time.LocalTime.class), decoded.getA());
         assertEquals(time, decoded.getB());
         assertEquals("10:15:30.123", timeFormat.format(decoded.getC()));
-        assertEquals(Map.of("a", nanos, "b", nanos, "c", nanos), CassandraExecutor.UDTCodec.create(userType, Map.class).deserialize(udtValue));
+        // A UDTCodec<Map> reads a time field as its LocalTime (as a Map<String, Object> property of the UDT holds it); before this
+        // change it kept the driver's Long nanoseconds. The bigint field stays a Long.
+        assertEquals(Map.of("a", nanos, "b", time, "c", time), CassandraExecutor.UDTCodec.create(userType, Map.class).deserialize(udtValue));
 
-        // Non-time targets keep the raw nanosecond count, and the column type is not even resolved for them.
+        // Numeric targets keep the raw nanosecond count, and the column type is not even resolved for them.
         final ColumnDefinitions untyped = mock(ColumnDefinitions.class);
         when(untyped.size()).thenReturn(1);
         when(untyped.getName(0)).thenReturn("t");
@@ -966,9 +968,41 @@ public class AsyncCassandraExecutorTest extends TestBase {
         when(rawResultSet.getColumnDefinitions()).thenReturn(untyped);
         when(rawResultSet.iterator()).thenAnswer(invocation -> List.of(rawRow).iterator());
         assertEquals(nanos, CassandraExecutor.toList(rawResultSet, Long.class).get(0));
-        assertEquals(String.valueOf(nanos), CassandraExecutor.toList(rawResultSet, String.class).get(0));
         assertEquals(nanos, executor.readFirstColumn(rawRow, long.class));
+        assertEquals(java.math.BigInteger.valueOf(nanos), executor.readFirstColumn(rawRow, java.math.BigInteger.class));
         verify(untyped, org.mockito.Mockito.never()).getType(org.mockito.ArgumentMatchers.anyInt());
+
+        // A text target of a time column is the time's text, as the 4.x executor reads it (it was the text of the nanosecond
+        // count); the same Long of a bigint column keeps the number's text.
+        for (final com.datastax.driver.core.DataType type : new com.datastax.driver.core.DataType[] { com.datastax.driver.core.DataType.time(),
+                com.datastax.driver.core.DataType.bigint() }) {
+            final ColumnDefinitions typed = mock(ColumnDefinitions.class);
+            when(typed.size()).thenReturn(1);
+            when(typed.getName(0)).thenReturn("t");
+            when(typed.getType(0)).thenReturn(type);
+            final Row typedRow = mock(Row.class);
+            when(typedRow.getColumnDefinitions()).thenReturn(typed);
+            when(typedRow.getObject(0)).thenReturn(nanos);
+            final ResultSet typedResultSet = mock(ResultSet.class);
+            when(typedResultSet.getColumnDefinitions()).thenReturn(typed);
+            when(typedResultSet.iterator()).thenAnswer(invocation -> List.of(typedRow).iterator());
+            final String expected = type.equals(com.datastax.driver.core.DataType.time()) ? "10:15:30.123456789" : String.valueOf(nanos);
+
+            assertEquals(expected, CassandraExecutor.toList(typedResultSet, String.class).get(0), type.toString());
+            assertEquals(expected, executor.readFirstColumn(typedRow, StringBuilder.class).toString(), type.toString());
+            assertEquals(expected, executor.readFirstColumn(typedRow, CharSequence.class), type.toString());
+        }
+
+        // A value that is no Long (the value of a text column) read into a text target does not resolve the column type.
+        final ColumnDefinitions textDefinitions = mock(ColumnDefinitions.class);
+        when(textDefinitions.size()).thenReturn(1);
+        when(textDefinitions.getName(0)).thenReturn("t");
+        final Row textRow = mock(Row.class);
+        when(textRow.getColumnDefinitions()).thenReturn(textDefinitions);
+        when(textRow.getObject(0)).thenReturn("abc");
+        assertEquals("abc", executor.readFirstColumn(textRow, String.class));
+        assertEquals("abc", executor.readFirstColumn(textRow, StringBuilder.class).toString());
+        verify(textDefinitions, org.mockito.Mockito.never()).getType(org.mockito.ArgumentMatchers.anyInt());
     }
 
     @Test

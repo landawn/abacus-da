@@ -110,6 +110,36 @@ public class MongoCollectionExecutorDeepReview2026GroupNullKeyLiveTest {
         }
     }
 
+    /**
+     * The null-group {@code $match} of a holder row type drops only the {@code null}/missing key: array keys that hold a
+     * {@code null} element ({@code [1, null]}, {@code [null]}) are real groups (the former query-form {@code {_id: {$ne: null}}}
+     * dropped them, since query equality to {@code null} matches an array containing {@code null}).
+     */
+    @Test
+    public void arrayKeysHoldingNullAreKeptWhenTheNullGroupIsDropped() throws Exception {
+        try (MongoClient client = MongoLiveTestSupport.documentsClient()) {
+            final MongoCollection<Document> coll = collection(client);
+
+            try {
+                coll.insertMany(List.of(new Document("tags", java.util.Arrays.asList(1, null)), new Document("tags", java.util.Arrays.asList((Object) null)),
+                        new Document("tags", null), new Document("other", 1), new Document("tags", List.of(2)),
+                        new Document("a", new Document("tags", java.util.Arrays.asList(1, null))), new Document("a", new Document("tags", null))));
+
+                final MongoCollectionExecutor executor = new MongoCollectionExecutor(coll, MongoDBBase.DEFAULT_ASYNC_EXECUTOR);
+
+                // [1, null], [null], [2]; the null/missing group is dropped instead of becoming Optional.empty().
+                assertEquals(3, executor.groupBy("tags", java.util.Optional.class).filter(java.util.Optional::isPresent).count());
+                assertEquals(3, executor.groupBy("tags", java.util.Optional.class).count());
+                assertEquals(3, executor.groupBy(List.of("tags"), java.util.Optional.class).count());
+                assertEquals(3, new MongoCollectionMapper<>(executor, java.util.Optional.class).distinct("tags").count());
+                // Dotted: only {a: {tags: [1, null]}} has a non-null key.
+                assertEquals(1, executor.groupBy(List.of("a.tags"), java.util.Optional.class).count());
+            } finally {
+                coll.drop();
+            }
+        }
+    }
+
     private static MongoCollection<Document> collection(final MongoClient client) {
         return client.getDatabase("test").getCollection("abacus_da_group_null_key_" + UUID.randomUUID().toString().replace("-", ""));
     }

@@ -34,10 +34,12 @@ class CqlBuilderLineCoverageTest extends TestBase {
     private static final String BLANK_SORT_TEXT = "   ";
 
     @Test
-    public void intoRejectsAnInsertWhoseBeanPropertiesAreAllNull() {
-        final IllegalStateException exception = assertThrows(IllegalStateException.class, () -> PSC.insert(new Note()).into("notes"));
+    public void insertRejectsABeanWhosePropertiesAreAllNull() {
+        // Rejected by insert(...) itself (an INSERT without columns can never be built), no longer by the later into(...)
+        // with IllegalStateException "Column names must be set by insert() before calling into()".
+        final IllegalArgumentException exception = assertThrows(IllegalArgumentException.class, () -> PSC.insert(new Note()));
 
-        assertEquals("Column names must be set by insert() before calling into()", exception.getMessage());
+        assertEquals("No insertable property with a non-null value for: " + Note.class.getName(), exception.getMessage());
     }
 
     @Test
@@ -56,24 +58,42 @@ class CqlBuilderLineCoverageTest extends TestBase {
     }
 
     @Test
-    public void aSecondUsingOptionScansAnUnclosedQuoteToTheEndOfTheStatement() {
-        final String cql = PSC.insert("x").into("t").usingTimestamp("5 'unterminated").usingTTL(60).build().query();
+    public void anUnclosedQuoteIsRejectedInAUsingValueAndAnAppendedFragmentWhileAClosedOneIsScannedThrough() {
+        // A USING value that leaves a quote open would swallow the rest of the statement: rejected up front.
+        assertThrows(IllegalArgumentException.class, () -> PSC.insert("x").into("t").usingTimestamp("5 'unterminated"));
 
-        assertEquals("INSERT INTO t (x) VALUES (?) USING TIMESTAMP 5 'unterminated AND TTL 60", cql);
+        // So is a raw append(...) fragment that leaves one open, which leaves the builder unchanged; a closed quote in a
+        // fragment is scanned through by the USING lookup.
+        final CqlBuilder builder = PSC.insert("x").into("t");
+        assertThrows(IllegalArgumentException.class, () -> builder.append(" 'unterminated"));
+
+        final String cql = builder.append(" 'it''s USING'").usingTTL(60).build().query();
+
+        assertEquals("INSERT INTO t (x) VALUES (?) 'it''s USING' USING TTL 60", cql);
     }
 
     @Test
     public void aSecondUsingOptionTreatsATrailingDoubleSlashAsAnUnterminatedLineComment() {
         final String cql = PSC.insert("x").into("t").usingTimestamp("5 // tail").usingTTL(60).build().query();
 
-        assertEquals("INSERT INTO t (x) VALUES (?) USING TIMESTAMP 5 // tail AND TTL 60", cql);
+        // The second option still joins with AND (the first USING is found), but starts on a new line so the
+        // unterminated '//' comment does not swallow it: the line is ended right after the value itself.
+        assertEquals("INSERT INTO t (x) VALUES (?) USING TIMESTAMP 5 // tail\n AND TTL 60", cql);
     }
 
     @Test
-    public void aSecondUsingOptionScansAnUnclosedDollarQuoteToTheEndOfTheStatement() {
-        final String cql = PSC.insert("x").into("t").usingTimestamp("5 $$notclosed").usingTTL(60).build().query();
+    public void anUnclosedDollarQuoteIsRejectedInAUsingValueAndAnAppendedFragmentWhileAClosedOneIsScannedThrough() {
+        // A USING value that leaves a $$ string open would swallow the rest of the statement: rejected up front.
+        assertThrows(IllegalArgumentException.class, () -> PSC.insert("x").into("t").usingTimestamp("5 $$notclosed"));
 
-        assertEquals("INSERT INTO t (x) VALUES (?) USING TIMESTAMP 5 $$notclosed AND TTL 60", cql);
+        // So is a raw append(...) fragment that leaves one open, which leaves the builder unchanged; a closed $$ string in
+        // a fragment is scanned through by the USING lookup.
+        final CqlBuilder builder = PSC.insert("x").into("t");
+        assertThrows(IllegalArgumentException.class, () -> builder.append(" $$notclosed"));
+
+        final String cql = builder.append(" $$ USING $$").usingTTL(60).build().query();
+
+        assertEquals("INSERT INTO t (x) VALUES (?) $$ USING $$ USING TTL 60", cql);
     }
 
     @Test
@@ -94,11 +114,13 @@ class CqlBuilderLineCoverageTest extends TestBase {
         assertEquals("Not a bean class: java.lang.String - CharSequence implementations are never treated as beans", nonBean.getMessage());
     }
 
+    // An unterminated quoted @Column name is rejected since the 2026-11-20 round (it swallowed the rest of the statement);
+    // an empty quoted name still reaches the "leave it" branch of the reserved-keyword scan.
     @Test
-    public void selectFromLeavesAnUnterminatedQuotedColumnNameUnchanged() {
-        final String cql = PSC.select(OpenQuote.class).from("t").build().query();
+    public void selectFromRejectsAnUnterminatedQuotedColumnNameAndLeavesAnEmptyOneUnchanged() {
+        assertThrows(IllegalArgumentException.class, () -> PSC.select(OpenQuote.class).from("t").build());
 
-        assertEquals("SELECT \"unterminated AS \"label\" FROM t", cql);
+        assertEquals("SELECT \"\" AS \"label\" FROM t", PSC.select(EmptyQuote.class).from("t").build().query());
     }
 
     @Test
@@ -149,8 +171,10 @@ class CqlBuilderLineCoverageTest extends TestBase {
     }
 
     @Test
-    public void deleteRendersAnUnterminatedQuotedMappedColumnUnchanged() {
-        assertEquals("DELETE \"unterminated FROM open_quote", PSC.delete("label").from(OpenQuote.class).build().query());
+    public void deleteRejectsAnUnterminatedQuotedMappedColumnAndRendersAnEmptyOneUnchanged() {
+        assertThrows(IllegalArgumentException.class, () -> PSC.delete("label").from(OpenQuote.class).build());
+
+        assertEquals("DELETE \"\" FROM empty_quote", PSC.delete("label").from(EmptyQuote.class).build().query());
     }
 
     @Test
@@ -254,6 +278,20 @@ class CqlBuilderLineCoverageTest extends TestBase {
     /** Column text is an opening quote that never closes. */
     public static class OpenQuote {
         @Column("\"unterminated")
+        private String label;
+
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(final String label) {
+            this.label = label;
+        }
+    }
+
+    /** Column text is an empty quoted identifier. */
+    public static class EmptyQuote {
+        @Column("\"\"")
         private String label;
 
         public String getLabel() {

@@ -38,7 +38,7 @@ import com.datastax.oss.driver.internal.core.type.codec.registry.DefaultCodecReg
 /**
  * A row (or UDT) read as a map class that rejects {@code null} values failed with a bare NPE from {@code Map.put} on a
  * {@code NULL} column, in both the 4.x and the 3.x executor; it is now an {@link IllegalArgumentException} naming the column and
- * the map class (as the DynamoDB executors' {@code fillMapRow} reports it). HEAD: every {@code assertThrows(IllegalArgumentException)}
+ * the map class (as the DynamoDB executors' {@code fillMapRow} reports it). Before the fix: every {@code assertThrows(IllegalArgumentException)}
  * below got a {@link NullPointerException}.
  */
 class CassandraExecutorConsolidationReview20261102Test {
@@ -179,7 +179,7 @@ class CassandraExecutorConsolidationReview20261102Test {
     }
 
     // ---------------------------------------------------------------- collection rows rejecting null (both versions)
-    // Before this fix: a bare NullPointerException from Collection.add (HEAD: the same for ArrayDeque/ConcurrentLinkedQueue rows,
+    // Before this fix: a bare NullPointerException from Collection.add (earlier versions: the same for ArrayDeque/ConcurrentLinkedQueue rows,
     // and "Not able to create instance" for every ArrayBlockingQueue row).
 
     @Test

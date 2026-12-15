@@ -113,6 +113,42 @@ public class ReactiveMongoCollectionExecutorDeepReview2026GroupNullKeyLiveTest {
         }
     }
 
+    /**
+     * The null-group {@code $match} of a holder row type drops only the {@code null}/missing key: array keys that hold a
+     * {@code null} element ({@code [1, null]}, {@code [null]}) are real groups (the former query-form {@code {_id: {$ne: null}}}
+     * dropped them, since query equality to {@code null} matches an array containing {@code null}). Port of the sync test of
+     * the same name.
+     */
+    @Test
+    public void arrayKeysHoldingNullAreKeptWhenTheNullGroupIsDropped() {
+        try (MongoClient syncClient = MongoLiveTestSupport.documentsClient();
+             com.mongodb.reactivestreams.client.MongoClient reactiveClient = MongoClients.create(MongoLiveTestSupport.clientSettings())) {
+            final String name = collectionName();
+            final com.mongodb.client.MongoCollection<Document> syncColl = syncClient.getDatabase("test").getCollection(name);
+
+            try {
+                syncColl.insertMany(
+                        List.of(new Document("tags", java.util.Arrays.asList(1, null)), new Document("tags", java.util.Arrays.asList((Object) null)),
+                                new Document("tags", null), new Document("other", 1), new Document("tags", List.of(2)),
+                                new Document("a", new Document("tags", java.util.Arrays.asList(1, null))), new Document("a", new Document("tags", null))));
+
+                final MongoCollectionExecutor executor = new MongoCollectionExecutor(reactiveClient.getDatabase("test").getCollection(name));
+                final MongoCollectionMapper<java.util.Optional> optionalMapper = new MongoCollectionMapper<>(executor, java.util.Optional.class);
+
+                // [1, null], [null], [2]; the null/missing group is dropped instead of becoming Optional.empty().
+                assertEquals(3L, executor.groupBy("tags", java.util.Optional.class).filter(java.util.Optional::isPresent).count().block(TIMEOUT));
+                assertEquals(3L, executor.groupBy("tags", java.util.Optional.class).count().block(TIMEOUT));
+                assertEquals(3L, executor.groupBy(List.of("tags"), java.util.Optional.class).count().block(TIMEOUT));
+                assertEquals(3L, optionalMapper.distinct("tags").count().block(TIMEOUT));
+                assertEquals(3L, optionalMapper.groupBy("tags").count().block(TIMEOUT));
+                // Dotted: only {a: {tags: [1, null]}} has a non-null key.
+                assertEquals(1L, executor.groupBy(List.of("a.tags"), java.util.Optional.class).count().block(TIMEOUT));
+            } finally {
+                syncColl.drop();
+            }
+        }
+    }
+
     private static String collectionName() {
         return "abacus_da_reactive_group_null_key_" + UUID.randomUUID().toString().replace("-", "");
     }

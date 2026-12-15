@@ -68,10 +68,10 @@ import com.mongodb.client.result.UpdateResult;
 
 /**
  * Asynchronous facade over {@link MongoCollectionExecutor}, providing non-blocking versions of the
- * sync-driver MongoDB operations via the Abacus {@link ContinuableFuture} API. (A few sync-only
- * conveniences have no async counterpart: the whole-collection {@code stream()}/{@code stream(Class)}
- * overloads and the typed {@code groupBy}/{@code groupByAndCount} variants; invoke those on the
- * underlying sync executor if needed.)
+ * sync-driver MongoDB operations via the Abacus {@link ContinuableFuture} API. Every public operation of
+ * the sync executor (all but its accessors {@code coll()} and {@code async()}) has a counterpart here of the
+ * same name and parameters, the whole-collection {@code stream()}/{@code stream(Class)} overloads and the
+ * typed {@code groupBy}/{@code groupByAndCount} variants included.
  *
  * <p>This class is a thin wrapper: every method submits the equivalent blocking
  * {@link MongoCollectionExecutor} call to a backing {@link AsyncExecutor} and returns a
@@ -161,6 +161,35 @@ import com.mongodb.client.result.UpdateResult;
  * {@code updateOne}/{@code updateMany}, {@code replaceOne}, {@code deleteOne}/{@code deleteMany}).
  * Each result is wrapped in a {@code ContinuableFuture}.</p>
  *
+ * <h3 id="single-value-rows">Single-Value Dataset Row Types:</h3>
+ * <p>Besides a bean, a {@code Map} or a {@link Document} class, the Dataset {@code query} overloads accept as {@code rowType} a
+ * single-value class: a class that passes the row-type check because {@code Beans.isBeanClass} accepts it for its getters (a
+ * setter is not needed: {@link org.bson.types.Binary}, {@link org.bson.BsonString}, {@link org.bson.types.Code} and
+ * {@link java.nio.ByteBuffer} have none) but that is read as one value, not as a bean, such as a BSON value class
+ * ({@code Binary}, {@code BsonString}, ...), {@code Holder}, {@code MutableBoolean}, {@code Triple},
+ * {@link java.util.GregorianCalendar}, {@code ByteBuffer} or {@link java.util.TimeZone} ({@code String}, {@code MutableInt} and
+ * {@code Pair} are not accepted as row types). When documents are returned the Dataset has one column, each cell a document's
+ * value of the column's field converted to {@code rowType}, or {@code null} when the document lacks that field or holds
+ * {@code null} in it; when none is returned it is empty, and its columns are the selected names (none without selected
+ * names):</p>
+ * <ul>
+ *   <li>With one selected field name, the column is that field (a dotted name reads the nested value), and only that field is
+ *       read. Two or more selected names cannot be read into one value: any returned document is rejected.</li>
+ *   <li>Otherwise (a {@code Bson} projection, or none) the column is named after the field of the first returned document that
+ *       holds a field, and every returned document must hold that one field or none: a document that holds any other field
+ *       (a second field, or an {@code _id} besides the column's field) is rejected, and so are the documents
+ *       when none of them holds a field. A stored document always holds its {@code _id}, so without a projection (the
+ *       filter-only overloads) the query succeeds only when every document holds nothing but {@code _id} (the column {@code _id}): select
+ *       one field, or use a projection that leaves exactly one field, so that it excludes {@code _id} unless {@code _id} is
+ *       that field, such as {@code Projections.fields(Projections.include("v"), Projections.excludeId())} (the column
+ *       {@code v}).</li>
+ * </ul>
+ * <p>A rejected document, and a value that cannot be converted to {@code rowType}, make the returned future complete
+ * exceptionally with an {@link IllegalArgumentException} once the documents are fetched, as the synchronous
+ * {@link MongoCollectionExecutor} throws it, except that a number outside the range of a numeric BSON value class (such as
+ * {@code 1L << 40} or {@code 1e20} read as a {@code BsonInt32}, or {@code 1e30} as a {@code BsonInt64}) completes it with an
+ * {@link ArithmeticException}.</p>
+ *
  * @see MongoCollectionExecutor
  * @see ContinuableFuture
  * @see AsyncExecutor
@@ -183,15 +212,13 @@ public final class AsyncMongoCollectionExecutor {
      * Package-private constructor used by {@link MongoCollectionExecutor}; instances are not intended
      * to be created directly by user code. Obtain one via {@link MongoCollectionExecutor#async()}.
      *
-     * @param collectionExecutor the synchronous executor to delegate each MongoDB call to
+     * @param collectionExecutor the synchronous executor to delegate each MongoDB call to; must not be null
      * @param asyncExecutor the {@link AsyncExecutor} on which the underlying blocking operations are run; must not be null
-     * @throws IllegalArgumentException if {@code asyncExecutor} is null
+     * @throws IllegalArgumentException if {@code collectionExecutor} or {@code asyncExecutor} is null
      */
     AsyncMongoCollectionExecutor(final MongoCollectionExecutor collectionExecutor, final AsyncExecutor asyncExecutor) throws IllegalArgumentException {
-        N.checkArgNotNull(asyncExecutor, cs.asyncExecutor);
-
-        this.collectionExecutor = collectionExecutor;
-        this.asyncExecutor = asyncExecutor;
+        this.collectionExecutor = N.checkArgNotNull(collectionExecutor, cs.collectionExecutor);
+        this.asyncExecutor = N.checkArgNotNull(asyncExecutor, cs.asyncExecutor);
     }
 
     /**
@@ -595,7 +622,8 @@ public final class AsyncMongoCollectionExecutor {
      *
      * <p>This method combines non-blocking document retrieval with field projection and type conversion. Only the
      * specified fields are retrieved from the database, reducing network bandwidth and improving performance for
-     * documents with many fields. The operation is executed on the configured thread pool.</p>
+     * documents with many fields. See {@link #findFirst(Collection, Bson, Bson, Class)} for single-field scalar
+     * projection behavior. The operation is executed on the configured thread pool.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -633,7 +661,8 @@ public final class AsyncMongoCollectionExecutor {
      *
      * <p>This method provides non-blocking document retrieval with projection using the native ObjectId.
      * Field projection reduces the amount of data transferred and can significantly improve performance
-     * when working with documents containing many fields or large embedded objects. The operation is
+     * when working with documents containing many fields or large embedded objects. See
+     * {@link #findFirst(Collection, Bson, Bson, Class)} for single-field scalar projection behavior. The operation is
      * executed on the configured thread pool.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -823,7 +852,8 @@ public final class AsyncMongoCollectionExecutor {
      *
      * <p>This method performs a non-blocking document retrieval with field projection and type conversion.
      * Only the specified fields are retrieved from the database, reducing network bandwidth and improving
-     * performance. The ContinuableFuture completes with the converted entity or {@code null} if not found.</p>
+     * performance. The ContinuableFuture completes with the converted entity or {@code null} if not found (including
+     * when a single projected scalar field is absent; see {@link #findFirst(Collection, Bson, Bson, Class)}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -867,7 +897,8 @@ public final class AsyncMongoCollectionExecutor {
      * <p>This method performs a non-blocking document retrieval with projection using the native ObjectId.
      * Field projection reduces the amount of data transferred and can significantly improve performance
      * when working with documents containing many fields or large embedded objects. The ContinuableFuture
-     * completes with the converted entity or {@code null} if no document matches.</p>
+     * completes with the converted entity or {@code null} if no document matches (or if a single projected
+     * scalar field is absent; see {@link #findFirst(Collection, Bson, Bson, Class)}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -980,7 +1011,8 @@ public final class AsyncMongoCollectionExecutor {
      *
      * <p>This method performs a non-blocking find operation with field projection for the first document
      * matching the filter criteria. Only the specified fields are retrieved from the database, reducing
-     * network bandwidth and improving performance while providing automatic type conversion.</p>
+     * network bandwidth and improving performance while providing automatic type conversion. See
+     * {@link #findFirst(Collection, Bson, Bson, Class)} for single-field scalar projection behavior.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1020,7 +1052,8 @@ public final class AsyncMongoCollectionExecutor {
      * <p>This method performs a non-blocking find operation with field projection and sorting for the first document
      * matching the filter criteria. The sort parameter determines which document is considered "first" when multiple
      * documents match the filter. Only the specified fields are retrieved, improving performance.
-     * When exactly one field is selected for a scalar {@code rowType} (a BSON value type such as {@link org.bson.types.Binary Binary},
+     * When exactly one field is selected (a repeated name, as in {@code ["a", "a"]}, counts as one field) for a scalar
+     * {@code rowType} (a BSON value type such as {@link org.bson.types.Binary Binary},
      * {@link org.bson.types.Code Code} or {@link org.bson.types.Symbol Symbol} is scalar here too), that named field is converted directly;
      * a matched document that lacks the field completes the future with {@link Optional#empty()} rather than with
      * MongoDB's implicitly projected {@code _id} converted to {@code rowType}. Result types that can directly hold a
@@ -1339,7 +1372,8 @@ public final class AsyncMongoCollectionExecutor {
      *
      * <p>This method combines all find operation features: filtering, projection, sorting, and pagination
      * in a single non-blocking operation. This is the most comprehensive list retrieval method.
-     * When exactly one field is selected into a scalar {@code rowType} (a BSON value type such as {@link org.bson.types.Binary Binary},
+     * When exactly one field is selected (a repeated name, as in {@code ["a", "a"]}, counts as one field) into a scalar
+     * {@code rowType} (a BSON value type such as {@link org.bson.types.Binary Binary},
      * {@link org.bson.types.Code Code} or {@link org.bson.types.Symbol Symbol} included), that field's value is extracted directly;
      * a dotted path such as {@code address.city} resolves the nested value, and a document that lacks the field
      * yields a {@code null} element instead of its converted {@code _id}. Result types that can directly hold a
@@ -1495,7 +1529,7 @@ public final class AsyncMongoCollectionExecutor {
      * fields are ignored.</p>
      *
      * <p><b>Empty vs. present semantics:</b> the future completes with {@code OptionalBoolean.empty()}
-     * <i>only</i> when no document matches the filter. If a document is found but the named field is
+     * <i>only</i> when no nonempty document matches the filter. If a nonempty document is found but the named field is
      * absent or BSON null, the future completes with a <i>present</i> {@code OptionalBoolean} holding
      * the primitive default {@code false}. Use
      * {@link #queryForSingleValue(String, Bson, Class) queryForSingleValue(propName, filter, Boolean.class)}
@@ -1526,8 +1560,8 @@ public final class AsyncMongoCollectionExecutor {
      * @param propName the name of the boolean property to retrieve
      * @param filter the query filter to match documents (must not be null)
      * @return a {@code ContinuableFuture} that completes with a <i>present</i> {@code OptionalBoolean}
-     *         holding the field value (or {@code false} for missing/null, or for blank text) when at least one document
-     *         matches; {@code OptionalBoolean.empty()} when no document matches
+     *         holding the field value (or {@code false} for missing/null, or for blank text) when a nonempty document
+     *         matches; {@code OptionalBoolean.empty()} when no nonempty document matches
      * @throws IllegalArgumentException if {@code propName} is null or empty, or if {@code filter} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
@@ -1552,7 +1586,7 @@ public final class AsyncMongoCollectionExecutor {
      * fields are ignored.</p>
      *
      * <p><b>Empty vs. present semantics:</b> the future completes with {@code OptionalChar.empty()}
-     * <i>only</i> when no document matches the filter. If a document is found but the named field is
+     * <i>only</i> when no nonempty document matches the filter. If a nonempty document is found but the named field is
      * absent or BSON null, the future completes with a <i>present</i> {@code OptionalChar} holding the
      * primitive default {@code (char) 0} (the NUL character). Use
      * {@link #queryForSingleValue(String, Bson, Class) queryForSingleValue(propName, filter, Character.class)}
@@ -1572,8 +1606,8 @@ public final class AsyncMongoCollectionExecutor {
      * @param propName the name of the character property to retrieve
      * @param filter the query filter to match documents (must not be null)
      * @return a {@code ContinuableFuture} that completes with a <i>present</i> {@code OptionalChar}
-     *         holding the field value (or the default {@code char} for missing/null) when at least one
-     *         document matches; {@code OptionalChar.empty()} when no document matches
+     *         holding the field value (or the default {@code char} for missing/null) when a nonempty
+     *         document matches; {@code OptionalChar.empty()} when no nonempty document matches
      * @throws IllegalArgumentException if {@code propName} is null or empty, or if {@code filter} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
@@ -1598,7 +1632,7 @@ public final class AsyncMongoCollectionExecutor {
      * fields are ignored.</p>
      *
      * <p><b>Empty vs. present semantics:</b> the future completes with {@code OptionalByte.empty()}
-     * <i>only</i> when no document matches the filter. If a document is found but the named field is
+     * <i>only</i> when no nonempty document matches the filter. If a nonempty document is found but the named field is
      * absent or BSON null, the future completes with a <i>present</i> {@code OptionalByte} holding the
      * primitive default {@code (byte) 0}. Use
      * {@link #queryForSingleValue(String, Bson, Class) queryForSingleValue(propName, filter, Byte.class)}
@@ -1621,8 +1655,8 @@ public final class AsyncMongoCollectionExecutor {
      * @param propName the name of the byte property to retrieve
      * @param filter the query filter to match documents (must not be null)
      * @return a {@code ContinuableFuture} that completes with a <i>present</i> {@code OptionalByte}
-     *         holding the field value (or {@code 0} for missing/null) when at least one document
-     *         matches; {@code OptionalByte.empty()} when no document matches
+     *         holding the field value (or {@code 0} for missing/null) when a nonempty document
+     *         matches; {@code OptionalByte.empty()} when no nonempty document matches
      * @throws IllegalArgumentException if {@code propName} is null or empty, or if {@code filter} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
@@ -1647,7 +1681,7 @@ public final class AsyncMongoCollectionExecutor {
      * fields are ignored.</p>
      *
      * <p><b>Empty vs. present semantics:</b> the future completes with {@code OptionalShort.empty()}
-     * <i>only</i> when no document matches the filter. If a document is found but the named field is
+     * <i>only</i> when no nonempty document matches the filter. If a nonempty document is found but the named field is
      * absent or BSON null, the future completes with a <i>present</i> {@code OptionalShort} holding the
      * primitive default {@code (short) 0}. Use
      * {@link #queryForSingleValue(String, Bson, Class) queryForSingleValue(propName, filter, Short.class)}
@@ -1670,8 +1704,8 @@ public final class AsyncMongoCollectionExecutor {
      * @param propName the name of the short property to retrieve
      * @param filter the query filter to match documents (must not be null)
      * @return a {@code ContinuableFuture} that completes with a <i>present</i> {@code OptionalShort}
-     *         holding the field value (or {@code 0} for missing/null) when at least one document
-     *         matches; {@code OptionalShort.empty()} when no document matches
+     *         holding the field value (or {@code 0} for missing/null) when a nonempty document
+     *         matches; {@code OptionalShort.empty()} when no nonempty document matches
      * @throws IllegalArgumentException if {@code propName} is null or empty, or if {@code filter} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
@@ -1696,7 +1730,7 @@ public final class AsyncMongoCollectionExecutor {
      * fields are ignored. Commonly used for counter-style fields.</p>
      *
      * <p><b>Empty vs. present semantics:</b> the future completes with {@code OptionalInt.empty()}
-     * <i>only</i> when no document matches the filter. If a document is found but the named field is
+     * <i>only</i> when no nonempty document matches the filter. If a nonempty document is found but the named field is
      * absent or BSON null, the future completes with a <i>present</i> {@code OptionalInt} holding the
      * primitive default {@code 0}. Use
      * {@link #queryForSingleValue(String, Bson, Class) queryForSingleValue(propName, filter, Integer.class)}
@@ -1722,8 +1756,8 @@ public final class AsyncMongoCollectionExecutor {
      * @param propName the name of the integer property to retrieve
      * @param filter the query filter to match documents (must not be null)
      * @return a {@code ContinuableFuture} that completes with a <i>present</i> {@code OptionalInt}
-     *         holding the field value (or {@code 0} for missing/null) when at least one document
-     *         matches; {@code OptionalInt.empty()} when no document matches
+     *         holding the field value (or {@code 0} for missing/null) when a nonempty document
+     *         matches; {@code OptionalInt.empty()} when no nonempty document matches
      * @throws IllegalArgumentException if {@code propName} is null or empty, or if {@code filter} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
@@ -1748,7 +1782,7 @@ public final class AsyncMongoCollectionExecutor {
      * fields are ignored.</p>
      *
      * <p><b>Empty vs. present semantics:</b> the future completes with {@code OptionalLong.empty()}
-     * <i>only</i> when no document matches the filter. If a document is found but the named field is
+     * <i>only</i> when no nonempty document matches the filter. If a nonempty document is found but the named field is
      * absent or BSON null, the future completes with a <i>present</i> {@code OptionalLong} holding the
      * primitive default {@code 0L}. Use
      * {@link #queryForSingleValue(String, Bson, Class) queryForSingleValue(propName, filter, Long.class)}
@@ -1771,8 +1805,8 @@ public final class AsyncMongoCollectionExecutor {
      * @param propName the name of the long property to retrieve
      * @param filter the query filter to match documents (must not be null)
      * @return a {@code ContinuableFuture} that completes with a <i>present</i> {@code OptionalLong}
-     *         holding the field value (or {@code 0L} for missing/null) when at least one document
-     *         matches; {@code OptionalLong.empty()} when no document matches
+     *         holding the field value (or {@code 0L} for missing/null) when a nonempty document
+     *         matches; {@code OptionalLong.empty()} when no nonempty document matches
      * @throws IllegalArgumentException if {@code propName} is null or empty, or if {@code filter} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
@@ -1797,7 +1831,7 @@ public final class AsyncMongoCollectionExecutor {
      * fields are ignored.</p>
      *
      * <p><b>Empty vs. present semantics:</b> the future completes with {@code OptionalFloat.empty()}
-     * <i>only</i> when no document matches the filter. If a document is found but the named field is
+     * <i>only</i> when no nonempty document matches the filter. If a nonempty document is found but the named field is
      * absent or BSON null, the future completes with a <i>present</i> {@code OptionalFloat} holding the
      * primitive default {@code 0.0f}. Use
      * {@link #queryForSingleValue(String, Bson, Class) queryForSingleValue(propName, filter, Float.class)}
@@ -1817,8 +1851,8 @@ public final class AsyncMongoCollectionExecutor {
      * @param propName the name of the float property to retrieve
      * @param filter the query filter to match documents (must not be null)
      * @return a {@code ContinuableFuture} that completes with a <i>present</i> {@code OptionalFloat}
-     *         holding the field value (or {@code 0.0f} for missing/null) when at least one document
-     *         matches; {@code OptionalFloat.empty()} when no document matches
+     *         holding the field value (or {@code 0.0f} for missing/null) when a nonempty document
+     *         matches; {@code OptionalFloat.empty()} when no nonempty document matches
      * @throws IllegalArgumentException if {@code propName} is null or empty, or if {@code filter} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
@@ -1844,7 +1878,7 @@ public final class AsyncMongoCollectionExecutor {
      * fields are ignored.</p>
      *
      * <p><b>Empty vs. present semantics:</b> the future completes with {@code OptionalDouble.empty()}
-     * <i>only</i> when no document matches the filter. If a document is found but the named field is
+     * <i>only</i> when no nonempty document matches the filter. If a nonempty document is found but the named field is
      * absent or BSON null, the future completes with a <i>present</i> {@code OptionalDouble} holding
      * the primitive default {@code 0.0d}. Use
      * {@link #queryForSingleValue(String, Bson, Class) queryForSingleValue(propName, filter, Double.class)}
@@ -1864,8 +1898,8 @@ public final class AsyncMongoCollectionExecutor {
      * @param propName the name of the double property to retrieve
      * @param filter the query filter to match documents (must not be null)
      * @return a {@code ContinuableFuture} that completes with a <i>present</i> {@code OptionalDouble}
-     *         holding the field value (or {@code 0.0d} for missing/null) when at least one document
-     *         matches; {@code OptionalDouble.empty()} when no document matches
+     *         holding the field value (or {@code 0.0d} for missing/null) when a nonempty document
+     *         matches; {@code OptionalDouble.empty()} when no nonempty document matches
      * @throws IllegalArgumentException if {@code propName} is null or empty, or if {@code filter} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
@@ -1891,7 +1925,7 @@ public final class AsyncMongoCollectionExecutor {
      * fields are ignored.</p>
      *
      * <p><b>Empty vs. present semantics:</b> the future completes with {@code Nullable.empty()}
-     * <i>only</i> when no document matches the filter. If a document is found but the named field is
+     * <i>only</i> when no nonempty document matches the filter. If a nonempty document is found but the named field is
      * absent or BSON null, the future completes with a <i>present-but-null</i> {@code Nullable}
      * ({@code Nullable.of(null)}). {@link Nullable} preserves the distinction between "no document
      * matched" and "document matched but value is null"; use {@link Nullable#isPresent()} and
@@ -1912,8 +1946,8 @@ public final class AsyncMongoCollectionExecutor {
      * @param propName the name of the string property to retrieve
      * @param filter the query filter to match documents (must not be null)
      * @return a {@code ContinuableFuture} that completes with a <i>present</i> {@code Nullable<String>}
-     *         holding the field value (possibly {@code null} for missing/null fields) when at least
-     *         one document matches; {@code Nullable.empty()} when no document matches
+     *         holding the field value (possibly {@code null} for missing/null fields) when a nonempty
+     *         document matches; {@code Nullable.empty()} when no nonempty document matches
      * @throws IllegalArgumentException if {@code propName} is null or empty, or if {@code filter} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
@@ -1939,9 +1973,9 @@ public final class AsyncMongoCollectionExecutor {
      * {@code updatedAt}, or {@code lastLogin}.</p>
      *
      * <p><b>Empty vs. present semantics:</b> the future completes with {@code Nullable.empty()}
-     * <i>only</i> when no document matches the filter. If a document is found but the named field is
+     * <i>only</i> when no nonempty document matches the filter. If a nonempty document is found but the named field is
      * absent or BSON null, the future completes with a <i>present-but-null</i> {@code Nullable}
-     * ({@code Nullable.of(null)}), preserving the distinction between "no document matched" and
+     * ({@code Nullable.of(null)}), preserving the distinction between "no nonempty document matched" and
      * "document matched but value is null".</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -1958,8 +1992,8 @@ public final class AsyncMongoCollectionExecutor {
      * @param propName the name of the Date property to retrieve
      * @param filter the query filter to match documents (must not be null)
      * @return a {@code ContinuableFuture} that completes with a <i>present</i> {@code Nullable<Date>}
-     *         holding the field value (possibly {@code null} for missing/null fields) when at least
-     *         one document matches; {@code Nullable.empty()} when no document matches
+     *         holding the field value (possibly {@code null} for missing/null fields) when a nonempty
+     *         document matches; {@code Nullable.empty()} when no nonempty document matches
      * @throws IllegalArgumentException if {@code propName} is null or empty, or if {@code filter} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
@@ -1987,9 +2021,9 @@ public final class AsyncMongoCollectionExecutor {
      * fields are ignored. The value is converted to the requested {@code Date} subclass.</p>
      *
      * <p><b>Empty vs. present semantics:</b> the future completes with {@code Nullable.empty()}
-     * <i>only</i> when no document matches the filter. If a document is found but the named field is
+     * <i>only</i> when no nonempty document matches the filter. If a nonempty document is found but the named field is
      * absent or BSON null, the future completes with a <i>present-but-null</i> {@code Nullable}
-     * ({@code Nullable.of(null)}), preserving the distinction between "no document matched" and
+     * ({@code Nullable.of(null)}), preserving the distinction between "no nonempty document matched" and
      * "document matched but value is null".</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -2009,8 +2043,8 @@ public final class AsyncMongoCollectionExecutor {
      * @param filter the query filter to match documents (must not be null)
      * @param valueType the Class object representing the Date subclass type
      * @return a {@code ContinuableFuture} that completes with a <i>present</i> {@code Nullable<T>}
-     *         holding the typed Date value (possibly {@code null} for missing/null fields) when at
-     *         least one document matches; {@code Nullable.empty()} when no document matches
+     *         holding the typed Date value (possibly {@code null} for missing/null fields) when a
+     *         nonempty document matches; {@code Nullable.empty()} when no nonempty document matches
      * @throws IllegalArgumentException if {@code propName} is null or empty, or if {@code filter} is null, or if {@code valueType} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
@@ -2039,7 +2073,11 @@ public final class AsyncMongoCollectionExecutor {
      * {@code String} or {@code ObjectId} id property takes the document's own {@code id} field, if any, over its {@code _id}),
      * and an array of embedded documents requested as a bean array likewise element by element. Any other value is converted to {@code valueType} via
      * binary-aware scalar conversion: binary payloads can be read as byte arrays or readable {@link java.nio.ByteBuffer} values;
-     * a BSON date requested as {@link java.time.LocalDate}, {@link java.time.LocalDateTime} or {@link java.time.LocalTime} is read in UTC;
+     * a BSON date requested as {@link java.time.LocalDate}, {@link java.time.LocalDateTime}, {@link java.time.LocalTime},
+     * {@link java.time.ZonedDateTime}, {@link java.time.OffsetDateTime}, {@link java.time.OffsetTime}, {@link java.util.Calendar}
+     * or {@link javax.xml.datatype.XMLGregorianCalendar} is read in UTC, and so is a number requested as one of them other than
+     * {@code OffsetTime} (the instant of its epoch milliseconds), while text is read by the library's text conversion (see
+     * {@linkplain MongoDBBase##date-time Date-Time Conversion});
      * text enclosed in {@code [...]} requested as an array type whose elements accept text (such as {@code String[]} or
      * {@code Object[]}) is parsed as the JSON array text earlier versions stored for an array ({@code "[a, b]"} becomes
      * {@code {"a", "b"}}; text that does not parse becomes the single element); other values use
@@ -2048,7 +2086,9 @@ public final class AsyncMongoCollectionExecutor {
      * <p><b>Empty vs. present semantics:</b> the future completes with {@code Nullable.empty()} when no nonempty document is found.
      * For a matched document, the {@code Nullable} holds the converted field value. A missing or BSON {@code null} field
      * produces a present-but-null {@code Nullable} for a wrapper or reference {@code valueType}. A primitive class token,
-     * such as {@code int.class}, instead produces the primitive default value, such as {@code 0}.</p>
+     * such as {@code int.class}, instead produces the primitive default value, such as {@code 0}, and a holder {@code valueType} whose
+     * default value is not {@code null} (such as {@code Optional.class}, {@code OptionalInt.class}, {@code Nullable.class} or
+     * {@code Holder.class}) produces its empty holder, such as {@code Optional.empty()}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2071,8 +2111,8 @@ public final class AsyncMongoCollectionExecutor {
      * @param filter the query filter to match documents (must not be null)
      * @param valueType the Class object representing the value type
      * @return a {@code ContinuableFuture} that completes with a <i>present</i> {@code Nullable<V>}
-     *         holding the converted value (possibly {@code null} for missing/null fields) when at
-     *         least one document matches; {@code Nullable.empty()} when no nonempty document is found
+     *         holding the converted value (possibly {@code null} for missing/null fields) when a
+     *         nonempty document matches; {@code Nullable.empty()} when no nonempty document is found
      * @throws IllegalArgumentException if {@code propName} is null or empty, or if {@code filter} is null, or if {@code valueType} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
@@ -2103,8 +2143,11 @@ public final class AsyncMongoCollectionExecutor {
      * For a matched document, its selected field is converted before {@link Optional#of(Object)} wraps the result.
      * If conversion yields {@code null}, the future completes exceptionally with {@link NullPointerException}.
      * Missing or BSON {@code null} fields yield {@code null} for wrapper and reference type tokens, but a primitive token,
-     * such as {@code int.class}, yields its non-null boxed default. Use {@link #queryForSingleValue(String, Bson, Class)}
-     * with a wrapper or reference type when a matched-but-null value must be represented.</p>
+     * such as {@code int.class}, yields its non-null boxed default, and a holder token whose default value is not {@code null}
+     * (such as {@code Optional.class}, {@code OptionalInt.class}, {@code Nullable.class} or {@code Holder.class}) yields its
+     * empty holder, such as {@code Optional.empty()}, wrapped as a present {@code Optional} (no {@link NullPointerException}).
+     * Use {@link #queryForSingleValue(String, Bson, Class)} with a wrapper or reference type when a matched-but-null value
+     * must be represented.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2189,10 +2232,16 @@ public final class AsyncMongoCollectionExecutor {
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the delegated {@code query} operation fails while converting documents or executing the
-     * MongoDB command. This includes an {@link IllegalArgumentException} when {@code rowType} is neither a bean class nor a Map type.</p>
+     * MongoDB command. This includes an {@link IllegalArgumentException} when {@code rowType} is not a supported row type (such as
+     * {@code String}, {@code MutableInt} or {@code Pair}), and one when {@code rowType} is a single-value class and a returned document
+     * holds a field besides {@code _id}, or a value cannot be converted to it (see {@code rowType}).</p>
      *
      * @param filter the query filter to match documents (must not be null)
-     * @param rowType the Class object representing the row type
+     * @param rowType the Dataset row type: a bean class, a Map or {@link Document} class, or a single-value class (see
+     *        {@linkplain AsyncMongoCollectionExecutor##single-value-rows Single-Value Dataset Row Types}). Without a projection a stored
+     *        document holds its {@code _id} besides its other fields, so here a single-value class reads only documents that hold nothing
+     *        but {@code _id} (column {@code _id}); select one field ({@link #query(Collection, Bson, Class)}) or use a projection that
+     *        leaves one field ({@link #query(Bson, Bson, Bson, Class)})
      * @return a ContinuableFuture that completes with a typed Dataset containing the query results; when no document matches it
      *         is empty and has no columns (use {@link #query(Collection, Bson, Class)} to keep named columns)
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
@@ -2224,12 +2273,18 @@ public final class AsyncMongoCollectionExecutor {
      *
      * <p>The returned future completes exceptionally if the delegated {@code query} operation fails while converting documents or executing the
      * MongoDB command. This includes an {@link IllegalArgumentException} when {@code offset} or {@code count} is negative, and an {@link
-     * IllegalArgumentException} when {@code rowType} is neither a bean class nor a Map type.</p>
+     * IllegalArgumentException} when {@code rowType} is not a supported row type (such as {@code String}, {@code MutableInt} or
+     * {@code Pair}), and one when {@code rowType} is a single-value class and a returned document holds a field besides {@code _id}, or
+     * a value cannot be converted to it (see {@code rowType}).</p>
      *
      * @param filter the query filter to match documents (must not be null)
      * @param offset the number of documents to skip
      * @param count the maximum number of documents to return
-     * @param rowType the Class object representing the row type
+     * @param rowType the Dataset row type: a bean class, a Map or {@link Document} class, or a single-value class (see
+     *        {@linkplain AsyncMongoCollectionExecutor##single-value-rows Single-Value Dataset Row Types}). Without a projection a stored
+     *        document holds its {@code _id} besides its other fields, so here a single-value class reads only documents that hold nothing
+     *        but {@code _id} (column {@code _id}); select one field ({@link #query(Collection, Bson, int, int, Class)}) or use a projection
+     *        that leaves one field ({@link #query(Bson, Bson, Bson, int, int, Class)})
      * @return a ContinuableFuture that completes with a typed Dataset containing the paginated results; when no document matches
      *         it is empty and has no columns (use {@link #query(Collection, Bson, int, int, Class)} to keep named columns)
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
@@ -2261,14 +2316,19 @@ public final class AsyncMongoCollectionExecutor {
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the delegated {@code query} operation fails while converting documents or executing the
-     * MongoDB command. This includes an {@link IllegalArgumentException} when {@code rowType} is neither a bean class nor a Map type, and a
-     * {@link ClassCastException} when a dotted field name traverses a non-null value that is not a Document.</p>
+     * MongoDB command. This includes an {@link IllegalArgumentException} when {@code rowType} is not a supported row type (such as
+     * {@code String}, {@code MutableInt} or {@code Pair}) or a single-value class cannot read the selected fields (see {@code rowType}),
+     * and a {@link ClassCastException} when a dotted field name traverses a non-null value that is not a Document.</p>
      *
      * @param selectPropNames the collection of BSON field names to include in the projection (null or empty for all fields); each name
      *        is a Dataset column, so a null or duplicated name fails the returned future with an {@link IllegalArgumentException}, even
      *        when no document matches
      * @param filter the query filter to match documents (must not be null)
-     * @param rowType the Class object representing the row type
+     * @param rowType the Dataset row type: a bean class, a Map or {@link Document} class, or a single-value class (see
+     *        {@linkplain AsyncMongoCollectionExecutor##single-value-rows Single-Value Dataset Row Types}), which needs exactly one selected
+     *        field: the Dataset then has that one column, each cell the field's value converted to {@code rowType} ({@code null} when it
+     *        is missing); with null or empty {@code selectPropNames} it is read as by {@link #query(Bson, Class)}. Two or more selected
+     *        fields fail the returned future with an {@link IllegalArgumentException} once a document is returned
      * @return a ContinuableFuture that completes with a typed Dataset containing projected results
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
@@ -2300,8 +2360,9 @@ public final class AsyncMongoCollectionExecutor {
      *
      * <p>The returned future completes exceptionally if the delegated {@code query} operation fails while converting documents or executing the
      * MongoDB command. This includes an {@link IllegalArgumentException} when {@code offset} or {@code count} is negative, an {@link
-     * IllegalArgumentException} when {@code rowType} is neither a bean class nor a Map type, and a {@link ClassCastException} when a dotted
-     * field name traverses a non-null value that is not a Document.</p>
+     * IllegalArgumentException} when {@code rowType} is not a supported row type (such as {@code String}, {@code MutableInt} or
+     * {@code Pair}) or a single-value class cannot read the selected fields (see {@code rowType}), and a {@link ClassCastException} when
+     * a dotted field name traverses a non-null value that is not a Document.</p>
      *
      * @param selectPropNames the collection of BSON field names to include in the projection (null or empty for all fields); each name
      *        is a Dataset column, so a null or duplicated name fails the returned future with an {@link IllegalArgumentException}, even
@@ -2309,7 +2370,11 @@ public final class AsyncMongoCollectionExecutor {
      * @param filter the query filter to match documents (must not be null)
      * @param offset the number of documents to skip
      * @param count the maximum number of documents to return
-     * @param rowType the Class object representing the row type
+     * @param rowType the Dataset row type: a bean class, a Map or {@link Document} class, or a single-value class (see
+     *        {@linkplain AsyncMongoCollectionExecutor##single-value-rows Single-Value Dataset Row Types}), which needs exactly one selected
+     *        field: the Dataset then has that one column, each cell the field's value converted to {@code rowType} ({@code null} when it
+     *        is missing); with null or empty {@code selectPropNames} it is read as by {@link #query(Bson, Class)}. Two or more selected
+     *        fields fail the returned future with an {@link IllegalArgumentException} once a document is returned
      * @return a ContinuableFuture that completes with a typed Dataset containing paginated projected results
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
@@ -2340,15 +2405,20 @@ public final class AsyncMongoCollectionExecutor {
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the delegated {@code query} operation fails while converting documents or executing the
-     * MongoDB command. This includes an {@link IllegalArgumentException} when {@code rowType} is neither a bean class nor a Map type, and a
-     * {@link ClassCastException} when a dotted field name traverses a non-null value that is not a Document.</p>
+     * MongoDB command. This includes an {@link IllegalArgumentException} when {@code rowType} is not a supported row type (such as
+     * {@code String}, {@code MutableInt} or {@code Pair}) or a single-value class cannot read the selected fields (see {@code rowType}),
+     * and a {@link ClassCastException} when a dotted field name traverses a non-null value that is not a Document.</p>
      *
      * @param selectPropNames the collection of BSON field names to include in the projection (null or empty for all fields); each name
      *        is a Dataset column, so a null or duplicated name fails the returned future with an {@link IllegalArgumentException}, even
      *        when no document matches
      * @param filter the query filter to match documents (must not be null)
      * @param sort the sort specification (null for natural order)
-     * @param rowType the Class object representing the row type
+     * @param rowType the Dataset row type: a bean class, a Map or {@link Document} class, or a single-value class (see
+     *        {@linkplain AsyncMongoCollectionExecutor##single-value-rows Single-Value Dataset Row Types}), which needs exactly one selected
+     *        field: the Dataset then has that one column, each cell the field's value converted to {@code rowType} ({@code null} when it
+     *        is missing); with null or empty {@code selectPropNames} it is read as by {@link #query(Bson, Class)}. Two or more selected
+     *        fields fail the returned future with an {@link IllegalArgumentException} once a document is returned
      * @return a ContinuableFuture that completes with a typed Dataset containing sorted projected results
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
@@ -2382,8 +2452,9 @@ public final class AsyncMongoCollectionExecutor {
      *
      * <p>The returned future completes exceptionally if the delegated {@code query} operation fails while converting documents or executing the
      * MongoDB command. This includes an {@link IllegalArgumentException} when {@code offset} or {@code count} is negative, an {@link
-     * IllegalArgumentException} when {@code rowType} is neither a bean class nor a Map type, and a {@link ClassCastException} when a dotted
-     * field name traverses a non-null value that is not a Document.</p>
+     * IllegalArgumentException} when {@code rowType} is not a supported row type (such as {@code String}, {@code MutableInt} or
+     * {@code Pair}) or a single-value class cannot read the selected fields (see {@code rowType}), and a {@link ClassCastException} when
+     * a dotted field name traverses a non-null value that is not a Document.</p>
      *
      * @param selectPropNames the collection of BSON field names to include in the projection (null or empty for all fields); each name
      *        is a Dataset column, so a null or duplicated name fails the returned future with an {@link IllegalArgumentException}, even
@@ -2392,7 +2463,11 @@ public final class AsyncMongoCollectionExecutor {
      * @param sort the sort specification (null for natural order)
      * @param offset the number of documents to skip
      * @param count the maximum number of documents to return
-     * @param rowType the Class object representing the row type
+     * @param rowType the Dataset row type: a bean class, a Map or {@link Document} class, or a single-value class (see
+     *        {@linkplain AsyncMongoCollectionExecutor##single-value-rows Single-Value Dataset Row Types}), which needs exactly one selected
+     *        field: the Dataset then has that one column, each cell the field's value converted to {@code rowType} ({@code null} when it
+     *        is missing); with null or empty {@code selectPropNames} it is read as by {@link #query(Bson, Class)}. Two or more selected
+     *        fields fail the returned future with an {@link IllegalArgumentException} once a document is returned
      * @return a ContinuableFuture that completes with a typed Dataset containing the complete query results
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
@@ -2425,12 +2500,18 @@ public final class AsyncMongoCollectionExecutor {
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the delegated {@code query} operation fails while converting documents or executing the
-     * MongoDB command. This includes an {@link IllegalArgumentException} when {@code rowType} is neither a bean class nor a Map type.</p>
+     * MongoDB command. This includes an {@link IllegalArgumentException} when {@code rowType} is not a supported row type (such as
+     * {@code String}, {@code MutableInt} or {@code Pair}), and one when {@code rowType} is a single-value class and a returned document
+     * holds two or more fields besides {@code _id} or a field other than the one column's, or documents are returned and none of them
+     * holds a field, or a value cannot be converted to it (see {@code rowType}).</p>
      *
      * @param projection the BSON projection specification (null for all fields)
      * @param filter the query filter to match documents (must not be null)
      * @param sort the sort specification (null for natural order)
-     * @param rowType the Class object representing the row type
+     * @param rowType the Dataset row type: a bean class, a Map or {@link Document} class, or a single-value class (see
+     *        {@linkplain AsyncMongoCollectionExecutor##single-value-rows Single-Value Dataset Row Types}), which needs a projection that
+     *        leaves one field, so it must exclude {@code _id} unless {@code _id} is that field (for example
+     *        {@code Projections.fields(Projections.include("v"), Projections.excludeId())} gives the column {@code v})
      * @return a ContinuableFuture that completes with a typed Dataset containing projected and sorted results; when no document
      *         matches it is empty and has no columns, since the field names inside a {@code Bson} projection are not known (use
      *         {@link #query(Collection, Bson, Bson, Class)} to keep the selected columns)
@@ -2465,14 +2546,20 @@ public final class AsyncMongoCollectionExecutor {
      *
      * <p>The returned future completes exceptionally if the delegated {@code query} operation fails while converting documents or executing the
      * MongoDB command. This includes an {@link IllegalArgumentException} when {@code offset} or {@code count} is negative, and an {@link
-     * IllegalArgumentException} when {@code rowType} is neither a bean class nor a Map type.</p>
+     * IllegalArgumentException} when {@code rowType} is not a supported row type (such as {@code String}, {@code MutableInt} or
+     * {@code Pair}), and one when {@code rowType} is a single-value class and a returned document holds two or more fields besides
+     * {@code _id} or a field other than the one column's, or documents are returned and none of them holds a field, or a value cannot
+     * be converted to it (see {@code rowType}).</p>
      *
      * @param projection the BSON projection specification (null for all fields)
      * @param filter the query filter to match documents (must not be null)
      * @param sort the sort specification (null for natural order)
      * @param offset the number of documents to skip
      * @param count the maximum number of documents to return
-     * @param rowType the Class object representing the row type
+     * @param rowType the Dataset row type: a bean class, a Map or {@link Document} class, or a single-value class (see
+     *        {@linkplain AsyncMongoCollectionExecutor##single-value-rows Single-Value Dataset Row Types}), which needs a projection that
+     *        leaves one field, so it must exclude {@code _id} unless {@code _id} is that field (for example
+     *        {@code Projections.fields(Projections.include("v"), Projections.excludeId())} gives the column {@code v})
      * @return a ContinuableFuture that completes with a typed Dataset containing the complete query results; when no document
      *         matches it is empty and has no columns, since the field names inside a {@code Bson} projection are not known (use
      *         {@link #query(Collection, Bson, Bson, int, int, Class)} to keep the selected columns)
@@ -2489,6 +2576,80 @@ public final class AsyncMongoCollectionExecutor {
         N.checkArgNotNull(rowType, cs.rowType);
 
         return asyncExecutor.execute(() -> collectionExecutor.query(projection, filter, sort, offset, count, rowType));
+    }
+
+    /**
+     * Asynchronously creates a stream of all documents in the collection.
+     *
+     * <p>Returns a Stream for lazy evaluation and processing of every document in the collection.
+     * The stream should be properly closed after use to release resources.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * async.stream()
+     *      .thenRunAsync(stream -> stream.filter(doc -> doc.getInteger("age", 0) > 18)
+     *                               .forEach(doc -> processAdultDocument(doc)));
+     * }</pre>
+     *
+     * <p>The returned future completes exceptionally if the delegated {@code stream} operation fails while converting documents or executing the
+     * MongoDB command. Failures while consuming the returned stream are raised during consumption.</p>
+     *
+     * <p>If cancellation of the returned future succeeds, any stream created by this operation is closed,
+     * including a stream created after cancellation. Cancellation after successful completion returns
+     * {@code false} and does not close the delivered stream; the caller must close it after use.</p>
+     *
+     * @return a ContinuableFuture that completes with a Stream of Document objects representing all documents in the collection
+     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
+     *         has been shut down before task submission
+     * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
+     *         shut down
+     * @see #stream(Class)
+     * @see #stream(Bson)
+     * @see Stream
+     * @see Document
+     */
+    public ContinuableFuture<Stream<Document>> stream() throws IllegalStateException, RejectedExecutionException {
+        return executeStream(() -> collectionExecutor.stream());
+    }
+
+    /**
+     * Asynchronously creates a typed stream of all documents in the collection.
+     *
+     * <p>Returns a Stream of every document in the collection, each mapped to the specified type for type-safe
+     * stream processing operations.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * async.stream(User.class)
+     *      .thenRunAsync(stream -> stream.filter(User::isActive)
+     *                               .forEach(user -> sendNotification(user.getEmail())));
+     *
+     * async.stream((Class<User>) null); // throws IllegalArgumentException (rowType must not be null; no task submitted)
+     * }</pre>
+     *
+     * <p>The returned future completes exceptionally if the delegated {@code stream} operation fails while converting documents or executing the
+     * MongoDB command. Failures while consuming the returned stream are raised during consumption.</p>
+     *
+     * <p>If cancellation of the returned future succeeds, any stream created by this operation is closed,
+     * including a stream created after cancellation. Cancellation after successful completion returns
+     * {@code false} and does not close the delivered stream; the caller must close it after use.</p>
+     *
+     * @param <T> the type to map each document to
+     * @param rowType the Class object representing the row type
+     * @return a ContinuableFuture that completes with a typed Stream of all documents in the collection
+     * @throws IllegalArgumentException if {@code rowType} is null
+     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
+     *         has been shut down before task submission
+     * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
+     *         shut down
+     * @see #stream()
+     * @see #stream(Bson, Class)
+     * @see Stream
+     */
+    public <T> ContinuableFuture<Stream<T>> stream(final Class<T> rowType) throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(rowType, cs.rowType);
+
+        return executeStream(() -> collectionExecutor.stream(rowType));
     }
 
     /**
@@ -2514,7 +2675,8 @@ public final class AsyncMongoCollectionExecutor {
      * @param filter the query filter to match documents (must not be null)
      * @return a ContinuableFuture that completes with a Stream of Document objects
      * @throws IllegalArgumentException if {@code filter} is null
-     * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
+     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
+     *         has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
      *         shut down
      * @see Stream
@@ -2552,7 +2714,8 @@ public final class AsyncMongoCollectionExecutor {
      * @param rowType the Class object representing the row type
      * @return a ContinuableFuture that completes with a typed Stream
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
-     * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
+     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
+     *         has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
      *         shut down
      * @see Stream
@@ -2592,7 +2755,8 @@ public final class AsyncMongoCollectionExecutor {
      * @param rowType the Class object representing the row type
      * @return a ContinuableFuture that completes with a paginated typed Stream
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
-     * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
+     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
+     *         has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
      *         shut down
      * @see Stream
@@ -2609,7 +2773,8 @@ public final class AsyncMongoCollectionExecutor {
      * Asynchronously creates a stream with field projection.
      *
      * <p>Returns a Stream containing only the specified fields from matching documents,
-     * reducing memory usage and network overhead.</p>
+     * reducing memory usage and network overhead. See {@link #stream(Collection, Bson, Bson, Class)}
+     * for single-field scalar projection behavior.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2632,10 +2797,12 @@ public final class AsyncMongoCollectionExecutor {
      * @param rowType the Class object representing the row type
      * @return a ContinuableFuture that completes with a projected typed Stream
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
-     * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
+     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
+     *         has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
      *         shut down
      * @see Stream
+     * @see #stream(Collection, Bson, Bson, Class)
      */
     public <T> ContinuableFuture<Stream<T>> stream(final Collection<String> selectPropNames, final Bson filter, final Class<T> rowType)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
@@ -2649,7 +2816,8 @@ public final class AsyncMongoCollectionExecutor {
      * Asynchronously creates a stream with field projection and pagination.
      *
      * <p>Combines field projection with pagination for efficient streaming
-     * of large result sets with reduced data transfer.</p>
+     * of large result sets with reduced data transfer. See {@link #stream(Collection, Bson, Bson, int, int, Class)}
+     * for single-field scalar projection behavior.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2676,10 +2844,12 @@ public final class AsyncMongoCollectionExecutor {
      * @param rowType the Class object representing the row type
      * @return a ContinuableFuture that completes with a paginated projected typed Stream
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
-     * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
+     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
+     *         has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
      *         shut down
      * @see Stream
+     * @see #stream(Collection, Bson, Bson, int, int, Class)
      */
     public <T> ContinuableFuture<Stream<T>> stream(final Collection<String> selectPropNames, final Bson filter, final int offset, final int count,
             final Class<T> rowType) throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
@@ -2695,7 +2865,8 @@ public final class AsyncMongoCollectionExecutor {
      * <p>Returns a sorted Stream containing only the specified fields from matching documents,
      * ideal for ordered data processing.</p>
      *
-     * <p>When exactly one field is selected into a single-value {@code rowType}, that field's value is extracted
+     * <p>When exactly one field is selected (a repeated name, as in {@code ["a", "a"]}, counts as one field) into a
+     * single-value {@code rowType}, that field's value is extracted
      * directly (a dotted path such as {@code address.city} resolves the nested value), and a document that lacks
      * the field yields a {@code null} element instead of its converted {@code _id}. Result types that can directly
      * hold a {@link Document} (such as {@code Object} or {@link Bson}) receive the raw projected documents.</p>
@@ -2723,7 +2894,8 @@ public final class AsyncMongoCollectionExecutor {
      * @param rowType the Class object representing the row type
      * @return a ContinuableFuture that completes with a sorted projected typed Stream
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
-     * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
+     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
+     *         has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
      *         shut down
      * @see Stream
@@ -2743,7 +2915,8 @@ public final class AsyncMongoCollectionExecutor {
      * <p>Complete stream method combining field projection, sorting, and pagination
      * for comprehensive control over streamed data.</p>
      *
-     * <p>When exactly one field is selected into a single-value {@code rowType}, that field's value is extracted
+     * <p>When exactly one field is selected (a repeated name, as in {@code ["a", "a"]}, counts as one field) into a
+     * single-value {@code rowType}, that field's value is extracted
      * directly (a dotted path such as {@code address.city} resolves the nested value), and a document that lacks
      * the field yields a {@code null} element instead of its converted {@code _id}. Result types that can directly
      * hold a {@link Document} (such as {@code Object} or {@link Bson}) receive the raw projected documents.</p>
@@ -2774,7 +2947,8 @@ public final class AsyncMongoCollectionExecutor {
      * @param rowType the Class object representing the row type
      * @return a ContinuableFuture that completes with a fully configured typed Stream
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
-     * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
+     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
+     *         has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
      *         shut down
      * @see Stream
@@ -2821,7 +2995,8 @@ public final class AsyncMongoCollectionExecutor {
      * @param rowType the Class object representing the row type
      * @return a ContinuableFuture that completes with a projected and sorted typed Stream
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
-     * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
+     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
+     *         has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
      *         shut down
      * @see Stream
@@ -2875,7 +3050,8 @@ public final class AsyncMongoCollectionExecutor {
      * @param rowType the Class object representing the row type
      * @return a ContinuableFuture that completes with a fully configured typed Stream
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
-     * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
+     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
+     *         has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
      *         shut down
      * @see Stream
@@ -4239,7 +4415,11 @@ public final class AsyncMongoCollectionExecutor {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * async.findOneAndUpdate(Filters.eq("userId", "123"), Updates.set("lastSeen", new Date()), User.class)
-     *      .thenRunAsync(user -> System.out.println("Updated user: " + user.getName()));
+     *      .thenRunAsync(user -> {
+     *          if (user != null) {
+     *              System.out.println("Previous user: " + user.getName());
+     *          }
+     *      });
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the delegated {@code findOneAndUpdate} operation fails while converting documents or
@@ -4368,7 +4548,7 @@ public final class AsyncMongoCollectionExecutor {
      * <pre>{@code
      * List<Bson> updates = Arrays.asList(Updates.set("status", "active"), Updates.set("modified", new Date()));
      * async.findOneAndUpdate(Filters.eq("_id", id), updates)
-     *      .thenRunAsync(doc -> System.out.println("Updated document: " + doc));
+     *      .thenRunAsync(doc -> System.out.println("Previous document: " + doc));
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the delegated {@code findOneAndUpdate} operation fails while converting documents or
@@ -4405,7 +4585,11 @@ public final class AsyncMongoCollectionExecutor {
      * <pre>{@code
      * List<Bson> updates = Arrays.asList(Updates.set("verified", true), Updates.set("verifiedAt", new Date()));
      * async.findOneAndUpdate(filter, updates, User.class)
-     *      .thenRunAsync(user -> System.out.println("Verified user: " + user.getName()));
+     *      .thenRunAsync(user -> {
+     *          if (user != null) {
+     *              System.out.println("Previous user: " + user.getName());
+     *          }
+     *      });
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the delegated {@code findOneAndUpdate} operation fails while converting documents or
@@ -4484,7 +4668,7 @@ public final class AsyncMongoCollectionExecutor {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * FindOneAndUpdateOptions options = new FindOneAndUpdateOptions().upsert(true);
+     * FindOneAndUpdateOptions options = new FindOneAndUpdateOptions().upsert(true).returnDocument(ReturnDocument.AFTER);
      * async.findOneAndUpdate(filter, updatesList, options, User.class)
      *      .thenRunAsync(user -> processUpdatedUser(user));
      * }</pre>
@@ -4561,7 +4745,11 @@ public final class AsyncMongoCollectionExecutor {
      * <pre>{@code
      * User replacement = new User("Updated Name", "new@email.com");
      * async.findOneAndReplace(Filters.eq("_id", id), replacement, User.class)
-     *      .thenRunAsync(oldUser -> System.out.println("Previous: " + oldUser.getName()));
+     *      .thenRunAsync(oldUser -> {
+     *          if (oldUser != null) {
+     *              System.out.println("Previous: " + oldUser.getName());
+     *          }
+     *      });
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the delegated {@code findOneAndReplace} operation fails while converting documents or
@@ -4836,7 +5024,8 @@ public final class AsyncMongoCollectionExecutor {
      * @param rowType the class to deserialize the distinct values into
      * @return a ContinuableFuture that completes with a Stream of distinct values
      * @throws IllegalArgumentException if {@code fieldName} is null or empty, or if {@code rowType} is null
-     * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
+     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
+     *         has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
      *         shut down
      * @see #distinct(String, Bson, Class)
@@ -4877,7 +5066,8 @@ public final class AsyncMongoCollectionExecutor {
      * @param rowType the class to deserialize the distinct values into
      * @return a ContinuableFuture that completes with a Stream of distinct values
      * @throws IllegalArgumentException if {@code fieldName} is null or empty, or if {@code filter} is null, or if {@code rowType} is null
-     * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
+     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
+     *         has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
      *         shut down
      * @see #distinct(String, Class)
@@ -4920,7 +5110,8 @@ public final class AsyncMongoCollectionExecutor {
      * @param pipeline the aggregation pipeline to execute
      * @return a ContinuableFuture that completes with a Stream of result Documents
      * @throws IllegalArgumentException if {@code pipeline} is null
-     * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
+     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
+     *         has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
      *         shut down
      * @see #aggregate(List, Class)
@@ -4965,7 +5156,8 @@ public final class AsyncMongoCollectionExecutor {
      * @param rowType the class to deserialize the result documents into
      * @return a ContinuableFuture that completes with a Stream of result objects
      * @throws IllegalArgumentException if {@code pipeline} is null, or if {@code rowType} is null
-     * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
+     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
+     *         has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
      *         shut down
      * @see #aggregate(List)
@@ -5000,11 +5192,12 @@ public final class AsyncMongoCollectionExecutor {
      * including a stream created after cancellation. Cancellation after successful completion returns
      * {@code false} and does not close the delivered stream; the caller must close it after use.</p>
      *
-     * @param fieldName the field name to group by. A path with an empty segment (such as {@code "a..b"}) is rejected
+     * @param fieldName the field name to group by. A path with an empty or {@code '$'}-prefixed segment (such as {@code "a..b"} or {@code "$status"}) is rejected
      *        by the delegated {@code groupBy} operation and completes the returned future exceptionally
      * @return a ContinuableFuture that completes with a Stream of grouped Documents
      * @throws IllegalArgumentException if {@code fieldName} is null or empty
-     * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
+     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
+     *         has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
      *         shut down
      * @see #groupBy(Collection)
@@ -5016,6 +5209,63 @@ public final class AsyncMongoCollectionExecutor {
         N.checkArgNotEmpty(fieldName, cs.fieldName);
 
         return executeStream(() -> collectionExecutor.groupBy(fieldName));
+    }
+
+    /**
+     * Asynchronously groups documents by a single field, converting each group to the specified type.
+     *
+     * <p>This method performs a non-blocking group operation on documents by the specified field and converts
+     * the results as {@link MongoCollectionExecutor#groupBy(String, Class)} does.
+     * {@link Document} results are the raw {@code {_id: <key>}} group documents; other Map, bean, and
+     * {@code Object} results receive {@code {<fieldName>: <key>}} rows (a dotted {@code fieldName} such as
+     * {@code "a.b"} yields the nested row {@code {a: {b: <key>}}}); a single-value {@code rowType}
+     * (such as {@code String.class}) emits each group key converted to that type.
+     * This is a beta API and may change in future versions.</p>
+     *
+     * <p>The group of documents that lack the field has key {@code null}: it is emitted as a {@code null} element for a
+     * plain wrapper or reference {@code rowType} (such as {@code Integer.class} or {@code String.class}); it is omitted
+     * for a {@code rowType} whose default value is not {@code null} &mdash; a primitive such as {@code int.class}, or a
+     * holder such as {@code Optional.class}, {@code OptionalInt.class} or {@code Nullable.class} &mdash; rather than
+     * converted to that default; it is included as a {@code {<fieldName>: null}} row for Map, bean, and {@code Object}
+     * results (nested, such as {@code {a: {b: null}}}, for a dotted {@code fieldName}); and an object-array or
+     * {@code Collection} {@code rowType} receives a one-element row holding the row's one top-level value: {@code [null]}
+     * for a plain {@code fieldName}, the nested document {@code [{b: null}]} for a dotted {@code fieldName} such as
+     * {@code "a.b"}.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * async.groupBy("address.city", String.class)
+     *      .thenRunAsync(stream -> stream.forEach(city -> System.out.println(city)));   // each distinct city, e.g. "Paris", "Rome"
+     * }</pre>
+     *
+     * <p>The returned future completes exceptionally if the delegated {@code groupBy} operation fails while converting documents or executing
+     * the MongoDB command. Failures while consuming the returned stream are raised during consumption.</p>
+     *
+     * <p>If cancellation of the returned future succeeds, any stream created by this operation is closed,
+     * including a stream created after cancellation. Cancellation after successful completion returns
+     * {@code false} and does not close the delivered stream; the caller must close it after use.</p>
+     *
+     * @param <T> the target type for results
+     * @param fieldName the field name to group by. A path with an empty or {@code '$'}-prefixed segment (such as {@code "a..b"} or {@code "$status"}) is rejected
+     *        by the delegated {@code groupBy} operation and completes the returned future exceptionally
+     * @param rowType the class to convert results to
+     * @return a ContinuableFuture that completes with a Stream of typed grouped results
+     * @throws IllegalArgumentException if {@code fieldName} is null or empty, or if {@code rowType} is null
+     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
+     *         has been shut down before task submission
+     * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
+     *         shut down
+     * @see #groupBy(String)
+     * @see #groupBy(Collection, Class)
+     * @see #aggregate(List, Class)
+     */
+    @Beta
+    public <T> ContinuableFuture<Stream<T>> groupBy(final String fieldName, final Class<T> rowType)
+            throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotEmpty(fieldName, cs.fieldName);
+        N.checkArgNotNull(rowType, cs.rowType);
+
+        return executeStream(() -> collectionExecutor.groupBy(fieldName, rowType));
     }
 
     /**
@@ -5046,11 +5296,12 @@ public final class AsyncMongoCollectionExecutor {
      * {@code false} and does not close the delivered stream; the caller must close it after use.</p>
      *
      * @param fieldNames the collection of field names to group by.
-     *        Dotted paths produce nested key fields; paths must have nonempty segments, and no path may be an ancestor of another.
+     *        Dotted paths produce nested key fields; paths must have nonempty segments that do not start with {@code '$'}, and no path may be an ancestor of another.
      *        Invalid or overlapping member paths complete the returned future exceptionally.
      * @return a ContinuableFuture that completes with a Stream of grouped Documents
      * @throws IllegalArgumentException if {@code fieldNames} is null or empty
-     * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
+     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
+     *         has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
      *         shut down
      * @see #groupBy(String)
@@ -5062,6 +5313,65 @@ public final class AsyncMongoCollectionExecutor {
         N.checkArgNotEmpty(fieldNames, cs.fieldNames);
 
         return executeStream(() -> collectionExecutor.groupBy(fieldNames));
+    }
+
+    /**
+     * Asynchronously groups documents by multiple fields, converting each group to the specified type.
+     *
+     * <p>This method performs a non-blocking composite group operation and converts the results as
+     * {@link MongoCollectionExecutor#groupBy(Collection, Class)} does.
+     * This is a beta API and may change in future versions.</p>
+     *
+     * <p>Documents that lack one of the group fields and documents holding {@code null} in it form one group. In the
+     * result that field is present with the value {@code null} &mdash; inside {@code _id} for {@link Document} rows, as a
+     * top-level field or property for Map, bean and {@code Object} rows &mdash; and a dotted path such as {@code "a.b"}
+     * appears as the nested document {@code {a: {b: <value>}}}.</p>
+     *
+     * <p>If {@code fieldNames} contains only one distinct field and {@code rowType} is a single-value type,
+     * each group key is converted to that type; the null-key group is then omitted for a single-value type whose default
+     * value is not {@code null} (a primitive class token such as {@code int.class}, or {@code Optional.class},
+     * {@code OptionalInt.class}, {@code Nullable.class} and similar holders) and emitted as {@code null} for a plain
+     * wrapper or reference single-value type; an array key that merely contains {@code null} (such as {@code [1, null]}) is
+     * an ordinary group and is never omitted. With two or more distinct fields each row carries one value per field, so a
+     * single-value {@code rowType} cannot hold it: consuming the stream then fails with {@link IllegalArgumentException}.
+     * Exception: dotted fields under one top-level field (such as {@code "a.b"} and {@code "a.c"}) arrive as the single
+     * nested document {@code {a: {b: ..., c: ...}}}, which is converted as a whole (to its JSON text for {@code String}).</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * async.groupBy(Arrays.asList("year", "month"), MonthlyGroup.class)
+     *      .thenRunAsync(stream -> stream.forEach(group -> processMonthly(group)));
+     * }</pre>
+     *
+     * <p>The returned future completes exceptionally if the delegated {@code groupBy} operation fails while converting documents or executing
+     * the MongoDB command. Failures while consuming the returned stream are raised during consumption.</p>
+     *
+     * <p>If cancellation of the returned future succeeds, any stream created by this operation is closed,
+     * including a stream created after cancellation. Cancellation after successful completion returns
+     * {@code false} and does not close the delivered stream; the caller must close it after use.</p>
+     *
+     * @param <T> the target type for results
+     * @param fieldNames the collection of field names to group by.
+     *        Dotted paths produce nested key fields; paths must have nonempty segments that do not start with {@code '$'}, and no path may be an ancestor of another.
+     *        Invalid or overlapping member paths complete the returned future exceptionally.
+     * @param rowType the class to convert results to
+     * @return a ContinuableFuture that completes with a Stream of typed grouped results
+     * @throws IllegalArgumentException if {@code fieldNames} is null or empty, or if {@code rowType} is null
+     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
+     *         has been shut down before task submission
+     * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
+     *         shut down
+     * @see #groupBy(Collection)
+     * @see #groupBy(String, Class)
+     * @see #aggregate(List, Class)
+     */
+    @Beta
+    public <T> ContinuableFuture<Stream<T>> groupBy(final Collection<String> fieldNames, final Class<T> rowType)
+            throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotEmpty(fieldNames, cs.fieldNames);
+        N.checkArgNotNull(rowType, cs.rowType);
+
+        return executeStream(() -> collectionExecutor.groupBy(fieldNames, rowType));
     }
 
     /**
@@ -5097,11 +5407,12 @@ public final class AsyncMongoCollectionExecutor {
      * including a stream created after cancellation. Cancellation after successful completion returns
      * {@code false} and does not close the delivered stream; the caller must close it after use.</p>
      *
-     * @param fieldName the field name to group by and count. A path with an empty segment (such as {@code "a..b"}) is rejected
+     * @param fieldName the field name to group by and count. A path with an empty or {@code '$'}-prefixed segment (such as {@code "a..b"} or {@code "$status"}) is rejected
      *        by the delegated {@code groupByAndCount} operation and completes the returned future exceptionally
      * @return a ContinuableFuture that completes with a Stream of Documents containing group keys and counts
      * @throws IllegalArgumentException if {@code fieldName} is null or empty
-     * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
+     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
+     *         has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
      *         shut down
      * @see #groupByAndCount(Collection)
@@ -5114,6 +5425,57 @@ public final class AsyncMongoCollectionExecutor {
         N.checkArgNotEmpty(fieldName, cs.fieldName);
 
         return executeStream(() -> collectionExecutor.groupByAndCount(fieldName));
+    }
+
+    /**
+     * Asynchronously groups documents by a single field, counts frequency in each group and converts each group to the
+     * specified type.
+     *
+     * <p>This method performs a non-blocking group-and-count operation and converts the results as
+     * {@link MongoCollectionExecutor#groupByAndCount(String, Class)} does.
+     * {@link Document} results are the raw {@code {_id: <key>, count: <n>}} group documents; other Map, bean,
+     * and {@code Object} results receive {@code {<fieldName>: <key>, count: <n>}} rows. Because each row carries
+     * two values, a single-value {@code rowType} (such as {@code String.class}) cannot hold it: consuming the
+     * stream then fails with {@link IllegalArgumentException}.</p>
+     *
+     * <p>This is a beta API and may change in future versions.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * async.groupByAndCount("category", CategoryCount.class)
+     *      .thenRunAsync(stream -> stream.forEach(count -> processCount(count)));
+     * }</pre>
+     *
+     * <p>The returned future completes exceptionally if the delegated {@code groupByAndCount} operation fails while converting documents or
+     * executing the MongoDB command. This includes an {@link IllegalArgumentException} when {@code fieldName} is {@code "count"} or starts
+     * with {@code "count."} (it would collide with the count column) and {@code rowType} is not {@link Document}. Failures while consuming the
+     * returned stream are raised during consumption.</p>
+     *
+     * <p>If cancellation of the returned future succeeds, any stream created by this operation is closed,
+     * including a stream created after cancellation. Cancellation after successful completion returns
+     * {@code false} and does not close the delivered stream; the caller must close it after use.</p>
+     *
+     * @param <T> the target type for results
+     * @param fieldName the field name to group by and count. A path with an empty or {@code '$'}-prefixed segment (such as {@code "a..b"} or {@code "$status"}) is rejected
+     *        by the delegated {@code groupByAndCount} operation and completes the returned future exceptionally
+     * @param rowType the class to convert results to
+     * @return a ContinuableFuture that completes with a Stream of typed results containing group keys and counts
+     * @throws IllegalArgumentException if {@code fieldName} is null or empty, or if {@code rowType} is null
+     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
+     *         has been shut down before task submission
+     * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
+     *         shut down
+     * @see #groupByAndCount(String)
+     * @see #groupByAndCount(Collection, Class)
+     * @see #aggregate(List, Class)
+     */
+    @Beta
+    public <T> ContinuableFuture<Stream<T>> groupByAndCount(final String fieldName, final Class<T> rowType)
+            throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotEmpty(fieldName, cs.fieldName);
+        N.checkArgNotNull(rowType, cs.rowType);
+
+        return executeStream(() -> collectionExecutor.groupByAndCount(fieldName, rowType));
     }
 
     /**
@@ -5158,11 +5520,12 @@ public final class AsyncMongoCollectionExecutor {
      * {@code false} and does not close the delivered stream; the caller must close it after use.</p>
      *
      * @param fieldNames the collection of field names to group by and count.
-     *        Dotted paths produce nested key fields; paths must have nonempty segments, and no path may be an ancestor of another.
+     *        Dotted paths produce nested key fields; paths must have nonempty segments that do not start with {@code '$'}, and no path may be an ancestor of another.
      *        Invalid or overlapping member paths complete the returned future exceptionally.
      * @return a ContinuableFuture that completes with a Stream of Documents containing composite group keys and counts
      * @throws IllegalArgumentException if {@code fieldNames} is null or empty
-     * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
+     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
+     *         has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
      *         shut down
      * @see #groupByAndCount(String)
@@ -5175,6 +5538,63 @@ public final class AsyncMongoCollectionExecutor {
         N.checkArgNotEmpty(fieldNames, cs.fieldNames);
 
         return executeStream(() -> collectionExecutor.groupByAndCount(fieldNames));
+    }
+
+    /**
+     * Asynchronously groups documents by multiple fields, counts frequency in each group and converts each group to the
+     * specified type.
+     *
+     * <p>This method performs a non-blocking composite group-and-count operation and converts the results as
+     * {@link MongoCollectionExecutor#groupByAndCount(Collection, Class)} does.</p>
+     *
+     * <p>Documents that lack one of the group fields and documents holding {@code null} in it form one group. In the
+     * result that field is present with the value {@code null} &mdash; inside {@code _id} for {@link Document} rows, as a
+     * top-level field or property for Map, bean and {@code Object} rows &mdash; and a dotted path such as {@code "a.b"}
+     * appears as the nested document {@code {a: {b: <value>}}}.</p>
+     *
+     * <p>Because each non-{@link Document} row carries the count as well as the group fields, a single-value
+     * {@code rowType} (such as {@code Long.class}) cannot hold it: consuming the stream then fails with
+     * {@link IllegalArgumentException}.</p>
+     *
+     * <p>This is a beta API and may change in future versions.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * async.groupByAndCount(Arrays.asList("year", "quarter"), QuarterlyCount.class)
+     *      .thenRunAsync(stream -> stream.forEach(count -> processQuarterly(count)));
+     * }</pre>
+     *
+     * <p>The returned future completes exceptionally if the delegated {@code groupByAndCount} operation fails while converting documents or
+     * executing the MongoDB command. This includes an {@link IllegalArgumentException} when {@code fieldNames} contains {@code "count"} or a
+     * path starting with {@code "count."} (either would collide with the count column) and {@code rowType} is not {@link Document}. Failures
+     * while consuming the returned stream are raised during consumption.</p>
+     *
+     * <p>If cancellation of the returned future succeeds, any stream created by this operation is closed,
+     * including a stream created after cancellation. Cancellation after successful completion returns
+     * {@code false} and does not close the delivered stream; the caller must close it after use.</p>
+     *
+     * @param <T> the target type for results
+     * @param fieldNames the collection of field names to group by and count.
+     *        Dotted paths produce nested key fields; paths must have nonempty segments that do not start with {@code '$'}, and no path may be an ancestor of another.
+     *        Invalid or overlapping member paths complete the returned future exceptionally.
+     * @param rowType the class to convert results to
+     * @return a ContinuableFuture that completes with a Stream of typed results containing composite group keys and counts
+     * @throws IllegalArgumentException if {@code fieldNames} is null or empty, or if {@code rowType} is null
+     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
+     *         has been shut down before task submission
+     * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
+     *         shut down
+     * @see #groupByAndCount(Collection)
+     * @see #groupByAndCount(String, Class)
+     * @see #aggregate(List, Class)
+     */
+    @Beta
+    public <T> ContinuableFuture<Stream<T>> groupByAndCount(final Collection<String> fieldNames, final Class<T> rowType)
+            throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotEmpty(fieldNames, cs.fieldNames);
+        N.checkArgNotNull(rowType, cs.rowType);
+
+        return executeStream(() -> collectionExecutor.groupByAndCount(fieldNames, rowType));
     }
 
     /**
@@ -5203,7 +5623,8 @@ public final class AsyncMongoCollectionExecutor {
      * @param reduceFunction the JavaScript reduce function
      * @return a ContinuableFuture that completes with a Stream of result Documents
      * @throws IllegalArgumentException if {@code mapFunction} is null or empty, or if {@code reduceFunction} is null or empty
-     * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
+     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
+     *         has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
      *         shut down
      * @deprecated Use {@link #aggregate(List)} with aggregation pipeline instead.
@@ -5245,7 +5666,8 @@ public final class AsyncMongoCollectionExecutor {
      * @return a ContinuableFuture that completes with a Stream of result objects
      * @throws IllegalArgumentException if {@code mapFunction} is null or empty, or if {@code reduceFunction} is null or empty, or if {@code
      *         rowType} is null
-     * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
+     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
+     *         has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
      *         shut down
      * @deprecated Use {@link #aggregate(List, Class)} with aggregation pipeline instead.
@@ -5317,13 +5739,15 @@ public final class AsyncMongoCollectionExecutor {
          * (FutureTask interrupts the runner before cancel returns), and the MongoDB sync driver's cursor close on an
          * interrupted thread returns normally without sending {@code killCursors}, leaving the server-side cursor open
          * until it times out.</p>
+         *
+         * @param stream the stream to close; must not be null
          */
         private static void closeQuietly(final Stream<?> stream) {
             final boolean interrupted = Thread.interrupted();
 
             try {
                 stream.close();
-            } catch (final RuntimeException e) {
+            } catch (final Exception e) {
                 // No consumer for a cleanup failure after a successful cancellation.
             } finally {
                 if (interrupted) {
@@ -5365,12 +5789,29 @@ public final class AsyncMongoCollectionExecutor {
 
         @Override
         public Stream<T> get() throws InterruptedException, ExecutionException {
-            return delegate.get();
+            final Stream<T> result = delegate.get();
+
+            // WHY: the stream is the caller's once get has handed it out; this future only holds it so that a cancellation
+            // racing its publication can close it. A completed delegate can no longer be cancelled, so this future must never
+            // close the stream from now on; dropping the reference makes that explicit. (It frees no memory: the delegate
+            // still holds the stream as its result for as long as the future is reachable.)
+            synchronized (this) {
+                stream = null;
+            }
+
+            return result;
         }
 
         @Override
         public Stream<T> get(final long timeout, final TimeUnit unit) throws InterruptedException, ExecutionException, TimeoutException {
-            return delegate.get(timeout, unit);
+            final Stream<T> result = delegate.get(timeout, unit);
+
+            // the stream is the caller's now: see get()
+            synchronized (this) {
+                stream = null;
+            }
+
+            return result;
         }
     }
 }

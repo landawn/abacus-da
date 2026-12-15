@@ -1,6 +1,7 @@
 package com.landawn.abacus.da.gcp;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -159,11 +160,14 @@ abstract class BigQueryExecutorTestSupport extends MockitoTestBase {
     }
 
     protected void fixBqStubResult(final FieldList fields, final FieldValueList row) throws Exception {
-        when(mockTableResult.getSchema()).thenReturn(Schema.of(fields));
-        when(mockTableResult.getTotalRows()).thenReturn(1L);
-        when(mockTableResult.iterateAll()).thenReturn(Arrays.asList(row));
-        when(mockTableResult.getValues()).thenReturn(Arrays.asList(row));
-        when(mockBigQuery.query(any(QueryJobConfiguration.class))).thenReturn(mockTableResult);
+        // doReturn(...).when(mock), not when(mock.call()): the latter calls the mock, and mockBigQuery.query(null) is matched
+        // against every earlier any(QueryJobConfiguration.class) stub, none of which matches null, each match loading classes.
+        // Called once per check, that made a test that stubs thousands of rows (BigQueryMappingMatrixTest) quadratic: minutes.
+        doReturn(Schema.of(fields)).when(mockTableResult).getSchema();
+        doReturn(1L).when(mockTableResult).getTotalRows();
+        doReturn(Arrays.asList(row)).when(mockTableResult).iterateAll();
+        doReturn(Arrays.asList(row)).when(mockTableResult).getValues();
+        doReturn(mockTableResult).when(mockBigQuery).query(any(QueryJobConfiguration.class));
     }
 
     public static class FixBqLoc {

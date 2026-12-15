@@ -14,10 +14,10 @@
 
 package com.landawn.abacus.da.mongodb;
 
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Date;
 import java.util.List;
+import java.util.TimeZone;
 
 import org.bson.Document;
 import org.bson.codecs.configuration.CodecConfigurationException;
@@ -135,6 +135,34 @@ import com.mongodb.client.result.UpdateResult;
  *       {@code Integer.MAX_VALUE} is effectively "no limit".</li>
  * </ul>
  *
+ * <h2 id="single-value-rows">Single-Value Dataset Row Types</h2>
+ * <p>The Dataset {@code query} methods read the documents as {@link MongoCollectionExecutor}'s Dataset {@code query} with the mapped
+ * type as row type does. A mapped type may be a single-value class: one that passes the row-type check because
+ * {@code Beans.isBeanClass} accepts it for its getters (a setter is not needed: {@link org.bson.types.Binary},
+ * {@link org.bson.BsonString}, {@link org.bson.types.Code} and {@link java.nio.ByteBuffer} have none) but that is read as one
+ * value, not as a bean, such as a BSON value class ({@code Binary}, {@code BsonString}, ...), {@code Holder},
+ * {@code MutableBoolean}, {@code Triple}, {@link java.util.GregorianCalendar}, {@code ByteBuffer} or {@link java.util.TimeZone}
+ * ({@code String}, {@code MutableInt} and {@code Pair} are not accepted as Dataset row types). When documents are returned the
+ * Dataset has one column, each cell a document's value of the column's field converted to the mapped type, or {@code null} when
+ * the document lacks that field or holds {@code null} in it; when none is returned it is empty, and its columns are the selected
+ * names (none without selected names):</p>
+ * <ul>
+ *   <li>With one selected field name, the column is that field (a dotted name reads the nested value), and only that field is
+ *       read. Two or more selected names cannot be read into one value: any returned document is rejected.</li>
+ *   <li>Otherwise (a {@link Bson} projection, or none) the column is named after the field of the first returned document that
+ *       holds a field, and every returned document must hold that one field or none: a document that holds any other field
+ *       (a second field, or an {@code _id} besides the column's field) is rejected, and so are the documents
+ *       when none of them holds a field. A stored document always holds its {@code _id}, so without a projection
+ *       ({@link #query(Bson)}, {@link #query(Bson, int, int)}) the query succeeds only when every document holds nothing but {@code _id}
+ *       (the column {@code _id}): select one field, or use a projection that leaves exactly one field, so that it excludes
+ *       {@code _id} unless {@code _id} is that field, such as
+ *       {@code Projections.fields(Projections.include("v"), Projections.excludeId())} (the column {@code v}).</li>
+ * </ul>
+ * <p>A rejected document, and a value that cannot be converted to the mapped type, fail the query with
+ * {@link IllegalArgumentException} once the documents are fetched, except that a number outside the range of a numeric BSON
+ * value class (such as {@code 1L << 40} or {@code 1e20} read as a {@code BsonInt32}, or {@code 1e30} as a {@code BsonInt64})
+ * fails with {@link ArithmeticException}.</p>
+ *
  * <h2>Bulk-Write Atomicity</h2>
  * <ul>
  *   <li>{@link #bulkWrite(List)} and {@link #bulkWrite(List, BulkWriteOptions)} send all
@@ -202,6 +230,8 @@ public final class MongoCollectionMapper<T> {
 
     private final Class<T> rowType;
 
+    private final boolean singleValueRowType;
+
     /**
      * Package-private constructor used by {@link MongoDB#collectionMapper(Class)} and friends.
      *
@@ -210,10 +240,12 @@ public final class MongoCollectionMapper<T> {
      *
      * @param collectionExecutor the underlying executor that performs the raw MongoDB operations
      * @param resultClass the entity {@link Class} used for object-document mapping
+     * @throws IllegalArgumentException if {@code collectionExecutor} or {@code resultClass} is {@code null}
      */
     MongoCollectionMapper(final MongoCollectionExecutor collectionExecutor, final Class<T> resultClass) {
-        this.collectionExecutor = collectionExecutor;
-        rowType = resultClass;
+        this.collectionExecutor = N.checkArgNotNull(collectionExecutor, cs.collectionExecutor);
+        this.rowType = N.checkArgNotNull(resultClass, cs.resultClass);
+        this.singleValueRowType = isSingleValueRowType(this.rowType);
     }
 
     /**
@@ -326,11 +358,11 @@ public final class MongoCollectionMapper<T> {
      * Returns the total number of entities in the collection (blocking operation).
      *
      * <p>This method counts all entities of the mapped type in the collection.
-     * For large collections, consider using {@link #collectionExecutor()}.{@code estimatedDocumentCount()} for better performance
+     * For large collections, consider using {@link MongoCollectionExecutor#estimatedDocumentCount() collectionExecutor().estimatedDocumentCount()} for better performance
      * when exact counts are not required.</p>
      *
      * <p><b>Note:</b> This method performs a blocking operation. For non-blocking operations, use
-     * {@link #collectionExecutor()}.{@code async()}.</p>
+     * {@link MongoCollectionExecutor#async() collectionExecutor().async()}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -433,8 +465,8 @@ public final class MongoCollectionMapper<T> {
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
-     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value is incompatible with its component
-     *         type
+     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value converted to its component
+     *         type is still not an instance of it (a value that cannot be converted to it fails with {@link IllegalArgumentException})
      * @throws RuntimeException if converting a result value overflows its target numeric range, a registered converter or type handler throws,
      *         or constructing or populating a result bean or map, or invoking a bean accessor, fails
      * @see Optional
@@ -471,8 +503,8 @@ public final class MongoCollectionMapper<T> {
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
-     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value is incompatible with its component
-     *         type
+     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value converted to its component
+     *         type is still not an instance of it (a value that cannot be converted to it fails with {@link IllegalArgumentException})
      * @throws RuntimeException if converting a result value overflows its target numeric range, a registered converter or type handler throws,
      *         or constructing or populating a result bean or map, or invoking a bean accessor, fails
      * @see ObjectId
@@ -489,7 +521,9 @@ public final class MongoCollectionMapper<T> {
      * <p>This method combines entity retrieval with field projection and automatic type conversion.
      * Only the specified fields are retrieved from the database, reducing network bandwidth and
      * improving performance for entities with many fields. The result is automatically converted
-     * to the mapped entity type.</p>
+     * to the mapped entity type. A single-value {@code T} with one selected field (which may be repeated) receives that field's
+     * value, returning {@code Optional.empty()} when the field is missing or {@code null} (see
+     * {@link MongoCollectionExecutor#findFirst(Collection, Bson, Bson, Class)}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -512,8 +546,8 @@ public final class MongoCollectionMapper<T> {
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
-     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value is incompatible with its component
-     *         type
+     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value converted to its component
+     *         type is still not an instance of it (a value that cannot be converted to it fails with {@link IllegalArgumentException})
      * @throws ClassCastException if a dotted property path traverses a non-null value that is not a Document
      * @throws RuntimeException if converting a result value overflows its target numeric range, a registered converter or type handler throws,
      *         or constructing or populating a result bean or map, or invoking a bean accessor, fails
@@ -530,7 +564,9 @@ public final class MongoCollectionMapper<T> {
      * <p>This method provides efficient entity retrieval with projection using the native ObjectId.
      * Field projection reduces the amount of data transferred and can significantly improve performance
      * when working with entities containing many fields or large embedded objects. The result is
-     * automatically converted to the mapped entity type.</p>
+     * automatically converted to the mapped entity type. A single-value {@code T} with one selected field (which may be
+     * repeated) receives that field's value, returning {@code Optional.empty()} when the field is missing or {@code null}
+     * (see {@link MongoCollectionExecutor#findFirst(Collection, Bson, Bson, Class)}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -552,8 +588,8 @@ public final class MongoCollectionMapper<T> {
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
-     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value is incompatible with its component
-     *         type
+     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value converted to its component
+     *         type is still not an instance of it (a value that cannot be converted to it fails with {@link IllegalArgumentException})
      * @throws ClassCastException if a dotted property path traverses a non-null value that is not a Document
      * @throws RuntimeException if converting a result value overflows its target numeric range, a registered converter or type handler throws,
      *         or constructing or populating a result bean or map, or invoking a bean accessor, fails
@@ -592,8 +628,8 @@ public final class MongoCollectionMapper<T> {
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
-     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value is incompatible with its component
-     *         type
+     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value converted to its component
+     *         type is still not an instance of it (a value that cannot be converted to it fails with {@link IllegalArgumentException})
      * @throws RuntimeException if converting a result value overflows its target numeric range, a registered converter or type handler throws,
      *         or constructing or populating a result bean or map, or invoking a bean accessor, fails
      * @see #get(String)
@@ -630,8 +666,8 @@ public final class MongoCollectionMapper<T> {
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
-     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value is incompatible with its component
-     *         type
+     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value converted to its component
+     *         type is still not an instance of it (a value that cannot be converted to it fails with {@link IllegalArgumentException})
      * @throws RuntimeException if converting a result value overflows its target numeric range, a registered converter or type handler throws,
      *         or constructing or populating a result bean or map, or invoking a bean accessor, fails
      * @see #get(ObjectId)
@@ -647,7 +683,9 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>This method combines entity retrieval with field projection, returning {@code null} instead
      * of an empty Optional when no matching entity exists. Only the specified fields are retrieved
-     * from the database, reducing network bandwidth and improving performance.</p>
+     * from the database, reducing network bandwidth and improving performance. A single-value {@code T} with one selected
+     * field (which may be repeated) receives that field's value, returning {@code null} when the field is missing or {@code null}
+     * (see {@link MongoCollectionExecutor#findFirst(Collection, Bson, Bson, Class)}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -670,8 +708,8 @@ public final class MongoCollectionMapper<T> {
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
-     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value is incompatible with its component
-     *         type
+     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value converted to its component
+     *         type is still not an instance of it (a value that cannot be converted to it fails with {@link IllegalArgumentException})
      * @throws ClassCastException if a dotted property path traverses a non-null value that is not a Document
      * @throws RuntimeException if converting a result value overflows its target numeric range, a registered converter or type handler throws,
      *         or constructing or populating a result bean or map, or invoking a bean accessor, fails
@@ -689,7 +727,9 @@ public final class MongoCollectionMapper<T> {
      * <p>This method provides efficient entity retrieval with projection using the native ObjectId,
      * returning {@code null} instead of an empty Optional when no matching entity exists. Field
      * projection reduces the amount of data transferred and can significantly improve performance
-     * when working with entities containing many fields or large embedded objects.</p>
+     * when working with entities containing many fields or large embedded objects. A single-value {@code T} with one selected
+     * field (which may be repeated) receives that field's value, returning {@code null} when the field is missing or {@code null}
+     * (see {@link MongoCollectionExecutor#findFirst(Collection, Bson, Bson, Class)}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -713,8 +753,8 @@ public final class MongoCollectionMapper<T> {
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
-     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value is incompatible with its component
-     *         type
+     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value converted to its component
+     *         type is still not an instance of it (a value that cannot be converted to it fails with {@link IllegalArgumentException})
      * @throws ClassCastException if a dotted property path traverses a non-null value that is not a Document
      * @throws RuntimeException if converting a result value overflows its target numeric range, a registered converter or type handler throws,
      *         or constructing or populating a result bean or map, or invoking a bean accessor, fails
@@ -757,8 +797,8 @@ public final class MongoCollectionMapper<T> {
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
-     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value is incompatible with its component
-     *         type
+     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value converted to its component
+     *         type is still not an instance of it (a value that cannot be converted to it fails with {@link IllegalArgumentException})
      * @throws RuntimeException if converting a result value overflows its target numeric range, a registered converter or type handler throws,
      *         or constructing or populating a result bean or map, or invoking a bean accessor, fails
      * @see Optional
@@ -775,7 +815,9 @@ public final class MongoCollectionMapper<T> {
      * <p>This method performs a find operation with field projection to retrieve only the specified
      * fields from the first matching document. This is more efficient when you only need specific
      * fields from the entity, reducing network bandwidth and memory usage. The result is automatically
-     * converted to the entity type with only the projected fields populated.</p>
+     * converted to the entity type with only the projected fields populated. A single-value {@code T} with one selected
+     * field (which may be repeated) receives that field's value, returning {@code Optional.empty()} when the field is missing
+     * or {@code null} (see {@link MongoCollectionExecutor#findFirst(Collection, Bson, Bson, Class)}).</p>
      *
      * <p>An object-array or {@link Collection} {@code T} (such as {@code Object[]}) receives each document's field values
      * positionally ({@code {_id: 7, a: 1}} as {@code [7, 1]}), whereas {@code list} reads the sole non-{@code _id} field; see
@@ -801,8 +843,8 @@ public final class MongoCollectionMapper<T> {
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
-     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value is incompatible with its component
-     *         type
+     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value converted to its component
+     *         type is still not an instance of it (a value that cannot be converted to it fails with {@link IllegalArgumentException})
      * @throws ClassCastException if a dotted property path traverses a non-null value that is not a Document
      * @throws RuntimeException if converting a result value overflows its target numeric range, a registered converter or type handler throws,
      *         or constructing or populating a result bean or map, or invoking a bean accessor, fails
@@ -820,7 +862,9 @@ public final class MongoCollectionMapper<T> {
      * <p>This method combines filtering, field projection, and sorting to retrieve the first entity
      * that matches the criteria. The sorting determines which entity is considered "first" when
      * multiple documents match the filter. Only the specified fields are retrieved and populated
-     * in the returned entity.</p>
+     * in the returned entity. A single-value {@code T} with one selected field (which may be repeated) receives that field's
+     * value, returning {@code Optional.empty()} when the field is missing or {@code null} (see
+     * {@link MongoCollectionExecutor#findFirst(Collection, Bson, Bson, Class)}).</p>
      *
      * <p>An object-array or {@link Collection} {@code T} (such as {@code Object[]}) receives each document's field values
      * positionally ({@code {_id: 7, a: 1}} as {@code [7, 1]}), whereas {@code list} reads the sole non-{@code _id} field; see
@@ -847,8 +891,8 @@ public final class MongoCollectionMapper<T> {
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
-     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value is incompatible with its component
-     *         type
+     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value converted to its component
+     *         type is still not an instance of it (a value that cannot be converted to it fails with {@link IllegalArgumentException})
      * @throws ClassCastException if a dotted property path traverses a non-null value that is not a Document
      * @throws RuntimeException if converting a result value overflows its target numeric range, a registered converter or type handler throws,
      *         or constructing or populating a result bean or map, or invoking a bean accessor, fails
@@ -901,8 +945,8 @@ public final class MongoCollectionMapper<T> {
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
-     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value is incompatible with its component
-     *         type
+     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value converted to its component
+     *         type is still not an instance of it (a value that cannot be converted to it fails with {@link IllegalArgumentException})
      * @throws RuntimeException if converting a result value overflows its target numeric range, a registered converter or type handler throws,
      *         or constructing or populating a result bean or map, or invoking a bean accessor, fails
      * @see #findFirst(Collection, Bson, Bson)
@@ -1284,7 +1328,7 @@ public final class MongoCollectionMapper<T> {
      * <p>Only the value of {@code propName} on the first matching document is read; any remaining documents or fields are ignored.</p>
      *
      * <p><b>Empty vs. present semantics:</b> {@code OptionalBoolean.empty()} is returned <i>only</i> when
-     * no document matches the filter. If a document is matched, the returned
+     * no nonempty document matches the filter. If a nonempty document is matched, the returned
      * {@code OptionalBoolean} is <i>present</i> and holds the unboxed {@code Boolean} value — when the
      * field is missing or stored as BSON {@code null}, the JDBC-style primitive default {@code false}
      * may surface inside a present Optional. Use {@link #queryForSingleValue(String, Bson, Class)} with
@@ -1304,8 +1348,8 @@ public final class MongoCollectionMapper<T> {
      * @param propName the name of the boolean property to retrieve
      * @param filter the query filter to match documents against (must not be null)
      * @return a <i>present</i> {@code OptionalBoolean} holding the field value (or {@code false} for a
-     *         missing/{@code null} field, or for empty or whitespace-only text) when at least one document is matched;
-     *         {@code OptionalBoolean.empty()} when no document matches
+     *         missing/{@code null} field, or for empty or whitespace-only text) when a nonempty document is matched;
+     *         {@code OptionalBoolean.empty()} when no nonempty document matches
      * @throws IllegalArgumentException if {@code propName} is null or empty, or if {@code filter} is null, or if the selected field value cannot be
      *         converted to {@code Boolean} (for example an int64, double or {@code Decimal128} value, an int32 other than {@code 1}/{@code 0}/{@code -1},
      *         or text such as {@code "yes"} once its surrounding whitespace is ignored; see {@link MongoDBBase})
@@ -1330,7 +1374,7 @@ public final class MongoCollectionMapper<T> {
      * <p>Only the value of {@code propName} on the first matching document is read; any remaining documents or fields are ignored.</p>
      *
      * <p><b>Empty vs. present semantics:</b> {@code OptionalChar.empty()} is returned <i>only</i> when
-     * no document matches the filter. If a document is matched, the returned
+     * no nonempty document matches the filter. If a nonempty document is matched, the returned
      * {@code OptionalChar} is <i>present</i> and holds the unboxed {@code Character} value — when the
      * field is missing or stored as BSON {@code null}, the JDBC-style primitive default {@code (char) 0}
      * (the NUL character) may surface inside a present Optional. Use
@@ -1350,8 +1394,8 @@ public final class MongoCollectionMapper<T> {
      * @param propName the name of the character property to retrieve
      * @param filter the query filter to match documents against (must not be null)
      * @return a <i>present</i> {@code OptionalChar} holding the field value (or the default {@code char}
-     *         for a missing/{@code null} field) when at least one document is matched;
-     *         {@code OptionalChar.empty()} when no document matches
+     *         for a missing/{@code null} field) when a nonempty document is matched;
+     *         {@code OptionalChar.empty()} when no nonempty document matches
      * @throws IllegalArgumentException if {@code propName} is null or empty, or if {@code filter} is null, or if the selected field value cannot be
      *         converted to the requested value type
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
@@ -1375,7 +1419,7 @@ public final class MongoCollectionMapper<T> {
      * <p>Only the value of {@code propName} on the first matching document is read; any remaining documents or fields are ignored.</p>
      *
      * <p><b>Empty vs. present semantics:</b> {@code OptionalByte.empty()} is returned <i>only</i> when
-     * no document matches the filter. If a document is matched, the returned
+     * no nonempty document matches the filter. If a nonempty document is matched, the returned
      * {@code OptionalByte} is <i>present</i> and holds the unboxed {@code Byte} value — when the field
      * is missing or stored as BSON {@code null}, the JDBC-style primitive default {@code (byte) 0} may
      * surface inside a present Optional. Use {@link #queryForSingleValue(String, Bson, Class)} with
@@ -1394,8 +1438,8 @@ public final class MongoCollectionMapper<T> {
      * @param propName the name of the byte property to retrieve
      * @param filter the query filter to match documents against (must not be null)
      * @return a <i>present</i> {@code OptionalByte} holding the field value (or {@code 0} for a
-     *         missing/{@code null} field) when at least one document is matched;
-     *         {@code OptionalByte.empty()} when no document matches
+     *         missing/{@code null} field) when a nonempty document is matched;
+     *         {@code OptionalByte.empty()} when no nonempty document matches
      * @throws IllegalArgumentException if {@code propName} is null or empty, or if {@code filter} is null, or if the selected field value cannot be
      *         converted to the requested value type
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
@@ -1419,7 +1463,7 @@ public final class MongoCollectionMapper<T> {
      * <p>Only the value of {@code propName} on the first matching document is read; any remaining documents or fields are ignored.</p>
      *
      * <p><b>Empty vs. present semantics:</b> {@code OptionalShort.empty()} is returned <i>only</i> when
-     * no document matches the filter. If a document is matched, the returned
+     * no nonempty document matches the filter. If a nonempty document is matched, the returned
      * {@code OptionalShort} is <i>present</i> and holds the unboxed {@code Short} value — when the
      * field is missing or stored as BSON {@code null}, the JDBC-style primitive default {@code (short) 0}
      * may surface inside a present Optional. Use {@link #queryForSingleValue(String, Bson, Class)} with
@@ -1439,8 +1483,8 @@ public final class MongoCollectionMapper<T> {
      * @param propName the name of the short property to retrieve
      * @param filter the query filter to match documents against (must not be null)
      * @return a <i>present</i> {@code OptionalShort} holding the field value (or {@code 0} for a
-     *         missing/{@code null} field) when at least one document is matched;
-     *         {@code OptionalShort.empty()} when no document matches
+     *         missing/{@code null} field) when a nonempty document is matched;
+     *         {@code OptionalShort.empty()} when no nonempty document matches
      * @throws IllegalArgumentException if {@code propName} is null or empty, or if {@code filter} is null, or if the selected field value cannot be
      *         converted to the requested value type
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
@@ -1464,7 +1508,7 @@ public final class MongoCollectionMapper<T> {
      * <p>Only the value of {@code propName} on the first matching document is read; any remaining documents or fields are ignored.</p>
      *
      * <p><b>Empty vs. present semantics:</b> {@code OptionalInt.empty()} is returned <i>only</i> when
-     * no document matches the filter. If a document is matched, the returned
+     * no nonempty document matches the filter. If a nonempty document is matched, the returned
      * {@code OptionalInt} is <i>present</i> and holds the unboxed {@code Integer} value — when the
      * field is missing or stored as BSON {@code null}, the JDBC-style primitive default {@code 0} may
      * surface inside a present Optional. Use {@link #queryForSingleValue(String, Bson, Class)} with
@@ -1484,8 +1528,8 @@ public final class MongoCollectionMapper<T> {
      * @param propName the name of the integer property to retrieve
      * @param filter the query filter to match documents against (must not be null)
      * @return a <i>present</i> {@code OptionalInt} holding the field value (or {@code 0} for a
-     *         missing/{@code null} field) when at least one document is matched;
-     *         {@code OptionalInt.empty()} when no document matches
+     *         missing/{@code null} field) when a nonempty document is matched;
+     *         {@code OptionalInt.empty()} when no nonempty document matches
      * @throws IllegalArgumentException if {@code propName} is null or empty, or if {@code filter} is null, or if the selected field value cannot be
      *         converted to the requested value type
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
@@ -1509,7 +1553,7 @@ public final class MongoCollectionMapper<T> {
      * <p>Only the value of {@code propName} on the first matching document is read; any remaining documents or fields are ignored.</p>
      *
      * <p><b>Empty vs. present semantics:</b> {@code OptionalLong.empty()} is returned <i>only</i> when
-     * no document matches the filter. If a document is matched, the returned
+     * no nonempty document matches the filter. If a nonempty document is matched, the returned
      * {@code OptionalLong} is <i>present</i> and holds the unboxed {@code Long} value — when the field
      * is missing or stored as BSON {@code null}, the JDBC-style primitive default {@code 0L} may
      * surface inside a present Optional. Use {@link #queryForSingleValue(String, Bson, Class)} with
@@ -1529,8 +1573,8 @@ public final class MongoCollectionMapper<T> {
      * @param propName the name of the long property to retrieve
      * @param filter the query filter to match documents against (must not be null)
      * @return a <i>present</i> {@code OptionalLong} holding the field value (or {@code 0L} for a
-     *         missing/{@code null} field) when at least one document is matched;
-     *         {@code OptionalLong.empty()} when no document matches
+     *         missing/{@code null} field) when a nonempty document is matched;
+     *         {@code OptionalLong.empty()} when no nonempty document matches
      * @throws IllegalArgumentException if {@code propName} is null or empty, or if {@code filter} is null, or if the selected field value cannot be
      *         converted to the requested value type
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
@@ -1554,7 +1598,7 @@ public final class MongoCollectionMapper<T> {
      * <p>Only the value of {@code propName} on the first matching document is read; any remaining documents or fields are ignored.</p>
      *
      * <p><b>Empty vs. present semantics:</b> {@code OptionalFloat.empty()} is returned <i>only</i> when
-     * no document matches the filter. If a document is matched, the returned
+     * no nonempty document matches the filter. If a nonempty document is matched, the returned
      * {@code OptionalFloat} is <i>present</i> and holds the unboxed {@code Float} value — when the
      * field is missing or stored as BSON {@code null}, the JDBC-style primitive default {@code 0.0f}
      * may surface inside a present Optional. Use {@link #queryForSingleValue(String, Bson, Class)} with
@@ -1574,8 +1618,8 @@ public final class MongoCollectionMapper<T> {
      * @param propName the name of the float property to retrieve
      * @param filter the query filter to match documents against (must not be null)
      * @return a <i>present</i> {@code OptionalFloat} holding the field value (or {@code 0.0f} for a
-     *         missing/{@code null} field) when at least one document is matched;
-     *         {@code OptionalFloat.empty()} when no document matches
+     *         missing/{@code null} field) when a nonempty document is matched;
+     *         {@code OptionalFloat.empty()} when no nonempty document matches
      * @throws IllegalArgumentException if {@code propName} is null or empty, or if {@code filter} is null, or if the selected field value cannot be
      *         converted to the requested value type
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
@@ -1599,7 +1643,7 @@ public final class MongoCollectionMapper<T> {
      * <p>Only the value of {@code propName} on the first matching document is read; any remaining documents or fields are ignored.</p>
      *
      * <p><b>Empty vs. present semantics:</b> {@code OptionalDouble.empty()} is returned <i>only</i> when
-     * no document matches the filter. If a document is matched, the returned
+     * no nonempty document matches the filter. If a nonempty document is matched, the returned
      * {@code OptionalDouble} is <i>present</i> and holds the unboxed {@code Double} value — when the
      * field is missing or stored as BSON {@code null}, the JDBC-style primitive default {@code 0.0d}
      * may surface inside a present Optional. Use {@link #queryForSingleValue(String, Bson, Class)} with
@@ -1619,8 +1663,8 @@ public final class MongoCollectionMapper<T> {
      * @param propName the name of the double property to retrieve
      * @param filter the query filter to match documents against (must not be null)
      * @return a <i>present</i> {@code OptionalDouble} holding the field value (or {@code 0.0d} for a
-     *         missing/{@code null} field) when at least one document is matched;
-     *         {@code OptionalDouble.empty()} when no document matches
+     *         missing/{@code null} field) when a nonempty document is matched;
+     *         {@code OptionalDouble.empty()} when no nonempty document matches
      * @throws IllegalArgumentException if {@code propName} is null or empty, or if {@code filter} is null, or if the selected field value cannot be
      *         converted to the requested value type
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
@@ -1643,8 +1687,8 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>Only the value of {@code propName} on the first matching document is read; any remaining documents or fields are ignored.</p>
      *
-     * <p><b>Empty vs. present semantics:</b> {@code Nullable.empty()} is returned <i>only</i> when no
-     * document matches the filter. If a document is matched, but the field is absent on the matched
+     * <p><b>Empty vs. present semantics:</b> {@code Nullable.empty()} is returned <i>only</i> when no nonempty
+     * document matches the filter. If a nonempty document is matched, but the field is absent on the matched
      * document or the stored value is BSON {@code null}, the returned {@code Nullable} is
      * <i>present-but-null</i> ({@code Nullable.of(null)}). {@link Nullable}
      * preserves this distinction: callers can use {@link Nullable#isPresent()} to check for "document
@@ -1666,8 +1710,8 @@ public final class MongoCollectionMapper<T> {
      * @param propName the name of the string property to retrieve
      * @param filter the query filter to match documents against (must not be null)
      * @return a <i>present</i> {@code Nullable<String>} holding the field value (possibly {@code null}
-     *         for a missing/{@code null} field) when at least one document is matched;
-     *         {@code Nullable.empty()} when no document matches
+     *         for a missing/{@code null} field) when a nonempty document is matched;
+     *         {@code Nullable.empty()} when no nonempty document matches
      * @throws IllegalArgumentException if {@code propName} is null or empty, or if {@code filter} is null, or if the selected field value cannot be
      *         converted to the requested value type
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
@@ -1690,11 +1734,11 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>Only the value of {@code propName} on the first matching document is read; any remaining documents or fields are ignored.</p>
      *
-     * <p><b>Empty vs. present semantics:</b> {@code Nullable.empty()} is returned <i>only</i> when no
-     * document matches the filter. If a document is matched, but the field is absent on the matched
+     * <p><b>Empty vs. present semantics:</b> {@code Nullable.empty()} is returned <i>only</i> when no nonempty
+     * document matches the filter. If a nonempty document is matched, but the field is absent on the matched
      * document or the stored value is BSON {@code null}, the returned {@code Nullable} is
      * <i>present-but-null</i> ({@code Nullable.of(null)}), preserving the distinction between
-     * "no document matched" and "document matched but value is null".</p>
+     * "no nonempty document matched" and "document matched but value is null".</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1709,8 +1753,8 @@ public final class MongoCollectionMapper<T> {
      * @param propName the name of the date property to retrieve
      * @param filter the query filter to match documents against (must not be null)
      * @return a <i>present</i> {@code Nullable<Date>} holding the field value (possibly {@code null}
-     *         for a missing/{@code null} field) when at least one document is matched;
-     *         {@code Nullable.empty()} when no document matches
+     *         for a missing/{@code null} field) when a nonempty document is matched;
+     *         {@code Nullable.empty()} when no nonempty document matches
      * @throws IllegalArgumentException if {@code propName} is null or empty, or if {@code filter} is null, or if the selected field value cannot be
      *         converted to the requested value type
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
@@ -1736,11 +1780,11 @@ public final class MongoCollectionMapper<T> {
      * documents or fields are ignored. The retrieved value is converted to the supplied
      * {@code valueType} (e.g. {@link java.sql.Timestamp}, {@link java.sql.Date}).</p>
      *
-     * <p><b>Empty vs. present semantics:</b> {@code Nullable.empty()} is returned <i>only</i> when no
-     * document matches the filter. If a document is matched, but the field is absent on the matched
+     * <p><b>Empty vs. present semantics:</b> {@code Nullable.empty()} is returned <i>only</i> when no nonempty
+     * document matches the filter. If a nonempty document is matched, but the field is absent on the matched
      * document or the stored value is BSON {@code null}, the returned {@code Nullable} is
      * <i>present-but-null</i> ({@code Nullable.of(null)}), preserving the distinction between
-     * "no document matched" and "document matched but value is null".</p>
+     * "no nonempty document matched" and "document matched but value is null".</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1759,8 +1803,8 @@ public final class MongoCollectionMapper<T> {
      * @param filter the query filter to match documents against (must not be null)
      * @param valueType the class of the Date subtype to convert to
      * @return a <i>present</i> {@code Nullable<V>} holding the field value (possibly {@code null} for
-     *         a missing or BSON {@code null} field) when at least one document is matched;
-     *         {@code Nullable.empty()} when no document matches
+     *         a missing or BSON {@code null} field) when a nonempty document is matched;
+     *         {@code Nullable.empty()} when no nonempty document matches
      * @throws IllegalArgumentException if {@code propName} is null or empty, or if {@code filter} is null, or if {@code valueType} is null, or if
      *         the selected field value cannot be converted to the requested value type
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
@@ -1786,12 +1830,17 @@ public final class MongoCollectionMapper<T> {
      * requested as a bean class is read as the embedded document of a bean property is read (the elements of a
      * {@code List<Long>} property become {@code Long}s, a {@code LocalDate} property is read in UTC, a {@code String} or
      * {@code ObjectId} id property takes the document's own {@code id} field, if any, over its {@code _id}), and an array of
-     * embedded documents requested as a bean array likewise element by element.</p>
+     * embedded documents requested as a bean array likewise element by element. A value requested as a date-time class is
+     * read by the rules of {@linkplain MongoDBBase##date-time Date-Time Conversion}: a BSON date, and a number as its epoch
+     * milliseconds (other than as an {@code OffsetTime}, which rejects a number), in UTC (also as a {@code Calendar} or
+     * {@code XMLGregorianCalendar}), text by the library's text conversion.</p>
      *
      * <p><b>Empty vs. present semantics:</b> this method returns {@code Nullable.empty()} when no nonempty document is found.
      * For a matched document, the {@code Nullable} holds the converted field value. A missing or BSON {@code null} field
      * produces a present-but-null {@code Nullable} for a wrapper or reference {@code valueType}. A primitive class token,
-     * such as {@code int.class}, instead produces the primitive default value, such as {@code 0}.</p>
+     * such as {@code int.class}, instead produces the primitive default value, such as {@code 0}, and a holder {@code valueType} whose
+     * default value is not {@code null} (such as {@code Optional.class}, {@code OptionalInt.class}, {@code Nullable.class} or
+     * {@code Holder.class}) produces its empty holder, such as {@code Optional.empty()}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1810,7 +1859,7 @@ public final class MongoCollectionMapper<T> {
      * @param filter the query filter to match documents against (must not be null)
      * @param valueType the class of the type to convert to
      * @return a <i>present</i> {@code Nullable<V>} holding the field value (possibly {@code null} for
-     *         a missing or BSON {@code null} field) when at least one document is matched;
+     *         a missing or BSON {@code null} field) when a nonempty document is matched;
      *         {@code Nullable.empty()} when no nonempty document is found
      * @throws IllegalArgumentException if {@code propName} is null or empty, or if {@code filter} is null, or if {@code valueType} is null, or if
      *         the selected field value cannot be converted to the requested value type
@@ -1839,8 +1888,11 @@ public final class MongoCollectionMapper<T> {
      * For a matched document, its selected field is converted before {@link Optional#of(Object)} wraps the result.
      * If conversion yields {@code null}, this method throws {@link NullPointerException}.
      * Missing or BSON {@code null} fields yield {@code null} for wrapper and reference type tokens, but a primitive token,
-     * such as {@code int.class}, yields its non-null boxed default. Use {@link #queryForSingleValue(String, Bson, Class)}
-     * with a wrapper or reference type when a matched-but-null value must be represented.</p>
+     * such as {@code int.class}, yields its non-null boxed default, and a holder token whose default value is not {@code null}
+     * (such as {@code Optional.class}, {@code OptionalInt.class}, {@code Nullable.class} or {@code Holder.class}) yields its
+     * empty holder, such as {@code Optional.empty()}, wrapped as a present {@code Optional} (no {@link NullPointerException}).
+     * Use {@link #queryForSingleValue(String, Bson, Class)} with a wrapper or reference type when a matched-but-null value
+     * must be represented.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1848,13 +1900,15 @@ public final class MongoCollectionMapper<T> {
      * Optional<BigDecimal> price = mapper.queryForSingleNonNull("price",
      *     Filters.eq("productId", "PROD999"), BigDecimal.class);
      * BigDecimal value = price.orElse(BigDecimal.ZERO); // the value if a document matched; ZERO when none matched
+     * // A matched document whose "price" is missing or null throws NullPointerException instead (BigDecimal has a null default);
+     * // use queryForSingleValue(...) when such a document must be handled.
      * }</pre>
      *
      * @param <V> the type to convert the property value to
      * @param propName the name of the property to retrieve
      * @param filter the query filter to match documents against (must not be null)
      * @param valueType the class of the type to convert to
-     * @return a <i>present</i> {@code Optional<V>} holding the field value when at least one document is
+     * @return a <i>present</i> {@code Optional<V>} holding the field value when a nonempty document is
      *         matched; {@code Optional.empty()} when no nonempty document is found
      * @throws IllegalArgumentException if {@code propName} is null or empty, or if {@code filter} is null, or if {@code valueType} is null, or if
      *         the selected field value cannot be converted to the requested value type
@@ -1892,8 +1946,10 @@ public final class MongoCollectionMapper<T> {
      *
      * @param filter the query filter to match entities against
      * @return a Dataset containing the query results
-     * @throws IllegalArgumentException if {@code filter} is null, or if the mapped type is neither a bean class nor a Map type, or if a returned
-     *         document cannot be converted to the mapped type
+     * @throws IllegalArgumentException if {@code filter} is null, or if the mapped type is not a supported Dataset row type (such as
+     *         {@code String}, {@code MutableInt} or {@code Pair}), or if a returned document cannot be converted to the mapped type, or if the
+     *         mapped type is a single-value class (such as {@code Binary} or {@code Holder}) and a returned document holds a field besides
+     *         {@code _id} (see {@linkplain MongoCollectionMapper##single-value-rows Single-Value Dataset Row Types})
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
@@ -1925,7 +1981,10 @@ public final class MongoCollectionMapper<T> {
      * @param count the maximum number of entities to return
      * @return a Dataset containing the paginated query results
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if the
-     *         mapped type is neither a bean class nor a Map type, or if a returned document cannot be converted to the mapped type
+     *         mapped type is not a supported Dataset row type (such as {@code String}, {@code MutableInt} or {@code Pair}), or if a returned
+     *         document cannot be converted to the mapped type, or if the mapped type is a single-value class (such as {@code Binary} or
+     *         {@code Holder}) and a returned document holds a field besides {@code _id} (see
+     *         {@linkplain MongoCollectionMapper##single-value-rows Single-Value Dataset Row Types})
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
@@ -1958,9 +2017,12 @@ public final class MongoCollectionMapper<T> {
      * @param selectPropNames collection of field names to include in the projection (null or empty for all fields)
      * @param filter the query filter to match entities against
      * @return a Dataset containing the query results with projected fields
-     * @throws IllegalArgumentException if {@code filter} is null, or if the mapped type is neither a bean class nor a Map type, or if a returned
-     *         document cannot be converted to the mapped type, or if {@code selectPropNames} contains a null or duplicated name (each name
-     *         is a Dataset column)
+     * @throws IllegalArgumentException if {@code filter} is null, or if the mapped type is not a supported Dataset row type (such as
+     *         {@code String}, {@code MutableInt} or {@code Pair}), or if a returned document cannot be converted to the mapped type, or if
+     *         {@code selectPropNames} contains a null or duplicated name (each name is a Dataset column), or if the mapped type is a
+     *         single-value class (such as {@code Binary} or {@code Holder}) and two or more fields are selected and a document is
+     *         returned, or no field is selected and a returned document holds a field besides {@code _id} (see
+     *         {@linkplain MongoCollectionMapper##single-value-rows Single-Value Dataset Row Types})
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
@@ -1995,8 +2057,11 @@ public final class MongoCollectionMapper<T> {
      * @param count the maximum number of documents to return
      * @return a Dataset containing the paginated query results with projected fields
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if the
-     *         mapped type is neither a bean class nor a Map type, or if a returned document cannot be converted to the mapped type, or if
-     *         {@code selectPropNames} contains a null or duplicated name (each name is a Dataset column)
+     *         mapped type is not a supported Dataset row type (such as {@code String}, {@code MutableInt} or {@code Pair}), or if a returned
+     *         document cannot be converted to the mapped type, or if {@code selectPropNames} contains a null or duplicated name (each name is
+     *         a Dataset column), or if the mapped type is a single-value class (such as {@code Binary} or {@code Holder}) and two or more
+     *         fields are selected and a document is returned, or no field is selected and a returned document holds a field besides
+     *         {@code _id} (see {@linkplain MongoCollectionMapper##single-value-rows Single-Value Dataset Row Types})
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
@@ -2031,9 +2096,12 @@ public final class MongoCollectionMapper<T> {
      * @param filter the query filter to match entities against
      * @param sort the sort specification for result ordering (null for the natural, unspecified order)
      * @return a Dataset containing the sorted query results with projected fields
-     * @throws IllegalArgumentException if {@code filter} is null, or if the mapped type is neither a bean class nor a Map type, or if a returned
-     *         document cannot be converted to the mapped type, or if {@code selectPropNames} contains a null or duplicated name (each name
-     *         is a Dataset column)
+     * @throws IllegalArgumentException if {@code filter} is null, or if the mapped type is not a supported Dataset row type (such as
+     *         {@code String}, {@code MutableInt} or {@code Pair}), or if a returned document cannot be converted to the mapped type, or if
+     *         {@code selectPropNames} contains a null or duplicated name (each name is a Dataset column), or if the mapped type is a
+     *         single-value class (such as {@code Binary} or {@code Holder}) and two or more fields are selected and a document is
+     *         returned, or no field is selected and a returned document holds a field besides {@code _id} (see
+     *         {@linkplain MongoCollectionMapper##single-value-rows Single-Value Dataset Row Types})
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
@@ -2071,8 +2139,11 @@ public final class MongoCollectionMapper<T> {
      * @param count the maximum number of documents to return
      * @return a Dataset containing the paginated and sorted query results with projected fields
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if the
-     *         mapped type is neither a bean class nor a Map type, or if a returned document cannot be converted to the mapped type, or if
-     *         {@code selectPropNames} contains a null or duplicated name (each name is a Dataset column)
+     *         mapped type is not a supported Dataset row type (such as {@code String}, {@code MutableInt} or {@code Pair}), or if a returned
+     *         document cannot be converted to the mapped type, or if {@code selectPropNames} contains a null or duplicated name (each name is
+     *         a Dataset column), or if the mapped type is a single-value class (such as {@code Binary} or {@code Holder}) and two or more
+     *         fields are selected and a document is returned, or no field is selected and a returned document holds a field besides
+     *         {@code _id} (see {@linkplain MongoCollectionMapper##single-value-rows Single-Value Dataset Row Types})
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
@@ -2109,8 +2180,11 @@ public final class MongoCollectionMapper<T> {
      * @param filter the query filter to match entities against
      * @param sort the sort specification for result ordering (null for the natural, unspecified order)
      * @return a Dataset containing the sorted query results with BSON-projected fields
-     * @throws IllegalArgumentException if {@code filter} is null, or if the mapped type is neither a bean class nor a Map type, or if a returned
-     *         document cannot be converted to the mapped type
+     * @throws IllegalArgumentException if {@code filter} is null, or if the mapped type is not a supported Dataset row type (such as
+     *         {@code String}, {@code MutableInt} or {@code Pair}), or if a returned document cannot be converted to the mapped type, or if the
+     *         mapped type is a single-value class (such as {@code Binary} or {@code Holder}) and a returned document holds two or more
+     *         fields besides {@code _id} or a field other than the one column's, or documents are returned and none of them holds a field
+     *         (see {@linkplain MongoCollectionMapper##single-value-rows Single-Value Dataset Row Types})
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
@@ -2150,7 +2224,11 @@ public final class MongoCollectionMapper<T> {
      * @param count the maximum number of documents to return
      * @return a Dataset containing the paginated and sorted query results with BSON-projected fields
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if the
-     *         mapped type is neither a bean class nor a Map type, or if a returned document cannot be converted to the mapped type
+     *         mapped type is not a supported Dataset row type (such as {@code String}, {@code MutableInt} or {@code Pair}), or if a returned
+     *         document cannot be converted to the mapped type, or if the mapped type is a single-value class (such as {@code Binary} or
+     *         {@code Holder}) and a returned document holds two or more fields besides {@code _id} or a field other than the one column's,
+     *         or documents are returned and none of them holds a field (see
+     *         {@linkplain MongoCollectionMapper##single-value-rows Single-Value Dataset Row Types})
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
@@ -2573,7 +2651,7 @@ public final class MongoCollectionMapper<T> {
      * so the driver writes the generated {@code _id} into that same document.</p>
      *
      * <p><b>Note:</b> This method performs a blocking operation. For non-blocking operations, use
-     * the underlying executor's async methods via {@link #collectionExecutor()}.{@code async()}.</p>
+     * the underlying executor's async methods via {@link MongoCollectionExecutor#async() collectionExecutor().async()}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2981,7 +3059,7 @@ public final class MongoCollectionMapper<T> {
      * {@code $set}-wrapping conversion documented by {@link #updateOne(String, Object)}.</p>
      *
      * <p><b>Note:</b> This method performs a blocking operation. For non-blocking operations, use
-     * {@link #collectionExecutor()}.{@code async()}.</p>
+     * {@link MongoCollectionExecutor#async() collectionExecutor().async()}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3411,7 +3489,7 @@ public final class MongoCollectionMapper<T> {
      * Consider using deleteOne for single deletions or adding specific filters to limit scope.</p>
      *
      * <p><b>Note:</b> This method performs a blocking operation. For non-blocking operations, use
-     * {@link #collectionExecutor()}.{@code async()}.</p>
+     * {@link MongoCollectionExecutor#async() collectionExecutor().async()}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3649,8 +3727,8 @@ public final class MongoCollectionMapper<T> {
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
-     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value is incompatible with its component
-     *         type
+     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value converted to its component
+     *         type is still not an instance of it (a value that cannot be converted to it fails with {@link IllegalArgumentException})
      * @see #findOneAndUpdate(Bson, Object, FindOneAndUpdateOptions)
      */
     public T findOneAndUpdate(final Bson filter, final T update)
@@ -3691,8 +3769,8 @@ public final class MongoCollectionMapper<T> {
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
-     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value is incompatible with its component
-     *         type
+     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value converted to its component
+     *         type is still not an instance of it (a value that cannot be converted to it fails with {@link IllegalArgumentException})
      * @see #findOneAndUpdate(Bson, Object)
      * @see FindOneAndUpdateOptions
      */
@@ -3742,8 +3820,8 @@ public final class MongoCollectionMapper<T> {
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
-     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value is incompatible with its component
-     *         type
+     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value converted to its component
+     *         type is still not an instance of it (a value that cannot be converted to it fails with {@link IllegalArgumentException})
      * @see #findOneAndUpdate(Bson, Object)
      * @see #findOneAndUpdate(Bson, Collection, FindOneAndUpdateOptions)
      */
@@ -3785,8 +3863,8 @@ public final class MongoCollectionMapper<T> {
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
-     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value is incompatible with its component
-     *         type
+     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value converted to its component
+     *         type is still not an instance of it (a value that cannot be converted to it fails with {@link IllegalArgumentException})
      * @see #findOneAndUpdate(Bson, Collection)
      * @see FindOneAndUpdateOptions
      */
@@ -3824,8 +3902,8 @@ public final class MongoCollectionMapper<T> {
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
-     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value is incompatible with its component
-     *         type
+     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value converted to its component
+     *         type is still not an instance of it (a value that cannot be converted to it fails with {@link IllegalArgumentException})
      * @see #findOneAndReplace(Bson, Object, FindOneAndReplaceOptions)
      * @see #replaceOne(Bson, Object)
      */
@@ -3866,8 +3944,8 @@ public final class MongoCollectionMapper<T> {
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
-     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value is incompatible with its component
-     *         type
+     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value converted to its component
+     *         type is still not an instance of it (a value that cannot be converted to it fails with {@link IllegalArgumentException})
      * @see #findOneAndReplace(Bson, Object)
      * @see FindOneAndReplaceOptions
      */
@@ -3906,8 +3984,8 @@ public final class MongoCollectionMapper<T> {
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
-     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value is incompatible with its component
-     *         type
+     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value converted to its component
+     *         type is still not an instance of it (a value that cannot be converted to it fails with {@link IllegalArgumentException})
      * @throws RuntimeException if converting a result value overflows its target numeric range, a registered converter or type handler throws,
      *         or constructing or populating a result bean or map, or invoking a bean accessor, fails
      * @see #findOneAndDelete(Bson, FindOneAndDeleteOptions)
@@ -3945,8 +4023,8 @@ public final class MongoCollectionMapper<T> {
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
-     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value is incompatible with its component
-     *         type
+     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value converted to its component
+     *         type is still not an instance of it (a value that cannot be converted to it fails with {@link IllegalArgumentException})
      * @throws RuntimeException if converting a result value overflows its target numeric range, a registered converter or type handler throws,
      *         or constructing or populating a result bean or map, or invoking a bean accessor, fails
      * @see #findOneAndDelete(Bson)
@@ -3992,9 +4070,17 @@ public final class MongoCollectionMapper<T> {
      *
      * @param fieldName the name of the field to get distinct values from
      * @return a Stream of entities containing only the distinct field values. Documents that lack the field contribute a
-     *         null-valued entity for a non-primitive {@code T}, including a {@code null} element for a single-value reference
-     *         {@code T}; a primitive {@code T} skips that null group instead of converting it to the primitive default
-     * @throws IllegalArgumentException if {@code fieldName} is null, empty, or contains an empty path segment (such as {@code "a..b"})
+     *         null-valued entity for a bean, Map or {@code Object} {@code T} (an {@code Object} {@code T} receives a
+     *         {@code {field: null}} Document, nested as {@code {a: {b: null}}} for a dotted field such as {@code "a.b"}), a
+     *         one-element row holding the row's one top-level value for an object-array or {@code Collection} {@code T}
+     *         ({@code [null]} for a plain field, the nested document {@code [{b: null}]} for {@code "a.b"}), and a
+     *         {@code null} element for a plain wrapper or reference
+     *         single-value {@code T} (such as {@code String}); a single-value {@code T} whose default value is not {@code null}
+     *         (a primitive such as {@code int.class}, or {@code Optional}, {@code OptionalInt}, {@code Nullable} and similar
+     *         holders) skips that null group instead of converting it to that default. An array value that merely contains
+     *         {@code null} (such as {@code [1, null]}) is an ordinary distinct value and is never skipped
+     * @throws IllegalArgumentException if {@code fieldName} is null, empty, contains an empty path segment (such as {@code "a..b"}),
+     *         or has a path segment starting with {@code '$'}
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
@@ -4004,39 +4090,39 @@ public final class MongoCollectionMapper<T> {
     public Stream<T> distinct(final String fieldName) throws IllegalArgumentException, CodecConfigurationException, IllegalStateException, MongoException {
         N.checkArgNotEmpty(fieldName, cs.fieldName);
 
-        return collectionExecutor.aggregate(distinctPipeline(fieldName, null, rowType), rowType);
+        return collectionExecutor.aggregate(distinctPipeline(fieldName, null, rowType, singleValueRowType), rowType);
     }
 
     // Routes distinct through a $group/$project pipeline (like groupBy) so each distinct scalar value
     // comes back as a {fieldName: value} document decodable into the mapped entity type, as documented.
     // The driver's native distinct(fieldName, entityClass) decodes each raw VALUE with the entity codec
     // and throws BsonInvalidOperationException for any scalar field.
-    private static List<Bson> distinctPipeline(final String fieldName, final Bson filter, final Class<?> rowType) {
+    private static List<Bson> distinctPipeline(final String fieldName, final Bson filter, final Class<?> rowType, final boolean singleValueRowType) {
         MongoDBBase.checkGroupFieldPath(fieldName);
 
-        final List<Bson> pipeline = new ArrayList<>(3);
-
-        if (filter != null) {
-            pipeline.add(Aggregates.match(filter));
-        }
-
-        pipeline.add(new Document("$group", new Document("_id", "$" + fieldName)));
+        final Bson groupStage = new Document("$group", new Document("_id", "$" + fieldName));
+        final Bson tailStage;
 
         // A single-value rowType (e.g. String) reads the value straight from the {_id: value} group rows (readRow
         // uses an _id-only row's id). Re-projecting it as {fieldName: "$_id"} would nest a dotted fieldName
         // ("a.b" -> {a: {b: value}}), and the scalar conversion would then receive the embedded document.
-        if (isSingleValueRowType(rowType)) {
-            if (rowType.isPrimitive()) {
-                // Primitive conversion would turn a null key into a real-looking default value.
-                pipeline.add(new Document("$match", new Document("_id", new Document("$ne", null))));
-            }
+        if (singleValueRowType) {
+            // Converting a null key to a primitive default (0, false) or a non-null empty holder (Optional.empty(), Nullable.empty(), ...)
+            // would fabricate a real-looking value; same rule as MongoCollectionExecutor.groupBy.
+            tailStage = MongoCollectionExecutor.excludesNullGroupKey(rowType) ? MongoCollectionExecutor.nonNullGroupKeyMatch("_id") : null;
         } else {
             final Document project = new Document("_id", 0).append(fieldName, "$_id");
 
-            pipeline.add(new Document("$project", MongoDBBase.rebuildEmbeddedIdProjection(project)));
+            tailStage = new Document("$project", fieldName.startsWith("_id.") ? MongoDBBase.rebuildEmbeddedIdProjection(project) : project);
         }
 
-        return pipeline;
+        if (filter == null) {
+            return tailStage == null ? List.of(groupStage) : List.of(groupStage, tailStage);
+        } else {
+            final Bson matchStage = Aggregates.match(filter);
+
+            return tailStage == null ? List.of(matchStage, groupStage) : List.of(matchStage, groupStage, tailStage);
+        }
     }
 
     private static boolean isSingleValueRowType(final Class<?> rowType) {
@@ -4049,7 +4135,10 @@ public final class MongoCollectionMapper<T> {
         // as beans, the {fieldName: "$_id"} projection nested a dotted fieldName ({a: {b: v}}, {_id: {part: v}}), so the
         // value read was the embedded document (a Binary failed with NullPointerException, a Code came back as
         // Code{code=null}), and the server's $project returned a Code or Symbol as plain text, which could not be read back.
-        if (MongoDBBase.isBsonValueClass(rowType)) {
+        // WHY TimeZone (and every subclass) too, the same rule as MongoCollectionExecutor.isSingleValueType: MongoDBBase reads it
+        // as one value, the stored zone id, although its Type is a bean; routed as a bean, distinct/groupBy of a dotted field
+        // converted the nested {a: {b: zone}} document and failed.
+        if (MongoDBBase.isBsonValueClass(rowType) || TimeZone.class.isAssignableFrom(rowType)) {
             return true;
         }
 
@@ -4088,9 +4177,9 @@ public final class MongoCollectionMapper<T> {
      * @param fieldName the name of the field to get distinct values from
      * @param filter the query filter to match entities before extracting distinct values
      * @return a Stream of entities containing only the distinct field values from matching entities. Matching documents that
-     *         lack the field follow the same primitive/reference null-group behavior as {@link #distinct(String)}
-     * @throws IllegalArgumentException if {@code fieldName} is null, empty, or contains an empty path segment (such as {@code "a..b"}),
-     *         or if {@code filter} is null
+     *         lack the field follow the same null-group rule as {@link #distinct(String)}
+     * @throws IllegalArgumentException if {@code fieldName} is null, empty, contains an empty path segment (such as {@code "a..b"}),
+     *         or has a path segment starting with {@code '$'}, or if {@code filter} is null
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
@@ -4102,7 +4191,7 @@ public final class MongoCollectionMapper<T> {
         N.checkArgNotEmpty(fieldName, cs.fieldName);
         N.checkArgNotNull(filter, cs.filter);
 
-        return collectionExecutor.aggregate(distinctPipeline(fieldName, filter, rowType), rowType);
+        return collectionExecutor.aggregate(distinctPipeline(fieldName, filter, rowType, singleValueRowType), rowType);
     }
 
     /**
@@ -4158,8 +4247,10 @@ public final class MongoCollectionMapper<T> {
      * {@code $project} stage and receives each group key directly, converted to {@code T}; a {@link Document}
      * {@code T} likewise receives the raw {@code {_id: <key>}} group documents.</p>
      *
-     * <p>For a single-value row type, the null-key group is omitted if the mapper was created with a primitive
-     * class token (such as {@code int.class}); a wrapper or reference single-value type receives a {@code null} element.</p>
+     * <p>For a single-value row type, the null-key group is omitted if the row type's default value is not {@code null}
+     * (a primitive class token such as {@code int.class}, or {@code Optional}, {@code OptionalInt}, {@code Nullable} and
+     * similar holders); a plain wrapper or reference single-value type receives a {@code null} element. An array key that
+     * merely contains {@code null} (such as {@code [1, null]}) is an ordinary group and is never omitted.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4174,9 +4265,9 @@ public final class MongoCollectionMapper<T> {
      * stream.</p>
      *
      * @param fieldName the field name to group entities by; a dotted path such as {@code "a.b"} groups by
-     *        the nested field, and each segment must be nonempty
+     *        the nested field, and each segment must be nonempty and must not start with {@code '$'}
      * @return a Stream of entities representing grouped results
-     * @throws IllegalArgumentException if {@code fieldName} is null, empty, or contains an empty path segment (such as {@code "a..b"})
+     * @throws IllegalArgumentException if {@code fieldName} is null, empty, or contains an empty or {@code '$'}-prefixed path segment (such as {@code "a..b"} or {@code "$status"})
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
@@ -4202,8 +4293,10 @@ public final class MongoCollectionMapper<T> {
      * as the nested document {@code {a: {b: <value>}}}.</p>
      *
      * <p>If {@code fieldNames} contains only one distinct field and the mapper has a single-value row type,
-     * each group key is converted to that type. A primitive class token (such as {@code int.class}) omits the
-     * null-key group; a wrapper or reference single-value type receives a {@code null} element. With two or more
+     * each group key is converted to that type. A single-value type whose default value is not {@code null} (a primitive
+     * class token such as {@code int.class}, or {@code Optional}, {@code OptionalInt}, {@code Nullable} and similar holders)
+     * omits the null-key group; a plain wrapper or reference single-value type receives a {@code null} element (an array key
+     * that merely contains {@code null}, such as {@code [1, null]}, is an ordinary group and is never omitted). With two or more
      * distinct fields each row carries one value per field, so a single-value {@code T} cannot hold it: consuming
      * the returned stream then fails with {@link IllegalArgumentException}. Exception: dotted fields under one top-level
      * field (such as {@code "a.b"} and {@code "a.c"}) arrive as the single nested document {@code {a: {b: ..., c: ...}}},
@@ -4223,10 +4316,10 @@ public final class MongoCollectionMapper<T> {
      * stream.</p>
      *
      * @param fieldNames collection of field names to group entities by.
-     *        Dotted paths produce nested key fields; paths must have nonempty segments, and no path may be an ancestor of another.
+     *        Dotted paths produce nested key fields; paths must have nonempty segments that do not start with {@code '$'}, and no path may be an ancestor of another.
      * @return a Stream of entities representing grouped results
      * @throws IllegalArgumentException if {@code fieldNames} is null or empty,
-     *         contains a null path, an empty path segment or overlapping paths
+     *         contains a null path, an empty or {@code '$'}-prefixed path segment, or overlapping paths
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
@@ -4267,9 +4360,9 @@ public final class MongoCollectionMapper<T> {
      * stream.</p>
      *
      * @param fieldName the field name to group entities by; a dotted path such as {@code "a.b"} groups by
-     *        the nested field, and each segment must be nonempty
+     *        the nested field, and each segment must be nonempty and must not start with {@code '$'}
      * @return a Stream of entities with group information and counts
-     * @throws IllegalArgumentException if {@code fieldName} is null, empty, or contains an empty path segment (such as {@code "a..b"}),
+     * @throws IllegalArgumentException if {@code fieldName} is null, empty, or contains an empty or {@code '$'}-prefixed path segment (such as {@code "a..b"} or {@code "$status"}),
      *         or if {@code fieldName} is {@code "count"} or starts
      *         with {@code "count."} (it would collide with the count column), and the mapped type is not {@link Document}
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
@@ -4316,10 +4409,10 @@ public final class MongoCollectionMapper<T> {
      * stream.</p>
      *
      * @param fieldNames collection of field names to group entities by.
-     *        Dotted paths produce nested key fields; paths must have nonempty segments, and no path may be an ancestor of another.
+     *        Dotted paths produce nested key fields; paths must have nonempty segments that do not start with {@code '$'}, and no path may be an ancestor of another.
      * @return a Stream of entities with group information and counts
      * @throws IllegalArgumentException if {@code fieldNames} is null or empty,
-     *         contains a null path, an empty path segment or overlapping paths, or if {@code fieldNames} contains {@code "count"} or
+     *         contains a null path, an empty or {@code '$'}-prefixed path segment, or overlapping paths, or if {@code fieldNames} contains {@code "count"} or
      *         a path starting with {@code "count."} (either would collide with the count column), and the mapped type is not {@link Document}
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed

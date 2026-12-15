@@ -51,12 +51,12 @@ class CqlBuilderCommentTest {
     }
 
     private static java.util.stream.Stream<Arguments> batchExpressions() {
-        return java.util.stream.Stream.of(Arguments.of("1 /* ; USING fake */", "1 "), Arguments.of("1 -- ; USING fake\n", "1 "),
+        return java.util.stream.Stream.of(Arguments.of("1 /* ; USING fake */", "1"), Arguments.of("1 -- ; USING fake\n", "1"),
                 Arguments.of("$$a;b$$", "$$a;b$$"), Arguments.of("'O''Brien; USING fake'", "'O''Brien; USING fake'"));
     }
 
     private static java.util.stream.Stream<Arguments> insertExpressions() {
-        return java.util.stream.Stream.of(Arguments.of("1 /* USING fake */", "1 "), Arguments.of("1 -- USING fake\n", "1 "),
+        return java.util.stream.Stream.of(Arguments.of("1 /* USING fake */", "1"), Arguments.of("1 -- USING fake\n", "1"),
                 Arguments.of("'a''b USING fake'", "'a''b USING fake'"));
     }
 }

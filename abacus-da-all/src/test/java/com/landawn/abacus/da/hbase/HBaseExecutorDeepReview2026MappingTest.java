@@ -1727,7 +1727,7 @@ class HBaseExecutorDeepReview2026MappingTest {
         assertAll(checks);
     }
 
-    // Fix round (fixA): a nested bean created for a row is assigned to its property once, after the last cell.
+    // A nested bean created for a row is assigned to its property once, after the last cell.
 
     private static Result nestedCopyRow() {
         return resultOf(cellOf("held", "count", 1, "4"), cellOf("homeValue", "firstName", 1, "s1"), cellOf("home_value", "count", 1, "9"),

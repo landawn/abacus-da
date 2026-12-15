@@ -384,7 +384,8 @@ public class CosmosContainerExecutorTest extends MockitoTestBase {
 
     /**
      * A raw sub-query whose user-written bindings sit next to a coalesce ({@code ???}) is counted the same way abacus-query counts its
-     * bindings, so the parameters line up; a raw {@code ?} that is not a binding (a ternary) is still rejected as a count mismatch.
+     * bindings, so the parameters line up; a raw {@code ?} that is not a binding (a ternary) is not counted either (it was rejected as a
+     * count mismatch before 2026-11-20).
      */
     @Test
     public void testCoalesceNextToRawSubQueryBindingAndRawQuestionMarkMismatch_verifyCN() {
@@ -401,8 +402,11 @@ public class CosmosContainerExecutorTest extends MockitoTestBase {
         assertEquals(Arrays.asList("@p0", "@p1"), spec.getParameters().stream().map(p -> p.getName()).toList());
         assertEquals(Arrays.asList("1", "a"), spec.getParameters().stream().map(p -> p.getValue(String.class)).toList());
 
-        assertThrows(IllegalArgumentException.class,
-                () -> executor.streamItems(Filters.and(Filters.eq("id", "1"), Filters.expr("(score > 0 ? score ?? 0 : 1) > 0")), TestItem.class));
+        executor.streamItems(Filters.and(Filters.eq("id", "1"), Filters.expr("(score > 0 ? score ?? 0 : 1) > 0")), TestItem.class).toList();
+
+        final SqlQuerySpec ternary = specCaptor.getValue();
+        assertEquals("SELECT * FROM test_item c WHERE (c.id = @p0) AND ((c.score > 0 ? c.score ?? 0 : 1) > 0)", ternary.getQueryText());
+        assertEquals(Arrays.asList("1"), ternary.getParameters().stream().map(p -> p.getValue(String.class)).toList());
     }
 
     /**
@@ -896,7 +900,7 @@ public class CosmosContainerExecutorTest extends MockitoTestBase {
     }
 
     /**
-     * Every coalesce shape that is combined with a bound parameter, rendered one by one so that each is proven on its own (HEAD
+     * Every coalesce shape that is combined with a bound parameter, rendered one by one so that each is proven on its own (the earlier code
      * counted each {@code ??} as two placeholders and rejected every one of them with "Query parameter count mismatch"): a coalesce
      * before or after the bound condition, a chained coalesce, no spaces around {@code ??}, and several bound values. The last entry
      * pins that a coalesce without any bound parameter was, and still is, passed through unchanged.
@@ -1003,7 +1007,7 @@ public class CosmosContainerExecutorTest extends MockitoTestBase {
 
     /**
      * Every ESCAPE shape compared as one list, so each is proven on its own (the sliceT/verifyCN tests stop at their first assertion
-     * on HEAD, which qualified every keyword below as {@code c.escape}): single- and double-quoted escape literal, mixed keyword case,
+     * in earlier versions, which qualified every keyword below as {@code c.escape}): single- and double-quoted escape literal, mixed keyword case,
      * NOT LIKE, two LIKE ... ESCAPE predicates in one expression, and next to a bound parameter. The last two entries pin that a
      * property named {@code escape} that is not followed by a string literal is still qualified.
      */
@@ -1069,20 +1073,24 @@ public class CosmosContainerExecutorTest extends MockitoTestBase {
     /**
      * Regression: Cosmos DB literals ({@code true}, {@code false}, {@code null}, {@code undefined}) are case-sensitive
      * and must be lower case, but SCREAMING_SNAKE_CASE upper-cases every token of a raw expression. A keyword-named
-     * property is still alias-qualified and keeps its spelling.
+     * property path ({@code null.x}) is still alias-qualified and keeps its spelling; a bare literal spelling that is not a property of
+     * the entity is the literal, also from a value condition ({@code Filters.eq("null", 1)} renders {@code null = @p0}, as of the
+     * 2026-11-20 change).
      */
     @Test
     public void testLiteralKeywordsAreLowerCasedForCosmos() {
         final CosmosContainerExecutor screamingExecutor = new CosmosContainerExecutor(mockCosmosContainer, NamingPolicy.SCREAMING_SNAKE_CASE);
 
         final List<String> queries = captureConditionQueries(screamingExecutor, Filters.expr("active = true AND deleted = false"),
-                Filters.expr("score = null OR score = undefined"), Filters.isTrue("active"), Filters.isNull("score"), Filters.eq("null", 1));
+                Filters.expr("score = null OR score = undefined"), Filters.isTrue("active"), Filters.isNull("score"), Filters.eq("null.x", 1),
+                Filters.eq("null", 1));
 
         assertEquals("SELECT * FROM TEST_ITEM c WHERE c.ACTIVE = true AND c.DELETED = false", queries.get(0));
         assertEquals("SELECT * FROM TEST_ITEM c WHERE c.SCORE = null OR c.SCORE = undefined", queries.get(1));
         assertEquals("SELECT * FROM TEST_ITEM c WHERE c.ACTIVE = true", queries.get(2));
         assertEquals("SELECT * FROM TEST_ITEM c WHERE IS_NULL(c.SCORE)", queries.get(3));
-        assertEquals("SELECT * FROM TEST_ITEM c WHERE c.NULL = @p0", queries.get(4));
+        assertEquals("SELECT * FROM TEST_ITEM c WHERE c.NULL.X = @p0", queries.get(4));
+        assertEquals("SELECT * FROM TEST_ITEM c WHERE null = @p0", queries.get(5));
     }
 
     /** Adding logical operand positions must preserve literals, real operators, existing aliases, and quoted text. */
@@ -1251,8 +1259,8 @@ public class CosmosContainerExecutorTest extends MockitoTestBase {
                         captureQuery_sliceE(executor, null, Filters.expr("meta.prénom = 'x' AND tags[0].a$b = 1"), TestItem.class)),
                 () -> assertEquals("SELECT * FROM test_item c WHERE udf.like(c.name) AND c.name = 'c.value' AND c.values = 1 AND c.topic = 2",
                         captureQuery_sliceE(executor, null, Filters.expr("udf.like(name) AND name = 'c.value' AND values = 1 AND topic = 2"), TestItem.class)),
-                () -> assertEquals("SELECT * FROM TEST_ITEM c WHERE c.NULL = @p0",
-                        captureQuery_sliceE(screaming, null, Filters.eq("null", 1), TestItem.class)));
+                () -> assertEquals("SELECT * FROM TEST_ITEM c WHERE c.NULL.X = @p0",
+                        captureQuery_sliceE(screaming, null, Filters.eq("null.x", 1), TestItem.class)));
     }
 
     /**
@@ -1470,7 +1478,7 @@ public class CosmosContainerExecutorTest extends MockitoTestBase {
     }
 
     /**
-     * Regression (outside review): the unary-NOT rule took every ESCAPE after NOT as the keyword that continues a predicate, but
+     * Regression: the unary-NOT rule took every ESCAPE after NOT as the keyword that continues a predicate, but
      * ESCAPE is a keyword only before a string literal ({@code LIKE 'a!%' ESCAPE '!'}); anywhere else it is a property name. So
      * after an operator {@code active = NOT escape} read NOT as a property and juxtaposed two operands
      * ({@code c.active = c["NOT"] c["escape"]}), which Cosmos DB rejects. NOT is now the keyword there, and an ESCAPE followed by a
@@ -1496,11 +1504,11 @@ public class CosmosContainerExecutorTest extends MockitoTestBase {
     }
 
     /**
-     * Pins (fixC) the two followers the unary-NOT rule leaves to the identifier scan, which keeps a name before {@code (} (a
-     * function call) or {@code :} (an object key) as written. NOT before {@code (} is therefore always the keyword: after an
-     * operator, after AND/OR, nested, glued to the parenthesis or as a conditional's branch; every output parses with the Cosmos DB
-     * grammar. Before {@code :} a property named {@code not} (a conditional's true branch) stays bare and Cosmos DB rejects the
-     * query as a syntax error (loud; the object-key rule is left for decision, report 2026-10-27 "Left for a decision" item 12).
+     * Pins the two followers the unary-NOT rule leaves to the identifier scan, which keeps a name before {@code (} (a
+     * function call) or before {@code :} right after {@code &#123;} or a comma (an object key) as written. NOT before {@code (} is
+     * therefore always the keyword: after an operator, after AND/OR, nested, glued to the parenthesis or as a conditional's branch;
+     * every output parses with the Cosmos DB grammar. Before a ternary's {@code :} a property named {@code not} (the conditional's
+     * true branch) is qualified like any other operand; it used to stay bare, which Cosmos DB rejects as a syntax error.
      */
     @Test
     public void testUnaryNotBeforeParenthesisOrColonIsLeftAsWritten_fixC() {
@@ -1522,39 +1530,268 @@ public class CosmosContainerExecutorTest extends MockitoTestBase {
                 () -> assertEquals("SELECT * FROM test_item c WHERE c.flag ? NOT (c.deleted = true) : c.active", queries.get(7)),
                 // NOT after an object key's colon is the keyword as well.
                 () -> assertEquals("SELECT * FROM test_item c WHERE {\"a\": NOT c.deleted} = {\"a\": true}", queries.get(8)),
-                // Left for decision: the name before ':' is taken as an object key and not qualified (Cosmos DB: syntax error).
-                () -> assertEquals("SELECT * FROM test_item c WHERE c.active = c.flag ? not : c.deleted", queries.get(9)),
-                () -> assertEquals("SELECT * FROM test_item c WHERE (c.flag ? not : c.score) = 1", queries.get(10)),
+                // A name before ':' is an object key only right after '{' or ','; a conditional's true branch named not is a property.
+                () -> assertEquals("SELECT * FROM test_item c WHERE c.active = c.flag ? c[\"not\"] : c.deleted", queries.get(9)),
+                () -> assertEquals("SELECT * FROM test_item c WHERE (c.flag ? c[\"not\"] : c.score) = 1", queries.get(10)),
                 () -> assertEquals("SELECT * FROM TEST_ITEM c WHERE c.ACTIVE = NOT (c.DELETED = true)", screaming.get(0)),
                 () -> assertEquals("SELECT * FROM TEST_ITEM c WHERE c.ACTIVE AND NOT(NOT(c.DELETED))", screaming.get(1)));
     }
 
     /**
-     * Pins two limitations documented on {@link CosmosContainerExecutor#streamItems(com.landawn.abacus.query.condition.Condition, Class)}:
-     * a {@code ?} conditional operator counts as a placeholder once the condition carries parameter values ({@code IIF} works), and a
-     * path through a bean-typed property is rendered with the sub-entity class's table name ({@code c.address.city} for
-     * {@code homeAddress.city}), while a {@code @Column}-annotated bean property is an ordinary path and the bracket accessor is sent
-     * as written.
+     * Pins the conditional-operator and sub-entity rules documented on
+     * {@link CosmosContainerExecutor#streamItems(com.landawn.abacus.query.condition.Condition, Class)}: a {@code ?} conditional operator
+     * is not a placeholder, also when the condition carries parameter values (it counted as one before 2026-11-20, so this failed with a
+     * count mismatch), {@code IIF} works too, and a condition on a path through a bean-typed property addresses the document path
+     * ({@code c.home_address.city} for {@code homeAddress.city}; before 2026-11-21 it was rendered with the sub-entity class's table
+     * name, {@code c.sub_entity_address.city}) while selecting through it is rejected; a {@code @Column}-annotated bean property is an
+     * ordinary path and the bracket accessor is sent as written.
      */
     @Test
     public void testDocumentedConditionalOperatorAndSubEntityPathLimitations_sliceE() {
-        final IllegalArgumentException ternary = assertThrows(IllegalArgumentException.class,
-                () -> executor.streamItems(Filters.and(Filters.eq("id", "x"), Filters.expr("(flag ? name : id) = 'a'")), TestItem.class));
+        org.junit.jupiter.api.Assertions
+                .assertAll(
+                        () -> assertEquals("SELECT * FROM test_item c WHERE (c.id = @p0) AND ((c.flag ? c.name : c.id) = 'a')",
+                                captureQuery_sliceE(executor, null, Filters.and(Filters.eq("id", "x"), Filters.expr("(flag ? name : id) = 'a'")),
+                                        TestItem.class)),
+                        () -> assertEquals("SELECT * FROM test_item c WHERE (c.id = @p0) AND (IIF(c.flag, c.name, c.id) = 'a')",
+                                captureQuery_sliceE(executor, null, Filters.and(Filters.eq("id", "x"), Filters.expr("IIF(flag, name, id) = 'a'")),
+                                        TestItem.class)),
+                        () -> assertEquals("SELECT * FROM test_item c WHERE (c.flag ? c.name : c.id) = 'a'",
+                                captureQuery_sliceE(executor, null, Filters.expr("(flag ? name : id) = 'a'"), TestItem.class)),
+                        () -> assertEquals("SELECT * FROM sub_entity_owner c WHERE c.home_address.city = @p0",
+                                captureQuery_sliceE(executor, null, Filters.eq("homeAddress.city", "x"), SubEntityOwner.class)),
+                        () -> assertEquals("SELECT * FROM sub_entity_owner c WHERE c[\"homeAddress\"][\"city\"] = 'x'",
+                                captureQuery_sliceE(executor, null, Filters.expr("c[\"homeAddress\"][\"city\"] = 'x'"), SubEntityOwner.class)),
+                        () -> assertEquals("SELECT * FROM column_address_owner c WHERE c.home_address.city = @p0",
+                                captureQuery_sliceE(executor, null, Filters.eq("homeAddress.city", "x"), ColumnAddressOwner.class)),
+                        () -> assertEquals("SELECT VALUE { \"id\": c.id, \"homeAddress\": c.home_address } FROM column_address_owner c",
+                                captureQuery_sliceE(executor, List.of("id", "homeAddress"), null, ColumnAddressOwner.class)),
+                        // selecting through a sub-entity property is rejected (the value could not be read back into the entity)
+                        () -> assertTrue(assertThrows(IllegalArgumentException.class,
+                                () -> executor.streamItems(List.of("id", "homeAddress.city"), null, SubEntityOwner.class)).getMessage().contains("@Column")),
+                        () -> assertTrue(
+                                assertThrows(IllegalArgumentException.class, () -> executor.streamItems(List.of("homeAddress"), null, SubEntityOwner.class))
+                                        .getMessage()
+                                        .contains("bracket accessor")));
+    }
 
-        org.junit.jupiter.api.Assertions.assertAll(
-                () -> assertEquals("Query parameter count mismatch: expected 1 placeholders but found 2", ternary.getMessage()),
-                () -> assertEquals("SELECT * FROM test_item c WHERE (c.id = @p0) AND (IIF(c.flag, c.name, c.id) = 'a')",
-                        captureQuery_sliceE(executor, null, Filters.and(Filters.eq("id", "x"), Filters.expr("IIF(flag, name, id) = 'a'")), TestItem.class)),
-                () -> assertEquals("SELECT * FROM test_item c WHERE (c.flag ? c.name : c.id) = 'a'",
-                        captureQuery_sliceE(executor, null, Filters.expr("(flag ? name : id) = 'a'"), TestItem.class)),
-                () -> assertEquals("SELECT * FROM sub_entity_owner c WHERE c.sub_entity_address.city = @p0",
-                        captureQuery_sliceE(executor, null, Filters.eq("homeAddress.city", "x"), SubEntityOwner.class)),
-                () -> assertEquals("SELECT * FROM sub_entity_owner c WHERE c[\"homeAddress\"][\"city\"] = 'x'",
-                        captureQuery_sliceE(executor, null, Filters.expr("c[\"homeAddress\"][\"city\"] = 'x'"), SubEntityOwner.class)),
-                () -> assertEquals("SELECT * FROM column_address_owner c WHERE c.home_address.city = @p0",
-                        captureQuery_sliceE(executor, null, Filters.eq("homeAddress.city", "x"), ColumnAddressOwner.class)),
-                () -> assertEquals("SELECT VALUE { \"id\": c.id, \"homeAddress\": c.home_address } FROM column_address_owner c",
-                        captureQuery_sliceE(executor, List.of("id", "homeAddress"), null, ColumnAddressOwner.class)));
+    @Test
+    public void testReadManyRejectsNullIdentityElement() {
+        final List<CosmosItemIdentity> withNull = Arrays.asList(new CosmosItemIdentity(partitionKey, "id1"), null);
+
+        assertThrows(IllegalArgumentException.class, () -> executor.readMany(withNull, TestItem.class));
+        assertThrows(IllegalArgumentException.class, () -> executor.readMany(withNull, "session-1", TestItem.class));
+        verifyNoInteractions(mockCosmosContainer);
+    }
+
+    @Test
+    public void testProjectionAndClauseBoundariesIgnoreQuotedKeywordsCommasAndQuotes() {
+        org.junit.jupiter.api.Assertions.assertAll(() -> assertEquals(
+                "SELECT VALUE { \"whereNote\": c[\"ship WHERE available\"], \"fromStore\": c[\"ship FROM store\"], \"fullName\": c[\"last, first\"], \"asProp\": c[\"a AS b\"] } FROM quoted_column_item c WHERE c.score > 1",
+                captureQuery_sliceE(executor, List.of("whereNote", "fromStore", "fullName", "asProp"), Filters.expr("score > 1"), QuotedColumnItem.class)),
+                () -> assertEquals("SELECT * FROM test_item c WHERE c.id = @p0",
+                        captureQuery_sliceE(executor, List.of("*"), Filters.eq("id", "1"), TestItem.class)));
+    }
+
+    @Test
+    public void testKeywordPropertiesWithBitwiseConcatBracketObjectTernaryAndSpacedDots() {
+        final List<String> queries = captureConditionQueries(executor, Filters.expr("desc || '-v2' = 'fast-v2'"), Filters.expr("('v-' || desc) = 'v-1'"),
+                Filters.expr("(order | 1) = 3 AND (order & 1) = 1 AND (order ^ 1) = 0"), Filters.expr("flags = ~order AND flags = (1 | order)"),
+                Filters.expr("[order, group] = tags"), Filters.expr("{\"k\": order} = meta"), Filters.expr("flag ? name : order"),
+                Filters.expr("c. value = 1 AND c .order = 2 AND tags[0]. group = 3 AND order .value = 4"), Filters.expr("x = 1. OR active"));
+
+        assertEquals("SELECT * FROM test_item c WHERE c[\"desc\"] || '-v2' = 'fast-v2'", queries.get(0));
+        assertEquals("SELECT * FROM test_item c WHERE ('v-' || c[\"desc\"]) = 'v-1'", queries.get(1));
+        assertEquals("SELECT * FROM test_item c WHERE (c[\"order\"] | 1) = 3 AND (c[\"order\"] & 1) = 1 AND (c[\"order\"] ^ 1) = 0", queries.get(2));
+        assertEquals("SELECT * FROM test_item c WHERE c.flags = ~c[\"order\"] AND c.flags = (1 | c[\"order\"])", queries.get(3));
+        assertEquals("SELECT * FROM test_item c WHERE [c[\"order\"], c[\"group\"]] = c.tags", queries.get(4));
+        assertEquals("SELECT * FROM test_item c WHERE {\"k\": c[\"order\"]} = c.meta", queries.get(5));
+        assertEquals("SELECT * FROM test_item c WHERE c.flag ? c.name : c[\"order\"]", queries.get(6));
+        assertEquals("SELECT * FROM test_item c WHERE c[\"value\"] = 1 AND c[\"order\"] = 2 AND c.tags[0][\"group\"] = 3 AND c[\"order\"][\"value\"] = 4",
+                queries.get(7));
+        assertEquals("SELECT * FROM test_item c WHERE c.x = 1. OR c.active", queries.get(8));
+    }
+
+    @Test
+    public void testIsNullAndIsPlaceholderBoundariesInComplexExpressions() {
+        final List<String> queries = captureConditionQueries(executor, Filters.expr("x IS nullIf(y)"),
+                Filters.exists(Filters.subQuery("SELECT VALUE is ?? 'none' FROM is IN c.tags")), Filters.expr("flag ? x IS NULL : false"),
+                Filters.expr("{\"missing\": x IS NULL} = meta"), Filters.expr("{\"a\": 1} IS NULL"), Filters.expr("flag = x IS NULL"),
+                Filters.expr("x ?? y IS NULL"));
+
+        assertEquals("SELECT * FROM test_item c WHERE c.x IS nullIf(c.y)", queries.get(0));
+        assertEquals("SELECT * FROM test_item c WHERE EXISTS (SELECT VALUE is ?? 'none' FROM is IN c.tags)", queries.get(1));
+        assertEquals("SELECT * FROM test_item c WHERE c.flag ? IS_NULL(c.x) : false", queries.get(2));
+        assertEquals("SELECT * FROM test_item c WHERE {\"missing\": IS_NULL(c.x)} = c.meta", queries.get(3));
+        assertEquals("SELECT * FROM test_item c WHERE IS_NULL({\"a\": 1})", queries.get(4));
+        assertEquals("SELECT * FROM test_item c WHERE c.flag = IS_NULL(c.x)", queries.get(5));
+        assertEquals("SELECT * FROM test_item c WHERE IS_NULL(c.x ?? c.y)", queries.get(6));
+    }
+
+    /**
+     * Regression guard: the IS NULL operand scan must tell a positional placeholder in operand position from a ternary conditional
+     * delimiter. A scan that stopped at every standalone {@code ?} (an intermediate state of the ternary fix, never released) left
+     * {@code (? IS NULL OR t = ?)} unrewritten as {@code (@p0 IS null OR ...)}, which Cosmos DB rejects. A placeholder stays inside the
+     * operand, while a ternary conditional delimiter (after a complete operand and followed by text) ends it; the ternary cases are the
+     * ones 70399ed got wrong.
+     */
+    @Test
+    public void testIsNullOperandKeepsPlaceholderButStopsAtTernaryDelimiter() {
+        final List<String> queries = captureConditionQueries(executor,
+                Filters.exists(Filters.subQuery("SELECT VALUE t FROM t IN c.tags WHERE ? IS NULL", Arrays.asList("a"))),
+                Filters.exists(Filters.subQuery("SELECT VALUE t FROM t IN c.tags WHERE (? IS NULL OR t = ?)", Arrays.asList("a", "a"))),
+                Filters.exists(Filters.subQuery("SELECT VALUE t FROM t IN c.tags WHERE t.a + ? IS NULL", Arrays.asList("a"))),
+                Filters.exists(Filters.subQuery("SELECT VALUE t FROM t IN c.tags WHERE t.a ?? ? IS NOT NULL", Arrays.asList("a"))),
+                Filters.exists(Filters.subQuery("SELECT VALUE t FROM t IN c.tags WHERE t.b = 1 AND ? + t.a IS NULL", Arrays.asList("a"))),
+                Filters.exists(Filters.subQuery("SELECT VALUE t FROM t IN c.tags WHERE t.a ??? IS NULL", Arrays.asList("a"))),
+                Filters.exists(Filters.subQuery("SELECT VALUE t FROM t IN c.tags WHERE (t.flag ? t.a IS NULL : false)")),
+                Filters.expr("flag ? x ?? y IS NULL : false"), Filters.expr("(flag) ? x IS NOT NULL : false"),
+                Filters.expr("flag ?? other ? x IS NULL : false"));
+
+        assertEquals("SELECT * FROM test_item c WHERE EXISTS (SELECT VALUE t FROM t IN c.tags WHERE IS_NULL(@p0))", queries.get(0));
+        assertEquals("SELECT * FROM test_item c WHERE EXISTS (SELECT VALUE t FROM t IN c.tags WHERE (IS_NULL(@p0) OR t = @p1))", queries.get(1));
+        assertEquals("SELECT * FROM test_item c WHERE EXISTS (SELECT VALUE t FROM t IN c.tags WHERE IS_NULL(t.a + @p0))", queries.get(2));
+        assertEquals("SELECT * FROM test_item c WHERE EXISTS (SELECT VALUE t FROM t IN c.tags WHERE NOT IS_NULL(t.a ?? @p0))", queries.get(3));
+        assertEquals("SELECT * FROM test_item c WHERE EXISTS (SELECT VALUE t FROM t IN c.tags WHERE t.b = 1 AND IS_NULL(@p0 + t.a))", queries.get(4));
+        assertEquals("SELECT * FROM test_item c WHERE EXISTS (SELECT VALUE t FROM t IN c.tags WHERE IS_NULL(t.a ??@p0))", queries.get(5));
+        assertEquals("SELECT * FROM test_item c WHERE EXISTS (SELECT VALUE t FROM t IN c.tags WHERE (t.flag ? IS_NULL(t.a) : false))", queries.get(6));
+        assertEquals("SELECT * FROM test_item c WHERE c.flag ? IS_NULL(c.x ?? c.y) : false", queries.get(7));
+        assertEquals("SELECT * FROM test_item c WHERE (c.flag) ? NOT IS_NULL(c.x) : false", queries.get(8));
+        assertEquals("SELECT * FROM test_item c WHERE c.flag ?? c.other ? IS_NULL(c.x) : false", queries.get(9));
+    }
+
+    /**
+     * Regression: an unmatched {@code [} (or {@code &#123;}) before the IS NULL operand ended the operand scan with an empty operand, so
+     * {@code [x IS NULL]} stayed {@code [c.x IS null]}, which Cosmos DB rejects. It now bounds the operand like an unmatched {@code (}.
+     */
+    @Test
+    public void testIsNullOperandStopsAtEnclosingArrayBracket() {
+        final List<String> queries = captureConditionQueries(executor, Filters.expr("[x IS NULL]"), Filters.expr("ARRAY_CONTAINS([x IS NULL], true)"),
+                Filters.expr("[1, x IS NOT NULL] = tags"), Filters.expr("{\"a\": [x IS NULL]} = meta"), Filters.expr("(x IS NULL)"));
+
+        assertEquals("SELECT * FROM test_item c WHERE [IS_NULL(c.x)]", queries.get(0));
+        assertEquals("SELECT * FROM test_item c WHERE ARRAY_CONTAINS([IS_NULL(c.x)], true)", queries.get(1));
+        assertEquals("SELECT * FROM test_item c WHERE [1, NOT IS_NULL(c.x)] = c.tags", queries.get(2));
+        assertEquals("SELECT * FROM test_item c WHERE {\"a\": [IS_NULL(c.x)]} = c.meta", queries.get(3));
+        assertEquals("SELECT * FROM test_item c WHERE (IS_NULL(c.x))", queries.get(4));
+    }
+
+    /**
+     * Regression: every name directly before {@code :} was treated as an object-literal key and left unqualified, so the true branch of
+     * a ternary stayed bare ({@code flag ? b : d} rendered {@code c.flag ? b : c.d}). Only a name right after {@code &#123;} or a
+     * comma is an object member key; real keys of an object literal stay unqualified.
+     */
+    @Test
+    public void testTernaryTrueBranchIsQualifiedButObjectLiteralKeysAreNot() {
+        final List<String> queries = captureConditionQueries(executor, Filters.expr("flag ? b : d"), Filters.expr("flag?b:d"),
+                Filters.expr("flag ? a ?? b : d"), Filters.expr("flag ? order : d"), Filters.expr("{a: x} = meta"), Filters.expr("{\"k\": 1, b: x} = meta"),
+                Filters.expr("{a: flag ? b : d, e: f} = meta"), Filters.expr("flag ? a ?? order : d"), Filters.expr("flag ? true : false"));
+
+        assertEquals("SELECT * FROM test_item c WHERE c.flag ? c.b : c.d", queries.get(0));
+        assertEquals("SELECT * FROM test_item c WHERE c.flag?c.b:c.d", queries.get(1));
+        assertEquals("SELECT * FROM test_item c WHERE c.flag ? c.a ?? c.b : c.d", queries.get(2));
+        assertEquals("SELECT * FROM test_item c WHERE c.flag ? c[\"order\"] : c.d", queries.get(3));
+        assertEquals("SELECT * FROM test_item c WHERE {a: c.x} = c.meta", queries.get(4));
+        assertEquals("SELECT * FROM test_item c WHERE {\"k\": 1, b: c.x} = c.meta", queries.get(5));
+        assertEquals("SELECT * FROM test_item c WHERE {a: c.flag ? c.b : c.d, e: c.f} = c.meta", queries.get(6));
+        assertEquals("SELECT * FROM test_item c WHERE c.flag ? c.a ?? c[\"order\"] : c.d", queries.get(7));
+        assertEquals("SELECT * FROM test_item c WHERE c.flag ? true : false", queries.get(8));
+    }
+
+    /**
+     * Regression: the VALUE-object projection split the select list at every comma, so a function call or subquery projection with
+     * a comma inside parentheses ({@code concat(name, id)}) was cut apart and rejected with IllegalStateException. Commas now split
+     * only at parenthesis/bracket/brace depth 0.
+     */
+    @Test
+    public void testProjectionSplitsOnlyAtTopLevelCommas() {
+        assertEquals("SELECT VALUE { \"concat(name, id)\": concat(c.name, c.id), \"id\": c.id } FROM test_item c",
+                captureQuery_sliceE(executor, List.of("concat(name, id)", "id"), null, TestItem.class));
+        assertEquals(
+                "SELECT VALUE { \"name\": c.name, \"(SELECT VALUE COUNT(1) FROM t IN c.tags WHERE t > 1)\": "
+                        + "(SELECT value COUNT(1) FROM t IN c.tags WHERE t > 1) } FROM test_item c",
+                captureQuery_sliceE(executor, List.of("name", "(SELECT VALUE COUNT(1) FROM t IN c.tags WHERE t > 1)"), null, TestItem.class));
+    }
+
+    /**
+     * Regression: a projection alias that contains a double quote or backslash (the expression text of an object-literal projection)
+     * was copied into the VALUE-object key with SqlBuilder's doubled SQL quotes ({@code "{""a"": name}"}), which is not a valid JSON
+     * string. The key is now JSON-escaped.
+     */
+    @Test
+    public void testProjectionAliasIsJsonEscaped() {
+        assertEquals("SELECT VALUE { \"{\\\"a\\\": name}\": {\"a\": c.name} } FROM test_item c",
+                captureQuery_sliceE(executor, List.of("{\"a\": name}"), null, TestItem.class));
+        assertEquals("SELECT VALUE { \"{\\\"a\\\\b\\\": name}\": {\"a\\b\": c.name} } FROM test_item c",
+                captureQuery_sliceE(executor, List.of("{\"a\\b\": name}"), null, TestItem.class));
+    }
+
+    @Test
+    public void testIsNullOperandKeepsShiftOperatorsButStopsAtComparisons() {
+        final List<String> queries = captureConditionQueries(executor, Filters.expr("x >> 1 IS NULL"), Filters.expr("x << 2 IS NOT NULL"),
+                Filters.expr("x >>> 3 IS NULL"), Filters.expr("x >> 1 IS NOT NULL"), Filters.expr("a > b IS NULL"), Filters.expr("a <= b IS NOT NULL"),
+                Filters.expr("a <> b >> 1 IS NULL"), Filters.expr("(a > b) IS NULL"));
+
+        assertEquals("SELECT * FROM test_item c WHERE IS_NULL(c.x >> 1)", queries.get(0));
+        assertEquals("SELECT * FROM test_item c WHERE NOT IS_NULL(c.x << 2)", queries.get(1));
+        assertEquals("SELECT * FROM test_item c WHERE IS_NULL(c.x >>> 3)", queries.get(2));
+        assertEquals("SELECT * FROM test_item c WHERE NOT IS_NULL(c.x >> 1)", queries.get(3));
+        assertEquals("SELECT * FROM test_item c WHERE c.a > IS_NULL(c.b)", queries.get(4));
+        assertEquals("SELECT * FROM test_item c WHERE c.a <= NOT IS_NULL(c.b)", queries.get(5));
+        assertEquals("SELECT * FROM test_item c WHERE c.a <> IS_NULL(c.b >> 1)", queries.get(6));
+        assertEquals("SELECT * FROM test_item c WHERE IS_NULL((c.a > c.b))", queries.get(7));
+    }
+
+    public static class QuotedColumnItem {
+        @com.landawn.abacus.annotation.Column("c[\"ship WHERE available\"]")
+        private String whereNote;
+        @com.landawn.abacus.annotation.Column("c[\"ship FROM store\"]")
+        private String fromStore;
+        @com.landawn.abacus.annotation.Column("c[\"last, first\"]")
+        private String fullName;
+        @com.landawn.abacus.annotation.Column("c[\"a AS b\"]")
+        private String asProp;
+        private int score;
+
+        public String getAsProp() {
+            return asProp;
+        }
+
+        public void setAsProp(final String asProp) {
+            this.asProp = asProp;
+        }
+
+        public String getWhereNote() {
+            return whereNote;
+        }
+
+        public void setWhereNote(final String whereNote) {
+            this.whereNote = whereNote;
+        }
+
+        public String getFromStore() {
+            return fromStore;
+        }
+
+        public void setFromStore(final String fromStore) {
+            this.fromStore = fromStore;
+        }
+
+        public String getFullName() {
+            return fullName;
+        }
+
+        public void setFullName(final String fullName) {
+            this.fullName = fullName;
+        }
+
+        public int getScore() {
+            return score;
+        }
+
+        public void setScore(final int score) {
+            this.score = score;
+        }
     }
 
     public static class ColumnAddressOwner {

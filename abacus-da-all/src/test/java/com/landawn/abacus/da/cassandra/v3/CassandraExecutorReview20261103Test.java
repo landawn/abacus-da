@@ -308,7 +308,7 @@ public class CassandraExecutorReview20261103Test {
 
     /**
      * Before the fix: the field-only fallback of the named binding took any BeanInfo property, so the {@code @JsonXmlField} alias
-     * {@code nm} of the getter-backed {@code name} bound the raw field ("ada") and bypassed the getter ("ADA"); HEAD failed with
+     * {@code nm} of the getter-backed {@code name} bound the raw field ("ada") and bypassed the getter ("ADA"); the earlier code failed with
      * "Missing required parameter: 'nm'", which is the behavior again. The property's own name binds through the getter.
      */
     @Test
@@ -359,7 +359,7 @@ public class CassandraExecutorReview20261103Test {
     /**
      * Before this fix (verifier follow-up): a property counted as getter-backed only when its getter's derived name equalled the
      * property name, so {@code URL}/{@code getURL()} and {@code ID}/{@code getID()} counted as field-only, and their
-     * {@code @JsonXmlField} name or alias bound the raw field past the getter. They are missing parameters again (as on HEAD); the
+     * {@code @JsonXmlField} name or alias bound the raw field past the getter. They are missing parameters again (as in earlier versions); the
      * property name and a prefixed spelling bind through the getter. Same rule as the 4.x executor.
      */
     @Test

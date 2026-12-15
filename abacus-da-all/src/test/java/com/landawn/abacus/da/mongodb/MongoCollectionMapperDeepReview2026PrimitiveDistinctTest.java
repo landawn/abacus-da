@@ -100,6 +100,6 @@ public class MongoCollectionMapperDeepReview2026PrimitiveDistinctTest extends Mo
     }
 
     private static Document nonNullCondition() {
-        return new Document("_id", new Document("$ne", null));
+        return NullGroupKeyStages.nonNullKeyMatch("_id").get("$match", Document.class);
     }
 }

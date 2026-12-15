@@ -16,6 +16,8 @@ import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.SimpleTimeZone;
+import java.util.TimeZone;
 
 import org.bson.BsonArray;
 import org.bson.BsonBinary;
@@ -66,7 +68,7 @@ public class MongoCollectionMapperReview20261102Test extends MockitoTestBase {
     private static final List<Class<?>> TYPES = Arrays.asList(String.class, int.class, Integer.class, boolean.class, Date.class, byte[].class, ObjectId.class,
             Decimal128.class, Binary.class, Code.class, CodeWithScope.class, Symbol.class, BsonString.class, BsonInt32.class, BsonBinary.class,
             BsonRegularExpression.class, BsonNull.class, BsonValue.class, BsonArray.class, BsonDocument.class, RawBsonDocument.class, Document.class, Map.class,
-            Object.class, Bson.class, Object[].class, String[].class, List.class, Item.class);
+            Object.class, Bson.class, Object[].class, String[].class, List.class, TimeZone.class, SimpleTimeZone.class, Item.class);
 
     private static Method staticMethod(final Class<?> owner, final String name) throws NoSuchMethodException {
         final Method method = owner.getDeclaredMethod(name, Class.class);
@@ -97,6 +99,10 @@ public class MongoCollectionMapperReview20261102Test extends MockitoTestBase {
             assertEquals(!type.isAssignableFrom(Document.class) && (Boolean) executorRule.invoke(null, type), actual, type::getName);
             assertEquals(blockingMapperRule.invoke(null, type), actual, type::getName);
         }
+
+        // A TimeZone is read from its stored id (a single value), although its Type is a bean.
+        assertEquals(Boolean.TRUE, mapperRule.invoke(null, TimeZone.class));
+        assertEquals(Boolean.TRUE, mapperRule.invoke(null, SimpleTimeZone.class));
     }
 
     /** Executor over a mocked collection whose every aggregate emits {@code rows}; the pipelines sent are recorded. */
@@ -122,7 +128,7 @@ public class MongoCollectionMapperReview20261102Test extends MockitoTestBase {
 
     /**
      * A {@code BsonDocument} or {@code RawBsonDocument} mapper is a Map row type: its {@code distinct} rows are re-projected
-     * under the field name and arrive holding BSON values (on HEAD every row failed with {@code ClassCastException}, or could
+     * under the field name and arrive holding BSON values (in earlier versions every row failed with {@code ClassCastException}, or could
      * not be created for {@code RawBsonDocument}).
      */
     @Test

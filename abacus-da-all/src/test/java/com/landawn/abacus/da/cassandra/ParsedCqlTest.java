@@ -155,7 +155,7 @@ public class ParsedCqlTest extends TestBase {
     @Test
     public void testParse_coverageCQ_gluedIbatisMarker_everyKeyKindAndStatementShape() {
         // The glued-marker split for key kinds and statement shapes the earlier tests do not use. assertAll reports every
-        // case, so the HEAD run lists each shape whose "#{...}" reached the driver unconverted.
+        // case, so a run against the earlier code lists each shape whose "#{...}" reached the driver unconverted.
         org.junit.jupiter.api.Assertions.assertAll(
                 // Keys: dollar-quoted (masked to one "$$n$$" token glued to the marker), doubled-quote, backslash-ending
                 // (a backslash is data in CQL), numeric, negative, non-ASCII, and a marker key after an unspaced ','.
@@ -199,7 +199,7 @@ public class ParsedCqlTest extends TestBase {
                 // An empty glued marker is rejected like the spaced form "{k: #{}}".
                 () -> assertThrows(IllegalArgumentException.class, () -> ParsedCql.parse("UPDATE t SET m = m + {k:#{}} WHERE id = #{id}")));
 
-        // Pins (unchanged from HEAD): the spaced form; ":#{" inside a string whose quote is doubled; after an
+        // Pins (unchanged from earlier versions): the spaced form; ":#{" inside a string whose quote is doubled; after an
         // unterminated "$$" the rest of the statement is dollar-quoted text and nothing in it is split or bound.
         assertIbatisParsed("UPDATE t SET u = {a: #{x}, b: #{y}} WHERE id = #{id}", "UPDATE t SET u = {a: ?, b: ?} WHERE id = ?", "x", "y", "id");
         assertThrows(IllegalArgumentException.class, () -> ParsedCql.parse("UPDATE t SET m = m + {k: #{}} WHERE id = #{id}"));
@@ -1105,7 +1105,8 @@ public class ParsedCqlTest extends TestBase {
                 () -> assertIbatisParsed("UPDATE t SET u = {(1,2):'x'} WHERE id = :id", "UPDATE t SET u = {(1,2):'x'} WHERE id = ?", "id"),
                 () -> assertIbatisParsed("UPDATE t SET u = {a: '(' , b: :y} WHERE id = :id", "UPDATE t SET u = {a: '(' , b: ?} WHERE id = ?", "y", "id"),
                 () -> assertIbatisParsed("UPDATE t SET u = {a: (1, {b::x})} WHERE id = :id", "UPDATE t SET u = {a: (1, {b:?})} WHERE id = ?", "x", "id"),
-                () -> assertIbatisParsed("UPDATE t SET tags = tags + {:tag} WHERE id = :id", "UPDATE t SET tags = tags + {:tag} WHERE id = ?", "id"));
+                // a set-element marker right after '{' is bound like any other marker
+                () -> assertIbatisParsed("UPDATE t SET tags = tags + {:tag} WHERE id = :id", "UPDATE t SET tags = tags + {?} WHERE id = ?", "tag", "id"));
     }
 
     @Test

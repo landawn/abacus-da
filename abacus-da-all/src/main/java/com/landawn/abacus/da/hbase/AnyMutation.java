@@ -24,6 +24,8 @@ import java.util.UUID;
 
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.CellScanner;
+import org.apache.hadoop.hbase.CellUtil;
+import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.client.Durability;
 import org.apache.hadoop.hbase.client.Mutation;
 import org.apache.hadoop.hbase.client.Row;
@@ -61,6 +63,8 @@ import com.landawn.abacus.util.N;
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
+ * AnyPut anyMutation = AnyPut.of("user123");
+ *
  * // Basic mutation with durability control
  * anyMutation.setTimestamp(System.currentTimeMillis())
  *           .setDurability(Durability.SYNC_WAL)
@@ -97,25 +101,89 @@ import com.landawn.abacus.util.N;
 abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithAttributes<AM> implements Row {
 
     /**
-     * The underlying HBase {@link Mutation} that every method on this class delegates to. The
-     * same instance is also stored as {@link AnyOperation#op} on the root superclass and as
-     * {@link AnyOperationWithAttributes#owa} on the immediate superclass — this typed reference
-     * avoids repeated casts in mutation-specific calls. Set once in the constructor and never
-     * reassigned.
-     */
-    protected final Mutation mutation;
-
-    /**
      * Constructs a new {@code AnyMutation} that delegates to the supplied HBase {@link Mutation}.
-     * The wrapped mutation is also passed to the {@link AnyOperationWithAttributes} constructor as
-     * the underlying operation.
+     * The wrapped mutation is stored in the superclass {@link AnyOperation#op} field.
      *
      * @param mutation the HBase {@link Mutation} to wrap; must not be {@code null}
      * @throws IllegalArgumentException if {@code mutation} is {@code null}
      */
     protected AnyMutation(final Mutation mutation) throws IllegalArgumentException {
         super(mutation);
-        this.mutation = mutation;
+    }
+
+    /**
+     * Returns the wrapped HBase {@link Mutation}.
+     *
+     * @return the mutation passed to the constructor
+     */
+    protected final Mutation mutation() {
+        return (Mutation) op;
+    }
+
+    // Converts the Object value has(family, qualifier, [ts,] value) looks for to the bytes this kind of mutation queues for it.
+    // WHY not toValueBytes for every mutation: its escape of a wrapped byte[] (an empty array as "[]", the two bytes "[]" as
+    // "[91, 93]") is the form of a whole cell that a wrapper-of-byte[] property reads back, which only a Put queues (AnyPut
+    // overrides this with it). An Append queues a fragment to concatenate, an Increment an 8-byte amount and a Delete a marker
+    // without a value: has(...) with a wrapped array compared the escaped text with them, so it missed a queued empty fragment
+    // or an amount whose eight bytes happen to be such text ("[11, 22]").
+    byte[] toQueuedValueBytes(final Object value) throws RuntimeException {
+        return HBaseExecutor.toRawBytes(value);
+    }
+
+    /**
+     * Undoes the empty family entry a failed HBase {@code add*} call left behind. Call it from the {@code catch} of a single
+     * {@code Put.addColumn}, {@code Increment.addColumn} or {@code Delete.addFamily/addFamilyVersion/addColumn/addColumns} call,
+     * with the family-map size read just before that call, then rethrow the original exception.
+     *
+     * @param familyCellMap the wrapped mutation's family map
+     * @param familyCountBefore {@code familyCellMap.size()} read immediately before the failed call
+     * @param family the family the failed call was adding to
+     */
+    // WHY: HBase registers the family's (new, empty) cell list in the family map BEFORE it builds the cell or delete marker, so an
+    // add that then fails (a family over 127 bytes, an oversized row, qualifier or cell...) leaves an EMPTY
+    // cell list behind, and a caller that catches the exception and keeps using the mutation sees a family without a cell:
+    // - Put: isEmpty() == false and numFamilies() == 1, so HBase's client check that rejects an empty put ("No columns to put")
+    //   lets it through;
+    // - Increment: hasFamilies()/numFamilies() report the family, so the "zero columns specified" check lets it through;
+    // - Delete: isEmpty() turns false while size() stays 0, and the server decodes the sent delete as a phantom WHOLE-ROW delete.
+    // Only the entry the failed call added is removed, and only while it is still empty; an entry that existed before the call is
+    // never touched (HBase's Delete.addFamily clears its cells on success; AnyDelete.addFamily runs the marker's checks before
+    // delegating, see AnyDelete.checkFamilyMarker, so a FAILED call no longer clears them, also for a family that a family-map
+    // factory or a copied native mutation brought in unchecked (an oversized family name) or the oversized row of a copied
+    // native mutation).
+    // The family count, not a containsKey/get before the call, tells whether the call added the entry (one call adds no other
+    // family): it is free on this per-cell path and never throws, whereas a key lookup on a family map not ordered by
+    // Bytes.BYTES_COMPARATOR (AnyDelete.of(row, ts, familyMap) retains the caller's map) fails with ClassCastException or
+    // NullPointerException BEFORE HBase's own argument checks (negative timestamp, null family) could raise their
+    // IllegalArgumentException. The get below runs only after the map has grown, i.e. after it accepted this key.
+    static void cleanupAddedEmptyFamily(final NavigableMap<byte[], List<Cell>> familyCellMap, final int familyCountBefore, final byte[] family) {
+        if (familyCellMap.size() > familyCountBefore) {
+            final List<Cell> cells = familyCellMap.get(family);
+
+            if (cells != null && cells.isEmpty()) {
+                familyCellMap.remove(family);
+            }
+        }
+    }
+
+    /**
+     * Rejects a row longer than {@link HConstants#MAX_ROW_LENGTH} (32,767 bytes), with the message HBase's other mutation
+     * constructors use. For the family-map constructors of {@code AnyDelete}, {@code AnyIncrement} and {@code AnyAppend}.
+     *
+     * @param row the row; may be {@code null} (left to the caller's null check)
+     * @return {@code row}
+     * @throws IllegalArgumentException if {@code row} is longer than {@link HConstants#MAX_ROW_LENGTH} bytes
+     */
+    // WHY: HBase's Mutation(byte[], long, NavigableMap) constructor, behind Delete/Increment/Append(row, ts, familyMap), checks
+    // only that the row is not null or empty, not the maximum length every other constructor enforces. An oversized row was
+    // accepted, and every later add then failed while building its cell, AFTER Delete.addFamily had cleared the existing
+    // family's cells: the delete was left with a family without cells (isEmpty() false, size() 0), a phantom whole-row delete.
+    static byte[] checkRowLength(final byte[] row) throws IllegalArgumentException {
+        if (row != null && row.length > HConstants.MAX_ROW_LENGTH) {
+            throw new IllegalArgumentException("Row length " + row.length + " is > " + HConstants.MAX_ROW_LENGTH);
+        }
+
+        return row;
     }
 
     /**
@@ -124,12 +192,14 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * other HBase APIs.
      *
      * @return a {@link CellScanner} over the cells contained in this mutation; never {@code null}
+     * @throws NullPointerException if the wrapped mutation has a {@code null} family cell map (see {@code Mutation.setFamilyCellMap});
+     *         thrown by this call, before a scanner is returned
      * @see CellScanner
      * @see Cell
      * @see #getFamilyCellMap()
      */
-    public CellScanner cellScanner() {
-        return mutation.cellScanner();
+    public CellScanner cellScanner() throws NullPointerException {
+        return mutation().cellScanner();
     }
 
     /**
@@ -139,12 +209,14 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      *
      * @return the fingerprint map produced by the wrapped HBase mutation; its keys and value
      *         shapes are defined by the concrete mutation implementation
-     * @see AnyOperation#getFingerprint()
+     * @throws NullPointerException if the wrapped mutation has a null family cell map (set through
+     *         {@link Mutation#setFamilyCellMap(java.util.NavigableMap)})
+     * @see Mutation#getFingerprint()
      * @see #toMap()
      */
     @Override
     public Map<String, Object> getFingerprint() {
-        return mutation.getFingerprint();
+        return mutation().getFingerprint();
     }
 
     /**
@@ -158,7 +230,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * @see Durability
      */
     public Durability getDurability() {
-        return mutation.getDurability();
+        return mutation().getDurability();
     }
 
     /**
@@ -186,7 +258,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
     public AM setDurability(final Durability durability) throws IllegalArgumentException {
         N.checkArgNotNull(durability, cs.durability);
 
-        mutation.setDurability(durability);
+        mutation().setDurability(durability);
 
         return (AM) this;
     }
@@ -205,7 +277,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * @see #cellScanner()
      */
     public NavigableMap<byte[], List<Cell>> getFamilyCellMap() {
-        return mutation.getFamilyCellMap();
+        return mutation().getFamilyCellMap();
     }
 
     /**
@@ -220,7 +292,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * @see #setTimestamp(long)
      */
     public long getTimestamp() {
-        return mutation.getTimestamp();
+        return mutation().getTimestamp();
     }
 
     /**
@@ -238,7 +310,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * @see System#currentTimeMillis()
      */
     public AM setTimestamp(final long timestamp) throws IllegalArgumentException {
-        mutation.setTimestamp(timestamp);
+        mutation().setTimestamp(timestamp);
 
         return (AM) this;
     }
@@ -254,7 +326,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * @see UUID
      */
     public List<UUID> getClusterIds() throws IllegalStateException {
-        return mutation.getClusterIds();
+        return mutation().getClusterIds();
     }
 
     /**
@@ -272,7 +344,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
     public AM setClusterIds(final List<UUID> clusterIds) throws IllegalArgumentException, NullPointerException {
         N.checkArgNotNull(clusterIds, cs.clusterIds);
 
-        mutation.setClusterIds(clusterIds);
+        mutation().setClusterIds(clusterIds);
 
         return (AM) this;
     }
@@ -295,7 +367,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * @see CellVisibility
      */
     public CellVisibility getCellVisibility() throws DeserializationException {
-        return mutation.getCellVisibility();
+        return mutation().getCellVisibility();
     }
 
     /**
@@ -321,7 +393,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
     public AM setCellVisibility(final CellVisibility expression) throws IllegalArgumentException, NullPointerException {
         N.checkArgNotNull(expression, cs.expression);
 
-        mutation.setCellVisibility(expression);
+        mutation().setCellVisibility(expression);
 
         return (AM) this;
     }
@@ -337,7 +409,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * @see Permission
      */
     public byte[] getACL() {
-        return mutation.getACL();
+        return mutation().getACL();
     }
 
     /**
@@ -356,7 +428,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
         N.checkArgNotNull(user, cs.user);
         N.checkArgNotNull(perms, cs.perms);
 
-        mutation.setACL(user, perms);
+        mutation().setACL(user, perms);
 
         return (AM) this;
     }
@@ -367,10 +439,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * import org.apache.hadoop.hbase.security.access.Permission;
-     * import java.util.HashMap;
-     * import java.util.Map;
-     *
+     * AnyPut mutation = AnyPut.of("user123");
      * Map<String, Permission> acl = new HashMap<>();
      * acl.put("alice", new Permission(Permission.Action.READ, Permission.Action.WRITE));
      * acl.put("bob", new Permission(Permission.Action.READ));
@@ -391,7 +460,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
     public AM setACL(final Map<String, Permission> perms) throws IllegalArgumentException, NullPointerException {
         N.checkArgNotNull(perms, cs.perms);
 
-        mutation.setACL(perms);
+        mutation().setACL(perms);
 
         return (AM) this;
     }
@@ -406,7 +475,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * @see #setTTL(long)
      */
     public long getTTL() throws IllegalArgumentException {
-        return mutation.getTTL();
+        return mutation().getTTL();
     }
 
     /**
@@ -417,6 +486,8 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
+     * AnyPut mutation = AnyPut.of("user123");
+     *
      * // Set TTL to 24 hours
      * mutation.setTTL(86400000);   // 24 hours in milliseconds
      *
@@ -431,7 +502,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * @see #getTTL()
      */
     public AM setTTL(final long ttl) throws UnsupportedOperationException {
-        mutation.setTTL(ttl);
+        mutation().setTTL(ttl);
 
         return (AM) this;
     }
@@ -456,15 +527,21 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * @param family the column-family name
      * @param qualifier the column-qualifier name
      * @return a (possibly empty) list of matching {@link Cell}s; never {@code null}
-     * @throws NullPointerException if traversal of the requested family reaches a null cell in the mutable family-cell map
+     * @throws NullPointerException if the wrapped mutation has a {@code null} family cell map (see {@code Mutation.setFamilyCellMap}),
+     *         or traversal of the requested family reaches a null cell in the mutable family-cell map
      * @see #get(byte[], byte[])
      * @see #has(String, String)
      * @see Cell
      */
     public List<Cell> get(final String family, final String qualifier) throws NullPointerException {
         final byte[] familyBytes = toFamilyQualifierBytes(family);
+        final List<Cell> cells = mutation().getFamilyCellMap().get(familyBytes);
 
-        return containsFamily(familyBytes) ? mutation.get(familyBytes, toFamilyQualifierBytes(qualifier)) : new ArrayList<>();
+        if (N.isEmpty(cells)) {
+            return new ArrayList<>();
+        }
+
+        return filterMatchingQualifier(cells, toFamilyQualifierBytes(qualifier));
     }
 
     /**
@@ -473,13 +550,20 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * @param family the column-family name as a byte array
      * @param qualifier the column-qualifier name as a byte array
      * @return a (possibly empty) list of matching {@link Cell}s; never {@code null}
-     * @throws NullPointerException if traversal of the requested family reaches a null cell in the mutable family-cell map
+     * @throws NullPointerException if the wrapped mutation has a {@code null} family cell map (see {@code Mutation.setFamilyCellMap}),
+     *         or traversal of the requested family reaches a null cell in the mutable family-cell map
      * @see #get(String, String)
      * @see #has(byte[], byte[])
      * @see Cell
      */
     public List<Cell> get(final byte[] family, final byte[] qualifier) throws NullPointerException {
-        return containsFamily(family) ? mutation.get(family, qualifier) : new ArrayList<>();
+        final List<Cell> cells = mutation().getFamilyCellMap().get(family);
+
+        if (N.isEmpty(cells)) {
+            return new ArrayList<>();
+        }
+
+        return filterMatchingQualifier(cells, qualifier);
     }
 
     /**
@@ -500,15 +584,17 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * @param family the column-family name
      * @param qualifier the column-qualifier name
      * @return {@code true} if at least one matching cell is present; {@code false} otherwise
-     * @throws NullPointerException if traversal of the requested family reaches a null cell in the mutable family-cell map
+     * @throws NullPointerException if the wrapped mutation has a {@code null} family cell map (see {@code Mutation.setFamilyCellMap}),
+     *         or traversal of the requested family reaches a null cell in the mutable family-cell map
      * @see #has(String, String, long)
      * @see #has(String, String, Object)
      * @see #get(String, String)
      */
     public boolean has(final String family, final String qualifier) throws NullPointerException {
         final byte[] familyBytes = toFamilyQualifierBytes(family);
+        final List<Cell> cells = mutation().getFamilyCellMap().get(familyBytes);
 
-        return containsFamily(familyBytes) && mutation.has(familyBytes, toFamilyQualifierBytes(qualifier));
+        return N.notEmpty(cells) && hasCell(cells, familyBytes, toFamilyQualifierBytes(qualifier), 0L, null, true, true);
     }
 
     /**
@@ -533,20 +619,24 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      *        {@code int} or {@code long} third argument selects this overload, even one meant as a cell value (see
      *        {@link #has(String, String, Object)})
      * @return {@code true} if a matching cell is queued; {@code false} otherwise
-     * @throws NullPointerException if traversal of the requested family reaches a null cell in the mutable family-cell map
+     * @throws NullPointerException if the wrapped mutation has a {@code null} family cell map (see {@code Mutation.setFamilyCellMap}),
+     *         or traversal of the requested family reaches a null cell in the mutable family-cell map
      * @see #has(String, String)
      * @see #has(String, String, long, Object)
      */
     public boolean has(final String family, final String qualifier, final long ts) throws NullPointerException {
         final byte[] familyBytes = toFamilyQualifierBytes(family);
+        final List<Cell> cells = mutation().getFamilyCellMap().get(familyBytes);
 
-        return containsFamily(familyBytes) && mutation.has(familyBytes, toFamilyQualifierBytes(qualifier), ts);
+        return N.notEmpty(cells) && hasCell(cells, familyBytes, toFamilyQualifierBytes(qualifier), ts, null, false, true);
     }
 
     /**
      * Returns {@code true} if a queued {@link Cell} matches the given family, qualifier, and
-     * value. The value is converted to bytes via {@link HBaseExecutor#toValueBytes(Object)}
-     * before comparison.
+     * value. The value is converted to bytes before comparison, as this kind of mutation queues it: via
+     * {@link HBaseExecutor#toValueBytes(Object)} on an {@link AnyPut}, via {@link HBaseExecutor#toRawBytes(Object)} on an
+     * {@link AnyAppend}, {@link AnyIncrement} or {@link AnyDelete} (the two differ only for a value wrapper holding a
+     * {@code byte[]}, see {@code value}).
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -576,28 +666,41 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      *
      * @param family the column-family name
      * @param qualifier the column-qualifier name
-     * @param value the value to look for; encoded via {@link HBaseExecutor#toValueBytes(Object)}, so an empty value
+     * @param value the value to look for; an empty value
      *        wrapper such as {@code Optional.empty()} encodes to {@code null} bytes like {@code null}. A primitive
      *        {@code byte}, {@code short}, {@code char}, {@code int} or {@code long} argument does not reach this overload: it selects
      *        {@link #has(String, String, long)}, which compares it with the cell timestamp; pass a boxed value instead. A boxed
      *        number is encoded as its decimal text, so it never matches an {@link AnyIncrement} amount (queued as an 8-byte
-     *        long): pass {@code Bytes.toBytes(amount)} for that
+     *        long): pass {@code Bytes.toBytes(amount)} for that. On an {@link AnyPut}, a value wrapper holding a {@code byte[]}
+     *        is compared in its cell form (an empty array, or one that is itself {@code "[1, 2]"}-style text, as the text of its
+     *        bytes), which is how a property declared as a wrapper of {@code byte[]} is written; a cell that an entity property
+     *        of another declared type ({@code Object}, {@code Optional<Object>}) wrote raw is matched by the bare
+     *        {@code byte[]}. A version of a versioned property of a generic nested bean whose value type wraps {@code byte[]}
+     *        (the {@code T value} of a {@code Box<HBaseColumn<Optional<byte[]>>>} property) whose array is exactly that
+     *        property's legacy one-cell text ({@code "5:[1, 2]"}; see {@code HBaseExecutor.toVersionedValueBytes}) is written
+     *        escaped as well, as the text of its bytes, which neither the wrapped nor the bare array matches: look for such a
+     *        cell by its escaped bytes ({@code Bytes.toBytes(N.stringOf(array))}). On an {@link AnyAppend},
+     *        {@link AnyIncrement} or {@link AnyDelete}, whose queued values are not
+     *        such cells (an appended fragment, an amount, a marker without a value), a wrapped {@code byte[]} is compared as
+     *        its raw bytes, like the bare array
      * @return {@code true} if a matching cell is queued; {@code false} otherwise
-     * @throws NullPointerException if {@code value} is {@code null} or an empty value wrapper and a queued cell matches {@code family} and
-     *         {@code qualifier} (raised by {@link Mutation#has(byte[], byte[], byte[])} while comparing values), or traversal of the requested family reaches a null cell
-     * @throws RuntimeException if the family is present and converting {@code value} to bytes invokes a failing string conversion
+     * @throws NullPointerException if the wrapped mutation has a {@code null} family cell map (see {@code Mutation.setFamilyCellMap}),
+     *         {@code value} is {@code null} or an empty value wrapper and a queued cell matches {@code family} and
+     *         {@code qualifier}, or traversal of the requested family reaches a null cell
+     * @throws RuntimeException if non-empty cells exist for {@code family} and converting {@code value} to bytes invokes a failing string conversion
      * @see #has(String, String)
      * @see #has(String, String, long, Object)
      */
     public boolean has(final String family, final String qualifier, final Object value) throws NullPointerException, RuntimeException {
         final byte[] familyBytes = toFamilyQualifierBytes(family);
+        final List<Cell> cells = mutation().getFamilyCellMap().get(familyBytes);
 
-        return containsFamily(familyBytes) && mutation.has(familyBytes, toFamilyQualifierBytes(qualifier), HBaseExecutor.toValueBytes(value));
+        return N.notEmpty(cells) && hasCell(cells, familyBytes, toFamilyQualifierBytes(qualifier), 0L, toQueuedValueBytes(value), true, false);
     }
 
     /**
      * Returns {@code true} if a queued {@link Cell} matches all four of family, qualifier,
-     * timestamp, and value. The value is converted via {@link HBaseExecutor#toValueBytes(Object)}.
+     * timestamp, and value. The value is converted as described for {@link #has(String, String, Object)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -617,22 +720,26 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * @param family the column-family name
      * @param qualifier the column-qualifier name
      * @param ts the cell timestamp, in milliseconds since the epoch
-     * @param value the value to look for; encoded via {@link HBaseExecutor#toValueBytes(Object)}, so an empty value
+     * @param value the value to look for; an empty value
      *        wrapper such as {@code Optional.empty()} encodes to {@code null} bytes like {@code null}. A boxed number is
      *        encoded as its decimal text, so it never matches an {@link AnyIncrement} amount (queued as an 8-byte long):
-     *        pass {@code Bytes.toBytes(amount)} for that
+     *        pass {@code Bytes.toBytes(amount)} for that. A value wrapper holding a {@code byte[]} is compared in its cell form
+     *        on an {@link AnyPut} and as its raw bytes on the other mutations, as described for
+     *        {@link #has(String, String, Object)}
      * @return {@code true} if a matching cell is queued; {@code false} otherwise
-     * @throws NullPointerException if {@code value} is {@code null} or an empty value wrapper and a queued cell matches {@code family} and
-     *         {@code qualifier} (raised by {@link Mutation#has(byte[], byte[], long, byte[])} while comparing values), or traversal of the requested family reaches a null cell
-     * @throws RuntimeException if the family is present and converting {@code value} to bytes invokes a failing string conversion
+     * @throws NullPointerException if the wrapped mutation has a {@code null} family cell map (see {@code Mutation.setFamilyCellMap}),
+     *         {@code value} is {@code null} or an empty value wrapper and a queued cell matches {@code family} and
+     *         {@code qualifier}, or traversal of the requested family reaches a null cell
+     * @throws RuntimeException if non-empty cells exist for {@code family} and converting {@code value} to bytes invokes a failing string conversion
      * @see #has(String, String)
      * @see #has(String, String, long)
      * @see #has(String, String, Object)
      */
     public boolean has(final String family, final String qualifier, final long ts, final Object value) throws NullPointerException, RuntimeException {
         final byte[] familyBytes = toFamilyQualifierBytes(family);
+        final List<Cell> cells = mutation().getFamilyCellMap().get(familyBytes);
 
-        return containsFamily(familyBytes) && mutation.has(familyBytes, toFamilyQualifierBytes(qualifier), ts, HBaseExecutor.toValueBytes(value));
+        return N.notEmpty(cells) && hasCell(cells, familyBytes, toFamilyQualifierBytes(qualifier), ts, toQueuedValueBytes(value), false, false);
     }
 
     /**
@@ -641,12 +748,15 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * @param family the column-family name as a byte array
      * @param qualifier the column-qualifier name as a byte array
      * @return {@code true} if at least one matching cell is queued; {@code false} otherwise
-     * @throws NullPointerException if traversal of the requested family reaches a null cell in the mutable family-cell map
+     * @throws NullPointerException if the wrapped mutation has a {@code null} family cell map (see {@code Mutation.setFamilyCellMap}),
+     *         or traversal of the requested family reaches a null cell in the mutable family-cell map
      * @see #has(String, String)
      * @see #has(byte[], byte[], long)
      */
     public boolean has(final byte[] family, final byte[] qualifier) throws NullPointerException {
-        return containsFamily(family) && mutation.has(family, qualifier);
+        final List<Cell> cells = mutation().getFamilyCellMap().get(family);
+
+        return N.notEmpty(cells) && hasCell(cells, family, qualifier, 0L, null, true, true);
     }
 
     /**
@@ -656,12 +766,15 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * @param qualifier the column-qualifier name as a byte array
      * @param ts the cell timestamp, in milliseconds since the epoch
      * @return {@code true} if a matching cell is queued; {@code false} otherwise
-     * @throws NullPointerException if traversal of the requested family reaches a null cell in the mutable family-cell map
+     * @throws NullPointerException if the wrapped mutation has a {@code null} family cell map (see {@code Mutation.setFamilyCellMap}),
+     *         or traversal of the requested family reaches a null cell in the mutable family-cell map
      * @see #has(String, String, long)
      * @see #has(byte[], byte[], long, byte[])
      */
     public boolean has(final byte[] family, final byte[] qualifier, final long ts) throws NullPointerException {
-        return containsFamily(family) && mutation.has(family, qualifier, ts);
+        final List<Cell> cells = mutation().getFamilyCellMap().get(family);
+
+        return N.notEmpty(cells) && hasCell(cells, family, qualifier, ts, null, false, true);
     }
 
     /**
@@ -671,13 +784,16 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * @param qualifier the column-qualifier name as a byte array
      * @param value the value to look for as a byte array
      * @return {@code true} if a matching cell is queued; {@code false} otherwise
-     * @throws NullPointerException if {@code value} is {@code null} and a queued cell matches {@code family} and
-     *         {@code qualifier} (raised by {@link Mutation#has(byte[], byte[], byte[])} while comparing values), or traversal of the requested family reaches a null cell
+     * @throws NullPointerException if the wrapped mutation has a {@code null} family cell map (see {@code Mutation.setFamilyCellMap}),
+     *         {@code value} is {@code null} and a queued cell matches {@code family} and {@code qualifier}, or traversal of the
+     *         requested family reaches a null cell
      * @see #has(String, String, Object)
      * @see #has(byte[], byte[], long, byte[])
      */
     public boolean has(final byte[] family, final byte[] qualifier, final byte[] value) throws NullPointerException {
-        return containsFamily(family) && mutation.has(family, qualifier, value);
+        final List<Cell> cells = mutation().getFamilyCellMap().get(family);
+
+        return N.notEmpty(cells) && hasCell(cells, family, qualifier, 0L, value, true, false);
     }
 
     /**
@@ -688,21 +804,45 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * @param ts the cell timestamp, in milliseconds since the epoch
      * @param value the value to look for as a byte array
      * @return {@code true} if a matching cell is queued; {@code false} otherwise
-     * @throws NullPointerException if {@code value} is {@code null} and a queued cell matches {@code family} and
-     *         {@code qualifier} (raised by {@link Mutation#has(byte[], byte[], long, byte[])} while comparing values), or traversal of the requested family reaches a null cell
+     * @throws NullPointerException if the wrapped mutation has a {@code null} family cell map (see {@code Mutation.setFamilyCellMap}),
+     *         {@code value} is {@code null} and a queued cell matches {@code family} and {@code qualifier}, or traversal of the
+     *         requested family reaches a null cell
      * @see #has(String, String, long, Object)
      * @see #has(byte[], byte[])
      */
     public boolean has(final byte[] family, final byte[] qualifier, final long ts, final byte[] value) throws NullPointerException {
-        return containsFamily(family) && mutation.has(family, qualifier, ts, value);
+        final List<Cell> cells = mutation().getFamilyCellMap().get(family);
+
+        return N.notEmpty(cells) && hasCell(cells, family, qualifier, ts, value, false, false);
     }
 
-    /*
-     * Mutation#get and Mutation#has create an empty family entry when the requested family is
-     * absent. Guarding their calls keeps these read-only wrapper methods from changing the mutation.
-     */
-    private boolean containsFamily(final byte[] family) {
-        return mutation.getFamilyCellMap().containsKey(family);
+    // Read directly from familyCellMap in a single lookup instead of containsKey + Mutation#get / Mutation#has:
+    // HBase's Mutation#getCellList inserts a new ArrayList when a family is absent or mapped to null, which
+    // mutates family -> null entries and throws UnsupportedOperationException on unmodifiable family maps.
+    private static List<Cell> filterMatchingQualifier(final List<Cell> cells, final byte[] qualifier) {
+        final List<Cell> result = new ArrayList<>();
+
+        for (final Cell cell : cells) {
+            if (CellUtil.matchingQualifier(cell, qualifier)) {
+                result.add(cell);
+            }
+        }
+
+        return result;
+    }
+
+    private static boolean hasCell(final List<Cell> cells, final byte[] family, final byte[] qualifier, final long ts, final byte[] value,
+            final boolean ignoreTS, final boolean ignoreValue) {
+        // Match HBase Mutation#has evaluation order: value comparison runs before timestamp comparison so a null
+        // value throws NullPointerException whenever a cell matches both family and qualifier.
+        for (final Cell cell : cells) {
+            if (CellUtil.matchingFamily(cell, family) && CellUtil.matchingQualifier(cell, qualifier) && (ignoreValue || CellUtil.matchingValue(cell, value))
+                    && (ignoreTS || cell.getTimestamp() == ts)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -713,7 +853,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      */
     @Override
     public byte[] getRow() {
-        return mutation.getRow();
+        return mutation().getRow();
     }
 
     /**
@@ -722,10 +862,11 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * the row, while HBase rejects empty puts, appends, and increments.
      *
      * @return {@code true} if the family-to-cell map is empty; {@code false} otherwise
+     * @throws NullPointerException if the wrapped mutation has a {@code null} family cell map (see {@code Mutation.setFamilyCellMap})
      * @see #size()
      */
-    public boolean isEmpty() {
-        return mutation.isEmpty();
+    public boolean isEmpty() throws NullPointerException {
+        return mutation().isEmpty();
     }
 
     /**
@@ -734,12 +875,13 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * yields {@code 5}.
      *
      * @return the total number of cells in this mutation
-     * @throws NullPointerException if the family-cell map contains a null cell list
+     * @throws NullPointerException if the wrapped mutation has a {@code null} family cell map (see {@code Mutation.setFamilyCellMap}),
+     *         or the family-cell map contains a null cell list
      * @see #isEmpty()
      * @see #numFamilies()
      */
     public int size() throws NullPointerException {
-        return mutation.size();
+        return mutation().size();
     }
 
     /**
@@ -748,10 +890,11 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * An entry whose list was emptied through the live map still contributes to this count.
      *
      * @return the number of column families in this mutation
+     * @throws NullPointerException if the wrapped mutation has a {@code null} family cell map (see {@code Mutation.setFamilyCellMap})
      * @see #size()
      */
-    public int numFamilies() {
-        return mutation.numFamilies();
+    public int numFamilies() throws NullPointerException {
+        return mutation().numFamilies();
     }
 
     /**
@@ -759,11 +902,11 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * queued cells, and internal data structures. Useful for sizing batches.
      *
      * @return the approximate on-heap size, in bytes
-     * @throws NullPointerException if the family-cell map contains a null family or cell list, a cell list contains a null cell, or an attribute
-     *         has a null name
+     * @throws NullPointerException if the wrapped mutation has a {@code null} family cell map (see {@code Mutation.setFamilyCellMap}),
+     *         the family-cell map contains a null family or cell list, a cell list contains a null cell, or an attribute has a null name
      */
     public long heapSize() throws NullPointerException {
-        return mutation.heapSize();
+        return mutation().heapSize();
     }
 
     /**
@@ -780,6 +923,6 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
     @Override
     @Deprecated
     public int compareTo(final Row other) throws NullPointerException {
-        return mutation.compareTo(other);
+        return mutation().compareTo(other);
     }
 }

@@ -15,16 +15,22 @@
 package com.landawn.abacus.da.hbase;
 
 import static com.landawn.abacus.da.hbase.HBaseExecutor.toFamilyQualifierBytes;
+import static com.landawn.abacus.da.hbase.HBaseExecutor.toNonNullRowKeyBytes;
+import static com.landawn.abacus.da.hbase.HBaseExecutor.toRawBytes;
 import static com.landawn.abacus.da.hbase.HBaseExecutor.toRowKeyBytes;
-import static com.landawn.abacus.da.hbase.HBaseExecutor.toValueBytes;
 
 import java.util.List;
+import java.util.Map;
 import java.util.NavigableMap;
+import java.util.UUID;
 
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.CellUtil;
 import org.apache.hadoop.hbase.client.Append;
+import org.apache.hadoop.hbase.client.Durability;
 import org.apache.hadoop.hbase.io.TimeRange;
+import org.apache.hadoop.hbase.security.access.Permission;
+import org.apache.hadoop.hbase.security.visibility.CellVisibility;
 
 import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.da.cs;
@@ -119,15 +125,13 @@ import com.landawn.abacus.util.N;
  *     used</li>
  * </ul>
  *
- * @see AnyMutation
+ * @see AnyPut
  * @see AnyIncrement
  * @see HBaseExecutor#append(String, AnyAppend)
  * @see <a href="https://hbase.apache.org/devapidocs/index.html">Apache HBase Java API Documentation</a>
  * @see org.apache.hadoop.hbase.client.Append
  */
 public final class AnyAppend extends AnyMutation<AnyAppend> {
-
-    private final Append append;
 
     /**
      * Package-private constructor: prefer {@link #of(Object)}. Wraps a new HBase {@link Append}
@@ -141,20 +145,6 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      */
     AnyAppend(final Object rowKey) throws IllegalArgumentException, RuntimeException {
         super(new Append(toNonNullRowKeyBytes(rowKey)));
-        append = (Append) mutation;
-    }
-
-    // WHY: an empty value wrapper (an empty Optional, a Nullable or Holder of null...) passes the null check but converts to
-    // null bytes, on which the Append(byte[]) constructor failed with a NullPointerException on row.length, while the sliced
-    // overload of(Object, int, int) rejects the same key with an IllegalArgumentException.
-    private static byte[] toNonNullRowKeyBytes(final Object rowKey) throws IllegalArgumentException, RuntimeException {
-        final byte[] row = toRowKeyBytes(N.checkArgNotNull(rowKey, cs.rowKey));
-
-        if (row == null) {
-            throw new IllegalArgumentException("Row key has no byte representation (an empty value wrapper converts to no bytes): " + rowKey);
-        }
-
-        return row;
     }
 
     /**
@@ -166,7 +156,6 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      */
     AnyAppend(final byte[] rowKey) throws IllegalArgumentException {
         super(new Append(N.checkArgNotNull(rowKey, cs.rowKey)));
-        append = (Append) mutation;
     }
 
     /**
@@ -183,7 +172,6 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
     AnyAppend(final byte[] rowKey, final int rowOffset, final int rowLength)
             throws IllegalArgumentException, NegativeArraySizeException, ArrayIndexOutOfBoundsException {
         super(new Append(rowKey, rowOffset, rowLength));
-        append = (Append) mutation;
     }
 
     /**
@@ -202,8 +190,15 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      */
     AnyAppend(final Object rowKey, final int rowOffset, final int rowLength)
             throws IllegalArgumentException, NegativeArraySizeException, ArrayIndexOutOfBoundsException, RuntimeException {
-        super(new Append(toRowKeyBytes(rowKey), rowOffset, rowLength));
-        append = (Append) mutation;
+        super(createSlicedAppend(rowKey, rowOffset, rowLength));
+    }
+
+    // A valid slice of a ByteBuffer row key copies only rowLength bytes (see slicedByteBufferRowOrNull); otherwise the row key
+    // is converted with toRowKeyBytes and that copy is sliced.
+    private static Append createSlicedAppend(final Object rowKey, final int rowOffset, final int rowLength) {
+        final byte[] slice = slicedByteBufferRowOrNull(rowKey, rowOffset, rowLength);
+
+        return slice != null ? new Append(slice, 0, rowLength) : new Append(toRowKeyBytes(rowKey), rowOffset, rowLength);
     }
 
     /**
@@ -214,13 +209,14 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      * @param timestamp the append's default timestamp; existing cells retain their own timestamps; a negative
      *                  value is retained without validation, unlike {@link #setTimestamp(long)}
      * @param familyMap a pre-populated map of column families to their cells, ordered by {@code Bytes.BYTES_COMPARATOR} (with a
-     *                  naturally ordered map, every later {@code addColumn}, {@code add}, {@code has} and {@code get} call throws
-     *                  {@link ClassCastException})
-     * @throws IllegalArgumentException if {@code rowKey} or {@code familyMap} is {@code null}, or {@code rowKey} is empty
+     *                  naturally ordered map, every later {@code has} and {@code get} call throws {@link ClassCastException}, and
+     *                  so does every {@code addColumn} and {@code add} call that passes HBase's own argument checks: a null
+     *                  family, for example, is still an {@code IllegalArgumentException})
+     * @throws IllegalArgumentException if {@code rowKey} or {@code familyMap} is {@code null}, or {@code rowKey} is empty or longer than
+     *         32,767 bytes
      */
     AnyAppend(final byte[] rowKey, final long timestamp, final NavigableMap<byte[], List<Cell>> familyMap) throws IllegalArgumentException {
-        super(new Append(N.checkArgNotNull(rowKey, cs.rowKey), timestamp, N.checkArgNotNull(familyMap, cs.familyMap)));
-        append = (Append) mutation;
+        super(new Append(checkRowLength(N.checkArgNotNull(rowKey, cs.rowKey)), timestamp, N.checkArgNotNull(familyMap, cs.familyMap)));
     }
 
     /**
@@ -229,12 +225,15 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      *
      * @param appendToCopy the existing {@link Append} to copy
      * @throws IllegalArgumentException if {@code appendToCopy} is {@code null}
-     * @throws NullPointerException if {@code appendToCopy}'s mutable family-cell map contains a null cell list, or it carries an
-     *         attribute with a {@code null} name
+     * @throws NullPointerException if {@code appendToCopy}'s family cell map is {@code null} (see {@code Mutation.setFamilyCellMap}) or
+     *         contains a null cell list, or it carries an attribute with a {@code null} name
      */
     AnyAppend(final Append appendToCopy) throws IllegalArgumentException, NullPointerException {
         super(new Append(N.checkArgNotNull(appendToCopy, cs.appendToCopy)));
-        append = (Append) mutation;
+    }
+
+    private Append append() {
+        return (Append) op;
     }
 
     /**
@@ -383,10 +382,12 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      *                  value is retained without validation, unlike {@link #setTimestamp(long)}
      * @param familyMap a map of column family names to lists of cells to append; retained by reference. Order it by
      *                  {@code Bytes.BYTES_COMPARATOR}, as HBase's own family maps are: with a naturally ordered map (a plain
-     *                  {@code new TreeMap<>()}) every later {@code addColumn}, {@code add}, {@code has} and {@code get} call throws
-     *                  {@link ClassCastException}
+     *                  {@code new TreeMap<>()}) every later {@code has} and {@code get} call throws {@link ClassCastException},
+     *                  and so does every {@code addColumn} and {@code add} call that passes HBase's own argument checks (a null
+     *                  family, for example, is still an {@code IllegalArgumentException})
      * @return a new AnyAppend instance configured with the specified data
-     * @throws IllegalArgumentException if {@code rowKey} or {@code familyMap} is {@code null}, or {@code rowKey} is empty
+     * @throws IllegalArgumentException if {@code rowKey} or {@code familyMap} is {@code null}, or {@code rowKey} is empty or longer than
+     *         32,767 bytes
      * @see #of(Object)
      * @see org.apache.hadoop.hbase.Cell
      */
@@ -424,8 +425,8 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      * @param appendToCopy the existing HBase {@link Append} to copy; must not be {@code null}
      * @return a new AnyAppend instance backed by a fresh Append copied from {@code appendToCopy}
      * @throws IllegalArgumentException if {@code appendToCopy} is {@code null}
-     * @throws NullPointerException if {@code appendToCopy}'s mutable family-cell map contains a null cell list, or it carries an
-     *         attribute with a {@code null} name
+     * @throws NullPointerException if {@code appendToCopy}'s family cell map is {@code null} (see {@code Mutation.setFamilyCellMap}) or
+     *         contains a null cell list, or it carries an attribute with a {@code null} name
      * @see org.apache.hadoop.hbase.client.Append
      */
     public static AnyAppend of(final Append appendToCopy) throws IllegalArgumentException, NullPointerException {
@@ -453,7 +454,62 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      * @see Append
      */
     public Append val() {
-        return append;
+        return append();
+    }
+
+    // Covariant overrides for fluent setters inherited from package-private AnyOperationWithAttributes / AnyMutation.
+    // Chaining already worked without them (javac synthesises public bridge methods on this public subclass); declaring
+    // them gives these setters public, non-erased return types of this class for Javadoc, IDEs and reflection, without
+    // relying on compiler-synthesised bridges. Binary compatible: bridges with the old erased descriptors are still emitted.
+
+    @Override
+    public AnyAppend setAttribute(final String name, final Object value) throws RuntimeException {
+        return super.setAttribute(name, value);
+    }
+
+    @Override
+    public AnyAppend setId(final String id) throws IllegalArgumentException {
+        return super.setId(id);
+    }
+
+    @Override
+    public AnyAppend setPriority(final int priority) {
+        return super.setPriority(priority);
+    }
+
+    @Override
+    public AnyAppend setDurability(final Durability durability) throws IllegalArgumentException {
+        return super.setDurability(durability);
+    }
+
+    @Override
+    public AnyAppend setTimestamp(final long timestamp) throws IllegalArgumentException {
+        return super.setTimestamp(timestamp);
+    }
+
+    @Override
+    public AnyAppend setClusterIds(final List<UUID> clusterIds) throws IllegalArgumentException, NullPointerException {
+        return super.setClusterIds(clusterIds);
+    }
+
+    @Override
+    public AnyAppend setCellVisibility(final CellVisibility expression) throws IllegalArgumentException, NullPointerException {
+        return super.setCellVisibility(expression);
+    }
+
+    @Override
+    public AnyAppend setACL(final String user, final Permission perms) throws IllegalArgumentException {
+        return super.setACL(user, perms);
+    }
+
+    @Override
+    public AnyAppend setACL(final Map<String, Permission> perms) throws IllegalArgumentException, NullPointerException {
+        return super.setACL(perms);
+    }
+
+    @Override
+    public AnyAppend setTTL(final long ttl) throws UnsupportedOperationException {
+        return super.setTTL(ttl);
     }
 
     /**
@@ -491,7 +547,7 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      * @see org.apache.hadoop.hbase.io.TimeRange
      */
     public AnyAppend setTimeRange(final long minStamp, final long maxStamp) throws IllegalArgumentException {
-        append.setTimeRange(minStamp, maxStamp);
+        append().setTimeRange(minStamp, maxStamp);
 
         return this;
     }
@@ -522,7 +578,7 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      * @see org.apache.hadoop.hbase.io.TimeRange
      */
     public TimeRange getTimeRange() {
-        return append.getTimeRange();
+        return append().getTimeRange();
     }
 
     /**
@@ -554,7 +610,7 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      * @see #isReturnResults()
      */
     public AnyAppend setReturnResults(final boolean returnResults) {
-        append.setReturnResults(returnResults);
+        append().setReturnResults(returnResults);
 
         return this;
     }
@@ -582,7 +638,7 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      * @see #setReturnResults(boolean)
      */
     public boolean isReturnResults() throws IllegalArgumentException {
-        return append.isReturnResults();
+        return append().isReturnResults();
     }
 
     // HBase's deprecated add(family, qualifier, value) is intentionally not wrapped; use addColumn.
@@ -620,7 +676,7 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      * @see #addColumn(String, String, Object)
      */
     public AnyAppend addColumn(final byte[] family, final byte[] qualifier, final byte[] value) throws IllegalArgumentException {
-        append.addColumn(family, qualifier, value);
+        append().addColumn(family, qualifier, value);
 
         return this;
     }
@@ -631,7 +687,7 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      * <p>This convenience method allows you to specify the column family, qualifier, and value
      * using strings and objects rather than byte arrays. The method automatically converts the
      * family/qualifier via {@link HBaseExecutor#toFamilyQualifierBytes(String)} and the value via
-     * {@link HBaseExecutor#toValueBytes(Object)} before delegating to the wrapped
+     * {@link HBaseExecutor#toRawBytes(Object)} before delegating to the wrapped
      * {@link Append}. The encoded bytes are then concatenated to the end of the cell's existing
      * value on the server — they are <em>not</em> parsed or summed, so this is not a counter
      * operation. Use {@link AnyIncrement} for atomic numeric counters.</p>
@@ -643,14 +699,24 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      * append.addColumn("audit", "trail", "ACTION:LOGIN;");    // returns the same AnyAppend; second cell queued
      * append.addColumn("settings", "history", "theme=dark;"); // returns the same AnyAppend; three families now present
      *
-     * append.addColumn("metrics", "count", 12345);           // ok: non-string value encoded via toValueBytes
+     * append.addColumn("metrics", "count", 12345);           // ok: non-string value encoded as its text "12345"
+     *
+     * byte[] chunk = { 1, 2 };
+     * append.addColumn("data", "blob", Optional.of(chunk));          // queues the two bytes 1, 2, like the bare array
+     * append.addColumn("data", "blob", Optional.of(new byte[0]));    // queues an empty fragment: no bytes are appended
      * }</pre>
      *
      * @param family the column-family name; converted via {@link HBaseExecutor#toFamilyQualifierBytes(String)}
      * @param qualifier the column-qualifier name; converted via {@link HBaseExecutor#toFamilyQualifierBytes(String)}
      * @param value the value whose encoded bytes will be appended; converted via
-     *              {@link HBaseExecutor#toValueBytes(Object)}; {@code null}, or a value with no string form
-     *              such as an empty {@code Optional}, is stored like {@code null}, so no bytes are appended
+     *              {@link HBaseExecutor#toRawBytes(Object)}; {@code null}, or a value with no string form
+     *              such as an empty {@code Optional}, is queued like {@code null}, so no bytes are appended. A {@code byte[]}
+     *              or {@code ByteBuffer} held by a value wrapper ({@code Optional.of(bytes)}) is appended as its raw bytes,
+     *              like the bare array or buffer: the value is a fragment concatenated onto the cell, not a whole cell, so
+     *              the cell escape that {@link AnyPut#addColumn(String, String, Object)} applies to a wrapped {@code byte[]}
+     *              (an empty array as {@code "[]"}, the two bytes {@code "[]"} as {@code "[91, 93]"}) is not applied here,
+     *              and a wrapped empty array or buffer queues an empty fragment, which appends no bytes.
+     *              {@link #has(String, String, Object)} looks for a value in the same raw form
      * @return this AnyAppend instance, to allow fluent method chaining
      * @throws IllegalArgumentException if {@code family} is null or empty (validated by the underlying {@link Append}), or the encoded family
      *         exceeds 127 bytes or the cell exceeds HBase's maximum size
@@ -659,9 +725,11 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      * @see AnyIncrement
      */
     public AnyAppend addColumn(final String family, final String qualifier, final Object value) throws IllegalArgumentException, RuntimeException {
-        append.addColumn(toFamilyQualifierBytes(family), toFamilyQualifierBytes(qualifier), toValueBytes(value));
-
-        return this;
+        // WHY raw, not toValueBytes: its escape of a wrapped byte[] is the form of a WHOLE cell, which the reader of a
+        // wrapper-of-byte[] property decodes once. The server concatenates this value onto the existing cell, so the escape
+        // corrupted the blob: appending Optional.of(new byte[0]) added the two characters "[]" instead of nothing, and a chunk
+        // that happened to be the bytes "[1, 2]" was appended as the text "[91, 49, 44, 32, 50, 93]".
+        return addColumn(toFamilyQualifierBytes(family), toFamilyQualifierBytes(qualifier), toRawBytes(value));
     }
 
     /**
@@ -695,6 +763,7 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
     public AnyAppend add(final Cell cell) throws IllegalArgumentException {
         N.checkArgNotNull(cell, cs.cell);
 
+        final Append append = append();
         N.checkArgument(CellUtil.matchingRows(cell, append.getRow()), "The cell row does not match this append's row");
 
         append.add(cell);
@@ -704,11 +773,11 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
 
     /**
      * Sets a custom attribute on this append using a raw byte-array value. This overload bypasses
-     * {@link HBaseExecutor#toValueBytes(Object)} and stores the supplied array directly on the
+     * {@link HBaseExecutor#toRawBytes(Object)} and stores the supplied array directly on the
      * wrapped HBase {@link Append}; a {@code null} value clears the attribute.
      *
      * <p>For a {@code byte[]} argument, this is observationally equivalent to
-     * {@link AnyOperationWithAttributes#setAttribute(String, Object)} (since {@code toValueBytes}
+     * {@link #setAttribute(String, Object)} (since {@code toRawBytes}
      * returns {@code byte[]} arguments as-is), but its presence avoids the {@code Object}-overload
      * dispatch path and makes the byte-array intent explicit at the call site.</p>
      *
@@ -725,10 +794,10 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      * @param value the attribute value as a raw byte array; may be {@code null} to clear it
      * @return this AnyAppend instance, to allow fluent method chaining
      * @see #getAttribute(String)
-     * @see AnyOperationWithAttributes#setAttribute(String, Object)
+     * @see #setAttribute(String, Object)
      */
     public AnyAppend setAttribute(final String name, final byte[] value) {
-        append.setAttribute(name, value);
+        append().setAttribute(name, value);
 
         return this;
     }
@@ -755,7 +824,7 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      */
     @Override
     public int hashCode() {
-        return append.hashCode();
+        return append().hashCode();
     }
 
     /**
@@ -792,7 +861,7 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
         }
 
         if (obj instanceof final AnyAppend other) {
-            return append.equals(other.append);
+            return append().equals(other.append());
         }
 
         return false;
@@ -813,11 +882,12 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      * }</pre>
      *
      * @return a string representation of the append operation
-     * @throws NullPointerException if a wrapped mutation has a null cell list or a null cell that falls within the column-description limit
+     * @throws NullPointerException if the wrapped append has a null family cell map, a null cell list or a null cell that falls within
+     *         the column-description limit
      * @throws IllegalArgumentException if the stored TTL attribute is shorter than eight bytes
      */
     @Override
     public String toString() throws NullPointerException, IllegalArgumentException {
-        return append.toString();
+        return append().toString();
     }
 }

@@ -76,7 +76,7 @@ class CosmosContainerExecutorReview20261102Test {
     }
 
     /**
-     * {@code NOT} before a {@code $} name is the unary keyword: on HEAD the name was not an operand, so {@code NOT} was read as a
+     * {@code NOT} before a {@code $} name is the unary keyword: in earlier versions the name was not an operand, so {@code NOT} was read as a
      * property and two operands were juxtaposed ({@code c.active = c["NOT"] $type}).
      */
     @ParameterizedTest
@@ -126,7 +126,7 @@ class CosmosContainerExecutorReview20261102Test {
     }
 
     /**
-     * HEAD streamed through {@code CosmosPagedIterable.stream()}, which subscribes at once to the SDK's item flux; its flatMap
+     * The earlier code streamed through {@code CosmosPagedIterable.stream()}, which subscribes at once to the SDK's item flux; its flatMap
      * requests 256 pages, so 256 pages were read when the stream was created and closing the stream did not cancel the reads.
      * Now no page is read before consumption, {@code limit(3)} over two-item pages reads the two pages it needs plus one page
      * ahead, and the close done by the terminal operation cancels the subscription. The page source here is purely demand-driven,
@@ -186,8 +186,10 @@ class CosmosContainerExecutorReview20261102Test {
     }
 
     /**
-     * Closing a stream that was never consumed (e.g. try-with-resources left early) reads nothing: with Stream.defer, the close ran
-     * the deferred supplier, which subscribed and fetched the first page only to cancel it.
+     * Closing a stream that was never consumed (e.g. try-with-resources left early) subscribes to nothing and reads no page. The
+     * executor defers the subscription itself, so this holds whatever {@code Stream.defer} does on close (up to abacus-common 8.3.4
+     * its close ran the deferred supplier, which subscribed and fetched the first page only to cancel it; 8.3.5 no longer does). The
+     * test fails for any implementation that subscribes before the stream is consumed, or when it is closed unconsumed.
      */
     @Test
     void closingAnUnconsumedStreamReadsNoPage() {
@@ -202,7 +204,7 @@ class CosmosContainerExecutorReview20261102Test {
         }
     }
 
-    /** As on HEAD, a failing page surfaces as the SDK's exception when the stream is consumed, not when it is created. */
+    /** As in earlier versions, a failing page surfaces as the SDK's exception when the stream is consumed, not when it is created. */
     @Test
     void pageFailureIsThrownOnConsumption() {
         final CosmosException failure = mock(CosmosException.class);
@@ -239,6 +241,31 @@ class CosmosContainerExecutorReview20261102Test {
         when(container.readAllItems(key, String.class)).thenReturn(pages);
 
         assertEquals(List.of("x"), new CosmosContainerExecutor(container).streamAllItems(key, String.class).toList());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void pageStreamIsClosedIfIteratorThrowsAndIdempotentOnRepeatedClose() {
+        final CosmosPagedIterable<String> pages = mock(CosmosPagedIterable.class);
+        final java.util.stream.Stream<FeedResponse<String>> failingPageStream = mock(java.util.stream.Stream.class);
+        final IllegalStateException boom = new IllegalStateException("iterator boom");
+        final AtomicInteger closeCalls = new AtomicInteger();
+        when(failingPageStream.iterator()).thenThrow(boom);
+        org.mockito.Mockito.doAnswer(invocation -> {
+            closeCalls.incrementAndGet();
+            return null;
+        }).when(failingPageStream).close();
+        when(pages.streamByPage()).thenReturn(failingPageStream);
+
+        final PartitionKey key = new PartitionKey("p");
+        when(container.readAllItems(key, String.class)).thenReturn(pages);
+
+        final Stream<String> stream = new CosmosContainerExecutor(container).streamAllItems(key, String.class);
+        assertSame(boom, assertThrows(IllegalStateException.class, () -> stream.iterator().hasNext()));
+        assertEquals(1, closeCalls.get(), "pageStream must be closed immediately when iterator() fails");
+
+        stream.close();
+        assertEquals(1, closeCalls.get(), "closing the outer stream afterward must not double-close");
     }
 
     public static class Item {

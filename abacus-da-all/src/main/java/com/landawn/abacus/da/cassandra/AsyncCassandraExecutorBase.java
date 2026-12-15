@@ -1433,7 +1433,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
 
         final SP cp = cassandraExecutor.prepareQuery(targetClass, getKeyNames(targetClass), whereClause, 1);
 
-        return exists(cp.query(), cp.parameters().toArray());
+        return CassandraExecutorBase.withPositionalSpParameters(() -> exists(cp.query(), cp.parameters().toArray()));
     }
 
     /**
@@ -1505,7 +1505,8 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
     public ContinuableFuture<Long> count(final Class<?> targetClass, final Condition whereClause) throws IllegalArgumentException, RuntimeException {
         final SP cp = cassandraExecutor.prepareQuery(targetClass, CassandraExecutorBase.COUNT_SELECT_PROP_NAMES, whereClause, 0);
 
-        return queryForSingleValue(Long.class, cp.query(), cp.parameters().toArray()).map(CassandraExecutorBase.long_secondMapper);
+        return CassandraExecutorBase.withPositionalSpParameters(() -> queryForSingleValue(Long.class, cp.query(), cp.parameters().toArray()))
+                .map(CassandraExecutorBase.long_secondMapper);
     }
 
     /**
@@ -1622,7 +1623,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
             throws IllegalArgumentException, RuntimeException {
         final SP cp = cassandraExecutor.prepareQuery(targetClass, selectPropNames, whereClause);
 
-        return list(targetClass, cp.query(), cp.parameters().toArray());
+        return CassandraExecutorBase.withPositionalSpParameters(() -> list(targetClass, cp.query(), cp.parameters().toArray()));
     }
 
     /**
@@ -1691,7 +1692,9 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      * }</pre>
      *
      * @param <T> the row type
-     * @param targetClass the type each row should be mapped to (must not be {@code null})
+     * @param targetClass an entity class with getter/setter methods matching column names, {@code Map.class},
+     *        a collection, an object array class, the raw driver {@code Row} type, or a single-value type
+     *        (must not be {@code null})
      * @param query the parameterized CQL SELECT statement
      * @param parameters the parameter values to bind
      * @return a future whose payload is a mutable {@link List} of mapped rows (empty if no row matches); if {@code targetClass}
@@ -1790,13 +1793,13 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
             throws IllegalArgumentException, RuntimeException {
         final SP cp = cassandraExecutor.prepareQuery(targetClass, selectPropNames, whereClause);
 
-        return query(targetClass, cp.query(), cp.parameters().toArray());
+        return CassandraExecutorBase.withPositionalSpParameters(() -> query(targetClass, cp.query(), cp.parameters().toArray()));
     }
 
     /**
      * Asynchronously executes the supplied CQL query and returns the result as a {@link Dataset}.
      *
-     * <p>Each row is converted to a {@code Map<String, Object>} entry.</p>
+     * <p>Columns retain the raw driver values rather than applying bean property conversions.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1946,7 +1949,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
             throws IllegalArgumentException, RuntimeException {
         final SP cp = cassandraExecutor.prepareQuery(targetClass, selectPropNames, whereClause);
 
-        return stream(targetClass, cp.query(), cp.parameters().toArray());
+        return CassandraExecutorBase.withPositionalSpParameters(() -> stream(targetClass, cp.query(), cp.parameters().toArray()));
     }
 
     /**
@@ -2015,7 +2018,9 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      * }</pre>
      *
      * @param <T> the row type
-     * @param targetClass the type each row should be mapped to (must not be {@code null})
+     * @param targetClass an entity class with getter/setter methods matching column names, {@code Map.class},
+     *        a collection, an object array class, the raw driver {@code Row} type, or a single-value type
+     *        (must not be {@code null})
      * @param query the parameterized CQL SELECT statement
      * @param parameters the parameter values to bind
      * @return a future whose payload is a {@link Stream} of mapped rows; further result pages are fetched (blocking)
@@ -2064,7 +2069,9 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      * }</pre>
      *
      * @param <T> the row type
-     * @param targetClass the type each row should be mapped to (must not be {@code null})
+     * @param targetClass an entity class with getter/setter methods matching column names, {@code Map.class},
+     *        a collection, an object array class, the raw driver {@code Row} type, or a single-value type
+     *        (must not be {@code null})
      * @param statement the driver statement to execute (must not be {@code null})
      * @return a future whose payload is a {@link Stream} of mapped rows; further result pages are fetched (blocking)
      *         while the stream is consumed, so a page-fetch or row-mapping failure is thrown by the stream's terminal operation
@@ -2162,7 +2169,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
             throws IllegalArgumentException, RuntimeException {
         final SP cp = cassandraExecutor.prepareQuery(targetClass, selectPropNames, whereClause, 1);
 
-        return findFirst(targetClass, cp.query(), cp.parameters().toArray());
+        return CassandraExecutorBase.withPositionalSpParameters(() -> findFirst(targetClass, cp.query(), cp.parameters().toArray()));
     }
 
     /**
@@ -2784,7 +2791,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
 
         final SP cp = cassandraExecutor.prepareQuery(targetClass, List.of(propName), whereClause, 1);
 
-        return queryForSingleValue(valueClass, cp.query(), cp.parameters().toArray());
+        return CassandraExecutorBase.withPositionalSpParameters(() -> queryForSingleValue(valueClass, cp.query(), cp.parameters().toArray()));
     }
 
     /**
@@ -2846,7 +2853,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
 
         final SP cp = cassandraExecutor.prepareQuery(targetClass, List.of(propName), whereClause, 1);
 
-        return queryForSingleNonNull(valueClass, cp.query(), cp.parameters().toArray());
+        return CassandraExecutorBase.withPositionalSpParameters(() -> queryForSingleNonNull(valueClass, cp.query(), cp.parameters().toArray()));
     }
 
     /**
@@ -3536,16 +3543,18 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
     protected ContinuableFuture<RS> execute(final SP cp) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(cp, cs.cp);
 
-        return execute(cp.query(), cp.parameters().toArray());
+        return CassandraExecutorBase.withPositionalSpParameters(() -> execute(cp.query(), cp.parameters().toArray()));
     }
 
     /**
      * Wraps {@code func} so that it is applied at most once: every later call returns the outcome of
-     * the first call (the same result, or the same exception or error rethrown).
+     * the first call (the same result, or the same {@link Throwable} rethrown unchanged: an exception, an error, or a checked
+     * throwable that is neither, thrown sneakily by {@code func}).
      *
      * <p>{@link ContinuableFuture#map} re-applies its function inside <i>every</i> {@code get()} call on the
-     * returned future. The functions passed to it by this class and {@link AsyncCassandraExecutor} consume a one-shot driver
-     * result-set cursor, so without this memoization a second {@code get()} on the same future would re-read an
+     * returned future. The functions passed to it by this class and its subclasses (the driver 4
+     * {@link AsyncCassandraExecutor} and the driver 3 {@code com.landawn.abacus.da.cassandra.v3.AsyncCassandraExecutor}) consume a
+     * one-shot driver result-set cursor, so without this memoization a second {@code get()} on the same future would re-read an
      * already drained cursor and report a different result (for example an empty {@code Optional} instead of the
      * row that the first {@code get()} returned).</p>
      *
@@ -3553,39 +3562,55 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      * @param <R> the result type
      * @param func the function to apply at most once
      * @return a thread-safe function that applies {@code func} on its first call and replays that outcome
+     * @throws IllegalArgumentException if {@code func} is {@code null}
      */
-    static <T, R> Throwables.Function<T, R, Exception> memoize(final Throwables.Function<? super T, ? extends R, ? extends Exception> func) {
-        return new Throwables.Function<>() {
-            private boolean applied = false;
-            private R result = null;
-            private Throwable failure = null;
+    protected static <T, R> Throwables.Function<T, R, Exception> memoize(final Throwables.Function<? super T, ? extends R, ? extends Exception> func)
+            throws IllegalArgumentException {
+        return new MemoizedFunction<>(func);
+    }
 
-            /**
-             * @throws Exception if the wrapped function throws on its first invocation; later invocations rethrow the same cached exception
-             * @throws Error if the wrapped function throws an error on its first invocation; later invocations rethrow the same cached error
-             */
-            @Override
-            public synchronized R apply(final T t) throws Exception {
-                if (!applied) {
-                    try {
-                        result = func.apply(t);
-                    } catch (final Exception | Error e) {
-                        // Errors are cached too: ContinuableFuture.map reports any Throwable through get(), and re-running
-                        // func after an Error would re-read the partially drained cursor and report a different outcome.
-                        failure = e;
-                    }
+    private static final class MemoizedFunction<T, R> implements Throwables.Function<T, R, Exception> {
+        // Cleared after the first invocation so retained futures release any objects captured by func.
+        private Throwables.Function<? super T, ? extends R, ? extends Exception> func;
+        private boolean applied = false;
+        private R result = null;
+        private Throwable failure = null;
 
+        MemoizedFunction(final Throwables.Function<? super T, ? extends R, ? extends Exception> func) {
+            this.func = N.checkArgNotNull(func, cs.func);
+        }
+
+        @Override
+        public synchronized R apply(final T t) throws Exception {
+            if (!applied) {
+                try {
+                    result = func.apply(t);
+                } catch (final Throwable e) { //NOSONAR
+                    // Every Throwable is cached, not only Exceptions: ContinuableFuture.map reports any Throwable through get(),
+                    // and re-running func after an Error, or after a checked Throwable that is neither an Exception nor an
+                    // Error (sneaky-thrown), would re-read the partially drained cursor and report a different outcome.
+                    failure = e;
+                } finally {
+                    func = null;
                     applied = true;
                 }
-
-                if (failure instanceof final Error error) {
-                    throw error;
-                } else if (failure != null) {
-                    throw (Exception) failure;
-                }
-
-                return result;
             }
-        };
+
+            if (failure instanceof final Error error) {
+                throw error;
+            } else if (failure instanceof final Exception exception) {
+                throw exception;
+            } else if (failure != null) {
+                throw MemoizedFunction.<RuntimeException> sneakyThrow(failure);
+            }
+
+            return result;
+        }
+
+        // Rethrows a cached Throwable that is neither an Exception nor an Error unchanged, the same way func first threw it.
+        @SuppressWarnings("unchecked")
+        private static <E extends Throwable> E sneakyThrow(final Throwable e) throws E {
+            throw (E) e;
+        }
     }
 }

@@ -18,9 +18,10 @@ import com.amazonaws.services.dynamodbv2.model.QueryResult;
 import software.amazon.awssdk.services.dynamodb.model.QueryResponse;
 
 /**
- * An entity row type needs a no-args constructor, a builder, or a constructor taking all its properties in declaration order
- * (a record's canonical constructor): records, builder-based beans and other immutable beans are built by item mapping, by a
- * nested {@code M} attribute, and by both SDKs' row readers, while a bean with none of the three is rejected. A dotted attribute
+ * An entity row type needs a no-args constructor, a builder, a record's canonical constructor, or a constructor taking all its
+ * properties in declaration order (or its field-backed properties, when it also has computed getter-only ones): records,
+ * builder-based beans and other immutable beans are built by item mapping, by a
+ * nested {@code M} attribute, and by both SDKs' row readers, while a bean with none of these is rejected. A dotted attribute
  * name, however, is assigned through the dependency's path setter, which creates a missing intermediate bean with its no-args
  * constructor and assigns into an existing one in place: a path through a nested record fails, a resolvable path into a
  * builder-based target fails, and a path through a nested mutable bean (also inside a record) is assigned. Pins the documented
@@ -265,11 +266,12 @@ public class DynamoDBExecutorBaseDeepReview2026RecordTargetTest {
 
     /**
      * Pins the toEntity Javadoc of both SDKs: a getter-only accessor is no property of a plain mutable bean, but in a record a
-     * no-argument getX()/isX()/hasX() helper IS a property, so toItem writes it and, because the canonical constructor does not
-     * take it, an item cannot be read into that record (UnsupportedOperationException). Doc-only: passes on HEAD too.
+     * no-argument getX()/isX()/hasX() helper IS a property, so toItem writes it. Reading ignores that attribute: the canonical
+     * constructor builds the record from its components alone (abacus-common 8.3.5; before, the record could not be read at
+     * all: UnsupportedOperationException "No all arguments constructor"). So an item written from such a record reads back.
      */
     @Test
-    public void recordGetterHelperIsWrittenAndMakesTheRecordUnreadable_verify7() {
+    public void recordGetterHelperIsWrittenAndIgnoredOnRead_verify7() {
         final Map<String, AttributeValue> item = new LinkedHashMap<>();
         item.put("id", s("i"));
         item.put("n", n("3"));
@@ -277,12 +279,29 @@ public class DynamoDBExecutorBaseDeepReview2026RecordTargetTest {
         v2Item.put("id", v2(s("i")));
         v2Item.put("n", v2(n("3")));
         final RecordWithGetterHelper record = new RecordWithGetterHelper("i", 3);
+        // The items the two SDKs write for the record: they carry the helper attribute.
+        final Map<String, AttributeValue> written = DynamoDBExecutor.toItem(record);
+        final Map<String, software.amazon.awssdk.services.dynamodb.model.AttributeValue> v2Written = com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor
+                .toItem(record);
+        // A stored helper value other than the one the record computes: it must not reach the record (there is nowhere to put it).
+        final Map<String, AttributeValue> otherLabel = new LinkedHashMap<>(written);
+        otherLabel.put("label", s("stored-by-someone-else"));
 
-        assertAll(() -> assertEquals(java.util.Set.of("id", "n", "label"), DynamoDBExecutor.toItem(record).keySet()),
-                () -> assertEquals(java.util.Set.of("id", "n", "label"), com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toItem(record).keySet()),
-                () -> assertThrows(UnsupportedOperationException.class, () -> DynamoDBExecutor.toEntity(item, RecordWithGetterHelper.class)),
-                () -> assertThrows(UnsupportedOperationException.class,
-                        () -> com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toEntity(v2Item, RecordWithGetterHelper.class)),
+        assertAll(() -> assertEquals(java.util.Set.of("id", "n", "label"), written.keySet()),
+                () -> assertEquals(java.util.Set.of("id", "n", "label"), v2Written.keySet()), //
+                () -> assertEquals("i#3", written.get("label").getS()), () -> assertEquals("i#3", v2Written.get("label").s()),
+                // Without the helper attribute.
+                () -> assertEquals(record, DynamoDBExecutor.toEntity(item, RecordWithGetterHelper.class)),
+                () -> assertEquals(record, com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toEntity(v2Item, RecordWithGetterHelper.class)),
+                // Round trip: the item toItem wrote, helper attribute included, reads back as the same record under both SDKs,
+                // through toEntity and through the row readers.
+                () -> assertEquals(record, DynamoDBExecutor.toEntity(written, RecordWithGetterHelper.class)),
+                () -> assertEquals(record, com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toEntity(v2Written, RecordWithGetterHelper.class)),
+                () -> assertEquals(List.of(record), DynamoDBExecutor.toList(new QueryResult().withItems(List.of(written)), RecordWithGetterHelper.class)),
+                () -> assertEquals(List.of(record),
+                        com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toList(QueryResponse.builder().items(List.of(v2Written)).build(),
+                                RecordWithGetterHelper.class)),
+                () -> assertEquals("i#3", DynamoDBExecutor.toEntity(otherLabel, RecordWithGetterHelper.class).getLabel()),
                 // A record without such a helper reads fine (its canonical constructor takes all its properties).
                 () -> assertEquals(new Inner(3, "s"), DynamoDBExecutor.toEntity(Map.of("x", n("3"), "y", s("s")), Inner.class)));
     }
@@ -345,7 +364,7 @@ public class DynamoDBExecutorBaseDeepReview2026RecordTargetTest {
     }
 
     /**
-     * Pins the toEntity Javadoc of both SDKs (doc-only, passes on HEAD too): in an @Entity class a getter without a setter is a
+     * Pins the toEntity Javadoc of both SDKs (doc-only, passes on the earlier code too): in an @Entity class a getter without a setter is a
      * property that toItem writes; backed by a field of the same name it is assigned through that field when an item is read,
      * while a computed one (no backing field) is read-only and its attribute is ignored. In a plain bean such a getter is no
      * property at all: neither written nor read.

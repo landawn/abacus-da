@@ -116,7 +116,7 @@ public class Neo4jExecutorReview20261102Test {
         executor.save(new KeyedNode("u-1", "new"));
 
         assertEquals(1, statements.size(), statements::toString);
-        // HEAD reused the graph ID cached by the earlier load: "MATCH (n) WHERE ID(n)=row.nodeId ..." with nodeId 42,
+        // The earlier code reused the graph ID cached by the earlier load: "MATCH (n) WHERE ID(n)=row.nodeId ..." with nodeId 42,
         // which writes nothing once node 42 is gone, or overwrites another node that reused ID 42
         assertFalse(statements.get(0).contains("WHERE ID(n)=row.nodeId"), statements.get(0));
         assertTrue(statements.get(0).contains("MERGE (n:"), statements.get(0));
@@ -132,7 +132,7 @@ public class Neo4jExecutorReview20261102Test {
 
         executor.delete(new KeyedNode("u-1", "any"));
 
-        // HEAD sent "MATCH (n) WHERE ID(n) = $id ... DELETE" for the cached ID 42 without reloading
+        // The earlier code sent "MATCH (n) WHERE ID(n) = $id ... DELETE" for the cached ID 42 without reloading
         verify(request, times(2)).execute(any(GraphModelRequest.class));
         verify(request, never()).execute(any(RowModelRequest.class));
     }

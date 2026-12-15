@@ -285,7 +285,7 @@ public class BigQueryStructuredMappingTest extends BigQueryExecutorTestSupport {
     // The nested-schema regression on its own (a plain List of records, as hand-built data often is): a REPEATED STRUCT
     // element mapped through toEntity read its nested STRUCT properties with readRow(record), which needs a schema attached
     // to the record, and a record inside a REPEATED value has none. Element beans without TIMESTAMP/BYTES fields mapped
-    // through the JSON codec before the elements were mapped through toEntity, so this matches HEAD.
+    // through the JSON codec before the elements were mapped through toEntity, so this matches the earlier code.
     @Test
     public void testRepeatedStructElementNestedStructsWithoutAttachedSchema() {
         final FieldList placeFields = FieldList.of(Field.of("city", StandardSQLTypeName.STRING),
@@ -306,7 +306,7 @@ public class BigQueryStructuredMappingTest extends BigQueryExecutorTestSupport {
     }
 
     // A Map/Collection property with typed elements of an element bean of a REPEATED STRUCT receives typed values, as it
-    // did through the JSON codec before the elements were mapped through toEntity. Matches HEAD.
+    // did through the JSON codec before the elements were mapped through toEntity. Matches the earlier code.
     @Test
     public void testRepeatedStructElementTypedContainerPropertiesMatchHead() {
         // without "pair" (STRUCT -> List<Long>), which the JSON codec could not read from an element

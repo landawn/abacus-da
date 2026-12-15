@@ -362,7 +362,7 @@ public class DynamoDBMappingTest extends DynamoDBExecutorTestSupport {
     }
 
     // Exact text of both "Unsupported type" sites and both overloads of each (testToItem_UnsupportedTypeMessageListsAcceptedShapes fails
-    // at its toItem assertion on HEAD, so the toUpdateItem site was never proven on its own).
+    // at its toItem assertion on the earlier code, so the toUpdateItem site was never proven on its own).
     @Test
     public void testToItemAndToUpdateItem_UnsupportedTypeMessagesListAcceptedShapes_coverageDC() {
         final String suffix = ". Only entity classes with getter/setter methods, Map<String, Object>, or Object[] name-value pairs are supported";

@@ -1555,7 +1555,7 @@ public class CassandraExecutorIT extends TestBase {
     /**
      * The CQL rendered by the fixed CqlBuilder paths (registered keys left out of SET / set(bean) / the column DELETE;
      * update(Class).usingTTL(..).set(..)) and by ParsedCql's glued-marker rewrite is prepared, bound and applied by a real
-     * Cassandra. Each check uses its own partition, so the HEAD run reports every statement Cassandra rejected there (key
+     * Cassandra. Each check uses its own partition, so a run against the earlier code reports every statement Cassandra rejected there (key
      * columns in SET or in the DELETE column list, the implicit SET list duplicated after USING, a raw "#{street}" in the CQL).
      */
     @Test

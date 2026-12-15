@@ -54,6 +54,7 @@ import org.neo4j.ogm.exception.core.MappingException;
 import org.neo4j.ogm.model.GraphModel;
 import org.neo4j.ogm.model.RowModel;
 import org.neo4j.ogm.request.GraphModelRequest;
+import org.neo4j.ogm.request.GraphRowListModelRequest;
 import org.neo4j.ogm.request.Request;
 import org.neo4j.ogm.request.RestModelRequest;
 import org.neo4j.ogm.request.RowModelRequest;
@@ -285,6 +286,48 @@ public class Neo4jExecutorDeepReview2026OgmContractTest {
         @EndNode
         Pet pet;
         Integer years;
+    }
+
+    @NodeEntity
+    public static class KnowsPerson {
+        @Id
+        @GeneratedValue
+        Long id;
+        String name;
+    }
+
+    /**
+     * A relationship entity whose start/end fields also carry a contrary {@code @Relationship} direction (Neo4j-OGM lets
+     * {@code @StartNode}/{@code @EndNode} win), plus an extra relationship field whose {@code OUTGOING} direction puts a
+     * nested filter on it into Neo4j-OGM's start-node group.
+     */
+    @RelationshipEntity(type = "MIXED")
+    public static class MixedAdoption {
+        @Id
+        @GeneratedValue
+        Long id;
+        @StartNode
+        @Relationship(type = "MIXED", direction = Relationship.Direction.INCOMING)
+        Owner owner;
+        @EndNode
+        @Relationship(type = "MIXED", direction = Relationship.Direction.OUTGOING)
+        Pet pet;
+        @Relationship(type = "REFERRED_BY", direction = Relationship.Direction.OUTGOING)
+        Vet referrer;
+        Integer years;
+    }
+
+    /** A relationship entity whose start and end nodes have the same label. */
+    @RelationshipEntity(type = "KNOWS")
+    public static class Knows {
+        @Id
+        @GeneratedValue
+        Long id;
+        @StartNode
+        KnowsPerson from;
+        @EndNode
+        KnowsPerson to;
+        Integer since;
     }
 
     /** A {@code Filter} subclass, which {@code count} cannot copy faithfully. */
@@ -767,7 +810,7 @@ public class Neo4jExecutorDeepReview2026OgmContractTest {
         target.loadAll(NativeIdNode.class, either, 0);
         countCaptured(target, NativeIdNode.class, either);
 
-        // HEAD re-indexed two to 0, so either sent age_0 twice and "age = 1 OR age = 2" ran as "age = 2 OR age = 2"
+        // The earlier code re-indexed two to 0, so either sent age_0 twice and "age = 1 OR age = 2" ran as "age = 2 OR age = 2"
         assertAll(() -> assertEquals(Map.of("age_0", 1, "age_1", 2), loadParameters.get(1)),
                 () -> assertEquals(Map.of("age_0", 1, "age_1", 2), countParameters.get(0)));
     }
@@ -789,7 +832,7 @@ public class Neo4jExecutorDeepReview2026OgmContractTest {
         countCaptured(target, PlainNameNode.class, byNameFilters);
 
         assertAll(() -> assertEquals(4, loadStatements.size()), () -> assertTrue(loadStatements.get(0).contains("n.`full_name`"), loadStatements.get(0)),
-                // HEAD kept the first class's resolution: PlainNameNode was queried on full_name and matched nothing
+                // The earlier code kept the first class's resolution: PlainNameNode was queried on full_name and matched nothing
                 () -> assertTrue(loadStatements.get(1).contains("n.`name`"), loadStatements.get(1)),
                 () -> assertTrue(loadStatements.get(2).contains("n.`full_name`"), loadStatements.get(2)),
                 () -> assertTrue(loadStatements.get(3).contains("n.`name`"), loadStatements.get(3)),
@@ -983,5 +1026,301 @@ public class Neo4jExecutorDeepReview2026OgmContractTest {
                 // every position gets a segment copy of its own, so Neo4j-OGM's identity-based last-segment check renders a
                 // repeated instance like distinct segments (the original renders "(:`Label`)(m0)", which is not valid Cypher)
                 () -> assertEquals(loadStatements.get(2), loadStatements.get(1)));
+    }
+
+    @Test
+    public void testReusedChainedFilterInLeadingOrStandalonePositionDropsStaleBooleanOperator() {
+        capturingLoadExecutor();
+        captureCountQueries();
+        final Neo4jExecutor pets = petExecutor();
+
+        final Filter otherOwnerFilter0 = new Filter("age", ComparisonOperator.GREATER_THAN, 0);
+        final Filter petNameFilter = nested("pets", Pet.class, new Filter("name", ComparisonOperator.EQUALS, "ann"));
+        new Filters().add(otherOwnerFilter0).or(petNameFilter); // mutates petNameFilter: index=1, booleanOperator=OR
+
+        pets.loadAll(Owner.class, petNameFilter, 0);
+        countCaptured(pets, Owner.class, List.of(petNameFilter));
+
+        final Filter otherOwnerFilter = new Filter("name", ComparisonOperator.EQUALS, "bob");
+        final Filter reusedAgeFilter = new Filter("age", ComparisonOperator.GREATER_THAN, 18);
+        new Filters().add(otherOwnerFilter).or(reusedAgeFilter); // mutates reusedAgeFilter: index=1, booleanOperator=OR
+        final Filter nestedPetFilter = nested("pets", Pet.class, new Filter("name", ComparisonOperator.EQUALS, "rex"));
+        final Filters conjunctive = new Filters().add(reusedAgeFilter).and(nestedPetFilter);
+
+        pets.loadAll(Owner.class, conjunctive, 0);
+        countCaptured(pets, Owner.class,
+                List.of(reusedAgeFilter, nested("pets", Pet.class, joined(BooleanOperator.AND, new Filter("name", ComparisonOperator.EQUALS, "rex")))));
+
+        assertAll(() -> assertEquals(BooleanOperator.OR, petNameFilter.getBooleanOperator()),
+                // guard: the caller's filter reused as the leading filter of a Filters object and of a plain list keeps its OR
+                () -> assertEquals(BooleanOperator.OR, reusedAgeFilter.getBooleanOperator()),
+                () -> assertEquals(BooleanOperator.AND, nestedPetFilter.getBooleanOperator()),
+                // guards only: Neo4j-OGM's node-entity query builder ignores the operator of a lone nested filter, so these two
+                // hold with or without the reset (the relationship-entity case, which does depend on it, is
+                // testReusedChainedNestedFilterOnRelationshipEntityRendersValidCypher)
+                () -> assertTrue(!loadStatements.get(0).contains("WHERE ( OR ") && !loadStatements.get(0).contains("WHERE ( AND "), loadStatements.get(0)),
+                () -> assertTrue(!countStatements.get(0).contains("WHERE ( OR ") && !countStatements.get(0).contains("WHERE ( AND "), countStatements.get(0)),
+                // the leftover OR of the leading non-nested filter combined with a nested one is rejected by Neo4j-OGM with an
+                // UnsupportedOperationException unless it is reset, so no statement would be captured
+                () -> assertEquals(2, loadParameters.get(1).size()), () -> assertEquals(2, countParameters.get(1).size()));
+    }
+
+    /**
+     * A nested filter still carrying {@code OR} from an earlier {@code .or(...)} chain, used on its own for a relationship
+     * entity: Neo4j-OGM's relationship query builder writes the operator of the first start-node filter verbatim, so
+     * without the reset of the standalone copy's operator both {@code count} and {@code loadAll} render
+     * {@code WHERE ( OR n.name = ...)}, which is not valid Cypher.
+     */
+    @Test
+    public void testReusedChainedNestedFilterOnRelationshipEntityRendersValidCypher() {
+        // a relationship-entity load at depth 1 is sent as a graph-row-list request
+        when(request.execute(any(GraphRowListModelRequest.class))).thenAnswer(invocation -> {
+            loadStatements.add(((GraphRowListModelRequest) invocation.getArgument(0)).getStatement());
+
+            throw new StopException("captured");
+        });
+        captureCountQueries();
+        final Neo4jExecutor pets = petExecutor();
+
+        final Filter otherAdoptionFilter = new Filter("years", ComparisonOperator.GREATER_THAN, 1);
+        final Filter ownerNameFilter = nested("owner", Owner.class, new Filter("name", ComparisonOperator.EQUALS, "bob"));
+        new Filters().add(otherAdoptionFilter).or(ownerNameFilter); // mutates ownerNameFilter: index=1, booleanOperator=OR
+
+        countCaptured(pets, Adoption.class, List.of(ownerNameFilter));
+        assertThrows(StopException.class, () -> pets.loadAll(Adoption.class, ownerNameFilter, 1));
+
+        assertAll(() -> assertEquals(BooleanOperator.OR, ownerNameFilter.getBooleanOperator()), () -> assertEquals(1, countStatements.size()),
+                () -> assertEquals(1, loadStatements.size()), () -> assertTrue(countStatements.get(0).contains("WHERE ( n.`name` = "), countStatements.get(0)),
+                () -> assertTrue(loadStatements.get(0).contains("WHERE ( n.`name` = "), loadStatements.get(0)),
+                () -> assertTrue(!countStatements.get(0).contains(" OR ") && !loadStatements.get(0).contains(" OR "),
+                        countStatements.get(0) + " / " + loadStatements.get(0)));
+    }
+
+    /**
+     * Before the fix: Neo4j-OGM's relationship query builder moves the start-node and end-node filters into groups and writes each
+     * group's first operator verbatim, so an ordinary chain such as {@code [years > 1, AND owner.name]} on a relationship
+     * entity rendered {@code WHERE ( AND n.name = ... ) AND r0.years > ...} for {@code count} and the {@code Filters}
+     * overloads of {@code loadAll}, which Neo4j rejects. The executor now resets an {@code AND} on the first start-node and
+     * the first end-node copy.
+     */
+    @Test
+    public void testChainedStartAndEndNodeFiltersOnRelationshipEntityRenderValidCypher() {
+        when(request.execute(any(GraphRowListModelRequest.class))).thenAnswer(invocation -> {
+            loadStatements.add(((GraphRowListModelRequest) invocation.getArgument(0)).getStatement());
+
+            throw new StopException("captured");
+        });
+        captureCountQueries();
+        final Neo4jExecutor pets = petExecutor();
+
+        final Filter years = new Filter("years", ComparisonOperator.GREATER_THAN, 1);
+        final Filter ownerName = nested("owner", Owner.class, new Filter("name", ComparisonOperator.EQUALS, "bob"));
+        final Filters callers = new Filters().add(years).and(ownerName);
+
+        countCaptured(pets, Adoption.class, callers);
+        assertThrows(StopException.class, () -> pets.loadAll(Adoption.class, callers, 1));
+        assertThrows(StopException.class, () -> pets.loadAll(Adoption.class, callers, new SortOrder("years"), new Pagination(0, 5), 1));
+        // a plain list whose nested filter carries AND
+        countCaptured(pets, Adoption.class, List.of(new Filter("years", ComparisonOperator.GREATER_THAN, 1),
+                joined(BooleanOperator.AND, nested("owner", Owner.class, new Filter("name", ComparisonOperator.EQUALS, "bob")))));
+        // two start-node filters: only the first is reset, the second keeps its AND
+        countCaptured(pets, Adoption.class,
+                new Filters().add(new Filter("years", ComparisonOperator.GREATER_THAN, 1))
+                        .and(nested("owner", Owner.class, new Filter("name", ComparisonOperator.EQUALS, "bob")))
+                        .and(nested("owner", Owner.class, new Filter("age", ComparisonOperator.EQUALS, 3))));
+        // an end-node filter only
+        countCaptured(pets, Adoption.class, new Filters().add(new Filter("years", ComparisonOperator.GREATER_THAN, 1))
+                .and(nested("pet", Pet.class, new Filter("name", ComparisonOperator.EQUALS, "rex"))));
+        // both: Neo4j-OGM joins the end-node group to the start-node group with AND itself
+        countCaptured(pets, Adoption.class,
+                new Filters().add(new Filter("years", ComparisonOperator.GREATER_THAN, 1))
+                        .and(nested("owner", Owner.class, new Filter("name", ComparisonOperator.EQUALS, "bob")))
+                        .and(nested("pet", Pet.class, new Filter("name", ComparisonOperator.EQUALS, "rex"))));
+        // an OR inside the start-node group is kept
+        countCaptured(pets, Adoption.class,
+                new Filters().add(new Filter("years", ComparisonOperator.GREATER_THAN, 1))
+                        .and(nested("owner", Owner.class, new Filter("name", ComparisonOperator.EQUALS, "bob")))
+                        .or(nested("owner", Owner.class, new Filter("age", ComparisonOperator.EQUALS, 3))));
+
+        assertAll(() -> assertEquals(6, countStatements.size()), () -> assertEquals(2, loadStatements.size()),
+                () -> assertTrue(countStatements.get(0).contains("WHERE ( n.`name` = $`owner_name_1` ) AND r0.`years` > $`years_0`"), countStatements.get(0)),
+                () -> assertTrue(loadStatements.get(0).contains("WHERE ( n.`name` = $`owner_name_1` ) AND r0.`years` > $`years_0`"), loadStatements.get(0)),
+                () -> assertTrue(loadStatements.get(1).contains("WHERE ( n.`name` = $`owner_name_1` ) AND r0.`years` > $`years_0`"), loadStatements.get(1)),
+                () -> assertTrue(countStatements.get(1).contains("WHERE ( n.`name` = $`owner_name_1` ) AND r0.`years` > $`years_0`"), countStatements.get(1)),
+                () -> assertTrue(countStatements.get(2).contains("WHERE ( n.`name` = $`owner_name_1` AND n.`age` = $`owner_age_2` ) AND "),
+                        countStatements.get(2)),
+                () -> assertTrue(countStatements.get(3).contains("WHERE ( m.`name` = $`pet_name_1` ) AND "), countStatements.get(3)),
+                () -> assertTrue(countStatements.get(4).contains("WHERE ( n.`name` = $`owner_name_1` AND m.`name` = $`pet_name_2` ) AND "),
+                        countStatements.get(4)),
+                () -> assertTrue(countStatements.get(5).contains("WHERE ( n.`name` = $`owner_name_1` OR n.`age` = $`owner_age_2` ) AND "),
+                        countStatements.get(5)),
+                () -> assertTrue(countStatements.stream().noneMatch(s -> s.contains("( AND ") || s.contains("( OR ")), countStatements::toString),
+                // the caller's filters keep their operators
+                () -> assertEquals(BooleanOperator.NONE, years.getBooleanOperator()), () -> assertEquals(BooleanOperator.AND, ownerName.getBooleanOperator()),
+                () -> assertNull(ownerName.getOwnerEntityType()));
+    }
+
+    /**
+     * Neighbours of {@link #testChainedStartAndEndNodeFiltersOnRelationshipEntityRenderValidCypher()}: an {@code OR} on the
+     * first nested filter is not reset (Neo4j-OGM still rejects combining it with a non-nested filter), and for a
+     * relationship entity whose start and end nodes share a label (one Neo4j-OGM group), an {@code OR} between the start-
+     * and the end-node filter keeps its meaning while the start-node {@code AND} is reset.
+     */
+    @Test
+    public void testFirstNodeFilterResetLeavesOrAndSameLabelGroupsIntact() {
+        captureCountQueries();
+        final Neo4jExecutor pets = petExecutor();
+        final String prefix = Neo4jExecutorDeepReview2026OgmContractTest.class.getName() + "$";
+        final Neo4jExecutor knows = new Neo4jExecutor(new SessionFactory(driver, prefix + "KnowsPerson", prefix + "Knows"));
+
+        assertThrows(UnsupportedOperationException.class,
+                () -> pets.count(Adoption.class, new Filters().add(new Filter("years", ComparisonOperator.GREATER_THAN, 1))
+                        .or(nested("owner", Owner.class, new Filter("name", ComparisonOperator.EQUALS, "bob")))));
+
+        countCaptured(knows, Knows.class,
+                new Filters().add(new Filter("since", ComparisonOperator.GREATER_THAN, 1))
+                        .and(nested("from", KnowsPerson.class, new Filter("name", ComparisonOperator.EQUALS, "ann")))
+                        .or(nested("to", KnowsPerson.class, new Filter("name", ComparisonOperator.EQUALS, "bob"))));
+        countCaptured(knows, Knows.class,
+                new Filters().add(new Filter("since", ComparisonOperator.GREATER_THAN, 1))
+                        .and(nested("from", KnowsPerson.class, new Filter("name", ComparisonOperator.EQUALS, "ann")))
+                        .and(nested("to", KnowsPerson.class, new Filter("name", ComparisonOperator.EQUALS, "bob"))));
+
+        assertAll(() -> assertEquals(2, countStatements.size()),
+                () -> assertTrue(countStatements.get(0).contains("WHERE ( n.`name` = $`from_name_1` OR m.`name` = $`to_name_2` ) AND r0.`since` > "),
+                        countStatements.get(0)),
+                () -> assertTrue(countStatements.get(1).contains("WHERE ( n.`name` = $`from_name_1` AND m.`name` = $`to_name_2` ) AND r0.`since` > "),
+                        countStatements.get(1)));
+    }
+
+    /**
+     * Neo4j-OGM resolves a nested property name ignoring case ({@code ClassInfo.relationshipFieldByName}), so
+     * {@code owner} and {@code OWNER} are one start-node group. The reset must group the same way: only the group's first
+     * filter is reset (a case-sensitive grouping would also reset the second filter, and Neo4j-OGM would then throw a
+     * {@code MissingOperatorException}). Without the reset the first and third statements are valid and the second and fourth
+     * render the invalid {@code WHERE ( AND ...}.
+     */
+    @Test
+    public void testFirstNodeFilterResetGroupsNestedPropertyNamesIgnoringCase() {
+        captureCountQueries();
+        final Neo4jExecutor pets = petExecutor();
+
+        countCaptured(pets, Adoption.class, new Filters().add(nested("owner", Owner.class, new Filter("name", ComparisonOperator.EQUALS, "bob")))
+                .and(nested("OWNER", Owner.class, new Filter("age", ComparisonOperator.EQUALS, 3))));
+        countCaptured(pets, Adoption.class,
+                new Filters().add(new Filter("years", ComparisonOperator.GREATER_THAN, 1))
+                        .and(nested("owner", Owner.class, new Filter("name", ComparisonOperator.EQUALS, "bob")))
+                        .and(nested("Owner", Owner.class, new Filter("age", ComparisonOperator.EQUALS, 3))));
+        countCaptured(pets, Adoption.class,
+                new Filters().add(nested("owner", Owner.class, new Filter("name", ComparisonOperator.EQUALS, "bob")))
+                        .and(nested("Owner", Owner.class, new Filter("age", ComparisonOperator.EQUALS, 3)))
+                        .and(new Filter("years", ComparisonOperator.GREATER_THAN, 1)));
+        countCaptured(pets, Adoption.class,
+                new Filters().add(new Filter("years", ComparisonOperator.GREATER_THAN, 1))
+                        .and(nested("PET", Pet.class, new Filter("name", ComparisonOperator.EQUALS, "rex")))
+                        .and(nested("pet", Pet.class, new Filter("age", ComparisonOperator.EQUALS, 2))));
+
+        assertAll(() -> assertEquals(4, countStatements.size()),
+                () -> assertTrue(countStatements.get(0).contains("WHERE ( n.`name` = $`owner_name_0` AND n.`age` = $`OWNER_age_1` )"), countStatements.get(0)),
+                () -> assertTrue(countStatements.get(1).contains("WHERE ( n.`name` = $`owner_name_1` AND n.`age` = $`Owner_age_2` ) AND r0.`years` > "),
+                        countStatements.get(1)),
+                () -> assertTrue(countStatements.get(2).contains("WHERE ( n.`name` = $`owner_name_0` AND n.`age` = $`Owner_age_1` ) AND r0.`years` > "),
+                        countStatements.get(2)),
+                () -> assertTrue(countStatements.get(3).contains("WHERE ( m.`name` = $`PET_name_1` AND m.`age` = $`pet_age_2` ) AND r0.`years` > "),
+                        countStatements.get(3)));
+    }
+
+    /**
+     * The reset groups by the resolved field's direction, not by name: a start-node and an end-node filter with case
+     * variants of their names are each the first of their group, and on {@link MixedAdoption} {@code @StartNode}/
+     * {@code @EndNode} win over a contrary {@code @Relationship} direction, while the extra {@code OUTGOING}
+     * {@code referrer} field joins the start-node group (a grouping by lower-cased name would also reset its filter, and
+     * Neo4j-OGM would throw a {@code MissingOperatorException}).
+     */
+    @Test
+    public void testFirstNodeFilterResetGroupsByResolvedDirection() {
+        captureCountQueries();
+        final Neo4jExecutor pets = petExecutor();
+        final String prefix = Neo4jExecutorDeepReview2026OgmContractTest.class.getName() + "$";
+        final Neo4jExecutor mixed = new Neo4jExecutor(new SessionFactory(driver, prefix + "Owner", prefix + "Pet", prefix + "Vet", prefix + "MixedAdoption"));
+
+        countCaptured(pets, Adoption.class,
+                new Filters().add(new Filter("years", ComparisonOperator.GREATER_THAN, 1))
+                        .and(nested("Pet", Pet.class, new Filter("name", ComparisonOperator.EQUALS, "rex")))
+                        .and(nested("OWNER", Owner.class, new Filter("name", ComparisonOperator.EQUALS, "bob"))));
+        countCaptured(mixed, MixedAdoption.class,
+                new Filters().add(new Filter("years", ComparisonOperator.GREATER_THAN, 1))
+                        .and(nested("pet", Pet.class, new Filter("name", ComparisonOperator.EQUALS, "rex")))
+                        .and(nested("owner", Owner.class, new Filter("name", ComparisonOperator.EQUALS, "bob")))
+                        .and(nested("OWNER", Owner.class, new Filter("age", ComparisonOperator.EQUALS, 3))));
+        countCaptured(mixed, MixedAdoption.class,
+                new Filters().add(new Filter("years", ComparisonOperator.GREATER_THAN, 1))
+                        .and(nested("owner", Owner.class, new Filter("name", ComparisonOperator.EQUALS, "bob")))
+                        .and(nested("referrer", Vet.class, new Filter("age", ComparisonOperator.EQUALS, 50))));
+        countCaptured(mixed, MixedAdoption.class, new Filters().add(new Filter("years", ComparisonOperator.GREATER_THAN, 1))
+                .and(nested("referrer", Vet.class, new Filter("age", ComparisonOperator.EQUALS, 50))));
+
+        assertAll(() -> assertEquals(4, countStatements.size()),
+                () -> assertTrue(countStatements.get(0).contains("WHERE ( n.`name` = $`OWNER_name_2` AND m.`name` = $`Pet_name_1` ) AND r0.`years` > "),
+                        countStatements.get(0)),
+                () -> assertTrue(
+                        countStatements.get(1)
+                                .contains("WHERE ( n.`name` = $`owner_name_2` AND n.`age` = $`OWNER_age_3` AND m.`name` = $`pet_name_1` ) AND r0.`years` > "),
+                        countStatements.get(1)),
+                () -> assertTrue(countStatements.get(2).contains("WHERE ( n.`name` = $`owner_name_1` AND n.`age` = $`referrer_age_2` ) AND r0.`years` > "),
+                        countStatements.get(2)),
+                () -> assertTrue(countStatements.get(3).contains("WHERE ( n.`age` = $`referrer_age_1` ) AND r0.`years` > "), countStatements.get(3)));
+    }
+
+    /**
+     * The two cases where the reset leaves every filter as it is, so that Neo4j-OGM behaves exactly as without the executor:
+     * a node filter whose owner type is another class (Neo4j-OGM resolves and groups it against that class; here it then
+     * renders its own {@code WHERE ( AND ...}), and a nested property name that matches no field (Neo4j-OGM's own
+     * {@code NullPointerException}). Both outcomes are unchanged from earlier versions.
+     */
+    @Test
+    public void testFirstNodeFilterResetLeavesForeignOwnerAndUnknownNamesToNeo4jOgm() {
+        captureCountQueries();
+        final String prefix = Neo4jExecutorDeepReview2026OgmContractTest.class.getName() + "$";
+        final Neo4jExecutor pets = new Neo4jExecutor(
+                new SessionFactory(driver, prefix + "Owner", prefix + "Pet", prefix + "Vet", prefix + "Adoption", prefix + "MixedAdoption"));
+
+        final Filter foreignOwner = nested("owner", Owner.class, new Filter("name", ComparisonOperator.EQUALS, "bob"));
+        foreignOwner.setOwnerEntityType(MixedAdoption.class);
+        countCaptured(pets, Adoption.class, new Filters().add(new Filter("years", ComparisonOperator.GREATER_THAN, 1)).and(foreignOwner));
+
+        assertThrows(NullPointerException.class,
+                () -> pets.count(Adoption.class,
+                        new Filters().add(new Filter("years", ComparisonOperator.GREATER_THAN, 1))
+                                .and(nested("owner", Owner.class, new Filter("name", ComparisonOperator.EQUALS, "bob")))
+                                .and(nested("nope", Pet.class, new Filter("name", ComparisonOperator.EQUALS, "rex")))));
+
+        assertAll(() -> assertEquals(1, countStatements.size()),
+                () -> assertTrue(countStatements.get(0).contains("WHERE ( AND n.`name` = $`owner_name_1` ) AND r0.`years` > "), countStatements.get(0)),
+                () -> assertEquals(MixedAdoption.class, foreignOwner.getOwnerEntityType()));
+    }
+
+    /**
+     * Pins the documented Neo4j-OGM limitation (not corrected by the executor): for a relationship entity the direction in
+     * the generated {@code MATCH} follows the first nested filter, so a leading end-node filter reverses it, while a
+     * leading start-node filter keeps the stored direction.
+     */
+    @Test
+    public void testRelationshipDirectionFollowsTheFirstNestedFilter() {
+        captureCountQueries();
+        final Neo4jExecutor pets = petExecutor();
+
+        countCaptured(pets, Adoption.class, new Filters().add(nested("pet", Pet.class, new Filter("name", ComparisonOperator.EQUALS, "rex"))));
+        countCaptured(pets, Adoption.class, new Filters().add(nested("owner", Owner.class, new Filter("name", ComparisonOperator.EQUALS, "bob")))
+                .and(nested("pet", Pet.class, new Filter("name", ComparisonOperator.EQUALS, "rex"))));
+
+        assertAll(() -> assertEquals(2, countStatements.size()),
+                () -> assertTrue(countStatements.get(0).contains(")<-[r0:`ADOPTED`]-(m:"), countStatements.get(0)),
+                () -> assertTrue(countStatements.get(1).contains(")-[r0:`ADOPTED`]->(m:"), countStatements.get(1)));
+    }
+
+    @Test
+    public void testDeletePrimitiveArrayThrowsClassCastExceptionBeforeAnyQuery() {
+        assertAll(() -> assertThrows(ClassCastException.class, () -> executor.delete(new long[] { 1L, 2L })), () -> verifyNoInteractions(request));
     }
 }

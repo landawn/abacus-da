@@ -22,13 +22,17 @@ import java.util.Map;
 import java.util.NavigableSet;
 
 import org.apache.hadoop.hbase.HConstants;
+import org.apache.hadoop.hbase.client.Consistency;
 import org.apache.hadoop.hbase.client.Cursor;
 import org.apache.hadoop.hbase.client.Get;
+import org.apache.hadoop.hbase.client.IsolationLevel;
 import org.apache.hadoop.hbase.client.Scan;
 import org.apache.hadoop.hbase.client.Scan.ReadType;
 import org.apache.hadoop.hbase.filter.Filter;
 import org.apache.hadoop.hbase.filter.IncompatibleFilterException;
 import org.apache.hadoop.hbase.io.TimeRange;
+import org.apache.hadoop.hbase.security.access.Permission;
+import org.apache.hadoop.hbase.security.visibility.Authorizations;
 
 import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.da.cs;
@@ -38,7 +42,7 @@ import com.landawn.abacus.util.N;
  * A comprehensive wrapper around HBase's {@link Scan} class that provides simplified scanning
  * operations with automatic type conversion and a fluent API design.
  *
- * <p>This class extends {@link AnyQuery} and exposes the functionality of HBase's native
+ * <p>This class extends {@code AnyQuery} and exposes the functionality of HBase's native
  * {@link Scan} class while reducing the complexity of working with byte arrays. Every mutator
  * returns {@code this}, enabling method chaining. The underlying {@link Scan} instance is
  * accessible through {@link #val()} for interoperation with native HBase APIs.</p>
@@ -79,7 +83,7 @@ import com.landawn.abacus.util.N;
  * use {@link #readVersions(int)} or {@link #readAllVersions()} to retrieve more.</p>
  *
  * <h2>Filters and raw scans</h2>
- * <p>Server-side {@link Filter} chains are inherited from {@link AnyQuery#setFilter(Filter)}.
+ * <p>Server-side {@link Filter} chains are configured via {@link #setFilter(Filter)}.
  * {@link #setRaw(boolean)} enables a raw scan that surfaces delete markers (tombstones) for
  * administrative or debugging use.</p>
  *
@@ -103,16 +107,9 @@ import com.landawn.abacus.util.N;
  *
  * @see <a href="https://hbase.apache.org/devapidocs/index.html">Apache HBase Java API Documentation</a>
  * @see org.apache.hadoop.hbase.client.Scan
- * @see AnyQuery
+ * @see AnyGet
  */
 public final class AnyScan extends AnyQuery<AnyScan> {
-
-    /**
-     * The underlying HBase {@link Scan} instance that backs this wrapper. Mutator methods on
-     * {@link AnyScan} forward to this object, and {@link #val()} exposes it for interoperation
-     * with native HBase APIs. Also held in the inherited {@code query} field.
-     */
-    private final Scan scan;
 
     /**
      * Constructs a new AnyScan with default configuration.
@@ -123,7 +120,6 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      */
     AnyScan() {
         super(new Scan());
-        scan = (Scan) query;
     }
 
     /**
@@ -143,7 +139,6 @@ public final class AnyScan extends AnyQuery<AnyScan> {
     @Deprecated
     AnyScan(final Object startRow) throws IllegalArgumentException, RuntimeException {
         super(new Scan(toRowBoundBytes(startRow, HConstants.EMPTY_START_ROW)));
-        scan = (Scan) query;
     }
 
     /**
@@ -160,13 +155,12 @@ public final class AnyScan extends AnyQuery<AnyScan> {
     @Deprecated
     AnyScan(final Object startRow, final Object stopRow) throws IllegalArgumentException, RuntimeException {
         super(new Scan(toRowBoundBytes(startRow, HConstants.EMPTY_START_ROW), toRowBoundBytes(stopRow, HConstants.EMPTY_END_ROW)));
-        scan = (Scan) query;
     }
 
     /**
      * Constructs a new AnyScan that starts scanning at the specified row with a filter. Package-private;
      * callers should use {@link #create()} chained with {@link #withStartRow(Object)} and
-     * {@link AnyQuery#setFilter(Filter)}.
+     * {@link #setFilter(Filter)}.
      *
      * @param startRow row to start scanner at or after; {@code null} is stored as the empty, unbounded row
      * @param filter the {@link Filter} to apply to the scan
@@ -178,7 +172,6 @@ public final class AnyScan extends AnyQuery<AnyScan> {
     @Deprecated
     AnyScan(final Object startRow, final Filter filter) throws IllegalArgumentException, RuntimeException {
         super(new Scan(toRowBoundBytes(startRow, HConstants.EMPTY_START_ROW), filter));
-        scan = (Scan) query;
     }
 
     /**
@@ -193,7 +186,10 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      */
     AnyScan(final Scan scan) throws IllegalArgumentException {
         super(scan);
-        this.scan = (Scan) query;
+    }
+
+    private Scan scan() {
+        return (Scan) op;
     }
 
     /**
@@ -294,7 +290,8 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * }</pre>
      *
      * @param cursor the non-null server-progress cursor whose row becomes the inclusive start row
-     * @return a new AnyScan configured only with the cursor row as its start row
+     * @return a new AnyScan configured only with the cursor row as its (inclusive) start row; a {@code null} cursor row
+     *         is replaced by {@link HConstants#EMPTY_START_ROW} (an unbounded start)
      * @throws IllegalArgumentException if {@code cursor} is {@code null}, or the cursor's row key exceeds
      *         32,767 bytes
      * @see #setNeedCursorResult(boolean)
@@ -302,7 +299,15 @@ public final class AnyScan extends AnyQuery<AnyScan> {
     public static AnyScan createScanFromCursor(final Cursor cursor) throws IllegalArgumentException {
         N.checkArgNotNull(cursor, cs.cursor);
 
-        return new AnyScan(Scan.createScanFromCursor(cursor));
+        final Scan scan = Scan.createScanFromCursor(cursor);
+
+        // Normalize a null cursor row to EMPTY_START_ROW for consistency with toRowBoundBytes:
+        // HBase's synchronous scanner checks Bytes.equals(row, EMPTY_START_ROW), not null, for unbounded start.
+        if (scan.getStartRow() == null) {
+            scan.withStartRow(HConstants.EMPTY_START_ROW);
+        }
+
+        return new AnyScan(scan);
     }
 
     /**
@@ -479,7 +484,67 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @return the underlying {@link Scan} object; never {@code null}
      */
     public Scan val() {
-        return scan;
+        return scan();
+    }
+
+    // Covariant overrides for fluent setters inherited from package-private AnyOperationWithAttributes / AnyQuery.
+    // Chaining already worked without them (javac synthesises public bridge methods on this public subclass); declaring
+    // them gives these setters public, non-erased return types of this class for Javadoc, IDEs and reflection, without
+    // relying on compiler-synthesised bridges. Binary compatible: bridges with the old erased descriptors are still emitted.
+
+    @Override
+    public AnyScan setAttribute(final String name, final Object value) throws RuntimeException {
+        return super.setAttribute(name, value);
+    }
+
+    @Override
+    public AnyScan setId(final String id) throws IllegalArgumentException {
+        return super.setId(id);
+    }
+
+    @Override
+    public AnyScan setPriority(final int priority) {
+        return super.setPriority(priority);
+    }
+
+    @Override
+    public AnyScan setFilter(final Filter filter) throws IncompatibleFilterException {
+        return super.setFilter(filter);
+    }
+
+    @Override
+    public AnyScan setAuthorizations(final Authorizations authorizations) throws IllegalArgumentException, NullPointerException {
+        return super.setAuthorizations(authorizations);
+    }
+
+    @Override
+    public AnyScan setACL(final String user, final Permission perms) throws IllegalArgumentException {
+        return super.setACL(user, perms);
+    }
+
+    @Override
+    public AnyScan setACL(final Map<String, Permission> perms) throws IllegalArgumentException, NullPointerException {
+        return super.setACL(perms);
+    }
+
+    @Override
+    public AnyScan setConsistency(final Consistency consistency) {
+        return super.setConsistency(consistency);
+    }
+
+    @Override
+    public AnyScan setReplicaId(final int id) {
+        return super.setReplicaId(id);
+    }
+
+    @Override
+    public AnyScan setIsolationLevel(final IsolationLevel level) throws IllegalArgumentException {
+        return super.setIsolationLevel(level);
+    }
+
+    @Override
+    public AnyScan setLoadColumnFamiliesOnDemand(final boolean value) {
+        return super.setLoadColumnFamiliesOnDemand(value);
     }
 
     /**
@@ -502,7 +567,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @return {@code true} if this scan behaves like a Get operation; {@code false} otherwise
      */
     public boolean isGetScan() {
-        return scan.isGetScan();
+        return scan().isGetScan();
     }
 
     /**
@@ -524,7 +589,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @return {@code true} if column families have been specified; {@code false} otherwise
      */
     public boolean hasFamilies() {
-        return scan.hasFamilies();
+        return scan().hasFamilies();
     }
 
     /**
@@ -549,7 +614,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #addFamily(String)
      */
     public int numFamilies() {
-        return scan.numFamilies();
+        return scan().numFamilies();
     }
 
     /**
@@ -573,7 +638,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #numFamilies()
      */
     public byte[][] getFamilies() {
-        return scan.getFamilies();
+        return scan().getFamilies();
     }
 
     /**
@@ -603,7 +668,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #addFamily(byte[])
      */
     public AnyScan addFamily(final String family) {
-        scan.addFamily(toFamilyQualifierBytes(family));
+        scan().addFamily(toFamilyQualifierBytes(family));
 
         return this;
     }
@@ -632,7 +697,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #addFamily(String)
      */
     public AnyScan addFamily(final byte[] family) {
-        scan.addFamily(family);
+        scan().addFamily(family);
 
         return this;
     }
@@ -661,16 +726,18 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #addColumn(String, String)
      */
     public Map<byte[], NavigableSet<byte[]>> getFamilyMap() {
-        return scan.getFamilyMap();
+        return scan().getFamilyMap();
     }
 
     /**
      * Sets the complete family-to-qualifiers mapping for this scan.
      * <p>
      * This advanced method allows setting the entire scan structure in one operation.
-     * The provided map should contain column family names as keys and NavigableSet
-     * objects containing the specific qualifiers to scan within each family.
-     * An empty NavigableSet for a family means all qualifiers in that family will be scanned.
+     * The provided map should contain column family names as keys and {@link NavigableSet}
+     * objects containing the specific qualifiers to scan within each family, or {@code null}
+     * (HBase's canonical marker, matching {@link #addFamily(String)}) when all qualifiers in
+     * that family are to be scanned (an empty {@code NavigableSet} is also treated by HBase's
+     * scanner as scanning all qualifiers in that family).
      * </p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -685,8 +752,8 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * infoQualifiers.add(Bytes.toBytes("email"));
      * familyMap.put(Bytes.toBytes("info"), infoQualifiers);
      *
-     * // Add all qualifiers for "data" family (empty set)
-     * familyMap.put(Bytes.toBytes("data"), new TreeSet<>(Bytes.BYTES_COMPARATOR));
+     * // Add all qualifiers for "data" family (null = all qualifiers, matching addFamily)
+     * familyMap.put(Bytes.toBytes("data"), null);
      *
      * AnyScan scan = AnyScan.create().setFamilyMap(familyMap);   // returns this scan
      * int count = scan.numFamilies();                            // returns 2 ("info" and "data")
@@ -710,7 +777,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
     public AnyScan setFamilyMap(final Map<byte[], NavigableSet<byte[]>> familyMap) throws IllegalArgumentException {
         N.checkArgNotNull(familyMap, cs.familyMap);
 
-        scan.setFamilyMap(familyMap);
+        scan().setFamilyMap(familyMap);
 
         return this;
     }
@@ -756,7 +823,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      */
     @Override
     public AnyScan setColumnFamilyTimeRange(final String family, final long minTimestamp, final long maxTimestamp) throws IllegalArgumentException {
-        scan.setColumnFamilyTimeRange(toFamilyQualifierBytes(family), minTimestamp, maxTimestamp);
+        scan().setColumnFamilyTimeRange(toFamilyQualifierBytes(family), minTimestamp, maxTimestamp);
 
         return this;
     }
@@ -792,7 +859,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      */
     @Override
     public AnyScan setColumnFamilyTimeRange(final byte[] family, final long minTimestamp, final long maxTimestamp) throws IllegalArgumentException {
-        scan.setColumnFamilyTimeRange(family, minTimestamp, maxTimestamp);
+        scan().setColumnFamilyTimeRange(family, minTimestamp, maxTimestamp);
 
         return this;
     }
@@ -828,7 +895,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #addColumn(byte[], byte[])
      */
     public AnyScan addColumn(final String family, final String qualifier) {
-        scan.addColumn(toFamilyQualifierBytes(family), toFamilyQualifierBytes(qualifier));
+        scan().addColumn(toFamilyQualifierBytes(family), toFamilyQualifierBytes(qualifier));
 
         return this;
     }
@@ -859,7 +926,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #addColumn(String, String)
      */
     public AnyScan addColumn(final byte[] family, final byte[] qualifier) {
-        scan.addColumn(family, qualifier);
+        scan().addColumn(family, qualifier);
 
         return this;
     }
@@ -889,7 +956,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #setTimestamp(long)
      */
     public TimeRange getTimeRange() {
-        return scan.getTimeRange();
+        return scan().getTimeRange();
     }
 
     /**
@@ -924,7 +991,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      */
     public AnyScan setTimeRange(final long minStamp, final long maxStamp) throws IllegalArgumentException {
         try {
-            scan.setTimeRange(minStamp, maxStamp);
+            scan().setTimeRange(minStamp, maxStamp);
         } catch (final IOException e) {
             throw new IllegalArgumentException(e);
         }
@@ -958,7 +1025,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #readVersions(int)
      */
     public AnyScan setTimestamp(final long timestamp) throws IllegalArgumentException {
-        scan.setTimestamp(timestamp);
+        scan().setTimestamp(timestamp);
         return this;
     }
 
@@ -984,7 +1051,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #getStartRow()
      */
     public boolean includeStartRow() {
-        return scan.includeStartRow();
+        return scan().includeStartRow();
     }
 
     /**
@@ -1010,7 +1077,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #includeStartRow()
      */
     public byte[] getStartRow() {
-        return scan.getStartRow();
+        return scan().getStartRow();
     }
 
     /**
@@ -1043,7 +1110,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #includeStartRow()
      */
     public AnyScan withStartRow(final Object startRow) throws IllegalArgumentException, RuntimeException {
-        scan.withStartRow(toRowBoundBytes(startRow, HConstants.EMPTY_START_ROW));
+        scan().withStartRow(toRowBoundBytes(startRow, HConstants.EMPTY_START_ROW));
 
         return this;
     }
@@ -1075,7 +1142,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #includeStartRow()
      */
     public AnyScan withStartRow(final Object startRow, final boolean inclusive) throws IllegalArgumentException, RuntimeException {
-        scan.withStartRow(toRowBoundBytes(startRow, HConstants.EMPTY_START_ROW), inclusive);
+        scan().withStartRow(toRowBoundBytes(startRow, HConstants.EMPTY_START_ROW), inclusive);
 
         return this;
     }
@@ -1102,7 +1169,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #getStopRow()
      */
     public boolean includeStopRow() {
-        return scan.includeStopRow();
+        return scan().includeStopRow();
     }
 
     /**
@@ -1128,7 +1195,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #includeStopRow()
      */
     public byte[] getStopRow() {
-        return scan.getStopRow();
+        return scan().getStopRow();
     }
 
     /**
@@ -1156,7 +1223,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #includeStopRow()
      */
     public AnyScan withStopRow(final Object stopRow) throws IllegalArgumentException, RuntimeException {
-        scan.withStopRow(toRowBoundBytes(stopRow, HConstants.EMPTY_END_ROW));
+        scan().withStopRow(toRowBoundBytes(stopRow, HConstants.EMPTY_END_ROW));
 
         return this;
     }
@@ -1188,7 +1255,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #includeStopRow()
      */
     public AnyScan withStopRow(final Object stopRow, final boolean inclusive) throws IllegalArgumentException, RuntimeException {
-        scan.withStopRow(toRowBoundBytes(stopRow, HConstants.EMPTY_END_ROW), inclusive);
+        scan().withStopRow(toRowBoundBytes(stopRow, HConstants.EMPTY_END_ROW), inclusive);
 
         return this;
     }
@@ -1212,7 +1279,11 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * int len = cleared.getStartRow().length;                                 // returns 0
      * }</pre>
      *
-     * @param rowPrefix the row prefix; converted to bytes via {@link HBaseExecutor#toRowKeyBytes(Object)}
+     * @param rowPrefix the row prefix; converted to bytes via {@link HBaseExecutor#toRowKeyBytes(Object)}.
+     *                  May be {@code null}, an empty value wrapper (such as {@code Optional.empty()},
+     *                  {@code Nullable.empty()}, or {@code Holder.of(null)}), or an empty prefix
+     *                  ({@code ""} / {@code new byte[0]}), in which case both start and stop rows are
+     *                  reset to the empty (unbounded) row keys
      * @return this {@link AnyScan} instance for method chaining
      * @throws IllegalArgumentException if {@code rowPrefix} is an HBase operation or {@code Any*} wrapper, bare or held by a
      *         present value wrapper (see {@link HBaseExecutor#toRowKeyBytes(Object)}), or the converted {@code rowPrefix} exceeds 32,767 bytes
@@ -1222,7 +1293,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      */
     @Deprecated
     public AnyScan setRowPrefixFilter(final Object rowPrefix) throws IllegalArgumentException, RuntimeException {
-        scan.setRowPrefixFilter(toRowKeyBytes(rowPrefix));
+        scan().setRowPrefixFilter(toRowKeyBytes(rowPrefix));
 
         return this;
     }
@@ -1268,7 +1339,9 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * }</pre>
      *
      * @param rowPrefix the row key prefix; passed through {@link HBaseExecutor#toRowKeyBytes(Object)} (a {@code byte[]} input is returned as-is).
-     *                  May be {@code null}, in which case the start and stop rows are reset to the
+     *                  May be {@code null}, an empty value wrapper (such as {@code Optional.empty()},
+     *                  {@code Nullable.empty()}, or {@code Holder.of(null)}), or an empty prefix
+     *                  ({@code ""} / {@code new byte[0]}), in which case the start and stop rows are reset to the
      *                  empty (unbounded) row keys
      * @return this AnyScan instance for method chaining
      * @throws IllegalArgumentException if {@code rowPrefix} is an HBase operation or {@code Any*} wrapper, bare or held by a
@@ -1277,7 +1350,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see Scan#setStartStopRowForPrefixScan(byte[])
      */
     public AnyScan setStartStopRowForPrefixScan(final Object rowPrefix) throws IllegalArgumentException, RuntimeException {
-        scan.setStartStopRowForPrefixScan(toRowKeyBytes(rowPrefix));
+        scan().setStartStopRowForPrefixScan(toRowKeyBytes(rowPrefix));
 
         return this;
     }
@@ -1308,7 +1381,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #readAllVersions()
      */
     public int getMaxVersions() {
-        return scan.getMaxVersions();
+        return scan().getMaxVersions();
     }
 
     /**
@@ -1337,7 +1410,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #getMaxVersions()
      */
     public AnyScan readVersions(final int maxVersions) {
-        scan.readVersions(maxVersions);
+        scan().readVersions(maxVersions);
 
         return this;
     }
@@ -1359,7 +1432,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #readVersions(int)
      */
     public AnyScan readAllVersions() {
-        scan.readAllVersions();
+        scan().readAllVersions();
 
         return this;
     }
@@ -1386,7 +1459,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #getCaching()
      */
     public int getBatch() {
-        return scan.getBatch();
+        return scan().getBatch();
     }
 
     /**
@@ -1396,7 +1469,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * Callers can use {@code Result.mayHaveMoreCellsInRow()} to recognize such fragments. This
      * setting is incompatible with a filter whose {@link Filter#hasFilterRow()} returns true: with such
      * a filter set, this method throws for any value (including {@code -1}), and once a positive batch is
-     * set, {@link AnyQuery#setFilter(Filter)} rejects such a filter with {@link IncompatibleFilterException}.
+     * set, {@link #setFilter(Filter)} rejects such a filter with {@link IncompatibleFilterException}.
      * A value of {@code -1} means no explicit batch limit (the default).
      * </p>
      *
@@ -1418,7 +1491,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #setCaching(int)
      */
     public AnyScan setBatch(final int batch) throws IncompatibleFilterException {
-        scan.setBatch(batch);
+        scan().setBatch(batch);
 
         return this;
     }
@@ -1443,7 +1516,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #setMaxResultsPerColumnFamily(int)
      */
     public int getMaxResultsPerColumnFamily() {
-        return scan.getMaxResultsPerColumnFamily();
+        return scan().getMaxResultsPerColumnFamily();
     }
 
     /**
@@ -1474,7 +1547,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #setRowOffsetPerColumnFamily(int)
      */
     public AnyScan setMaxResultsPerColumnFamily(final int limit) {
-        scan.setMaxResultsPerColumnFamily(limit);
+        scan().setMaxResultsPerColumnFamily(limit);
 
         return this;
     }
@@ -1499,7 +1572,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #setRowOffsetPerColumnFamily(int)
      */
     public int getRowOffsetPerColumnFamily() {
-        return scan.getRowOffsetPerColumnFamily();
+        return scan().getRowOffsetPerColumnFamily();
     }
 
     /**
@@ -1533,7 +1606,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #setMaxResultsPerColumnFamily(int)
      */
     public AnyScan setRowOffsetPerColumnFamily(final int offset) {
-        scan.setRowOffsetPerColumnFamily(offset);
+        scan().setRowOffsetPerColumnFamily(offset);
 
         return this;
     }
@@ -1560,7 +1633,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #getBatch()
      */
     public int getCaching() {
-        return scan.getCaching();
+        return scan().getCaching();
     }
 
     /**
@@ -1584,7 +1657,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #setBatch(int)
      */
     public AnyScan setCaching(final int caching) {
-        scan.setCaching(caching);
+        scan().setCaching(caching);
 
         return this;
     }
@@ -1610,7 +1683,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #setCacheBlocks(boolean)
      */
     public boolean getCacheBlocks() { // NOSONAR
-        return scan.getCacheBlocks();
+        return scan().getCacheBlocks();
     }
 
     /**
@@ -1633,7 +1706,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #getCacheBlocks()
      */
     public AnyScan setCacheBlocks(final boolean cacheBlocks) {
-        scan.setCacheBlocks(cacheBlocks);
+        scan().setCacheBlocks(cacheBlocks);
 
         return this;
     }
@@ -1660,7 +1733,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #setMaxResultSize(long)
      */
     public long getMaxResultSize() {
-        return scan.getMaxResultSize();
+        return scan().getMaxResultSize();
     }
 
     /**
@@ -1693,7 +1766,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #setAllowPartialResults(boolean)
      */
     public AnyScan setMaxResultSize(final long maxResultSize) {
-        scan.setMaxResultSize(maxResultSize);
+        scan().setMaxResultSize(maxResultSize);
 
         return this;
     }
@@ -1719,7 +1792,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #setOneRowLimit()
      */
     public int getLimit() {
-        return scan.getLimit();
+        return scan().getLimit();
     }
 
     /**
@@ -1751,7 +1824,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #setOneRowLimit()
      */
     public AnyScan setLimit(final int limit) {
-        scan.setLimit(limit);
+        scan().setLimit(limit);
 
         return this;
     }
@@ -1774,7 +1847,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #setLimit(int)
      */
     public AnyScan setOneRowLimit() {
-        scan.setOneRowLimit();
+        scan().setOneRowLimit();
 
         return this;
     }
@@ -1783,8 +1856,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * Returns whether a {@link Filter} has been set for this scan.
      *
      * <p>Filters allow for server-side filtering of rows and columns, reducing the amount of data
-     * transferred to the client. The filter itself is configured via the inherited
-     * {@link AnyQuery#setFilter(Filter)} method.</p>
+     * transferred to the client. The filter itself is configured via {@link #setFilter(Filter)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1796,10 +1868,10 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * }</pre>
      *
      * @return {@code true} if a filter has been set, {@code false} otherwise
-     * @see AnyQuery#setFilter(Filter)
+     * @see #setFilter(Filter)
      */
     public boolean hasFilter() {
-        return scan.hasFilter();
+        return scan().hasFilter();
     }
 
     /**
@@ -1822,7 +1894,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #setReversed(boolean)
      */
     public boolean isReversed() {
-        return scan.isReversed();
+        return scan().isReversed();
     }
 
     /**
@@ -1849,7 +1921,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #isReversed()
      */
     public AnyScan setReversed(final boolean reversed) {
-        scan.setReversed(reversed);
+        scan().setReversed(reversed);
 
         return this;
     }
@@ -1874,7 +1946,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #setAllowPartialResults(boolean)
      */
     public boolean getAllowPartialResults() { // NOSONAR
-        return scan.getAllowPartialResults();
+        return scan().getAllowPartialResults();
     }
 
     /**
@@ -1907,7 +1979,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #getAllowPartialResults()
      */
     public AnyScan setAllowPartialResults(final boolean allowPartialResults) {
-        scan.setAllowPartialResults(allowPartialResults);
+        scan().setAllowPartialResults(allowPartialResults);
 
         return this;
     }
@@ -1933,7 +2005,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #setRaw(boolean)
      */
     public boolean isRaw() throws IllegalArgumentException {
-        return scan.isRaw();
+        return scan().isRaw();
     }
 
     /**
@@ -1967,7 +2039,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #isRaw()
      */
     public AnyScan setRaw(final boolean raw) {
-        scan.setRaw(raw);
+        scan().setRaw(raw);
 
         return this;
     }
@@ -1993,7 +2065,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #setScanMetricsEnabled(boolean)
      */
     public boolean isScanMetricsEnabled() throws IllegalArgumentException {
-        return scan.isScanMetricsEnabled();
+        return scan().isScanMetricsEnabled();
     }
 
     /**
@@ -2017,7 +2089,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #isScanMetricsEnabled()
      */
     public AnyScan setScanMetricsEnabled(final boolean enabled) {
-        scan.setScanMetricsEnabled(enabled);
+        scan().setScanMetricsEnabled(enabled);
 
         return this;
     }
@@ -2043,7 +2115,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #setAsyncPrefetch(boolean)
      */
     public Boolean isAsyncPrefetch() {
-        return scan.isAsyncPrefetch();
+        return scan().isAsyncPrefetch();
     }
 
     /**
@@ -2075,7 +2147,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #isAsyncPrefetch()
      */
     public AnyScan setAsyncPrefetch(final boolean asyncPrefetch) {
-        scan.setAsyncPrefetch(asyncPrefetch);
+        scan().setAsyncPrefetch(asyncPrefetch);
 
         return this;
     }
@@ -2101,13 +2173,13 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #setReadType(ReadType)
      */
     public ReadType getReadType() {
-        return scan.getReadType();
+        return scan().getReadType();
     }
 
     /**
      * Sets the read type for this scan operation.
      * <p>
-     * The read type controls how HBase reads data from the underlying storage:
+     * The read type controls how HBase reads data from the underlying storage:</p>
      * <ul>
      *   <li>{@link ReadType#STREAM} - Optimized for sequential, large scans. Uses streaming reads.</li>
      *   <li>{@link ReadType#PREAD} - Optimized for random access patterns. Uses positioned reads.</li>
@@ -2146,7 +2218,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
     public AnyScan setReadType(final ReadType readType) throws IllegalArgumentException {
         N.checkArgNotNull(readType, cs.readType);
 
-        scan.setReadType(readType);
+        scan().setReadType(readType);
 
         return this;
     }
@@ -2172,7 +2244,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #createScanFromCursor(Cursor)
      */
     public boolean isNeedCursorResult() {
-        return scan.isNeedCursorResult();
+        return scan().isNeedCursorResult();
     }
 
     /**
@@ -2197,7 +2269,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #createScanFromCursor(Cursor)
      */
     public AnyScan setNeedCursorResult(final boolean needCursorResult) {
-        scan.setNeedCursorResult(needCursorResult);
+        scan().setNeedCursorResult(needCursorResult);
 
         return this;
     }
@@ -2220,7 +2292,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      */
     @Override
     public int hashCode() {
-        return scan.hashCode();
+        return scan().hashCode();
     }
 
     /**
@@ -2256,7 +2328,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
         }
 
         if (obj instanceof final AnyScan other) {
-            return scan.equals(other.scan);
+            return scan().equals(other.scan());
         }
 
         return false;
@@ -2278,9 +2350,11 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * }</pre>
      *
      * @return a string representation of this AnyScan; never null
+     * @throws NullPointerException if the wrapped scan has a {@code null} family map or a {@code null}
+     *         {@code TimeRange} entry in {@code getColumnFamilyTimeRange()}
      */
     @Override
-    public String toString() {
-        return scan.toString();
+    public String toString() throws NullPointerException {
+        return scan().toString();
     }
 }

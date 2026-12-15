@@ -605,7 +605,7 @@ public class MongoDBBaseTest extends MockitoTestBase {
             for (final MxKind kind : kinds) {
                 // Excluded by design: a type argument cannot be primitive, and a primitive container element or array component is a
                 // different declaration (long[] is not Long[]), so the primitive kind is only read as a plain, nested-bean or record one.
-                // Excluded, pre-existing upstream (abacus-common 8.1.0; identical on HEAD): ParserUtil resolves a java.util.Date[] property by
+                // Excluded, pre-existing upstream (abacus-common 8.1.0; identical in earlier versions): ParserUtil resolves a java.util.Date[] property by
                 // its simple type name "Date[]", i.e. as java.sql.Date[] (its PropInfo.clazz included), so bean mapping fills the array with
                 // java.sql.Date elements. Not a MongoDBBase conversion; reported upstream rather than worked around here.
                 if (("prim".equals(kind.name()) && !position.primitiveAllowed()) || ("date".equals(kind.name()) && "X[] element".equals(position.name()))) {
@@ -1616,7 +1616,7 @@ public class MongoDBBaseTest extends MockitoTestBase {
     @Test
     public void testNullKeyIsSkippedWhateverItsValue_coverageMB() {
         // A null key names no property and bean mapping skips it. Resolving its property threw IllegalArgumentException ("'propName'
-        // cannot be null"): on HEAD for a binary, map, collection or array value (the binary pass), and for a Date value once the element
+        // cannot be null"): in earlier versions for a binary, map, collection or array value (the binary pass), and for a Date value once the element
         // pass looked dates up too. Every value kind, and a null key inside a bean element, is checked on its own.
         final List<Object> values = Arrays.asList(new Binary(new byte[] { 1 }), new byte[] { 1 }, ByteBuffer.wrap(new byte[] { 1 }), new Document("a", 1),
                 list(1), new Object[] { 1 }, new Date(0), 1, "x");
@@ -1808,7 +1808,7 @@ public class MongoDBBaseTest extends MockitoTestBase {
     public void testGeneralCodecUsesTheCallingRegistryForNestedValues_coverageMB() {
         // Regression (GeneralCodecRegistry.get(Class, CodecRegistry)): a bean's codec resolved its property values through the static
         // registry, ignoring every codec override of the registry performing the lookup, not only its UuidRepresentation. A registry that
-        // overrides the enum codec now writes a nested bean's enum property through the override (HEAD wrote "GREEN").
+        // overrides the enum codec now writes a nested bean's enum property through the override (the earlier code wrote "GREEN").
         final org.bson.codecs.Codec<Color> lowerCase = new org.bson.codecs.Codec<>() {
             @Override
             public void encode(final org.bson.BsonWriter writer, final Color value, final org.bson.codecs.EncoderContext encoderContext) {
@@ -1877,7 +1877,7 @@ public class MongoDBBaseTest extends MockitoTestBase {
 
     @Test
     public void testGregorianCalendarIsWrittenAsTextAndReadBack_coverageMB() {
-        // Regression (GeneralCodec isEntityClass), proven on its own (the sliceH test stops at its ByteBuffer assertion on HEAD): a
+        // Regression (GeneralCodec isEntityClass), proven on its own (the sliceH test stops at its ByteBuffer assertion on the earlier code): a
         // GregorianCalendar has bean accessors, so it was written as a document of them ({"timeZone": ..., "gregorianChange": ...}),
         // losing the time itself.
         final java.util.GregorianCalendar calendar = new java.util.GregorianCalendar();

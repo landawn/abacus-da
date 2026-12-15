@@ -28,7 +28,7 @@ import com.mongodb.client.model.Projections;
 
 /**
  * Review 2026-11-03: pins the {@link AsyncMongoCollectionExecutor} Javadoc statements mirrored from the synchronous
- * executor this round, against a real sync executor over a mocked collection (the async methods delegate to it on a
+ * executor in this change, against a real sync executor over a mocked collection (the async methods delegate to it on a
  * same-thread {@link AsyncExecutor}).
  */
 public class AsyncMongoCollectionExecutorReview20261103Test extends MongoCollectionExecutorTestSupport {

@@ -392,7 +392,7 @@ class MongoDBBaseDeepReview2026CodecValueTest {
     @Test
     void extractDataReadsMapRowsIntoBsonValueRowTypesAsScalarColumns() {
         // With a BSON value row type, extractData read each Map row with readRow (the value of its sole field) and handed that value to
-        // the Dataset, which read it as a bean of its own accessors: [type, data] columns for a Binary, a [code] column for a Code (HEAD:
+        // the Dataset, which read it as a bean of its own accessors: [type, data] columns for a Binary, a [code] column for a Code (earlier versions:
         // NullPointerException for a Binary, an all-null column for a Code). Like a BSON value row itself, it now fills the single column.
         final Binary b1 = new Binary(new byte[] { 1 });
         final Binary b2 = new Binary(new byte[] { 2 });
@@ -683,7 +683,7 @@ class MongoDBBaseDeepReview2026CodecValueTest {
     void rowTypesTheStandInCannotBecomeFailWithIllegalArgumentException() {
         // r2X (second-pass cross-check): a row type the factories cannot create and N.convert cannot copy their stand-in into (EnumMap,
         // whose keys must be enums; AbstractQueue) fails with IllegalArgumentException from asRowType, through readRow and toList of
-        // Document and plain-Map rows, where HEAD returned the HashMap / LinkedList stand-in typed as that class (as BigQuery/DynamoDB).
+        // Document and plain-Map rows, where the earlier code returned the HashMap / LinkedList stand-in typed as that class (as BigQuery/DynamoDB).
         final Document doc = new Document("_id", 1).append("b", "x");
         final MongoIterable<Document> docs = mock(MongoIterable.class);
         MongoIterableStubs.stubRows(docs, Arrays.asList(doc));

@@ -97,7 +97,7 @@ public class DynamoDBMapperTest extends DynamoDBExecutorTestSupport {
     }
 
     // The Mapper-constructor message on its own: testMapper_ErrorMessagesNameClassOnce fails at its first (@Table) assertion on
-    // HEAD, so it never proved this second site, which rendered "class java.lang.Integer is not an entity class ...".
+    // the earlier code, so it never proved this second site, which rendered "class java.lang.Integer is not an entity class ...".
     @Test
     public void testMapperConstructor_NonBeanMessageNamesClassOnce_coverageDC() {
         final IllegalArgumentException notBean = assertThrows(IllegalArgumentException.class, () -> executor.mapper(Integer.class, "t", null));

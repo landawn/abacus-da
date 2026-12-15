@@ -1054,7 +1054,7 @@ public class CqlBuilderInsertTest extends TestBase {
     /**
      * The overloads not covered by the sliceQ/verifyQB tests -- usingTTL(String), usingTimestamp(Date),
      * usingTimestampMicros(long) -- also keep the implicit SET list of update(Class) pending, so a later set(...) replaces
-     * it (HEAD appended it: duplicate columns, unbound placeholders). The other statement shapes keep their USING placement.
+     * it (earlier versions appended it: duplicate columns, unbound placeholders). The other statement shapes keep their USING placement.
      */
     @Test
     public void test_coverageCQ_usingBeforeSet_remainingUsingOverloads() {

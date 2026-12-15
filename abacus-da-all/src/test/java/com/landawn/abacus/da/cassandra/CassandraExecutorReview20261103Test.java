@@ -115,7 +115,7 @@ class CassandraExecutorReview20261103Test {
         }
     }
 
-    // RED on HEAD: a nested Row column read into a sorted row collection was added with a bare c.add, so the TreeSet's
+    // RED before the fix: a nested Row column read into a sorted row collection was added with a bare c.add, so the TreeSet's
     // ClassCastException (a List is not Comparable) did not name the column. Both row readers (createRowMapper: the TreeSet row
     // itself; readRow: a TreeSet read as the component of a typed array row) now go through addRowValue, like every other column.
     @Test
@@ -172,7 +172,7 @@ class CassandraExecutorReview20261103Test {
         });
     }
 
-    // RED on HEAD: a bean whose properties are public fields has no getters, so binding one as the named-parameter source failed
+    // RED before the fix: a bean whose properties are public fields has no getters, so binding one as the named-parameter source failed
     // with "Missing required parameter: 'a'" although abacus (and this executor's insert/update and toEntity) read such a bean
     // through its BeanInfo. The field values are now bound, for :name markers, positional markers named by their column, and a
     // field declaring its column name with @Column; an unknown name still fails, and a getter-based bean is bound as before.
@@ -215,7 +215,7 @@ class CassandraExecutorReview20261103Test {
         });
     }
 
-    // RED on HEAD: extractData typed a bean's columns by getter only, so every column of a public-field property kept its raw driver
+    // RED before the fix: extractData typed a bean's columns by getter only, so every column of a public-field property kept its raw driver
     // value (a blob as a ByteBuffer for a byte[] field, an inet as an InetAddress for a String one, a timestamp as an Instant for a
     // LocalDateTime one) where toEntity converts it. The columns are now typed by the field's property, as toEntity resolves them.
     @Test
@@ -241,7 +241,7 @@ class CassandraExecutorReview20261103Test {
                 () -> assertSame(blob, dataset.get("unknown")));
     }
 
-    // RED on HEAD (cross-cut s01, generic-superclass erasure): extractData typed a column by the getter's return type, which for a
+    // RED before the fix (cross-cut s01, generic-superclass erasure): extractData typed a column by the getter's return type, which for a
     // getter declared by a generic superclass is the erasure of its type variable (Object), so the Dataset kept the raw driver value
     // (an Integer for a Long property, an InetAddress for a String one, the blob buffer itself for an Optional<String> one), or an
     // Object[] for a String[] property of a T[] getter, where toEntity converts it for the property's resolved type.
@@ -360,7 +360,7 @@ class CassandraExecutorReview20261103Test {
 
     /**
      * RED before this fix: the field-only fallback of the named binding took any BeanInfo property, so the {@code @JsonXmlField}
-     * alias {@code nm} of the getter-backed {@code name} bound the raw field ("ada") and bypassed the getter ("ADA"); HEAD failed
+     * alias {@code nm} of the getter-backed {@code name} bound the raw field ("ada") and bypassed the getter ("ADA"); the earlier code failed
      * with "Missing required parameter: 'nm'", which is the behavior again. The property's own name still binds through the getter.
      */
     @Test
@@ -380,7 +380,7 @@ class CassandraExecutorReview20261103Test {
     }
 
     /**
-     * RED on HEAD: the getter lookup runs first and also accepts is/has-prefixed spellings, so the marker {@code :isActive} (and a
+     * RED before the fix: the getter lookup runs first and also accepts is/has-prefixed spellings, so the marker {@code :isActive} (and a
      * positional marker of the column {@code isactive}) bound the getter-backed {@code active}, and the column {@code haschildren}
      * bound {@code children}, instead of the field-only properties of exactly those names. Exact getter names bind as before.
      */
@@ -438,7 +438,7 @@ class CassandraExecutorReview20261103Test {
     /**
      * RED before this fix (verifier follow-up): a property counted as getter-backed only when its getter's derived name equalled the
      * property name, so {@code URL}/{@code getURL()} and {@code ID}/{@code getID()} counted as field-only, and their
-     * {@code @JsonXmlField} name or alias bound the raw field past the getter. They are missing parameters again (as on HEAD); the
+     * {@code @JsonXmlField} name or alias bound the raw field past the getter. They are missing parameters again (as in earlier versions); the
      * property name and a prefixed spelling bind through the getter.
      */
     @Test
@@ -503,7 +503,7 @@ class CassandraExecutorReview20261103Test {
     }
 
     /**
-     * RED on HEAD: extractData typed the column {@code haschildren} (and {@code isactive}) by the getter-backed property the getter
+     * RED before the fix: extractData typed the column {@code haschildren} (and {@code isactive}) by the getter-backed property the getter
      * lookup reaches through its has/is-prefix rule ({@code children}, an Integer), where toEntity writes the field-only
      * {@code hasChildren} (a String). Columns naming the getter-backed properties exactly keep their getter's type.
      */

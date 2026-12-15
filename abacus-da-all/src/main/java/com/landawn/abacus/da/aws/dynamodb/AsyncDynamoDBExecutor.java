@@ -138,8 +138,12 @@ public final class AsyncDynamoDBExecutor {
      * @param dbExecutor the synchronous DynamoDB executor to wrap (must not be {@code null})
      * @param asyncExecutor the executor used to schedule each asynchronous operation
      *                      (must not be {@code null})
+     * @throws IllegalArgumentException if {@code dbExecutor} or {@code asyncExecutor} is null
      */
     AsyncDynamoDBExecutor(final DynamoDBExecutor dbExecutor, final AsyncExecutor asyncExecutor) {
+        N.checkArgNotNull(dbExecutor, cs.dbExecutor);
+        N.checkArgNotNull(asyncExecutor, cs.asyncExecutor);
+
         this.dbExecutor = dbExecutor;
         this.asyncExecutor = asyncExecutor;
     }
@@ -201,7 +205,7 @@ public final class AsyncDynamoDBExecutor {
      * <p>The returned future completes exceptionally if the SDK cannot send the getItem request, DynamoDB rejects its table, key, conditions, or
      *         service limits, or a returned item cannot be converted to the requested Java representation.</p>
      *
-     * @param tableName the name of the DynamoDB table to retrieve the item from, must not be {@code null}
+     * @param tableName the name of the DynamoDB table to retrieve the item from; not checked locally: DynamoDB rejects a {@code null} or empty name
      * @param key the primary key of the item to retrieve, must include all key attributes, must not be {@code null}
      * @return a {@link ContinuableFuture} containing the item as a Map of attribute names to values,
      *         or {@code null} if the item doesn't exist
@@ -249,7 +253,7 @@ public final class AsyncDynamoDBExecutor {
      * <p>The returned future completes exceptionally if the SDK cannot send the getItem request, DynamoDB rejects its table, key, conditions, or
      *         service limits, or a returned item cannot be converted to the requested Java representation.</p>
      *
-     * @param tableName the name of the DynamoDB table to retrieve the item from, must not be {@code null}
+     * @param tableName the name of the DynamoDB table to retrieve the item from; not checked locally: DynamoDB rejects a {@code null} or empty name
      * @param key the primary key of the item to retrieve, must include all key attributes, must not be {@code null}
      * @param consistentRead {@code Boolean.TRUE} for a strongly consistent read;
      *                       {@code Boolean.FALSE} or {@code null} for an eventually consistent read
@@ -332,7 +336,7 @@ public final class AsyncDynamoDBExecutor {
      *
      * <p>This method performs an eventually consistent read by default and automatically converts the
      * DynamoDB item to the specified Java type. The conversion handles primitive types, collections,
-     * nested objects, and custom POJOs with getter/setter methods.</p>
+     * nested objects, records, builders, and custom POJOs with getter/setter methods.</p>
      *
      * <p><b>Type Conversion Features:</b></p>
      * <ul>
@@ -372,12 +376,14 @@ public final class AsyncDynamoDBExecutor {
      *         service limits, or a returned item cannot be converted to the requested Java representation.</p>
      *
      * @param <T> the type to convert the item to
-     * @param tableName the name of the DynamoDB table to retrieve the item from, must not be {@code null}
+     * @param tableName the name of the DynamoDB table to retrieve the item from; not checked locally: DynamoDB rejects a {@code null} or empty name
      * @param key the primary key of the item to retrieve, must include all key attributes, must not be {@code null}
      * @param targetClass the class to convert the item to, must not be {@code null}; the supported types are those of
-     *                    {@link DynamoDBExecutor#getItem(String, Map, Class)}: an entity class, which needs a no-args constructor, a
-     *                    builder, or a constructor taking all its properties in declaration order (as a record's canonical
-     *                    constructor does), a {@code Map} class, an object-array or collection class, or a single-value type for an
+     *                    {@link DynamoDBExecutor#getItem(String, Map, Class)}: an entity class, which needs a no-args constructor and
+     *                    setters (or public non-final fields), a builder, a record's canonical constructor, or a constructor taking all
+     *                    its properties (or, failing that, if it has computed getter-only properties, its field-backed properties) in
+     *                    declaration order (see
+     *                    {@link DynamoDBExecutor#toEntity(Map, Class)}), a {@code Map} class, an object-array or collection class, or a single-value type for an
      *                    item with exactly one attribute
      * @return a {@link ContinuableFuture} containing the item converted to type T; if the item doesn't exist, the default value
      *         of {@code targetClass}: {@code null} for entity, {@code Map}, collection, array, and most scalar types, the primitive
@@ -435,11 +441,12 @@ public final class AsyncDynamoDBExecutor {
      *         service limits, or a returned item cannot be converted to the requested Java representation.</p>
      *
      * @param <T> the type to convert the item to
-     * @param tableName the name of the DynamoDB table to retrieve the item from, must not be {@code null}
+     * @param tableName the name of the DynamoDB table to retrieve the item from; not checked locally: DynamoDB rejects a {@code null} or empty name
      * @param key the primary key of the item to retrieve, must include all key attributes, must not be {@code null}
      * @param consistentRead {@code Boolean.TRUE} to perform a strongly consistent read;
      *                       {@code Boolean.FALSE} or {@code null} for an eventually consistent read
-     * @param targetClass the class to convert the item to, must not be {@code null}
+     * @param targetClass the class to convert the item to, must not be {@code null}; the supported types are those of
+     *                    {@link DynamoDBExecutor#getItem(String, Map, Boolean, Class)} (see {@link #getItem(String, Map, Class)})
      * @return a {@link ContinuableFuture} whose payload is the item converted to type {@code T}; if the item does not exist,
      *         the default value of {@code targetClass}: {@code null} for entity, {@code Map}, collection, array, and most scalar
      *         types, the primitive default (e.g. {@code 0} or {@code false}) for a primitive, an empty {@code Optional},
@@ -506,9 +513,11 @@ public final class AsyncDynamoDBExecutor {
      * @param <T> the type to convert the item to
      * @param getItemRequest the complete GetItemRequest with all parameters configured, must not be {@code null}
      * @param targetClass the class to convert the item to, must not be {@code null}; the supported types are those of
-     *                    {@link DynamoDBExecutor#getItem(GetItemRequest, Class)}: an entity class, which needs a no-args constructor, a
-     *                    builder, or a constructor taking all its properties in declaration order (as a record's canonical
-     *                    constructor does), a {@code Map} class, an object-array or collection class, or a single-value type for an
+     *                    {@link DynamoDBExecutor#getItem(GetItemRequest, Class)}: an entity class, which needs a no-args constructor and
+     *                    setters (or public non-final fields), a builder, a record's canonical constructor, or a constructor taking all
+     *                    its properties (or, failing that, if it has computed getter-only properties, its field-backed properties) in
+     *                    declaration order (see
+     *                    {@link DynamoDBExecutor#toEntity(Map, Class)}), a {@code Map} class, an object-array or collection class, or a single-value type for an
      *                    item with exactly one attribute
      * @return a ContinuableFuture containing the item converted to type T; if the item doesn't exist, the default value of
      *         {@code targetClass}: {@code null} for entity, {@code Map}, collection, array, and most scalar types, the primitive
@@ -554,7 +563,7 @@ public final class AsyncDynamoDBExecutor {
      * // Typical: callback over the per-table results
      * asyncExecutor.batchGetItem(requestItems)
      *     .thenRunAsync(results -> {
-     *         List<Map<String, Object>> products = results.get("Products");
+     *         List<Map<String, Object>> products = results.getOrDefault("Products", List.of());
      *         products.forEach(System.out::println);
      *     }); // returns ContinuableFuture<Void>; the callback receives the per-table results keyed by table name
      *
@@ -614,7 +623,7 @@ public final class AsyncDynamoDBExecutor {
      *             logger.error("Batch get with capacity tracking failed", ex);
      *             return;
      *         }
-     *         List<Map<String, Object>> users = results.get("Users");
+     *         List<Map<String, Object>> users = results.getOrDefault("Users", List.of());
      *         System.out.println("Retrieved " + users.size() + " users");
      *         // Note: every batchGetItem overload on this executor returns only the per-table
      *         // results. To inspect ConsumedCapacity, call the underlying client directly:
@@ -691,8 +700,8 @@ public final class AsyncDynamoDBExecutor {
      *             logger.error("Batch get failed", ex);
      *             return;
      *         }
-     *         List<Map<String, Object>> users = results.get("Users");
-     *         List<Map<String, Object>> orders = results.get("Orders");
+     *         List<Map<String, Object>> users = results.getOrDefault("Users", List.of());
+     *         List<Map<String, Object>> orders = results.getOrDefault("Orders", List.of());
      *         System.out.println("Retrieved " + users.size() + " users and " + orders.size() + " orders");
      *     }); // returns ContinuableFuture<Void>; the callback receives the per-table results keyed by table name
      *
@@ -755,7 +764,7 @@ public final class AsyncDynamoDBExecutor {
      *             logger.error("Batch get with type conversion failed", ex);
      *             return;
      *         }
-     *         List<Order> orders = results.get("Orders");
+     *         List<Order> orders = results.getOrDefault("Orders", List.of());
      *         orders.forEach(order -> {
      *             System.out.println("Order " + order.getOrderId() +
      *                              ": $" + order.getTotal());
@@ -774,7 +783,8 @@ public final class AsyncDynamoDBExecutor {
      *
      * @param <T> the type to convert retrieved items to
      * @param requestItems a map of table names to KeysAndAttributes specifying items to retrieve, must not be {@code null}
-     * @param targetClass the class to convert each retrieved item to, must not be {@code null}
+     * @param targetClass the class to convert each retrieved item to, must not be {@code null}; the supported types are those of
+     *                    {@link DynamoDBExecutor#batchGetItem(Map, Class)} (see {@link #getItem(String, Map, Class)})
      * @return a ContinuableFuture containing a map of table names to lists of converted items
      * @throws IllegalArgumentException if {@code targetClass} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
@@ -815,7 +825,7 @@ public final class AsyncDynamoDBExecutor {
      *             logger.error("Batch product lookup failed", ex);
      *             return;
      *         }
-     *         List<Product> products = results.get("Products");
+     *         List<Product> products = results.getOrDefault("Products", List.of());
      *         logger.info("Retrieved {} products", products.size());
      *         products.forEach(this::processProduct);
      *     }); // returns ContinuableFuture<Void>; the callback receives a Map<String, List<Product>> (capacity not exposed by any overload)
@@ -833,7 +843,8 @@ public final class AsyncDynamoDBExecutor {
      * @param <T> the type to convert retrieved items to
      * @param requestItems a map of table names to KeysAndAttributes specifying items to retrieve, must not be {@code null}
      * @param returnConsumedCapacity "NONE", "TOTAL", or "INDEXES" forwarded to the service; not present on the future result
-     * @param targetClass the class to convert each retrieved item to, must not be {@code null}
+     * @param targetClass the class to convert each retrieved item to, must not be {@code null}; the supported types are those of
+     *                    {@link DynamoDBExecutor#batchGetItem(Map, String, Class)} (see {@link #getItem(String, Map, Class)})
      * @return a ContinuableFuture containing a map of table names to lists of converted items
      * @throws IllegalArgumentException if {@code targetClass} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
@@ -865,7 +876,7 @@ public final class AsyncDynamoDBExecutor {
      * // Typical: callback over per-table lists of converted POJOs
      * asyncExecutor.batchGetItem(request, User.class)
      *     .thenRunAsync(results -> {
-     *         List<User> users = results.get("Users");
+     *         List<User> users = results.getOrDefault("Users", List.of());
      *         users.forEach(user -> System.out.println(user.getName()));
      *     }); // returns ContinuableFuture<Void>; the callback receives a Map<String, List<User>> keyed by table name
      *
@@ -881,7 +892,8 @@ public final class AsyncDynamoDBExecutor {
      *
      * @param <T> the type to convert retrieved items to
      * @param batchGetItemRequest the complete BatchGetItemRequest with all parameters configured, must not be {@code null}
-     * @param targetClass the class to convert each retrieved item to, must not be {@code null}
+     * @param targetClass the class to convert each retrieved item to, must not be {@code null}; the supported types are those of
+     *                    {@link DynamoDBExecutor#batchGetItem(BatchGetItemRequest, Class)} (see {@link #getItem(String, Map, Class)})
      * @return a {@link ContinuableFuture} whose payload is a map of table names to lists of items
      *         converted to type {@code T}; tables not in the request are absent from the map
      * @throws IllegalArgumentException if {@code batchGetItemRequest} is null, or if {@code targetClass} is null
@@ -924,7 +936,7 @@ public final class AsyncDynamoDBExecutor {
      * <p>The returned future completes exceptionally if the SDK cannot send the putItem request or DynamoDB rejects it (for example an invalid
      *         table or item, a failed condition, or an exceeded service limit); the result is returned as-is, without item conversion.</p>
      *
-     * @param tableName the name of the DynamoDB table to put the item into, must not be {@code null}
+     * @param tableName the name of the DynamoDB table to put the item into; not checked locally: DynamoDB rejects a {@code null} or empty name
      * @param item the item to put, represented as a map of attribute names to {@link AttributeValue} objects,
      *            must include all required attributes, must not be {@code null}
      * @return a {@link ContinuableFuture} containing the {@link PutItemResult} with operation metadata
@@ -987,7 +999,7 @@ public final class AsyncDynamoDBExecutor {
      * <p>The returned future completes exceptionally if the SDK cannot send the putItem request or DynamoDB rejects it (for example an invalid
      *         table or item, a failed condition, or an exceeded service limit); the result is returned as-is, without item conversion.</p>
      *
-     * @param tableName the name of the DynamoDB table to put the item into, must not be {@code null}
+     * @param tableName the name of the DynamoDB table to put the item into; not checked locally: DynamoDB rejects a {@code null} or empty name
      * @param item the item to put, represented as a map of attribute names to {@link AttributeValue} objects,
      *            must include all required attributes, must not be {@code null}
      * @param returnValues specifies what values to return: "NONE" (default) or "ALL_OLD" for PutItem operations
@@ -1081,7 +1093,7 @@ public final class AsyncDynamoDBExecutor {
      *
      * <p>Entity conversion and DynamoDB request failures complete the returned future exceptionally.</p>
      *
-     * @param tableName the name of the table to put the entity into (must not be {@code null})
+     * @param tableName the name of the table to put the entity into; not checked locally: DynamoDB rejects a {@code null} or empty name
      * @param entity the entity object to put (must not be {@code null})
      * @return a {@link ContinuableFuture} whose payload is the {@link PutItemResult}
      *         returned by the underlying synchronous operation
@@ -1102,7 +1114,7 @@ public final class AsyncDynamoDBExecutor {
      *
      * <p>Entity conversion and DynamoDB request failures complete the returned future exceptionally.</p>
      *
-     * @param tableName the name of the table to put the entity into (must not be {@code null})
+     * @param tableName the name of the table to put the entity into; not checked locally: DynamoDB rejects a {@code null} or empty name
      * @param entity the entity object to put (must not be {@code null})
      * @param returnValues specifies what values to return: "NONE" (default) or "ALL_OLD" for PutItem operations
      * @return a {@link ContinuableFuture} whose payload is the {@link PutItemResult}
@@ -1308,7 +1320,7 @@ public final class AsyncDynamoDBExecutor {
      * <p>The returned future completes exceptionally if the SDK cannot send the updateItem request or DynamoDB rejects it (for example an invalid
      *         table or key, a failed condition, or an exceeded service limit); the result is returned as-is, without item conversion.</p>
      *
-     * @param tableName the name of the DynamoDB table containing the item to update, must not be {@code null}
+     * @param tableName the name of the DynamoDB table containing the item to update; not checked locally: DynamoDB rejects a {@code null} or empty name
      * @param key the primary key identifying the item to update, must include all key attributes,
      *           must not be {@code null}
      * @param attributeUpdates a map of attribute names to {@link AttributeValueUpdate} objects specifying
@@ -1374,7 +1386,7 @@ public final class AsyncDynamoDBExecutor {
      * <p>The returned future completes exceptionally if the SDK cannot send the updateItem request or DynamoDB rejects it (for example an invalid
      *         table or key, a failed condition, or an exceeded service limit); the result is returned as-is, without item conversion.</p>
      *
-     * @param tableName the name of the DynamoDB table containing the item to update, must not be {@code null}
+     * @param tableName the name of the DynamoDB table containing the item to update; not checked locally: DynamoDB rejects a {@code null} or empty name
      * @param key the primary key identifying the item to update, must include all key attributes, must not be {@code null}
      * @param attributeUpdates a map of attribute names to {@link AttributeValueUpdate} objects specifying
      *                        the update actions (PUT, ADD, DELETE); a {@code null} or empty map is sent as no update, which
@@ -1413,7 +1425,7 @@ public final class AsyncDynamoDBExecutor {
      * <pre>{@code
      * UpdateItemRequest request = new UpdateItemRequest()
      *     .withTableName("Users")
-     *     .withKey(asKey("userId", "user123"))
+     *     .withKey(DynamoDBExecutor.asKey("userId", "user123"))
      *     .withAttributeUpdates(Map.of(
      *         "loginCount", new AttributeValueUpdate(
      *             new AttributeValue().withN("1"),
@@ -1498,7 +1510,7 @@ public final class AsyncDynamoDBExecutor {
      * <p>The returned future completes exceptionally if the SDK cannot send the deleteItem request or DynamoDB rejects it (for example an invalid
      *         table or key, a failed condition, or an exceeded service limit); the result is returned as-is, without item conversion.</p>
      *
-     * @param tableName the name of the DynamoDB table to delete the item from, must not be {@code null}
+     * @param tableName the name of the DynamoDB table to delete the item from; not checked locally: DynamoDB rejects a {@code null} or empty name
      * @param key the primary key identifying the item to delete, must include all key attributes,
      *           must not be {@code null}
      * @return a {@link ContinuableFuture} containing the {@link DeleteItemResult} with operation metadata
@@ -1559,7 +1571,7 @@ public final class AsyncDynamoDBExecutor {
      * <p>The returned future completes exceptionally if the SDK cannot send the deleteItem request or DynamoDB rejects it (for example an invalid
      *         table or key, a failed condition, or an exceeded service limit); the result is returned as-is, without item conversion.</p>
      *
-     * @param tableName the name of the DynamoDB table to delete the item from, must not be {@code null}
+     * @param tableName the name of the DynamoDB table to delete the item from; not checked locally: DynamoDB rejects a {@code null} or empty name
      * @param key the primary key identifying the item to delete, must include all key attributes, must not be {@code null}
      * @param returnValues specifies what values to return: "NONE" (default) or "ALL_OLD" to retrieve the deleted item
      * @return a {@link ContinuableFuture} containing the {@link DeleteItemResult} with operation metadata
@@ -1593,7 +1605,7 @@ public final class AsyncDynamoDBExecutor {
      * <pre>{@code
      * DeleteItemRequest request = new DeleteItemRequest()
      *     .withTableName("Users")
-     *     .withKey(asKey("userId", "user123"))
+     *     .withKey(DynamoDBExecutor.asKey("userId", "user123"))
      *     .withExpected(Map.of(
      *         "status", new ExpectedAttributeValue(
      *             new AttributeValue("INACTIVE")  // Only delete if inactive
@@ -1759,7 +1771,8 @@ public final class AsyncDynamoDBExecutor {
      *
      * @param <T> the type to convert each item to
      * @param queryRequest the QueryRequest with all parameters configured, must not be {@code null}
-     * @param targetClass the class to convert each item to, must not be {@code null}
+     * @param targetClass the class to convert each item to, must not be {@code null}; the supported types are those of
+     *                    {@link DynamoDBExecutor#list(QueryRequest, Class)} (see {@link #stream(QueryRequest, Class)})
      * @return a ContinuableFuture containing the matching items materialized according to the
      *         pagination behavior above and converted to type T
      * @throws IllegalArgumentException if {@code queryRequest} is null, or if {@code targetClass} is null
@@ -1879,6 +1892,7 @@ public final class AsyncDynamoDBExecutor {
      *         // Perform analysis on a numeric column (an empty result has no columns, so getColumn would throw)
      *         double totalRevenue = dataset.isEmpty() ? 0.0
      *             : dataset.<Number>getColumn("amount").stream()
+     *                 .filter(Objects::nonNull)
      *                 .mapToDouble(Number::doubleValue)
      *                 .sum();
      *         System.out.println("Total revenue: $" + totalRevenue);
@@ -1956,17 +1970,23 @@ public final class AsyncDynamoDBExecutor {
      * // Typical: callback that consumes the lazy stream
      * asyncExecutor.stream(request)
      *     .thenRunAsync(stream -> {
-     *         long errorCount = stream
-     *             .filter(log -> "ERROR".equals(log.get("level")))
-     *             .count();
-     *         System.out.println("Error logs: " + errorCount);
+     *         try (stream) {
+     *             long errorCount = stream
+     *                 .filter(log -> "ERROR".equals(log.get("level")))
+     *                 .count();
+     *             System.out.println("Error logs: " + errorCount);
+     *         }
      *     }); // returns ContinuableFuture<Void>; the callback receives the Stream<Map<String, Object>>
      *
      * // Typical: block for the stream, then run a single terminal op (a stream is consumed once)
-     * long total = asyncExecutor.stream(request).get().count(); // returns the number of matching rows
+     * try (Stream<Map<String, Object>> s = asyncExecutor.stream(request).get()) {
+     *     long total = s.count(); // returns the number of matching rows
+     * }
      *
      * // Edge: a query that matches nothing yields an empty stream
-     * long none = asyncExecutor.stream(noMatchRequest).get().count(); // returns 0
+     * try (Stream<Map<String, Object>> empty = asyncExecutor.stream(noMatchRequest).get()) {
+     *     long none = empty.count(); // returns 0
+     * }
      * }</pre>
      *
      * <p>The future completes exceptionally if the delegated stream construction fails. DynamoDB request validation, service or connection
@@ -2051,9 +2071,11 @@ public final class AsyncDynamoDBExecutor {
      * @param queryRequest the QueryRequest specifying the query parameters including key conditions,
      *                    filter expressions, and projection, must not be {@code null}
      * @param targetClass the class to convert each result item to, must not be {@code null}; the row types of
-     *                    {@link DynamoDBExecutor#stream(QueryRequest, Class)}: an entity class, which needs a no-args constructor, a
-     *                    builder, or a constructor taking all its properties in declaration order (as a record's canonical
-     *                    constructor does), a {@code Map} class, an object-array or collection class, or a single-value type for
+     *                    {@link DynamoDBExecutor#stream(QueryRequest, Class)}: an entity class, which needs a no-args constructor and
+     *                    setters (or public non-final fields), a builder, a record's canonical constructor, or a constructor taking all
+     *                    its properties (or, failing that, if it has computed getter-only properties, its field-backed properties) in
+     *                    declaration order (see
+     *                    {@link DynamoDBExecutor#toEntity(Map, Class)}), a {@code Map} class, an object-array or collection class, or a single-value type for
      *                    items with exactly one attribute
      * @return a {@link ContinuableFuture} containing a {@link Stream} of items matching the query,
      *         each automatically converted to type {@code T} with lazy evaluation and automatic pagination
@@ -2100,7 +2122,7 @@ public final class AsyncDynamoDBExecutor {
      * <p>The future completes exceptionally if the delegated stream construction fails. DynamoDB request validation, service or connection
      *         failures, and item conversion failures are raised when the returned stream is consumed.</p>
      *
-     * @param tableName the name of the DynamoDB table to scan, must not be {@code null}
+     * @param tableName the name of the DynamoDB table to scan; must not be {@code null} (an empty name is rejected by DynamoDB)
      * @param attributesToGet list of attribute names to retrieve, or {@code null} or empty to retrieve all attributes.
      *                       Projecting specific attributes reduces data transfer costs
      * @return a {@link ContinuableFuture} containing a {@link Stream} of all items in the table,
@@ -2151,7 +2173,7 @@ public final class AsyncDynamoDBExecutor {
      * <p>The future completes exceptionally if the delegated stream construction fails. DynamoDB request validation, service or connection
      *         failures, and item conversion failures are raised when the returned stream is consumed.</p>
      *
-     * @param tableName the name of the DynamoDB table to scan, must not be {@code null}
+     * @param tableName the name of the DynamoDB table to scan; must not be {@code null} (an empty name is rejected by DynamoDB)
      * @param scanFilter map of attribute names to {@link Condition} objects for filtering results;
      *                  may be {@code null} to apply no filter. Multiple conditions are combined with AND logic
      * @return a {@link ContinuableFuture} containing a {@link Stream} of items matching all filter conditions
@@ -2219,7 +2241,7 @@ public final class AsyncDynamoDBExecutor {
      * <p>The future completes exceptionally if the delegated stream construction fails. DynamoDB request validation, service or connection
      *         failures, and item conversion failures are raised when the returned stream is consumed.</p>
      *
-     * @param tableName the name of the DynamoDB table to scan, must not be {@code null}
+     * @param tableName the name of the DynamoDB table to scan; must not be {@code null} (an empty name is rejected by DynamoDB)
      * @param attributesToGet list of attribute names to retrieve, or {@code null} or empty to retrieve all attributes.
      *                       Projecting reduces network transfer but not read cost
      * @param scanFilter map of attribute names to {@link Condition} objects for filtering results;
@@ -2349,9 +2371,10 @@ public final class AsyncDynamoDBExecutor {
      *         failures, and item conversion failures are raised when the returned stream is consumed.</p>
      *
      * @param <T> the type to convert the scan results to
-     * @param tableName the name of the DynamoDB table to scan, must not be {@code null}
+     * @param tableName the name of the DynamoDB table to scan; must not be {@code null} (an empty name is rejected by DynamoDB)
      * @param attributesToGet list of attribute names to retrieve, or {@code null} or empty to retrieve all attributes
-     * @param targetClass the class to convert each result item to, must not be {@code null}
+     * @param targetClass the class to convert each result item to, must not be {@code null}; the supported types are those of
+     *                    {@link DynamoDBExecutor#scan(String, List, Class)} (see {@link #stream(QueryRequest, Class)})
      * @return a {@link ContinuableFuture} containing a {@link Stream} of items from the scan,
      *         each converted to type {@code T}
      * @throws IllegalArgumentException if {@code tableName} is null, or if {@code targetClass} is null
@@ -2397,10 +2420,11 @@ public final class AsyncDynamoDBExecutor {
      *         failures, and item conversion failures are raised when the returned stream is consumed.</p>
      *
      * @param <T> the type to convert the scan results to
-     * @param tableName the name of the DynamoDB table to scan, must not be {@code null}
+     * @param tableName the name of the DynamoDB table to scan; must not be {@code null} (an empty name is rejected by DynamoDB)
      * @param scanFilter map of attribute names to {@link Condition} objects for filtering results;
      *                  may be {@code null} to apply no filter
-     * @param targetClass the class to convert each result item to, must not be {@code null}
+     * @param targetClass the class to convert each result item to, must not be {@code null}; the supported types are those of
+     *                    {@link DynamoDBExecutor#scan(String, Map, Class)} (see {@link #stream(QueryRequest, Class)})
      * @return a {@link ContinuableFuture} containing a {@link Stream} of items matching the filter conditions,
      *         each converted to type {@code T}
      * @throws IllegalArgumentException if {@code tableName} is null, or if {@code targetClass} is null
@@ -2446,11 +2470,12 @@ public final class AsyncDynamoDBExecutor {
      *         failures, and item conversion failures are raised when the returned stream is consumed.</p>
      *
      * @param <T> the type to convert the scan results to
-     * @param tableName the name of the DynamoDB table to scan, must not be {@code null}
+     * @param tableName the name of the DynamoDB table to scan; must not be {@code null} (an empty name is rejected by DynamoDB)
      * @param attributesToGet list of attribute names to retrieve, or {@code null} or empty to retrieve all attributes
      * @param scanFilter map of attribute names to {@link Condition} objects for filtering results;
      *                  may be {@code null} to apply no filter
-     * @param targetClass the class to convert each result item to, must not be {@code null}
+     * @param targetClass the class to convert each result item to, must not be {@code null}; the supported types are those of
+     *                    {@link DynamoDBExecutor#scan(String, List, Map, Class)} (see {@link #stream(QueryRequest, Class)})
      * @return a {@link ContinuableFuture} containing a {@link Stream} of filtered items with specified attributes,
      *         each converted to type {@code T}
      * @throws IllegalArgumentException if {@code tableName} is null, or if {@code targetClass} is null
@@ -2497,7 +2522,8 @@ public final class AsyncDynamoDBExecutor {
      *
      * @param <T> the type to convert the scan results to
      * @param scanRequest the complete ScanRequest with all parameters configured, must not be {@code null}
-     * @param targetClass the class to convert each result item to, must not be {@code null}
+     * @param targetClass the class to convert each result item to, must not be {@code null}; the supported types are those of
+     *                    {@link DynamoDBExecutor#scan(ScanRequest, Class)} (see {@link #stream(QueryRequest, Class)})
      * @return a {@link ContinuableFuture} containing a {@link Stream} of items from the scan,
      *         each converted to type {@code T}
      * @throws IllegalArgumentException if {@code scanRequest} is null, or if {@code targetClass} is null

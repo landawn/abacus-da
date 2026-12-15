@@ -48,7 +48,7 @@ public class MongoDBBaseDeepReview2026InterruptedCursorCloseTest {
     private static final Object CURSOR_FAILURE = new Object();
 
     /**
-     * 2026-10-24 verify4: creates one mock of every type the tests mock, before any test sets the interrupt status. WHY: the
+     * Creates one mock of every type the tests mock, before any test sets the interrupt status. WHY: the
      * build does not run Mockito as a {@code -javaagent}, so the JVM's first inline mock self-attaches Byte Buddy's agent
      * through an external process whose {@code waitFor()} throws InterruptedException on an interrupted thread; when this
      * class ran first in its JVM (for example on its own), both tests failed with MockitoInitializationException.

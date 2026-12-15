@@ -26,9 +26,16 @@ import java.util.Map;
 import java.util.NavigableSet;
 import java.util.Set;
 
+import org.apache.hadoop.hbase.HConstants;
+import org.apache.hadoop.hbase.client.Consistency;
 import org.apache.hadoop.hbase.client.Get;
+import org.apache.hadoop.hbase.client.IsolationLevel;
 import org.apache.hadoop.hbase.client.Row;
+import org.apache.hadoop.hbase.filter.Filter;
+import org.apache.hadoop.hbase.filter.IncompatibleFilterException;
 import org.apache.hadoop.hbase.io.TimeRange;
+import org.apache.hadoop.hbase.security.access.Permission;
+import org.apache.hadoop.hbase.security.visibility.Authorizations;
 
 import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.da.cs;
@@ -39,7 +46,7 @@ import com.landawn.abacus.util.N;
  * automatic type conversion between Java objects and HBase byte arrays. This class eliminates the need
  * for manual byte array conversions when working with HBase get operations.
  *
- * <p>AnyGet provides a chainable API for constructing HBase Get operations with support for:
+ * <p>AnyGet provides a chainable API for constructing HBase Get operations with support for:</p>
  * <ul>
  * <li><strong>Row Key Operations</strong>: Automatic conversion of Java objects to row keys</li>
  * <li><strong>Column Family/Qualifier Selection</strong>: String-based column specification</li>
@@ -104,13 +111,11 @@ import com.landawn.abacus.util.N;
  * </ul>
  *
  * @see Get
- * @see AnyQuery
+ * @see AnyScan
  * @see HBaseExecutor
  * @see <a href="https://hbase.apache.org/devapidocs/index.html">Apache HBase Java API Documentation</a>
  */
 public final class AnyGet extends AnyQuery<AnyGet> implements Row {
-
-    private final Get get;
 
     /**
      * Constructs a new AnyGet instance for the specified row key.
@@ -128,7 +133,6 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      */
     AnyGet(final Object rowKey) throws IllegalArgumentException, RuntimeException {
         super(new Get(toRowKeyBytes(rowKey)));
-        get = (Get) query;
     }
 
     /**
@@ -147,8 +151,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      */
     AnyGet(final Object rowKey, final int rowOffset, final int rowLength)
             throws IllegalArgumentException, NegativeArraySizeException, ArrayIndexOutOfBoundsException, RuntimeException {
-        super(new Get(toRowKeyBytes(rowKey), rowOffset, rowLength));
-        get = (Get) query;
+        super(createSlicedGet(rowKey, rowOffset, rowLength));
     }
 
     /**
@@ -162,7 +165,6 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      */
     AnyGet(final ByteBuffer rowKey) throws IllegalArgumentException {
         super(new Get(rowKey));
-        get = (Get) query;
     }
 
     /**
@@ -175,7 +177,44 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      */
     AnyGet(final Get get) throws IllegalArgumentException {
         super(get);
-        this.get = (Get) query;
+    }
+
+    private Get get() {
+        return (Get) op;
+    }
+
+    private static Get createSlicedGet(final Object rowKey, final int rowOffset, final int rowLength) {
+        // Slice ByteBuffer directly without materializing all remaining bytes first, while preserving
+        // Get(byte[], int, int) exception precedence (Mutation.checkRow -> Bytes.copy).
+        if (rowKey instanceof final ByteBuffer buf) {
+            if (rowLength == 0) {
+                throw new IllegalArgumentException("Row length is 0");
+            }
+
+            if (rowLength > HConstants.MAX_ROW_LENGTH) {
+                throw new IllegalArgumentException("Row length " + rowLength + " is > " + HConstants.MAX_ROW_LENGTH);
+            }
+
+            final byte[] slice = new byte[rowLength];
+            final int remaining = buf.remaining();
+
+            if (rowOffset < 0 || rowOffset > remaining - rowLength) {
+                throw new ArrayIndexOutOfBoundsException(
+                        "Slice [" + rowOffset + ", " + ((long) rowOffset + rowLength) + ") out of bounds for length " + remaining);
+            }
+
+            if (buf.hasArray()) {
+                System.arraycopy(buf.array(), buf.arrayOffset() + buf.position() + rowOffset, slice, 0, rowLength);
+            } else {
+                final ByteBuffer dup = buf.duplicate();
+                dup.position(dup.position() + rowOffset);
+                dup.get(slice);
+            }
+
+            return new Get(slice);
+        }
+
+        return new Get(toRowKeyBytes(rowKey), rowOffset, rowLength);
     }
 
     /**
@@ -183,8 +222,9 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      *
      * <p>This is the primary factory method for creating AnyGet instances. The row key
      * will be automatically converted to the appropriate byte array format for HBase operations.
-     * A {@code byte[]} row key is used as-is, not copied: the wrapped {@link Get} keeps a reference to
-     * the caller's array, so do not modify it afterwards.</p>
+     * A {@code byte[]} row key, bare or held by a present value wrapper ({@code Optional}, {@code u.Optional},
+     * {@code Nullable} or {@code Holder}, also nested), is used as-is, not copied: the wrapped {@link Get} keeps a
+     * reference to the caller's array, so do not modify it afterwards.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -347,7 +387,77 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * @see #of(Get)
      */
     public Get val() {
-        return get;
+        return get();
+    }
+
+    // Covariant overrides for fluent setters inherited from package-private AnyOperationWithAttributes / AnyQuery.
+    // Chaining already worked without them (javac synthesises public bridge methods on this public subclass); declaring
+    // them gives these setters public, non-erased return types of this class for Javadoc, IDEs and reflection, without
+    // relying on compiler-synthesised bridges. Binary compatible: bridges with the old erased descriptors are still emitted.
+
+    @Override
+    public AnyGet setAttribute(final String name, final Object value) throws RuntimeException {
+        return super.setAttribute(name, value);
+    }
+
+    @Override
+    public AnyGet setId(final String id) throws IllegalArgumentException {
+        return super.setId(id);
+    }
+
+    @Override
+    public AnyGet setPriority(final int priority) {
+        return super.setPriority(priority);
+    }
+
+    @Override
+    public AnyGet setFilter(final Filter filter) throws IncompatibleFilterException {
+        return super.setFilter(filter);
+    }
+
+    @Override
+    public AnyGet setAuthorizations(final Authorizations authorizations) throws IllegalArgumentException, NullPointerException {
+        return super.setAuthorizations(authorizations);
+    }
+
+    @Override
+    public AnyGet setACL(final String user, final Permission perms) throws IllegalArgumentException {
+        return super.setACL(user, perms);
+    }
+
+    @Override
+    public AnyGet setACL(final Map<String, Permission> perms) throws IllegalArgumentException, NullPointerException {
+        return super.setACL(perms);
+    }
+
+    @Override
+    public AnyGet setConsistency(final Consistency consistency) {
+        return super.setConsistency(consistency);
+    }
+
+    @Override
+    public AnyGet setReplicaId(final int id) {
+        return super.setReplicaId(id);
+    }
+
+    @Override
+    public AnyGet setIsolationLevel(final IsolationLevel level) throws IllegalArgumentException {
+        return super.setIsolationLevel(level);
+    }
+
+    @Override
+    public AnyGet setLoadColumnFamiliesOnDemand(final boolean value) {
+        return super.setLoadColumnFamiliesOnDemand(value);
+    }
+
+    @Override
+    public AnyGet setColumnFamilyTimeRange(final String cf, final long minStamp, final long maxStamp) throws IllegalArgumentException {
+        return super.setColumnFamilyTimeRange(cf, minStamp, maxStamp);
+    }
+
+    @Override
+    public AnyGet setColumnFamilyTimeRange(final byte[] cf, final long minStamp, final long maxStamp) throws IllegalArgumentException {
+        return super.setColumnFamilyTimeRange(cf, minStamp, maxStamp);
     }
 
     /**
@@ -377,7 +487,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * @see #addFamily(byte[])
      */
     public AnyGet addFamily(final String family) {
-        get.addFamily(toFamilyQualifierBytes(family));
+        get().addFamily(toFamilyQualifierBytes(family));
         return this;
     }
 
@@ -405,7 +515,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * @see #addColumn(byte[], byte[])
      */
     public AnyGet addFamily(final byte[] family) {
-        get.addFamily(family);
+        get().addFamily(family);
         return this;
     }
 
@@ -439,7 +549,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * @see #addColumn(byte[], byte[])
      */
     public AnyGet addColumn(final String family, final String qualifier) {
-        get.addColumn(toFamilyQualifierBytes(family), toFamilyQualifierBytes(qualifier));
+        get().addColumn(toFamilyQualifierBytes(family), toFamilyQualifierBytes(qualifier));
         return this;
     }
 
@@ -469,7 +579,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * @see #addFamily(byte[])
      */
     public AnyGet addColumn(final byte[] family, final byte[] qualifier) {
-        get.addColumn(family, qualifier);
+        get().addColumn(family, qualifier);
         return this;
     }
 
@@ -502,7 +612,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * @see #addColumn(String, String)
      */
     public Map<byte[], NavigableSet<byte[]>> getFamilyMap() {
-        return get.getFamilyMap();
+        return get().getFamilyMap();
     }
 
     /**
@@ -526,7 +636,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * @see #setCheckExistenceOnly(boolean)
      */
     public boolean isCheckExistenceOnly() {
-        return get.isCheckExistenceOnly();
+        return get().isCheckExistenceOnly();
     }
 
     /**
@@ -554,7 +664,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * @see #isCheckExistenceOnly()
      */
     public AnyGet setCheckExistenceOnly(final boolean checkExistenceOnly) {
-        get.setCheckExistenceOnly(checkExistenceOnly);
+        get().setCheckExistenceOnly(checkExistenceOnly);
         return this;
     }
 
@@ -586,7 +696,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * @see TimeRange
      */
     public TimeRange getTimeRange() {
-        return get.getTimeRange();
+        return get().getTimeRange();
     }
 
     /**
@@ -623,7 +733,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      */
     public AnyGet setTimeRange(final long minStamp, final long maxStamp) throws IllegalArgumentException {
         try {
-            get.setTimeRange(minStamp, maxStamp);
+            get().setTimeRange(minStamp, maxStamp);
         } catch (final IOException e) {
             throw new IllegalArgumentException(e);
         }
@@ -660,7 +770,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * @see #getTimeRange()
      */
     public AnyGet setTimestamp(final long timestamp) throws IllegalArgumentException {
-        get.setTimestamp(timestamp);
+        get().setTimestamp(timestamp);
         return this;
     }
 
@@ -686,7 +796,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * @see #readAllVersions()
      */
     public int getMaxVersions() {
-        return get.getMaxVersions();
+        return get().getMaxVersions();
     }
 
     /**
@@ -719,7 +829,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      */
     public AnyGet readVersions(final int maxVersions) throws IllegalArgumentException {
         try {
-            get.readVersions(maxVersions);
+            get().readVersions(maxVersions);
         } catch (final IOException e) {
             throw new IllegalArgumentException(e);
         }
@@ -748,7 +858,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * @see #getMaxVersions()
      */
     public AnyGet readAllVersions() {
-        get.readAllVersions();
+        get().readAllVersions();
         return this;
     }
 
@@ -774,7 +884,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * @see #getRowOffsetPerColumnFamily()
      */
     public int getMaxResultsPerColumnFamily() {
-        return get.getMaxResultsPerColumnFamily();
+        return get().getMaxResultsPerColumnFamily();
     }
 
     /**
@@ -801,7 +911,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * @see #setRowOffsetPerColumnFamily(int)
      */
     public AnyGet setMaxResultsPerColumnFamily(final int limit) {
-        get.setMaxResultsPerColumnFamily(limit);
+        get().setMaxResultsPerColumnFamily(limit);
         return this;
     }
 
@@ -827,7 +937,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * @see #getMaxResultsPerColumnFamily()
      */
     public int getRowOffsetPerColumnFamily() {
-        return get.getRowOffsetPerColumnFamily();
+        return get().getRowOffsetPerColumnFamily();
     }
 
     /**
@@ -855,7 +965,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * @see #setMaxResultsPerColumnFamily(int)
      */
     public AnyGet setRowOffsetPerColumnFamily(final int offset) {
-        get.setRowOffsetPerColumnFamily(offset);
+        get().setRowOffsetPerColumnFamily(offset);
         return this;
     }
 
@@ -881,7 +991,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * @see #setCacheBlocks(boolean)
      */
     public boolean getCacheBlocks() { // NOSONAR
-        return get.getCacheBlocks();
+        return get().getCacheBlocks();
     }
 
     /**
@@ -907,7 +1017,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * @see #getCacheBlocks()
      */
     public AnyGet setCacheBlocks(final boolean cacheBlocks) {
-        get.setCacheBlocks(cacheBlocks);
+        get().setCacheBlocks(cacheBlocks);
         return this;
     }
 
@@ -930,7 +1040,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      */
     @Override
     public byte[] getRow() {
-        return get.getRow();
+        return get().getRow();
     }
 
     /**
@@ -954,7 +1064,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * @see #familySet()
      */
     public boolean hasFamilies() {
-        return get.hasFamilies();
+        return get().hasFamilies();
     }
 
     /**
@@ -981,7 +1091,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * @see #familySet()
      */
     public int numFamilies() {
-        return get.numFamilies();
+        return get().numFamilies();
     }
 
     /**
@@ -1010,7 +1120,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * @see #numFamilies()
      */
     public Set<byte[]> familySet() {
-        return get.familySet();
+        return get().familySet();
     }
 
     /**
@@ -1037,7 +1147,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
     @Override
     @Deprecated
     public int compareTo(final Row other) throws NullPointerException {
-        return get.compareTo(other);
+        return get().compareTo(other);
     }
 
     /**
@@ -1063,7 +1173,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      */
     @Override
     public int hashCode() {
-        return get.hashCode();
+        return get().hashCode();
     }
 
     /**
@@ -1101,7 +1211,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
         }
 
         if (obj instanceof final AnyGet other) {
-            return get.equals(other.get);
+            return get().equals(other.get());
         }
 
         return false;
@@ -1122,10 +1232,12 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * }</pre>
      *
      * @return a string representation of the get operation
+     * @throws NullPointerException if the wrapped get has a {@code null} {@code TimeRange} entry in the live map
+     *         returned by {@code getColumnFamilyTimeRange()}
      */
     @Override
-    public String toString() {
-        return get.toString();
+    public String toString() throws NullPointerException {
+        return get().toString();
     }
 
     /**

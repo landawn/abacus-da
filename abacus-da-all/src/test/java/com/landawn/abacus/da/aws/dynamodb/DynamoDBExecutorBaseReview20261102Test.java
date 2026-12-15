@@ -189,7 +189,7 @@ public class DynamoDBExecutorBaseReview20261102Test {
 
     @Test
     public void testDottedPath_BuilderTarget_WritesIntoOneNestedBean() {
-        // Before this fix (and on HEAD): ClassCastException "Cannot cast BuiltPerson$Builder to BuiltPerson", from the bean's
+        // Before this fix (and in earlier versions): ClassCastException "Cannot cast BuiltPerson$Builder to BuiltPerson", from the bean's
         // getter invoked on the builder.
         final Map<String, AttributeValue> item = new LinkedHashMap<>();
         item.put("id", s("1"));
@@ -233,7 +233,7 @@ public class DynamoDBExecutorBaseReview20261102Test {
         final CopyingPerson person = DynamoDBExecutor.toEntity(item, CopyingPerson.class);
 
         assertEquals("1", person.getId());
-        // HEAD: the path setter wrote "Paris" into the Address it created, not into the copy the setter stored.
+        // Before the fix: the path setter wrote "Paris" into the Address it created, not into the copy the setter stored.
         assertEquals("Paris", person.getAddress().getCity());
         assertEquals("75001", person.getAddress().getZip());
     }
@@ -291,7 +291,7 @@ public class DynamoDBExecutorBaseReview20261102Test {
         final CopyingGetterPerson person = DynamoDBExecutor.toEntity(item, CopyingGetterPerson.class);
 
         // The value written while the bean is created is kept, as by the dependency's path setter. A later attribute reaches
-        // only the getter's copy: HEAD (and the previous fix) wrote into that detached copy and lost "75001"; the copy is now
+        // only the getter's copy: the earlier code (and the previous fix) wrote into that detached copy and lost "75001"; the copy is now
         // set on the owner again after the write.
         assertEquals("Paris", person.storedAddress().getCity());
         assertEquals("75001", person.storedAddress().getZip());
@@ -324,7 +324,7 @@ public class DynamoDBExecutorBaseReview20261102Test {
 
     @Test
     public void testDottedPath_CopyingAccessors_KeepEveryValue() {
-        // HEAD (and the previous fix) wrote into a detached instance and kept an empty intermediate; the written instance is now
+        // The earlier code (and the previous fix) wrote into a detached instance and kept an empty intermediate; the written instance is now
         // set again, and the setter stores a copy holding the value. Both SDKs share this path.
         final Map<String, AttributeValue> item = new LinkedHashMap<>();
         item.put("address.city", s("Paris"));
@@ -439,7 +439,7 @@ public class DynamoDBExecutorBaseReview20261102Test {
         }
     }
 
-    // Guard (passes on HEAD): a path through a collection is left whole to the dependency's path setter, which creates the book
+    // Guard (passes on the earlier code): a path through a collection is left whole to the dependency's path setter, which creates the book
     // and a list holding one Address that takes the value. Creating the book here first and leaving only the collection to the
     // path setter made it walk again through the copying getter, so the list went into a detached copy and the value was lost.
     @Test

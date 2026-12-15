@@ -1751,9 +1751,9 @@ public class MongoDBIT extends TestBase {
     @Test
     public void test_nestedBeanUuidAndValueTypePropertiesRoundTrip_live() throws Exception {
         // Write side of the MongoDBBase codec changes, end to end through insertOne/findFirst on this STANDARD-uuid client:
-        // a UUID inside a nested bean is encoded with the collection's uuidRepresentation (HEAD: "The uuidRepresentation has
+        // a UUID inside a nested bean is encoded with the collection's uuidRepresentation (earlier versions: "The uuidRepresentation has
         // not been specified"), and value types with bean accessors are stored as values, not as documents of their bean
-        // properties (HEAD: GregorianCalendar as {timeZone, ...}, ByteBuffer as {position, limit}).
+        // properties (earlier versions: GregorianCalendar as {timeZone, ...}, ByteBuffer as {position, limit}).
         final MongoCollectionExecutor executor = dbExecutor.collectionExecutor("coverageME_e2e_write");
         executor.coll().drop();
 
@@ -1842,7 +1842,7 @@ public class MongoDBIT extends TestBase {
 
     @Test
     public void test_mapperDistinctCountsDocumentsLackingTheField_live() {
-        // Pins the mapper distinct(...) @return documented this round: unlike the native distinct command, documents that
+        // Pins the mapper distinct(...) @return documented in this change: unlike the native distinct command, documents that
         // lack the field contribute one more result, an entity whose field is null (or a null element for a single-value T).
         final MongoCollectionExecutor executor = dbExecutor.collectionExecutor("coverageME_e2e_distinct");
         executor.coll().drop();

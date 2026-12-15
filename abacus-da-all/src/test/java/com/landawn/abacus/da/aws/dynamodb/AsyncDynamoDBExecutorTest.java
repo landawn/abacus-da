@@ -883,7 +883,7 @@ public class AsyncDynamoDBExecutorTest extends MockitoTestBase {
 
     /**
      * The async facade hands an immutable row class to the synchronous readers, so getItem, list, stream, scan and batchGetItem
-     * complete with rows of the requested abacus immutable class (HEAD: the HashMap/ArrayList/HashSet/TreeMap stand-in).
+     * complete with rows of the requested abacus immutable class (earlier versions: the HashMap/ArrayList/HashSet/TreeMap stand-in).
      */
     @Test
     @SuppressWarnings({ "rawtypes", "unchecked" })

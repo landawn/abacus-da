@@ -895,7 +895,7 @@ public class AnyPutTest extends TestBase {
     /**
      * create(entity) skips a property holding an empty value wrapper (empty Optional/OptionalLong/u.Optional, u.Nullable
      * holding null, Holder of null) like a null one, at the top level and in a flattened nested bean, and an HBaseColumn
-     * (alone, in a versioned List or Map) whose value is an empty wrapper writes no cell. On HEAD it threw
+     * (alone, in a versioned List or Map) whose value is an empty wrapper writes no cell. In earlier versions it threw
      * NullPointerException (N.stringOf of an empty wrapper is null). Present wrappers and a null HBaseColumn value are
      * written as before.
      */

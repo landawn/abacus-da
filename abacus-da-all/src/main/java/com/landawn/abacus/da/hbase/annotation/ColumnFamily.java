@@ -38,7 +38,9 @@ import java.lang.annotation.Target;
  * <h2>Usage Patterns</h2>
  *
  * <h3>Default Behavior (No Annotation)</h3>
- * <p>Without this annotation, field names are mapped directly to column family names
+ * <p>Without this annotation, property names (formatted according to the active
+ * {@link com.landawn.abacus.util.NamingPolicy}; unchanged by default under
+ * {@link com.landawn.abacus.util.NamingPolicy#CAMEL_CASE}) are mapped to column family names
  * in HBase, with an empty column qualifier (or the field's {@code @Column} value), and a nested
  * entity field without {@code @Column} is flattened into one qualifier per nested property:</p>
  *
@@ -131,7 +133,9 @@ public @interface ColumnFamily {
      * <p><strong>Behavior by target:</strong></p>
      * <ul>
      *   <li><strong>When applied to a class:</strong> All fields in the class will use this
-     *       column family name, with field names (or {@code @Column} values) as qualifiers. A nested
+     *       column family name, with field names (formatted by the active
+     *       {@link com.landawn.abacus.util.NamingPolicy}, e.g. {@code cf:email_address} under
+     *       {@code SNAKE_CASE}; unchanged by default) or {@code @Column} values as qualifiers. A nested
      *       entity field without {@code @Column} is flattened instead: its own properties become
      *       qualifiers in this family.</li>
      *   <li><strong>When applied to a field:</strong> Only that field will use this column
@@ -142,9 +146,13 @@ public @interface ColumnFamily {
      * A field therefore uses a nonempty class-level column family when one is present.
      * Otherwise:</p>
      * <ul>
-     *   <li>For scalar (non-entity) fields: field name becomes the column family, qualifier is empty (or the
-     *       field's {@code @Column} value)</li>
-     *   <li>For entity fields: field name becomes the column family, nested field names become qualifiers. An
+     *   <li>For scalar (non-entity) fields: the property name (formatted by the active
+     *       {@link com.landawn.abacus.util.NamingPolicy}; unchanged by default) becomes the column family, and the
+     *       qualifier is empty (or the field's {@code @Column} value)</li>
+     *   <li>For entity fields: the property name (also formatted by the active {@code NamingPolicy}, e.g.
+     *       {@code homeName} becomes the family {@code home_name} under {@code SNAKE_CASE}) becomes the column
+     *       family and nested property names (each formatted
+     *       by the active {@code NamingPolicy} unless overridden by {@code @Column}) become qualifiers. An
      *       entity field with {@code @Column} is not flattened (here or in a class- or field-level family): it
      *       is stored as a single cell under that qualifier.</li>
      * </ul>

@@ -55,7 +55,7 @@ class BigQueryTimeParameterRegressionTest {
     /**
      * {@code com.google.cloud.Date.toString()} formats with the JVM's formatting locale, so under a locale with other digits
      * the DATE parameter text had non-ASCII digits and {@code QueryParameterValue.date} rejected it with
-     * IllegalArgumentException: binding any {@code com.google.cloud.Date} failed. RED on HEAD for every locale.
+     * IllegalArgumentException: binding any {@code com.google.cloud.Date} failed. RED on the earlier code for every locale.
      */
     @Test
     void googleCloudDateParametersUseAsciiDigitsRegardlessOfDefaultLocale_sliceL() {

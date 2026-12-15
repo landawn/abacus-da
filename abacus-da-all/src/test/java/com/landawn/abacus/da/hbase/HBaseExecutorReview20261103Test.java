@@ -729,7 +729,7 @@ class HBaseExecutorReview20261103Test {
     }
 
     // @AccessFieldByMethod: without it PropInfo.setPropValue writes the field directly, so homeSetterCalls could not reveal an
-    // assignment through the property (verifier v1, 2026-11-03: the guard below was vacuous).
+    // assignment through the property (without it, the guard below was vacuous).
     @AccessFieldByMethod
     public static class HeldHolder {
         @Id

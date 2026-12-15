@@ -1471,7 +1471,7 @@ public class DynamoDBExecutorTest extends DynamoDBExecutorTestSupport {
      * The immutable-row fix on the readers the sliceC test does not reach: stream and scan, batchGetItem, toList over a scan
      * response, readRow's Collection branch with a request, and the sorted and navigable immutable kinds. A creatable row class
      * keeps the factory's instance. EnumMap and AbstractQueue row classes, which the stand-in cannot be converted to, now fail with
-     * IllegalArgumentException (HEAD returned HashMap/LinkedList rows typed as them); ImmutableBiMap still fails as before. A null
+     * IllegalArgumentException (the earlier code returned HashMap/LinkedList rows typed as them); ImmutableBiMap still fails as before. A null
      * element of a hand-built item list stays a null Map row, as in the v1 executor, whose toRowClass has the same null guard.
      */
     @Test

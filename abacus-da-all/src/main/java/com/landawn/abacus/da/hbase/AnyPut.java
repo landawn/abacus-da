@@ -15,6 +15,7 @@
 package com.landawn.abacus.da.hbase;
 
 import static com.landawn.abacus.da.hbase.HBaseExecutor.toFamilyQualifierBytes;
+import static com.landawn.abacus.da.hbase.HBaseExecutor.toNonNullRowKeyBytes;
 import static com.landawn.abacus.da.hbase.HBaseExecutor.toRowKeyBytes;
 import static com.landawn.abacus.da.hbase.HBaseExecutor.toValueBytes;
 
@@ -26,11 +27,15 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
+import java.util.UUID;
 
 import org.apache.hadoop.hbase.Cell;
+import org.apache.hadoop.hbase.client.Durability;
 import org.apache.hadoop.hbase.client.Operation;
 import org.apache.hadoop.hbase.client.Put;
 import org.apache.hadoop.hbase.client.Row;
+import org.apache.hadoop.hbase.security.access.Permission;
+import org.apache.hadoop.hbase.security.visibility.CellVisibility;
 
 import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.da.cs;
@@ -38,6 +43,7 @@ import com.landawn.abacus.da.hbase.annotation.ColumnFamily;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
+import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.Beans;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.HBaseColumn;
@@ -169,16 +175,32 @@ import com.landawn.abacus.util.Tuple.Tuple3;
  * <li><strong>Versioning</strong>: {@link HBaseColumn} property values are stored at their
  *     embedded {@code version()} timestamp.</li>
  * <li><strong>Collections / Maps</strong>: {@code Collection<HBaseColumn>} and
- *     {@code Map<Long, HBaseColumn>} properties are expanded into one cell per element, each at
- *     its own version, enabling multi-version storage.</li>
+ *     {@code Map<K, HBaseColumn>} properties are expanded into one cell per element, each at
+ *     its own version, enabling multi-version storage. The keys of such a map are not written: each value is written at its
+ *     own {@code version()}, whatever key it is held under; reading the row back puts each version under a key the declared
+ *     key type makes of it (see {@link HBaseExecutor}, "Versioned properties"). So that every row written reads back, a map
+ *     value to be written whose version the key type cannot hold (a version outside the range of an {@code Integer} key, any
+ *     version under an unsupported key type such as {@code Boolean}, or a version left to the server under an
+ *     {@code Integer}, {@code Short}, {@code Byte} or {@code Float} key) is rejected with {@link IllegalArgumentException}
+ *     before anything is written.</li>
  * <li><strong>Generic nested beans</strong>: a nested bean's properties are typed with the type arguments its property
  *     declares (when they are all concrete, as {@link HBaseExecutor#toEntity(org.apache.hadoop.hbase.client.Result, Class)}
  *     reads them), so the {@code T value} of a {@code Box<HBaseColumn<String>>} property is a versioned column too.</li>
  * <li><strong>Null values</strong>: Properties whose value is {@code null}, or an empty value wrapper (an empty {@code Optional}
  *     or primitive {@code OptionalXxx}, a {@code Nullable} that is empty or holds {@code null}, a {@code Holder} holding {@code null}),
  *     are skipped, so no cell is written for them; an empty cell would read back as a present empty string for a {@code String}
- *     element. Likewise an {@link HBaseColumn} (alone or in a versioned collection or map) whose value is such an empty wrapper
- *     writes no cell; one whose value is {@code null} is written as an empty cell. An entity that writes no cell at all (every
+ *     element. So is a present wrapper that holds such an empty one, possibly through further wrappers
+ *     ({@code Optional.of(Optional.empty())}, {@code Optional.of(Holder.of(null))}, {@code Nullable.of(Optional.empty())}), unless
+ *     the empty cell it converts to reads back as that very value (or with an equally empty innermost wrapper:
+ *     {@code Nullable.empty()} and {@code Nullable.of(null)} count as the same, so {@code Optional.of(Nullable.empty())} of an
+ *     {@code Optional<Nullable<byte[]>>} property is written and reads back as {@code Optional.of(Nullable.of(null))}), which it
+ *     does when the empty wrapper is the innermost one and
+ *     the property's element type reads an empty cell as no value: {@code Optional.of(Optional.empty())} of an
+ *     {@code Optional<Optional<byte[]>>} or {@code Optional<Optional<Integer>>} property is written as an empty cell, of an
+ *     {@code Optional<Optional<String>>}, {@code Optional<Optional<ByteBuffer>>} or {@code Optional<Optional<Optional<byte[]>>>}
+ *     property it is skipped. Likewise an {@link HBaseColumn} (alone or in a versioned collection or map) whose value is such an
+ *     empty wrapper, or a present one that rule skips, writes no cell; one whose value is {@code null} is written as an empty
+ *     cell. An entity that writes no cell at all (every
  *     non-key property skipped, or an empty {@code selectPropNames}) yields an {@code AnyPut} without cells, which HBase rejects as an
  *     empty put ({@link IllegalArgumentException}) when it is sent.</li>
  * <li><strong>Operations are not entities</strong>: the single-entity {@code create} methods reject an HBase operation (an
@@ -202,7 +224,7 @@ import com.landawn.abacus.util.Tuple.Tuple3;
  * </ul>
  *
  * @see Put
- * @see AnyMutation
+ * @see AnyDelete
  * @see AnyAppend
  * @see AnyIncrement
  * @see ColumnFamily
@@ -210,8 +232,6 @@ import com.landawn.abacus.util.Tuple.Tuple3;
  * @see <a href="https://hbase.apache.org/devapidocs/index.html">Apache HBase Java API Documentation</a>
  */
 public final class AnyPut extends AnyMutation<AnyPut> {
-
-    private final Put put;
 
     /**
      * Package-private constructor backing {@link #of(Object)}.
@@ -224,7 +244,6 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      */
     AnyPut(final Object rowKey) throws IllegalArgumentException, RuntimeException {
         super(new Put(toNonNullRowKeyBytes(rowKey)));
-        put = (Put) mutation;
     }
 
     /**
@@ -239,7 +258,6 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      */
     AnyPut(final Object rowKey, final long timestamp) throws IllegalArgumentException, RuntimeException {
         super(new Put(toNonNullRowKeyBytes(rowKey), timestamp));
-        put = (Put) mutation;
     }
 
     /**
@@ -256,8 +274,21 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      */
     AnyPut(final Object rowKey, final int rowOffset, final int rowLength)
             throws IllegalArgumentException, NegativeArraySizeException, ArrayIndexOutOfBoundsException, RuntimeException {
-        super(new Put(toRowKeyBytes(rowKey), rowOffset, rowLength));
-        put = (Put) mutation;
+        super(createSlicedPut(rowKey, rowOffset, rowLength));
+    }
+
+    // A valid slice of a ByteBuffer row key copies only rowLength bytes (see slicedByteBufferRowOrNull); otherwise the row key
+    // is converted with toRowKeyBytes and that copy is sliced.
+    private static Put createSlicedPut(final Object rowKey, final int rowOffset, final int rowLength) {
+        final byte[] slice = slicedByteBufferRowOrNull(rowKey, rowOffset, rowLength);
+
+        return slice != null ? new Put(slice, 0, rowLength) : new Put(toRowKeyBytes(rowKey), rowOffset, rowLength);
+    }
+
+    private static Put createSlicedPut(final Object rowKey, final int rowOffset, final int rowLength, final long timestamp) {
+        final byte[] slice = slicedByteBufferRowOrNull(rowKey, rowOffset, rowLength);
+
+        return slice != null ? new Put(slice, 0, rowLength, timestamp) : new Put(toRowKeyBytes(rowKey), rowOffset, rowLength, timestamp);
     }
 
     /**
@@ -276,8 +307,7 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      */
     AnyPut(final Object rowKey, final int rowOffset, final int rowLength, final long timestamp)
             throws IllegalArgumentException, NegativeArraySizeException, ArrayIndexOutOfBoundsException, RuntimeException {
-        super(new Put(toRowKeyBytes(rowKey), rowOffset, rowLength, timestamp));
-        put = (Put) mutation;
+        super(createSlicedPut(rowKey, rowOffset, rowLength, timestamp));
     }
 
     /**
@@ -292,7 +322,6 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      */
     AnyPut(final Object rowKey, final boolean rowIsImmutable) throws IllegalArgumentException, RuntimeException {
         super(new Put(toRowKeyBytes(rowKey), rowIsImmutable));
-        put = (Put) mutation;
     }
 
     /**
@@ -308,7 +337,6 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      */
     AnyPut(final Object rowKey, final long timestamp, final boolean rowIsImmutable) throws IllegalArgumentException, RuntimeException {
         super(new Put(toRowKeyBytes(rowKey), timestamp, rowIsImmutable));
-        put = (Put) mutation;
     }
 
     /**
@@ -320,7 +348,6 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      */
     AnyPut(final ByteBuffer rowKey) throws IllegalArgumentException {
         super(new Put(rowKey));
-        put = (Put) mutation;
     }
 
     /**
@@ -334,7 +361,6 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      */
     AnyPut(final ByteBuffer rowKey, final long timestamp) throws IllegalArgumentException {
         super(new Put(rowKey, timestamp));
-        put = (Put) mutation;
     }
 
     /**
@@ -346,12 +372,11 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      *
      * @param putToCopy the existing HBase Put to copy
      * @throws IllegalArgumentException if {@code putToCopy} is {@code null}
-     * @throws NullPointerException if {@code putToCopy}'s mutable family-cell map contains a null cell list, or it carries an
-     *         attribute with a {@code null} name
+     * @throws NullPointerException if {@code putToCopy}'s family cell map is {@code null} (see {@code Mutation.setFamilyCellMap}) or
+     *         contains a null cell list, or it carries an attribute with a {@code null} name
      */
     AnyPut(final Put putToCopy) throws IllegalArgumentException, NullPointerException {
         super(new Put(N.checkArgNotNull(putToCopy, cs.putToCopy)));
-        put = (Put) mutation;
     }
 
     /**
@@ -363,7 +388,17 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      */
     private AnyPut(final Put putToWrap, @SuppressWarnings("unused") final Void wrapOnly) {
         super(putToWrap);
-        put = putToWrap;
+    }
+
+    private Put put() {
+        return (Put) op;
+    }
+
+    // A put queues whole cells, so has(family, qualifier, [ts,] value) looks for the value in the cell form that
+    // addColumn(family, qualifier, [ts,] value) stores (see AnyMutation.toQueuedValueBytes).
+    @Override
+    byte[] toQueuedValueBytes(final Object value) throws RuntimeException {
+        return toValueBytes(value);
     }
 
     /**
@@ -539,9 +574,10 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      *
      * <p><strong>Performance Consideration:</strong> Only set {@code rowIsImmutable} to true if you
      * are certain the row key bytes will not be modified, otherwise data corruption may occur. The flag
-     * only matters for a {@code byte[]} row key, which is passed through without conversion (so the Put
-     * then references the caller's array); any other key type is converted to a fresh array that the
-     * caller cannot reach.</p>
+     * only matters for a {@code byte[]} row key, bare or held by a present value wrapper ({@code Optional},
+     * {@code u.Optional}, {@code Nullable} or {@code Holder}, also nested), which is passed through without
+     * conversion (so the Put then references the caller's array); any other key type is converted to a fresh
+     * array that the caller cannot reach.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -709,8 +745,8 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @return a new AnyPut instance with independent collection structure; contained
      *         {@link Cell} instances are shared with the specified put
      * @throws IllegalArgumentException if {@code putToCopy} is {@code null}
-     * @throws NullPointerException if {@code putToCopy}'s mutable family-cell map contains a null cell list, or it carries an
-     *         attribute with a {@code null} name
+     * @throws NullPointerException if {@code putToCopy}'s family cell map is {@code null} (see {@code Mutation.setFamilyCellMap}) or
+     *         contains a null cell list, or it carries an attribute with a {@code null} name
      * @see Put
      * @see #val()
      */
@@ -727,7 +763,8 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * {@code id} when nothing is annotated, or registered via
      * {@link HBaseExecutor#registerRowKeyProperty(Class, String)} — whose value becomes the HBase
      * row key. Properties whose value is {@code null} or an empty {@code Optional}/{@code Nullable}/{@code Holder} are
-     * skipped. See the class-level "Entity
+     * skipped, and so, as a rule, is a present one holding an empty one (such as {@code Optional.of(Optional.empty())}; see the
+     * class-level "Null values" rule for when its empty cell is written instead). See the class-level "Entity
      * Mapping Rules" section for full details, including how nested beans, {@link HBaseColumn}
      * values, and {@code Collection}/{@code Map} of {@link HBaseColumn} are mapped.</p>
      *
@@ -775,7 +812,7 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @return a new AnyPut populated from the entity
      * @throws IllegalArgumentException if {@code entity} is {@code null} or an HBase operation ({@code Operation}/{@code Row}) or {@code Any*}
      *         wrapper, an entity to convert is not a bean (a {@code Map} never is) or has missing, multiple or unsupported row-key properties,
-     *         its row-key value is null, empty or exceeds 32,767 bytes, a column version is negative, or an encoded column family exceeds 127
+     *         its row-key value is null, empty or exceeds 32,767 bytes, a column version is negative or does not fit its versioned map's key type, or an encoded column family exceeds 127
      *         bytes
      * @throws NullPointerException if a versioned column collection or map contains a null {@code HBaseColumn}
      * @throws RuntimeException if reading an entity property or converting a row key or column value to bytes fails
@@ -819,21 +856,14 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @return a new AnyPut instance with data from the entity
      * @throws IllegalArgumentException if {@code entity} or {@code namingPolicy} is {@code null}, {@code entity} is an HBase operation or
      *         {@code Any*} wrapper, an entity to convert is not a bean or has missing, multiple or unsupported row-key properties, its row-key
-     *         value is null, empty or exceeds 32,767 bytes, a column version is negative, or an encoded column family exceeds 127 bytes
+     *         value is null, empty or exceeds 32,767 bytes, a column version is negative or does not fit its versioned map's key type, or an encoded column family exceeds 127 bytes
      * @throws NullPointerException if a versioned column collection or map contains a null {@code HBaseColumn}
      * @throws RuntimeException if reading an entity property or converting a row key or column value to bytes fails
      * @see #create(Object)
      * @see NamingPolicy
      */
     public static AnyPut create(final Object entity, final NamingPolicy namingPolicy) throws IllegalArgumentException, NullPointerException, RuntimeException {
-        N.checkArgNotNull(entity, cs.entity);
-        N.checkArgNotNull(namingPolicy, cs.namingPolicy);
-        checkNotOperation(entity);
-        checkNotMap(entity);
-
-        final BeanInfo entityInfo = ParserUtil.getBeanInfo(entity.getClass());
-
-        return create(entity, namingPolicy, entityInfo, entityInfo.propInfoList);
+        return create(entity, null, namingPolicy);
     }
 
     /**
@@ -877,19 +907,7 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @see #create(Object)
      */
     public static List<AnyPut> create(final Collection<?> entities) throws IllegalArgumentException, NullPointerException, RuntimeException {
-        N.checkArgNotNull(entities, cs.entities);
-
-        for (final Object entity : entities) {
-            N.checkArgNotNull(entity, cs.entity);
-        }
-
-        final List<AnyPut> anyPuts = new ArrayList<>(entities.size());
-
-        for (final Object entity : entities) {
-            anyPuts.add(entity instanceof AnyPut anyPut ? anyPut : entity instanceof Put put ? wrap(put) : create(entity));
-        }
-
-        return anyPuts;
+        return create(entities, NamingPolicy.CAMEL_CASE);
     }
 
     /**
@@ -920,7 +938,7 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @throws IllegalArgumentException if {@code entities} or one of its elements or {@code namingPolicy} is {@code null}, an element is an
      *         HBase operation ({@code Operation}/{@code Row}) or {@code Any*} wrapper other than a {@code Put} or {@code AnyPut}, an entity to
      *         convert is not a bean or has missing, multiple or unsupported row-key properties, its row-key value is null, empty or exceeds
-     *         32,767 bytes, a column version is negative, or an encoded column family exceeds 127 bytes
+     *         32,767 bytes, a column version is negative or does not fit its versioned map's key type, or an encoded column family exceeds 127 bytes
      * @throws NullPointerException if a versioned column collection or map contains a null {@code HBaseColumn}
      * @throws RuntimeException if reading an entity property or converting a row key or column value to bytes fails
      * @see #create(Collection)
@@ -928,20 +946,7 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      */
     public static List<AnyPut> create(final Collection<?> entities, final NamingPolicy namingPolicy)
             throws IllegalArgumentException, NullPointerException, RuntimeException {
-        N.checkArgNotNull(entities, cs.entities);
-
-        for (final Object entity : entities) {
-            N.checkArgNotNull(entity, cs.entity);
-        }
-        N.checkArgNotNull(namingPolicy, cs.namingPolicy);
-
-        final List<AnyPut> anyPuts = new ArrayList<>(entities.size());
-
-        for (final Object entity : entities) {
-            anyPuts.add(entity instanceof AnyPut anyPut ? anyPut : entity instanceof Put put ? wrap(put) : create(entity, namingPolicy));
-        }
-
-        return anyPuts;
+        return create(entities, null, namingPolicy);
     }
 
     /**
@@ -977,7 +982,7 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @return a new AnyPut instance with only the selected properties
      * @throws IllegalArgumentException if {@code entity} is {@code null} or an HBase operation or {@code Any*} wrapper, an entity to convert is
      *         not a bean or has missing, multiple or unsupported row-key properties, its row-key value is null, empty or exceeds 32,767 bytes, a
-     *         selected property does not exist, a column version is negative, or an encoded column family exceeds 127 bytes
+     *         selected property does not exist, a column version is negative or does not fit its versioned map's key type, or an encoded column family exceeds 127 bytes
      * @throws NullPointerException if a versioned column collection or map contains a null {@code HBaseColumn}
      * @throws RuntimeException if reading an entity property or converting a row key or column value to bytes fails
      * @see #create(Object, Collection, NamingPolicy)
@@ -1014,7 +1019,7 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @return a new AnyPut instance with only the selected properties
      * @throws IllegalArgumentException if {@code entity} or {@code namingPolicy} is {@code null}, {@code entity} is an HBase operation or
      *         {@code Any*} wrapper, an entity to convert is not a bean or has missing, multiple or unsupported row-key properties, its row-key
-     *         value is null, empty or exceeds 32,767 bytes, a selected property does not exist, a column version is negative, or an encoded column
+     *         value is null, empty or exceeds 32,767 bytes, a selected property does not exist, a column version is negative or does not fit its versioned map's key type, or an encoded column
      *         family exceeds 127 bytes
      * @throws NullPointerException if a versioned column collection or map contains a null {@code HBaseColumn}
      * @throws RuntimeException if reading an entity property or converting a row key or column value to bytes fails
@@ -1028,22 +1033,9 @@ public final class AnyPut extends AnyMutation<AnyPut> {
         checkNotOperation(entity);
         checkNotMap(entity);
 
-        if (selectPropNames == null) {
-            return create(entity, namingPolicy);
-        }
+        final PutEntityMeta meta = resolvePutEntityMeta(entity.getClass(), selectPropNames, namingPolicy);
 
-        final BeanInfo entityInfo = ParserUtil.getBeanInfo(entity.getClass());
-
-        return create(entity, namingPolicy, entityInfo, N.map(selectPropNames, propName -> {
-            final PropInfo propInfo = entityInfo.getPropInfo(propName);
-
-            if (propInfo == null) {
-                throw new IllegalArgumentException(
-                        "The specified class: " + ClassUtil.getCanonicalClassName(entity.getClass()) + " doesn't have the specified property: " + propName);
-            }
-
-            return propInfo;
-        }));
+        return wrap(createPut(entity, namingPolicy, meta));
     }
 
     /**
@@ -1074,7 +1066,7 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @throws IllegalArgumentException if {@code entities} or one of its elements is {@code null}, an element is an HBase operation
      *         ({@code Operation}/{@code Row}) or {@code Any*} wrapper other than a {@code Put} or {@code AnyPut}, an entity to convert is not a
      *         bean or has missing, multiple or unsupported row-key properties, its row-key value is null, empty or exceeds 32,767 bytes, a
-     *         selected property does not exist, a column version is negative, or an encoded column family exceeds 127 bytes
+     *         selected property does not exist, a column version is negative or does not fit its versioned map's key type, or an encoded column family exceeds 127 bytes
      * @throws NullPointerException if a versioned column collection or map contains a null {@code HBaseColumn}
      * @throws RuntimeException if reading an entity property or converting a row key or column value to bytes fails
      * @see #create(Collection, Collection, NamingPolicy)
@@ -1082,19 +1074,7 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      */
     public static List<AnyPut> create(final Collection<?> entities, final Collection<String> selectPropNames)
             throws IllegalArgumentException, NullPointerException, RuntimeException {
-        N.checkArgNotNull(entities, cs.entities);
-
-        for (final Object entity : entities) {
-            N.checkArgNotNull(entity, cs.entity);
-        }
-
-        final List<AnyPut> anyPuts = new ArrayList<>(entities.size());
-
-        for (final Object entity : entities) {
-            anyPuts.add(entity instanceof AnyPut anyPut ? anyPut : entity instanceof Put put ? wrap(put) : create(entity, selectPropNames));
-        }
-
-        return anyPuts;
+        return create(entities, selectPropNames, NamingPolicy.CAMEL_CASE);
     }
 
     /**
@@ -1124,7 +1104,7 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @throws IllegalArgumentException if {@code entities} or one of its elements or {@code namingPolicy} is {@code null}, an element is an
      *         HBase operation ({@code Operation}/{@code Row}) or {@code Any*} wrapper other than a {@code Put} or {@code AnyPut}, an entity to
      *         convert is not a bean or has missing, multiple or unsupported row-key properties, its row-key value is null, empty or exceeds
-     *         32,767 bytes, a selected property does not exist, a column version is negative, or an encoded column family exceeds 127 bytes
+     *         32,767 bytes, a selected property does not exist, a column version is negative or does not fit its versioned map's key type, or an encoded column family exceeds 127 bytes
      * @throws NullPointerException if a versioned column collection or map contains a null {@code HBaseColumn}
      * @throws RuntimeException if reading an entity property or converting a row key or column value to bytes fails
      * @see #create(Collection, Collection)
@@ -1140,9 +1120,27 @@ public final class AnyPut extends AnyMutation<AnyPut> {
         N.checkArgNotNull(namingPolicy, cs.namingPolicy);
 
         final List<AnyPut> anyPuts = new ArrayList<>(entities.size());
+        Class<?> cachedClass = null;
+        PutEntityMeta cachedMeta = null;
 
         for (final Object entity : entities) {
-            anyPuts.add(entity instanceof AnyPut anyPut ? anyPut : entity instanceof Put put ? wrap(put) : create(entity, selectPropNames, namingPolicy));
+            if (entity instanceof AnyPut anyPut) {
+                anyPuts.add(anyPut);
+            } else if (entity instanceof Put put) {
+                anyPuts.add(wrap(put));
+            } else {
+                checkNotOperation(entity);
+                checkNotMap(entity);
+
+                final Class<?> cls = entity.getClass();
+
+                if (cls != cachedClass) {
+                    cachedMeta = resolvePutEntityMeta(cls, selectPropNames, namingPolicy);
+                    cachedClass = cls;
+                }
+
+                anyPuts.add(wrap(createPut(entity, namingPolicy, cachedMeta)));
+            }
         }
 
         return anyPuts;
@@ -1151,19 +1149,6 @@ public final class AnyPut extends AnyMutation<AnyPut> {
     // Wraps a native Put element of a collection factory without copying it, as an AnyPut element is passed through.
     private static AnyPut wrap(final Put put) {
         return new AnyPut(put, (Void) null);
-    }
-
-    // WHY: an empty value wrapper (an empty Optional, a Nullable or Holder of null...) passes the null check but converts to
-    // null bytes, on which the Put(byte[]) / Put(byte[], long) constructors failed with a NullPointerException on row.length,
-    // while the other row-key overloads (and AnyGet/AnyRowMutations) reject the same key with an IllegalArgumentException.
-    private static byte[] toNonNullRowKeyBytes(final Object rowKey) throws IllegalArgumentException, RuntimeException {
-        final byte[] row = toRowKeyBytes(N.checkArgNotNull(rowKey, cs.rowKey));
-
-        if (row == null) {
-            throw new IllegalArgumentException("Row key has no byte representation (an empty value wrapper converts to no bytes): " + rowKey);
-        }
-
-        return row;
     }
 
     // WHY: an HBase operation (Put, Get, Delete, Increment, Append, Scan, RowMutations...) and every Any* wrapper look like beans
@@ -1190,54 +1175,87 @@ public final class AnyPut extends AnyMutation<AnyPut> {
         }
     }
 
-    /**
-     * Builds a put from validated entity metadata and the selected readable properties.
-     *
-     * @param entity the entity to convert
-     * @param namingPolicy the policy used to map property names
-     * @param entityInfo the entity's bean metadata
-     * @param selectPropInfos the properties to include
-     * @return the populated put
-     * @throws IllegalArgumentException if the entity has unsupported row-key metadata, its row key is null, empty or too long,
-     *         a column timestamp is negative, or an encoded column family or cell exceeds HBase's size limit
-     * @throws NullPointerException if a versioned column collection or map contains a null {@code HBaseColumn}
-     * @throws RuntimeException if reading an entity property or converting a row key or column value fails
-     */
-    private static AnyPut create(final Object entity, final NamingPolicy namingPolicy, final BeanInfo entityInfo, final Collection<PropInfo> selectPropInfos)
-            throws IllegalArgumentException, NullPointerException, RuntimeException {
-        final Class<?> cls = entity.getClass();
+    // Caches immutable reflection and String column metadata across homogeneous batch elements. It holds no encoded byte[]: HBase
+    // keeps the family byte[] passed to Put.addColumn by reference as the key of each Put's live (caller-reachable) familyCellMap,
+    // so a cached family array would be one mutable key shared by every Put of the batch. (The qualifier would be safe to share,
+    // since the KeyValue copies it into its own backing array, but it is encoded per Put for uniformity.)
+    private record PutEntityMeta(Class<?> cls, Map<String, Tuple3<String, String, Boolean>> classFamilyColumnNameMap, Method rowKeyGetMethod,
+            boolean annotatedByDefaultColumnFamily, Collection<PropInfo> selectPropInfos) {
+    }
+
+    private static PutEntityMeta resolvePutEntityMeta(final Class<?> cls, final Collection<String> selectPropNames, final NamingPolicy namingPolicy)
+            throws IllegalArgumentException {
+        final BeanInfo entityInfo = ParserUtil.getBeanInfo(cls);
+        final Collection<PropInfo> selectPropInfos = selectPropNames == null ? entityInfo.propInfoList : N.map(selectPropNames, propName -> {
+            final PropInfo propInfo = entityInfo.getPropInfo(propName);
+
+            if (propInfo == null) {
+                throw new IllegalArgumentException(
+                        "The specified class: " + ClassUtil.getCanonicalClassName(cls) + " doesn't have the specified property: " + propName);
+            }
+
+            return propInfo;
+        });
 
         HBaseExecutor.checkEntityClass(cls);
 
         final Map<String, Tuple3<String, String, Boolean>> classFamilyColumnNameMap = HBaseExecutor.getClassFamilyColumnNameMap(cls, namingPolicy);
         final Method rowKeySetMethod = HBaseExecutor.getRowKeySetMethod(cls);
-        final Method rowKeyGetMethod = rowKeySetMethod == null ? null : Beans.getPropGetter(cls, Beans.getPropNameByMethod(rowKeySetMethod));
 
         if (rowKeySetMethod == null) {
             throw new IllegalArgumentException(
                     "Row key property is required to create AnyPut instance. But no row key property found in class: " + ClassUtil.getCanonicalClassName(cls));
         }
 
-        final Object rowKeyValue = Beans.<Object> getPropValue(entity, rowKeyGetMethod);
+        final Method rowKeyGetMethod = Beans.getPropGetter(cls, Beans.getPropNameByMethod(rowKeySetMethod));
+        final boolean annotatedByDefaultColumnFamily = HBaseExecutor.hasColumnFamilyValue(entityInfo.getAnnotation(ColumnFamily.class));
+
+        return new PutEntityMeta(cls, classFamilyColumnNameMap, rowKeyGetMethod, annotatedByDefaultColumnFamily, selectPropInfos);
+    }
+
+    /**
+     * Builds a native {@link Put} from pre-resolved entity metadata and the selected readable properties.
+     *
+     * @param entity the entity to convert
+     * @param namingPolicy the policy used to map property names
+     * @param meta the resolved entity metadata
+     * @return the populated native {@link Put}
+     * @throws IllegalArgumentException if the entity's row key is null, empty or too long,
+     *         a column timestamp is negative, or an encoded column family or cell exceeds HBase's size limit
+     * @throws NullPointerException if a versioned column collection or map contains a null {@code HBaseColumn}
+     * @throws RuntimeException if reading an entity property or converting a row key or column value fails
+     */
+    // WHY every cell value is converted with its property's declared type (toValueBytes(Object, Type)), taken from the same
+    // PropInfo/BeanInfo and the same type-argument path as HBaseExecutor.toEntity reads the cell back with: the reader decodes
+    // legacy text only for a property typed as a value wrapper of byte[], so exactly those cells are written escaped (see
+    // HBaseExecutor.escapeLegacyByteArrayText) and every other cell raw. A versioned property of a generic nested bean whose
+    // value type is such a wrapper is also read for the ONE text cell earlier versions wrote for the whole property, so a
+    // version whose array is itself exactly that text is escaped too (see HBaseExecutor.toVersionedValueBytes).
+    private static Put createPut(final Object entity, final NamingPolicy namingPolicy, final PutEntityMeta meta)
+            throws IllegalArgumentException, NullPointerException, RuntimeException {
+        final Object rowKeyValue = Beans.<Object> getPropValue(entity, meta.rowKeyGetMethod);
 
         if (rowKeyValue == null) {
             throw new IllegalArgumentException(
                     "Row key property is required to create AnyPut instance. But the row key property value is null in the entity of class: "
-                            + ClassUtil.getCanonicalClassName(cls));
+                            + ClassUtil.getCanonicalClassName(meta.cls));
         }
 
-        final AnyPut anyPut = new AnyPut(rowKeyValue);
-        final boolean annotatedByDefaultColumnFamily = HBaseExecutor.hasColumnFamilyValue(entityInfo.getAnnotation(ColumnFamily.class));
+        final Put put = new Put(toNonNullRowKeyBytes(rowKeyValue));
+        final Map<String, Tuple3<String, String, Boolean>> classFamilyColumnNameMap = meta.classFamilyColumnNameMap;
+        final Method rowKeyGetMethod = meta.rowKeyGetMethod;
+        final boolean annotatedByDefaultColumnFamily = meta.annotatedByDefaultColumnFamily;
 
         PropInfo columnPropInfo = null;
         Collection<HBaseColumn<?>> columnColl = null;
-        Map<Long, HBaseColumn<?>> columnMap = null;
+        // the keys of a versioned map are never read here: each value is written at its own version()
+        Map<?, HBaseColumn<?>> columnMap = null;
         HBaseColumn<?> column = null;
         Object propValue = null;
         Tuple3<String, String, Boolean> tp = null;
         String columnName = null;
 
-        for (final PropInfo propInfo : selectPropInfos) {
+        for (final PropInfo propInfo : meta.selectPropInfos) {
             // getMethod is null for a public-field property; such a property is never the row key (which requires a getter).
             if (propInfo.getMethod != null && propInfo.getMethod.equals(rowKeyGetMethod)) {
                 continue;
@@ -1247,23 +1265,31 @@ public final class AnyPut extends AnyMutation<AnyPut> {
 
             // An empty Optional/Nullable/Holder is skipped like null: it has no string form, and the empty cell it would
             // become reads back as a PRESENT empty string for a String element (Optional.of(""), Nullable.of(""), Holder.of("")).
-            if (propValue == null || HBaseExecutor.isEmptyValueWrapper(propValue)) {
+            // So is a present one holding an empty one (Optional.of(Optional.empty())), unless its empty cell reads back as
+            // itself (see HBaseExecutor.isSkippedValue).
+            if (propValue == null || HBaseExecutor.isSkippedValue(propValue, propInfo.jsonXmlType)) {
                 continue;
             }
 
             tp = classFamilyColumnNameMap.get(propInfo.name);
             columnName = tp._3 || annotatedByDefaultColumnFamily || HBaseExecutor.hasColumnFamilyValue(propInfo.getAnnotation(ColumnFamily.class)) ? tp._2
                     : HBaseExecutor.EMPTY_QUALIFIER; //NOSONAR
+            final byte[] familyBytes = toFamilyQualifierBytes(tp._1);
 
             if (propInfo.jsonXmlType.isBean() && !tp._3) { //NOSONAR
-                final Map<String, Tuple3<String, String, Boolean>> propEntityFamilyColumnNameMap = HBaseExecutor.getClassFamilyColumnNameMap(propInfo.clazz,
-                        namingPolicy);
+                // The nested bean class is taken from jsonXmlType.javaType(), the same source HBaseExecutor.toEntity reads the
+                // cells back with, so both sides always resolve the same family/column metadata. (In abacus-common 8.3.x it equals
+                // propInfo.clazz, which is already concrete for a @Type("ConcreteBean")-annotated interface property and for a
+                // type-variable property of a parameterized subclass; this is read-side consistency, not a behaviour change.)
                 final Class<?> propEntityClass = propInfo.jsonXmlType.javaType();
+                final Map<String, Tuple3<String, String, Boolean>> propEntityFamilyColumnNameMap = HBaseExecutor.getClassFamilyColumnNameMap(propEntityClass,
+                        namingPolicy);
                 // WHY the property's parameterized BeanInfo (the one toEntity reads the cells back with): for a generic nested bean
                 // (a Box<T> property declared as Box<HBaseColumn<String>>, or Box<List<HBaseColumn<String>>>) the class's BeanInfo
                 // types T as Object, so the HBaseColumn value(s) bound to T were written as ONE text cell ("5:v", a JSON list or
                 // map) at the latest timestamp instead of one cell per version at its own timestamp. Other type arguments write
-                // the same bytes either way (a value is written by its runtime type).
+                // the same bytes either way (a value is written by its runtime type), except a wrapper of byte[] bound to T, whose
+                // cell is escaped by this declared type (see createPut's note), as the same BeanInfo decodes it on the read side.
                 final BeanInfo propBeanInfo = HBaseExecutor.getNestedBeanInfo(propInfo, propEntityClass);
                 final Object propEntity = propValue;
                 Tuple3<String, String, Boolean> propEntityTP = null;
@@ -1276,74 +1302,147 @@ public final class AnyPut extends AnyMutation<AnyPut> {
                     propValue = columnPropInfo.getPropValue(propEntity);
 
                     // Skipped like null, as at the top level (see the comment there).
-                    if (propValue == null || HBaseExecutor.isEmptyValueWrapper(propValue)) {
+                    if (propValue == null || HBaseExecutor.isSkippedValue(propValue, columnPropInfo.jsonXmlType)) {
                         continue;
                     }
 
                     propEntityTP = propEntityFamilyColumnNameMap.get(columnPropInfo.name);
 
                     if (columnPropInfo.jsonXmlType.isMap() && columnPropInfo.jsonXmlType.parameterTypes().get(1).javaType().equals(HBaseColumn.class)) {
-                        columnMap = (Map<Long, HBaseColumn<?>>) propValue;
+                        columnMap = (Map<?, HBaseColumn<?>>) propValue;
 
-                        for (final HBaseColumn<?> e : columnMap.values()) {
-                            addVersionedColumn(anyPut, tp._1, propEntityTP._2, e);
+                        if (!columnMap.isEmpty()) {
+                            final byte[] qualifierBytes = toFamilyQualifierBytes(propEntityTP._2);
+
+                            final Type<?> valueType = columnPropInfo.jsonXmlType.parameterTypes().get(1).elementType();
+                            final Type<?> legacyTextType = HBaseExecutor.legacyVersionedTextType(propBeanInfo, propEntityClass, columnPropInfo, valueType);
+
+                            for (final HBaseColumn<?> e : columnMap.values()) {
+                                addVersionedColumnToPut(put, familyBytes, qualifierBytes, e, valueType, legacyTextType, columnPropInfo);
+                            }
                         }
                     } else if (columnPropInfo.jsonXmlType.isCollection()
                             && columnPropInfo.jsonXmlType.parameterTypes().get(0).javaType().equals(HBaseColumn.class)) {
                         columnColl = (Collection<HBaseColumn<?>>) propValue;
 
-                        for (final HBaseColumn<?> e : columnColl) {
-                            addVersionedColumn(anyPut, tp._1, propEntityTP._2, e);
+                        if (!columnColl.isEmpty()) {
+                            final byte[] qualifierBytes = toFamilyQualifierBytes(propEntityTP._2);
+
+                            final Type<?> valueType = columnPropInfo.jsonXmlType.parameterTypes().get(0).elementType();
+                            final Type<?> legacyTextType = HBaseExecutor.legacyVersionedTextType(propBeanInfo, propEntityClass, columnPropInfo, valueType);
+
+                            for (final HBaseColumn<?> e : columnColl) {
+                                addVersionedColumnToPut(put, familyBytes, qualifierBytes, e, valueType, legacyTextType, null);
+                            }
                         }
                     } else if (columnPropInfo.jsonXmlType.javaType().equals(HBaseColumn.class)) {
                         column = (HBaseColumn<?>) propValue;
-                        addVersionedColumn(anyPut, tp._1, propEntityTP._2, column);
+
+                        final Type<?> valueType = columnPropInfo.jsonXmlType.parameterTypes().get(0);
+
+                        addVersionedColumnToPut(put, familyBytes, toFamilyQualifierBytes(propEntityTP._2), column, valueType,
+                                HBaseExecutor.legacyVersionedTextType(propBeanInfo, propEntityClass, columnPropInfo, valueType), null);
                     } else {
-                        anyPut.addColumn(tp._1, propEntityTP._2, propValue);
+                        addColumnToPut(put, familyBytes, toFamilyQualifierBytes(propEntityTP._2), toValueBytes(propValue, columnPropInfo.jsonXmlType));
                     }
                 }
             } else if (propInfo.jsonXmlType.isMap() && propInfo.jsonXmlType.parameterTypes().get(1).javaType().equals(HBaseColumn.class)) {
-                columnMap = (Map<Long, HBaseColumn<?>>) propValue;
+                columnMap = (Map<?, HBaseColumn<?>>) propValue;
 
-                for (final HBaseColumn<?> e : columnMap.values()) {
-                    addVersionedColumn(anyPut, tp._1, columnName, e);
+                if (!columnMap.isEmpty()) {
+                    final byte[] qualifierBytes = toFamilyQualifierBytes(columnName);
+
+                    final Type<?> valueType = propInfo.jsonXmlType.parameterTypes().get(1).elementType();
+
+                    for (final HBaseColumn<?> e : columnMap.values()) {
+                        addVersionedColumnToPut(put, familyBytes, qualifierBytes, e, valueType, null, propInfo);
+                    }
                 }
             } else if (propInfo.jsonXmlType.isCollection() && propInfo.jsonXmlType.parameterTypes().get(0).javaType().equals(HBaseColumn.class)) {
                 columnColl = (Collection<HBaseColumn<?>>) propValue;
 
-                for (final HBaseColumn<?> e : columnColl) {
-                    addVersionedColumn(anyPut, tp._1, columnName, e);
+                if (!columnColl.isEmpty()) {
+                    final byte[] qualifierBytes = toFamilyQualifierBytes(columnName);
+
+                    final Type<?> valueType = propInfo.jsonXmlType.parameterTypes().get(0).elementType();
+
+                    for (final HBaseColumn<?> e : columnColl) {
+                        addVersionedColumnToPut(put, familyBytes, qualifierBytes, e, valueType, null, null);
+                    }
                 }
             } else if (propInfo.jsonXmlType.javaType().equals(HBaseColumn.class)) {
                 column = (HBaseColumn<?>) propValue;
-                addVersionedColumn(anyPut, tp._1, columnName, column);
+                addVersionedColumnToPut(put, familyBytes, toFamilyQualifierBytes(columnName), column, propInfo.jsonXmlType.parameterTypes().get(0), null, null);
             } else {
-                anyPut.addColumn(tp._1, columnName, propValue);
+                addColumnToPut(put, familyBytes, toFamilyQualifierBytes(columnName), toValueBytes(propValue, propInfo.jsonXmlType));
             }
         }
 
-        return anyPut;
+        return put;
     }
 
     /**
-     * Queues one versioned cell for {@code column}, unless its value is an empty value wrapper.
+     * Queues one versioned cell for {@code column}, unless its value is an empty value wrapper or a present one holding an
+     * empty one whose empty cell would not read back as it (see {@code HBaseExecutor.isSkippedValue}).
      *
-     * @param anyPut the put to add the cell to
-     * @param family the column family
-     * @param qualifier the column qualifier
+     * @param put the put to add the cell to
+     * @param familyBytes the encoded column family bytes
+     * @param qualifierBytes the encoded column qualifier bytes
      * @param column the versioned value
+     * @param valueType the declared value type of the versioned property, as the read side resolves it for the same cell
+     * @param legacyTextType the type whose legacy one-cell text the read side looks for in the cell (a versioned property of
+     *        a generic nested bean whose value type wraps {@code byte[]}: see {@code HBaseExecutor.legacyVersionedTextType}),
+     *        or {@code null} if it looks for none (every top-level versioned property)
+     * @param mapPropInfo the versioned {@code Map} property {@code column} belongs to, whose declared key type must be able to
+     *        hold the version when the cell is read back (see {@code HBaseExecutor.checkVersionKeyOnWrite}), or {@code null} for
+     *        a single or {@code Collection} versioned property
      * @throws NullPointerException if {@code column} is {@code null}
-     * @throws IllegalArgumentException if a cell is queued and {@code column}'s version is negative
+     * @throws IllegalArgumentException if a cell is queued and {@code column}'s version is negative, or cannot be held by the key
+     *         type of {@code mapPropInfo}
      */
-    private static void addVersionedColumn(final AnyPut anyPut, final String family, final String qualifier, final HBaseColumn<?> column)
-            throws NullPointerException, IllegalArgumentException {
+    private static void addVersionedColumnToPut(final Put put, final byte[] familyBytes, final byte[] qualifierBytes, final HBaseColumn<?> column,
+            final Type<?> valueType, final Type<?> legacyTextType, final PropInfo mapPropInfo) throws NullPointerException, IllegalArgumentException {
         final Object value = column.value();
 
         // Same rule as for a property holding the wrapper directly: an empty cell would read back as a present "" for a
-        // String element, so this version writes no cell (the element type is not known from the value, so every empty
-        // wrapper is skipped, as at the property level). A null value is still written as an empty cell, as before.
-        if (!HBaseExecutor.isEmptyValueWrapper(value)) {
-            anyPut.addColumn(family, qualifier, column.version(), value);
+        // String element, so this version writes no cell (every empty wrapper is skipped, as at the property level, and so is
+        // a present one holding an empty one unless its empty cell reads back as itself). A null value is still written as an
+        // empty cell, as before.
+        if (!HBaseExecutor.isSkippedValue(value, valueType)) {
+            if (mapPropInfo != null) {
+                HBaseExecutor.checkVersionKeyOnWrite(column.version(), mapPropInfo);
+            }
+
+            addColumnToPut(put, familyBytes, qualifierBytes, column.version(), HBaseExecutor.toVersionedValueBytes(value, valueType, legacyTextType));
+        }
+    }
+
+    // WHY the cleanup in these two helpers and in addColumn(byte[], ByteBuffer, long, ByteBuffer): a failed Put.addColumn leaves an
+    // empty family entry behind; see AnyMutation.cleanupAddedEmptyFamily for the consequences and why the family count is compared.
+    // The cleanup matters only for the addColumn calls on a live AnyPut: createPut (entity conversion) also goes through these
+    // helpers, but its Put is local and discarded when a cell fails, so there the cleanup is never observable. It is kept on that
+    // path too (one size() read per cell) rather than adding a second, cleanup-free pair of helpers.
+    private static void addColumnToPut(final Put put, final byte[] family, final byte[] qualifier, final byte[] value) {
+        final NavigableMap<byte[], List<Cell>> familyCellMap = put.getFamilyCellMap();
+        final int familyCount = familyCellMap.size();
+
+        try {
+            put.addColumn(family, qualifier, value);
+        } catch (final RuntimeException e) {
+            cleanupAddedEmptyFamily(familyCellMap, familyCount, family);
+            throw e;
+        }
+    }
+
+    private static void addColumnToPut(final Put put, final byte[] family, final byte[] qualifier, final long ts, final byte[] value) {
+        final NavigableMap<byte[], List<Cell>> familyCellMap = put.getFamilyCellMap();
+        final int familyCount = familyCellMap.size();
+
+        try {
+            put.addColumn(family, qualifier, ts, value);
+        } catch (final RuntimeException e) {
+            cleanupAddedEmptyFamily(familyCellMap, familyCount, family);
+            throw e;
         }
     }
 
@@ -1369,7 +1468,62 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @see #of(Put)
      */
     public Put val() {
-        return put;
+        return put();
+    }
+
+    // Covariant overrides for fluent setters inherited from package-private AnyOperationWithAttributes / AnyMutation.
+    // Chaining already worked without them (javac synthesises public bridge methods on this public subclass); declaring
+    // them gives these setters public, non-erased return types of this class for Javadoc, IDEs and reflection, without
+    // relying on compiler-synthesised bridges. Binary compatible: bridges with the old erased descriptors are still emitted.
+
+    @Override
+    public AnyPut setAttribute(final String name, final Object value) throws RuntimeException {
+        return super.setAttribute(name, value);
+    }
+
+    @Override
+    public AnyPut setId(final String id) throws IllegalArgumentException {
+        return super.setId(id);
+    }
+
+    @Override
+    public AnyPut setPriority(final int priority) {
+        return super.setPriority(priority);
+    }
+
+    @Override
+    public AnyPut setDurability(final Durability durability) throws IllegalArgumentException {
+        return super.setDurability(durability);
+    }
+
+    @Override
+    public AnyPut setTimestamp(final long timestamp) throws IllegalArgumentException {
+        return super.setTimestamp(timestamp);
+    }
+
+    @Override
+    public AnyPut setClusterIds(final List<UUID> clusterIds) throws IllegalArgumentException, NullPointerException {
+        return super.setClusterIds(clusterIds);
+    }
+
+    @Override
+    public AnyPut setCellVisibility(final CellVisibility expression) throws IllegalArgumentException, NullPointerException {
+        return super.setCellVisibility(expression);
+    }
+
+    @Override
+    public AnyPut setACL(final String user, final Permission perms) throws IllegalArgumentException {
+        return super.setACL(user, perms);
+    }
+
+    @Override
+    public AnyPut setACL(final Map<String, Permission> perms) throws IllegalArgumentException, NullPointerException {
+        return super.setACL(perms);
+    }
+
+    @Override
+    public AnyPut setTTL(final long ttl) throws UnsupportedOperationException {
+        return super.setTTL(ttl);
     }
 
     /**
@@ -1410,7 +1564,10 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @param qualifier the column qualifier name; may be {@code null} to denote an empty qualifier
      * @param value the value to store; automatically converted to bytes ({@code null} is permitted
      *              and stored as an empty value; a value with no string form, such as an empty
-     *              {@code Optional}, is stored like {@code null})
+     *              {@code Optional}, is stored like {@code null}). A {@code byte[]} held by a value wrapper
+     *              ({@code Optional.of(bytes)}) is stored as the cell of a wrapper-of-{@code byte[]} entity property: its raw
+     *              bytes, or the text form of those bytes ({@code "[]"}, {@code "[91, 93]"}) if the array is empty or is itself
+     *              such text (see {@link HBaseExecutor}, "Byte-array conversion"); pass the bare {@code byte[]} for raw bytes
      * @return this {@code AnyPut} instance, to allow fluent method chaining
      * @throws IllegalArgumentException if this put's default timestamp is negative (possible only when it wraps or copies a native
      *         {@code Put} built with {@code Put(byte[], long, NavigableMap)}, which does not validate it), or the encoded column family
@@ -1421,11 +1578,7 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @see #addColumn(byte[], byte[], byte[])
      */
     public AnyPut addColumn(final String family, final String qualifier, final Object value) throws IllegalArgumentException, RuntimeException {
-        final byte[] familyBytes = toFamilyQualifierBytes(family);
-        final byte[] qualifierBytes = toFamilyQualifierBytes(qualifier);
-        final byte[] valueBytes = toValueBytes(value);
-
-        return addCell(familyBytes, () -> put.addColumn(familyBytes, qualifierBytes, valueBytes));
+        return addColumn(toFamilyQualifierBytes(family), toFamilyQualifierBytes(qualifier), toValueBytes(value));
     }
 
     /**
@@ -1461,7 +1614,8 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @param ts the timestamp for this cell (milliseconds since epoch); must be non-negative
      * @param value the value to store; automatically converted to bytes ({@code null} is permitted and
      *              stored as an empty value; a value with no string form, such as an empty {@code Optional},
-     *              is stored like {@code null})
+     *              is stored like {@code null}). A {@code byte[]} held by a value wrapper is stored as described at
+     *              {@link #addColumn(String, String, Object)}
      * @return this {@code AnyPut} instance, to allow fluent method chaining
      * @throws IllegalArgumentException if {@code ts} is negative, or the encoded column family exceeds 127 bytes or the cell exceeds HBase's
      *         maximum size; a family entry this call added is removed again first, so the failed call leaves no empty family behind
@@ -1470,11 +1624,7 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @see #of(Object, long)
      */
     public AnyPut addColumn(final String family, final String qualifier, final long ts, final Object value) throws IllegalArgumentException, RuntimeException {
-        final byte[] familyBytes = toFamilyQualifierBytes(family);
-        final byte[] qualifierBytes = toFamilyQualifierBytes(qualifier);
-        final byte[] valueBytes = toValueBytes(value);
-
-        return addCell(familyBytes, () -> put.addColumn(familyBytes, qualifierBytes, ts, valueBytes));
+        return addColumn(toFamilyQualifierBytes(family), toFamilyQualifierBytes(qualifier), ts, toValueBytes(value));
     }
 
     /**
@@ -1523,7 +1673,9 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @see #addColumn(byte[], byte[], long, byte[])
      */
     public AnyPut addColumn(final byte[] family, final byte[] qualifier, final byte[] value) throws IllegalArgumentException {
-        return addCell(family, () -> put.addColumn(family, qualifier, value));
+        addColumnToPut(put(), family, qualifier, value);
+
+        return this;
     }
 
     /**
@@ -1564,7 +1716,9 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @see #addColumn(String, String, long, Object)
      */
     public AnyPut addColumn(final byte[] family, final byte[] qualifier, final long ts, final byte[] value) throws IllegalArgumentException {
-        return addCell(family, () -> put.addColumn(family, qualifier, ts, value));
+        addColumnToPut(put(), family, qualifier, ts, value);
+
+        return this;
     }
 
     /**
@@ -1609,31 +1763,14 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @see ByteBuffer
      */
     public AnyPut addColumn(final byte[] family, final ByteBuffer qualifier, final long ts, final ByteBuffer value) throws IllegalArgumentException {
-        return addCell(family, () -> put.addColumn(family, qualifier, ts, value));
-    }
-
-    // WHY: Put.addColumn registers the family's cell list BEFORE it builds the cell, so a call that failed there (a family over
-    // 127 bytes) left an empty family entry behind: the put then reported isEmpty() == false and numFamilies() == 1 without a
-    // cell, and HBase's client check that rejects an empty put ("No columns to put") let it through. A family entry the failed
-    // call added is removed again, as AnyDelete does for its markers; an entry that existed before the call is never touched.
-    // The family count, not a key lookup, tells whether the call added the entry (the call adds no other family): it costs
-    // nothing on this per-cell path and never throws, so a lookup that a family map not ordered by Bytes.BYTES_COMPARATOR
-    // cannot do (ClassCastException, NullPointerException) does not pre-empt HBase's own argument checks.
-    private AnyPut addCell(final byte[] family, final Runnable adder) {
+        final Put put = put();
         final NavigableMap<byte[], List<Cell>> familyCellMap = put.getFamilyCellMap();
         final int familyCount = familyCellMap.size();
 
         try {
-            adder.run();
+            put.addColumn(family, qualifier, ts, value);
         } catch (final RuntimeException e) {
-            if (familyCellMap.size() != familyCount) {
-                final List<Cell> cells = familyCellMap.get(family);
-
-                if (cells != null && cells.isEmpty()) {
-                    familyCellMap.remove(family);
-                }
-            }
-
+            cleanupAddedEmptyFamily(familyCellMap, familyCount, family);
             throw e;
         }
 
@@ -1674,18 +1811,18 @@ public final class AnyPut extends AnyMutation<AnyPut> {
     public AnyPut add(final Cell cell) throws IllegalArgumentException, IOException {
         N.checkArgNotNull(cell, cs.cell);
 
-        put.add(cell);
+        put().add(cell);
 
         return this;
     }
 
     /**
      * Sets a custom attribute on this put using a raw byte-array value. This overload bypasses
-     * {@link HBaseExecutor#toValueBytes(Object)} and stores the supplied array directly on the
+     * {@link HBaseExecutor#toRawBytes(Object)} and stores the supplied array directly on the
      * wrapped HBase {@link Put}; a {@code null} value clears the attribute.
      *
      * <p>For a {@code byte[]} argument, this is observationally equivalent to
-     * {@link AnyOperationWithAttributes#setAttribute(String, Object)} (since {@code toValueBytes}
+     * {@link #setAttribute(String, Object)} (since {@code toRawBytes}
      * returns {@code byte[]} arguments as-is), but its presence avoids the {@code Object}-overload
      * dispatch path and makes the byte-array intent explicit at the call site. It also keeps the
      * {@code setAttribute} surface uniform with {@link AnyAppend#setAttribute(String, byte[])} and
@@ -1704,10 +1841,10 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @param value the attribute value as a raw byte array; may be {@code null} to clear it
      * @return this AnyPut instance, to allow fluent method chaining
      * @see #getAttribute(String)
-     * @see AnyOperationWithAttributes#setAttribute(String, Object)
+     * @see #setAttribute(String, Object)
      */
     public AnyPut setAttribute(final String name, final byte[] value) {
-        put.setAttribute(name, value);
+        put().setAttribute(name, value);
 
         return this;
     }
@@ -1734,7 +1871,7 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      */
     @Override
     public int hashCode() {
-        return put.hashCode();
+        return put().hashCode();
     }
 
     /**
@@ -1774,7 +1911,7 @@ public final class AnyPut extends AnyMutation<AnyPut> {
         }
 
         if (obj instanceof final AnyPut other) {
-            return put.equals(other.put);
+            return put().equals(other.put());
         }
 
         return false;
@@ -1795,12 +1932,13 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * }</pre>
      *
      * @return a string representation of the put operation
-     * @throws NullPointerException if a wrapped mutation has a null cell list or a null cell that falls within the column-description limit
+     * @throws NullPointerException if the wrapped put has a null family cell map, a null cell list or a null cell that falls within
+     *         the column-description limit
      * @throws IllegalArgumentException if the stored TTL attribute is shorter than eight bytes
      */
     @Override
     public String toString() throws NullPointerException, IllegalArgumentException {
-        return put.toString();
+        return put().toString();
     }
 
     /**
@@ -1849,19 +1987,7 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @see Put
      */
     public static List<Put> toPut(final Collection<?> entities) throws IllegalArgumentException, NullPointerException, RuntimeException {
-        N.checkArgNotNull(entities, cs.entities);
-
-        for (final Object entity : entities) {
-            N.checkArgNotNull(entity, cs.entity);
-        }
-
-        final List<Put> puts = new ArrayList<>(entities.size());
-
-        for (final Object entity : entities) {
-            puts.add(entity instanceof AnyPut anyPut ? anyPut.val() : entity instanceof Put put ? put : AnyPut.create(entity).val());
-        }
-
-        return puts;
+        return toPut(entities, NamingPolicy.CAMEL_CASE);
     }
 
     /**
@@ -1894,7 +2020,7 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @throws IllegalArgumentException if {@code entities} or one of its elements or {@code namingPolicy} is {@code null}, an element is an
      *         HBase operation ({@code Operation}/{@code Row}) or {@code Any*} wrapper other than a {@code Put} or {@code AnyPut}, an entity to
      *         convert is not a bean or has missing, multiple or unsupported row-key properties, its row-key value is null, empty or exceeds
-     *         32,767 bytes, a column version is negative, or an encoded column family exceeds 127 bytes
+     *         32,767 bytes, a column version is negative or does not fit its versioned map's key type, or an encoded column family exceeds 127 bytes
      * @throws NullPointerException if a versioned column collection or map contains a null {@code HBaseColumn}
      * @throws RuntimeException if reading an entity property or converting a row key or column value to bytes fails
      * @see #toPut(Collection)
@@ -1911,9 +2037,27 @@ public final class AnyPut extends AnyMutation<AnyPut> {
         N.checkArgNotNull(namingPolicy, cs.namingPolicy);
 
         final List<Put> puts = new ArrayList<>(entities.size());
+        Class<?> cachedClass = null;
+        PutEntityMeta cachedMeta = null;
 
         for (final Object entity : entities) {
-            puts.add(entity instanceof AnyPut anyPut ? anyPut.val() : entity instanceof Put put ? put : AnyPut.create(entity, namingPolicy).val());
+            if (entity instanceof AnyPut anyPut) {
+                puts.add(anyPut.val());
+            } else if (entity instanceof Put put) {
+                puts.add(put);
+            } else {
+                checkNotOperation(entity);
+                checkNotMap(entity);
+
+                final Class<?> cls = entity.getClass();
+
+                if (cls != cachedClass) {
+                    cachedMeta = resolvePutEntityMeta(cls, null, namingPolicy);
+                    cachedClass = cls;
+                }
+
+                puts.add(createPut(entity, namingPolicy, cachedMeta));
+            }
         }
 
         return puts;

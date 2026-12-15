@@ -147,7 +147,14 @@ final class ResultSets {
                     currentRows = N.iterate(currentResultSet.currentPage());
                 }
 
-                return currentRows != null && currentRows.hasNext();
+                if (currentRows != null && currentRows.hasNext()) {
+                    return true;
+                }
+
+                // WHY: drop the exhausted iterator wrapper once every page is consumed. The last page itself stays reachable
+                // through currentResultSet (needed for getColumnDefinitions/wasApplied/remaining), so this only frees the wrapper.
+                currentRows = null;
+                return false;
             }
 
             /**

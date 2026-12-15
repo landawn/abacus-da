@@ -28,7 +28,7 @@ public class BigQueryGenericMappingTest extends BigQueryExecutorTestSupport {
 
     // A generic element bean of a REPEATED STRUCT (List<GenericValue<Long>>) gets its type argument: the JSON codec
     // resolved it before; mapping the element through toEntity by raw class left the value as the cell text "9", so the
-    // element is mapped with its type arguments (fixBQ2). Matches HEAD.
+    // element is mapped with its type arguments. Matches the earlier code.
     @Test
     public void testRepeatedStructGenericElementBeanResolvesTypeArgument() {
         final FieldList sub = FieldList.of(Field.of("value", StandardSQLTypeName.INT64));
@@ -47,7 +47,7 @@ public class BigQueryGenericMappingTest extends BigQueryExecutorTestSupport {
 
     // FixBq2LongBox elements of REPEATED STRUCT columns (List, array, Set), as the client decodes them (schema-less records
     // in a schema-less REPEATED value) and as a plain List of records: toEntity, the registered converter, list rows and the
-    // bean-class Dataset. RED before the fix (value "5"); HEAD: the plain-List shape matched (JSON codec), the client shape threw.
+    // bean-class Dataset. RED before the fix (value "5"); earlier versions: the plain-List shape matched (JSON codec), the client shape threw.
     @Test
     public void testLongBoxRepeatedStructElementsConvertTypeVariableProperty_fixBQ2() throws Exception {
         final FieldList sub = fixBq2ValueFields(StandardSQLTypeName.INT64);
@@ -87,7 +87,7 @@ public class BigQueryGenericMappingTest extends BigQueryExecutorTestSupport {
 
     // FixBq2LongBox as a row type (toEntity with and without a schema argument, the registered converter, list and stream
     // rows, queryForSingleValue of a STRUCT column), as a STRUCT property, and as a property of a REPEATED STRUCT element
-    // bean (client shape), plus the bean-class Dataset. RED before the fix and on HEAD (value "5").
+    // bean (client shape), plus the bean-class Dataset. RED before the fix (value "5").
     @Test
     public void testLongBoxRowsAndStructPropertiesConvertTypeVariableProperty_fixBQ2() throws Exception {
         final FieldList sub = fixBq2ValueFields(StandardSQLTypeName.INT64);
@@ -124,7 +124,7 @@ public class BigQueryGenericMappingTest extends BigQueryExecutorTestSupport {
 
     // A FixBq2Box<Long> / FixBq2Box<Instant> STRUCT property - at top level, in a STRUCT bean and in the (non-generic) element
     // bean of a REPEATED STRUCT column (client shape) - is mapped with its type arguments: INT64 converted, TIMESTAMP decoded.
-    // RED before the fix (raw-class mapping kept the cell text) and on HEAD.
+    // RED before the fix (raw-class mapping kept the cell text) and in earlier versions.
     @Test
     public void testParameterizedBeanStructPropertiesMappedWithTypeArguments_fixBQ2() throws Exception {
         final java.time.Instant seenAt = java.time.Instant.ofEpochSecond(1_718_900_000L, 123_456_000L);
@@ -162,7 +162,7 @@ public class BigQueryGenericMappingTest extends BigQueryExecutorTestSupport {
     // Generic element beans of REPEATED STRUCT columns (client shape) are mapped with their type arguments, so a
     // FixBq2Box<Instant> TIMESTAMP value and a FixBq2Box<byte[]> BYTES value are decoded and a FixBq2Box<FixBqLoc> value is
     // mapped to the bean - all three failed through the JSON codec before - and FixBq2Box<Long> keeps its Long. RED before the
-    // fix and on HEAD.
+    // fix and in earlier versions.
     @Test
     public void testGenericElementBeansDecodedWithTypeArguments_fixBQ2() throws Exception {
         final java.time.Instant seenAt = java.time.Instant.ofEpochSecond(1_718_900_000L, 123_456_000L);
@@ -198,7 +198,7 @@ public class BigQueryGenericMappingTest extends BigQueryExecutorTestSupport {
     }
 
     // A generic bean whose properties use its type variable in a container (List<T>, Map<String, T>) or alone (T), and a
-    // nested generic bean (FixBq2Box<FixBq2Box<Long>>), as STRUCT properties (RED before the fix and on HEAD: raw Strings /
+    // nested generic bean (FixBq2Box<FixBq2Box<Long>>), as STRUCT properties (RED before the fix and in earlier versions: raw Strings /
     // a String instead of the inner box) and as REPEATED STRUCT elements (client shape; typed through the JSON codec before,
     // now through the type arguments).
     @Test
@@ -244,7 +244,7 @@ public class BigQueryGenericMappingTest extends BigQueryExecutorTestSupport {
 
     // Pin: a raw FixBq2Box, FixBq2Box<?>, FixBq2Box<Object> or FixBq2Box<String> - as a STRUCT property, a REPEATED STRUCT
     // element or a row - binds T to Object (or String), so the value keeps the cell text as before. GREEN before the fix and
-    // on HEAD.
+    // in earlier versions.
     @Test
     @SuppressWarnings("rawtypes")
     public void testRawAndObjectBoundGenericBeansKeepCellText_fixBQ2() throws Exception {
@@ -269,7 +269,7 @@ public class BigQueryGenericMappingTest extends BigQueryExecutorTestSupport {
     // Pin: ordinary typed properties read as before - converted (now up front instead of after a failed assignment, also past
     // the 100 failures after which PropInfo.setPropValue converts first), NULL cells giving null or the primitive default, an
     // Object property keeping the cell text, and a REPEATED column into a String property (plain or isJsonRawValue) giving
-    // the same JSON text. GREEN before the fix and on HEAD.
+    // the same JSON text. GREEN before the fix and in earlier versions.
     @Test
     public void testOrdinaryTypedPropertiesUnchanged_fixBQ2() {
         final FieldList fields = FieldList.of(Field.of("id", StandardSQLTypeName.INT64), Field.of("count", StandardSQLTypeName.INT64),
@@ -313,7 +313,7 @@ public class BigQueryGenericMappingTest extends BigQueryExecutorTestSupport {
 
     // ---- 2026-10-04 main (type variables bound to text types) ----
 
-    // The up-front conversion of fixBQ2 skipped every text-typed property (to keep setPropValue's isJsonRawValue handling),
+    // The up-front conversion of the 2026-10-04 fix skipped every text-typed property (to keep setPropValue's isJsonRawValue handling),
     // but a type variable bound to a text type has an erased Object field that takes any value as is: a
     // List<FixBq2Box<StringBuilder>> element held the cell String and a List<FixBq2Box<String>> element whose value came
     // from a REPEATED STRING sub-field held the List - both threw ClassCastException on read (the JSON codec used before

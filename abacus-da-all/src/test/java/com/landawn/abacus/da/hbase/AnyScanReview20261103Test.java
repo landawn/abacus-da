@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -20,6 +21,7 @@ import java.util.NavigableSet;
 import java.util.concurrent.ExecutorService;
 
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.hbase.DoNotRetryIOException;
 import org.apache.hadoop.hbase.HBaseConfiguration;
 import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.ClientAsyncPrefetchScanner;
@@ -30,6 +32,7 @@ import org.apache.hadoop.hbase.client.ConnectionImplementation;
 import org.apache.hadoop.hbase.client.ConnectionRegistry;
 import org.apache.hadoop.hbase.client.ResultScanner;
 import org.apache.hadoop.hbase.client.ReversedClientScanner;
+import org.apache.hadoop.hbase.client.RpcRetryingCaller;
 import org.apache.hadoop.hbase.client.RpcRetryingCallerFactory;
 import org.apache.hadoop.hbase.client.Table;
 import org.apache.hadoop.hbase.util.Bytes;
@@ -57,7 +60,17 @@ class AnyScanReview20261103Test extends TestBase {
         when(conn.getConfiguration()).thenReturn(conf);
         when(conn.getConnectionConfiguration()).thenReturn(connConf);
         when(conn.getConnectionRegistry()).thenReturn(registry);
-        when(conn.getNewRpcRetryingCallerFactory(any())).thenReturn(mock(RpcRetryingCallerFactory.class));
+        // WHY a caller that fails at once: an async-prefetch scanner (ClientAsyncPrefetchScanner) starts its own daemon prefetch
+        // thread, which loads the first batch through rpcCallerFactory.newCaller(). A bare factory mock returns a null caller, so
+        // that thread failed with a NullPointerException at a moment racing this test's assertions and close(), making the
+        // async-prefetch test flaky. A DoNotRetryIOException is not retried, so the thread ends deterministically, still
+        // without any RPC.
+        final RpcRetryingCallerFactory callerFactory = mock(RpcRetryingCallerFactory.class);
+        @SuppressWarnings("unchecked")
+        final RpcRetryingCaller<Object> caller = mock(RpcRetryingCaller.class);
+        when(caller.callWithoutRetries(any(), anyInt())).thenThrow(new DoNotRetryIOException("offline test table"));
+        when(callerFactory.newCaller()).thenReturn(caller);
+        when(conn.getNewRpcRetryingCallerFactory(any())).thenReturn(callerFactory);
         when(conn.getTableBuilder(any(), any())).thenCallRealMethod();
 
         final Field connConfField = ConnectionImplementation.class.getDeclaredField("connectionConfig");

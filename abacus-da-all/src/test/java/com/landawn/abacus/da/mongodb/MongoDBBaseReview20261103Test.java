@@ -518,7 +518,7 @@ class MongoDBBaseReview20261103Test {
         final MongoIterable<?> iterable = mock(MongoIterable.class);
         MongoIterableStubs.stubRows(iterable, List.of(numericKey));
 
-        // BasicDBObject.putAll stores each key as its String form, as HEAD copied the row. Before the fix (a put per field, to name a
+        // BasicDBObject.putAll stores each key as its String form, as the earlier code copied the row. Before the fix (a put per field, to name a
         // rejected null), the Integer key was stored as it is in the BasicDBObject.
         final List<com.mongodb.BasicDBObject> rows = MongoDBBase.toList(iterable, com.mongodb.BasicDBObject.class);
         final Object key = rows.get(0).keySet().iterator().next();

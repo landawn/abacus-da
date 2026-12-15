@@ -161,7 +161,7 @@ public class MongoDBBaseDottedPathReview20261102Test {
 
     @Test
     public void testDottedKeys_BuilderTarget_WriteIntoOneNestedBean() {
-        // Before this fix (and on HEAD): ClassCastException "Cannot cast BuiltHolder$Builder to BuiltHolder", from the bean's
+        // Before this fix (and in earlier versions): ClassCastException "Cannot cast BuiltHolder$Builder to BuiltHolder", from the bean's
         // getter invoked on the builder.
         final BuiltHolder holder = MongoDB.toEntity(new Document("name", "n").append("address.city", "Paris").append("address.zip", 75001L), BuiltHolder.class);
 
@@ -254,7 +254,7 @@ public class MongoDBBaseDottedPathReview20261102Test {
         final CopyingPerson person = MongoDB.toEntity(doc, CopyingPerson.class);
 
         assertEquals(oid.toHexString(), person.getId());
-        // HEAD: the path setter wrote "Paris" into the Address it created, not into the copy the setter stored.
+        // Before the fix: the path setter wrote "Paris" into the Address it created, not into the copy the setter stored.
         assertEquals("Paris", person.getAddress().getCity());
         assertEquals(75001L, person.getAddress().getZip());
     }
@@ -333,7 +333,7 @@ public class MongoDBBaseDottedPathReview20261102Test {
     }
 
     // A copying GETTER (plain setter): the bean created for a missing intermediate is the stored one and must receive the
-    // value. HEAD kept it (the dependency wrote into the bean it created); continuing with the getter's copy lost it.
+    // value. The earlier code kept it (the dependency wrote into the bean it created); continuing with the getter's copy lost it.
 
     @Test
     public void testDottedKey_CopyingGetter_KeepsValueOfCreatedBean() {
@@ -398,7 +398,7 @@ public class MongoDBBaseDottedPathReview20261102Test {
         }
     }
 
-    // Guard (passes on HEAD): a path through a collection is left whole to the dependency's path setter, which creates the book
+    // Guard (passes on the earlier code): a path through a collection is left whole to the dependency's path setter, which creates the book
     // and a list holding one Address that takes the value. Creating the book here first and leaving only the collection to the
     // path setter made it walk again through the copying getter, so the list went into a detached copy and the value was lost.
     @Test
@@ -424,7 +424,7 @@ public class MongoDBBaseDottedPathReview20261102Test {
 
     @Test
     public void testDottedKeys_CopyingAccessors_KeepEveryValue() {
-        // Neither accessor exposes the stored instance. HEAD (and the previous fix) wrote into a detached instance and kept an
+        // Neither accessor exposes the stored instance. The earlier code (and the previous fix) wrote into a detached instance and kept an
         // empty intermediate; the written instance is now set again, and the setter stores a copy holding the value.
         final CopyingAccessorsPerson person = MongoDB.toEntity(new Document("address.city", "Paris"), CopyingAccessorsPerson.class);
 
@@ -438,7 +438,7 @@ public class MongoDBBaseDottedPathReview20261102Test {
 
     @Test
     public void testDottedKeys_CopyingGetter_KeepsLaterKeys() {
-        // HEAD (and the previous fix) wrote the second key into the getter's detached copy and lost it.
+        // The earlier code (and the previous fix) wrote the second key into the getter's detached copy and lost it.
         final CopyingGetterPerson person = MongoDB.toEntity(new Document("address.city", "Paris").append("address.zip", 75001L), CopyingGetterPerson.class);
 
         assertEquals("Paris", person.getAddress().getCity());

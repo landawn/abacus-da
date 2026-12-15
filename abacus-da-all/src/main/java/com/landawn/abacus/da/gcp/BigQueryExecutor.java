@@ -22,6 +22,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.ListIterator;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -63,6 +64,7 @@ import com.landawn.abacus.util.Beans;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.ExceptionUtil;
+import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.ImmutableList;
 import com.landawn.abacus.util.ImmutableSet;
 import com.landawn.abacus.util.IntFunctions;
@@ -133,11 +135,12 @@ import com.landawn.abacus.util.stream.Stream;
  * <p>The examples in this documentation write unqualified table names (such as {@code customers}) for brevity.</p>
  *
  * <h2>Parameter Binding</h2>
- * <p>Custom SQL methods use positional ({@code ?}) parameters; values are converted to
- * {@link QueryParameterValue} by {@link #buildQueryParameterValue(Object...)} (e.g. {@code String},
+ * <p>Custom SQL methods use positional ({@code ?}) parameters; each value is converted to a
+ * {@link QueryParameterValue} (a {@code QueryParameterValue} itself is bound as is, and an untyped {@code null} is rejected with
+ * {@link IllegalArgumentException}, since BigQuery must know the SQL type of a {@code NULL} parameter) by these rules (e.g. {@code String},
  * {@code Boolean}, integer/floating-point primitives and their boxed equivalents,
  * {@link BigDecimal}, {@code java.util.Date}/{@code java.sql.*}, {@code com.google.cloud.Date},
- * {@code com.google.cloud.Timestamp}, {@code java.util.Calendar} (as a {@code TIMESTAMP}), {@code byte[]}, and
+ * {@code com.google.cloud.Timestamp}, {@link Range}, {@code java.util.Calendar} (as a {@code TIMESTAMP}), {@code byte[]}, and
  * {@link java.nio.ByteBuffer} (its remaining bytes) are mapped to their native BigQuery types; arrays, collections, maps,
  * and beans are serialised to a {@code JSON} parameter, which BigQuery does not coerce to an {@code ARRAY} or {@code STRUCT}
  * (bind {@code QueryParameterValue.array(...)}/{@code struct(...)} for such a column); any other scalar &mdash;
@@ -164,9 +167,18 @@ import com.landawn.abacus.util.stream.Stream;
  * {@code TIME} cells ({@code HH:MM:SS[.ffffff]}) are decoded for {@code java.sql.Time} targets, retaining milliseconds, and
  * {@code DATE} cells ({@code YYYY-MM-DD}) for {@code com.google.cloud.Date} targets, the type a {@code DATE} parameter binds from.
  * A {@code RANGE} cell is the exception to the text rule: the client returns it as a {@link Range}, which a {@code Range} or
- * {@code Object} target and the {@code Map}, {@code Collection} and {@code Object[]} rows receive as is, and which a {@code String}
+ * {@code Object} target (also as the content of a value wrapper with an {@code Object} element, such as
+ * {@code Optional<Object>}, {@code Nullable<Object>}, {@code Holder<Object>} or a raw {@code Optional} row class) and the
+ * {@code Map}, {@code Collection} and {@code Object[]} rows receive as is, and which a {@code String}
  * or other {@code CharSequence} target receives as its {@code RANGE} literal, e.g. {@code [2020-01-01, 2020-12-31)}
- * ({@code UNBOUNDED} for an open bound).
+ * ({@code UNBOUNDED} for an open bound). This holds for a {@code RANGE} column and for a {@code RANGE} field of a (non-{@code REPEATED}) {@code STRUCT}
+ * column: the elements of a
+ * {@code REPEATED RANGE} column, and a {@code RANGE} field of a {@code STRUCT} element of a {@code REPEATED} column, arrive from
+ * the client as their literal text (e.g. {@code [2021-01-01, NULL)}, with {@code NULL} for an open bound), which the
+ * {@code Map}, {@code Collection} and {@code Object[]} rows keep as that {@code String}; a {@code Range} or {@code CharSequence}
+ * element type of a bean property or of a single-value read (e.g. {@code List<Range>}, or
+ * {@code queryForSingleValue(Range[].class, ...)}), and a {@code Range} or {@code CharSequence} property of a bean element,
+ * parses it, so it receives a {@code Range}, or the literal in the form above.
  * The same decoding applies to elements of typed collection and array bean properties for {@code REPEATED}
  * columns, and a {@code REPEATED STRUCT} column mapped to a collection or array of beans maps each element
  * like a {@code STRUCT} bean property. A {@code STRUCT} cell mapped to a {@code Map} or {@code Collection} bean property
@@ -174,12 +186,45 @@ import com.landawn.abacus.util.stream.Stream;
  * values in {@code Map<String, String>} or {@code List<String>} properties become JSON text. The fields of such a
  * {@code STRUCT} are converted from their cell text without the native decoding described above, so, for example, a
  * {@code TIMESTAMP} (epoch seconds) or {@code BYTES} (base64) field cannot be read into a {@code Map<String, Instant>} or
- * {@code Map<String, byte[]>} property; map such a {@code STRUCT} to a bean instead. A {@code STRUCT} cell mapped to an
- * {@code Object} or {@code Serializable} bean property receives the raw {@link FieldValueList}, as
- * {@code queryForSingleValue(Object.class, ...)} does; an {@code Iterable} property is not supported for a {@code STRUCT} cell. A {@code REPEATED STRUCT} element mapped to a collection or array element type, as in {@code List<List<Long>>}, becomes
+ * {@code Map<String, byte[]>} property; map such a {@code STRUCT} to a bean instead. A {@code STRUCT} cell mapped to a
+ * {@link FieldValueList}, {@code Object}, or {@code Serializable} bean property (or the element of a {@code FieldValueList[]} array row)
+ * receives the raw {@link FieldValueList}, as {@code queryForSingleValue(Object.class, ...)} and
+ * {@code queryForSingleValue(FieldValueList.class, ...)} do; an {@code Iterable} target that is neither a {@code Collection} nor a bean
+ * (e.g. {@code Iterable} itself) is not supported for a {@code STRUCT} cell, nor as the element type of a {@code REPEATED STRUCT}
+ * column (e.g. {@code List<Iterable<Object>>}), and is rejected with {@link IllegalArgumentException}. Such an {@code Iterable}
+ * type declared by a bean property (as the property type, the content of a value wrapper, or the element of a collection, map
+ * or array, e.g. {@code Iterable<Long>}, {@code Optional<Iterable<Object>>} or {@code List<Iterable<Long>>}) holds only
+ * {@code Iterable} values. An {@code Iterable<E>} with an element type is read from a {@code REPEATED} column (as the property
+ * type or a wrapper's content), or from a field holding a {@code REPEATED} value (as an array element), exactly as a
+ * {@code List<E>} is, with the native decoding described above, and receives that {@code List} (an
+ * {@code Iterable<java.time.Instant>} reads a {@code REPEATED TIMESTAMP} column, an {@code Iterable<List<Long>>} the field
+ * values of a {@code REPEATED STRUCT} column); an {@code Iterable} with {@code Object} elements, or a raw use of a generic
+ * {@code Iterable} type, receives the {@code List} of the raw element values, while a non-generic {@code Iterable} class that is
+ * not a {@code List} (e.g. {@code java.nio.file.Path}) cannot hold that {@code List} and fails with
+ * {@link IllegalArgumentException}. Where such an {@code Iterable<E>} is the element (value) of a
+ * collection or map read from a {@code STRUCT} cell (e.g. a {@code Map<String, Iterable<Long>>}), the elements of a field
+ * holding a {@code REPEATED} value are converted from their cell text to {@code E}, without native decoding; an element that
+ * cannot be built as an {@code E} fails the read as that conversion fails (e.g. with an {@link IllegalArgumentException} for
+ * the text of a {@code DATE} read as a {@code com.google.cloud.Date}, or a {@code DateTimeParseException} for epoch-seconds
+ * text read as an {@code Instant}), and no element of another class is kept, though the elements of an element (the
+ * {@code Long}s of an {@code Iterable<List<Long>>}) are not checked again. A {@code STRUCT} field read into such an
+ * {@code Iterable} as an array element, or as the element of a collection or map read from a {@code STRUCT} cell, is rejected
+ * as a {@code STRUCT} cell is; and a scalar cell or field, which the type conversion would otherwise keep as its text (e.g.
+ * {@code Optional("7")} in an {@code Optional<Iterable<Object>>}), fails with {@link IllegalArgumentException}, as for a plain
+ * {@code Iterable<Object>} property, unless the conversion of the type holding it (e.g. a {@code Map<String, Iterable<Long>>})
+ * rejects the cell first.
+ * A {@code REPEATED STRUCT} element mapped to
+ * a collection or array element type, as in {@code List<List<Long>>}, becomes
  * the list of its field values first, like a {@code STRUCT} cell mapped to a {@code Collection} property, and a
  * {@code STRUCT} cell or element mapped to a generic bean type (e.g. a {@code Box<Long>} property or a
- * {@code List<Box<java.time.Instant>>} element) is mapped with its type arguments. A property declared with a type variable
+ * {@code List<Box<java.time.Instant>>} element) is mapped with its type arguments. A (non-{@code REPEATED}) {@code STRUCT} cell
+ * read into an array whose component type is a collection or map with a type argument other than {@code Object} (a
+ * {@code String} map key aside; e.g. {@code List<Long>[]}, {@code Set<Long>[]} or {@code Map<String, Long>[]}), a generic bean
+ * ({@code Box<Long>[]}), an {@code Iterable} of the kind above with a type argument ({@code Iterable<Long>[]}), or an array of
+ * these ({@code List<Long>[][]}), holds one element per field, each read from its field's cell as a property of the component
+ * type is (an {@code INT64} field gives a {@code List<Long>} element its {@code Long}), or failing as that property fails; an
+ * array of any other component type (e.g. {@code Long[]}, {@code Instant[]}, {@code Long[][]} or {@code List<Object>[]})
+ * decodes and converts each field to the component class. A property declared with a type variable
  * (e.g. {@code T value} of {@code Box<T>}, read through {@code class LongBox extends Box<Long>} or {@code Box<Long>}) is
  * decoded and converted to the type it is bound to, like any other typed property.
  * Scalar text that still needs property conversion uses the property's configured JSON/XML reader, including date/number
@@ -187,6 +232,46 @@ import com.landawn.abacus.util.stream.Stream;
  * Other cells go through the standard abacus type conversion. {@code Map}, {@code Collection}, and
  * {@code Object[]} rows keep the raw cell values; a typed array row (e.g. {@code Long[]} or {@code byte[][]}) decodes
  * and converts each cell to the array's component type.</p>
+ * <p>A <i>value wrapper</i> with a declared content type &mdash; abacus-common's {@code Optional<T>}, {@code Nullable<T>} and
+ * {@code Holder<T>}, and {@code java.util.Optional<T>}, also one inside another, as in {@code Optional<Nullable<T>>} &mdash; is
+ * read by its content type {@code T} wherever it is a bean property or the element type of a collection or array bean
+ * property (of the row's bean, of a {@code STRUCT} bean or of a {@code REPEATED STRUCT} bean element, and for the bean-class
+ * {@code Dataset} of {@link #extractData(TableResult, Class)}): the native decoding described above applies to it exactly as
+ * to a {@code T} in the same place, and the decoded value is then wrapped. So an {@code Optional<Instant>} property reads a
+ * {@code TIMESTAMP} cell, a {@code Holder<byte[]>} a {@code BYTES} cell, a {@code Nullable<java.sql.Time>} a {@code TIME} cell,
+ * a {@code java.util.Optional<com.google.cloud.Date>} a {@code DATE} cell, and an {@code Optional<String>} a {@code RANGE}
+ * cell as its literal; a {@code List<Optional<Instant>>}, {@code Optional<Instant>[]}, {@code Optional<List<Instant>>} or
+ * {@code Optional<Instant[]>} property reads a {@code REPEATED TIMESTAMP} column; and a {@code STRUCT} cell read into a wrapper
+ * of a bean, {@code Map}, {@code Collection}, array or {@link FieldValueList} content (e.g. {@code Optional<Address>}) is
+ * mapped as for a property of that content type, as are the {@code STRUCT} elements of a {@code REPEATED} column read into a
+ * {@code List<Optional<Address>>} or {@code Optional<List<Address>>}. A {@code REPEATED} column read into a wrapper of a
+ * collection, array or {@link FieldValueList} content, or into a collection or array of such wrappers, is likewise read as for
+ * a property of that content type and then converted to it: a {@code REPEATED STRUCT} column gives an
+ * {@code Optional<List<List<Long>>>}, a {@code Holder<Long[][]>} and each element of a {@code List<Optional<List<Long>>>} the
+ * field values of its {@code STRUCT}s, as it gives a {@code List<List<Long>>}, a {@code List<Optional<Iterable<Object>>>} is
+ * rejected as a {@code List<Iterable<Object>>} is, and an {@code Optional<FieldValueList>} holds the raw {@code REPEATED} value
+ * a {@code FieldValueList} property receives. A (non-{@code REPEATED}) {@code STRUCT} cell read into an array of such wrappers
+ * (e.g. {@code Optional<Instant>[]} or {@code Optional<List<Long>>[]}) holds one wrapper per field, each read from its field's
+ * cell as a property of the wrapper type is (a {@code TIMESTAMP} field gives an {@code Optional} of an {@code Instant}); a
+ * {@code NULL} field is an empty {@code Optional} or {@code Nullable} and a {@code null} {@code Holder}, as a {@code NULL}
+ * element of a {@code REPEATED} column read into such an array is. A {@code STRUCT} cell read into a collection of wrappers
+ * (e.g. {@code List<Optional<Long>>}) is converted like any typed collection, from the cell text of its fields. A cell that
+ * needs none of this decoding is converted by
+ * the wrapper's own type conversion (an {@code INT64} cell into an {@code Optional<Long>}; a {@code REPEATED} column into an
+ * {@code Optional<String>} is the JSON text of its elements). A {@code NULL} cell leaves a wrapper property of a bean as its
+ * empty value ({@code Optional.empty()}, {@code Nullable.empty()}, a {@code Holder} of {@code null}) and is a {@code null}
+ * cell in a {@code Dataset}. A wrapper whose content is {@code Object} ({@code Optional<Object>}, {@code Optional<?>} or a
+ * raw {@code Optional}) has nothing to decode for: it holds what an {@code Object} target is given for a scalar cell (the cell
+ * text; the {@link Range} of a {@code RANGE} cell), the JSON text of a {@code REPEATED} column's elements, and cannot hold a
+ * {@code STRUCT} of more than one field ({@link IllegalArgumentException}); a wrapper of such a wrapper (e.g.
+ * {@code Optional<Optional<Object>>}) holds the inner wrapper, read as for a property of the inner wrapper's type. That is
+ * also all a wrapper <i>class</i> can ask for as the row or value class of {@code toList}, {@code list}, {@code stream},
+ * {@code queryForSingleValue}/{@code queryForSingleNonNull} or a typed array row (e.g. {@code Optional.class},
+ * {@code Holder[].class}), since a class carries no content type; for such a row class a {@code NULL} cell, and a
+ * {@code STRUCT} cell of one field that is {@code NULL}, is the wrapper's empty value (for the element of a wrapper array row
+ * it is {@code null}), and likewise the empty value of a primitive
+ * optional row class, such as abacus-common's {@code OptionalInt} and {@code OptionalLong} or {@code java.util.OptionalLong}
+ * and {@code java.util.OptionalDouble}, which {@code queryForSingleValue} returns for it as well.</p>
  * <p>A cell read into a {@code Boolean}/{@code boolean} bean property, or by {@code queryForSingleValue}/{@code queryForSingleNonNull},
  * {@code toList} or {@code stream} with a {@code Boolean}/{@code boolean} value class, follows abacus-common's strict rule for the
  * cell text: a {@code BOOL} cell converts, and so does any other cell whose text, without its leading and trailing whitespace
@@ -203,8 +288,11 @@ import com.landawn.abacus.util.stream.Stream;
  * as described above for typed bean properties, typed array rows and single-value reads (e.g.
  * {@code queryForSingleValue(List.class, ...)} or {@code String[].class}); a {@link FieldValueList} target (a bean property,
  * {@code queryForSingleValue}/{@code queryForSingleNonNull(FieldValueList.class, ...)}, or the element of a
- * {@code FieldValueList[]} array row) receives the raw {@code REPEATED} value as the client decoded it. (A
- * {@code FieldValueList} row type, as in {@code toList(result, FieldValueList.class)}, is not supported.) A nested
+ * {@code FieldValueList[]} array row) receives the raw {@code REPEATED} value as the client decoded it. A
+ * {@code FieldValueList} row type, as in {@code toList(result, FieldValueList.class)}, receives each row as the client returned
+ * it, as {@link #stream(QueryJobConfiguration)} does; for a row of one {@code STRUCT} or {@code REPEATED} column that is the row,
+ * whose first cell holds the value, as for a {@code List} row type, whereas {@code queryForSingleValue(FieldValueList.class, ...)}
+ * returns the first cell's value. A nested
  * {@code STRUCT} is read with the sub-schema
  * of the enclosing column, so a {@code STRUCT} inside a {@code REPEATED} value, which carries no schema of its own, converts
  * like any other.</p>
@@ -482,7 +570,8 @@ public class BigQueryExecutor {
      * {@code Collection} property such as {@code Map<String, Long>}, and the type arguments of a generic bean property such as
      * {@code Box<Long>}); an {@code Object} or {@code Serializable} property (the non-{@code Iterable} types a
      * {@link FieldValueList} is an instance of) receives a {@code STRUCT} value as the raw {@code FieldValueList}, while a
-     * property declared as {@code Iterable} is not supported for a {@code STRUCT} value.
+     * property declared as {@code Iterable} (or another {@code Iterable} type that is neither a {@code Collection} nor a bean) is not
+     * supported for a {@code STRUCT} value and fails the row with {@link IllegalArgumentException}.
      * {@code REPEATED} values are converted to the property's collection or array type. When the property's own collection or
      * map rejects an element, the read fails with {@link IllegalArgumentException} naming the field (for a {@code STRUCT}, the
      * sub-field), with the container's exception as the cause, as a row of that container class does. This applies to an
@@ -557,38 +646,75 @@ public class BigQueryExecutor {
     }
 
     /**
-     * Converts a row (or STRUCT value) to the bean described by {@code entityInfo}, which may be resolved against the type
-     * arguments of a parameterized bean type (see {@link #readBean(FieldList, FieldValueList, Type)}). The caller validates
-     * the arguments.
-     *
-     * @throws RuntimeException if a field value cannot be decoded or converted, or the bean or a nested container cannot be constructed or populated
+     * Per-schema plan mapping each column to its writable {@link PropInfo} (and dotted-path chain). It is the single
+     * column-to-property resolution of every bean-typed read: extractData types the columns of its bean-class Dataset with
+     * the plan of its result schema (one per call), so a Dataset column and the bean property the same column is written to
+     * cannot resolve differently. The bean row mapper of
+     * toList, list and stream builds one on the first row and reuses it for every row of the result; the plans of the
+     * {@code STRUCT} bean values read for its columns (a {@code STRUCT} bean property, the bean elements of a {@code REPEATED
+     * STRUCT} property, at any nesting depth) are kept in {@link #nestedPlans} and so are also built once per result, as are
+     * those of the {@code STRUCT} and {@code REPEATED STRUCT} property columns of extractData's bean-class Dataset. The public
+     * {@link BigQueryExecutor#toEntity(FieldList, FieldValueList, Class)} maps a single row and builds a new plan on every
+     * call; within that row, the elements of a {@code REPEATED STRUCT} value share one element plan. Other bean reads (a
+     * {@code STRUCT} cell, or the elements of a {@code REPEATED STRUCT} cell, of a bean element type in an array or
+     * single-value row, and a record element decoded for a non-{@code RECORD} field) build a plan per value. A plan is held only
+     * by the mapper (or the call) that built it, never beyond the result.
      */
-    private static <T> T toEntity(final FieldList fields, final FieldValueList fieldValueList, final BeanInfo entityInfo) throws RuntimeException {
-        final Map<String, String> column2FieldNameMap = QueryUtil.columnToPropNameMap(entityInfo.clazz);
-        final Object entity = entityInfo.createBeanResult();
-        final Map<PropInfo, Object> builderIntermediates = newBuilderIntermediates(entityInfo, entity);
+    private static final class BeanRowPlan {
+        final BeanInfo entityInfo;
+        final FieldList fields;
+        final int fieldCount;
+        final Field[] columnFields;
+        final String[] propNames;
+        final PropInfo[] propInfos;
+        final List<PropInfo>[] propInfoChains;
+        // The content type of each column's value-wrapper property (T of an Optional<T>, Nullable<T>, Holder<T> or
+        // java.util.Optional<T> property, also of a wrapper of such a wrapper), null for any other property: resolved here,
+        // once per plan, so that no row has to inspect the property type (see wrappedValueTypeOf).
+        final Type<?>[] wrappedTypes;
+        // That content type again where it is a container that convertRepeatedValue reads a REPEATED value into (an object array
+        // or a parameterized collection: Optional<List<Instant>>, Holder<Long[][]>) or a FieldValueList, by which a REPEATED
+        // cell of the column is read (see convertRepeatedProperty); null for any other column. Decided here, once per plan,
+        // not for every cell.
+        final Type<?>[] wrappedContainerTypes;
+        // The property type of each column whose property declares, at some depth, an Iterable that is neither a Collection nor
+        // a bean (Iterable<Object>, Optional<Iterable<Object>>, List<Iterable<Object>>), by which the read value is checked
+        // (toBareIterables); null for any other column.
+        final Type<?>[] bareIterableTypes;
+        // The plans of the STRUCT and REPEATED STRUCT bean values of this plan's columns, built on a column's first such value
+        // and reused for the column's later values in the rows mapped with this plan.
+        final NestedPlans nestedPlans;
 
-        PropInfo propInfo = null;
-        String propName = null;
-        Object propValue = null;
-        Class<?> parameterType = null;
-        String fieldName = null;
+        @SuppressWarnings("unchecked")
+        BeanRowPlan(final BeanInfo entityInfo, final FieldList fields) {
+            this.entityInfo = entityInfo;
+            this.fields = fields;
+            this.fieldCount = fields.size();
+            this.columnFields = new Field[fieldCount];
+            this.propNames = new String[fieldCount];
+            this.propInfos = new PropInfo[fieldCount];
+            this.propInfoChains = new List[fieldCount];
+            this.wrappedTypes = new Type<?>[fieldCount];
+            this.wrappedContainerTypes = new Type<?>[fieldCount];
+            this.bareIterableTypes = new Type<?>[fieldCount];
+            this.nestedPlans = new NestedPlans(fieldCount);
 
-        for (int i = 0, size = fieldValueList.size(); i < size; i++) {
-            final FieldValue cell = fieldValueList.get(i);
-            propName = fields.get(i).getName();
-            propValue = cell.getValue();
+            final Map<String, String> column2FieldNameMap = QueryUtil.columnToPropNameMap(entityInfo.clazz);
 
-            List<PropInfo> propInfoChain = null;
-            propInfo = entityInfo.getPropInfo(propName);
+            for (int i = 0; i < fieldCount; i++) {
+                final Field field = fields.get(i);
+                String propName = field.getName();
+                PropInfo propInfo = entityInfo.getPropInfo(propName);
+                String fieldName;
 
-            if (propInfo == null && (fieldName = column2FieldNameMap.get(propName)) != null) {
-                propName = fieldName;
-                propInfo = entityInfo.getPropInfo(propName);
-            }
+                if (propInfo == null && (fieldName = column2FieldNameMap.get(propName)) != null) {
+                    propName = fieldName;
+                    propInfo = entityInfo.getPropInfo(propName);
+                }
 
-            if (propInfo == null) {
-                if (propName.indexOf(SK._PERIOD) > 0) { //NOSONAR
+                List<PropInfo> propInfoChain = null;
+
+                if (propInfo == null && propName.indexOf(SK._PERIOD) > 0) { //NOSONAR
                     final List<PropInfo> chain = entityInfo.getPropInfoChain(propName);
 
                     if (!chain.isEmpty()) {
@@ -597,35 +723,132 @@ public class BigQueryExecutor {
                     }
                 }
 
-                if (propInfo == null) {
-                    continue;
+                // Generated SELECTs can project computed properties that cannot be assigned: a read-only property (direct or a
+                // nested-path terminal) is ignored. WHY no direction test: an explicit DESERIALIZE_ONLY, only declarable on an
+                // @AccessFieldByMethod field without a setter, cannot make the property writable; setPropValue rejected it and
+                // failed the whole row. Skipped whatever its direction, as by the HBase, DynamoDB and MongoDB executors.
+                if (propInfo != null && !propInfo.isReadOnlyProperty) {
+                    this.columnFields[i] = field;
+                    this.propNames[i] = propName;
+                    this.propInfos[i] = propInfo;
+                    this.propInfoChains[i] = propInfoChain;
+
+                    final Type<?> wrappedType = wrappedValueTypeOf(propInfo.jsonXmlType);
+
+                    this.wrappedTypes[i] = wrappedType;
+                    this.wrappedContainerTypes[i] = wrappedType != null && isRepeatedContentType(wrappedType) ? wrappedType : null;
+                    this.bareIterableTypes[i] = holdsBareIterable(propInfo.jsonXmlType) ? propInfo.jsonXmlType : null;
                 }
             }
+        }
+    }
 
-            // Generated SELECTs can project computed properties that cannot be assigned: a read-only property (direct or a
-            // nested-path terminal) is ignored. WHY no direction test: an explicit DESERIALIZE_ONLY, only declarable on an
-            // @AccessFieldByMethod field without a setter, cannot make the property writable; setPropValue rejected it and
-            // failed the whole row. Skipped whatever its direction, as by the HBase, DynamoDB and MongoDB executors.
-            if (propInfo.isReadOnlyProperty) {
+    /**
+     * The plans of the bean values read for the columns of one result, per column: the plan of a {@code STRUCT} column's bean
+     * value and the plan of a {@code REPEATED STRUCT} column's bean elements. Its owner (a {@link BeanRowPlan}, or extractData
+     * for its bean-class Dataset) fixes each column's field and property, and so the bean type, so a plan built on a column's
+     * first such value is valid for all its later values; it is returned only for the sub-schema ({@link FieldList} instance)
+     * it was built with. The arrays are allocated on first use; a race at most builds an equal plan twice (a plan's mapping
+     * fields are final).
+     */
+    private static final class NestedPlans {
+        private final int columnCount;
+        private BeanRowPlan[] structPlans;
+        private BeanRowPlan[] elementPlans;
+
+        NestedPlans(final int columnCount) {
+            this.columnCount = columnCount;
+        }
+
+        BeanRowPlan structPlan(final int column, final FieldList subFields) {
+            return planOf(structPlans, column, subFields);
+        }
+
+        void setStructPlan(final int column, final BeanRowPlan plan) {
+            BeanRowPlan[] plans = structPlans;
+
+            if (plans == null) {
+                plans = new BeanRowPlan[columnCount];
+                structPlans = plans;
+            }
+
+            plans[column] = plan;
+        }
+
+        BeanRowPlan elementPlan(final int column, final FieldList subFields) {
+            return planOf(elementPlans, column, subFields);
+        }
+
+        void setElementPlan(final int column, final BeanRowPlan plan) {
+            BeanRowPlan[] plans = elementPlans;
+
+            if (plans == null) {
+                plans = new BeanRowPlan[columnCount];
+                elementPlans = plans;
+            }
+
+            plans[column] = plan;
+        }
+
+        private static BeanRowPlan planOf(final BeanRowPlan[] plans, final int column, final FieldList subFields) {
+            final BeanRowPlan plan = plans == null ? null : plans[column];
+
+            return plan != null && plan.fields == subFields ? plan : null;
+        }
+    }
+
+    /**
+     * Converts a row (or STRUCT value) to the bean described by {@code entityInfo}, which may be resolved against the type
+     * arguments of a parameterized bean type (see {@link #readBean(FieldList, FieldValueList, Type)}). The caller validates
+     * the arguments.
+     *
+     * @throws RuntimeException if a field value cannot be decoded or converted, or the bean or a nested container cannot be constructed or populated
+     */
+    private static <T> T toEntity(final FieldList fields, final FieldValueList fieldValueList, final BeanInfo entityInfo) throws RuntimeException {
+        return toEntity(new BeanRowPlan(entityInfo, fields), fieldValueList);
+    }
+
+    private static <T> T toEntity(final BeanRowPlan plan, final FieldValueList fieldValueList) throws RuntimeException {
+        final BeanInfo entityInfo = plan.entityInfo;
+        final Object entity = entityInfo.createBeanResult();
+        Map<PropInfo, Object> builderIntermediates = null;
+
+        for (int i = 0, size = plan.fieldCount; i < size; i++) {
+            final PropInfo propInfo = plan.propInfos[i];
+
+            if (propInfo == null) {
                 continue;
             }
 
-            parameterType = propInfo.clazz;
-            final Object value;
+            final Field field = plan.columnFields[i];
+            final FieldValue cell = fieldValueList.get(i);
+            final Object propValue = cell.getValue();
+            final Class<?> parameterType = propInfo.clazz;
+            // Non-null for a value-wrapper property (Optional<T>, ...): its content type T, by which the cell is read.
+            final Type<?> wrappedType = plan.wrappedTypes[i];
+            final Object readValue;
 
             if (isRecordCell(cell)) {
-                value = readStructProperty(fields.get(i), (FieldValueList) propValue, propInfo);
+                readValue = readStructProperty(field, (FieldValueList) propValue, propInfo, wrappedType, plan.nestedPlans, i);
             } else if (isRepeatedCell(cell)) {
                 // A FieldValueList-typed property takes the client's REPEATED value as is, like a STRUCT (readStructProperty).
-                value = propValue instanceof FieldValueList && FieldValueList.class.isAssignableFrom(parameterType) ? propValue
-                        : convertRepeatedValue(fields.get(i), (List<?>) propValue, propInfo.jsonXmlType);
+                readValue = propValue instanceof FieldValueList && FieldValueList.class.isAssignableFrom(parameterType) ? propValue
+                        : convertRepeatedProperty(field, (List<?>) propValue, propInfo.jsonXmlType, plan.wrappedContainerTypes[i], plan.nestedPlans, i);
             } else {
-                value = decodePropertyValue(fields.get(i), cell, propInfo);
+                readValue = decodePropertyValue(field, cell, propInfo, wrappedType);
             }
 
+            final Object value = checkBareIterables(plan.bareIterableTypes[i], propInfo, readValue);
+
+            final List<PropInfo> propInfoChain = plan.propInfoChains[i];
+
             if (propInfoChain != null) {
+                if (builderIntermediates == null && needsBuilderIntermediates(entityInfo, entity)) {
+                    builderIntermediates = new HashMap<>();
+                }
+
                 if (!setDottedPathValue(entity, propInfoChain, value, builderIntermediates)) {
-                    entityInfo.setPropValue(entity, propName, value, true);
+                    entityInfo.setPropValue(entity, plan.propNames[i], value, true);
                 }
 
                 continue;
@@ -645,7 +868,11 @@ public class BigQueryExecutor {
             // Repeated-value decoding already applies the property's full element type. Re-converting that container
             // for a record copies it again and tries to construct a zero-capacity queue for an empty repeated value.
             final boolean decodedRepeatedValue = isRepeatedCell(cell) && isInstanceOf(propInfo.jsonXmlType.javaType(), value);
-            final boolean converts = value != null && ((entityInfo.isImmutable && !decodedRepeatedValue)
+            // A value wrapper read for a value-wrapper property already holds content of the property's content type (it was
+            // parsed, or decoded and wrapped, for that type), so an immutable bean takes it as it is, as a settable bean does.
+            // WHY: converting it again would hand the decoded content (a List<Instant>, a bean) to the content type's codec.
+            final boolean readWrapper = wrappedType != null && propInfo.clazz.isInstance(value);
+            final boolean converts = value != null && !readWrapper && ((entityInfo.isImmutable && !decodedRepeatedValue)
                     || (!isInstanceOf(propInfo.clazz, value) && (!propInfo.jsonXmlType.isCharSequence() || isStoredAsIs(propInfo, value))));
 
             propInfo.setPropValue(entity, converts ? N.convert(value, propInfo.jsonXmlType) : value);
@@ -671,7 +898,7 @@ public class BigQueryExecutor {
      * <p>
      * For an immutable bean built through its builder, {@code entity} is the builder, which has none of the bean's getters, so
      * the first intermediate of each path is the one created for an earlier dotted column of the same row, kept in
-     * {@code builderIntermediates} (see {@link #newBuilderIntermediates(BeanInfo, Object)}) and set on the builder after each
+     * {@code builderIntermediates} (see {@link #needsBuilderIntermediates(BeanInfo, Object)}) and set on the builder after each
      * write; a plain column of that property read before the dotted column is replaced by it.
      *
      * @return {@code true} if the value was written, {@code false} if the path is left to the path setter
@@ -747,12 +974,12 @@ public class BigQueryExecutor {
     }
 
     /**
-     * Returns the map in which {@link #setDottedPathValue(Object, List, Object, Map)} keeps the first intermediates of the
-     * dotted paths of one row when {@code entity}, the result of {@link BeanInfo#createBeanResult()}, is the builder of an
-     * immutable bean, or {@code null} for any other result (a mutable bean, or the constructor arguments of a record).
+     * Returns whether {@code entity}, the result of {@link BeanInfo#createBeanResult()}, is the builder of an immutable bean
+     * that requires a per-row map of first intermediates when {@link #setDottedPathValue(Object, List, Object, Map)} writes
+     * dotted paths (as opposed to a mutable bean or the constructor arguments {@code Object[]} of a record).
      */
-    private static Map<PropInfo, Object> newBuilderIntermediates(final BeanInfo entityInfo, final Object entity) {
-        return entityInfo.isImmutable && !(entity instanceof Object[]) ? new HashMap<>() : null;
+    private static boolean needsBuilderIntermediates(final BeanInfo entityInfo, final Object entity) {
+        return entityInfo.isImmutable && !(entity instanceof Object[]);
     }
 
     // Reads a STRUCT cell for a bean property (toEntity and the bean-class Dataset of extractData). A FieldValueList IS a
@@ -765,12 +992,51 @@ public class BigQueryExecutor {
     // (Box<Long>) is mapped with its type arguments (readBean); readRow maps by raw class, which left a type-variable
     // property holding the raw cell text.
     /**
-     * Converts a STRUCT cell to the type of the bean property it is mapped to.
+     * Converts a STRUCT cell to the type of the bean property it is mapped to. A bean value read with the field's sub-schema
+     * is mapped with the plan kept in {@code nestedPlans} for {@code column}, built on the column's first such value.
+     *
+     * @param wrappedType the content type of the property when it is a value wrapper (see wrappedValueTypeOf), else {@code null}
+     * @param nestedPlans the nested plans of the enclosing row plan (or of extractData), whose column {@code column} has
+     *        {@code field} and {@code propInfo}, or {@code null} to build the plan for this value only
+     * @param column the column index of {@code field}; ignored when {@code nestedPlans} is {@code null}
+     * @throws RuntimeException if the record cannot be read or converted to the property type
+     */
+    private static Object readStructProperty(final Field field, final FieldValueList struct, final PropInfo propInfo, final Type<?> wrappedType,
+            final NestedPlans nestedPlans, final int column) throws RuntimeException {
+        // A value-wrapper property of a typed content (Optional<Address>, Nullable<Map<String, Long>>, Holder<List<Long>>) holds
+        // what a property of the content type is given for the STRUCT. WHY: the wrapper class is none of the types a STRUCT is
+        // mapped to, so the record was read as a single-value row of the wrapper class: "Field count must be 1 ..." for a
+        // STRUCT of two or more fields, and the only field's raw text as the content (a String in an Optional<Long>) for a
+        // one-field STRUCT. A wrapper with Object content (Optional<Object>, a raw Optional) is still read that way.
+        if (wrappedType != null && wrappedType.javaType() != Object.class) {
+            return wrapValue(propInfo.jsonXmlType, readStructValue(field, struct, wrappedType.javaType(), wrappedType, nestedPlans, column));
+        }
+
+        // A wrapper of such an Object-content wrapper (Optional<Optional<Object>>, Nullable<Holder<Object>>) holds what a
+        // property of its content type is given: the record is read as the innermost wrapper, which is then wrapped in each
+        // wrapper around it. WHY: read as the outer wrapper class, it held the innermost wrapper's content where a wrapper is
+        // declared (the String "7" of a one-field STRUCT in an Optional<Optional<Object>>, which a scalar cell reads as
+        // Optional(Optional("7"))).
+        if (wrappedType != null) {
+            final Type<?> innermostType = innermostWrapperTypeOf(propInfo.jsonXmlType);
+
+            if (innermostType != propInfo.jsonXmlType) {
+                return wrapAroundInnermost(propInfo.jsonXmlType, readStructValue(field, struct, innermostType.javaType(), innermostType, nestedPlans, column));
+            }
+        }
+
+        return readStructValue(field, struct, propInfo.clazz, propInfo.jsonXmlType, nestedPlans, column);
+    }
+
+    /**
+     * Converts a STRUCT cell to the property type {@code propType}, of class {@code propClass}, as described for
+     * {@link #readStructProperty(Field, FieldValueList, PropInfo, Type, NestedPlans, int)}.
      *
      * @throws RuntimeException if the record cannot be read or converted to the property type
      */
-    private static Object readStructProperty(final Field field, final FieldValueList struct, final PropInfo propInfo) throws RuntimeException {
-        if (FieldValueList.class.isAssignableFrom(propInfo.clazz)) {
+    private static Object readStructValue(final Field field, final FieldValueList struct, final Class<?> propClass, final Type<?> propType,
+            final NestedPlans nestedPlans, final int column) throws RuntimeException {
+        if (FieldValueList.class.isAssignableFrom(propClass)) {
             return struct;
         }
 
@@ -781,14 +1047,33 @@ public class BigQueryExecutor {
         // took the raw record until the assignability test was narrowed to FieldValueList for List-typed properties.) An
         // Iterable or Collection property is not given the record: its elements are FieldValue wrappers, so an
         // Iterable<Long> property would hold FieldValue elements and fail with ClassCastException only when iterated.
-        if (propInfo.clazz.isInstance(struct) && !Iterable.class.isAssignableFrom(propInfo.clazz)) {
+        if (propClass.isInstance(struct) && !Iterable.class.isAssignableFrom(propClass)) {
             return struct;
         }
 
-        final Type<?> propType = propInfo.jsonXmlType;
         final FieldList subFields = subFieldsOf(field);
 
         if (isTypedContainer(propType)) {
+            final Class<?> iterableClass = bareIterableHeldClassOf(propType);
+
+            // A STRUCT field read for an element (a map's value) that is, or wraps, an Iterable that is neither a Collection nor
+            // a bean (List<Iterable<Long>>, Map<String, Optional<Iterable<Long>>>) is rejected as a STRUCT cell read into that
+            // Iterable type is, as the STRUCT elements of a REPEATED column read into such a container are (convertRepeatedValue).
+            // WHY: it was read as the List of its field values, which the element held as is (["c", "5"] in an Iterable<Long>).
+            if (iterableClass != null) {
+                for (int i = 0, size = struct.size(); i < size; i++) {
+                    if (isRecordCell(struct.get(i))) {
+                        checkStructTarget(subFields != null && i < subFields.size() ? subFields.get(i) : null, iterableClass);
+                    }
+                }
+            }
+
+            final Object typedMap = readMapOfTypedCollections(subFields, struct, propType);
+
+            if (typedMap != null) {
+                return typedMap;
+            }
+
             final Object plain = !propType.isMap() ? readRow(subFields, struct, List.class)
                     : subFields == null ? readRow(struct, Map.class) : toMap(subFields, struct, IntFunctions.ofMap());
 
@@ -797,11 +1082,221 @@ public class BigQueryExecutor {
             return valueOfJson(propType, plain, i -> subFields != null && i < subFields.size() ? subFields.get(i).getName() : field.getName());
         }
 
+        // WHY the plan: readBean and readRow (through toEntity(FieldList, FieldValueList, Class)) built a new column-to-property
+        // plan, a property lookup per sub-field, for the STRUCT value of every row. The same values are produced: the plan is
+        // the one they build (same bean info, same sub-schema), taken only where readRow would map the class as a bean.
         if (propType.isBean() && propType.isParameterizedType()) {
-            return readBean(subFields, struct, propType);
+            return nestedPlans == null || subFields == null ? readBean(subFields, struct, propType)
+                    : readPlannedBean(subFields, struct, nestedPlans, column, propType, null);
         }
 
-        return readRow(subFields, struct, propInfo.clazz);
+        final Type<?> typedComponentType = typedComponentTypeOf(propType);
+
+        if (typedComponentType != null) {
+            return readTypedArray(field, struct, subFields, typedComponentType);
+        }
+
+        checkStructTarget(field, propClass);
+
+        if (nestedPlans != null && subFields != null && (nestedPlans.structPlan(column, subFields) != null || isPlainBeanRowClass(propClass))) {
+            return readPlannedBean(subFields, struct, nestedPlans, column, null, propClass);
+        }
+
+        return readRow(subFields, struct, propClass);
+    }
+
+    // WHY: the JSON codec of a Map<String, List<E>> got each field's REPEATED value as the List of its text and kept the text
+    // of an element class it cannot build from text: a Map<String, List<com.google.cloud.Date>> read from a STRUCT held Strings
+    // in its lists (ClassCastException only where the caller read an element). Each field is now read as a List<E> property
+    // reads its cell (readTypedElement: natively decoded), as the fields of a STRUCT read into a List<Long>[] are.
+    /**
+     * Reads a STRUCT cell, with {@code subFields}, into the map type {@code mapType} when its values are typed collections
+     * ({@code Map<String, List<E>>}, {@code Map<String, Set<E>>}): one entry per field, its value read for the value type as
+     * a property of that type reads the cell. {@code null} for any other type, when the schema and record widths differ, or
+     * when the map class rejects an entry (a {@code null} value in a {@code ConcurrentHashMap}), which the caller then reads
+     * and reports as before.
+     *
+     * @throws RuntimeException if a field cannot be decoded or converted to the value type
+     */
+    private static Object readMapOfTypedCollections(final FieldList subFields, final FieldValueList struct, final Type<?> mapType) throws RuntimeException {
+        if (!mapType.isMap() || subFields == null || subFields.size() != struct.size() || mapType.parameterTypes().size() != 2) {
+            return null;
+        }
+
+        final Class<?> keyClass = mapType.parameterTypes().get(0).javaType();
+        final Type<?> valueType = mapType.parameterTypes().get(1);
+
+        if ((keyClass != String.class && keyClass != Object.class) || !valueType.isCollection() || !isTypedContainer(valueType)) {
+            return null;
+        }
+
+        final Map<String, Object> entries = N.newLinkedHashMap(subFields.size());
+
+        for (int i = 0, size = subFields.size(); i < size; i++) {
+            entries.put(subFields.get(i).getName(), readTypedElement(subFields.get(i), struct.get(i), valueType));
+        }
+
+        try {
+            return toRowClass(entries, mapType.javaType());
+        } catch (final NullPointerException | ClassCastException e) {
+            return null;
+        }
+    }
+
+    // The component type of an object array type whose components need their full declared type to be read from the fields of
+    // a STRUCT: value wrappers read for a declared content (Optional<Long>[], Holder<java.time.Instant>[], Optional<List<Long>>[],
+    // also Optional<Optional<Object>>[], a wrapper of an Object-content wrapper), typed containers (List<Long>[], Set<Long>[],
+    // Map<String, Long>[], see isTypedContainer), parameterized beans (Box<Long>[]), parameterized Iterables that are neither a
+    // Collection nor a bean (Iterable<Long>[], see isBareIterableClass) and arrays of such components (List<Long>[][]); null
+    // for any other type. Any other component class (Long[], Instant[], byte[][], Long[][], a bean, and an
+    // array of Object-content wrappers, Optional<Object>[] or a raw Optional[], which has nothing to read its fields for) carries
+    // all a field is read for and is read by its class as before (readRow, toArrayElement).
+    private static Type<?> typedComponentTypeOf(final Type<?> type) {
+        if (!type.isObjectArray()) {
+            return null;
+        }
+
+        final Type<?> componentType = elementTypeOf(type, type.javaType().getComponentType());
+
+        if (isValueWrapperClass(componentType.javaType())) {
+            return wrappedValueTypeOf(componentType).javaType() != Object.class || innermostWrapperTypeOf(componentType) != componentType ? componentType
+                    : null;
+        }
+
+        return isTypedContainer(componentType)
+                || (componentType.isParameterizedType() && (componentType.isBean() || isBareIterableClass(componentType.javaType())))
+                || typedComponentTypeOf(componentType) != null ? componentType : null;
+    }
+
+    // WHY: a STRUCT cell read into an array whose component type has type arguments was read as a row of the array class, whose
+    // fields readRow reads for the raw component class, which no type argument reaches. The array held each field's text where a
+    // typed value is declared: Optional("7") in an Optional<List<Long>>[] or an Optional<Long>[], the epoch seconds text of a
+    // TIMESTAMP field in an Optional<Instant>[], a List<String> ["7"] in a List<Long>[], a Map {a="7"} in a Map<String, Long>[],
+    // the text "7" as the Long value of a Box<Long> element. Each field is now read as a property of the component type is read
+    // from that cell (readTypedElement), so it is typed, or fails as that property fails.
+    /**
+     * Reads a STRUCT cell into an array of {@code componentType} (see typedComponentTypeOf), one element per field, with
+     * {@code subFields}, or the schema attached to the record when {@code subFields} is {@code null}.
+     *
+     * @throws IllegalArgumentException if {@code subFields} is null and the record has no schema attached, or the schema and record widths differ
+     * @throws RuntimeException if a field cannot be decoded or converted to the component type
+     */
+    private static Object[] readTypedArray(final Field field, final FieldValueList struct, final FieldList subFields, final Type<?> componentType)
+            throws IllegalArgumentException, RuntimeException {
+        final FieldList fields = subFields == null ? getSchema(struct) : subFields;
+
+        if (subFields != null) {
+            checkFieldCount(fields, struct);
+        }
+
+        final Object[] array = N.newArray(componentType.javaType(), fields.size());
+
+        for (int i = 0; i < array.length; i++) {
+            array[i] = readTypedElement(fields.get(i), struct.get(i), componentType);
+        }
+
+        return array;
+    }
+
+    /**
+     * Reads one cell as a bean property of type {@code type} reads it (a value wrapper by readWrapperElement): a {@code STRUCT}
+     * cell as readStructValue, a {@code REPEATED} cell as convertRepeatedValue, a scalar cell decoded as decodePropertyValue
+     * decodes it, and the result converted to {@code type} as toEntity converts a property value (text by the type's reader). A
+     * {@code NULL} cell is {@code null}.
+     *
+     * @throws RuntimeException if the cell cannot be decoded or converted to {@code type}
+     */
+    private static Object readTypedElement(final Field field, final FieldValue cell, final Type<?> type) throws RuntimeException {
+        if (isValueWrapperClass(type.javaType())) {
+            return readWrapperElement(field, cell, type);
+        }
+
+        final Class<?> cls = type.javaType();
+        final Object value = cell.getValue();
+        final Object element = isRecordCell(cell) ? readStructValue(field, (FieldValueList) value, cls, type, null, -1)
+                : isRepeatedCell(cell) ? convertRepeatedValue(field, (List<?>) value, type) : decodeTypedValue(field, cell, cls);
+
+        final Object converted = element == null || isInstanceOf(cls, element) ? element
+                : element instanceof final String text && !type.isCharSequence() ? type.valueOf(text) : N.convert(element, type);
+
+        // A reader that keeps the text where it cannot build the type (the codec of an Iterable<Long>) gives a value the array
+        // cannot store (ArrayStoreException): it is converted as a property of the type converts it, which rejects it.
+        return converted == null || isInstanceOf(cls, converted) ? converted : N.convert(converted, type);
+    }
+
+    /**
+     * Reads one cell as a bean property of the value-wrapper type {@code wrapperType} reads it: a {@code STRUCT} cell as
+     * readStructProperty, a {@code REPEATED} cell as convertRepeatedProperty, a scalar cell as decodePropertyValue, the result
+     * converted to {@code wrapperType} as toEntity converts a property value. A {@code NULL} cell is what a {@code NULL} element
+     * of a {@code REPEATED} wrapper array is (see convertRepeatedValue): the empty value of an {@code Optional} or
+     * {@code Nullable}, {@code null} for a {@code Holder}.
+     *
+     * @throws RuntimeException if the cell cannot be decoded or converted to the wrapper type
+     */
+    private static Object readWrapperElement(final Field field, final FieldValue cell, final Type<?> wrapperType) throws RuntimeException {
+        final Type<?> contentType = wrappedValueTypeOf(wrapperType);
+        final Class<?> contentClass = contentType.javaType();
+        final Object value = cell.getValue();
+        final Object element;
+
+        if (isRecordCell(cell)) {
+            if (contentClass != Object.class) {
+                element = wrapValue(wrapperType, readStructValue(field, (FieldValueList) value, contentClass, contentType, null, -1));
+            } else {
+                final Type<?> innermostType = innermostWrapperTypeOf(wrapperType);
+                element = wrapAroundInnermost(wrapperType, readStructValue(field, (FieldValueList) value, innermostType.javaType(), innermostType, null, -1));
+            }
+        } else if (isRepeatedCell(cell)) {
+            element = convertRepeatedProperty(field, (List<?>) value, wrapperType, isRepeatedContentType(contentType) ? contentType : null, null, -1);
+        } else {
+            final Object decoded = decodeTypedValue(field, cell, contentClass);
+
+            element = decoded != value ? wrapValue(wrapperType, contentClass.isInstance(decoded) ? decoded : N.convert(decoded, contentType))
+                    : decoded != null && !(decoded instanceof String) && contentClass != Object.class && contentClass.isInstance(decoded)
+                            ? wrapValue(wrapperType, decoded)
+                            : decoded;
+        }
+
+        if (element == null) {
+            return wrapperType.isOptionalOrNullable() ? wrapperType.defaultValue() : null;
+        }
+
+        // Text is parsed by the wrapper type's reader, as a property without a configured format parses it (readPropValue).
+        return wrapperType.javaType().isInstance(element) ? element
+                : element instanceof final String text ? wrapperType.valueOf(text) : N.convert(element, wrapperType);
+    }
+
+    /**
+     * Maps a STRUCT value to a bean as {@link #readBean(FieldList, FieldValueList, Type)} (for {@code genericBeanType}) or
+     * {@code readRow} (for the plain bean class {@code beanClass}) do, with the plan kept in {@code nestedPlans} for
+     * {@code column}, built here on the column's first value.
+     *
+     * @throws IllegalArgumentException if the schema and value widths differ
+     * @throws RuntimeException if a field value cannot be decoded or converted, or the bean or a nested container cannot be constructed or populated
+     */
+    private static Object readPlannedBean(final FieldList subFields, final FieldValueList struct, final NestedPlans nestedPlans, final int column,
+            final Type<?> genericBeanType, final Class<?> beanClass) throws IllegalArgumentException, RuntimeException {
+        checkFieldCount(subFields, struct);
+
+        BeanRowPlan plan = nestedPlans.structPlan(column, subFields);
+
+        if (plan == null) {
+            plan = new BeanRowPlan(genericBeanType != null ? ParserUtil.getBeanInfo(genericBeanType.reflectType()) : ParserUtil.getBeanInfo(beanClass),
+                    subFields);
+            nestedPlans.setStructPlan(column, plan);
+        }
+
+        return toEntity(plan, struct);
+    }
+
+    // Whether readRow maps a STRUCT value of rowClass through its bean branch to toEntity with the class's own BeanInfo:
+    // not an array, Collection or Map row (readRow's earlier branches), and neither rejected nor read as a Map by
+    // toEntity(FieldList, FieldValueList, Class).
+    private static boolean isPlainBeanRowClass(final Class<?> rowClass) {
+        final Type<?> rowType = N.typeOf(rowClass);
+
+        return rowType.isBean() && !rowType.isObjectArray() && !rowType.isCollection() && !rowType.isMap() && !Map.class.isAssignableFrom(rowClass)
+                && Beans.isBeanClass(rowClass);
     }
 
     // A STRUCT value mapped to a bean type, which may be parameterized (Box<Long>, GenericValue<Instant>): the bean's
@@ -828,7 +1323,7 @@ public class BigQueryExecutor {
     // store it in, so its column held the List itself (an ArrayList in a String column). Convert it the same way. (A property
     // toEntity ignores never gets here: extractData treats its column as one without a property.)
     private static Object toPropertyType(final PropInfo propInfo, final Object value) {
-        if (value == null || isInstanceOf(propInfo.clazz, value)) {
+        if (value == null || isInstanceOf(propInfo.jsonXmlType.javaType(), value)) {
             return value;
         }
 
@@ -846,6 +1341,85 @@ public class BigQueryExecutor {
     private static boolean isStoredAsIs(final PropInfo propInfo, final Object value) {
         return (propInfo.field != null && propInfo.field.getType().isInstance(value))
                 || (propInfo.setMethod != null && propInfo.setMethod.getParameterTypes()[0].isInstance(value));
+    }
+
+    // The value wrappers of abacus-common and the JDK that hold one value of a declared content type.
+    private static boolean isValueWrapperClass(final Class<?> cls) {
+        return cls == Optional.class || cls == Nullable.class || cls == Holder.class || cls == java.util.Optional.class;
+    }
+
+    // WHY a value wrapper is read by its content type: every typed read below (decodeTypedValue, the element decoding of
+    // convertRepeatedValue, readStructValue) decides by the target class, and the class of an Optional<T>, Nullable<T>,
+    // Holder<T> or java.util.Optional<T> target is the wrapper, which none of them decodes for. The undecoded cell was then
+    // converted to T by the wrapper's codec: a RANGE cell's debug text for a String content, a BYTES cell's base64 text
+    // failing as a number (or giving an empty ByteBuffer), a TIMESTAMP cell's epoch seconds failing to parse, and the cell text
+    // kept as the content of an Optional<com.google.cloud.Timestamp> or Optional<com.google.cloud.Date>. Such a target is
+    // read as a target of type T would be in the same position, and the result is wrapped (wrapValue).
+    /**
+     * Returns the content type of a value-wrapper type: {@code T} for {@code Optional<T>}, {@code Nullable<T>}, {@code Holder<T>} and
+     * {@code java.util.Optional<T>}, and for a wrapper of such a wrapper ({@code Optional<Optional<T>>}); {@code Object} for a raw
+     * wrapper. Returns {@code null} if {@code type} is not a value-wrapper type.
+     */
+    private static Type<?> wrappedValueTypeOf(final Type<?> type) {
+        if (!isValueWrapperClass(type.javaType())) {
+            return null;
+        }
+
+        Type<?> valueType = type;
+
+        do {
+            valueType = valueType.elementType();
+        } while (valueType != null && isValueWrapperClass(valueType.javaType()));
+
+        return valueType == null ? N.typeOf(Object.class) : valueType;
+    }
+
+    /**
+     * Wraps {@code value}, which was read for the content type of the value-wrapper type {@code wrapperType} (see
+     * wrappedValueTypeOf), in that wrapper, and in every wrapper it nests ({@code Optional<Nullable<T>>}). A {@code null} value
+     * is returned as {@code null}, for which the caller gives what it gives for a {@code NULL} cell.
+     */
+    private static Object wrapValue(final Type<?> wrapperType, final Object value) {
+        if (value == null) {
+            return null;
+        }
+
+        final Type<?> contentType = wrapperType.elementType();
+
+        return wrapIn(wrapperType.javaType(), contentType != null && isValueWrapperClass(contentType.javaType()) ? wrapValue(contentType, value) : value);
+    }
+
+    // The innermost value-wrapper type of the value-wrapper type wrapperType: Optional<Object> for Optional<Optional<Object>>,
+    // wrapperType itself when its content is not a value wrapper.
+    private static Type<?> innermostWrapperTypeOf(final Type<?> wrapperType) {
+        Type<?> type = wrapperType;
+
+        while (type.elementType() != null && isValueWrapperClass(type.elementType().javaType())) {
+            type = type.elementType();
+        }
+
+        return type;
+    }
+
+    /**
+     * Wraps {@code value}, which was read for the innermost value-wrapper type of {@code wrapperType} (see
+     * innermostWrapperTypeOf) and so already is such a wrapper, in each wrapper around that one: {@code Optional(value)} for an
+     * {@code Optional<Optional<Object>>}. A {@code null} value is returned as {@code null}, as by wrapValue.
+     */
+    private static Object wrapAroundInnermost(final Type<?> wrapperType, final Object value) {
+        final Type<?> contentType = wrapperType.elementType();
+
+        if (value == null || contentType == null || !isValueWrapperClass(contentType.javaType())) {
+            return value;
+        }
+
+        return wrapIn(wrapperType.javaType(), wrapAroundInnermost(contentType, value));
+    }
+
+    // A new instance of the value-wrapper class wrapperClass holding the non-null content.
+    private static Object wrapIn(final Class<?> wrapperClass, final Object content) {
+        return wrapperClass == Optional.class ? Optional.of(content)
+                : wrapperClass == Nullable.class ? Nullable.of(content) : wrapperClass == Holder.class ? Holder.of(content) : java.util.Optional.of(content);
     }
 
     // The BigQuery client decodes a REPEATED cell into a FieldValueList (FieldValue.fromPb: REPEATED ->
@@ -949,20 +1523,132 @@ public class BigQueryExecutor {
      * @throws RuntimeException if a repeated element cannot be decoded or converted, a nested record's schema is invalid,
      *         or the requested container cannot be constructed or populated
      */
-    @SuppressWarnings({ "unchecked" })
     private static Object convertRepeatedValue(final Field field, final List<?> values, final Type<?> targetType) throws RuntimeException {
-        final Class<?> elementClass = targetType.isObjectArray() ? targetType.javaType().getComponentType()
-                : targetType.isCollection() && targetType.isParameterizedType() ? targetType.parameterTypes().get(0).javaType() : null;
+        return convertRepeatedValue(field, values, targetType, null, -1);
+    }
 
-        if (elementClass != null && isDecodedElementClass(field, elementClass, targetType)) {
-            final Type<?> elementType = elementTypeOf(targetType, elementClass);
+    /**
+     * Converts a repeated field for a bean property of type {@code targetType} like
+     * {@link #convertRepeatedValue(Field, List, Type, NestedPlans, int)}. A value-wrapper property whose content type is a
+     * container that a {@code REPEATED} value is read into ({@code Optional<List<Instant>>}, {@code Holder<byte[][]>},
+     * {@code Nullable<List<Address>>}, {@code Optional<List<List<Long>>>}) or a {@link FieldValueList} holds what a property
+     * of the content type is given, converted to the content type.
+     *
+     * @param wrappedContainerType the content type of the property when it is a value wrapper of such a content (the plan's
+     *        {@code wrappedContainerTypes} entry of the column, see isRepeatedContentType), else {@code null}
+     * @throws RuntimeException if a repeated element cannot be decoded or converted, a nested record's schema is invalid,
+     *         or the requested container cannot be constructed or populated
+     */
+    private static Object convertRepeatedProperty(final Field field, final List<?> values, final Type<?> targetType, final Type<?> wrappedContainerType,
+            final NestedPlans nestedPlans, final int column) throws RuntimeException {
+        // WHY: the wrapper type has no element class, so the whole value went to the wrapper's JSON codec, which converted the
+        // raw element text (base64, epoch seconds, a RANGE literal) to the content's element type, and received a STRUCT element
+        // as a JSON object where the content's element type is a collection or array (Optional<List<List<Long>>> failed with
+        // ParsingException where a List<List<Long>> property reads the field values) and tried to construct a FieldValueList
+        // for an Optional<FieldValueList> ("No default constructor found"). Such a content is read here as a property of the
+        // content type is (a FieldValueList content takes the client's REPEATED value, as a FieldValueList property does), and
+        // then converted to the content type, as toEntity and extractData convert a property's value: convertRepeatedValue
+        // returns the unwrapped List for a content that is not parameterized (String[], Long[][]), which the wrapper must not
+        // hold. Any other wrapper property keeps the codec's result (JSON text for an Optional<String> or Optional<Object>).
+        if (wrappedContainerType != null) {
+            final Object content = values instanceof FieldValueList && FieldValueList.class.isAssignableFrom(wrappedContainerType.javaType()) ? values
+                    : convertRepeatedValue(field, values, wrappedContainerType, nestedPlans, column);
+
+            return wrapValue(targetType,
+                    content == null || isInstanceOf(wrappedContainerType.javaType(), content) ? content : N.convert(content, wrappedContainerType));
+        }
+
+        return convertRepeatedValue(field, values, targetType, nestedPlans, column);
+    }
+
+    // The class of the elements that convertRepeatedValue can decode one by one for a container type: the component type of
+    // an object array, the element class of a parameterized collection; null for any other type.
+    private static Class<?> repeatedElementClassOf(final Type<?> containerType) {
+        return containerType.isObjectArray() ? containerType.javaType().getComponentType()
+                : containerType.isCollection() && containerType.isParameterizedType() ? containerType.parameterTypes().get(0).javaType() : null;
+    }
+
+    // Whether a REPEATED value is read for the content type of a value-wrapper property by convertRepeatedProperty, as for a
+    // property of that type: a container whose elements convertRepeatedValue reads (repeatedElementClassOf), whether it
+    // decodes them one by one or hands them to the content type's codec, a FieldValueList, or an Iterable that is neither a
+    // Collection nor a bean (read as a List, see convertRepeatedValue). Asked once per plan column
+    // (BeanRowPlan.wrappedContainerTypes).
+    private static boolean isRepeatedContentType(final Type<?> contentType) {
+        return repeatedElementClassOf(contentType) != null || FieldValueList.class.isAssignableFrom(contentType.javaType())
+                || isBareIterableClass(contentType.javaType());
+    }
+
+    /**
+     * Converts a repeated field like {@link #convertRepeatedValue(Field, List, Type)}, for column {@code column} of the rows
+     * whose nested plans are {@code nestedPlans}, where the plan of {@code STRUCT} bean elements is reused across the column's values.
+     *
+     * @param nestedPlans the nested plans of the enclosing row plan (or of extractData), whose column {@code column} has
+     *        {@code field} and a property of {@code declaredType}, or {@code null} to build the element plan for this value only
+     * @param column the column index of {@code field}; ignored when {@code nestedPlans} is {@code null}
+     * @throws RuntimeException if a repeated element cannot be decoded or converted, a nested record's schema is invalid,
+     *         or the requested container cannot be constructed or populated
+     */
+    @SuppressWarnings({ "unchecked" })
+    private static Object convertRepeatedValue(final Field field, final List<?> values, final Type<?> declaredType, final NestedPlans nestedPlans,
+            final int column) throws RuntimeException {
+        // An Iterable type that is neither a Collection nor a bean, with an element type (Iterable<Long>, Iterable<Instant>), is
+        // read exactly as a List of that element type, which it receives. WHY: such a type has no container to create; its own
+        // codec returned the elements' JSON text, which no such property can hold ("Conversion returned java.lang.String for
+        // java.lang.Iterable"), and a List codec alone left out the native element decoding of a List property (an
+        // Iterable<com.google.cloud.Date> held the DATE text, an Iterable<Instant> failed on the epoch seconds).
+        final Type<?> targetType = declaredType.isParameterizedType() && isBareIterableClass(declaredType.javaType()) ? listTypeOf(declaredType) : declaredType;
+        final Class<?> elementClass = repeatedElementClassOf(targetType);
+        // The elements of a value-wrapper element type (List<Optional<Instant>>, Holder<byte[]>[]) are decoded for the wrapper's
+        // content type and then wrapped (see wrappedValueTypeOf): wrapperElementType is that element type and wrappedElementType
+        // its content type, both null for any other element type (whose own type is resolved only where it is needed).
+        final Type<?> wrapperElementType = elementClass != null && isValueWrapperClass(elementClass) ? elementTypeOf(targetType, elementClass) : null;
+        final Type<?> wrappedElementType = wrapperElementType == null ? null : wrappedValueTypeOf(wrapperElementType);
+        // The class each element is decoded for.
+        final Class<?> decodedClass = wrappedElementType == null ? elementClass : wrappedElementType.javaType();
+
+        if (elementClass != null && isDecodedElementClass(field, decodedClass, wrappedElementType, targetType)) {
+            // The type each element is decoded for.
+            final Type<?> elementType = wrappedElementType == null ? elementTypeOf(targetType, elementClass) : wrappedElementType;
             final Object[] array = targetType.isObjectArray() ? N.newArray(elementClass, values.size()) : null;
             final Collection<Object> collection = array == null ? newValueCollection(targetType.javaType(), values.size()) : null;
+
+            // The column-to-property plan of the STRUCT elements (all mapped to the same bean type with the same sub-schema),
+            // built on the first STRUCT element and reused. WHY: each element was mapped through readBean, which built a new
+            // plan (a property lookup per sub-field) for every element of every REPEATED STRUCT value. With the enclosing nested
+            // plans, it is also reused for the column's later values (the column's field and property type are fixed there), so a
+            // REPEATED STRUCT column of a mapped result (also one nested in a STRUCT, or extractData's) builds it once per result.
+            final FieldList elementFields = LegacySQLTypeName.RECORD.equals(field.getType()) ? field.getSubFields() : null; // field: non-null (isDecodedElementClass)
+            BeanRowPlan elementPlan = nestedPlans == null || elementFields == null ? null : nestedPlans.elementPlan(column, elementFields);
 
             // Repeated values may use a sequential List; indexed reads would make decoding quadratic.
             int index = 0;
             for (final Object element : values) {
-                final Object decoded = element instanceof FieldValue ? decodeRepeatedElement(field, (FieldValue) element, elementClass, elementType) : element;
+                Object decoded;
+
+                if (elementFields != null && element instanceof final FieldValue fieldValue && isRecordCell(fieldValue)) {
+                    // As readBean does, with the element sub-schema (an element carries none of its own).
+                    final FieldValueList struct = (FieldValueList) fieldValue.getValue();
+
+                    if (elementPlan == null) {
+                        elementPlan = new BeanRowPlan(ParserUtil.getBeanInfo(elementType.reflectType()), elementFields);
+
+                        if (nestedPlans != null) {
+                            nestedPlans.setElementPlan(column, elementPlan);
+                        }
+                    }
+
+                    checkFieldCount(elementFields, struct);
+                    decoded = toEntity(elementPlan, struct);
+                } else {
+                    decoded = element instanceof FieldValue ? decodeRepeatedElement(field, (FieldValue) element, decodedClass, elementType) : element;
+                }
+
+                if (wrappedElementType != null) {
+                    // A NULL element stays what the wrapper's JSON codec, which read such a container before, gives it: an
+                    // empty Optional or Nullable, null for a Holder.
+                    decoded = decoded == null ? (wrapperElementType.isOptionalOrNullable() ? wrapperElementType.defaultValue() : null)
+                            : element instanceof FieldValue ? wrapValue(wrapperElementType, decoded) : N.convert(decoded, wrapperElementType);
+                }
 
                 if (array == null) {
                     // An element the property's collection rejects (null in an ArrayBlockingQueue, ArrayDeque or TreeSet,
@@ -976,16 +1662,86 @@ public class BigQueryExecutor {
             return array == null ? toRowClass(collection, targetType.javaType()) : array;
         }
 
+        final Object typedMaps = readRepeatedMapsOfTypedCollections(field, values, targetType, elementClass, wrappedElementType);
+
+        if (typedMaps != null) {
+            return typedMaps;
+        }
+
         // A STRUCT element of a Collection or array element type (List<List<Long>>, Long[][], List<Object[]>) is unwrapped as
         // the List of its field values, as a STRUCT cell read into a Collection property or an array is (readStructProperty,
         // readRow), and then typed by the codec. The Map that rows and other element types get was rejected by a typed
         // element codec ("{"a": "1", "b": "2"} is not a valid Long"), turned into its JSON text for List<List<String>>, and
         // stored as is in a List<List<Object>> / List<Object[]>, whose elements must be Lists / arrays.
-        final boolean recordsAsValueLists = elementClass != null && (Collection.class.isAssignableFrom(elementClass) || elementClass.isArray());
+        // Both tests below are made for decodedClass, the content class of a value-wrapper element type, by which the element
+        // is read before it is wrapped. WHY: made for the wrapper class, a List<Optional<List<Long>>> element was given the
+        // Map and failed in the codec ("A JSON object cannot be read as List<Long>"), and a List<Optional<Iterable<Object>>>
+        // held an Optional of a HashMap, where the plain element types List<Long> and Iterable<Object> are read or rejected.
+        final boolean recordsAsValueLists = decodedClass != null && (Collection.class.isAssignableFrom(decodedClass) || decodedClass.isArray());
+
+        // A STRUCT element of an Iterable element type that is neither a Collection nor a bean (List<Iterable<Object>>) is
+        // rejected as a STRUCT cell of that type is (checkStructTarget). WHY: it was unwrapped as a Map and stored as is, so a
+        // List<Iterable<Object>> property held HashMaps and failed with ClassCastException only where an element was read.
+        if (decodedClass != null && field != null && !recordsAsValueLists && LegacySQLTypeName.RECORD.equals(field.getType())) {
+            for (final Object element : values) {
+                if (element instanceof final FieldValue fieldValue && isRecordCell(fieldValue)) {
+                    checkStructTarget(field, decodedClass);
+                    break;
+                }
+            }
+        }
         final Object unwrapped = unwrapRepeatedValue(field, values, recordsAsValueLists);
         return targetType.isParameterizedType() || targetType.javaType() == ArrayBlockingQueue.class
                 ? valueOfJson(targetType, unwrapped, i -> field == null ? String.valueOf(i) : field.getName())
                 : unwrapped;
+    }
+
+    /**
+     * Reads the STRUCT elements of a REPEATED STRUCT field into a container (or object array) of maps of typed collections
+     * ({@code List<Map<String, List<com.google.cloud.Date>>>}, {@code Map<String, List<Long>>[]}), each element as
+     * {@link #readMapOfTypedCollections} reads a STRUCT cell of that map type; {@code null} for any other field, target type or
+     * element, which the caller then reads as before.
+     *
+     * <p><b>WHY:</b> such an element is no bean, so it was unwrapped as the map of its fields' text and given to the JSON codec,
+     * which left the DATE text in a {@code List<com.google.cloud.Date>} (a ClassCastException where an element was read), where
+     * the same map read from a STRUCT cell holds Dates.</p>
+     */
+    private static Object readRepeatedMapsOfTypedCollections(final Field field, final List<?> values, final Type<?> targetType, final Class<?> elementClass,
+            final Type<?> wrappedElementType) {
+        if (field == null || elementClass == null || wrappedElementType != null || !Map.class.isAssignableFrom(elementClass) || values.isEmpty()
+                || !LegacySQLTypeName.RECORD.equals(field.getType()) || field.getSubFields() == null) {
+            return null;
+        }
+
+        final Type<?> elementType = elementTypeOf(targetType, elementClass);
+        final Object[] array = targetType.isObjectArray() ? N.newArray(elementClass, values.size()) : null;
+        final Collection<Object> collection = array == null ? newValueCollection(targetType.javaType(), values.size()) : null;
+        int index = 0;
+
+        for (final Object element : values) {
+            if (!(element instanceof final FieldValue fieldValue) || !isRecordCell(fieldValue)) {
+                return null;
+            }
+
+            final Object map = readMapOfTypedCollections(field.getSubFields(), (FieldValueList) fieldValue.getValue(), elementType);
+
+            if (map == null) {
+                return null;
+            }
+
+            if (array == null) {
+                addPropertyElement(collection, field.getName(), map);
+            } else {
+                array[index++] = map;
+            }
+        }
+
+        return array == null ? toRowClass(collection, targetType.javaType()) : array;
+    }
+
+    // The List type of the element type of a parameterized Iterable type (List<Long> for Iterable<Long>).
+    private static Type<?> listTypeOf(final Type<?> iterableType) {
+        return N.typeOf("java.util.List<" + iterableType.parameterTypes().get(0).name() + ">");
     }
 
     // WHY: the JSON codec of a collection type, and N.convert to one, create the container with a no-argument constructor,
@@ -1124,7 +1880,11 @@ public class BigQueryExecutor {
     // types with bean accessors (GregorianCalendar, ByteBuffer), which toEntity would populate from same-named
     // sub-fields instead of failing. A generic element bean (e.g. G<Long>) is decoded too: it is mapped with its type
     // arguments (readBean), so its type-variable properties are converted (and TIMESTAMP/BYTES/TIME decoded) for them.
-    private static boolean isDecodedElementClass(final Field field, final Class<?> elementClass, final Type<?> containerType) {
+    // elementClass is the class the elements are decoded for: the content class of a value-wrapper element type (see
+    // wrappedValueTypeOf), with wrappedElementType its content type, else the container's own element class, with a null
+    // wrappedElementType (the element's full type is then resolved from the container, only for a RECORD field).
+    private static boolean isDecodedElementClass(final Field field, final Class<?> elementClass, final Type<?> wrappedElementType,
+            final Type<?> containerType) {
         if (field == null) { // single-value read of a result without a schema: nothing to decode by
             return false;
         }
@@ -1132,13 +1892,14 @@ public class BigQueryExecutor {
         final LegacySQLTypeName fieldType = field.getType();
 
         if (LegacySQLTypeName.RECORD.equals(fieldType)) {
-            return elementTypeOf(containerType, elementClass).isBean();
+            return (wrappedElementType == null ? elementTypeOf(containerType, elementClass) : wrappedElementType).isBean();
         }
 
         return (LegacySQLTypeName.BYTES.equals(fieldType) && (elementClass == byte[].class || elementClass == ByteBuffer.class))
                 || (LegacySQLTypeName.TIMESTAMP.equals(fieldType) && isDateTimeClass(elementClass))
                 || (LegacySQLTypeName.TIME.equals(fieldType) && elementClass == java.sql.Time.class)
-                || (LegacySQLTypeName.DATE.equals(fieldType) && elementClass == com.google.cloud.Date.class);
+                || (LegacySQLTypeName.DATE.equals(fieldType) && elementClass == com.google.cloud.Date.class)
+                || (LegacySQLTypeName.RANGE.equals(fieldType) && (elementClass == Range.class || CharSequence.class.isAssignableFrom(elementClass)));
     }
 
     // The full type of a container's elements, including type arguments (GenericValue<Long> for List<GenericValue<Long>> or
@@ -1164,7 +1925,10 @@ public class BigQueryExecutor {
             return readBean(field.getSubFields(), (FieldValueList) element.getValue(), elementType);
         }
 
-        return decodeTypedValue(field, element, elementClass);
+        final Object decoded = decodeTypedValue(field, element, elementClass);
+        // decodeTypedValue returns text for a text target (a RANGE element's literal is a String), which must still be converted to the
+        // element class: a StringBuilder[] or List<StringBuilder> property cannot hold the String.
+        return decoded == null || elementClass.isInstance(decoded) ? decoded : N.convert(decoded, elementType);
     }
 
     // BigQuery returns a BYTES cell as base64 text and a TIMESTAMP cell as epoch seconds ("1.7189E9") or
@@ -1173,14 +1937,24 @@ public class BigQueryExecutor {
     // typed accessors when the target is a binary or date/time type. A TIME cell is HH:MM:SS[.ffffff], whose
     // fractional part the java.sql.Time conversion rejects, so it is parsed here for a java.sql.Time target, and a
     // DATE cell (YYYY-MM-DD) is parsed for a com.google.cloud.Date target, which the standard conversion cannot create.
-    // Apart from a RANGE cell read into a text target (see below), every other value (including the raw String for
-    // String/Object targets) is returned unchanged for the caller's normal conversion path.
+    // Apart from a RANGE cell read into a text target, and a RANGE literal String (as REPEATED elements carry it) parsed into a
+    // Range for a Range target or normalized for a text target (whether or not the field declares its range element type), every
+    // other value (including the raw String for String/Object targets) is returned unchanged for the caller's normal conversion path.
     /**
      * Decodes a BYTES, TIMESTAMP, TIME or DATE cell for a binary, date/time, {@code java.sql.Time} or {@code com.google.cloud.Date} target,
-     * and a RANGE cell for a {@code CharSequence} target; returns any other cell value unchanged.
+     * a RANGE cell (a {@code Range}, or the RANGE literal String that REPEATED elements carry) for a {@code CharSequence} target, and such
+     * a RANGE literal String for a {@code Range} target; returns any other cell value unchanged. A RANGE literal String is parsed or
+     * normalized whether or not {@code field} declares its range element type; without one, the parsed {@code Range} has no type.
+     * <p>
+     * {@code targetClass} is the class the value is read for. For a value-wrapper target with a declared content type (an
+     * {@code Optional<Instant>} bean property, a {@code List<Holder<byte[]>>} element) the caller passes the class of that content
+     * and wraps the decoded value (see decodePropertyValue, convertRepeatedValue and wrappedValueTypeOf). A wrapper class itself
+     * (a raw {@code Optional}, {@code Nullable}, {@code Holder} or {@code java.util.Optional} row or value class, whose content is
+     * {@code Object}) is not a class anything is decoded for, so its cell value is returned unchanged, as for {@code Object}.
      *
+     * @param targetClass the class the value is read for, or {@code null} to decode nothing
      * @throws RuntimeException if a BYTES value is not valid Base64, a TIMESTAMP value cannot be parsed, or its timestamp cannot be converted to the
-     *         requested date/time type, or a TIME or DATE value cannot be parsed
+     *         requested date/time type, or a TIME, DATE or RANGE literal value cannot be parsed
      */
     private static Object decodeTypedValue(final Field field, final FieldValue fieldValue, final Class<?> targetClass) throws RuntimeException {
         final Object value = fieldValue.getValue();
@@ -1233,6 +2007,18 @@ public class BigQueryExecutor {
             // conversion to it: N.convert failed with "Conversion returned java.lang.String", and a List<com.google.cloud.Date>
             // property silently kept the String texts. The DATE cell text ("YYYY-MM-DD") is the format parseDate reads.
             return com.google.cloud.Date.parseDate((String) value);
+        } else if (LegacySQLTypeName.RANGE.equals(fieldType)) {
+            // Inside REPEATED columns or REPEATED STRUCTs, FieldValueList.fromPb(list, null) has no schema and keeps RANGE
+            // values as raw literal Strings rather than Range objects. Parse them into Range for Range targets, and normalize
+            // NULL bounds to UNBOUNDED for CharSequence targets to match top-level RANGE cells. Parsed whether or not the field
+            // declares its range element type: Range.of(text, null) splits the bounds just the same (the Range then has no
+            // type). WHY: a schema without the element type left a List<Range>/Range[] target failing on the String and a
+            // String target keeping the NULL bound, unlike the same field with the element type.
+            if (targetClass == Range.class) {
+                return Range.of((String) value, field.getRangeElementType());
+            } else if (CharSequence.class.isAssignableFrom(targetClass)) {
+                return rangeLiteral(Range.of((String) value, field.getRangeElementType()));
+            }
         }
 
         return value;
@@ -1247,12 +2033,35 @@ public class BigQueryExecutor {
     }
 
     /**
-     * Decodes a cell for a bean property, then parses remaining scalar text with the property's configured reader.
+     * Decodes a cell for a bean property, then parses remaining scalar text with the property's configured reader. A cell that
+     * is decoded for the content type of a value-wrapper property is returned in that wrapper; the wrapper's other cells (text
+     * that needs no native decoding, {@code NULL}) are read as for any other property.
      *
+     * @param wrappedType the content type of the property when it is a value wrapper (see wrappedValueTypeOf), else {@code null}
      * @throws RuntimeException if BigQuery decoding or the property's configured conversion fails
      */
-    private static Object decodePropertyValue(final Field field, final FieldValue cell, final PropInfo propInfo) throws RuntimeException {
-        final Object value = decodeTypedValue(field, cell, propInfo.clazz);
+    private static Object decodePropertyValue(final Field field, final FieldValue cell, final PropInfo propInfo, final Type<?> wrappedType)
+            throws RuntimeException {
+        final Object value = decodeTypedValue(field, cell, wrappedType == null ? propInfo.clazz : wrappedType.javaType());
+
+        // decodeTypedValue returns the cell's own value where it decodes nothing, so another object is a value decoded for the
+        // wrapper's content class (see wrappedValueTypeOf for WHY it is decoded for that class). It is wrapped as it is:
+        // converting it to the wrapper type would hand the decoded value to the content type's codec again. A RANGE literal
+        // decoded for a text content is a String, which a StringBuilder content still has to be converted from, as for a
+        // repeated element (decodeRepeatedElement).
+        // A cell value that is not text and already is of a declared (non-Object) content class, the client's Range of a RANGE
+        // cell for an Optional<Range>, is wrapped as it is too. WHY: left to the conversion to the wrapper type, it is the
+        // content only where abacus-common passes an instance of the content class through; earlier versions converted its
+        // text, so the Optional<Range> held the Range's debug text. (Object content is not wrapped here: see the class Javadoc.)
+        if (wrappedType != null) {
+            final Class<?> contentClass = wrappedType.javaType();
+
+            if (value != cell.getValue()) {
+                return wrapValue(propInfo.jsonXmlType, contentClass.isInstance(value) ? value : N.convert(value, wrappedType));
+            } else if (value != null && !(value instanceof String) && contentClass != Object.class && contentClass.isInstance(value)) {
+                return wrapValue(propInfo.jsonXmlType, value);
+            }
+        }
 
         // General N.convert ignores date/number formats. Use the same reader as the JSON codec previously used for
         // repeated beans, after native BigQuery decoding. Text properties stay on their existing assignment path so
@@ -1621,6 +2430,11 @@ public class BigQueryExecutor {
             return rowClass == null ? null : N.defaultValueOf(rowClass);
         }
 
+        // A FieldValueList row class asks for the client's raw row, which is returned as is (see isRawRowClass).
+        if (isRawRowClass(rowClass, row)) {
+            return (T) row;
+        }
+
         final Type<?> rowType = rowClass == null ? null : N.typeOf(rowClass);
         final FieldList fields = schema == null ? getSchema(row) : schema;
 
@@ -1652,7 +2466,7 @@ public class BigQueryExecutor {
 
             if (isRepeatedCell(cell)) {
                 res = readRepeatedCell(fields.get(0), (List<?>) cell.getValue(), rowClass);
-            } else if (isRecordCell(cell) && !rowClass.isInstance(cell.getValue())) {
+            } else if (isRecordCell(cell) && !keepsRawRecord(rowClass, cell.getValue())) {
                 res = readRecordCell(fields.get(0), (FieldValueList) cell.getValue(), rowClass);
             } else {
                 value = decodeTypedValue(fields.get(0), cell, rowClass);
@@ -1696,7 +2510,29 @@ public class BigQueryExecutor {
                         : N.newCollection((Class<Collection>) collectionClass);
     }
 
+    // Whether a STRUCT cell's raw FieldValueList is returned as-is for targetClass instead of being read with the column's
+    // sub-schema. WHY: a FieldValueList IS a List<FieldValue>, so an instance check alone would hand Iterable targets
+    // (Iterable itself, or List/Collection as a queryForSingleValue value class) the raw FieldValue wrappers rather than
+    // the decoded values - those targets are read with the sub-schema instead (an Iterable target that is neither a Collection nor a bean is then rejected, see checkStructTarget). Targets that only an opaque holder can satisfy
+    // (Object, Serializable) keep the record. A FieldValueList target is checked first because it is itself Iterable and
+    // would otherwise be excluded too, although the raw record is exactly what it asks for (readRow cannot build one).
+    private static boolean keepsRawRecord(final Class<?> targetClass, final Object value) {
+        return FieldValueList.class.isAssignableFrom(targetClass) ? targetClass.isInstance(value)
+                : targetClass.isInstance(value) && !Iterable.class.isAssignableFrom(targetClass);
+    }
+
+    // Whether a row (or STRUCT value) of row class rowClass is the row itself: a FieldValueList row class, as in
+    // toList(result, FieldValueList.class), asks for the client's raw row, which stream(QueryJobConfiguration) also returns.
+    // WHY: FieldValueList is a List, so it took the Collection row branch, where N.newCollection cannot create one (it has no
+    // public constructor), and every row failed with IllegalArgumentException. The whole row is returned, also for a row of
+    // one STRUCT column (whose get(0) holds the STRUCT), as for a List row class; queryForSingleValue(FieldValueList.class)
+    // reads the first cell instead, so it returns the STRUCT itself.
+    private static boolean isRawRowClass(final Class<?> rowClass, final FieldValueList row) {
+        return rowClass != null && FieldValueList.class.isAssignableFrom(rowClass) && rowClass.isInstance(row);
+    }
+
     private static Object readCollectionRow(final FieldList fields, final FieldValueList row, final Class<?> rowClass) {
+        checkFieldCount(fields, row);
         final Collection<Object> values = newValueCollection(rowClass, fields.size());
 
         for (int i = 0; i < fields.size(); i++) {
@@ -1729,7 +2565,16 @@ public class BigQueryExecutor {
         final Object value = fieldValue.getValue();
 
         if (isRecordCell(fieldValue)) {
+            // WHY: a FieldValueList[] row (or element type) asks for the client's raw record, which the cell already is;
+            // readRow cannot rebuild one (FieldValueList has no public constructor and is not a supported row type), so the
+            // record is returned unchanged, as readRepeatedCell does for a REPEATED payload.
+            if (FieldValueList.class.isAssignableFrom(componentType) && componentType.isInstance(value)) {
+                return value;
+            }
+
             final Class<?> nestedRowClass = componentType.isAssignableFrom(Object[].class) ? Object[].class : componentType;
+            // An Iterable[] / Path[] row (or element type) is rejected as a STRUCT cell of that type is (see checkStructTarget).
+            checkStructTarget(field, nestedRowClass);
             return readRow(subFieldsOf(field), (FieldValueList) value, nestedRowClass);
         } else if (isRepeatedCell(fieldValue)) {
             // A REPEATED BYTES/TIMESTAMP cell holds base64 / epoch-seconds text per element: decode the elements by schema
@@ -1775,16 +2620,269 @@ public class BigQueryExecutor {
      * @throws RuntimeException if the record cannot be read or converted to {@code targetClass}
      */
     private static Object readRecordCell(final Field field, final FieldValueList struct, final Class<?> targetClass) throws RuntimeException {
+        checkStructTarget(field, targetClass);
+
         final Object converted = readRow(subFieldsOf(field), struct, targetClass);
 
         return converted == null && targetClass.isPrimitive() ? N.defaultValueOf(targetClass) : converted;
+    }
+
+    // A STRUCT cell read as the value of a row or value class (the scalar row mapper of toList, list and stream, and
+    // queryForSingleValue/queryForSingleNonNull) like readRecordCell. A null result (a one-field STRUCT whose field is NULL) is
+    // the class's default value, as a NULL cell is there: the empty value of a value-wrapper class (Optional, Nullable, Holder,
+    // java.util.Optional) and of a primitive optional class (OptionalInt, java.util.OptionalLong, ...), the default of a
+    // primitive, null for any other class. WHY: such a STRUCT was a null row for a wrapper or primitive-optional row class
+    // (toList, list, stream), Nullable[null] from queryForSingleValue and a NullPointerException from queryForSingleNonNull,
+    // where a NULL cell gives the empty value. Only the value read for the row or value class itself is defaulted: a STRUCT
+    // nested in the read STRUCT, a STRUCT element of an array row and a STRUCT bean property are read as before, as are the
+    // rows of N.convert's registered converter (whose NULL single-value row is null as well).
+    /**
+     * Converts a STRUCT cell to the row or value class {@code rowClass}.
+     *
+     * @throws RuntimeException if the record cannot be read or converted to {@code rowClass}
+     */
+    private static Object readRecordValue(final Field field, final FieldValueList struct, final Class<?> rowClass) throws RuntimeException {
+        final Object value = readRecordCell(field, struct, rowClass);
+
+        return value == null ? N.defaultValueOf(rowClass) : value;
+    }
+
+    // An Iterable type that is neither a Collection nor a bean (Iterable itself, an Iterable sub-interface, java.nio.file.Path)
+    // cannot hold a STRUCT value: the raw record is not given to it (keepsRawRecord, readStructProperty: its elements are
+    // FieldValue wrappers) and there is no container to create. WHY explicit: readRow mapped such a type as a single-value
+    // row, so the read failed with a misleading message, "Field count must be 1 to map a row to the single-value type" for a
+    // STRUCT of two or more fields, "Conversion returned java.lang.String for java.lang.Iterable" for a one-field STRUCT.
+    // (An Iterable bean, such as a bean class implementing Iterable, is mapped as a bean, as before.)
+    /**
+     * Rejects a {@code STRUCT} target type that is an {@link Iterable} but neither a {@link Collection} nor a bean.
+     *
+     * @throws IllegalArgumentException if {@code targetClass} is such a type
+     */
+    private static void checkStructTarget(final Field field, final Class<?> targetClass) throws IllegalArgumentException {
+        if (isBareIterableClass(targetClass)) {
+            throw new IllegalArgumentException("A STRUCT value" + (field == null ? "" : " of field '" + field.getName() + "'")
+                    + " cannot be read into the Iterable type " + ClassUtil.getCanonicalClassName(targetClass)
+                    + "; use a Collection (e.g. List), Map, array, bean, Object or FieldValueList type instead");
+        }
+    }
+
+    // An Iterable type that is neither a Collection nor a bean (Iterable itself, an Iterable sub-interface, java.nio.file.Path):
+    // it can hold only an Iterable value, and there is no container to create for it.
+    private static boolean isBareIterableClass(final Class<?> cls) {
+        return Iterable.class.isAssignableFrom(cls) && !Collection.class.isAssignableFrom(cls) && !N.typeOf(cls).isBean();
+    }
+
+    // Whether type declares such an Iterable (isBareIterableClass) as itself, as the content of a value wrapper, or as the
+    // element (a map's value) of a collection, map or array, at any depth: Iterable<Object>, Optional<Iterable<Object>>,
+    // List<Iterable<Object>>, Optional<Iterable<Long>>[]. Asked once per plan column (BeanRowPlan.bareIterableTypes).
+    private static boolean holdsBareIterable(final Type<?> type) {
+        final Class<?> cls = type.javaType();
+
+        if (isBareIterableClass(cls)) {
+            return true;
+        }
+
+        final Type<?> heldType = heldTypeOf(type);
+
+        return heldType != null && holdsBareIterable(heldType);
+    }
+
+    // The class of the Iterable that is neither a Collection nor a bean which the elements (a map's values) of the container
+    // type are, or which they wrap (List<Iterable<Long>>, Map<String, Optional<Iterable<Long>>>); null for any other type.
+    private static Class<?> bareIterableHeldClassOf(final Type<?> containerType) {
+        Type<?> heldType = heldTypeOf(containerType);
+
+        while (heldType != null && isValueWrapperClass(heldType.javaType())) {
+            heldType = heldType.elementType();
+        }
+
+        return heldType != null && isBareIterableClass(heldType.javaType()) ? heldType.javaType() : null;
+    }
+
+    // The type of the values type holds: the content of a value wrapper, the component of an object array, the element of a
+    // collection, the value of a map; null for any other type (or a raw one).
+    private static Type<?> heldTypeOf(final Type<?> type) {
+        if (isValueWrapperClass(type.javaType())) {
+            return type.elementType();
+        }
+
+        if (!(type.isObjectArray() || type.isCollection() || type.isMap())) {
+            return null;
+        }
+
+        final List<Type<?>> parameterTypes = type.parameterTypes();
+
+        return parameterTypes.isEmpty() ? null : parameterTypes.get(parameterTypes.size() - 1);
+    }
+
+    // A value read for the property propInfo of a column whose property type declares such an Iterable (bareIterableType, the
+    // plan's bareIterableTypes entry): converted to the property type as it is stored (toPropertyType: a REPEATED value read for
+    // an array property is still the List of its elements), then checked (toBareIterables). Any other value as is.
+    private static Object checkBareIterables(final Type<?> bareIterableType, final PropInfo propInfo, final Object value) throws IllegalArgumentException {
+        return bareIterableType == null ? value : toBareIterables(bareIterableType, toPropertyType(propInfo, value));
+    }
+
+    // WHY: the JSON codec of a container type, and the conversion of a value wrapper, keep a scalar where the type declares such
+    // an Iterable (they have no container to create for it): a STRUCT field, REPEATED element or scalar cell read into a
+    // List<Iterable<Object>>, Optional<Iterable<Object>>, List<Optional<Iterable<Object>>> or Optional<Iterable<Object>>[]
+    // property held its text (Optional("7") where an Iterable is declared), where a plain Iterable<Object> property, and an
+    // Iterable<Object>[] element, reject it.
+    /**
+     * Converts every value that {@code value}, read for a property of type {@code type} (see holdsBareIterable), holds where
+     * {@code type} declares an {@link Iterable} that is neither a {@code Collection} nor a bean, and that is not an
+     * {@code Iterable}, to that type, as toEntity converts a property value of that type: such a conversion of a scalar fails.
+     * An {@code Iterable} held there whose elements are not of the declared element type is read again for it (typedIterable).
+     * Containers and arrays are changed in place (a container that rejects changes, such as an {@code ImmutableList}, is
+     * replaced by a new one of its class), a value wrapper is replaced.
+     *
+     * @param type the property type, or {@code null} to return {@code value} as is
+     * @throws IllegalArgumentException if such a value cannot be converted to the declared {@code Iterable} type
+     */
+    @SuppressWarnings("unchecked")
+    private static Object toBareIterables(final Type<?> type, final Object value) throws IllegalArgumentException {
+        if (type == null || value == null) {
+            return value;
+        }
+
+        final Class<?> cls = type.javaType();
+
+        if (isBareIterableClass(cls)) {
+            return cls.isInstance(value) ? typedIterable(type, value) : N.convert(value, type);
+        }
+
+        final Type<?> heldType = heldTypeOf(type);
+
+        if (heldType == null) {
+            return value;
+        }
+
+        if (isValueWrapperClass(cls)) {
+            final Object content = contentOf(value);
+            final Object converted = toBareIterables(heldType, content);
+
+            return converted == content ? value : wrapIn(cls, converted);
+        }
+
+        if (value instanceof final Object[] array) {
+            for (int i = 0; i < array.length; i++) {
+                array[i] = toBareIterables(heldType, array[i]);
+            }
+        } else if (value instanceof final Collection<?> c) {
+            final List<Object> elements = new ArrayList<>(c.size());
+            boolean changed = false;
+
+            for (final Object element : c) {
+                final Object converted = toBareIterables(heldType, element);
+                elements.add(converted);
+                changed |= converted != element;
+            }
+
+            if (changed) {
+                try {
+                    if (value instanceof final List<?> list) {
+                        final ListIterator<Object> iter = ((List<Object>) list).listIterator();
+
+                        for (final Object element : elements) {
+                            iter.next();
+                            iter.set(element);
+                        }
+                    } else {
+                        c.clear();
+                        ((Collection<Object>) c).addAll(elements);
+                    }
+                } catch (final UnsupportedOperationException e) {
+                    // WHY: the property's own container class (an ImmutableList<Iterable<Long>> or ImmutableSet, created by
+                    // toPropertyType) rejects any change, which failed the whole read; a new one of that class holds the
+                    // converted elements instead (nothing was changed: an immutable container rejects the first change).
+                    return N.convert(elements, cls);
+                }
+            }
+        } else if (value instanceof final Map<?, ?> map) {
+            final Map<Object, Object> entries = N.newLinkedHashMap(map.size());
+            boolean changed = false;
+
+            for (final Map.Entry<?, ?> entry : map.entrySet()) {
+                final Object converted = toBareIterables(heldType, entry.getValue());
+                entries.put(entry.getKey(), converted);
+                changed |= converted != entry.getValue();
+            }
+
+            if (changed) {
+                try {
+                    ((Map<Object, Object>) map).putAll(entries);
+                } catch (final UnsupportedOperationException e) {
+                    // WHY: as for a collection above, an ImmutableMap<String, Iterable<Long>> property's map rejects the change
+                    return N.convert(entries, cls);
+                }
+            }
+        }
+
+        return value;
+    }
+
+    // An Iterable value held where the Iterable type type (isBareIterableClass) with a declared element type is declared: as is
+    // when every element is of that element class, else read again by the codec of a List of the element type (the cell is no
+    // longer at hand, so from the elements' text, without native decoding), and every element that is still not of the element
+    // class is converted to the element type, which fails where it cannot be built (IllegalArgumentException "Conversion
+    // returned java.lang.String for ..."). WHY: the JSON codec of a container gave such an element the List of a REPEATED
+    // field's elements as text, an Iterable<Long> holding the Strings "1" and "2" in a Map<String, Iterable<Long>> or
+    // List<Iterable<Long>> read from a STRUCT; and the List codec keeps the text of an element class it cannot build from text
+    // (com.google.cloud.Date, java.nio.file.Path), which no element of such an Iterable may hold. Only the elements' own class
+    // is checked: the elements of an element (the Longs of an Iterable<List<Long>>) are as the codec gives them.
+    @SuppressWarnings("unchecked")
+    private static Object typedIterable(final Type<?> type, final Object value) {
+        final List<Type<?>> parameterTypes = type.parameterTypes();
+        final Class<?> elementClass = parameterTypes.isEmpty() ? Object.class : parameterTypes.get(0).javaType();
+
+        if (elementClass == Object.class || isOfElementClass((Iterable<?>) value, elementClass)) {
+            return value;
+        }
+
+        final Type<?> elementType = parameterTypes.get(0);
+        final List<Object> elements = new ArrayList<>((Collection<Object>) listTypeOf(type).valueOf(N.toJson(value)));
+
+        for (final ListIterator<Object> iter = elements.listIterator(); iter.hasNext();) {
+            final Object element = iter.next();
+
+            if (element != null && !isInstanceOf(elementClass, element)) {
+                iter.set(N.convert(element, elementType));
+            }
+        }
+
+        return elements;
+    }
+
+    // Whether every non-null element of iterable is of elementClass.
+    private static boolean isOfElementClass(final Iterable<?> iterable, final Class<?> elementClass) {
+        for (final Object element : iterable) {
+            if (element != null && !isInstanceOf(elementClass, element)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    // The content of a value wrapper (null for an empty one, or for a value that is no value wrapper).
+    private static Object contentOf(final Object wrapper) {
+        return wrapper instanceof final Optional<?> optional ? optional.orElseNull()
+                : wrapper instanceof final Nullable<?> nullable ? nullable.orElseNull()
+                        : wrapper instanceof final Holder<?> holder ? holder.value()
+                                : wrapper instanceof final java.util.Optional<?> jdkOptional ? jdkOptional.orElse(null) : null;
     }
 
     private static <T> Function<? super FieldValueList, ? extends T> createRowMapper(final Class<T> rowClass, final FieldList fields) {
         final Type<?> rowType = rowClass == null ? null : Type.of(rowClass);
         Function<? super FieldValueList, ? extends T> mapper = null;
 
-        if (rowType == null || rowType.isObjectArray()) {
+        if (rowClass != null && FieldValueList.class.isAssignableFrom(rowClass)) {
+            // The client's raw row, returned as is (see isRawRowClass); checked before the Collection branch, which cannot
+            // create a FieldValueList. Like stream(QueryJobConfiguration), nothing is decoded, so no schema is needed.
+            // (FieldValueList has only a private constructor, so rowClass is FieldValueList itself and every row is one.)
+            mapper = row -> (T) row;
+        } else if (rowType == null || rowType.isObjectArray()) {
+            final Class<?> componentType = rowClass == null ? Object.class : rowClass.getComponentType();
+
             mapper = new Function<>() {
                 private FieldList rowFields = fields;
                 private int fieldCount = fields == null ? 0 : fields.size();
@@ -1804,7 +2902,7 @@ public class BigQueryExecutor {
                         fieldCount = rowFields.size();
                     }
 
-                    final Class<?> componentType = rowClass == null ? Object.class : rowClass.getComponentType();
+                    checkFieldCount(rowFields, row);
                     final Object[] a = N.newArray(componentType, fieldCount);
 
                     for (int i = 0; i < fieldCount; i++) {
@@ -1839,6 +2937,12 @@ public class BigQueryExecutor {
         } else if (Map.class.isAssignableFrom(rowClass)) {
             mapper = new Function<>() {
                 private FieldList rowFields = fields;
+                // The map factory, looked up on the first row and then reused, instead of once per row. It is not resolved
+                // when the mapper is built: IntFunctions.ofMap rejects a row class it cannot create (an abstract Map subclass,
+                // one without a usable constructor) with IllegalArgumentException, and stream() documents row-conversion
+                // failures as raised during traversal, so stream(AbstractMap subclass, ...) must not throw before traversal
+                // (an empty result streams no rows at all). A failed lookup leaves this null, so each later row fails the same way.
+                private IntFunction<? extends Map<String, Object>> mapSupplier;
 
                 /**
                  * Converts one query row to the requested result type.
@@ -1855,13 +2959,25 @@ public class BigQueryExecutor {
                         rowFields = getSchema(row);
                     }
 
-                    return (T) toRowClass(toMap(rowFields, row, IntFunctions.ofMap((Class<Map>) rowClass)), rowClass);
+                    if (mapSupplier == null) {
+                        mapSupplier = IntFunctions.ofMap((Class<Map>) rowClass);
+                    }
+
+                    return (T) toRowClass(toMap(rowFields, row, mapSupplier), rowClass);
                 }
             };
         } else if (rowType.isBean()) {
             // Scalar types such as Calendar and ByteBuffer also expose bean accessors; keep them on the scalar decoding path.
             mapper = new Function<>() {
-                private FieldList rowFields = fields;
+                // The column-to-property plan, built on the first row and then reused for every row of the result. It is not
+                // built (nor the BeanInfo resolved) when the mapper is built, as the Map branch's map factory: the bean's
+                // metadata can be invalid (ParserUtil.getBeanInfo rejects, e.g., @JsonXmlField(dateFormat = "long") on a
+                // LocalDate property with UnsupportedOperationException), which is a row-conversion failure that stream()
+                // documents as raised during traversal, so an empty result streams no rows and does not fail at all. A failed
+                // build leaves this null, so each later row fails the same way. (A plain field: the plan's column-to-property
+                // mapping fields are final, so a race at most builds an equal plan twice; its nested-plan cache is filled
+                // lazily and benignly racy, a lost write only rebuilding an equal nested plan.)
+                private BeanRowPlan plan;
 
                 /**
                  * Converts one query row to the requested result type.
@@ -1873,18 +2989,17 @@ public class BigQueryExecutor {
                  */
                 @Override
                 public T apply(final FieldValueList row) throws RuntimeException {
-                    if (rowFields == null) {
-                        rowFields = getSchema(row);
+                    if (plan == null) {
+                        plan = new BeanRowPlan(ParserUtil.getBeanInfo(rowClass), fields == null ? getSchema(row) : fields);
                     }
 
-                    return toEntity(rowFields, row, rowClass);
+                    checkFieldCount(plan.fields, row);
+                    return toEntity(plan, row);
                 }
             };
         } else {
             mapper = new Function<>() {
-                private boolean isAssignable = false;
-                private Class<?> valueClass = null;
-                int fieldCount = -1;
+                private FieldList rowFields = fields;
 
                 /**
                  * Converts one query row to the requested result type.
@@ -1897,44 +3012,55 @@ public class BigQueryExecutor {
                 @SuppressWarnings("null")
                 @Override
                 public T apply(final FieldValueList row) throws RuntimeException {
-                    if (fieldCount < 0) {
-                        fieldCount = row.size();
+                    FieldList currentFields = rowFields;
 
-                        if (fieldCount != 1) {
-                            throw new IllegalArgumentException("Field count must be 1 to map a row to the single-value type: "
-                                    + ClassUtil.getCanonicalClassName(rowClass) + ", but the row has " + fieldCount + " columns");
+                    // Without a table schema, the schema attached to the row (if the client attached one) supplies the column
+                    // type, so a BYTES or TIMESTAMP value is still decoded by decodeTypedValue instead of being converted from its
+                    // base64 / epoch-seconds text. A row without one is read schema-less (raw text, no column-type decoding)
+                    // rather than failed, as before.
+                    if (currentFields == null) {
+                        currentFields = tryGetSchema(row);
+                        if (currentFields != null) {
+                            rowFields = currentFields;
                         }
                     }
 
-                    final Field field = fields == null ? null : fields.get(0);
+                    // Checked on every row, not only the first: a row narrower or wider than the schema would otherwise be
+                    // decoded with another column's field type, as the bean and map mappers already check per row.
+                    if (currentFields != null) {
+                        checkFieldCount(currentFields, row);
+                    }
+
+                    final int rowSize = row.size();
+
+                    if (rowSize != 1) {
+                        throw new IllegalArgumentException("Field count must be 1 to map a row to the single-value type: "
+                                + ClassUtil.getCanonicalClassName(rowClass) + ", but the row has " + rowSize + " columns");
+                    }
+
+                    final Field field = currentFields == null ? null : currentFields.get(0);
                     final FieldValue cell = row.get(0);
 
                     if (isRepeatedCell(cell)) {
                         return (T) readRepeatedCell(field, (List<?>) cell.getValue(), rowClass);
-                    } else if (isRecordCell(cell) && !rowClass.isInstance(cell.getValue())) {
-                        return (T) readRecordCell(field, (FieldValueList) cell.getValue(), rowClass);
+                    } else if (isRecordCell(cell) && !keepsRawRecord(rowClass, cell.getValue())) {
+                        return (T) readRecordValue(field, (FieldValueList) cell.getValue(), rowClass);
                     }
 
-                    // Decode before the cached-assignability fast path: a decoded BYTES/TIMESTAMP value's class
-                    // (not the raw cell String's) is what isAssignable was computed from.
                     final Object value = decodeTypedValue(field, cell, rowClass);
 
-                    if (isAssignable) {
+                    // Each value is tested on its own rather than by an assignability result cached from the first row, which is
+                    // the simpler rule: a value is returned as is when it already is of the row class, and converted otherwise.
+                    // A NULL cell is converted too, to the row class's default value, as the single-value reads convert it
+                    // (readSingleValue) and as readRecordValue gives it for a one-field STRUCT whose field is NULL: null for an
+                    // ordinary reference type, the default of a primitive, and the empty value of a value-wrapper row class and
+                    // of a primitive optional class (abacus-common's OptionalInt, OptionalLong, ..., and
+                    // java.util.OptionalInt/OptionalLong/OptionalDouble).
+                    if (value != null && rowClass.isInstance(value)) {
                         return (T) value;
                     }
 
-                    if (valueClass == null && value != null) {
-                        valueClass = value.getClass();
-                        isAssignable = rowClass.isAssignableFrom(valueClass);
-
-                        if (isAssignable) {
-                            return (T) value;
-                        } else {
-                            return N.convert(value, rowClass);
-                        }
-                    } else {
-                        return N.convert(value, rowClass);
-                    }
+                    return N.convert(value, rowClass);
                 }
             };
         }
@@ -1955,14 +3081,17 @@ public class BigQueryExecutor {
      *   <li>An object-array class (e.g. {@code Object[].class}) or {@code null} &rarr; each row is
      *       returned as an object array sized to the row width. {@code Object[]} rows keep the raw cell values; a typed
      *       array class (e.g. {@code Long[].class}) converts each cell to its component type.</li>
+     *   <li>{@link FieldValueList} &rarr; each row is returned as the client returned it, without decoding (for a row of one
+     *       {@code STRUCT} column, the row itself, not the {@code STRUCT}).</li>
      *   <li>A {@link Collection} subclass &rarr; each row becomes a collection of values in column
      *       order, subject to that collection's ordering, duplicate and null rules; a value it rejects, such as a {@code NULL}
      *       cell for an {@link ArrayBlockingQueue}, {@code ArrayDeque} or {@code TreeSet}, fails the row with
      *       {@link IllegalArgumentException} naming the column. An {@link ArrayBlockingQueue}
      *       has capacity for the row (at least one for an empty row); a {@link CopyOnWriteArrayList} is populated in bulk.</li>
-     *   <li>Any other class, including recognized scalar types such as {@link java.util.Calendar} and {@link ByteBuffer},
-     *       &rarr; the result is treated as a single-column scalar; the first column's value is converted to {@code targetClass}.
-     *       Rows with more than one column raise {@link IllegalArgumentException} during iteration.</li>
+     *   <li>Any other class, including primitive arrays (e.g. {@code byte[].class}) and recognized scalar types such as
+     *       {@link java.util.Calendar} and {@link ByteBuffer}, &rarr; the result is treated as a single-column scalar;
+     *       the first column's value is converted to {@code targetClass}. Rows with more than one column raise
+     *       {@link IllegalArgumentException} during iteration.</li>
      * </ul>
      *
      * <p><b>Usage Examples:</b></p>
@@ -1992,7 +3121,8 @@ public class BigQueryExecutor {
      *         result without {@link TableResult#getNumDmlAffectedRows() a DML affected-row count}: for a DML statement
      *         the client can report the affected-row count there, so the rows the result holds (none) are read instead
      * @throws IllegalArgumentException if {@code tableResult} is {@code null}, if {@code targetClass} is incompatible with the row width
-     *         (see scalar case above), if a {@code Map} or {@code Collection} row of {@code targetClass} rejects a cell value (see
+     *         (see scalar case above), if a row's value count differs from the result schema's field count (except for
+     *         {@code FieldValueList} rows), if a {@code Map} or {@code Collection} row of {@code targetClass} rejects a cell value (see
      *         above), or if the container of a collection or map property of an entity bean {@code targetClass} rejects a decoded
      *         element (see {@link #toEntity(FieldList, FieldValueList, Class)})
      * @throws ArithmeticException if the result has a schema and no DML affected-row count, and its reported row count exceeds
@@ -2058,10 +3188,18 @@ public class BigQueryExecutor {
      * all rows. {@code targetClass} drives per-column type conversion:
      * <ul>
      *   <li>If {@code targetClass} is an entity bean, each output column is converted to the
-     *       declared type of the matching bean property (resolved via the column-to-property name
-     *       map). Columns without a matching property are left unconverted, except that nested
-     *       {@code STRUCT} values become {@code Object[]}. A column whose property {@link #toEntity(FieldList, FieldValueList, Class)}
-     *       ignores (a read-only property, such as a getter-only property, whatever its direction) counts as a column
+     *       declared type of the matching bean property, resolved exactly as
+     *       {@link #toEntity(FieldList, FieldValueList, Class)} resolves it: the bean's property-name lookup, then the
+     *       column-to-property name map ({@code @Column}), then, for a column name containing a period, the dotted path
+     *       into nested bean properties at any depth (a column {@code address.zip} is typed by the {@code zip} property of
+     *       the {@code address} bean, also through a collection property such as {@code List<Address> addresses}), so
+     *       each non-null cell is the value the bean read would assign. A SQL {@code NULL} is always a {@code null} cell,
+     *       for every column, also where the property is a primitive ({@code long}) that the bean read leaves at its
+     *       default ({@code 0}): a Dataset keeps the distinction between {@code NULL} and {@code 0}. Columns without a matching property (including a dotted
+     *       name whose path does not resolve, such as one through a {@code Map} property) are left unconverted, except that nested
+     *       {@code STRUCT} values become {@code Object[]}. A column whose property {@code toEntity}
+     *       ignores (a read-only property, such as a getter-only property, whatever its direction, direct or the last
+     *       property of a dotted path) counts as a column
      *       without a matching property: its cells are kept raw (the cell text, a {@code List} for {@code REPEATED}, an
      *       {@code Object[]} for a {@code STRUCT}), whether or not they would convert to the property type, exactly as
      *       {@code toEntity} leaves that property untouched.</li>
@@ -2098,7 +3236,8 @@ public class BigQueryExecutor {
      *         {@code tableResult} has no schema. {@link TableResult#getTotalRows()} is not taken as the row count of a result
      *         with {@link TableResult#getNumDmlAffectedRows() a DML affected-row count} (the client can report the affected-row
      *         count there, with a schema): its rows (none for a DML statement) are read as they are
-     * @throws IllegalArgumentException if {@code tableResult} is {@code null}, or if the container of a collection or map property of
+     * @throws IllegalArgumentException if {@code tableResult} is {@code null}, if a row's value count differs from the result schema's
+     *         field count, or if the container of a collection or map property of
      *         an entity bean {@code targetClass} rejects a decoded element of its {@code STRUCT} or {@code REPEATED} column (see
      *         {@link #toEntity(FieldList, FieldValueList, Class)})
      * @throws ArithmeticException if the result has a schema and no DML affected-row count, and its reported row count exceeds
@@ -2131,10 +3270,18 @@ public class BigQueryExecutor {
         final PropInfo[] columnPropInfos = new PropInfo[fieldCount];
         final boolean isEntity = targetClass != null && N.typeOf(targetClass).isBean();
         final boolean isMap = targetClass != null && Map.class.isAssignableFrom(targetClass);
-        final Map<String, String> column2FieldNameMap = isEntity ? QueryUtil.columnToPropNameMap(targetClass) : null;
-        final BeanInfo entityInfo = isEntity ? ParserUtil.getBeanInfo(targetClass) : null;
+        // The column-to-property plan toEntity maps a row with (direct property, @Column name, dotted path into nested beans;
+        // read-only properties left out), so a column is typed by exactly the property the bean read assigns it to. WHY: the
+        // lookup was repeated here without the dotted-path step, so a column named "address.zip" had no property and its
+        // cells stayed the raw cell text ("42") where toList sets the Long 42 on the nested bean.
+        // Its nested plans are those of the bean values of STRUCT and REPEATED STRUCT property columns, built on a column's
+        // first such value and reused for its later rows. WHY: each cell built a new plan (a property lookup per sub-field)
+        // for every row.
+        final BeanRowPlan rowPlan = isEntity ? new BeanRowPlan(ParserUtil.getBeanInfo(targetClass), fields) : null;
+        final NestedPlans nestedPlans = isEntity ? rowPlan.nestedPlans : null;
+        // The plan's content types of the value-wrapper property columns, by which their cells are read, as toEntity reads them.
+        final Type<?>[] columnWrappedTypes = isEntity ? rowPlan.wrappedTypes : null;
         String columnName = null;
-        String propName = null;
         PropInfo propInfo = null;
 
         for (int i = 0; i < fieldCount; i++) {
@@ -2143,20 +3290,12 @@ public class BigQueryExecutor {
             columnList.add(new ArrayList<>(rowCount));
 
             if (isEntity) {
-                propInfo = entityInfo.getPropInfo(columnName);
-
-                if (propInfo == null && (propName = column2FieldNameMap.get(columnName)) != null) {
-                    propInfo = entityInfo.getPropInfo(propName);
-                }
-
-                // A direct column of a property toEntity ignores (read-only, toEntity's own test) is a
-                // column without a property here, decided once per column: toEntity never decodes or converts its value, so
-                // decoding it per cell for the Dataset failed reads toEntity completes (a getter-only Long under a STRING
-                // "abc" column: NumberFormatException; earlier, a REPEATED INT64 under a getter-only Long). The column keeps
-                // its raw cell values, like any unmatched column.
-                if (propInfo != null && propInfo.isReadOnlyProperty) {
-                    propInfo = null;
-                }
+                // A column of a property toEntity ignores (read-only, direct or the terminal of a dotted path, or a dotted
+                // name that resolves to no property path) has no property in the plan and is a column without a property
+                // here: toEntity never decodes or converts its value, so decoding it per cell for the Dataset failed reads
+                // toEntity completes (a getter-only Long under a STRING "abc" column: NumberFormatException; earlier, a
+                // REPEATED INT64 under a getter-only Long). The column keeps its raw cell values, like any unmatched column.
+                propInfo = rowPlan.propInfos[i];
 
                 columnPropInfos[i] = propInfo;
                 columnClasses[i] = propInfo == null ? null : propInfo.clazz;
@@ -2171,30 +3310,47 @@ public class BigQueryExecutor {
         Object value = null;
 
         for (final FieldValueList row : rows) {
+            checkFieldCount(fields, row);
+
             for (int i = 0; i < fieldCount; i++) {
                 final FieldValue cell = row.get(i);
-                // Bean-property columns share native decoding and configured text formats with toEntity; other columns stay raw.
-                value = columnPropInfos[i] == null ? cell.getValue() : decodePropertyValue(fields.get(i), cell, columnPropInfos[i]);
+                final PropInfo columnPropInfo = columnPropInfos[i];
+                final Class<?> columnClass = columnClasses[i];
+                final Type<?> wrappedType = columnPropInfo == null ? null : columnWrappedTypes[i];
+                // The read value is checked for the Iterable types its property declares, as toEntity checks it.
+                final Type<?> bareIterableType = columnPropInfo == null ? null : rowPlan.bareIterableTypes[i];
+                final Object rawValue = cell.getValue();
                 // A FieldValueList-typed property keeps the raw STRUCT or (client-decoded) REPEATED value, as in toEntity.
-                final boolean keepsRawValue = value instanceof FieldValueList && columnClasses[i] != null
-                        && FieldValueList.class.isAssignableFrom(columnClasses[i]);
+                final boolean keepsRawValue = rawValue instanceof FieldValueList && columnClass != null && FieldValueList.class.isAssignableFrom(columnClass);
 
                 // RECORD value. Note a FieldValueList IS a List, so a plain assignability check against a
                 // List-typed property would store the raw FieldValue wrappers; convert through readRow
                 // unless the property explicitly wants the raw FieldValueList (same rule as toEntity).
                 if (!keepsRawValue && isRecordCell(cell)) {
                     columnList.get(i)
-                            .add(columnPropInfos[i] == null ? readRow(subFieldsOf(fields.get(i)), (FieldValueList) value, columnClasses[i])
-                                    : readStructProperty(fields.get(i), (FieldValueList) value, columnPropInfos[i]));
+                            .add(columnPropInfo == null ? readRow(subFieldsOf(fields.get(i)), (FieldValueList) rawValue, columnClass)
+                                    : checkBareIterables(bareIterableType, columnPropInfo,
+                                            readStructProperty(fields.get(i), (FieldValueList) rawValue, columnPropInfo, wrappedType, nestedPlans, i)));
                 } else if (!keepsRawValue && isRepeatedCell(cell)) {
                     columnList.get(i)
-                            .add(columnPropInfos[i] == null ? unwrapRepeatedValue(fields.get(i), (List<?>) value)
-                                    : toPropertyType(columnPropInfos[i], convertRepeatedValue(fields.get(i), (List<?>) value, columnPropInfos[i].jsonXmlType)));
-                } else if (value == null || targetClass == null || isMap || columnClasses[i] == null || isInstanceOf(columnClasses[i], value)) {
-                    // isInstanceOf: a primitive property (int, long) takes the boxed value as is instead of N.convert per cell.
-                    columnList.get(i).add(value);
+                            .add(columnPropInfo == null ? unwrapRepeatedValue(fields.get(i), (List<?>) rawValue)
+                                    : checkBareIterables(bareIterableType, columnPropInfo, toPropertyType(columnPropInfo, convertRepeatedProperty(fields.get(i),
+                                            (List<?>) rawValue, columnPropInfo.jsonXmlType, rowPlan.wrappedContainerTypes[i], nestedPlans, i))));
                 } else {
-                    columnList.get(i).add(N.convert(value, columnClasses[i]));
+                    // Bean-property columns share native decoding and configured text formats with toEntity; other columns stay raw.
+                    value = columnPropInfo == null ? rawValue
+                            : checkBareIterables(bareIterableType, columnPropInfo, decodePropertyValue(fields.get(i), cell, columnPropInfo, wrappedType));
+
+                    if (value == null || targetClass == null || isMap || columnPropInfo == null || isInstanceOf(columnPropInfo.jsonXmlType.javaType(), value)) {
+                        // isInstanceOf: a primitive property (int, long) takes the boxed value as is instead of N.convert per cell.
+                        columnList.get(i).add(value);
+                    } else {
+                        // Converted with the property's full type, type arguments included, as toEntity converts it. Converting to
+                        // the raw class wrapped a non-text cell (the client's Range for a top-level RANGE cell) as the element of a
+                        // List<String>/Set<Long> column, a container holding the wrong element type, where toList rejects the row.
+                        // (Text cells were already parsed with the full type by decodePropertyValue.)
+                        columnList.get(i).add(N.convert(value, columnPropInfo.jsonXmlType));
+                    }
                 }
             }
         }
@@ -2462,10 +3618,13 @@ public class BigQueryExecutor {
      *               properties are excluded from the SET clause (mirroring insert semantics) — to set a
      *               column to NULL explicitly, use {@link #update(Class, Map, Condition)} with a typed
      *               {@code QueryParameterValue}
-     * @param primaryKeyNames the set of property names to use as primary key fields in the WHERE clause
+     * @param primaryKeyNames the set of property or column names (a column name, e.g. from {@code @Column}, is resolved to its property)
+     *                        to use as primary key fields in the WHERE clause, which names the resolved property's column (its
+     *                        {@code @Column} name, or its name under the executor's naming policy) whatever spelling was given; the
+     *                        keys are left out of the SET clause
      * @return the TableResult containing execution statistics including number of rows affected
      * @throws IllegalArgumentException if entity is null or is neither a bean nor an {@code @Entity}-annotated {@code Map} subclass, if
-     *         primaryKeyNames is null or empty, if a named primary-key property of the entity has a null or empty value, or if every non-key
+     *         primaryKeyNames is null or empty or contains a null or empty name, if a named primary-key property of the entity has a null or empty value, or if every non-key
      *         property of the entity is null or not updatable (e.g. {@code @ReadOnly}, {@code @NonUpdatable}, transient, or a sub-entity),
      *         leaving nothing to update
      * @throws RuntimeException if an entity property accessor or parameter converter fails, BigQuery rejects the statement or query job, or the
@@ -2483,8 +3642,8 @@ public class BigQueryExecutor {
     /**
      * Builds a parameterized statement using the configured naming policy.
      *
-     * @throws IllegalArgumentException if {@code primaryKeyNames} is null or empty, a key value is null or empty, there are no non-null non-key
-     *         properties, or a mapped property name is invalid
+     * @throws IllegalArgumentException if {@code primaryKeyNames} is null or empty or contains a null or empty name, a key value is null or
+     *         empty, there are no non-null non-key properties, or a mapped property name is invalid
      * @throws RuntimeException if reading or converting an entity property fails while constructing the statement
      */
     private SP prepareUpdate(final Object entity, final Set<String> primaryKeyNames) throws IllegalArgumentException, RuntimeException {
@@ -2497,10 +3656,45 @@ public class BigQueryExecutor {
         // the null filter through its bean accessors mixed the two views: the WHERE clause took a bean field instead of the
         // inserted key entry (updating another row, or none), and a null entry was not left out but bound as an untyped null.
         final Map<?, ?> mapEntity = entity instanceof Map ? (Map<?, ?>) entity : null;
+        final Map<String, String> column2PropNameMap = mapEntity == null ? QueryUtil.columnToPropNameMap(targetClass) : null;
         final List<Condition> conds = new ArrayList<>(primaryKeyNames.size());
+        final Set<String> excludedPropNames = new HashSet<>(primaryKeyNames.size() * 2);
 
         for (final String keyName : primaryKeyNames) {
-            final Object propVal = mapEntity == null ? entityInfo.getPropValue(entity, keyName) : mapEntity.get(keyName);
+            N.checkArgument(Strings.isNotEmpty(keyName), "Key name in primaryKeyNames cannot be null or empty: {}", primaryKeyNames);
+
+            final Object propVal;
+            // The name the WHERE condition is built with: the resolved property name when the key names a property. WHY: the
+            // SQL builder maps a property name to its column (@Column, or the naming policy), but emits any other name as
+            // written, so a key given by a lenient spelling ("customer_id" for customerId with @Column("cust_no")) or by its
+            // column spelling under another naming policy ("CUST_NO" under CAMEL_CASE, rendered "custNo") named a column
+            // that does not exist, while its value had been read from the resolved property.
+            String condPropName = keyName;
+
+            if (mapEntity == null) {
+                PropInfo keyProp = entityInfo.getPropInfo(keyName);
+                String mappedPropName;
+
+                // A key may be given by its column spelling (@Column("order_id"), or the naming policy's column name) rather than
+                // its property name: resolve it through columnToPropNameMap, as the row readers do. Both spellings are excluded from
+                // SET, so the key property is neither read through an unknown name nor written back into its own SET clause.
+                if (keyProp == null && (mappedPropName = column2PropNameMap.get(keyName)) != null) {
+                    keyProp = entityInfo.getPropInfo(mappedPropName);
+                }
+
+                if (keyProp != null) {
+                    propVal = keyProp.getPropValue(entity);
+                    excludedPropNames.add(keyProp.name);
+                    excludedPropNames.add(keyName);
+                    condPropName = keyProp.name;
+                } else {
+                    propVal = entityInfo.getPropValue(entity, keyName);
+                    excludedPropNames.add(keyName);
+                }
+            } else {
+                propVal = mapEntity.get(keyName);
+                excludedPropNames.add(keyName);
+            }
 
             // Fail fast with a clear message (mirroring entityToCondition): a null/empty key value
             // would otherwise surface as a generic error from buildQueryParameterValue.
@@ -2508,7 +3702,7 @@ public class BigQueryExecutor {
                 throw new IllegalArgumentException("No property value specified in entity for key names: " + primaryKeyNames);
             }
 
-            conds.add(Filters.eq(keyName, propVal));
+            conds.add(Filters.eq(condPropName, propVal));
         }
 
         // Null-valued properties are excluded from the SET clause (mirroring insert semantics):
@@ -2516,14 +3710,19 @@ public class BigQueryExecutor {
         // bean property can't express, so a null in the parameter list would fail in
         // buildQueryParameterValue. To set a column to NULL explicitly, use the Map-based
         // update(Class, Map, Condition) overload with a typed QueryParameterValue.
-        final Set<String> excludedPropNames = new HashSet<>(primaryKeyNames);
         boolean hasNonNullProp = false;
 
         if (mapEntity == null) {
-            for (final PropInfo propInfo : entityInfo.propInfoList) {
-                if (propInfo.getPropValue(entity) == null) {
+            // Only the properties the SET clause can contain (QueryUtil.updatePropNames, the builder's own selection) are scanned:
+            // walking every bean property called the getters of @ReadOnly/@NonUpdatable/transient properties, which may compute or
+            // fail, and counted their non-null values as something to update, so an entity with nothing updatable passed the
+            // "nothing to update" check and the statement failed later with an empty SET clause.
+            for (final String propName : QueryUtil.updatePropNames(targetClass, excludedPropNames)) {
+                final PropInfo propInfo = entityInfo.getPropInfo(propName);
+
+                if (propInfo != null && propInfo.getPropValue(entity) == null) {
                     excludedPropNames.add(propInfo.name);
-                } else if (!excludedPropNames.contains(propInfo.name)) {
+                } else {
                     hasNonNullProp = true;
                 }
             }
@@ -2884,7 +4083,7 @@ public class BigQueryExecutor {
             return Filters.eq(keyNames.get(0), ids[0]);
         }
 
-        final List<Condition> conds = new ArrayList<>();
+        final List<Condition> conds = new ArrayList<>(ids.length);
         final Iterator<String> iter = keyNames.iterator();
 
         for (final Object id : ids) {
@@ -3062,7 +4261,7 @@ public class BigQueryExecutor {
             throws IllegalArgumentException, RuntimeException, ArithmeticException {
         final SP sp = prepareQuery(targetClass, N.asList(propName), whereClause, 1);
 
-        return queryForSingleValue(valueClass, sp.query(), sp.parameters().toArray());
+        return queryForSingleValue(execute(sp), valueClass);
     }
 
     /**
@@ -3116,7 +4315,10 @@ public class BigQueryExecutor {
      */
     public final <V> Nullable<V> queryForSingleValue(final Class<V> valueClass, final String query, final Object... parameters)
             throws IllegalArgumentException, RuntimeException, ArithmeticException {
-        final TableResult tableResult = execute(query, parameters);
+        return queryForSingleValue(execute(query, parameters), valueClass);
+    }
+
+    private static <V> Nullable<V> queryForSingleValue(final TableResult tableResult, final Class<V> valueClass) {
         // A DML statement has no result rows, but getTotalRows() can still be positive: the client reports the
         // affected-row count there (with a schema) when the statement completes within jobs.query, and for an Arrow result
         // (the job fallback reports the server's result-set count; the DML count itself is getNumDmlAffectedRows()). It is a row count only
@@ -3131,7 +4333,7 @@ public class BigQueryExecutor {
         }
 
         final FieldValueList row = iter.next();
-        return Nullable.of(readSingleValue(firstField(tableResult), row.get(0), valueClass));
+        return Nullable.of(readSingleValue(firstField(tableResult, row), row.get(0), valueClass));
     }
 
     /**
@@ -3190,7 +4392,7 @@ public class BigQueryExecutor {
             throws IllegalArgumentException, RuntimeException, ArithmeticException, NullPointerException {
         final SP sp = prepareQuery(targetClass, N.asList(propName), whereClause, 1);
 
-        return queryForSingleNonNull(valueClass, sp.query(), sp.parameters().toArray());
+        return queryForSingleNonNull(execute(sp), valueClass);
     }
 
     /**
@@ -3248,7 +4450,10 @@ public class BigQueryExecutor {
      */
     public final <V> Optional<V> queryForSingleNonNull(final Class<V> valueClass, final String query, final Object... parameters)
             throws IllegalArgumentException, RuntimeException, ArithmeticException, NullPointerException {
-        final TableResult tableResult = execute(query, parameters);
+        return queryForSingleNonNull(execute(query, parameters), valueClass);
+    }
+
+    private static <V> Optional<V> queryForSingleNonNull(final TableResult tableResult, final Class<V> valueClass) {
         // A DML statement has no result rows, but getTotalRows() can still be positive: the client reports the
         // affected-row count there (with a schema) when the statement completes within jobs.query, and for an Arrow result
         // (the job fallback reports the server's result-set count; the DML count itself is getNumDmlAffectedRows()). It is a row count only
@@ -3263,32 +4468,34 @@ public class BigQueryExecutor {
         }
 
         final FieldValueList row = iter.next();
-        return Optional.of(readSingleValue(firstField(tableResult), row.get(0), valueClass));
+        return Optional.of(readSingleValue(firstField(tableResult, row), row.get(0), valueClass));
     }
 
     // Converts the first cell of a single-value query to valueClass. A REPEATED cell is unwrapped and converted like an
     // array-row element (a FieldValueList valueClass keeps the raw payload). A STRUCT cell is a FieldValueList, which IS a List: since abacus-common 8.1, N.convert returns a
     // source that is already an instance of the target unchanged instead of calling the registered readRow converter, so a
-    // List/Collection target would receive the raw FieldValue wrappers. A STRUCT is therefore read directly (with the
-    // column's sub-schema) for a Collection target and for any target it is not an instance of; Object keeps the record.
+    // List/Collection/Iterable target would receive the raw FieldValue wrappers. A STRUCT is therefore read directly (with the
+    // column's sub-schema) whenever keepsRawRecord is false; Object, Serializable and FieldValueList keep the record.
     @SuppressWarnings("unchecked")
     private static <V> V readSingleValue(final Field field, final FieldValue fieldValue, final Class<V> valueClass) {
         if (valueClass != null) {
             if (isRepeatedCell(fieldValue)) {
                 return (V) readRepeatedCell(field, (List<?>) fieldValue.getValue(), valueClass);
-            } else if (isRecordCell(fieldValue) && (!valueClass.isInstance(fieldValue.getValue())
-                    || (Collection.class.isAssignableFrom(valueClass) && !FieldValueList.class.isAssignableFrom(valueClass)))) {
-                return (V) readRecordCell(field, (FieldValueList) fieldValue.getValue(), valueClass);
+            } else if (isRecordCell(fieldValue) && !keepsRawRecord(valueClass, fieldValue.getValue())) {
+                return (V) readRecordValue(field, (FieldValueList) fieldValue.getValue(), valueClass);
             }
         }
 
         return N.convert(decodeTypedValue(field, fieldValue, valueClass), valueClass);
     }
 
-    // The result's first column definition (drives BYTES/TIMESTAMP decoding), or null when no schema is available.
-    private static Field firstField(final TableResult tableResult) {
+    // The result's first column definition (drives BYTES/TIMESTAMP decoding), or, for a result without a schema, that of the
+    // schema attached to the row (as stream's scalar row mapper does); null when neither is available.
+    // WHY: without the fallback a schema-less result read its BYTES cell's base64 text as the value ("AQID" for byte[] failed
+    // with NumberFormatException), while stream(byte[].class, ...) on the same result decoded it.
+    private static Field firstField(final TableResult tableResult, final FieldValueList row) {
         final Schema schema = tableResult.getSchema();
-        final FieldList fields = schema == null ? null : schema.getFields();
+        final FieldList fields = schema == null ? tryGetSchema(row) : schema.getFields();
 
         return N.isEmpty(fields) ? null : fields.get(0);
     }
@@ -3319,8 +4526,9 @@ public class BigQueryExecutor {
      * @param targetClass the class representing the target table
      * @param whereClause the condition to filter records, or {@code null} to select all rows
      * @return a Dataset containing all matching records in columnar format
-     * @throws IllegalArgumentException if {@code targetClass} is null or declares no selectable property, or if {@code whereClause} has a
-     *         null operator or is or contains a {@code Criteria}, SQL clause, JOIN, or other non-predicate condition rejected by the SQL builder
+     * @throws IllegalArgumentException if {@code targetClass} is null or declares no selectable property, if {@code whereClause} has a
+     *         null operator or is or contains a {@code Criteria}, SQL clause, JOIN, or other non-predicate condition rejected by the SQL builder,
+     *         or if a returned row's value count differs from the result schema's field count
      * @throws RuntimeException if parameter conversion fails, BigQuery rejects the query or fetching a result page fails, the waiting thread is
      *         interrupted, or a returned value cannot be decoded or mapped to the requested Java type
      * @throws ArithmeticException if the result has a schema and no DML affected-row count, and its reported row count exceeds
@@ -3361,9 +4569,9 @@ public class BigQueryExecutor {
      * @param whereClause the condition to filter records, or {@code null} to select all rows
      * @return a Dataset containing matching records for the selected columns in columnar format
      * @throws IllegalArgumentException if {@code targetClass} is null; if {@code selectPropNames} contains a null, empty, or blank element;
-     *         if {@code selectPropNames} is null or empty and {@code targetClass} declares no selectable property; or if {@code whereClause}
+     *         if {@code selectPropNames} is null or empty and {@code targetClass} declares no selectable property; if {@code whereClause}
      *         has a null operator or is or contains a {@code Criteria}, SQL clause, JOIN, or other non-predicate condition rejected by the SQL
-     *         builder
+     *         builder; or if a returned row's value count differs from the result schema's field count
      * @throws RuntimeException if parameter conversion fails, BigQuery rejects the query or fetching a result page fails, the waiting thread is
      *         interrupted, or a returned value cannot be decoded or mapped to the requested Java type
      * @throws ArithmeticException if the result has a schema and no DML affected-row count, and its reported row count exceeds
@@ -3374,7 +4582,7 @@ public class BigQueryExecutor {
             throws IllegalArgumentException, RuntimeException, ArithmeticException {
         final SP sp = prepareQuery(targetClass, selectPropNames, whereClause);
 
-        return query(targetClass, sp.query(), sp.parameters().toArray());
+        return extractData(execute(sp), targetClass);
     }
 
     /**
@@ -3408,8 +4616,8 @@ public class BigQueryExecutor {
      * @param query the SQL query string with ? parameter placeholders
      * @param parameters the parameter values to bind to the query
      * @return a Dataset containing query results in columnar format
-     * @throws IllegalArgumentException if {@code query} is null or empty, or any positional parameter is an untyped null (wrap SQL nulls in a
-     *         typed {@code QueryParameterValue})
+     * @throws IllegalArgumentException if {@code query} is null or empty, if any positional parameter is an untyped null (wrap SQL nulls in a
+     *         typed {@code QueryParameterValue}), or if a returned row's value count differs from the result schema's field count
      * @throws RuntimeException if parameter conversion fails, BigQuery rejects the query or fetching a result page fails, the waiting thread is
      *         interrupted, or a returned value cannot be decoded or mapped to the requested Java type
      * @throws ArithmeticException if the result has a schema and no DML affected-row count, and its reported row count exceeds
@@ -3456,8 +4664,9 @@ public class BigQueryExecutor {
      * @param targetClass the entity class used both to derive the table name and to map result rows
      * @param whereClause the condition to filter records, or {@code null} to select all rows
      * @return a List containing all matching records converted to the target type, empty list if no matches
-     * @throws IllegalArgumentException if {@code targetClass} is null or declares no selectable property, or if {@code whereClause} has a
-     *         null operator or is or contains a {@code Criteria}, SQL clause, JOIN, or other non-predicate condition rejected by the SQL builder
+     * @throws IllegalArgumentException if {@code targetClass} is null or declares no selectable property, if {@code whereClause} has a
+     *         null operator or is or contains a {@code Criteria}, SQL clause, JOIN, or other non-predicate condition rejected by the SQL builder,
+     *         or if a returned row's value count differs from the result schema's field count
      * @throws RuntimeException if parameter conversion fails, BigQuery rejects the query or fetching a result page fails, the waiting thread is
      *         interrupted, or a returned value cannot be decoded or mapped to the requested Java type
      * @throws ArithmeticException if the result has a schema and no DML affected-row count, and its reported row count exceeds
@@ -3497,9 +4706,9 @@ public class BigQueryExecutor {
      * @param whereClause the condition to filter records, or {@code null} to select all rows
      * @return a List containing matching records for the selected columns converted to the target type
      * @throws IllegalArgumentException if {@code targetClass} is null; if {@code selectPropNames} contains a null, empty, or blank element;
-     *         if {@code selectPropNames} is null or empty and {@code targetClass} declares no selectable property; or if {@code whereClause}
+     *         if {@code selectPropNames} is null or empty and {@code targetClass} declares no selectable property; if {@code whereClause}
      *         has a null operator or is or contains a {@code Criteria}, SQL clause, JOIN, or other non-predicate condition rejected by the SQL
-     *         builder
+     *         builder; or if a returned row's value count differs from the result schema's field count
      * @throws RuntimeException if parameter conversion fails, BigQuery rejects the query or fetching a result page fails, the waiting thread is
      *         interrupted, or a returned value cannot be decoded or mapped to the requested Java type
      * @throws ArithmeticException if the result has a schema and no DML affected-row count, and its reported row count exceeds
@@ -3511,7 +4720,7 @@ public class BigQueryExecutor {
             throws IllegalArgumentException, RuntimeException, ArithmeticException {
         final SP sp = prepareQuery(targetClass, selectPropNames, whereClause);
 
-        return list(targetClass, sp.query(), sp.parameters().toArray());
+        return toList(execute(sp), targetClass);
     }
 
     /**
@@ -3546,8 +4755,9 @@ public class BigQueryExecutor {
      * @param query the SQL query string with ? parameter placeholders
      * @param parameters the parameter values to bind to the query
      * @return a List containing all query results converted to the target type, empty list if no results
-     * @throws IllegalArgumentException if {@code query} is null or empty, or any positional parameter is an untyped null (wrap SQL nulls in a
-     *         typed {@code QueryParameterValue})
+     * @throws IllegalArgumentException if {@code query} is null or empty, if any positional parameter is an untyped null (wrap SQL nulls in a
+     *         typed {@code QueryParameterValue}), or if a returned row's value count differs from the result schema's field count
+     *         (except for {@code FieldValueList} rows)
      * @throws RuntimeException if parameter conversion fails, BigQuery rejects the query or fetching a result page fails, the waiting thread is
      *         interrupted, or a returned value cannot be decoded or mapped to the requested Java type
      * @throws ArithmeticException if the result has a schema and no DML affected-row count, and its reported row count exceeds
@@ -3593,7 +4803,7 @@ public class BigQueryExecutor {
      * @param <T> the target type for stream elements
      * @param targetClass the entity class used both to derive the table name and to map result rows
      * @param whereClause the condition to filter records, or {@code null} to select all rows
-     * @return a Stream containing all matching records converted to the target type; later page-fetch and row-conversion failures are raised during stream traversal
+     * @return a Stream containing all matching records converted to the target type; later page-fetch and row-conversion failures are raised during stream traversal (including an {@link IllegalArgumentException} for a row whose value count differs from the result schema's field count)
      * @throws IllegalArgumentException if {@code targetClass} is null or declares no selectable property, or if {@code whereClause} has a
      *         null operator or is or contains a {@code Criteria}, SQL clause, JOIN, or other non-predicate condition rejected by the SQL builder
      * @throws RuntimeException if BigQuery rejects the SQL or query job, or the calling thread is interrupted while waiting for the job
@@ -3633,7 +4843,7 @@ public class BigQueryExecutor {
      * @param targetClass the entity class used both to derive the table name and to map result rows
      * @param selectPropNames the collection of property/column names to select, or null for all columns
      * @param whereClause the condition to filter records, or {@code null} to select all rows
-     * @return a Stream containing matching records for the selected columns converted to the target type; later page-fetch and row-conversion failures are raised during stream traversal
+     * @return a Stream containing matching records for the selected columns converted to the target type; later page-fetch and row-conversion failures are raised during stream traversal (including an {@link IllegalArgumentException} for a row whose value count differs from the result schema's field count)
      * @throws IllegalArgumentException if {@code targetClass} is null; if {@code selectPropNames} contains a null, empty, or blank element;
      *         if {@code selectPropNames} is null or empty and {@code targetClass} declares no selectable property; or if {@code whereClause}
      *         has a null operator or is or contains a {@code Criteria}, SQL clause, JOIN, or other non-predicate condition rejected by the SQL
@@ -3646,7 +4856,7 @@ public class BigQueryExecutor {
             throws IllegalArgumentException, RuntimeException {
         final SP sp = prepareQuery(targetClass, selectPropNames, whereClause);
 
-        return stream(targetClass, sp.query(), sp.parameters().toArray());
+        return streamTableResult(execute(sp), targetClass);
     }
 
     /**
@@ -3681,7 +4891,7 @@ public class BigQueryExecutor {
      *                   or supported basic types)
      * @param query the SQL query string with ? parameter placeholders
      * @param parameters the parameter values to bind to the query
-     * @return a Stream containing all query results converted to the target type; later page-fetch and row-conversion failures are raised during stream traversal
+     * @return a Stream containing all query results converted to the target type; later page-fetch and row-conversion failures are raised during stream traversal (including an {@link IllegalArgumentException} for a row whose value count differs from the result schema's field count, except for {@code FieldValueList} rows)
      * @throws IllegalArgumentException if {@code query} is null or empty, or any positional parameter is an untyped null (wrap SQL nulls in a
      *         typed {@code QueryParameterValue})
      * @throws RuntimeException if BigQuery rejects the SQL or query job, or the calling thread is interrupted while waiting for the job
@@ -3690,7 +4900,10 @@ public class BigQueryExecutor {
      */
     public final <T> Stream<T> stream(final Class<T> targetClass, final String query, final Object... parameters)
             throws IllegalArgumentException, RuntimeException {
-        final TableResult tableResult = execute(query, parameters);
+        return streamTableResult(execute(query, parameters), targetClass);
+    }
+
+    private static <T> Stream<T> streamTableResult(final TableResult tableResult, final Class<T> targetClass) {
         // Pass the result schema instead of null: the null path falls back to the reflective
         // FieldValueList.schema accessor, which is unavailable on some library versions.
         final FieldList fields = tableResult.getSchema() == null ? null : tableResult.getSchema().getFields();
@@ -3734,7 +4947,7 @@ public class BigQueryExecutor {
      * @param targetClass the target class for result conversion (entity class with getter/setter methods, Map.class,
      *                   or basic single value types)
      * @param queryConfig the BigQuery QueryJobConfiguration with query and job settings; must not be {@code null}
-     * @return a Stream containing all query results converted to the target type; later page-fetch and row-conversion failures are raised during stream traversal
+     * @return a Stream containing all query results converted to the target type; later page-fetch and row-conversion failures are raised during stream traversal (including an {@link IllegalArgumentException} for a row whose value count differs from the result schema's field count, except for {@code FieldValueList} rows)
      * @throws IllegalArgumentException if {@code queryConfig} is {@code null}
      * @throws RuntimeException if BigQuery rejects {@code queryConfig} or its query job, the job fails or is cancelled, or the calling thread
      *         is interrupted while waiting for the job
@@ -3833,15 +5046,15 @@ public class BigQueryExecutor {
      *         is interrupted while waiting for its result
      */
     private TableResult execute(final SP sp) throws IllegalArgumentException, RuntimeException {
-        return execute(sp.query(), sp.parameters().toArray());
+        return executeQuery(sp.query(), buildQueryParameterValue(sp.parameters()));
     }
 
     /**
      * Submits an arbitrary BigQuery SQL statement (SELECT/DML/DDL) as a query job with positional
      * parameters and blocks the calling thread until it completes.
      * <p>
-     * Parameters are bound positionally to {@code ?} placeholders and converted via
-     * {@link #buildQueryParameterValue(Object...)}. The job runs synchronously through
+     * Parameters are bound positionally to {@code ?} placeholders and converted to {@link QueryParameterValue}s by the rules
+     * under <i>Parameter Binding</i> in the class documentation. The job runs synchronously through
      * {@link BigQuery#query(QueryJobConfiguration, com.google.cloud.bigquery.BigQuery.JobOption...)};
      * an {@link InterruptedException} during the wait is rethrown as a {@link RuntimeException}
      * after the thread's interrupt flag is restored, while a {@link JobException} (failed/cancelled
@@ -3882,7 +5095,11 @@ public class BigQueryExecutor {
      */
     public final TableResult execute(final String query, final Object... parameters) throws IllegalArgumentException, RuntimeException {
         N.checkArgument(Strings.isNotEmpty(query), "Provided query is null or empty");
-        final List<QueryParameterValue> values = buildQueryParameterValue(parameters);
+        return executeQuery(query, buildQueryParameterValue(parameters));
+    }
+
+    private TableResult executeQuery(final String query, final List<QueryParameterValue> values) throws IllegalArgumentException, RuntimeException {
+        N.checkArgument(Strings.isNotEmpty(query), "Provided query is null or empty");
 
         if (logger.isDebugEnabled()) {
             logger.debug("Executing query: {}", query);
@@ -4073,7 +5290,7 @@ public class BigQueryExecutor {
      *       {@code QueryParameterValue} of the appropriate type.</li>
      *   <li>Strings, primitives and their boxed counterparts, {@link BigDecimal},
      *       {@code java.util.Date}, {@code java.sql.Date}/{@code Time}/{@code Timestamp},
-     *       {@code com.google.cloud.Date}, {@code com.google.cloud.Timestamp}, and {@code byte[]}
+     *       {@code com.google.cloud.Date}, {@code com.google.cloud.Timestamp}, {@link Range}, and {@code byte[]}
      *       are mapped to their canonical BigQuery types ({@link BigDecimal} to {@code BIGNUMERIC}, see <i>Parameter Binding</i>
      *       in the class documentation); a {@link java.util.Calendar} binds as a {@code TIMESTAMP}, like {@code java.util.Date};
      *       a {@link ByteBuffer} binds its remaining bytes as
@@ -4087,16 +5304,20 @@ public class BigQueryExecutor {
      *       {@code UUID}) is bound as a {@code STRING} parameter from its string form.</li>
      * </ol>
      *
+     * <p>Package-private: the public SQL methods ({@link #execute(String, Object...)}, {@link #list(Class, String, Object...)},
+     * {@link #query(Class, String, Object...)}, {@link #stream(Class, String, Object...)}, ...) bind their {@code parameters}
+     * through it, as described under <i>Parameter Binding</i> in the class documentation.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * List<QueryParameterValue> params = BigQueryExecutor.buildQueryParameterValue(
-     *     "John", 25, LocalDate.now());   // LocalDate binds as STRING; use java.sql.Date for a native DATE
+     * // From the public API: "John" binds as STRING, 25 as INT64, and LocalDate as STRING (use java.sql.Date for a native DATE)
+     * executor.execute("SELECT * FROM customers WHERE name = ? AND age = ? AND created_date = ?", "John", 25, LocalDate.now());
      * }</pre>
      *
      * @param parameters the values to convert; may be {@code null} or empty
      * @return a list of {@link QueryParameterValue}s in the same order as {@code parameters}, or
      *         {@link N#emptyList()} when {@code parameters} is {@code null} or empty
-     * @throws IllegalArgumentException if any element of {@code parameters} is {@code null} and not already a {@link QueryParameterValue}
+     * @throws IllegalArgumentException if any element of {@code parameters} is {@code null} (wrap SQL nulls in a {@link QueryParameterValue})
      * @throws RuntimeException if a parameter converter fails, including serialization of a parameter to JSON or conversion of its value to the
      *         required BigQuery type
      * @see QueryParameterValue
@@ -4114,27 +5335,72 @@ public class BigQueryExecutor {
         final List<QueryParameterValue> queryParameterValues = new ArrayList<>(parameters.length);
 
         for (final Object param : parameters) {
-            if (param instanceof final QueryParameterValue qpv) {
-                queryParameterValues.add(qpv);
-            } else if (param instanceof final ByteBuffer buffer) {
-                // Bind the remaining bytes without moving the caller's position. (A ByteBuffer is not a
-                // byte[] key in queryParameterMap - its runtime class is HeapByteBuffer etc. - and its
-                // abacus string form is empty, so the STRING fallback would silently bind "".)
-                final byte[] bytes = new byte[buffer.remaining()];
-                buffer.duplicate().get(bytes);
-                queryParameterValues.add(QueryParameterValue.bytes(bytes));
-            } else if (param instanceof final java.util.Calendar calendar) {
-                // A TIMESTAMP cell is read into a Calendar property, but a Calendar (GregorianCalendar etc. are no
-                // queryParameterMap keys) fell through to the STRING fallback, whose text ends in a bracketed zone id
-                // ("...-08:00[America/Los_Angeles]") that BigQuery cannot coerce to TIMESTAMP: writing such a property
-                // back (insert/update) or comparing with it failed. Bind it as java.util.Date is bound.
-                queryParameterValues.add(QueryParameterValue.timestamp(TimeUnit.MILLISECONDS.toMicros(calendar.getTimeInMillis())));
-            } else {
-                queryParameterValues.add(queryParameterMap.getOrDefault(param.getClass(), defaultQueryParameterCreator).apply(param));
-            }
+            queryParameterValues.add(toQueryParameterValue(param));
         }
 
         return queryParameterValues;
+    }
+
+    private static List<QueryParameterValue> buildQueryParameterValue(final Collection<?> parameters) throws IllegalArgumentException, RuntimeException {
+        if (N.isEmpty(parameters)) {
+            return N.emptyList();
+        }
+
+        for (final Object param : parameters) {
+            N.checkArgument(param != null, "Null query parameters must be wrapped in QueryParameterValue so the SQL type is known");
+        }
+
+        final List<QueryParameterValue> queryParameterValues = new ArrayList<>(parameters.size());
+
+        for (final Object param : parameters) {
+            queryParameterValues.add(toQueryParameterValue(param));
+        }
+
+        return queryParameterValues;
+    }
+
+    private static QueryParameterValue toQueryParameterValue(final Object param) {
+        if (param instanceof final QueryParameterValue qpv) {
+            return qpv;
+        } else if (param instanceof final ByteBuffer buffer) {
+            // Bind the remaining bytes without moving the caller's position. (A ByteBuffer is not a
+            // byte[] key in queryParameterMap - its runtime class is HeapByteBuffer etc. - and its
+            // abacus string form is empty, so the STRING fallback would silently bind "".)
+            final byte[] bytes = new byte[buffer.remaining()];
+            buffer.duplicate().get(bytes);
+            return QueryParameterValue.bytes(bytes);
+        } else if (param instanceof final java.util.Calendar calendar) {
+            // A TIMESTAMP cell is read into a Calendar property, but a Calendar (GregorianCalendar etc. are no
+            // queryParameterMap keys) fell through to the STRING fallback, whose text ends in a bracketed zone id
+            // ("...-08:00[America/Los_Angeles]") that BigQuery cannot coerce to TIMESTAMP: writing such a property
+            // back (insert/update) or comparing with it failed. Bind it as java.util.Date is bound.
+            return QueryParameterValue.timestamp(TimeUnit.MILLISECONDS.toMicros(calendar.getTimeInMillis()));
+        } else if (param instanceof final Range range) {
+            // Range is an abstract AutoValue class (runtime class AutoValue_Range), so it is not matched by
+            // queryParameterMap.get(param.getClass()) and otherwise fell through to STRING with AutoValue debug text.
+            return QueryParameterValue.range(range);
+        }
+
+        return queryParameterMap.getOrDefault(param.getClass(), defaultQueryParameterCreator).apply(param);
+    }
+
+    private static FieldList tryGetSchema(final FieldValueList fieldValueList) {
+        if (fieldValueList == null) {
+            return null;
+        }
+
+        final java.lang.reflect.Field schemaField = schemaFieldOfFieldList;
+        if (schemaField == null) {
+            return null;
+        }
+
+        try {
+            return (FieldList) schemaField.get(fieldValueList);
+        } catch (final IllegalAccessException e) {
+            logger.warn("Unexpected: schema field of 'FieldValueList' became inaccessible; disabling reflection-based schema access", e);
+            schemaFieldOfFieldList = null;
+            return null;
+        }
     }
 
     /**

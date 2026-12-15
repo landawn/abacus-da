@@ -150,4 +150,16 @@ public class BigQueryParameterTest extends BigQueryExecutorTestSupport {
         assertEquals(QueryParameterValue.bytes(new byte[] { 1, 2, 3 }).getValue(), values.get(0).getValue());
         assertEquals(1, buffer.position()); // not consumed
     }
+
+    @Test
+    public void testBuildQueryParameterValue_RangeBindsAsNativeRange() {
+        final com.google.cloud.bigquery.FieldElementType dateType = com.google.cloud.bigquery.FieldElementType.newBuilder().setType("DATE").build();
+        final com.google.cloud.bigquery.Range range = com.google.cloud.bigquery.Range.of("[2024-01-01, UNBOUNDED)", dateType);
+
+        final List<QueryParameterValue> values = BigQueryExecutor.buildQueryParameterValue(range);
+
+        assertEquals(1, values.size());
+        assertEquals(StandardSQLTypeName.RANGE, values.get(0).getType());
+        assertEquals(QueryParameterValue.range(range).getValue(), values.get(0).getValue());
+    }
 }

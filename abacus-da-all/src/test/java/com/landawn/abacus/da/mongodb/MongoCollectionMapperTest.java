@@ -1772,7 +1772,7 @@ public class MongoCollectionMapperTest extends MockitoTestBase {
 
                         switch ((String) c[1]) {
                             case "none" -> Assertions.assertEquals(new Document("$group", new Document("_id", "$" + field)), last, label);
-                            case "match" -> Assertions.assertEquals(new Document("$match", new Document("_id", new Document("$ne", null))), last, label);
+                            case "match" -> Assertions.assertEquals(NullGroupKeyStages.nonNullKeyMatch("_id"), last, label);
                             default -> Assertions.assertTrue(((Document) last).containsKey("$project"), label);
                         }
                     }

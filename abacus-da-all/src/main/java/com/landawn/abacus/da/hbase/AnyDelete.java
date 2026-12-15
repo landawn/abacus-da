@@ -15,16 +15,22 @@
 package com.landawn.abacus.da.hbase;
 
 import static com.landawn.abacus.da.hbase.HBaseExecutor.toFamilyQualifierBytes;
+import static com.landawn.abacus.da.hbase.HBaseExecutor.toNonNullRowKeyBytes;
 import static com.landawn.abacus.da.hbase.HBaseExecutor.toRowKeyBytes;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.NavigableMap;
+import java.util.UUID;
 
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.client.Delete;
+import org.apache.hadoop.hbase.client.Durability;
+import org.apache.hadoop.hbase.security.access.Permission;
+import org.apache.hadoop.hbase.security.visibility.CellVisibility;
 
 import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.da.cs;
@@ -138,14 +144,11 @@ import com.landawn.abacus.util.N;
  * </ul>
  *
  * @see Delete
- * @see AnyMutation
+ * @see AnyPut
  * @see HBaseExecutor
  * @see <a href="https://hbase.apache.org/devapidocs/index.html">Apache HBase Java API Documentation</a>
- * @see org.apache.hadoop.hbase.client.Delete
  */
 public final class AnyDelete extends AnyMutation<AnyDelete> {
-
-    private final Delete delete;
 
     /**
      * Constructs a new AnyDelete instance for the specified row key.
@@ -164,7 +167,6 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      */
     AnyDelete(final Object rowKey) throws IllegalArgumentException, RuntimeException {
         super(new Delete(toNonNullRowKeyBytes(rowKey)));
-        delete = (Delete) mutation;
     }
 
     /**
@@ -185,7 +187,6 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      */
     AnyDelete(final Object rowKey, final long timestamp) throws IllegalArgumentException, RuntimeException {
         super(new Delete(toNonNullRowKeyBytes(rowKey), timestamp));
-        delete = (Delete) mutation;
     }
 
     /**
@@ -203,8 +204,7 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      */
     AnyDelete(final Object rowKey, final int rowOffset, final int rowLength)
             throws IllegalArgumentException, NegativeArraySizeException, ArrayIndexOutOfBoundsException, RuntimeException {
-        super(new Delete(toRowKeyBytes(rowKey), rowOffset, rowLength));
-        delete = (Delete) mutation;
+        super(createSlicedDelete(rowKey, rowOffset, rowLength));
     }
 
     /**
@@ -224,8 +224,21 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      */
     AnyDelete(final Object rowKey, final int rowOffset, final int rowLength, final long timestamp)
             throws IllegalArgumentException, NegativeArraySizeException, ArrayIndexOutOfBoundsException, RuntimeException {
-        super(new Delete(toRowKeyBytes(rowKey), rowOffset, rowLength, timestamp));
-        delete = (Delete) mutation;
+        super(createSlicedDelete(rowKey, rowOffset, rowLength, timestamp));
+    }
+
+    // A valid slice of a ByteBuffer row key copies only rowLength bytes (see slicedByteBufferRowOrNull); otherwise the row key
+    // is converted with toRowKeyBytes and that copy is sliced.
+    private static Delete createSlicedDelete(final Object rowKey, final int rowOffset, final int rowLength) {
+        final byte[] slice = slicedByteBufferRowOrNull(rowKey, rowOffset, rowLength);
+
+        return slice != null ? new Delete(slice, 0, rowLength) : new Delete(toRowKeyBytes(rowKey), rowOffset, rowLength);
+    }
+
+    private static Delete createSlicedDelete(final Object rowKey, final int rowOffset, final int rowLength, final long timestamp) {
+        final byte[] slice = slicedByteBufferRowOrNull(rowKey, rowOffset, rowLength);
+
+        return slice != null ? new Delete(slice, 0, rowLength, timestamp) : new Delete(toRowKeyBytes(rowKey), rowOffset, rowLength, timestamp);
     }
 
     /**
@@ -239,30 +252,16 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      *                  no-timestamp {@code addFamily}, {@code addColumn} and {@code addColumns}
      *                  overloads then throw {@code IllegalArgumentException}
      * @param familyMap a pre-populated NavigableMap of column families to their respective Cell lists, ordered by
-     *                  {@code Bytes.BYTES_COMPARATOR} (with a naturally ordered map, every later {@code add*}, {@code has}
-     *                  and {@code get} call throws {@link ClassCastException})
+     *                  {@code Bytes.BYTES_COMPARATOR} (with a naturally ordered map, every later {@code has} and {@code get}
+     *                  call throws {@link ClassCastException}, and so does every {@code add*} call that passes HBase's own
+     *                  argument checks: a negative timestamp, for example, is still an {@code IllegalArgumentException})
      * @throws IllegalArgumentException if {@code rowKey} or {@code familyMap} is {@code null}, or {@code rowKey} is an empty value wrapper (which
      *         converts to no bytes), an HBase operation or {@code Any*} wrapper, bare or held by a present value wrapper
-     *         (see {@link HBaseExecutor#toRowKeyBytes(Object)}), or converts to an empty byte array
+     *         (see {@link HBaseExecutor#toRowKeyBytes(Object)}), or converts to an empty byte array or one longer than 32,767 bytes
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      */
     AnyDelete(final Object rowKey, final long timestamp, final NavigableMap<byte[], List<Cell>> familyMap) throws IllegalArgumentException, RuntimeException {
-        super(new Delete(toNonNullRowKeyBytes(rowKey), timestamp, N.checkArgNotNull(familyMap, cs.familyMap)));
-        delete = (Delete) mutation;
-    }
-
-    // WHY: an empty value wrapper (an empty Optional, a Nullable or Holder of null...) passes the null check but converts to
-    // null bytes, on which the Delete(byte[]) / Delete(byte[], long) constructors failed with a NullPointerException on
-    // row.length (and Delete(byte[], long, NavigableMap) with a bare one from its null check), while the sliced of(Object, int,
-    // int) overloads (and AnyGet/AnyPut) reject the same key with an IllegalArgumentException.
-    private static byte[] toNonNullRowKeyBytes(final Object rowKey) throws IllegalArgumentException, RuntimeException {
-        final byte[] row = toRowKeyBytes(N.checkArgNotNull(rowKey, cs.rowKey));
-
-        if (row == null) {
-            throw new IllegalArgumentException("Row key has no byte representation (an empty value wrapper converts to no bytes): " + rowKey);
-        }
-
-        return row;
+        super(new Delete(checkRowLength(toNonNullRowKeyBytes(rowKey)), timestamp, N.checkArgNotNull(familyMap, cs.familyMap)));
     }
 
     /**
@@ -277,12 +276,15 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      *
      * @param deleteToCopy the HBase Delete object to copy
      * @throws IllegalArgumentException if {@code deleteToCopy} is {@code null}
-     * @throws NullPointerException if {@code deleteToCopy}'s mutable family-cell map contains a null cell list, or it carries an
-     *         attribute with a {@code null} name
+     * @throws NullPointerException if {@code deleteToCopy}'s family cell map is {@code null} (see {@code Mutation.setFamilyCellMap}) or
+     *         contains a null cell list, or it carries an attribute with a {@code null} name
      */
     AnyDelete(final Delete deleteToCopy) throws IllegalArgumentException, NullPointerException {
         super(new Delete(N.checkArgNotNull(deleteToCopy, cs.deleteToCopy)));
-        delete = (Delete) mutation;
+    }
+
+    private Delete delete() {
+        return (Delete) op;
     }
 
     /**
@@ -480,11 +482,13 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * @param familyMap a pre-populated NavigableMap of column families to their respective Cell lists;
      *                  retained by reference. Order it by {@code Bytes.BYTES_COMPARATOR}, as HBase's own family
      *                  maps are: with a naturally ordered map (a plain {@code new TreeMap<>()}) every later
-     *                  {@code add*}, {@code has} and {@code get} call throws {@link ClassCastException}
+     *                  {@code has} and {@code get} call throws {@link ClassCastException}, and so does every {@code add*}
+     *                  call that passes HBase's own argument checks (a negative timestamp, for example, is still an
+     *                  {@code IllegalArgumentException})
      * @return a new AnyDelete instance with the specified configuration
      * @throws IllegalArgumentException if {@code rowKey} or {@code familyMap} is {@code null}, or {@code rowKey} is an empty value wrapper (which
      *         converts to no bytes), an HBase operation or {@code Any*} wrapper, bare or held by a present value wrapper
-     *         (see {@link HBaseExecutor#toRowKeyBytes(Object)}), or converts to an empty byte array
+     *         (see {@link HBaseExecutor#toRowKeyBytes(Object)}), or converts to an empty byte array or one longer than 32,767 bytes
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      * @see #of(Object)
      * @see #of(Delete)
@@ -533,8 +537,8 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * @param deleteToCopy the HBase Delete object to copy; must not be null
      * @return a new AnyDelete instance backed by a fresh Delete copied from {@code deleteToCopy}
      * @throws IllegalArgumentException if {@code deleteToCopy} is {@code null}
-     * @throws NullPointerException if {@code deleteToCopy}'s mutable family-cell map contains a null cell list, or it carries an
-     *         attribute with a {@code null} name
+     * @throws NullPointerException if {@code deleteToCopy}'s family cell map is {@code null} (see {@code Mutation.setFamilyCellMap}) or
+     *         contains a null cell list, or it carries an attribute with a {@code null} name
      * @see Delete
      * @see #val()
      */
@@ -564,7 +568,62 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * @see Delete
      */
     public Delete val() {
-        return delete;
+        return delete();
+    }
+
+    // Covariant overrides for fluent setters inherited from package-private AnyOperationWithAttributes / AnyMutation.
+    // Chaining already worked without them (javac synthesises public bridge methods on this public subclass); declaring
+    // them gives these setters public, non-erased return types of this class for Javadoc, IDEs and reflection, without
+    // relying on compiler-synthesised bridges. Binary compatible: bridges with the old erased descriptors are still emitted.
+
+    @Override
+    public AnyDelete setAttribute(final String name, final Object value) throws RuntimeException {
+        return super.setAttribute(name, value);
+    }
+
+    @Override
+    public AnyDelete setId(final String id) throws IllegalArgumentException {
+        return super.setId(id);
+    }
+
+    @Override
+    public AnyDelete setPriority(final int priority) {
+        return super.setPriority(priority);
+    }
+
+    @Override
+    public AnyDelete setDurability(final Durability durability) throws IllegalArgumentException {
+        return super.setDurability(durability);
+    }
+
+    @Override
+    public AnyDelete setTimestamp(final long timestamp) throws IllegalArgumentException {
+        return super.setTimestamp(timestamp);
+    }
+
+    @Override
+    public AnyDelete setClusterIds(final List<UUID> clusterIds) throws IllegalArgumentException, NullPointerException {
+        return super.setClusterIds(clusterIds);
+    }
+
+    @Override
+    public AnyDelete setCellVisibility(final CellVisibility expression) throws IllegalArgumentException, NullPointerException {
+        return super.setCellVisibility(expression);
+    }
+
+    @Override
+    public AnyDelete setACL(final String user, final Permission perms) throws IllegalArgumentException {
+        return super.setACL(user, perms);
+    }
+
+    @Override
+    public AnyDelete setACL(final Map<String, Permission> perms) throws IllegalArgumentException, NullPointerException {
+        return super.setACL(perms);
+    }
+
+    @Override
+    public AnyDelete setTTL(final long ttl) throws UnsupportedOperationException {
+        return super.setTTL(ttl);
     }
 
     /**
@@ -602,17 +661,17 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
     public AnyDelete add(final Cell cell) throws IllegalArgumentException, IOException {
         N.checkArgNotNull(cell, cs.cell);
 
-        delete.add(cell);
+        delete().add(cell);
         return this;
     }
 
     /**
      * Sets a custom attribute on this delete using a raw byte-array value. This overload bypasses
-     * {@link HBaseExecutor#toValueBytes(Object)} and stores the supplied array directly on the
+     * {@link HBaseExecutor#toRawBytes(Object)} and stores the supplied array directly on the
      * wrapped HBase {@link Delete}; a {@code null} value clears the attribute.
      *
      * <p>For a {@code byte[]} argument, this is observationally equivalent to
-     * {@link AnyOperationWithAttributes#setAttribute(String, Object)} (since {@code toValueBytes}
+     * {@link #setAttribute(String, Object)} (since {@code toRawBytes}
      * returns {@code byte[]} arguments as-is), but its presence avoids the {@code Object}-overload
      * dispatch path and makes the byte-array intent explicit at the call site. It also keeps the
      * {@code setAttribute} surface uniform with {@link AnyAppend#setAttribute(String, byte[])} and
@@ -631,10 +690,10 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * @param value the attribute value as a raw byte array; may be {@code null} to clear it
      * @return this AnyDelete instance, to allow fluent method chaining
      * @see #getAttribute(String)
-     * @see AnyOperationWithAttributes#setAttribute(String, Object)
+     * @see #setAttribute(String, Object)
      */
     public AnyDelete setAttribute(final String name, final byte[] value) {
-        delete.setAttribute(name, value);
+        delete().setAttribute(name, value);
 
         return this;
     }
@@ -672,16 +731,15 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      *               the client's default {@code KeyValueCodec})
      * @return this AnyDelete instance for method chaining
      * @throws IllegalArgumentException if this delete's default timestamp is negative (possible only through
-     *         {@link #of(Object, long, NavigableMap)}, or {@link #of(Delete)} of a {@code Delete} built that way), or the encoded column family exceeds 127 bytes or the cell exceeds HBase's maximum size; a family entry
-     *         this call added is removed again first, so the failed call adds no empty family (cells already queued for the family may
-     *         already have been discarded, as a successful call would)
+     *         {@link #of(Object, long, NavigableMap)}, or {@link #of(Delete)} of a {@code Delete} built that way), or the encoded column family exceeds 127 bytes,
+     *         or this delete's row is longer than 32,767 bytes (possible only through {@link #of(Delete)} of a {@code Delete} built with
+     *         HBase's unchecking {@code Delete(byte[], long, NavigableMap)} constructor); the family and row are checked before the cells
+     *         already queued for the family are discarded, so a failed call leaves them in place and adds no empty family
      * @see #addFamily(String, long)
      * @see #addFamilyVersion(String, long)
      */
     public AnyDelete addFamily(final String family) throws IllegalArgumentException {
-        final byte[] familyBytes = toFamilyQualifierBytes(family);
-
-        return addDeleteMarker(familyBytes, () -> delete.addFamily(familyBytes));
+        return addFamily(toFamilyQualifierBytes(family));
     }
 
     /**
@@ -710,16 +768,15 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      *               the client's default {@code KeyValueCodec})
      * @param timestamp the maximum timestamp for versions to delete (inclusive); must be non-negative
      * @return this AnyDelete instance for method chaining
-     * @throws IllegalArgumentException if {@code timestamp} is negative, or the encoded column family exceeds 127 bytes or the cell exceeds HBase's
-     *         maximum size; a family entry this call added is removed again first, so the failed call adds no empty family (cells already
-     *         queued for the family may already have been discarded, as a successful call would)
+     * @throws IllegalArgumentException if {@code timestamp} is negative, or the encoded column family exceeds 127 bytes, or this delete's row is
+     *         longer than 32,767 bytes (possible only through {@link #of(Delete)} of a {@code Delete} built with HBase's unchecking
+     *         {@code Delete(byte[], long, NavigableMap)} constructor); these are checked before the cells already queued for the family
+     *         are discarded, so a failed call leaves them in place and adds no empty family
      * @see #addFamily(String)
      * @see #addFamilyVersion(String, long)
      */
     public AnyDelete addFamily(final String family, final long timestamp) throws IllegalArgumentException {
-        final byte[] familyBytes = toFamilyQualifierBytes(family);
-
-        return addDeleteMarker(familyBytes, () -> delete.addFamily(familyBytes, timestamp));
+        return addFamily(toFamilyQualifierBytes(family), timestamp);
     }
 
     /**
@@ -747,14 +804,30 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      *               default {@code KeyValueCodec})
      * @return this AnyDelete instance for method chaining
      * @throws IllegalArgumentException if this delete's default timestamp is negative (possible only through
-     *         {@link #of(Object, long, NavigableMap)}, or {@link #of(Delete)} of a {@code Delete} built that way), or the encoded column family exceeds 127 bytes or the cell exceeds HBase's maximum size; a family entry
-     *         this call added is removed again first, so the failed call adds no empty family (cells already queued for the family may
-     *         already have been discarded, as a successful call would)
+     *         {@link #of(Object, long, NavigableMap)}, or {@link #of(Delete)} of a {@code Delete} built that way), or the encoded column family exceeds 127 bytes,
+     *         or this delete's row is longer than 32,767 bytes (possible only through {@link #of(Delete)} of a {@code Delete} built with
+     *         HBase's unchecking {@code Delete(byte[], long, NavigableMap)} constructor); the family and row are checked before the cells
+     *         already queued for the family are discarded, so a failed call leaves them in place and adds no empty family
      * @see #addFamily(String)
      * @see #addFamily(byte[], long)
      */
     public AnyDelete addFamily(final byte[] family) throws IllegalArgumentException {
-        return addDeleteMarker(family, () -> delete.addFamily(family));
+        // WHY the try/catch here and in every byte[] add* below: a failed HBase add leaves an empty family entry that the server
+        // would decode as a whole-row delete; see AnyMutation.cleanupAddedEmptyFamily.
+        final Delete delete = delete();
+        final NavigableMap<byte[], List<Cell>> familyCellMap = delete.getFamilyCellMap();
+        final int familyCount = familyCellMap.size();
+
+        checkFamilyMarker(delete.getRow(), family, delete.getTimestamp());
+
+        try {
+            delete.addFamily(family);
+        } catch (final RuntimeException e) {
+            cleanupAddedEmptyFamily(familyCellMap, familyCount, family);
+            throw e;
+        }
+
+        return this;
     }
 
     /**
@@ -780,14 +853,48 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      *               default {@code KeyValueCodec})
      * @param timestamp the maximum timestamp for versions to delete (inclusive); must be non-negative
      * @return this AnyDelete instance for method chaining
-     * @throws IllegalArgumentException if {@code timestamp} is negative, or the encoded column family exceeds 127 bytes or the cell exceeds HBase's
-     *         maximum size; a family entry this call added is removed again first, so the failed call adds no empty family (cells already
-     *         queued for the family may already have been discarded, as a successful call would)
+     * @throws IllegalArgumentException if {@code timestamp} is negative, or the encoded column family exceeds 127 bytes, or this delete's row is
+     *         longer than 32,767 bytes (possible only through {@link #of(Delete)} of a {@code Delete} built with HBase's unchecking
+     *         {@code Delete(byte[], long, NavigableMap)} constructor); these are checked before the cells already queued for the family
+     *         are discarded, so a failed call leaves them in place and adds no empty family
      * @see #addFamily(byte[])
      * @see #addFamilyVersion(byte[], long)
      */
     public AnyDelete addFamily(final byte[] family, final long timestamp) throws IllegalArgumentException {
-        return addDeleteMarker(family, () -> delete.addFamily(family, timestamp));
+        final Delete delete = delete();
+        final NavigableMap<byte[], List<Cell>> familyCellMap = delete.getFamilyCellMap();
+        final int familyCount = familyCellMap.size();
+
+        checkFamilyMarker(delete.getRow(), family, timestamp);
+
+        try {
+            delete.addFamily(family, timestamp);
+        } catch (final RuntimeException e) {
+            cleanupAddedEmptyFamily(familyCellMap, familyCount, family);
+            throw e;
+        }
+
+        return this;
+    }
+
+    // WHY: HBase's Delete.addFamily clears the cells already queued for the family BEFORE it builds the family marker, so a
+    // marker that then failed to build (a family over 127 bytes, such as a key of a family-map factory's map; a row over 32,767
+    // bytes, such as that of of(Delete) of a Delete built with HBase's unchecking family-map constructor) left that family
+    // EMPTIED: its empty cell list, sent anyway, decodes as a whole-row delete on the server. So the checks the marker's KeyValue
+    // runs (KeyValue.checkParameters; with no qualifier and no value only these can fail), with its messages, run first. A
+    // negative timestamp is left to HBase, which rejects it before touching the family.
+    private static void checkFamilyMarker(final byte[] row, final byte[] family, final long timestamp) throws IllegalArgumentException {
+        if (timestamp < 0) {
+            return;
+        }
+
+        if (row != null && row.length > Short.MAX_VALUE) {
+            throw new IllegalArgumentException("Row > " + Short.MAX_VALUE);
+        } else if (row == null) {
+            throw new IllegalArgumentException("Row is null");
+        } else if (family != null && family.length > Byte.MAX_VALUE) {
+            throw new IllegalArgumentException("Family > " + Byte.MAX_VALUE);
+        }
     }
 
     /**
@@ -822,9 +929,7 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * @see #addColumn(String, String, long)
      */
     public AnyDelete addFamilyVersion(final String family, final long timestamp) throws IllegalArgumentException {
-        final byte[] familyBytes = toFamilyQualifierBytes(family);
-
-        return addDeleteMarker(familyBytes, () -> delete.addFamilyVersion(familyBytes, timestamp));
+        return addFamilyVersion(toFamilyQualifierBytes(family), timestamp);
     }
 
     /**
@@ -857,7 +962,18 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * @see #addFamily(byte[], long)
      */
     public AnyDelete addFamilyVersion(final byte[] family, final long timestamp) throws IllegalArgumentException {
-        return addDeleteMarker(family, () -> delete.addFamilyVersion(family, timestamp));
+        final Delete delete = delete();
+        final NavigableMap<byte[], List<Cell>> familyCellMap = delete.getFamilyCellMap();
+        final int familyCount = familyCellMap.size();
+
+        try {
+            delete.addFamilyVersion(family, timestamp);
+        } catch (final RuntimeException e) {
+            cleanupAddedEmptyFamily(familyCellMap, familyCount, family);
+            throw e;
+        }
+
+        return this;
     }
 
     /**
@@ -897,10 +1013,7 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * @see #addColumns(String, String)
      */
     public AnyDelete addColumn(final String family, final String qualifier) throws IllegalArgumentException {
-        final byte[] familyBytes = toFamilyQualifierBytes(family);
-        final byte[] qualifierBytes = toFamilyQualifierBytes(qualifier);
-
-        return addDeleteMarker(familyBytes, () -> delete.addColumn(familyBytes, qualifierBytes));
+        return addColumn(toFamilyQualifierBytes(family), toFamilyQualifierBytes(qualifier));
     }
 
     /**
@@ -935,10 +1048,7 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * @see #addColumns(String, String, long)
      */
     public AnyDelete addColumn(final String family, final String qualifier, final long timestamp) throws IllegalArgumentException {
-        final byte[] familyBytes = toFamilyQualifierBytes(family);
-        final byte[] qualifierBytes = toFamilyQualifierBytes(qualifier);
-
-        return addDeleteMarker(familyBytes, () -> delete.addColumn(familyBytes, qualifierBytes, timestamp));
+        return addColumn(toFamilyQualifierBytes(family), toFamilyQualifierBytes(qualifier), timestamp);
     }
 
     /**
@@ -975,7 +1085,18 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * @see #addColumns(byte[], byte[])
      */
     public AnyDelete addColumn(final byte[] family, final byte[] qualifier) throws IllegalArgumentException {
-        return addDeleteMarker(family, () -> delete.addColumn(family, qualifier));
+        final Delete delete = delete();
+        final NavigableMap<byte[], List<Cell>> familyCellMap = delete.getFamilyCellMap();
+        final int familyCount = familyCellMap.size();
+
+        try {
+            delete.addColumn(family, qualifier);
+        } catch (final RuntimeException e) {
+            cleanupAddedEmptyFamily(familyCellMap, familyCount, family);
+            throw e;
+        }
+
+        return this;
     }
 
     /**
@@ -1009,7 +1130,18 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * @see #addColumns(byte[], byte[], long)
      */
     public AnyDelete addColumn(final byte[] family, final byte[] qualifier, final long timestamp) throws IllegalArgumentException {
-        return addDeleteMarker(family, () -> delete.addColumn(family, qualifier, timestamp));
+        final Delete delete = delete();
+        final NavigableMap<byte[], List<Cell>> familyCellMap = delete.getFamilyCellMap();
+        final int familyCount = familyCellMap.size();
+
+        try {
+            delete.addColumn(family, qualifier, timestamp);
+        } catch (final RuntimeException e) {
+            cleanupAddedEmptyFamily(familyCellMap, familyCount, family);
+            throw e;
+        }
+
+        return this;
     }
 
     /**
@@ -1047,10 +1179,7 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * @see #addColumn(String, String)
      */
     public AnyDelete addColumns(final String family, final String qualifier) throws IllegalArgumentException {
-        final byte[] familyBytes = toFamilyQualifierBytes(family);
-        final byte[] qualifierBytes = toFamilyQualifierBytes(qualifier);
-
-        return addDeleteMarker(familyBytes, () -> delete.addColumns(familyBytes, qualifierBytes));
+        return addColumns(toFamilyQualifierBytes(family), toFamilyQualifierBytes(qualifier));
     }
 
     /**
@@ -1085,10 +1214,7 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * @see #addColumn(String, String, long)
      */
     public AnyDelete addColumns(final String family, final String qualifier, final long timestamp) throws IllegalArgumentException {
-        final byte[] familyBytes = toFamilyQualifierBytes(family);
-        final byte[] qualifierBytes = toFamilyQualifierBytes(qualifier);
-
-        return addDeleteMarker(familyBytes, () -> delete.addColumns(familyBytes, qualifierBytes, timestamp));
+        return addColumns(toFamilyQualifierBytes(family), toFamilyQualifierBytes(qualifier), timestamp);
     }
 
     /**
@@ -1123,7 +1249,18 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * @see #addColumn(byte[], byte[])
      */
     public AnyDelete addColumns(final byte[] family, final byte[] qualifier) throws IllegalArgumentException {
-        return addDeleteMarker(family, () -> delete.addColumns(family, qualifier));
+        final Delete delete = delete();
+        final NavigableMap<byte[], List<Cell>> familyCellMap = delete.getFamilyCellMap();
+        final int familyCount = familyCellMap.size();
+
+        try {
+            delete.addColumns(family, qualifier);
+        } catch (final RuntimeException e) {
+            cleanupAddedEmptyFamily(familyCellMap, familyCount, family);
+            throw e;
+        }
+
+        return this;
     }
 
     /**
@@ -1157,32 +1294,16 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * @see #addColumn(byte[], byte[], long)
      */
     public AnyDelete addColumns(final byte[] family, final byte[] qualifier, final long timestamp) throws IllegalArgumentException {
-        return addDeleteMarker(family, () -> delete.addColumns(family, qualifier, timestamp));
-    }
-
-    // WHY: HBase's Delete puts the family's (new, empty) cell list into its family map BEFORE it builds the delete marker, so an
-    // add that then fails (a family over 127 bytes, an oversized row or qualifier...) leaves an EMPTY cell list behind: isEmpty()
-    // turns false while size() stays 0, and a caller that catches the exception and still sends this delete gets a delete the
-    // server decodes as a whole-row delete. Remove the family entry this call created, if it is still empty, and rethrow the
-    // original exception; an entry that existed before the call is never touched (HBase's addFamily may already have cleared its
-    // cells, as it does on success; that happens only for a row or family the family-map factory accepted unchecked).
-    // Count entries instead of looking up the family before the call: besides avoiding a duplicate tree lookup, this lets
-    // HBase reject a negative timestamp before a caller-supplied family-map comparator can fail on the key.
-    private AnyDelete addDeleteMarker(final byte[] family, final Runnable adder) {
+        // HBase's Delete inserts an empty family cell list into familyCellMap before constructing the tombstone cell,
+        // so clean up any empty family entry added by a failing call rather than leaving a phantom whole-row/family marker.
+        final Delete delete = delete();
         final NavigableMap<byte[], List<Cell>> familyCellMap = delete.getFamilyCellMap();
         final int familyCount = familyCellMap.size();
 
         try {
-            adder.run();
+            delete.addColumns(family, qualifier, timestamp);
         } catch (final RuntimeException e) {
-            if (familyCellMap.size() != familyCount) {
-                final List<Cell> cells = familyCellMap.get(family);
-
-                if (cells != null && cells.isEmpty()) {
-                    familyCellMap.remove(family);
-                }
-            }
-
+            cleanupAddedEmptyFamily(familyCellMap, familyCount, family);
             throw e;
         }
 
@@ -1211,7 +1332,7 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      */
     @Override
     public int hashCode() {
-        return delete.hashCode();
+        return delete().hashCode();
     }
 
     /**
@@ -1248,7 +1369,7 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
         }
 
         if (obj instanceof final AnyDelete other) {
-            return delete.equals(other.delete);
+            return delete().equals(other.delete());
         }
 
         return false;
@@ -1269,12 +1390,13 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * }</pre>
      *
      * @return a string representation of the delete operation
-     * @throws NullPointerException if a wrapped mutation has a null cell list or a null cell that falls within the column-description limit
+     * @throws NullPointerException if the wrapped delete has a null family cell map, a null cell list or a null cell that falls within
+     *         the column-description limit
      * @throws IllegalArgumentException if the stored TTL attribute is shorter than eight bytes
      */
     @Override
     public String toString() throws NullPointerException, IllegalArgumentException {
-        return delete.toString();
+        return delete().toString();
     }
 
     /**
@@ -1314,13 +1436,10 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
     public static List<Delete> toDelete(final Collection<AnyDelete> anyDeletes) throws IllegalArgumentException {
         N.checkArgNotNull(anyDeletes, cs.anyDeletes);
 
-        for (final AnyDelete anyDelete : anyDeletes) {
-            N.checkArgNotNull(anyDelete, cs.anyDelete);
-        }
-
         final List<Delete> deletes = new ArrayList<>(anyDeletes.size());
 
         for (final AnyDelete anyDelete : anyDeletes) {
+            N.checkArgNotNull(anyDelete, cs.anyDelete);
             deletes.add(anyDelete.val());
         }
 

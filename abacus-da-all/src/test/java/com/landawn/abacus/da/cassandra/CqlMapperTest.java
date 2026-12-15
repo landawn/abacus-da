@@ -315,7 +315,7 @@ public class CqlMapperTest extends TestBase {
     @Test
     public void testSaveToFile_WriteFailure_isUncheckedIOException() throws Exception {
         // saveTo(File) now copies the XML serialized in memory into the file, so a failure while writing the file is the
-        // documented UncheckedIOException (on HEAD the serializer wrote to the file itself and reported the I/O error as an
+        // documented UncheckedIOException (in earlier versions the serializer wrote to the file itself and reported the I/O error as an
         // UncheckedException wrapping a TransformerException). A byte-range lock held through a second handle makes the
         // write fail; such locks are mandatory only on Windows.
         org.junit.jupiter.api.Assumptions.assumeTrue(System.getProperty("os.name", "").startsWith("Windows"), "needs mandatory byte-range locks");

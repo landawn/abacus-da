@@ -15,8 +15,10 @@
 package com.landawn.abacus.da.hbase;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.Map;
 
+import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.client.Operation;
 
 import com.landawn.abacus.exception.UncheckedIOException;
@@ -69,6 +71,38 @@ abstract class AnyOperation<AO extends AnyOperation<AO>> {
         this.op = op;
     }
 
+    // Returns the rowLength bytes that start rowOffset bytes past the position of a bare ByteBuffer row key, or null when
+    // rowKey is no ByteBuffer or the slice is invalid (rowLength not in [1, MAX_ROW_LENGTH], or the range not within the
+    // remaining bytes). The buffer's position is not moved.
+    // WHY: the sliced Append/Delete/Increment/Put row-key constructors converted a ByteBuffer row key with toRowKeyBytes,
+    // which copies ALL remaining bytes, and the HBase sliced constructor then copied the slice out of that copy: an 8-byte
+    // key in a 1 MB buffer allocated 1 MB per call. On null the caller converts with toRowKeyBytes and slices that copy, so
+    // an invalid slice fails with the exception type, message and precedence of the HBase sliced constructor (Mutation.checkRow,
+    // then Bytes.copy).
+    static byte[] slicedByteBufferRowOrNull(final Object rowKey, final int rowOffset, final int rowLength) {
+        if (!(rowKey instanceof final ByteBuffer buf) || rowLength <= 0 || rowLength > HConstants.MAX_ROW_LENGTH) {
+            return null; // NOSONAR
+        }
+
+        final int remaining = buf.remaining();
+
+        if (rowOffset < 0 || rowOffset > remaining - rowLength) {
+            return null; // NOSONAR
+        }
+
+        final byte[] slice = new byte[rowLength];
+
+        if (buf.hasArray()) {
+            System.arraycopy(buf.array(), buf.arrayOffset() + buf.position() + rowOffset, slice, 0, rowLength);
+        } else {
+            final ByteBuffer dup = buf.duplicate();
+            dup.position(dup.position() + rowOffset);
+            dup.get(slice);
+        }
+
+        return slice;
+    }
+
     /**
      * Returns the fingerprint of this operation as supplied by the underlying HBase
      * {@link Operation#getFingerprint()}. The fingerprint captures the structural shape of the
@@ -78,9 +112,11 @@ abstract class AnyOperation<AO extends AnyOperation<AO>> {
      *
      * @return the fingerprint map produced by the wrapped HBase operation; its keys and value
      *         shapes are defined by that concrete HBase operation
+     * @throws NullPointerException if a wrapped mutation has a {@code null} family cell map (see
+     *         {@code Mutation.setFamilyCellMap}), or a wrapped query has a {@code null} family map
      * @see #toMap()
      */
-    public Map<String, Object> getFingerprint() {
+    public Map<String, Object> getFingerprint() throws NullPointerException {
         return op.getFingerprint();
     }
 
@@ -92,7 +128,9 @@ abstract class AnyOperation<AO extends AnyOperation<AO>> {
      * is intended for debugging, logging, or serialization.
      *
      * @return a {@code Map} representation of this operation; never {@code null}
-     * @throws NullPointerException if a wrapped mutation has a null cell list or a null cell that falls within the column-description limit
+     * @throws NullPointerException if a wrapped mutation has a {@code null} family cell map, a {@code null} cell list or a
+     *         {@code null} cell within the column-description limit, or if a wrapped query has a {@code null} family map or a {@code null}
+     *         {@code TimeRange} entry in {@code getColumnFamilyTimeRange()}
      * @throws IllegalArgumentException if the wrapped operation is a mutation whose stored TTL attribute is shorter
      *         than eight bytes
      * @see #toMap(int)
@@ -110,7 +148,9 @@ abstract class AnyOperation<AO extends AnyOperation<AO>> {
      *
      * @param maxCols HBase's total-column truncation budget for the map representation
      * @return a {@code Map} representation generated with the requested truncation budget; never {@code null}
-     * @throws NullPointerException if a wrapped mutation has a null cell list or a null cell that falls within the column-description limit
+     * @throws NullPointerException if a wrapped mutation has a {@code null} family cell map, a {@code null} cell list or a
+     *         {@code null} cell within the column-description limit, or if a wrapped query has a {@code null} family map or a {@code null}
+     *         {@code TimeRange} entry in {@code getColumnFamilyTimeRange()}
      * @throws IllegalArgumentException if the wrapped operation is a mutation whose stored TTL attribute is shorter
      *         than eight bytes
      * @see #toMap()
@@ -127,7 +167,9 @@ abstract class AnyOperation<AO extends AnyOperation<AO>> {
      * {@link IOException} thrown by HBase is wrapped as an {@link UncheckedIOException}.
      *
      * @return a JSON string representation of this operation; never {@code null}
-     * @throws NullPointerException if a wrapped mutation has a null cell list or a null cell that falls within the column-description limit
+     * @throws NullPointerException if a wrapped mutation has a {@code null} family cell map, a {@code null} cell list or a
+     *         {@code null} cell within the column-description limit, or if a wrapped query has a {@code null} family map or a {@code null}
+     *         {@code TimeRange} entry in {@code getColumnFamilyTimeRange()}
      * @throws IllegalArgumentException if the wrapped operation is a mutation whose stored TTL attribute is shorter
      *         than eight bytes
      * @throws UncheckedIOException if HBase's JSON serialization throws an {@link IOException}
@@ -148,7 +190,9 @@ abstract class AnyOperation<AO extends AnyOperation<AO>> {
      *
      * @param maxCols HBase's total-column truncation budget for the JSON representation
      * @return a JSON string representation generated with the requested truncation budget; never {@code null}
-     * @throws NullPointerException if a wrapped mutation has a null cell list or a null cell that falls within the column-description limit
+     * @throws NullPointerException if a wrapped mutation has a {@code null} family cell map, a {@code null} cell list or a
+     *         {@code null} cell within the column-description limit, or if a wrapped query has a {@code null} family map or a {@code null}
+     *         {@code TimeRange} entry in {@code getColumnFamilyTimeRange()}
      * @throws IllegalArgumentException if the wrapped operation is a mutation whose stored TTL attribute is shorter
      *         than eight bytes
      * @throws UncheckedIOException if HBase's JSON serialization throws an {@link IOException}
@@ -167,7 +211,9 @@ abstract class AnyOperation<AO extends AnyOperation<AO>> {
      * delegated to the underlying HBase {@link Operation#toString()} implementation.
      *
      * @return a string representation of this operation; never {@code null}
-     * @throws NullPointerException if a wrapped mutation has a null cell list or a null cell that falls within the column-description limit
+     * @throws NullPointerException if a wrapped mutation has a {@code null} family cell map, a {@code null} cell list or a
+     *         {@code null} cell within the column-description limit, or if a wrapped query has a {@code null} family map or a {@code null}
+     *         {@code TimeRange} entry in {@code getColumnFamilyTimeRange()}
      * @throws IllegalArgumentException if the wrapped operation is a mutation whose stored TTL attribute is shorter
      *         than eight bytes
      * @see #toString(int)
@@ -183,7 +229,9 @@ abstract class AnyOperation<AO extends AnyOperation<AO>> {
      *
      * @param maxCols HBase's total-column truncation budget for the string representation
      * @return a string representation generated with the requested truncation budget; never {@code null}
-     * @throws NullPointerException if a wrapped mutation has a null cell list or a null cell that falls within the column-description limit
+     * @throws NullPointerException if a wrapped mutation has a {@code null} family cell map, a {@code null} cell list or a
+     *         {@code null} cell within the column-description limit, or if a wrapped query has a {@code null} family map or a {@code null}
+     *         {@code TimeRange} entry in {@code getColumnFamilyTimeRange()}
      * @throws IllegalArgumentException if the wrapped operation is a mutation whose stored TTL attribute is shorter
      *         than eight bytes
      * @see #toString()

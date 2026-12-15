@@ -15,21 +15,36 @@
 package com.landawn.abacus.da.hbase;
 
 import java.io.IOException;
+import java.io.Serializable;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.ParameterizedType;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.ByteBuffer;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.Collection;
+import java.util.Comparator;
+import java.util.Date;
+import java.util.GregorianCalendar;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TimeZone;
+import java.util.TreeMap;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
@@ -72,7 +87,6 @@ import com.landawn.abacus.query.QueryUtil;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.AsyncExecutor;
 import com.landawn.abacus.util.Beans;
-import com.landawn.abacus.util.BooleanList;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.ExceptionUtil;
 import com.landawn.abacus.util.HBaseColumn;
@@ -86,7 +100,6 @@ import com.landawn.abacus.util.Tuple.Tuple2;
 import com.landawn.abacus.util.Tuple.Tuple3;
 import com.landawn.abacus.util.u;
 import com.landawn.abacus.util.function.Function;
-import com.landawn.abacus.util.function.Supplier;
 import com.landawn.abacus.util.stream.ObjIteratorEx;
 import com.landawn.abacus.util.stream.Stream;
 
@@ -110,6 +123,62 @@ import com.landawn.abacus.util.stream.Stream;
  * into a fresh array without changing the buffer position;
  * existing {@code byte[]} values are returned as-is. An HBase operation or {@code Any*} wrapper
  * passed as a row key is rejected with {@link IllegalArgumentException}: it is not a row-key value.</p>
+ *
+ * <p><b>Value wrappers of binary values (changed in this version):</b> a present {@code java.util.Optional},
+ * {@code u.Optional}, {@code u.Nullable} or {@link Holder} (also nested) converts as the value it holds, so a wrapped
+ * {@code byte[]} or {@code ByteBuffer} is now stored as its raw bytes, in row keys, attributes and cells alike (with the one
+ * escape for cells described below). Earlier
+ * versions stored a wrapped {@code byte[]} as its text ({@code "[1, -2]"}) and a wrapped {@code ByteBuffer} as no bytes.
+ * Reading keeps working for such cells: a cell of a property typed as a wrapper of {@code byte[]} (plain, nested-bean,
+ * versioned or generic) whose bytes are exactly that text form is decoded as the text (once: the decoded array is the value),
+ * and an empty such cell reads as an empty inner wrapper, as before. So that every array still round-trips, the cell of such
+ * a property is written <i>escaped</i> in the two cases the raw bytes would be read as something else: a wrapped array that
+ * is empty, or whose bytes are themselves exactly such text, is written in the text form of its bytes. A wrapped empty
+ * {@code byte[]} is the cell {@code "[]"} (as before), a wrapped {@code byte[]} holding the two ASCII bytes {@code "[]"} is
+ * the cell {@code "[91, 93]"}, and one holding the six bytes of {@code "[1, 2]"} is the cell
+ * {@code "[91, 49, 44, 32, 50, 93]"}; each reads back as exactly the array that was written, no two distinct arrays share a
+ * cell, and every other array is stored as its raw bytes. A raw HBase client (or a bare {@code byte[]} property mapped to the
+ * same column) sees the text form for those rare values. A versioned property of a generic nested bean (the
+ * {@code T value} of a {@code Box<List<HBaseColumn<Optional<byte[]>>>>} property, or of the single-{@code HBaseColumn} or
+ * {@code Map} form) was stored by earlier versions as ONE text cell holding all its versions
+ * ({@code ["5:[1, 2]", "3:[3]"]}, at the put's timestamp; the {@code Map} form as a JSON object keyed by the text of its keys,
+ * whatever their declared type: {@code {"a": "5:[1, 2]"}}). When the value type is a wrapper of {@code byte[]}, a cell that
+ * is exactly such text still reads as those versions, and a version whose array is itself exactly such text is written
+ * escaped in the same way (the cell {@code "[]"} is one version holding an empty array, not an empty collection). Both
+ * spellings of a version without a value are recognized: {@code "3:null"}, which abacus-common up to 7.8.7 wrote for an
+ * empty wrapper and for a {@code null} value alike and which therefore reads as a version holding an empty wrapper, and
+ * the reserved marker later versions write ({@code "3:\~abacus-hbase-column:v1~R"} for an empty wrapper, {@code ...~N}
+ * for a {@code null} value). This
+ * does not extend to a value type that is a bare {@code byte[]} or {@code ByteBuffer} or a wrapper of {@code ByteBuffer}:
+ * their cells are never escaped, so such a legacy cell cannot be told from a value and reads as one version holding the
+ * cell's bytes, at the cell's timestamp (for a wrapper of {@code ByteBuffer} such a cell holds no values anyway, only
+ * versions: {@code ["5:", "3:"]}). The escape follows the type the cell is read back as: an entity
+ * property is escaped when its declared type is a wrapper of {@code byte[]} ({@code AnyPut.create}, the mapper), and an
+ * {@code Object} value passed without a declared type ({@code AnyPut.addColumn(family, qualifier, value)} and
+ * {@code AnyPut.has}) when it is a wrapper holding a {@code byte[]}. Nothing else is
+ * escaped: not a bare {@code byte[]} or {@code ByteBuffer}, a wrapped {@code ByteBuffer}, an attribute or a row key, and
+ * not a value that is not a whole cell: {@code AnyAppend.addColumn(family, qualifier, value)} appends the raw bytes of a
+ * wrapped array (a fragment that the server concatenates onto the cell; a wrapped empty array appends no bytes), and
+ * {@code has} on an {@code AnyAppend}, {@code AnyIncrement} or {@code AnyDelete} compares them raw. Such a
+ * cell written by {@code AnyPut.addColumn} is therefore meant to be read by a wrapper-of-{@code byte[]} property (the
+ * escape for the one-cell text of a generic nested versioned property, above, is applied only to entity properties).
+ * Row keys are never escaped or decoded that way: a row-key property typed as a wrapper of {@code byte[]} (any nesting)
+ * reads the row's raw bytes, so writing the entity back ({@code AnyPut.create(entity)}, the mapper's put and delete)
+ * addresses the row it was read from; a row written as the text {@code "[1, -2]"} reads back as the seven bytes of that text,
+ * and a row key holding the two bytes {@code "[]"} is that two-byte row. A wrapped EMPTY {@code byte[]} or
+ * {@code ByteBuffer} row key has an empty byte representation and is treated exactly like a bare empty {@code byte[]} key
+ * (HBase has no empty row key): every operation that builds a {@code Get}, {@code Put}, {@code Delete}, {@code Increment},
+ * {@code Append} or {@code RowMutations} rejects it with {@link IllegalArgumentException}, while {@code incrementColumnValue}
+ * and the coprocessor row arguments pass it to the HBase client unchanged.
+ * Row-key lookups cannot be made compatible: a row keyed by a
+ * wrapped {@code byte[]} under an earlier version must be looked up by its old text key (for example
+ * {@code Bytes.toBytes("[1, -2]")}). A wrapper whose element type is not a binary type ({@code Optional<Object>}, a raw
+ * {@code Optional}) holding a {@code byte[]} is now also written as the raw bytes (never escaped; an empty array as an empty
+ * cell) and reads back as an {@code Optional<String>}
+ * of them, like a bare {@code Object} property holding a {@code byte[]}. A row-key property typed as a wrapper
+ * ({@code Optional<Long>}, {@code Holder<Optional<Integer>>}, ...) is now read back as its declared element type, like a bare
+ * {@code Long} key, instead of as a wrapper of the row's text; so a row that does not parse as that type (row {@code "abc"} for an
+ * {@code Optional<Long>} key) now fails to read with the element type's conversion exception.</p>
  *
  * <h2>Entity mapping</h2>
  *
@@ -162,6 +231,35 @@ import com.landawn.abacus.util.stream.Stream;
  * whitespace-only cell yields the property's default: {@code false} for {@code boolean}, {@code null} for {@code Boolean}.
  * Any other cell, such as {@code yes} or {@code 2}, or a binary {@code Bytes.toBytes(boolean)} or
  * {@code Bytes.toBytes(int)} value, throws {@link IllegalArgumentException}.</p>
+ *
+ * <p><b>Binary properties:</b> {@code byte[]} and {@code ByteBuffer} properties, and properties typed as a value wrapper
+ * ({@code Optional}, {@code u.Optional}, {@code u.Nullable}, {@code Holder}, also nested) of one, are stored as raw bytes. For
+ * wrapped {@code byte[]} this changed in this version, which still reads the text cells earlier versions wrote and, to keep
+ * every value round-tripping, writes a wrapped array that is empty or is itself such text in the text form of its bytes; see
+ * "Byte-array conversion" above for the rule.</p>
+ *
+ * <p><b>Versioned properties:</b> an {@link HBaseColumn} property reads the latest version of its cell, a
+ * {@code Collection<HBaseColumn<T>>} property every version, and a {@code Map<K, HBaseColumn<T>>} property every version,
+ * each under a key made from its version (the cell timestamp, in epoch milliseconds) by the declared key type {@code K}:
+ * {@code Long}, {@code Object}, {@code Number} (and any other type a {@code Long} is an instance of) keep the {@code Long};
+ * {@code String} (or {@code CharSequence}) gets its decimal text; {@code Integer}, {@code Short}, {@code Byte}, {@code Double}
+ * and {@code Float} get the same number, and a version that the type cannot hold exactly fails the read with
+ * {@link IllegalArgumentException} (two versions never share a key); {@code BigInteger} and {@code BigDecimal} get the same
+ * number; {@code java.util.Date}, {@code java.sql.Date}, {@code java.sql.Time}, {@code java.sql.Timestamp}, {@code Instant},
+ * {@code Calendar}/{@code GregorianCalendar}, {@code ZonedDateTime}, {@code OffsetDateTime} and {@code LocalDateTime} get the
+ * instant of those milliseconds (in UTC where the type has a zone or none). Any other key type fails the read of such a cell
+ * with {@link IllegalArgumentException} naming the property and its key type. A {@code TreeMap}, {@code SortedMap},
+ * {@code NavigableMap} or {@code ConcurrentSkipListMap} property keeps its entries in version order, also with
+ * {@code String} keys (ordered by the number they spell). When written ({@code AnyPut.create}, the mapper's {@code put}), the
+ * keys are ignored: each value is written at its own {@code version()}. The writer applies the same rule, so it never writes a
+ * row it cannot read back: before anything is sent it rejects, with the same {@link IllegalArgumentException}, a value to be
+ * written whose version the key type cannot hold, every value of an unsupported key type, and a value left to the server
+ * ({@code HBaseColumn.valueOf(value)} without a version, stored at the current time) under an {@code Integer},
+ * {@code Short}, {@code Byte} or {@code Float} key, which cannot hold a current timestamp.
+ * <b>Migration:</b> earlier versions read every such map with {@code Long} keys whatever key type it declared (and wrote any),
+ * so a row they stored for a property with another key type may now fail to read (a timestamp version under an
+ * {@code Integer} key, or a {@code Boolean}, enum, {@code LocalDate}, {@code UUID}, ... key type); declare such a property with
+ * {@code Long} (or {@code Object}/{@code Number}) keys to read it.</p>
  *
  * <h2>Asynchronous access</h2>
  * <p>{@link #async()} exposes an {@link AsyncHBaseExecutor} that wraps the same operations
@@ -238,6 +336,23 @@ public final class HBaseExecutor {
     private static final Map<Class<?>, Tuple3<Map<String, Map<String, Tuple2<String, Boolean>>>, Map<String, String>, Map<String, Map<String, Tuple2<String, Boolean>>>>> classFamilyColumnFieldNamePool = new ConcurrentHashMap<>();
     // Marks (by identity) a cell in _3 that several properties write, or whose one writer would not read it back.
     private static final Tuple2<String, Boolean> CONTESTED_CELL_TP = Tuple.of("", Boolean.FALSE);
+
+    // The pieces of the one text cell earlier versions wrote for a whole versioned property (see parseLegacyVersionedText).
+    // The reserved text abacus-common (HBaseColumnType, since 7.8.8) renders after "version:" for a version without a value:
+    // this prefix followed by 'R' (the value has no text: an empty value wrapper) or 'N' (the value is null).
+    private static final String VERSION_MARKER_PREFIX = "\\~abacus-hbase-column:v1~";
+    // The same inside a JSON string (the text of a collection or map), where the backslash is escaped.
+    private static final String VERSION_MARKER_PREFIX_IN_JSON = "\\" + VERSION_MARKER_PREFIX;
+    private static final byte[] VERSION_MARKER_PREFIX_BYTES = Bytes.toBytes(VERSION_MARKER_PREFIX);
+    private static final byte[] VERSION_MARKER_PREFIX_IN_JSON_BYTES = Bytes.toBytes(VERSION_MARKER_PREFIX_IN_JSON);
+    private static final byte[] NULL_TEXT_BYTES = Bytes.toBytes("null");
+    // ":null" ends an item ("3:null") that abacus-common up to 7.8.7 wrote for a version without a value; in a collection or
+    // map the item is a JSON string, so in validated text ':null"' ends either such an item or a map KEY that ends in ":null"
+    // (a null ELEMENT is not preceded by ':', a map entry's null value is preceded by ": "); see normalizeLegacyNullVersions.
+    private static final String LEGACY_NULL_VERSION = ":null";
+    private static final String EMPTY_VERSION = ":" + VERSION_MARKER_PREFIX + "R";
+    private static final String LEGACY_NULL_VERSION_IN_JSON = LEGACY_NULL_VERSION + "\"";
+    private static final String EMPTY_VERSION_IN_JSON = ":" + VERSION_MARKER_PREFIX_IN_JSON + "R\"";
 
     private final Admin admin;
 
@@ -1086,11 +1201,15 @@ public final class HBaseExecutor {
             N.checkArgNotNull(targetType, cs.targetType);
 
             final Type<T> type = N.typeOf(targetType);
+            // The Map clause is defensive (see resolveRowMapperMeta): N.typeOf already types every Map class as a non-bean.
+            final boolean isBean = type.isBean() && !Map.class.isAssignableFrom(targetType);
 
-            final BeanInfo entityInfo = type.isBean() ? ParserUtil.getBeanInfo(targetType) : null;
-            final Method rowKeySetMethod = type.isBean() ? getRowKeySetMethod(targetType) : null;
+            final BeanInfo entityInfo = isBean ? ParserUtil.getBeanInfo(targetType) : null;
+            final Method rowKeySetMethod = isBean ? getRowKeySetMethod(targetType) : null;
             final Type<?> rowKeyType = getRowKeyType(entityInfo, rowKeySetMethod);
-            final Map<String, Map<String, Tuple2<String, Boolean>>> familyFieldNameMap = type.isBean() ? getFamilyColumnFieldNameMap(targetType)._1 : null;
+            final var familyMaps = isBean ? getFamilyColumnFieldNameMap(targetType) : null;
+            final Map<String, Map<String, Tuple2<String, Boolean>>> familyFieldNameMap = familyMaps == null ? null : familyMaps._1;
+            final Map<String, Map<String, Tuple2<String, Boolean>>> familySoleWriterTPMap = familyMaps == null ? null : familyMaps._3;
 
             final List<T> resultList = new ArrayList<>();
 
@@ -1104,7 +1223,7 @@ public final class HBaseExecutor {
 
             while (count > 0 && (result = resultScanner.next()) != null) {
                 if (!result.isEmpty()) {
-                    resultList.add(toValue(type, entityInfo, rowKeySetMethod, rowKeyType, familyFieldNameMap, result));
+                    resultList.add(toValue(type, entityInfo, rowKeySetMethod, rowKeyType, familyFieldNameMap, familySoleWriterTPMap, result));
                     count--;
                 }
             }
@@ -1144,11 +1263,15 @@ public final class HBaseExecutor {
         N.checkArgNotNull(targetType, cs.targetType);
 
         final Type<T> type = N.typeOf(targetType);
+        // The Map clause is defensive (see resolveRowMapperMeta): N.typeOf already types every Map class as a non-bean.
+        final boolean isBean = type.isBean() && !Map.class.isAssignableFrom(targetType);
 
-        final BeanInfo entityInfo = type.isBean() ? ParserUtil.getBeanInfo(targetType) : null;
-        final Method rowKeySetMethod = type.isBean() ? getRowKeySetMethod(targetType) : null;
+        final BeanInfo entityInfo = isBean ? ParserUtil.getBeanInfo(targetType) : null;
+        final Method rowKeySetMethod = isBean ? getRowKeySetMethod(targetType) : null;
         final Type<?> rowKeyType = getRowKeyType(entityInfo, rowKeySetMethod);
-        final Map<String, Map<String, Tuple2<String, Boolean>>> familyFieldNameMap = type.isBean() ? getFamilyColumnFieldNameMap(targetType)._1 : null;
+        final var familyMaps = isBean ? getFamilyColumnFieldNameMap(targetType) : null;
+        final Map<String, Map<String, Tuple2<String, Boolean>>> familyFieldNameMap = familyMaps == null ? null : familyMaps._1;
+        final Map<String, Map<String, Tuple2<String, Boolean>>> familySoleWriterTPMap = familyMaps == null ? null : familyMaps._3;
 
         final List<T> resultList = new ArrayList<>(results.size());
 
@@ -1158,7 +1281,7 @@ public final class HBaseExecutor {
                     continue;
                 }
 
-                resultList.add(toValue(type, entityInfo, rowKeySetMethod, rowKeyType, familyFieldNameMap, result));
+                resultList.add(toValue(type, entityInfo, rowKeySetMethod, rowKeyType, familyFieldNameMap, familySoleWriterTPMap, result));
             }
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
@@ -1210,8 +1333,10 @@ public final class HBaseExecutor {
      * scalar property stored directly in its family; it does not select a property inside a
      * flattened nested bean. A bean property declared as {@link HBaseColumn} receives the newest cell.
      * Properties declared as {@code Collection<HBaseColumn>} or {@code Map<?, HBaseColumn>} accumulate versioned values
-     * and receive the completed container after the row is read. A map is keyed by each cell's timestamp, as a {@code Long},
-     * whatever key type it declares. Standard {@link CopyOnWriteArrayList} containers are filled in bulk to avoid
+     * and receive the completed container after the row is read. A map holds each version under the cell's timestamp
+     * converted to the key type it declares ({@code String} keys hold its decimal text, {@code Date} keys that instant, and so
+     * on; a sorted map keeps version order): see the class documentation, "Versioned properties", for the conversions and the
+     * key types that fail. Standard {@link CopyOnWriteArrayList} containers are filled in bulk to avoid
      * copying all previously collected versions for each cell, and an {@link ArrayBlockingQueue} is created with a capacity
      * of exactly the versions read.</p>
      *
@@ -1268,7 +1393,8 @@ public final class HBaseExecutor {
      * @return the converted entity, or the type's default value if the result is empty
      * @throws IllegalArgumentException if {@code result} or {@code targetType} is {@code null}, {@code targetType} is a {@link Map}, a scalar
      *         result contains more than one cell, or the target bean declares multiple row-key properties, an unsupported row-key type, or a
-     *         row-key property without both a getter and setter
+     *         row-key property without both a getter and setter; also if a cell of a versioned {@code Map} property is read whose key
+     *         type cannot hold its version (an unsupported key type, or a version out of range of an {@code Integer} key and the like)
      * @throws UncheckedIOException if reading cells from {@code result} fails with an {@link IOException}
      * @throws RuntimeException if converting a cell or row key, creating a target bean, or reading or assigning one of its properties fails
      * @see Result
@@ -1328,7 +1454,8 @@ public final class HBaseExecutor {
      */
     private static <T> T toValue(final Result result, final Class<T> targetType, final Type<T> type)
             throws NullPointerException, IllegalArgumentException, IOException, RuntimeException {
-        if (type.isMap()) {
+        // The isAssignableFrom clause is defensive (see resolveRowMapperMeta).
+        if (type.isMap() || Map.class.isAssignableFrom(targetType)) {
             throw new IllegalArgumentException("Map type is not supported for HBase result conversion");
         }
 
@@ -1345,9 +1472,9 @@ public final class HBaseExecutor {
             final BeanInfo entityInfo = ParserUtil.getBeanInfo(targetType);
             final Method rowKeySetMethod = getRowKeySetMethod(targetType);
             final Type<?> rowKeyType = getRowKeyType(entityInfo, rowKeySetMethod);
-            final Map<String, Map<String, Tuple2<String, Boolean>>> familyFieldNameMap = getFamilyColumnFieldNameMap(targetType)._1;
+            final var familyMaps = getFamilyColumnFieldNameMap(targetType);
 
-            return toValue(type, entityInfo, rowKeySetMethod, rowKeyType, familyFieldNameMap, result);
+            return toValue(type, entityInfo, rowKeySetMethod, rowKeyType, familyMaps._1, familyMaps._3, result);
         } else {
             final CellScanner cellScanner = result.cellScanner();
 
@@ -1379,6 +1506,7 @@ public final class HBaseExecutor {
      * @param rowKeySetMethod the row-key setter, or {@code null} when no row-key property is mapped
      * @param rowKeyType the row-key value type, or {@code null} when no row-key property is mapped
      * @param familyFieldNameMap the family and qualifier mappings, required for a nonempty bean result
+     * @param precomputedSoleWriterTPMap the pre-resolved sole-writer qualifier mappings, or {@code null} to resolve lazily
      * @param result the result whose cells are read
      * @return the converted value, or the type's default value for an empty result
      * @throws NullPointerException if {@code type} or {@code result} is {@code null}, or required bean metadata is absent
@@ -1388,9 +1516,11 @@ public final class HBaseExecutor {
      */
     @SuppressWarnings({ "null", "rawtypes" })
     private static <T> T toValue(final Type<T> type, final BeanInfo entityInfo, final Method rowKeySetMethod, final Type<?> rowKeyType,
-            final Map<String, Map<String, Tuple2<String, Boolean>>> familyFieldNameMap, final Result result)
+            final Map<String, Map<String, Tuple2<String, Boolean>>> familyFieldNameMap,
+            final Map<String, Map<String, Tuple2<String, Boolean>>> precomputedSoleWriterTPMap, final Result result)
             throws NullPointerException, IllegalArgumentException, IOException, RuntimeException {
-        if (type.isMap()) {
+        // The isAssignableFrom clause is defensive (see resolveRowMapperMeta).
+        if (type.isMap() || Map.class.isAssignableFrom(type.javaType())) {
             throw new IllegalArgumentException("Map type is not supported for HBase result conversion");
         }
 
@@ -1408,20 +1538,26 @@ public final class HBaseExecutor {
 
             Map<String, Map<String, Type<?>>> familyColumnValueTypeMap = null;
             Map<String, Map<String, Collection<HBaseColumn<?>>>> familyColumnCollectionMap = null;
-            Map<String, Map<String, Map<Long, HBaseColumn<?>>>> familyColumnMapMap = null;
+            Map<String, Map<String, VersionedMapTarget>> familyColumnMapMap = null;
 
-            Object rowKey = null;
+            // WHY boolean flag instead of `rowKey == null`: a row key that decodes to null (e.g. empty row bytes for an
+            // Integer @Id) must still be decoded and assigned once per row rather than re-decoded on every remaining cell.
+            boolean rowKeyInitialized = false;
             String family = null;
             String qualifier = null;
             String fieldName = null;
             PropInfo familyPropInfo = null;
+            PropInfo prevNestedFamilyPropInfo = null;
+            Class<?> propEntityClass = null;
+            Map<String, String> propEntityColumnFieldNameMap = null;
+            BeanInfo propBeanInfo = null;
             PropInfo columnPropInfo = null;
             Type<?> columnValueType = null;
             Map<String, Tuple2<String, Boolean>> familyTPMap = null;
             Tuple2<String, Boolean> familyTP = null;
             // family -> qualifiers of the columns a single-version property was assigned from (a later, older version is skipped)
             Map<String, Set<String>> assignedSingleVersionColumns = null;
-            Map<String, Map<String, Tuple2<String, Boolean>>> familySoleWriterTPMap = null;
+            Map<String, Map<String, Tuple2<String, Boolean>>> familySoleWriterTPMap = precomputedSoleWriterTPMap;
             Map<String, List<Tuple2<String, Boolean>>> familyNestedBeanTPs = null;
             List<Tuple3<PropInfo, BeanInfo, Object>> nestedBeanResults = null;
             List<Tuple3<Object, PropInfo, Object>> versionedContainers = null;
@@ -1434,17 +1570,17 @@ public final class HBaseExecutor {
             Map<String, Type<?>> columnValueTypeMap = null;
             Collection<HBaseColumn<?>> columnColl = null;
             Map<String, Collection<HBaseColumn<?>>> columnCollectionMap = null;
-            Map<Long, HBaseColumn<?>> columnMap = null;
-            Map<String, Map<Long, HBaseColumn<?>>> columnMapMap = null;
+            VersionedMapTarget columnMap = null;
+            Map<String, VersionedMapTarget> columnMapMap = null;
             HBaseColumn<?> column = null;
             Cell prevCell = null;
 
             while (cellScanner.advance()) {
                 final Cell cell = cellScanner.current();
 
-                if (rowKeyType != null && rowKey == null) {
-                    rowKey = getRowKeyValue(cell, rowKeyType);
-                    Beans.setPropValue(entity, rowKeySetMethod, rowKey);
+                if (rowKeyType != null && !rowKeyInitialized) {
+                    rowKeyInitialized = true;
+                    Beans.setPropValue(entity, rowKeySetMethod, getRowKeyValue(cell, rowKeyType));
                 }
 
                 // The cells of a Result are sorted by family: decode a family once, not once per cell.
@@ -1452,37 +1588,34 @@ public final class HBaseExecutor {
                 qualifier = getQualifierString(cell);
                 prevCell = cell;
 
-                // .....................................................................................
+                // `!= null` instead of `N.notEmpty(...)`: an empty legacy versioned container cell ("[]" / "{}") leaves
+                // columnMap/columnColl registered but empty; older cell versions of the same column now append into that
+                // existing container directly. This is an allocation cleanup, not a behaviour change: the N.notEmpty variant
+                // fell through and registered a fresh container for the same property, which produced the same entity.
                 columnMapMap = familyColumnMapMap == null ? null : familyColumnMapMap.get(family);
 
-                if (N.notEmpty(columnMapMap)) {
+                if (columnMapMap != null) {
                     columnMap = columnMapMap.get(qualifier);
 
-                    if (N.notEmpty(columnMap)) {
-                        final Map<String, Type<?>> familyTypeMap = familyColumnValueTypeMap.get(family);
-                        if (familyTypeMap != null) {
-                            columnValueType = familyTypeMap.get(qualifier);
-                            putVersions(decodeVersionedCell(cell, columnValueType, findLegacyType(familyLegacyTypeMap, family, qualifier)), columnMap);
+                    if (columnMap != null) {
+                        columnValueType = familyColumnValueTypeMap.get(family).get(qualifier);
+                        putVersions(decodeVersionedCell(cell, columnValueType, findLegacyType(familyLegacyTypeMap, family, qualifier)), columnMap);
 
-                            continue;
-                        }
+                        continue;
                     }
                 }
 
                 // .....................................................................................
                 columnCollectionMap = familyColumnCollectionMap == null ? null : familyColumnCollectionMap.get(family);
 
-                if (N.notEmpty(columnCollectionMap)) {
+                if (columnCollectionMap != null) {
                     columnColl = columnCollectionMap.get(qualifier);
 
-                    if (N.notEmpty(columnColl)) {
-                        final Map<String, Type<?>> familyTypeMap = familyColumnValueTypeMap.get(family);
-                        if (familyTypeMap != null) {
-                            columnValueType = familyTypeMap.get(qualifier);
-                            addVersions(decodeVersionedCell(cell, columnValueType, findLegacyType(familyLegacyTypeMap, family, qualifier)), columnColl);
+                    if (columnColl != null) {
+                        columnValueType = familyColumnValueTypeMap.get(family).get(qualifier);
+                        addVersions(decodeVersionedCell(cell, columnValueType, findLegacyType(familyLegacyTypeMap, family, qualifier)), columnColl);
 
-                            continue;
-                        }
+                        continue;
                     }
                 }
 
@@ -1614,9 +1747,12 @@ public final class HBaseExecutor {
                         continue;
                     }
 
-                    final Class<?> propEntityClass = familyPropInfo.jsonXmlType.javaType();
-                    final Map<String, String> propEntityColumnFieldNameMap = getFamilyColumnFieldNameMap(propEntityClass)._2;
-                    final BeanInfo propBeanInfo = getNestedBeanInfo(familyPropInfo, propEntityClass);
+                    if (familyPropInfo != prevNestedFamilyPropInfo) {
+                        prevNestedFamilyPropInfo = familyPropInfo;
+                        propEntityClass = familyPropInfo.jsonXmlType.javaType();
+                        propEntityColumnFieldNameMap = getFamilyColumnFieldNameMap(propEntityClass)._2;
+                        propBeanInfo = getNestedBeanInfo(familyPropInfo, propEntityClass);
+                    }
                     columnPropInfo = propBeanInfo.getPropInfo(propEntityColumnFieldNameMap.getOrDefault(qualifier, qualifier));
 
                     // ignore the unknown property, and a read-only one.
@@ -1700,8 +1836,8 @@ public final class HBaseExecutor {
                         }
 
                         columnValueTypeMap.put(qualifier, columnValueType);
-                        columnMap = N.<Long, HBaseColumn<?>> newMap((Class) columnPropInfo.jsonXmlType.javaType());
-                        versionedContainers = deferVersionedContainer(versionedContainers, propEntity, columnPropInfo, columnMap);
+                        columnMap = newVersionedMapTarget(columnPropInfo);
+                        versionedContainers = deferVersionedContainer(versionedContainers, propEntity, columnPropInfo, columnMap.map);
 
                         if (columnMapMap == null) {
                             if (familyColumnMapMap == null) {
@@ -1751,24 +1887,6 @@ public final class HBaseExecutor {
                         familyLegacyTypeMap = putLegacyType(familyLegacyTypeMap, family, qualifier, legacyType);
                         addVersions(decodeVersionedCell(cell, columnValueType, legacyType), columnColl);
                     } else if (columnPropInfo.jsonXmlType.javaType().equals(HBaseColumn.class)) {
-                        if (familyColumnValueTypeMap == null) {
-                            familyColumnValueTypeMap = new HashMap<>();
-                        } else {
-                            columnValueTypeMap = familyColumnValueTypeMap.get(family);
-                        }
-
-                        if (columnValueTypeMap == null) {
-                            columnValueTypeMap = new HashMap<>();
-                            familyColumnValueTypeMap.put(family, columnValueTypeMap);
-                        }
-
-                        columnValueType = columnValueTypeMap.get(qualifier);
-
-                        if (columnValueType == null) {
-                            columnValueType = columnPropInfo.jsonXmlType.parameterTypes().get(0);
-                            columnValueTypeMap.put(qualifier, columnValueType);
-                        }
-
                         if (assignedSingleVersionColumns == null) {
                             assignedSingleVersionColumns = new HashMap<>();
                         }
@@ -1777,6 +1895,7 @@ public final class HBaseExecutor {
                             continue;
                         }
 
+                        columnValueType = columnPropInfo.jsonXmlType.parameterTypes().get(0);
                         column = (HBaseColumn<?>) decodeVersionedCell(cell, columnValueType,
                                 legacyVersionedType(propBeanInfo, propEntityClass, columnPropInfo));
 
@@ -1808,8 +1927,8 @@ public final class HBaseExecutor {
                     }
 
                     columnValueTypeMap.put(qualifier, columnValueType);
-                    columnMap = N.<Long, HBaseColumn<?>> newMap((Class) familyPropInfo.jsonXmlType.javaType());
-                    versionedContainers = deferVersionedContainer(versionedContainers, entity, familyPropInfo, columnMap);
+                    columnMap = newVersionedMapTarget(familyPropInfo);
+                    versionedContainers = deferVersionedContainer(versionedContainers, entity, familyPropInfo, columnMap.map);
 
                     if (columnMapMap == null) {
                         if (familyColumnMapMap == null) {
@@ -1822,8 +1941,7 @@ public final class HBaseExecutor {
 
                     columnMapMap.put(qualifier, columnMap);
 
-                    column = HBaseColumn.valueOf(getCellValue(cell, columnValueType), cell.getTimestamp());
-                    columnMap.put(column.version(), column);
+                    columnMap.put(HBaseColumn.valueOf(getCellValue(cell, columnValueType), cell.getTimestamp()));
                 } else if (familyPropInfo.jsonXmlType.isCollection()
                         && familyPropInfo.jsonXmlType.parameterTypes().get(0).javaType().equals(HBaseColumn.class)) {
                     columnValueType = familyPropInfo.jsonXmlType.parameterTypes().get(0).elementType();
@@ -1857,24 +1975,6 @@ public final class HBaseExecutor {
                     column = HBaseColumn.valueOf(getCellValue(cell, columnValueType), cell.getTimestamp());
                     columnColl.add(column);
                 } else if (familyPropInfo.jsonXmlType.javaType().equals(HBaseColumn.class)) {
-                    if (familyColumnValueTypeMap == null) {
-                        familyColumnValueTypeMap = new HashMap<>();
-                    } else {
-                        columnValueTypeMap = familyColumnValueTypeMap.get(family);
-                    }
-
-                    if (columnValueTypeMap == null) {
-                        columnValueTypeMap = new HashMap<>();
-                        familyColumnValueTypeMap.put(family, columnValueTypeMap);
-                    }
-
-                    columnValueType = columnValueTypeMap.get(qualifier);
-
-                    if (columnValueType == null) {
-                        columnValueType = familyPropInfo.jsonXmlType.parameterTypes().get(0);
-                        columnValueTypeMap.put(qualifier, columnValueType);
-                    }
-
                     if (assignedSingleVersionColumns == null) {
                         assignedSingleVersionColumns = new HashMap<>();
                     }
@@ -1883,6 +1983,7 @@ public final class HBaseExecutor {
                         continue;
                     }
 
+                    columnValueType = familyPropInfo.jsonXmlType.parameterTypes().get(0);
                     column = HBaseColumn.valueOf(getCellValue(cell, columnValueType), cell.getTimestamp());
 
                     familyPropInfo.setPropValue(entity, column);
@@ -1964,7 +2065,68 @@ public final class HBaseExecutor {
      * @return the deferred result converter
      */
     private static <T> Function<Result, T> createRowMapper(final Class<T> targetType) {
-        return t -> toValue(t, targetType);
+        // Lazily resolve and cache bean/column metadata on the first row rather than re-resolving on every row of a scan.
+        // WHY one volatile reference to an immutable holder (not plain mutable fields): defensive, so the mapper stays safe even if
+        // apply is ever called concurrently. Through the Stream returned by scan(..., Class) it is not today: even under
+        // .parallel(), abacus-common 8.3.x calls the upstream map from the workers one at a time under the stream's lock, which
+        // orders the calls (happens-before). With separate non-volatile fields set one by one, a concurrent caller could see the
+        // "initialized" flag set while the bean metadata it guards was still null in its view. The holder's fields are final and it
+        // is published through a single volatile write, so a thread sees either no metadata (and resolves it itself; the race is
+        // benign, every thread resolves the same immutable values from the shared caches) or all of it.
+        return new Function<>() {
+            private volatile RowMapperMeta<T> meta;
+
+            @Override
+            public T apply(final Result result) {
+                N.checkArgNotNull(result, cs.result);
+
+                RowMapperMeta<T> m = meta;
+
+                if (m == null) {
+                    m = resolveRowMapperMeta(targetType);
+                    meta = m;
+                }
+
+                if (result.isEmpty()) {
+                    return m.type.defaultValue();
+                }
+
+                try {
+                    return toValue(m.type, m.entityInfo, m.rowKeySetMethod, m.rowKeyType, m.familyFieldNameMap, m.familySoleWriterTPMap, result);
+                } catch (final IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            }
+        };
+    }
+
+    // The per-target-type metadata createRowMapper resolves once; the bean fields are null for a non-bean target type.
+    private record RowMapperMeta<T>(Type<T> type, BeanInfo entityInfo, Method rowKeySetMethod, Type<?> rowKeyType,
+            Map<String, Map<String, Tuple2<String, Boolean>>> familyFieldNameMap, Map<String, Map<String, Tuple2<String, Boolean>>> familySoleWriterTPMap) {
+    }
+
+    private static <T> RowMapperMeta<T> resolveRowMapperMeta(final Class<T> targetType) throws IllegalArgumentException {
+        N.checkArgNotNull(targetType, cs.targetType);
+
+        final Type<T> type = N.typeOf(targetType);
+
+        // The isAssignableFrom clause (here and in the other conversions) is defensive: abacus-common 8.3.x types every Map
+        // class as a Map type (isMap() true, isBean() false), an @Entity-annotated Map subclass included, so type.isMap()
+        // already rejects it. It keeps a Map class rejected should a later abacus-common type such a class as a bean.
+        if (type.isMap() || Map.class.isAssignableFrom(targetType)) {
+            throw new IllegalArgumentException("Map type is not supported for HBase result conversion");
+        }
+
+        if (!type.isBean()) {
+            return new RowMapperMeta<>(type, null, null, null, null, null);
+        }
+
+        final BeanInfo entityInfo = ParserUtil.getBeanInfo(targetType);
+        final Method rowKeySetMethod = getRowKeySetMethod(targetType);
+        final Type<?> rowKeyType = getRowKeyType(entityInfo, rowKeySetMethod);
+        final var familyMaps = getFamilyColumnFieldNameMap(targetType);
+
+        return new RowMapperMeta<>(type, entityInfo, rowKeySetMethod, rowKeyType, familyMaps._1, familyMaps._3);
     }
 
     // Guard here rather than in each scan(..., Class) overload: the returned Stream is lazy, so an
@@ -1989,7 +2151,11 @@ public final class HBaseExecutor {
     // (Entity extends Base<Long>, Base<K> declaring "K id") that is the erasure (Object), so the row key was stored as a String
     // into a property the entity binds to Long (heap pollution: ClassCastException where it is read). The property's type,
     // resolved against the entity class, is used where it narrows the parameter type, as PropInfo.setPropValue does for the
-    // entity's other generic properties; any other row key is decoded as before.
+    // entity's other generic properties. So is the property's (parameterized) type of a value-wrapper row key (Optional,
+    // u.Optional, u.Nullable, Holder, also nested): the setter's raw parameter type decoded an Optional<Long> key as an
+    // Optional<String> (heap pollution: ClassCastException where the key is read), and an Optional<byte[]> one, which
+    // toRowKeyBytes writes as the held raw bytes, as an Optional<String> of their text (it now holds the row's raw bytes, never
+    // decoded from the legacy "[1, -2]" text form; see getRowKeyValue). Any other row key is decoded as before.
     private static Type<?> getRowKeyType(final BeanInfo entityInfo, final Method rowKeySetMethod) {
         if (rowKeySetMethod == null) {
             return null;
@@ -1998,30 +2164,243 @@ public final class HBaseExecutor {
         final Class<?> parameterType = rowKeySetMethod.getParameterTypes()[0];
         final PropInfo rowKeyPropInfo = entityInfo.getPropInfo(Beans.getPropNameByMethod(rowKeySetMethod));
 
+        if (rowKeyPropInfo != null && rowKeyPropInfo.clazz == parameterType && isValueWrapperClass(parameterType)) {
+            return rowKeyPropInfo.type;
+        }
+
         return rowKeyPropInfo != null && rowKeyPropInfo.clazz != parameterType && parameterType.isAssignableFrom(rowKeyPropInfo.clazz) ? rowKeyPropInfo.type
                 : N.typeOf(parameterType);
     }
 
-    // ByteBuffer is special-cased to mirror the write side (toValueBytes stores a ByteBuffer's raw remaining
+    // ByteBuffer is special-cased to mirror the write side (toRawBytes stores a ByteBuffer's raw remaining
     // bytes): reading it back through Type.valueOf(String) would base64-decode the UTF-8 string of those raw
-    // bytes and silently corrupt the value.
+    // bytes and silently corrupt the value. The same holds for a value wrapper of byte[] / ByteBuffer (Optional<byte[]>,
+    // Holder<ByteBuffer>, nested ones...), which is also stored as the held value's raw bytes (a wrapped byte[] cell escaped
+    // where needed: see escapeLegacyByteArrayText).
+    // WHY a row key gets no legacy-text decoding (unlike a cell, see toBinaryValue): the row read here is the one the entity is
+    // written back to (AnyPut.create(entity), mapper put/delete re-derive it from the key through toRowKeyBytes, which writes
+    // the held raw bytes). Decoding row "[1, -2]" as {1, -2} made that write target row \x01\xFE, a different row: an update
+    // created a second row and a delete deleted nothing. So the key holds the row's raw bytes and re-derives the same row;
+    // a row written under an earlier version as the text "[1, -2]" reads back as the seven bytes of that text, which still
+    // address it (earlier versions decoded such a key as an Optional<String> of the row's text, heap pollution failing with
+    // ClassCastException where the key was read, so there is no read behaviour to keep).
     private static Object getRowKeyValue(final Cell cell, final Type<?> targetType) {
-        if (byte[].class.equals(targetType.javaType())) {
-            return copyOf(cell.getRowArray(), cell.getRowOffset(), cell.getRowLength());
-        } else if (ByteBuffer.class.equals(targetType.javaType())) {
-            return ByteBuffer.wrap(copyOf(cell.getRowArray(), cell.getRowOffset(), cell.getRowLength()));
+        if (isBinaryType(targetType)) {
+            return toBinaryValue(targetType, copyOf(cell.getRowArray(), cell.getRowOffset(), cell.getRowLength()), false);
         } else {
             return targetType.valueOf(getRowKeyString(cell));
         }
     }
 
     private static Object getCellValue(final Cell cell, final Type<?> targetType) {
-        if (byte[].class.equals(targetType.javaType())) {
-            return copyOf(cell.getValueArray(), cell.getValueOffset(), cell.getValueLength());
-        } else if (ByteBuffer.class.equals(targetType.javaType())) {
-            return ByteBuffer.wrap(copyOf(cell.getValueArray(), cell.getValueOffset(), cell.getValueLength()));
+        if (isBinaryType(targetType)) {
+            return toBinaryValue(targetType, copyOf(cell.getValueArray(), cell.getValueOffset(), cell.getValueLength()), true);
         } else {
             return targetType.valueOf(getValueString(cell));
+        }
+    }
+
+    // Whether `type` is byte[], ByteBuffer, or a java.util.Optional, u.Optional, u.Nullable or Holder (also nested) of one:
+    // the types whose value is stored as raw bytes rather than as text (a wrapped byte[] escaped where its bytes are themselves
+    // legacy text or empty: see escapeLegacyByteArrayText).
+    private static boolean isBinaryType(final Type<?> type) {
+        final Class<?> cls = type.javaType();
+
+        if (byte[].class.equals(cls) || ByteBuffer.class.equals(cls)) {
+            return true;
+        } else if (isValueWrapperClass(cls)) {
+            final List<Type<?>> parameterTypes = type.parameterTypes();
+
+            return N.notEmpty(parameterTypes) && isBinaryType(parameterTypes.get(0));
+        }
+
+        return false;
+    }
+
+    // Whether `type` is a value wrapper (any nesting) of byte[]: the types whose cells are read with legacy-text decoding (see
+    // toBinaryValue) and therefore written escaped (see toValueBytes(Object, Type)). A wrapper of ByteBuffer is not one.
+    private static boolean isWrappedByteArrayType(final Type<?> type) {
+        if (type == null || !isValueWrapperClass(type.javaType())) {
+            return false;
+        }
+
+        Type<?> leafType = type;
+
+        while (isValueWrapperClass(leafType.javaType())) {
+            final List<Type<?>> parameterTypes = leafType.parameterTypes();
+
+            if (N.isEmpty(parameterTypes)) {
+                return false;
+            }
+
+            leafType = parameterTypes.get(0);
+        }
+
+        return byte[].class.equals(leafType.javaType());
+    }
+
+    private static boolean isValueWrapperClass(final Class<?> cls) {
+        return java.util.Optional.class.equals(cls) || u.Optional.class.equals(cls) || u.Nullable.class.equals(cls) || Holder.class.equals(cls);
+    }
+
+    // Builds the value of the binary `type` (see isBinaryType) from a cell's (or row's) bytes, wrapping it in each wrapper level.
+    // With decodeLegacyText (cell values, not row keys: see getRowKeyValue), a wrapper of byte[] (not of ByteBuffer) also reads
+    // the cells earlier versions wrote for it, which stored the wrapped array as its N.stringOf text ("[1, -2]"), so that
+    // existing data reads back unchanged:
+    // - a cell that is exactly such text (see parseLegacyByteArrayText) is decoded as that text, ONCE: the decoded array is the
+    //   value, even if it is itself such text. The write side relies on that: it stores an array that is itself such text, and
+    //   an empty array, in the text form of its bytes (see escapeLegacyByteArrayText), so this decoding returns the original
+    //   array and every array this version writes round-trips, as every legacy cell does.
+    // With or without decodeLegacyText, for a wrapper of byte[]:
+    // - an EMPTY cell is, as before, an empty innermost wrapper (Optional.of(Optional.empty()) reads back as itself, a Holder
+    //   version written with a null value as Holder.of(null)), not a present empty array.
+    // A wrapper of ByteBuffer has neither rule: its cell is the buffer's bytes whatever they are, so an EMPTY cell reads as a
+    // PRESENT empty buffer (an empty cell of an Optional<Optional<ByteBuffer>> property reads as Optional.of(Optional.of(empty
+    // buffer)), as it did when the cell was decoded as text; so the entity writer skips Optional.of(Optional.empty()) of such
+    // a property instead of writing that cell: see isSkippedValue).
+    private static Object toBinaryValue(final Type<?> type, final byte[] bytes, final boolean decodeLegacyText) {
+        final Class<?> cls = type.javaType();
+
+        if (byte[].class.equals(cls)) {
+            return bytes;
+        } else if (ByteBuffer.class.equals(cls)) {
+            return ByteBuffer.wrap(bytes);
+        }
+
+        Type<?> leafType = type;
+
+        while (isValueWrapperClass(leafType.javaType())) {
+            leafType = leafType.parameterTypes().get(0);
+        }
+
+        final Object leafValue;
+
+        if (ByteBuffer.class.equals(leafType.javaType())) {
+            leafValue = ByteBuffer.wrap(bytes);
+        } else if (bytes.length == 0) {
+            leafValue = null;
+        } else {
+            final byte[] legacy = decodeLegacyText ? parseLegacyByteArrayText(bytes) : null;
+            leafValue = legacy == null ? bytes : legacy;
+        }
+
+        return wrapBinaryValue(type, leafValue);
+    }
+
+    // Wraps leafValue in each wrapper level of `type`; a null leaf makes the innermost wrapper empty (as Type.valueOf("") does).
+    private static Object wrapBinaryValue(final Type<?> type, final Object leafValue) {
+        final Class<?> cls = type.javaType();
+
+        if (!isValueWrapperClass(cls)) {
+            return leafValue;
+        }
+
+        final Object element = wrapBinaryValue(type.parameterTypes().get(0), leafValue);
+
+        if (java.util.Optional.class.equals(cls)) {
+            return java.util.Optional.ofNullable(element);
+        } else if (u.Optional.class.equals(cls)) {
+            return u.Optional.ofNullable(element);
+        } else if (u.Nullable.class.equals(cls)) {
+            return u.Nullable.of(element);
+        } else {
+            return Holder.of(element);
+        }
+    }
+
+    /**
+     * Decodes {@code bytes} as the {@code N.stringOf} text of a {@code byte[]} ({@code "[]"}, {@code "[1, -2, 127]"}), the form
+     * earlier versions stored a value-wrapped {@code byte[]} in, or returns {@code null} if it is not exactly that canonical
+     * text: {@code '['}, then numbers in {@code -128..127} separated by exactly {@code ", "}, then {@code ']'}, each number
+     * written as {@code Byte.toString} writes it (no {@code '+'}, no leading zeros, no {@code "-0"}). So {@code "[007]"},
+     * {@code "[-0]"}, {@code "[1,2]"}, {@code "[1,  2]"} and {@code "[999]"} are not decoded.
+     *
+     * @param bytes the cell bytes
+     * @return the decoded array, or {@code null} if {@code bytes} is not the text form of a {@code byte[]}
+     */
+    // WHY a hand-written scanner, not a regex: java.util.regex recurses once per repetition of a capturing group, so a pattern
+    // for this text threw StackOverflowError on a legacy cell of a few thousand elements. This scan is linear, does not
+    // recurse, and checks the canonical form directly, so the decoded array always renders back to exactly these bytes.
+    static byte[] parseLegacyByteArrayText(final byte[] bytes) {
+        // WHY two scans: the output was allocated (a third of the input) before the first element was looked at, so deciding that
+        // a large binary value which merely starts with '[' and ends with ']' is NOT such text (every write of a wrapped byte[]
+        // asks, see escapeLegacyByteArrayText) allocated megabytes to throw away. The first scan validates and counts without
+        // allocating; only text that is canonical, which is rare and small, is scanned again into an array of its exact size.
+        final int count = scanLegacyByteArrayText(bytes, 0, bytes.length, null);
+
+        if (count < 0) {
+            return null;
+        }
+
+        final byte[] result = new byte[count];
+
+        if (count > 0) {
+            scanLegacyByteArrayText(bytes, 0, bytes.length, result);
+        }
+
+        return result;
+    }
+
+    /** Tells whether {@code bytes} is exactly canonical legacy text (see {@link #parseLegacyByteArrayText(byte[])}); allocates nothing. */
+    static boolean isLegacyByteArrayText(final byte[] bytes) {
+        return scanLegacyByteArrayText(bytes, 0, bytes.length, null) >= 0;
+    }
+
+    // Scans bytes[from, to) as canonical legacy text: returns the number of elements, or -1 if it is not such text; stores the
+    // elements into out when out is not null (it must hold that many).
+    private static int scanLegacyByteArrayText(final byte[] bytes, final int from, final int to, final byte[] out) {
+        final int len = to - from;
+
+        if (len < 2 || bytes[from] != '[' || bytes[to - 1] != ']') {
+            return -1;
+        } else if (len == 2) {
+            return 0;
+        }
+
+        final int end = to - 1; // index of the closing ']'
+        int count = 0;
+        int i = from + 1;
+
+        while (true) {
+            final boolean negative = bytes[i] == '-';
+
+            if (negative) {
+                i++;
+            }
+
+            final int digitsStart = i;
+            int value = 0;
+
+            while (i < end && i - digitsStart < 3 && bytes[i] >= '0' && bytes[i] <= '9') {
+                value = value * 10 + (bytes[i] - '0');
+                i++;
+            }
+
+            final int digits = i - digitsStart;
+
+            if (digits == 0 || (digits > 1 && bytes[digitsStart] == '0') || (negative && value == 0)) {
+                return -1;
+            }
+
+            value = negative ? -value : value;
+
+            if (value < Byte.MIN_VALUE || value > Byte.MAX_VALUE) {
+                return -1;
+            }
+
+            if (out != null) {
+                out[count] = (byte) value;
+            }
+
+            count++;
+
+            if (i == end) {
+                return count;
+            } else if (bytes[i] != ',' || i + 2 >= end || bytes[i + 1] != ' ') {
+                return -1;
+            }
+
+            i += 2;
         }
     }
 
@@ -2040,6 +2419,14 @@ public final class HBaseExecutor {
         final PropInfo classPropInfo = classBeanInfo.getPropInfo(columnPropInfo.name);
 
         return classPropInfo == null || isVersionedType(classPropInfo.jsonXmlType) ? null : columnPropInfo.jsonXmlType;
+    }
+
+    // The type whose legacy text the reader looks for in a cell of this versioned nested property before it decodes the cell as
+    // one binary version (see decodeVersionedCell): legacyVersionedType when valueType, the property's HBaseColumn value type,
+    // wraps byte[]; otherwise null. The write side (AnyPut.create) escapes by the same type (see toVersionedValueBytes).
+    static Type<?> legacyVersionedTextType(final BeanInfo propBeanInfo, final Class<?> propEntityClass, final PropInfo columnPropInfo,
+            final Type<?> valueType) {
+        return isWrappedByteArrayType(valueType) ? legacyVersionedType(propBeanInfo, propEntityClass, columnPropInfo) : null;
     }
 
     private static boolean isVersionedType(final Type<?> type) {
@@ -2074,7 +2461,33 @@ public final class HBaseExecutor {
     // value of valueType is, when legacyType is given (see legacyVersionedType), decoded as the text cell an earlier version wrote:
     // the HBaseColumn, or the Collection of them, that its text holds, each at its own version. A text that is no such value
     // either fails with the original exception. A value type that accepts any text (String, Object) reads such a cell as its text.
+    // WHY a value type wrapping byte[] asks for the legacy text FIRST: its binary decoding accepts every cell, so "the value
+    // type rejects the text" never happened and the one text cell an earlier version wrote for, say, a
+    // Box<List<HBaseColumn<Optional<byte[]>>>> property (["5:[1, 2]", "3:[3]"]) was read as a single version holding the
+    // bytes of that text, stamped with the cell's timestamp. Only a cell that is EXACTLY such text is taken as one (see
+    // parseLegacyVersionedText); the writer stores an array that is itself such text in the escaped form of its bytes (see
+    // toVersionedValueBytes), which is canonical byte[] text and never this text, so every array this version writes still
+    // reads back as itself.
+    // A bare byte[] / ByteBuffer value type, and a wrapper of ByteBuffer, are NOT read that way: their cells have no escaped
+    // form, so a legacy text cell cannot be told from the same bytes stored as a value, and such a cell reads as one version
+    // holding the cell's bytes. For a bare byte[] / ByteBuffer it always did. For a wrapper of ByteBuffer this loses what such
+    // a cell still held: earlier versions stored a wrapped ByteBuffer as no bytes, so the cell (["5:", "3:"]) holds the
+    // version numbers without any value, and it now reads as ONE version, at the cell's timestamp, whose buffer holds the bytes
+    // of that text (the versions 5 and 3 are gone and the value is made up). That is accepted: without an escaped form the
+    // text cannot be told from a stored buffer holding the same bytes, and reading a buffer this version wrote back as
+    // something else would be worse than misreading a cell whose values were already lost when it was written.
     private static Object decodeVersionedCell(final Cell cell, final Type<?> valueType, final Type<?> legacyType) {
+        if (legacyType != null && isWrappedByteArrayType(valueType)) {
+            final byte[] bytes = copyOf(cell.getValueArray(), cell.getValueOffset(), cell.getValueLength());
+            final Object legacy = parseLegacyVersionedText(bytes, legacyType);
+
+            if (legacy != null) {
+                return legacy instanceof final Map<?, ?> map ? map.values() : legacy;
+            }
+
+            return HBaseColumn.valueOf(toBinaryValue(valueType, bytes, true), cell.getTimestamp());
+        }
+
         try {
             return HBaseColumn.valueOf(getCellValue(cell, valueType), cell.getTimestamp());
         } catch (final RuntimeException e) {
@@ -2099,15 +2512,557 @@ public final class HBaseExecutor {
         }
     }
 
-    private static void putVersions(final Object decoded, final Map<Long, HBaseColumn<?>> columnMap) {
+    /**
+     * Decodes {@code bytes} as the one text cell earlier versions wrote for a versioned property of a generic nested bean
+     * (see {@code legacyVersionedType}) whose value type wraps {@code byte[]}: the {@code N.stringOf} text of the property's
+     * whole value ({@code "5:[1, 2]"} for an {@code HBaseColumn}, {@code ["5:[1, 2]", "3:[3]"]} for a collection of them,
+     * {@code {"5": "5:[1, 2]"}} for a map, whose keys are the text of the map's declared key type, such as
+     * {@code {"a": "5:[1, 2]"}} for {@code String} keys). Returns {@code null} unless {@code bytes} is exactly such text, in either
+     * spelling earlier versions used for a version without a value (an empty value wrapper or a {@code null} value): the text
+     * {@code null} ({@code "3:null"}, abacus-common up to 7.8.7) or the reserved marker abacus-common writes since
+     * ({@code "3:\~abacus-hbase-column:v1~R"} for an empty wrapper, {@code ...~N} for a {@code null} value). A version
+     * spelled {@code "3:null"} is decoded as an empty value wrapper, like the {@code ...~R} marker: the versions that wrote it
+     * rendered an empty wrapper and a {@code null} value alike, so the two cannot be told apart. Canonical {@code byte[]}
+     * text ({@code "[]"}, {@code "[1, 2]"}: see {@link #parseLegacyByteArrayText(byte[])}) is never such text; it is the
+     * cell of one version.
+     *
+     * @param bytes the cell bytes
+     * @param legacyType the whole type of the versioned property
+     * @return the decoded {@code HBaseColumn}, {@code Collection} or {@code Map} of them, or {@code null} if {@code bytes} is
+     *         not exactly the legacy text of a {@code legacyType} value
+     */
+    // WHY exact and not "whatever legacyType.valueOf accepts": the writer escapes exactly the arrays this method accepts (see
+    // toVersionedValueBytes), and the parsers are lenient ("12:34" decodes as version 12 of {34}), so a lenient rule would
+    // store many ordinary binary values as text.
+    // WHY the text is validated by a scan before anything is allocated: every read and every write of such a property asks,
+    // and a large binary value that merely starts with '[' and ends with ']' (or a large JSON document stored as bytes) would
+    // otherwise be copied into a String and run through the JSON parser just to be rejected. The scan is linear, does not
+    // recurse (no StackOverflowError on deeply nested input) and accepts only the few characters such text is made of (any
+    // JSON string content only in a map key), so the String is built only for text that has the shape of legacy text, which
+    // is rare and small.
+    // WHY the rendering is compared as well: it settles what the scan leaves to the parser (a version beyond the range of a
+    // long), and keeps "is exactly such text" tied to what abacus-common renders rather than to this scan alone.
+    // WHY "3:null" is rewritten to the marker spelling before decoding: abacus-common now reads that text as the VALUE "null"
+    // (a byte[] holding one zero byte) and renders a version without a value as the marker, so the cell an older version
+    // wrote for [{1, 2}@5, Optional.empty()@3] would decode to a made-up value and never render back to itself.
+    // WHY "[]" stays one version holding an empty array, although an earlier version also wrote an empty collection as "[]":
+    // the two cannot be told apart, the empty collection carries no version to lose, and "[]" is what this version writes for
+    // an empty array (earlier versions read it that way too).
+    static Object parseLegacyVersionedText(final byte[] bytes, final Type<?> legacyType) {
+        final boolean isContainer = legacyType.isMap() || legacyType.isCollection();
+
+        if (!isLegacyVersionedText(bytes, legacyType.isMap(), isContainer)) {
+            return null;
+        }
+
+        try {
+            // UTF-8 (only a map key may hold other than ASCII), now in the one spelling abacus-common renders
+            final String text = Bytes.toString(bytes);
+            final String normalized = isContainer ? normalizeLegacyNullVersions(text)
+                    : text.endsWith(LEGACY_NULL_VERSION) ? text.substring(0, text.length() - LEGACY_NULL_VERSION.length()) + EMPTY_VERSION : text;
+
+            final Object decoded = orderedLegacyVersionedType(legacyType).valueOf(normalized);
+
+            return decoded != null && normalized.equals(N.stringOf(decoded)) ? decoded : null;
+        } catch (final RuntimeException e) {
+            return null; // not a value of legacyType: an ordinary binary cell
+        }
+    }
+
+    // Rewrites every "N:null" item of container text that passed isLegacyVersionedText (an item, a JSON string, ending in
+    // ':null"') to the marker spelling, and leaves map keys as they are.
+    // WHY not text.replace: a map KEY may end in ":null" as well ({"x:null": "5:[1, 2]"} for String keys), and it is no
+    // version: rewritten, it would be decoded as another key, which a key type that does not take the marker text rejects
+    // (and with it the whole cell). In such text ':null"' always ends a JSON string (the quote follows 'l', so no backslash
+    // escapes it), and a key's closing quote is followed by ':', an item's by ", " or the closing bracket.
+    private static String normalizeLegacyNullVersions(final String text) {
+        int index = text.indexOf(LEGACY_NULL_VERSION_IN_JSON);
+
+        if (index < 0) {
+            return text;
+        }
+
+        final StringBuilder sb = new StringBuilder(text.length() + 32);
+        int from = 0;
+
+        do {
+            final int after = index + LEGACY_NULL_VERSION_IN_JSON.length();
+
+            if (after >= text.length() || text.charAt(after) != ':') {
+                sb.append(text, from, index).append(EMPTY_VERSION_IN_JSON);
+                from = after;
+            }
+
+            index = text.indexOf(LEGACY_NULL_VERSION_IN_JSON, after);
+        } while (index >= 0);
+
+        return sb.append(text, from, text.length()).toString();
+    }
+
+    // Whether bytes is, character for character, text that abacus-common renders (or rendered, see parseLegacyVersionedText)
+    // for the whole value of a versioned property whose value type wraps byte[]:
+    //   item       := version ':' ( canonical byte[] text | "null" | marker 'R' | marker 'N' )      5:[1, 2]   3:null
+    //   HBaseColumn: item
+    //   Collection : '[' element { ", " element } ']'        element := '"' item '"' | "null"       ["5:[1, 2]", "3:[3]"]
+    //   Map        : '{' [ entry { ", " entry } ] '}'        entry   := '"' key "\": " element      {"5": "5:[1, 2]"}
+    // with version the decimal text of a long, key the content of a JSON string (any bytes up to the first '"' that no
+    // backslash escapes, see scanJsonStringContent) and, inside a JSON string, the marker's backslash doubled. "[]" is not
+    // accepted: it is canonical byte[] text. Linear, without recursion or allocation. A key whose bytes are not valid UTF-8
+    // passes too (the decoding turns them into U+FFFD, which renders back the same): harmless, as the keys are not used and the
+    // writer escapes an array equal to such text by the same test, so it still round-trips.
+    // WHY any key and not only a version: the key is the text of the map's declared key type, which is not always Long
+    // ({"a": "5:[1, 2]"} for a Map<String, HBaseColumn<Optional<byte[]>>>, "1.5", "2023-11-14T22:13:20Z", "SECONDS" for
+    // Double, Date, enum keys), and the reader uses only the map's values, each put under its own version converted to the
+    // declared key type (decodeVersionedCell, putVersions), as for every other cell of such a property. The
+    // declared key type still decides: the decoding parses each key as that type and the rendering compare rejects a key
+    // it does not render back to.
+    private static boolean isLegacyVersionedText(final byte[] bytes, final boolean isMap, final boolean isContainer) {
+        final int len = bytes.length;
+
+        if (!isContainer) {
+            return scanLegacyVersionedItem(bytes, 0, len, false) == len;
+        } else if (len < 2 || bytes[0] != (isMap ? '{' : '[') || bytes[len - 1] != (isMap ? '}' : ']')) {
+            return false;
+        } else if (len == 2) {
+            return isMap;
+        }
+
+        final int end = len - 1; // index of the closing bracket
+        int i = 1;
+
+        while (true) {
+            if (isMap) {
+                if (bytes[i] != '"') {
+                    return false;
+                }
+
+                i = scanJsonStringContent(bytes, i + 1, end);
+
+                // '"', ':', ' ' and at least the first character of the element
+                if (i < 0 || i + 3 >= end || bytes[i] != '"' || bytes[i + 1] != ':' || bytes[i + 2] != ' ') {
+                    return false;
+                }
+
+                i += 3;
+            }
+
+            if (bytes[i] == '"') {
+                i = scanLegacyVersionedItem(bytes, i + 1, end, true);
+
+                if (i < 0 || i >= end || bytes[i] != '"') {
+                    return false;
+                }
+
+                i++;
+            } else if (startsWith(bytes, i, end, NULL_TEXT_BYTES)) {
+                i += NULL_TEXT_BYTES.length;
+            } else {
+                return false;
+            }
+
+            if (i == end) {
+                return true;
+            } else if (bytes[i] != ',' || i + 2 >= end || bytes[i + 1] != ' ') {
+                return false;
+            }
+
+            i += 2;
+        }
+    }
+
+    // Scans one "version:value" item of legacy versioned text that starts at bytes[from] and ends before `to`: returns the
+    // index after it, or -1 if there is none. inJson: the item is the content of a JSON string.
+    private static int scanLegacyVersionedItem(final byte[] bytes, final int from, final int to, final boolean inJson) {
+        int i = scanLegacyVersion(bytes, from, to);
+
+        if (i < 0 || i + 1 >= to || bytes[i] != ':') {
+            return -1;
+        }
+
+        i++;
+
+        if (bytes[i] == '[') {
+            // canonical byte[] text holds no ']' but its last character, and before it only digits, '-', ',' and ' ' (stopping
+            // at anything else keeps the search for the ']' from running through a large value that is no such text)
+            int close = i + 1;
+
+            while (close < to && bytes[close] != ']') {
+                final byte b = bytes[close];
+
+                if (b != ' ' && b != ',' && b != '-' && (b < '0' || b > '9')) {
+                    return -1;
+                }
+
+                close++;
+            }
+
+            return close < to && scanLegacyByteArrayText(bytes, i, close + 1, null) >= 0 ? close + 1 : -1;
+        } else if (startsWith(bytes, i, to, NULL_TEXT_BYTES)) {
+            return i + NULL_TEXT_BYTES.length;
+        }
+
+        final byte[] marker = inJson ? VERSION_MARKER_PREFIX_IN_JSON_BYTES : VERSION_MARKER_PREFIX_BYTES;
+
+        if (!startsWith(bytes, i, to, marker)) {
+            return -1;
+        }
+
+        i += marker.length;
+
+        return i < to && (bytes[i] == 'R' || bytes[i] == 'N') ? i + 1 : -1;
+    }
+
+    // Scans the content of a JSON string that starts at bytes[from] (just after its opening quote): returns the index of its
+    // closing quote, the first '"' before `to` that no backslash escapes (a backslash escapes the byte after it), or -1 if
+    // there is none. Which characters the content holds is left to the parser and the rendering compare.
+    private static int scanJsonStringContent(final byte[] bytes, final int from, final int to) {
+        for (int i = from; i < to; i++) {
+            if (bytes[i] == '"') {
+                return i;
+            } else if (bytes[i] == '\\') {
+                i++;
+            }
+        }
+
+        return -1;
+    }
+
+    // Scans the decimal text of a long (as Long.toString writes it: no '+', no leading zeros, no "-0"; its range is left to the
+    // parser) that starts at bytes[from] and ends before `to`: returns the index after it, or -1 if there is none.
+    private static int scanLegacyVersion(final byte[] bytes, final int from, final int to) {
+        final int digitsStart = from < to && bytes[from] == '-' ? from + 1 : from;
+        int i = digitsStart;
+
+        // a long has at most 19 digits
+        while (i < to && i - digitsStart < 19 && bytes[i] >= '0' && bytes[i] <= '9') {
+            i++;
+        }
+
+        final int digits = i - digitsStart;
+
+        return digits == 0 || (bytes[digitsStart] == '0' && (digits > 1 || digitsStart > from)) ? -1 : i;
+    }
+
+    private static boolean startsWith(final byte[] bytes, final int from, final int to, final byte[] prefix) {
+        if (to - from < prefix.length) {
+            return false;
+        }
+
+        for (int i = 0; i < prefix.length; i++) {
+            if (bytes[from + i] != prefix[i]) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    // The type the legacy text of a legacyType value is decoded with: the same elements in a container that keeps the order
+    // of the text.
+    // WHY: the text is compared with the rendering of what it decodes to, and a Map (or Set) property decodes into a HashMap
+    // (HashSet), which renders its entries in hash order: {"5": ..., "3": ...}, as a LinkedHashMap wrote it, would render
+    // back as {"3": ..., "5": ...} and not be recognized. The decoded container is only iterated by the caller.
+    private static Type<?> orderedLegacyVersionedType(final Type<?> legacyType) {
+        final List<Type<?>> parameterTypes = legacyType.parameterTypes();
+
+        if (legacyType.isMap()) {
+            return N.typeOf("LinkedHashMap<" + parameterTypes.get(0).name() + ", " + parameterTypes.get(1).name() + ">");
+        } else if (legacyType.isCollection()) {
+            return N.typeOf("List<" + parameterTypes.get(0).name() + ">");
+        }
+
+        return legacyType;
+    }
+
+    private static void putVersions(final Object decoded, final VersionedMapTarget columnMap) {
         if (decoded instanceof final HBaseColumn<?> column) {
-            columnMap.put(column.version(), column);
+            columnMap.put(column);
         } else {
             for (final Object element : (Collection<?>) decoded) {
                 if (element != null) {
-                    columnMap.put(((HBaseColumn<?>) element).version(), (HBaseColumn<?>) element);
+                    columnMap.put((HBaseColumn<?>) element);
                 }
             }
+        }
+    }
+
+    // The container of a versioned Map property (Map<K, HBaseColumn<T>>) while a row is read, and how its keys are made: each
+    // version is put under its version converted to the declared key type K (see VersionKeyKind).
+    private static final class VersionedMapTarget {
+        final Map<Object, HBaseColumn<?>> map;
+        final VersionKeyKind keyKind;
+        final PropInfo propInfo; // for the exception messages
+
+        VersionedMapTarget(final Map<Object, HBaseColumn<?>> map, final VersionKeyKind keyKind, final PropInfo propInfo) {
+            this.map = map;
+            this.keyKind = keyKind;
+            this.propInfo = propInfo;
+        }
+
+        void put(final HBaseColumn<?> column) {
+            map.put(toVersionKey(column.version(), keyKind, propInfo), column);
+        }
+    }
+
+    // WHY: every cell of a versioned Map property was put under its version as a Long, whatever key type the property declares,
+    // so a Map<String, HBaseColumn<T>> (or Map<Date, ...>, Map<Integer, ...>) property held Long keys: heap pollution, failing
+    // with ClassCastException wherever a key was used as declared, and map.get("5") never found version 5. The key kind is
+    // decided once per property per row (versionKeyKindOf: a few reference compares, never throws); an unsupported key type,
+    // or a version that does not fit the key type exactly, fails with IllegalArgumentException when a cell of the property is
+    // read. The writer applies the same rule (checkVersionKeyOnWrite), so this executor never writes a row it cannot read.
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private static VersionedMapTarget newVersionedMapTarget(final PropInfo propInfo) {
+        final VersionKeyKind keyKind = versionKeyKindOf(versionKeyClass(propInfo));
+        Map<Object, HBaseColumn<?>> map = N.newMap((Class) propInfo.jsonXmlType.javaType());
+
+        // WHY: the decimal texts of versions sort as text in a TreeMap ("10" before "9", "-1" after "-2"); a sorted property keeps
+        // its entries in version order, as with Long keys. (A SortedMap class of the property's own keeps its natural order.)
+        if (keyKind == VersionKeyKind.STRING) {
+            if (map.getClass() == TreeMap.class) {
+                map = new TreeMap<>((Comparator) VersionTextOrder.INSTANCE);
+            } else if (map.getClass() == ConcurrentSkipListMap.class) {
+                map = new ConcurrentSkipListMap<>((Comparator) VersionTextOrder.INSTANCE);
+            }
+        }
+
+        return new VersionedMapTarget(map, keyKind, propInfo);
+    }
+
+    // How the keys of a versioned Map property are made from the versions (epoch-millisecond timestamps) of its HBaseColumn values,
+    // by the declared key class: see the class documentation, "Versioned properties".
+    private enum VersionKeyKind {
+        LONG,
+        STRING,
+        INTEGER,
+        SHORT,
+        BYTE,
+        DOUBLE,
+        FLOAT,
+        BIG_INTEGER,
+        BIG_DECIMAL,
+        DATE,
+        SQL_DATE,
+        SQL_TIME,
+        SQL_TIMESTAMP,
+        CALENDAR,
+        INSTANT,
+        ZONED_DATE_TIME,
+        OFFSET_DATE_TIME,
+        LOCAL_DATE_TIME,
+        UNSUPPORTED
+    }
+
+    // the declared key class of the versioned Map property propInfo
+    private static Class<?> versionKeyClass(final PropInfo propInfo) {
+        return propInfo.jsonXmlType.parameterTypes().get(0).javaType();
+    }
+
+    // WHY computed for each use and not cached in a ClassValue: the key classes are mostly JDK classes, and a ClassValue entry on
+    // a bootstrap class whose value is loaded by this library's class loader keeps that loader reachable (JDK-8136353), while
+    // the lookup is only a few reference compares, once per property per row.
+    private static VersionKeyKind versionKeyKindOf(final Class<?> keyClass) {
+        if (keyClass.isAssignableFrom(Long.class) || keyClass == long.class) {
+            return VersionKeyKind.LONG; // Long, Number, Object, Comparable, Serializable
+        } else if (keyClass == String.class || keyClass == CharSequence.class) {
+            return VersionKeyKind.STRING;
+        } else if (keyClass == Integer.class || keyClass == int.class) {
+            return VersionKeyKind.INTEGER;
+        } else if (keyClass == Short.class || keyClass == short.class) {
+            return VersionKeyKind.SHORT;
+        } else if (keyClass == Byte.class || keyClass == byte.class) {
+            return VersionKeyKind.BYTE;
+        } else if (keyClass == Double.class || keyClass == double.class) {
+            return VersionKeyKind.DOUBLE;
+        } else if (keyClass == Float.class || keyClass == float.class) {
+            return VersionKeyKind.FLOAT;
+        } else if (keyClass == BigInteger.class) {
+            return VersionKeyKind.BIG_INTEGER;
+        } else if (keyClass == BigDecimal.class) {
+            return VersionKeyKind.BIG_DECIMAL;
+        } else if (keyClass == Date.class) {
+            return VersionKeyKind.DATE;
+        } else if (keyClass == java.sql.Date.class) {
+            return VersionKeyKind.SQL_DATE;
+        } else if (keyClass == java.sql.Time.class) {
+            return VersionKeyKind.SQL_TIME;
+        } else if (keyClass == java.sql.Timestamp.class) {
+            return VersionKeyKind.SQL_TIMESTAMP;
+        } else if (keyClass == Calendar.class || keyClass == GregorianCalendar.class) {
+            return VersionKeyKind.CALENDAR;
+        } else if (keyClass == Instant.class) {
+            return VersionKeyKind.INSTANT;
+        } else if (keyClass == ZonedDateTime.class) {
+            return VersionKeyKind.ZONED_DATE_TIME;
+        } else if (keyClass == OffsetDateTime.class) {
+            return VersionKeyKind.OFFSET_DATE_TIME;
+        } else if (keyClass == LocalDateTime.class) {
+            return VersionKeyKind.LOCAL_DATE_TIME;
+        }
+
+        return VersionKeyKind.UNSUPPORTED;
+    }
+
+    /**
+     * Checks, before the entity writer ({@code AnyPut.create}, the mapper's {@code put}) queues a cell of the versioned
+     * {@code Map} property {@code mapPropInfo} at {@code version}, that reading the cell back can hold it under the property's
+     * declared key type (see the class documentation, "Versioned properties"). A version left to the server
+     * ({@code HConstants.LATEST_TIMESTAMP}, the default version of an {@link HBaseColumn}) becomes the current time in epoch
+     * milliseconds, which an {@code Integer}, {@code Short}, {@code Byte} or {@code Float} key cannot hold.
+     *
+     * @param version the version the cell is written at
+     * @param mapPropInfo the versioned {@code Map} property
+     * @throws IllegalArgumentException if the key type is not supported, or cannot hold {@code version} (or, for a version left
+     *         to the server, a current timestamp) exactly
+     */
+    // WHY: the reader rejects such a cell (a key of the wrong class is never put into the map), and the failure loses the whole
+    // entity, every other property included, on every later read of the row: the row is refused before anything is written.
+    static void checkVersionKeyOnWrite(final long version, final PropInfo mapPropInfo) throws IllegalArgumentException {
+        final VersionKeyKind keyKind = versionKeyKindOf(versionKeyClass(mapPropInfo));
+
+        switch (keyKind) {
+            case UNSUPPORTED:
+                toVersionKey(version, keyKind, mapPropInfo); // throws
+                break;
+            case INTEGER, SHORT, BYTE, FLOAT:
+                if (version == Long.MAX_VALUE) {
+                    throw new IllegalArgumentException("A version of the versioned Map property '" + mapPropInfo.name + "' (" + mapPropInfo.jsonXmlType.name()
+                            + ") is left to the server (HBaseColumn.valueOf(value) without a version), which"
+                            + " stores the current time in epoch milliseconds, and its key type "
+                            + ClassUtil.getCanonicalClassName(versionKeyClass(mapPropInfo))
+                            + " cannot hold that exactly. Give each HBaseColumn an explicit version that fits, or declare Map<Long, ...>");
+                }
+
+                toVersionKey(version, keyKind, mapPropInfo);
+                break;
+            case DOUBLE:
+                // a current timestamp fits a double exactly
+                if (version != Long.MAX_VALUE) {
+                    toVersionKey(version, keyKind, mapPropInfo);
+                }
+                break;
+            default:
+                break; // the key type holds every version
+        }
+    }
+
+    // The key a version is held under in a versioned Map property with key kind `keyKind`; IllegalArgumentException if the key
+    // type is not supported or the version does not fit it exactly (two versions must never share a key).
+    private static Object toVersionKey(final long version, final VersionKeyKind keyKind, final PropInfo propInfo) {
+        switch (keyKind) {
+            case LONG:
+                return version;
+            case STRING:
+                return Long.toString(version);
+            case INTEGER:
+                if (version == (int) version) {
+                    return (int) version;
+                }
+                break;
+            case SHORT:
+                if (version == (short) version) {
+                    return (short) version;
+                }
+                break;
+            case BYTE:
+                if (version == (byte) version) {
+                    return (byte) version;
+                }
+                break;
+            case DOUBLE:
+                final double d = version;
+                // (long) of 2^63 saturates to Long.MAX_VALUE, which (double) rounded up to it
+                if (d < 0x1p63 && (long) d == version) {
+                    return d;
+                }
+                break;
+            case FLOAT:
+                final float f = version;
+                if (f < 0x1p63f && (long) f == version) {
+                    return f;
+                }
+                break;
+            case BIG_INTEGER:
+                return BigInteger.valueOf(version);
+            case BIG_DECIMAL:
+                return BigDecimal.valueOf(version);
+            case DATE:
+                return new Date(version);
+            case SQL_DATE:
+                return new java.sql.Date(version);
+            case SQL_TIME:
+                return new java.sql.Time(version);
+            case SQL_TIMESTAMP:
+                return new java.sql.Timestamp(version);
+            case CALENDAR:
+                final GregorianCalendar calendar = new GregorianCalendar(TimeZone.getTimeZone(ZoneOffset.UTC));
+                calendar.setTimeInMillis(version);
+                return calendar;
+            case INSTANT:
+                return Instant.ofEpochMilli(version);
+            case ZONED_DATE_TIME:
+                return Instant.ofEpochMilli(version).atZone(ZoneOffset.UTC);
+            case OFFSET_DATE_TIME:
+                return Instant.ofEpochMilli(version).atOffset(ZoneOffset.UTC);
+            case LOCAL_DATE_TIME:
+                return LocalDateTime.ofInstant(Instant.ofEpochMilli(version), ZoneOffset.UTC);
+            default:
+                throw new IllegalArgumentException("Unsupported key type " + ClassUtil.getCanonicalClassName(versionKeyClass(propInfo))
+                        + " of the versioned Map property '" + propInfo.name + "' (" + propInfo.jsonXmlType.name()
+                        + "): its keys are the versions (epoch-millisecond timestamps) of its HBaseColumn values. Declare Map<Long, ...> (or"
+                        + " Object, Number, String, Integer, Short, Byte, Double, Float, BigInteger, BigDecimal or a date-time key type)");
+        }
+
+        throw new IllegalArgumentException(
+                "Version " + version + " of the versioned Map property '" + propInfo.name + "' (" + propInfo.jsonXmlType.name() + ") does not fit its key type "
+                        + ClassUtil.getCanonicalClassName(versionKeyClass(propInfo)) + " exactly. Declare Map<Long, ...> to hold every version");
+    }
+
+    // The order of a sorted versioned Map property with String keys: the decimal texts of versions (the keys this executor
+    // makes) by version, then any other text in natural order. Consistent with equals: distinct version texts are distinct
+    // versions.
+    private static final class VersionTextOrder implements Comparator<String>, Serializable {
+        private static final long serialVersionUID = 1L;
+
+        static final VersionTextOrder INSTANCE = new VersionTextOrder();
+
+        @Override
+        public int compare(final String a, final String b) {
+            final boolean isVersionA = isVersionText(a);
+            final boolean isVersionB = isVersionText(b);
+
+            if (isVersionA && isVersionB) {
+                return Long.compare(Long.parseLong(a), Long.parseLong(b));
+            } else if (isVersionA || isVersionB) {
+                return isVersionA ? -1 : 1;
+            }
+
+            return a.compareTo(b);
+        }
+
+        // Whether s is the decimal text of a long as Long.toString writes it (no '+', no leading zeros, no "-0").
+        private static boolean isVersionText(final String s) {
+            final int len = s.length();
+            final int start = len > 0 && s.charAt(0) == '-' ? 1 : 0;
+            final int digits = len - start;
+
+            if (digits == 0 || digits > 19 || (s.charAt(start) == '0' && (digits > 1 || start == 1))) {
+                return false;
+            }
+
+            for (int i = start; i < len; i++) {
+                final char ch = s.charAt(i);
+
+                if (ch < '0' || ch > '9') {
+                    return false;
+                }
+            }
+
+            // 19 digits may exceed the range of a long; texts of the same length compare as their numbers
+            return digits < 19 || s.compareTo(start == 1 ? "-9223372036854775808" : "9223372036854775807") <= 0;
+        }
+
+        private Object readResolve() {
+            return INSTANCE;
         }
     }
 
@@ -2261,10 +3216,13 @@ public final class HBaseExecutor {
      * Verifies that {@code targetType} is a JavaBean entity class with getter/setter methods.
      *
      * @param targetType the class to validate
-     * @throws IllegalArgumentException if {@code targetType} is not a bean class
+     * @throws IllegalArgumentException if {@code targetType} is not a bean class or is a {@link Map}
      */
     static void checkEntityClass(final Class<?> targetType) throws IllegalArgumentException {
-        if (!Beans.isBeanClass(targetType)) {
+        // The Map clause is defensive: Beans.isBeanClass accepts an @Entity-annotated Map subclass, but the only caller
+        // (AnyPut's entity-metadata resolution) is reached only after AnyPut.checkNotMap rejected a Map entity, so no Map
+        // class gets here through the public API.
+        if (!Beans.isBeanClass(targetType) || Map.class.isAssignableFrom(targetType)) {
             throw new IllegalArgumentException(
                     "Unsupported type: " + ClassUtil.getCanonicalClassName(targetType) + ". Only bean classes with getter/setter methods are supported");
         }
@@ -2304,8 +3262,10 @@ public final class HBaseExecutor {
     public Table getTable(final String tableName) throws IllegalArgumentException, UncheckedIOException {
         N.checkArgNotNull(tableName, cs.tableName);
 
-        final TableName hbaseTableName = TableName.valueOf(tableName);
+        return getTable(TableName.valueOf(tableName), tableName);
+    }
 
+    private Table getTable(final TableName hbaseTableName, final String tableName) throws UncheckedIOException {
         if (logger.isDebugEnabled()) {
             logger.debug("Acquiring HBase table: {}", tableName);
         }
@@ -2370,6 +3330,14 @@ public final class HBaseExecutor {
         HBaseMapper mapper = mapperPool.get(targetEntityClass);
 
         if (mapper == null) {
+            // The HBaseMapper constructor (via mapper(Class, String, NamingPolicy)) makes the same two checks; they are made
+            // here first only so that a non-bean class gets this message instead of ParserUtil.getBeanInfo's "Not a bean class",
+            // and an @Entity Map subclass without @Table this one instead of the missing-@Table one (all IllegalArgumentException).
+            N.checkArgument(Beans.isBeanClass(targetEntityClass), "{} is not an entity class with getter/setter method",
+                    ClassUtil.getCanonicalClassName(targetEntityClass));
+            N.checkArgument(!Map.class.isAssignableFrom(targetEntityClass), "{} is a Map, not an entity class with getter/setter method",
+                    ClassUtil.getCanonicalClassName(targetEntityClass));
+
             final BeanInfo entityInfo = ParserUtil.getBeanInfo(targetEntityClass);
 
             if (entityInfo.tableName.isEmpty()) {
@@ -2457,9 +3425,9 @@ public final class HBaseExecutor {
      */
     boolean exists(final String tableName, final Object rowKey) throws IllegalArgumentException, RuntimeException, UncheckedIOException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
 
-        return exists(tableName, AnyGet.of(rowKey));
+        return exists(hbaseTableName, tableName, new Get(toRowKeyBytes(rowKey)));
     }
 
     /**
@@ -2486,10 +3454,14 @@ public final class HBaseExecutor {
      */
     public boolean exists(final String tableName, final Get get) throws IllegalArgumentException, UncheckedIOException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
         N.checkArgNotNull(get, cs.get);
 
-        final Table table = getTable(tableName);
+        return exists(hbaseTableName, tableName, get);
+    }
+
+    private boolean exists(final TableName hbaseTableName, final String tableName, final Get get) throws UncheckedIOException {
+        final Table table = getTable(hbaseTableName, tableName);
 
         try {
             return table.exists(get);
@@ -2532,17 +3504,30 @@ public final class HBaseExecutor {
      */
     public List<Boolean> exists(final String tableName, final List<Get> gets) throws IllegalArgumentException, UncheckedIOException, NullPointerException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
         N.checkArgNotNull(gets, cs.gets);
 
+        return exists(hbaseTableName, tableName, gets);
+    }
+
+    private List<Boolean> exists(final TableName hbaseTableName, final String tableName, final List<Get> gets) throws UncheckedIOException {
         if (gets.isEmpty()) {
             return new ArrayList<>();
         }
 
-        final Table table = getTable(tableName);
+        final Table table = getTable(hbaseTableName, tableName);
 
         try {
-            return BooleanList.of(table.exists(gets)).boxed();
+            // A null array (a Table implementation or mock that returns none) is read as no results, as earlier versions
+            // did through BooleanList.of, instead of failing with a NullPointerException here.
+            final boolean[] flags = N.nullToEmpty(table.exists(gets));
+            final List<Boolean> result = new ArrayList<>(flags.length);
+
+            for (final boolean flag : flags) {
+                result.add(flag);
+            }
+
+            return result;
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         } finally {
@@ -2575,11 +3560,11 @@ public final class HBaseExecutor {
      */
     public boolean exists(final String tableName, final AnyGet anyGet) throws IllegalArgumentException, UncheckedIOException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
 
         N.checkArgNotNull(anyGet, cs.anyGet);
 
-        return exists(tableName, anyGet.val());
+        return exists(hbaseTableName, tableName, anyGet.val());
     }
 
     /**
@@ -2610,9 +3595,9 @@ public final class HBaseExecutor {
      */
     public List<Boolean> exists(final String tableName, final Collection<AnyGet> anyGets) throws IllegalArgumentException, UncheckedIOException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
 
-        return exists(tableName, AnyGet.toGet(anyGets));
+        return exists(hbaseTableName, tableName, AnyGet.toGet(anyGets));
     }
 
     // There is no too much benefit to add method for "Object rowKey"
@@ -2635,9 +3620,9 @@ public final class HBaseExecutor {
      */
     Result get(final String tableName, final Object rowKey) throws IllegalArgumentException, RuntimeException, UncheckedIOException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
 
-        return get(tableName, AnyGet.of(rowKey));
+        return get(hbaseTableName, tableName, new Get(toRowKeyBytes(rowKey)));
     }
 
     /**
@@ -2665,10 +3650,14 @@ public final class HBaseExecutor {
      */
     public Result get(final String tableName, final Get get) throws IllegalArgumentException, UncheckedIOException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
         N.checkArgNotNull(get, cs.get);
 
-        final Table table = getTable(tableName);
+        return get(hbaseTableName, tableName, get);
+    }
+
+    private Result get(final TableName hbaseTableName, final String tableName, final Get get) throws UncheckedIOException {
+        final Table table = getTable(hbaseTableName, tableName);
 
         try {
             return table.get(get);
@@ -2710,14 +3699,18 @@ public final class HBaseExecutor {
      */
     public List<Result> get(final String tableName, final List<Get> gets) throws IllegalArgumentException, UncheckedIOException, NullPointerException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
         N.checkArgNotNull(gets, cs.gets);
 
+        return get(hbaseTableName, tableName, gets);
+    }
+
+    private List<Result> get(final TableName hbaseTableName, final String tableName, final List<Get> gets) throws UncheckedIOException {
         if (gets.isEmpty()) {
             return new ArrayList<>();
         }
 
-        final Table table = getTable(tableName);
+        final Table table = getTable(hbaseTableName, tableName);
 
         try {
             return N.toList(table.get(gets));
@@ -2756,11 +3749,11 @@ public final class HBaseExecutor {
      */
     public Result get(final String tableName, final AnyGet anyGet) throws IllegalArgumentException, UncheckedIOException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
 
         N.checkArgNotNull(anyGet, cs.anyGet);
 
-        return get(tableName, anyGet.val());
+        return get(hbaseTableName, tableName, anyGet.val());
     }
 
     /**
@@ -2792,9 +3785,9 @@ public final class HBaseExecutor {
      */
     public List<Result> get(final String tableName, final Collection<AnyGet> anyGets) throws IllegalArgumentException, UncheckedIOException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
 
-        return get(tableName, AnyGet.toGet(anyGets));
+        return get(hbaseTableName, tableName, AnyGet.toGet(anyGets));
     }
 
     // There is no too much benefit to add method for "Object rowKey"
@@ -2822,9 +3815,11 @@ public final class HBaseExecutor {
      */
     <T> T get(final String tableName, final Object rowKey, final Class<T> targetType) throws IllegalArgumentException, RuntimeException, UncheckedIOException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
+        final Get get = new Get(toRowKeyBytes(rowKey));
+        N.checkArgNotNull(targetType, cs.targetType);
 
-        return get(tableName, AnyGet.of(rowKey), targetType);
+        return toValue(get(hbaseTableName, tableName, get), targetType);
     }
 
     /**
@@ -2866,12 +3861,12 @@ public final class HBaseExecutor {
      */
     public <T> T get(final String tableName, final Get get, final Class<T> targetType) throws IllegalArgumentException, UncheckedIOException, RuntimeException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
 
         N.checkArgNotNull(get, cs.get);
         N.checkArgNotNull(targetType, cs.targetType);
 
-        return toValue(get(tableName, get), targetType);
+        return toValue(get(hbaseTableName, tableName, get), targetType);
     }
 
     /**
@@ -2908,12 +3903,12 @@ public final class HBaseExecutor {
     public <T> List<T> get(final String tableName, final List<Get> gets, final Class<T> targetType)
             throws IllegalArgumentException, UncheckedIOException, NullPointerException, RuntimeException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
 
         N.checkArgNotNull(gets, cs.gets);
         N.checkArgNotNull(targetType, cs.targetType);
 
-        return toList(get(tableName, gets), targetType);
+        return toList(get(hbaseTableName, tableName, gets), targetType);
     }
 
     /**
@@ -2946,12 +3941,12 @@ public final class HBaseExecutor {
     public <T> T get(final String tableName, final AnyGet anyGet, final Class<T> targetType)
             throws IllegalArgumentException, UncheckedIOException, RuntimeException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
 
         N.checkArgNotNull(anyGet, cs.anyGet);
         N.checkArgNotNull(targetType, cs.targetType);
 
-        return toValue(get(tableName, anyGet), targetType);
+        return toValue(get(hbaseTableName, tableName, anyGet.val()), targetType);
     }
 
     /**
@@ -2989,15 +3984,12 @@ public final class HBaseExecutor {
     public <T> List<T> get(final String tableName, final Collection<AnyGet> anyGets, final Class<T> targetType)
             throws IllegalArgumentException, UncheckedIOException, RuntimeException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
 
-        N.checkArgNotNull(anyGets, cs.anyGets);
-        for (final AnyGet anyGet : anyGets) {
-            N.checkArgNotNull(anyGet, cs.anyGet);
-        }
+        final List<Get> gets = AnyGet.toGet(anyGets);
         N.checkArgNotNull(targetType, cs.targetType);
 
-        return toList(get(tableName, anyGets), targetType);
+        return toList(get(hbaseTableName, tableName, gets), targetType);
     }
 
     /**
@@ -3184,75 +4176,75 @@ public final class HBaseExecutor {
         N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(scan, cs.scan);
 
-        final ObjIteratorEx<Result> lazyIter = ObjIteratorEx.defer(new Supplier<ObjIteratorEx<Result>>() {
-            private ObjIteratorEx<Result> internalIter = null;
+        // WHY custom ObjIteratorEx with `closed` guard instead of ObjIteratorEx.defer(Supplier): if the returned Stream is
+        // closed before consumption, a later call on a previously obtained iterator must not open a Table/ResultScanner that
+        // no remaining close handler will close.
+        final ObjIteratorEx<Result> lazyIter = new ObjIteratorEx<>() {
+            private Table table;
+            private ResultScanner resultScanner;
+            private Iterator<Result> iter;
+            private boolean closed;
 
-            /**
-             * Acquires the table and scanner on first traversal.
-             *
-             * @return the scanner-backed iterator
-             * @throws IllegalArgumentException if the deferred table name violates HBase's naming rules
-             * @throws UncheckedIOException if acquiring the table or opening its scanner fails with an {@link IOException}
-             */
-            @Override
-            public ObjIteratorEx<Result> get() throws IllegalArgumentException, UncheckedIOException {
-                if (internalIter == null) {
-                    final Table table = getTable(tableName);
-                    ResultScanner scannerToClose = null;
+            private Iterator<Result> ensureIterator() throws IllegalArgumentException, UncheckedIOException {
+                if (closed) {
+                    return N.emptyIterator();
+                }
+
+                if (iter == null) {
+                    final Table acquiredTable = getTable(tableName);
+                    ResultScanner acquiredScanner = null;
 
                     try {
-                        final ResultScanner resultScanner = table.getScanner(scan);
-                        scannerToClose = resultScanner;
-                        final Iterator<Result> iter = resultScanner.iterator();
-
-                        internalIter = new ObjIteratorEx<>() {
-                            /**
-                             * Fetches a row if the scanner has no prefetched row.
-                             *
-                             * @return whether a row is available
-                             * @throws RuntimeException if the HBase iterator wraps an {@link IOException} while fetching a row
-                             */
-                            @Override
-                            public boolean hasNext() throws RuntimeException {
-                                return iter.hasNext();
-                            }
-
-                            /**
-                             * Retrieves the next row using the scanner iterator's exhaustion behavior.
-                             *
-                             * @return the next result, or the scanner iterator's exhaustion value
-                             * @throws RuntimeException if the HBase iterator wraps an {@link IOException} while fetching a row
-                             */
-                            @Override
-                            public Result next() throws RuntimeException {
-                                return iter.next();
-                            }
-
-                            @Override
-                            public void closeResource() {
-                                try {
-                                    IOUtil.closeQuietly(resultScanner);
-                                } finally {
-                                    IOUtil.closeQuietly(table);
-                                }
-                            }
-                        };
+                        acquiredScanner = acquiredTable.getScanner(scan);
+                        iter = acquiredScanner.iterator();
+                        table = acquiredTable;
+                        resultScanner = acquiredScanner;
                     } catch (final IOException e) {
                         throw new UncheckedIOException(e);
                     } finally {
-                        if (internalIter == null) {
+                        if (iter == null) {
                             try {
-                                IOUtil.closeQuietly(scannerToClose);
+                                IOUtil.closeQuietly(acquiredScanner);
                             } finally {
-                                IOUtil.closeQuietly(table);
+                                IOUtil.closeQuietly(acquiredTable);
                             }
                         }
                     }
                 }
 
-                return internalIter;
+                return iter;
             }
-        });
+
+            @Override
+            public boolean hasNext() throws RuntimeException {
+                return ensureIterator().hasNext();
+            }
+
+            @Override
+            public Result next() throws RuntimeException {
+                return ensureIterator().next();
+            }
+
+            @Override
+            public void closeResource() {
+                if (!closed) {
+                    closed = true;
+                    iter = N.emptyIterator();
+
+                    try {
+                        IOUtil.closeQuietly(resultScanner);
+                    } finally {
+                        resultScanner = null;
+
+                        try {
+                            IOUtil.closeQuietly(table);
+                        } finally {
+                            table = null;
+                        }
+                    }
+                }
+            }
+        };
 
         return Stream.of(lazyIter).onClose(lazyIter::closeResource);
     }
@@ -3473,10 +4465,14 @@ public final class HBaseExecutor {
      */
     public void put(final String tableName, final Put put) throws IllegalArgumentException, UncheckedIOException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
         N.checkArgNotNull(put, cs.put);
 
-        final Table table = getTable(tableName);
+        put(hbaseTableName, tableName, put);
+    }
+
+    private void put(final TableName hbaseTableName, final String tableName, final Put put) throws UncheckedIOException {
+        final Table table = getTable(hbaseTableName, tableName);
 
         try {
             table.put(put);
@@ -3515,14 +4511,18 @@ public final class HBaseExecutor {
      */
     public void put(final String tableName, final List<Put> puts) throws IllegalArgumentException, UncheckedIOException, NullPointerException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
         N.checkArgNotNull(puts, cs.puts);
 
+        put(hbaseTableName, tableName, puts);
+    }
+
+    private void put(final TableName hbaseTableName, final String tableName, final List<Put> puts) throws UncheckedIOException {
         if (puts.isEmpty()) {
             return;
         }
 
-        final Table table = getTable(tableName);
+        final Table table = getTable(hbaseTableName, tableName);
 
         try {
             table.put(puts);
@@ -3560,11 +4560,11 @@ public final class HBaseExecutor {
      */
     public void put(final String tableName, final AnyPut anyPut) throws IllegalArgumentException, UncheckedIOException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
 
         N.checkArgNotNull(anyPut, cs.anyPut);
 
-        put(tableName, anyPut.val());
+        put(hbaseTableName, tableName, anyPut.val());
     }
 
     /**
@@ -3595,11 +4595,11 @@ public final class HBaseExecutor {
      */
     public void put(final String tableName, final Collection<AnyPut> anyPuts) throws IllegalArgumentException, UncheckedIOException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
 
         N.checkArgNotNull(anyPuts, cs.anyPuts);
 
-        put(tableName, AnyPut.toPut(anyPuts));
+        put(hbaseTableName, tableName, AnyPut.toPut(anyPuts));
     }
 
     // There is no too much benefit to add method for "Object rowKey"
@@ -3621,9 +4621,9 @@ public final class HBaseExecutor {
      */
     void delete(final String tableName, final Object rowKey) throws IllegalArgumentException, RuntimeException, UncheckedIOException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
 
-        delete(tableName, AnyDelete.of(rowKey));
+        delete(hbaseTableName, tableName, new Delete(toNonNullRowKeyBytes(rowKey)));
     }
 
     /**
@@ -3653,10 +4653,14 @@ public final class HBaseExecutor {
      */
     public void delete(final String tableName, final Delete delete) throws IllegalArgumentException, UncheckedIOException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
         N.checkArgNotNull(delete, cs.delete);
 
-        final Table table = getTable(tableName);
+        delete(hbaseTableName, tableName, delete);
+    }
+
+    private void delete(final TableName hbaseTableName, final String tableName, final Delete delete) throws UncheckedIOException {
+        final Table table = getTable(hbaseTableName, tableName);
 
         try {
             table.delete(delete);
@@ -3703,14 +4707,18 @@ public final class HBaseExecutor {
     public void delete(final String tableName, final List<Delete> deletes)
             throws IllegalArgumentException, UncheckedIOException, NullPointerException, UnsupportedOperationException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
         N.checkArgNotNull(deletes, cs.deletes);
 
+        delete(hbaseTableName, tableName, deletes);
+    }
+
+    private void delete(final TableName hbaseTableName, final String tableName, final List<Delete> deletes) throws UncheckedIOException {
         if (deletes.isEmpty()) {
             return;
         }
 
-        final Table table = getTable(tableName);
+        final Table table = getTable(hbaseTableName, tableName);
 
         try {
             table.delete(deletes);
@@ -3746,11 +4754,11 @@ public final class HBaseExecutor {
      */
     public void delete(final String tableName, final AnyDelete anyDelete) throws IllegalArgumentException, UncheckedIOException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
 
         N.checkArgNotNull(anyDelete, cs.anyDelete);
 
-        delete(tableName, anyDelete.val());
+        delete(hbaseTableName, tableName, anyDelete.val());
     }
 
     /**
@@ -3779,9 +4787,9 @@ public final class HBaseExecutor {
      */
     public void delete(final String tableName, final Collection<AnyDelete> anyDeletes) throws IllegalArgumentException, UncheckedIOException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
 
-        delete(tableName, AnyDelete.toDelete(anyDeletes));
+        delete(hbaseTableName, tableName, AnyDelete.toDelete(anyDeletes));
     }
 
     /**
@@ -3810,11 +4818,11 @@ public final class HBaseExecutor {
      */
     public void mutateRow(final String tableName, final AnyRowMutations rm) throws IllegalArgumentException, UncheckedIOException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
 
         N.checkArgNotNull(rm, cs.rm);
 
-        mutateRow(tableName, rm.val());
+        mutateRow(hbaseTableName, tableName, rm.val());
     }
 
     /**
@@ -3842,10 +4850,14 @@ public final class HBaseExecutor {
      */
     public void mutateRow(final String tableName, final RowMutations rm) throws IllegalArgumentException, UncheckedIOException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
         N.checkArgNotNull(rm, cs.rm);
 
-        final Table table = getTable(tableName);
+        mutateRow(hbaseTableName, tableName, rm);
+    }
+
+    private void mutateRow(final TableName hbaseTableName, final String tableName, final RowMutations rm) throws UncheckedIOException {
+        final Table table = getTable(hbaseTableName, tableName);
 
         try {
             table.mutateRow(rm);
@@ -3880,11 +4892,11 @@ public final class HBaseExecutor {
      */
     public Result append(final String tableName, final AnyAppend append) throws IllegalArgumentException, UncheckedIOException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
 
         N.checkArgNotNull(append, cs.append);
 
-        return append(tableName, append.val());
+        return append(hbaseTableName, tableName, append.val());
     }
 
     /**
@@ -3913,10 +4925,14 @@ public final class HBaseExecutor {
      */
     public Result append(final String tableName, final Append append) throws IllegalArgumentException, UncheckedIOException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
         N.checkArgNotNull(append, cs.append);
 
-        final Table table = getTable(tableName);
+        return append(hbaseTableName, tableName, append);
+    }
+
+    private Result append(final TableName hbaseTableName, final String tableName, final Append append) throws UncheckedIOException {
+        final Table table = getTable(hbaseTableName, tableName);
 
         try {
             return table.append(append);
@@ -3954,11 +4970,11 @@ public final class HBaseExecutor {
      */
     public Result increment(final String tableName, final AnyIncrement increment) throws IllegalArgumentException, UncheckedIOException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
 
         N.checkArgNotNull(increment, cs.increment);
 
-        return increment(tableName, increment.val());
+        return increment(hbaseTableName, tableName, increment.val());
     }
 
     /**
@@ -3989,10 +5005,14 @@ public final class HBaseExecutor {
      */
     public Result increment(final String tableName, final Increment increment) throws IllegalArgumentException, UncheckedIOException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
         N.checkArgNotNull(increment, cs.increment);
 
-        final Table table = getTable(tableName);
+        return increment(hbaseTableName, tableName, increment);
+    }
+
+    private Result increment(final TableName hbaseTableName, final String tableName, final Increment increment) throws UncheckedIOException {
+        final Table table = getTable(hbaseTableName, tableName);
 
         try {
             return table.increment(increment);
@@ -4034,9 +5054,9 @@ public final class HBaseExecutor {
     public long incrementColumnValue(final String tableName, final Object rowKey, final String family, final String qualifier, final long amount)
             throws IllegalArgumentException, UncheckedIOException, RuntimeException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
 
-        return incrementColumnValue(tableName, rowKey, toFamilyQualifierBytes(family), toFamilyQualifierBytes(qualifier), amount);
+        return incrementColumnValue(hbaseTableName, tableName, rowKey, toFamilyQualifierBytes(family), toFamilyQualifierBytes(qualifier), amount);
     }
 
     /**
@@ -4070,9 +5090,9 @@ public final class HBaseExecutor {
     public long incrementColumnValue(final String tableName, final Object rowKey, final String family, final String qualifier, final long amount,
             final Durability durability) throws IllegalArgumentException, UncheckedIOException, RuntimeException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
 
-        return incrementColumnValue(tableName, rowKey, toFamilyQualifierBytes(family), toFamilyQualifierBytes(qualifier), amount, durability);
+        return incrementColumnValue(hbaseTableName, tableName, rowKey, toFamilyQualifierBytes(family), toFamilyQualifierBytes(qualifier), amount, durability);
     }
 
     /**
@@ -4103,9 +5123,14 @@ public final class HBaseExecutor {
     public long incrementColumnValue(final String tableName, final Object rowKey, final byte[] family, final byte[] qualifier, final long amount)
             throws IllegalArgumentException, UncheckedIOException, RuntimeException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
 
-        final Table table = getTable(tableName);
+        return incrementColumnValue(hbaseTableName, tableName, rowKey, family, qualifier, amount);
+    }
+
+    private long incrementColumnValue(final TableName hbaseTableName, final String tableName, final Object rowKey, final byte[] family, final byte[] qualifier,
+            final long amount) throws IllegalArgumentException, UncheckedIOException, RuntimeException {
+        final Table table = getTable(hbaseTableName, tableName);
 
         try {
             return table.incrementColumnValue(toRowKeyBytes(rowKey), family, qualifier, amount);
@@ -4148,9 +5173,14 @@ public final class HBaseExecutor {
     public long incrementColumnValue(final String tableName, final Object rowKey, final byte[] family, final byte[] qualifier, final long amount,
             final Durability durability) throws IllegalArgumentException, UncheckedIOException, RuntimeException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
 
-        final Table table = getTable(tableName);
+        return incrementColumnValue(hbaseTableName, tableName, rowKey, family, qualifier, amount, durability);
+    }
+
+    private long incrementColumnValue(final TableName hbaseTableName, final String tableName, final Object rowKey, final byte[] family, final byte[] qualifier,
+            final long amount, final Durability durability) throws IllegalArgumentException, UncheckedIOException, RuntimeException {
+        final Table table = getTable(hbaseTableName, tableName);
 
         try {
             return table.incrementColumnValue(toRowKeyBytes(rowKey), family, qualifier, amount, durability);
@@ -4189,12 +5219,12 @@ public final class HBaseExecutor {
     public CoprocessorRpcChannel coprocessorService(final String tableName, final Object rowKey)
             throws IllegalArgumentException, UncheckedIOException, RuntimeException {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
 
         // The returned CoprocessorRpcChannel uses the underlying Connection (not the Table)
         // for region lookup and RPC, so the Table can be safely closed before returning the channel.
         // Without this close, every call leaks one Table (and its associated thread-local state).
-        final Table table = getTable(tableName);
+        final Table table = getTable(hbaseTableName, tableName);
 
         try {
             return table.coprocessorService(toRowKeyBytes(rowKey));
@@ -4242,11 +5272,11 @@ public final class HBaseExecutor {
     public <T extends Service, R> Map<byte[], R> coprocessorService(final String tableName, final Class<T> service, final Object startRowKey,
             final Object endRowKey, final Batch.Call<T, R> callable) throws IllegalArgumentException, UncheckedIOException, RuntimeException, Error {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
 
         N.checkArgNotNull(callable, cs.callable);
 
-        final Table table = getTable(tableName);
+        final Table table = getTable(hbaseTableName, tableName);
 
         try {
             return table.coprocessorService(service, toRowKeyBytes(startRowKey), toRowKeyBytes(endRowKey), callable);
@@ -4304,12 +5334,12 @@ public final class HBaseExecutor {
     public <T extends Service, R> void coprocessorService(final String tableName, final Class<T> service, final Object startRowKey, final Object endRowKey,
             final Batch.Call<T, R> callable, final Batch.Callback<R> callback) throws IllegalArgumentException, UncheckedIOException, Exception, Error {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
 
         N.checkArgNotNull(callable, cs.callable);
         N.checkArgNotNull(callback, cs.callback);
 
-        final Table table = getTable(tableName);
+        final Table table = getTable(hbaseTableName, tableName);
 
         try {
             table.coprocessorService(service, toRowKeyBytes(startRowKey), toRowKeyBytes(endRowKey), callable, callback);
@@ -4367,9 +5397,9 @@ public final class HBaseExecutor {
             final Message request, final Object startRowKey, final Object endRowKey, final R responsePrototype)
             throws IllegalArgumentException, UncheckedIOException, Exception, Error {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
 
-        final Table table = getTable(tableName);
+        final Table table = getTable(hbaseTableName, tableName);
 
         try {
             return table.batchCoprocessorService(methodDescriptor, request, toRowKeyBytes(startRowKey), toRowKeyBytes(endRowKey), responsePrototype);
@@ -4429,11 +5459,11 @@ public final class HBaseExecutor {
             final Object startRowKey, final Object endRowKey, final R responsePrototype, final Batch.Callback<R> callback)
             throws IllegalArgumentException, UncheckedIOException, Exception, Error {
         N.checkArgNotNull(tableName, cs.tableName);
-        TableName.valueOf(tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
 
         N.checkArgNotNull(callback, cs.callback);
 
-        final Table table = getTable(tableName);
+        final Table table = getTable(hbaseTableName, tableName);
 
         try {
             table.batchCoprocessorService(methodDescriptor, request, toRowKeyBytes(startRowKey), toRowKeyBytes(endRowKey), responsePrototype, callback);
@@ -4469,7 +5499,15 @@ public final class HBaseExecutor {
     /**
      * Converts an arbitrary row-key value to its HBase byte representation.
      *
-     * <p>Converts like {@link #toValueBytes(Object)}, except that an HBase operation ({@link Operation} or {@link Row},
+     * <p>A row key is converted to its raw bytes and never escaped or decoded as legacy text: a wrapped {@code byte[]} or
+     * {@code ByteBuffer} (in a present {@code java.util.Optional}, {@code u.Optional}, {@code u.Nullable} or {@link Holder},
+     * also nested) yields the held bytes, so a wrapped EMPTY one yields an empty array, which is treated exactly like a bare empty
+     * {@code byte[]} (HBase has no empty row key): every operation that builds a {@code Get}, {@code Put}, {@code Delete},
+     * {@code Increment}, {@code Append} or {@code RowMutations} rejects it with {@link IllegalArgumentException},
+     * {@code incrementColumnValue} and the coprocessor row arguments pass it to the HBase client unchanged, and a scan bound
+     * or row prefix treats it as unbounded. It is not the row {@code "[]"}.</p>
+     *
+     * <p>Converts like {@link #toRawBytes(Object)}, except that an HBase operation ({@link Operation} or {@link Row},
      * such as a {@link Get}, {@link Put}, {@link Delete}, {@link Scan} or {@link RowMutations}) or an {@code Any*} wrapper
      * ({@code AnyGet}, {@code AnyPut}, {@code AnyScan}, {@code AnyRowMutations} and the like) is rejected: it is not a
      * row-key value. So is one that a present value wrapper ({@code java.util.Optional}, {@code u.Optional},
@@ -4479,12 +5517,13 @@ public final class HBaseExecutor {
      * arguments).</p>
      *
      * @param rowKey the row key value; may be {@code null}
-     * @return the bytes for the row key, or {@code null} if {@code rowKey} is {@code null} or an empty value wrapper
-     *         (see {@link #isEmptyValueWrapper(Object)})
+     * @return the bytes for the row key, or {@code null} if {@code rowKey} is {@code null}, an empty value wrapper
+     *         (see {@link #isEmptyValueWrapper(Object)}) or a present wrapper holding, possibly through further wrappers, an
+     *         empty one (such as {@code Optional.of(Optional.empty())})
      * @throws IllegalArgumentException if {@code rowKey} is, or is a present value wrapper holding, an HBase operation or an
      *         {@code Any*} wrapper
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
-     * @see #toValueBytes(Object)
+     * @see #toRawBytes(Object)
      */
     static byte[] toRowKeyBytes(final Object rowKey) throws IllegalArgumentException, RuntimeException {
         // WHY: an operation passed where a row key is expected (AnyGet.of((Object) anyGet), AnyDelete.of(anyDelete) as an
@@ -4500,14 +5539,31 @@ public final class HBaseExecutor {
                     + " as a row key: it is an HBase operation, not a row-key value. Pass its row (for example getRow()) instead");
         }
 
-        return toValueBytes(rowKey);
+        // WHY raw, not toValueBytes: a row is never read with legacy-text decoding (see getRowKeyValue), so the cell escape must
+        // not apply. A wrapped EMPTY byte[] was the row "[]" (two ASCII bytes), the same row as a wrapped {'[', ']'} key, so one
+        // entity overwrote the other's row; it is now the empty array, which the HBase operation constructors reject like a
+        // bare empty byte[] key.
+        return toRawBytes(rowKey);
     }
 
-    /**
-     * Returns {@code value} if it is an HBase operation ({@link Operation}, {@link Row}) or an {@code Any*} wrapper, else the
-     * one a present {@code java.util.Optional}, {@code u.Optional}, {@code u.Nullable} or {@link Holder} holds (nested ones
-     * included), else {@code null}.
-     */
+    // Shared by HBaseExecutor and the AnyAppend/AnyDelete/AnyIncrement/AnyPut row-key constructors, which hand the result
+    // straight to an HBase constructor (Append/Delete/Increment/Put(byte[]...)) that does no null check of its own.
+    // WHY: an empty value wrapper (an empty Optional, a Nullable or Holder of null...) passes the null check but converts to
+    // null bytes, on which those constructors failed with a NullPointerException on row.length (and Delete(byte[], long,
+    // NavigableMap) with a bare one from its null check), while the sliced of(Object, int, int) overloads (and AnyGet/
+    // AnyRowMutations) reject the same key with an IllegalArgumentException.
+    static byte[] toNonNullRowKeyBytes(final Object rowKey) throws IllegalArgumentException, RuntimeException {
+        final byte[] row = toRowKeyBytes(N.checkArgNotNull(rowKey, cs.rowKey));
+
+        if (row == null) {
+            throw new IllegalArgumentException("Row key has no byte representation (an empty value wrapper converts to no bytes): " + rowKey);
+        }
+
+        return row;
+    }
+
+    // Returns `value` if it is an HBase operation (Operation, Row) or an Any* wrapper, else the one a present
+    // java.util.Optional, u.Optional, u.Nullable or Holder holds (nested ones included), else null.
     private static Object heldOperation(final Object value) {
         if (value instanceof Operation || value instanceof Row || value instanceof AnyOperation) {
             return value;
@@ -4525,9 +5581,21 @@ public final class HBaseExecutor {
     }
 
     /**
-     * Converts an arbitrary value to its HBase byte representation.
+     * Converts an arbitrary value that is a whole cell to its HBase byte representation (the {@code Object} values of
+     * {@code AnyPut.addColumn} and {@code AnyPut.has}, which carry no declared type). A value that is not a whole cell is
+     * converted with {@link #toRawBytes(Object)} instead: the fragment {@code AnyAppend.addColumn} appends, and the value
+     * {@code has} looks for on an {@code AnyAppend}, {@code AnyIncrement} or {@code AnyDelete}.
      *
-     * <p>The conversion is type-directed:</p>
+     * <p>Converts like {@link #toRawBytes(Object)}, with one difference: a {@code byte[]} held by a value wrapper
+     * ({@code java.util.Optional}, {@code u.Optional}, {@code u.Nullable} or {@link Holder}, also nested) is escaped for the
+     * read side's legacy-text decoding (see {@link #escapeLegacyByteArrayText(byte[])} and the class documentation,
+     * "Byte-array conversion"): an empty array, and an array whose bytes are themselves exactly the text earlier versions
+     * stored a wrapped array as, is written as the text form of its bytes ({@code Optional.of(new byte[0])} as {@code "[]"},
+     * a wrapped {@code {'[', ']'}} as {@code "[91, 93]"}); any other wrapped array is written as its raw bytes. A property
+     * typed as a wrapper of {@code byte[]} reads each of them back as the original array, and no two distinct arrays convert
+     * to the same bytes. The value's runtime class decides here, since there is no declared type: a bare {@code byte[]}, a
+     * {@code ByteBuffer} and a wrapped {@code ByteBuffer} are never escaped. An entity property is converted by its declared
+     * type instead (see {@link #toValueBytes(Object, Type)}). The conversion of the (unwrapped) value is type-directed:</p>
      * <ul>
      *   <li>{@code null} &rarr; {@code null}</li>
      *   <li>{@code byte[]} &rarr; returned as-is (no defensive copy)</li>
@@ -4540,27 +5608,149 @@ public final class HBaseExecutor {
      * </ul>
      *
      * @param value the value to convert; may be {@code null}
-     * @return the byte representation, or {@code null} if {@code value} is {@code null} or its string form is {@code null}
+     * @return the byte representation, or {@code null} if {@code value} is {@code null}, an empty value wrapper or its string
+     *         form is {@code null}
      * @throws RuntimeException if converting {@code value} to bytes invokes a failing string conversion
      */
     static byte[] toValueBytes(final Object value) throws RuntimeException {
-        if (value == null) {
+        final Object held = heldValue(value);
+
+        return held != value && held instanceof final byte[] bytes ? escapeLegacyByteArrayText(bytes) : toRawBytes(held);
+    }
+
+    /**
+     * Converts the value of an entity property (or of one version of a versioned property) declared as {@code declaredType}
+     * to the bytes of its cell: the write-side mirror of the cell read ({@code getCellValue}) for the same type.
+     *
+     * <p>A property typed as a value wrapper of {@code byte[]} (any nesting), the only type whose cells are read with
+     * legacy-text decoding, has its array escaped (see {@link #escapeLegacyByteArrayText(byte[])}). Every other type converts
+     * through {@link #toRawBytes(Object)}, never escaped, because its cell is read without that decoding: a bare {@code byte[]}
+     * or {@code ByteBuffer}, a wrapper of {@code ByteBuffer}, and a wrapper whose element type is not {@code byte[]}
+     * ({@code Optional<Object>}, a raw {@code Optional}, an {@code Object} property) holding a {@code byte[]}.</p>
+     *
+     * @param value the property value; may be {@code null}
+     * @param declaredType the type the cell is read back as; may be {@code null} (unknown: not escaped)
+     * @return the cell bytes, or {@code null} if {@code value} is {@code null}, an empty value wrapper or its string form is
+     *         {@code null}
+     * @throws RuntimeException if converting {@code value} to bytes invokes a failing string conversion
+     */
+    // WHY the declared type and not the value's runtime class (as toValueBytes(Object) must use): the reader decides by the
+    // declared type whether it decodes legacy text, so escaping an Optional<Object> property's byte[] would store text that is
+    // read back as that text ("[91, 93]" for the two bytes "[]"), a new asymmetry.
+    static byte[] toValueBytes(final Object value, final Type<?> declaredType) throws RuntimeException {
+        final Object held = heldValue(value);
+
+        return held instanceof final byte[] bytes && isWrappedByteArrayType(declaredType) ? escapeLegacyByteArrayText(bytes) : toRawBytes(held);
+    }
+
+    /**
+     * Converts the value of one version of a versioned property of a nested bean to the bytes of its cell: like
+     * {@link #toValueBytes(Object, Type)}, and when the reader also looks for the one text cell earlier versions wrote for the
+     * whole property ({@code legacyTextType} is not {@code null}: see {@code legacyVersionedTextType}), a wrapped array whose
+     * bytes are themselves exactly such text (see {@link #parseLegacyVersionedText(byte[], Type)}) is escaped too, written
+     * in the text form of its bytes like an array that is canonical {@code byte[]} text.
+     *
+     * @param value the version's value; may be {@code null}
+     * @param valueType the value type of the versioned property, as the read side resolves it for the same cell
+     * @param legacyTextType the type whose legacy text the reader looks for in the cell, or {@code null} if it looks for none
+     * @return the cell bytes, or {@code null} if {@code value} is {@code null}, an empty value wrapper or its string form is
+     *         {@code null}
+     * @throws RuntimeException if converting {@code value} to bytes invokes a failing string conversion
+     */
+    // WHY: the reader takes a cell that is exactly the legacy text of the whole property (the eight bytes "5:[1, 2]" for a
+    // Box<HBaseColumn<Optional<byte[]>>> property) as that text, so an array holding those very bytes, stored raw, would read
+    // back as another value at another version. The escaped form is canonical byte[] text, which the reader never takes as the
+    // property's legacy text and decodes back to the array: every array round-trips, as in escapeLegacyByteArrayText.
+    static byte[] toVersionedValueBytes(final Object value, final Type<?> valueType, final Type<?> legacyTextType) throws RuntimeException {
+        final byte[] cellBytes = toValueBytes(value, valueType);
+
+        // cellBytes is the held array itself unless it was already escaped (then it is canonical byte[] text, never legacy text
+        // of the property)
+        return legacyTextType != null && cellBytes != null && parseLegacyVersionedText(cellBytes, legacyTextType) != null ? Bytes.toBytes(N.stringOf(cellBytes))
+                : cellBytes;
+    }
+
+    /**
+     * Returns the bytes a value-wrapped {@code byte[]} is stored as in a cell: {@code bytes} itself, unless it is empty or is
+     * itself exactly canonical legacy text (see {@link #parseLegacyByteArrayText(byte[])}), in which case the
+     * {@code N.stringOf} text of {@code bytes} is returned ({@code "[]"} for an empty array, {@code "[91, 93]"} for the two
+     * bytes {@code "[]"}, {@code "[91, 49, 44, 32, 50, 93]"} for the six bytes of {@code "[1, 2]"}).
+     *
+     * @param bytes the wrapped array; not {@code null}
+     * @return the cell bytes
+     */
+    // WHY: the reader of a wrapper-of-byte[] cell (toBinaryValue) decodes a cell that is exactly canonical legacy text, to keep
+    // reading what earlier versions wrote, and reads an empty cell as an empty inner wrapper. Stored raw, an array that happens
+    // to BE such text (the six bytes of "[1, 2]") therefore read back as another value ({1, 2}), and an empty array and the two
+    // bytes "[]" shared the cell "[]". Writing exactly those arrays (and the empty one) in the text form of their bytes makes
+    // the reader's single decoding step return the original array: every array round-trips, and the encoding is injective (the
+    // escaped arrays map to canonical texts, one per array; all others are non-empty non-canonical and map to themselves).
+    static byte[] escapeLegacyByteArrayText(final byte[] bytes) {
+        return bytes.length == 0 || isLegacyByteArrayText(bytes) ? Bytes.toBytes(N.stringOf(bytes)) : bytes;
+    }
+
+    /**
+     * Converts an arbitrary value to its raw HBase byte representation: the conversion of row keys and operation attributes,
+     * which are never read with legacy-text decoding, and of every cell value that is not a value-wrapped {@code byte[]}.
+     *
+     * <p>A present value wrapper ({@code java.util.Optional}, {@code u.Optional}, {@code u.Nullable} or {@link Holder}, also
+     * nested) converts as the value it holds, so {@code Optional.of(bytes)} yields {@code bytes} itself (an empty array for a
+     * wrapped empty array) and {@code Optional.of(byteBuffer)} the buffer's remaining bytes; an empty one converts like
+     * {@code null}. Earlier versions converted a wrapped {@code byte[]} to its text ({@code "[1, -2]"}) and a wrapped
+     * {@code ByteBuffer} to no bytes. Otherwise {@code null} converts to {@code null}, a {@code byte[]} to itself, a
+     * {@link ByteBuffer} to a copy of its remaining bytes, a {@link String} to its UTF-8 bytes and any other value to the
+     * UTF-8 bytes of its {@code N.stringOf} form ({@code null} if it has none).</p>
+     *
+     * @param value the value to convert; may be {@code null}
+     * @return the byte representation, or {@code null} if {@code value} is {@code null}, an empty value wrapper or its string
+     *         form is {@code null}
+     * @throws RuntimeException if converting {@code value} to bytes invokes a failing string conversion
+     */
+    static byte[] toRawBytes(final Object value) throws RuntimeException {
+        // WHY unwrap first: N.stringOf converts a present wrapper as the value it holds, but as TEXT, so Optional.of(bytes)
+        // became the bytes of "[97, 98, 99]" (a row key, attribute, cell value and has(...) value alike) and Optional.of(buffer)
+        // an EMPTY array (a ByteBuffer has no string form), unlike the bare byte[] / ByteBuffer. Unwrapping changes nothing for
+        // other held values (their string form is the one N.stringOf gave the wrapper); an empty wrapper still yields null.
+        final Object held = heldValue(value);
+
+        if (held == null) {
             return null; // NOSONAR
-        } else if (value instanceof byte[]) {
-            return (byte[]) value;
-        } else if (value instanceof ByteBuffer) {
-            final ByteBuffer buffer = (ByteBuffer) value;
+        } else if (held instanceof byte[]) {
+            return (byte[]) held;
+        } else if (held instanceof ByteBuffer) {
+            final ByteBuffer buffer = (ByteBuffer) held;
             final byte[] bytes = new byte[buffer.remaining()];
             buffer.duplicate().get(bytes);
             return bytes;
-        } else if (value instanceof String) {
-            return Bytes.toBytes((String) value);
+        } else if (held instanceof String) {
+            return Bytes.toBytes((String) held);
         } else {
-            // N.stringOf returns null for an empty wrapper (empty Optional/Nullable/OptionalInt..., Holder of null), and
+            // N.stringOf returns null for an empty primitive wrapper (an empty OptionalInt, u.OptionalLong...), and
             // Bytes.toBytes(null) threw NullPointerException: such a value is stored like a null value instead.
-            final String str = N.stringOf(value);
+            final String str = N.stringOf(held);
 
             return str == null ? null : Bytes.toBytes(str); // NOSONAR
+        }
+    }
+
+    // Returns the value a present java.util.Optional, u.Optional, u.Nullable or Holder holds (nested ones unwrapped too), null
+    // for an empty one, or `value` itself if it is no such wrapper. Primitive optionals (OptionalInt, u.OptionalLong...) are
+    // left as they are: they hold no byte[] or ByteBuffer, and N.stringOf already converts them as their value.
+    private static Object heldValue(final Object value) {
+        Object result = value;
+
+        while (true) {
+            if (result instanceof java.util.Optional<?> optional) {
+                result = optional.orElse(null);
+            } else if (result instanceof u.Optional<?> optional) {
+                result = optional.orElseNull();
+            } else if (result instanceof u.Nullable<?> nullable) {
+                result = nullable.orElseNull();
+            } else if (result instanceof Holder<?> holder) {
+                result = holder.value();
+            } else {
+                return result;
+            }
         }
     }
 
@@ -4570,7 +5760,8 @@ public final class HBaseExecutor {
      * {@code u.Optional} or primitive {@code u.OptionalXxx}; a {@code u.Nullable} that is empty or holds {@code null}; or a
      * {@link com.landawn.abacus.util.Holder} holding {@code null}. Their string form ({@code N.stringOf}) is {@code null},
      * so {@link #toValueBytes(Object)} converts them to {@code null}, and entity-to-{@link Put} conversion skips a property
-     * holding one, as it skips a {@code null} property: an empty cell would read back as a present empty string.
+     * holding one, as it skips a {@code null} property: an empty cell would read back as a present empty string (for a
+     * present wrapper holding an empty one, see {@link #isSkippedValue(Object, Type)}).
      *
      * @param value the value to test; may be {@code null}
      * @return {@code true} if {@code value} is one of the wrappers above and holds no value; {@code false} otherwise,
@@ -4612,6 +5803,87 @@ public final class HBaseExecutor {
         }
 
         return false;
+    }
+
+    /**
+     * Tests whether the entity writer ({@code AnyPut.create}, the mapper's {@code put}) writes no cell for {@code value}, the
+     * value of a property (or of one version of a versioned property) whose cell is read back as {@code declaredType}: an
+     * empty value wrapper (see {@link #isEmptyValueWrapper(Object)}), and a present {@code java.util.Optional},
+     * {@code u.Optional}, {@code u.Nullable} or {@link Holder} that holds, possibly through further wrappers, an empty one
+     * ({@code Optional.of(Optional.empty())}, {@code Optional.of(Holder.of(null))}, {@code Holder.of(Optional.empty())}),
+     * unless the empty cell such a value converts to reads back as that very value, or as one whose innermost empty wrapper is
+     * an equally empty one ({@code Nullable.empty()} and {@code Nullable.of(null)} count as the same, as for
+     * {@link #isEmptyValueWrapper(Object)}: {@code Optional.of(Nullable.empty())} is written and reads back as
+     * {@code Optional.of(Nullable.of(null))}). It does for a wrapper of {@code byte[]}
+     * whose innermost wrapper is the empty one ({@code Optional.of(Optional.empty())} of an {@code Optional<Optional<byte[]>>}
+     * property) and for a type whose innermost element reads an empty cell as {@code null} ({@code Optional<Optional<Integer>>});
+     * it does not where that element reads it as a present value (an empty {@code String}, an empty {@code ByteBuffer}) or
+     * where the empty wrapper is not the innermost one ({@code Optional.of(Optional.empty())} of an
+     * {@code Optional<Optional<Optional<byte[]>>>} property reads back as {@code Optional.of(Optional.of(Optional.empty()))}).
+     *
+     * @param value the value to test; may be {@code null} ({@code false}: a {@code null} version value is written as an empty
+     *        cell, a {@code null} property is skipped by the caller)
+     * @param declaredType the type the read side reads the value's cell as
+     * @return {@code true} if no cell is to be written for {@code value}
+     */
+    // WHY: an empty cell reads back as every wrapper level present down to the innermost one, which holds what the innermost
+    // element type reads from "" (see getCellValue). Only an outermost empty wrapper was skipped, so a present wrapper holding
+    // an empty one was written as an empty cell that read back as a value that was never written (Optional.of(Optional.of(""))
+    // for Optional.of(Optional.empty()) of an Optional<Optional<String>> property). Such a value is now skipped like an empty
+    // wrapper, unless reading its empty cell gives it back, which is decided by reading an empty cell of the declared type
+    // here: that keeps exactly what round-tripped before. Computed only for a value that holds an empty wrapper, which is rare.
+    static boolean isSkippedValue(final Object value, final Type<?> declaredType) {
+        if (isEmptyValueWrapper(value)) {
+            return true;
+        }
+
+        for (Object held = presentWrapperValue(value); held != null; held = presentWrapperValue(held)) {
+            if (isEmptyValueWrapper(held)) {
+                final Object emptyCellValue;
+
+                try {
+                    emptyCellValue = isBinaryType(declaredType) ? toBinaryValue(declaredType, N.EMPTY_BYTE_ARRAY, true) : declaredType.valueOf(Strings.EMPTY);
+                } catch (final RuntimeException e) {
+                    return true; // the empty cell would not even read back
+                }
+
+                return !holdsNoValueLike(value, emptyCellValue);
+            }
+        }
+
+        return false;
+    }
+
+    // The value a present java.util.Optional, u.Optional, u.Nullable or Holder holds (not null), or null if `value` is no such
+    // wrapper or an empty one.
+    private static Object presentWrapperValue(final Object value) {
+        if (value instanceof java.util.Optional<?> optional) {
+            return optional.orElse(null);
+        } else if (value instanceof u.Optional<?> optional) {
+            return optional.orElseNull();
+        } else if (value instanceof u.Nullable<?> nullable) {
+            return nullable.orElseNull();
+        } else if (value instanceof Holder<?> holder) {
+            return holder.value();
+        }
+
+        return null;
+    }
+
+    // Whether `read` is `written`, a wrapper that holds, through present wrappers, an empty one: the same wrapper class at every
+    // level, present where `written` is present and empty (see isEmptyValueWrapper) where `written` is empty.
+    private static boolean holdsNoValueLike(final Object written, final Object read) {
+        if (read == null || written.getClass() != read.getClass()) {
+            return false;
+        } else if (isEmptyValueWrapper(written)) {
+            return isEmptyValueWrapper(read);
+        } else if (isEmptyValueWrapper(read)) {
+            return false;
+        }
+
+        final Object writtenHeld = presentWrapperValue(written);
+
+        return writtenHeld != null && holdsNoValueLike(writtenHeld, presentWrapperValue(read));
     }
 
     /**
@@ -4863,7 +6135,7 @@ public final class HBaseExecutor {
          * @throws UncheckedIOException if acquiring the table or checking row existence fails with an {@link IOException}
          */
         public boolean exists(final K rowKey) throws IllegalArgumentException, RuntimeException, UncheckedIOException {
-            return hbaseExecutor.exists(tableName, AnyGet.of(rowKey));
+            return hbaseExecutor.exists(tableName, new Get(toRowKeyBytes(rowKey)));
         }
 
         /**
@@ -4888,9 +6160,17 @@ public final class HBaseExecutor {
          * @throws UncheckedIOException if acquiring the table or checking row existence fails with an {@link IOException}
          */
         public List<Boolean> exists(final Collection<? extends K> rowKeys) throws IllegalArgumentException, RuntimeException, UncheckedIOException {
-            final List<AnyGet> anyGets = N.map(rowKeys, AnyGet::of);
+            if (N.isEmpty(rowKeys)) {
+                return hbaseExecutor.exists(tableName, N.<Get> emptyList());
+            }
 
-            return hbaseExecutor.exists(tableName, anyGets);
+            final List<Get> gets = new ArrayList<>(rowKeys.size());
+
+            for (final K rowKey : rowKeys) {
+                gets.add(new Get(toRowKeyBytes(rowKey)));
+            }
+
+            return hbaseExecutor.exists(tableName, gets);
         }
 
         /**
@@ -4913,7 +6193,7 @@ public final class HBaseExecutor {
          * @throws UncheckedIOException if acquiring the table, fetching rows, or reading result cells fails with an {@link IOException}
          */
         public T get(final K rowKey) throws IllegalArgumentException, RuntimeException, UncheckedIOException {
-            return hbaseExecutor.get(tableName, AnyGet.of(rowKey), targetEntityClass);
+            return hbaseExecutor.get(tableName, new Get(toRowKeyBytes(rowKey)), targetEntityClass);
         }
 
         /**
@@ -4942,9 +6222,17 @@ public final class HBaseExecutor {
          * @throws UncheckedIOException if acquiring the table, fetching rows, or reading result cells fails with an {@link IOException}
          */
         public List<T> get(final Collection<? extends K> rowKeys) throws IllegalArgumentException, RuntimeException, UncheckedIOException {
-            final List<AnyGet> anyGets = N.map(rowKeys, AnyGet::of);
+            if (N.isEmpty(rowKeys)) {
+                return hbaseExecutor.get(tableName, N.<Get> emptyList(), targetEntityClass);
+            }
 
-            return hbaseExecutor.get(tableName, anyGets, targetEntityClass);
+            final List<Get> gets = new ArrayList<>(rowKeys.size());
+
+            for (final K rowKey : rowKeys) {
+                gets.add(new Get(toRowKeyBytes(rowKey)));
+            }
+
+            return hbaseExecutor.get(tableName, gets, targetEntityClass);
         }
 
         /**
@@ -4955,8 +6243,9 @@ public final class HBaseExecutor {
          * entity's class through the deprecated {@link HBaseExecutor#registerRowKeyProperty(Class, String)}, which takes
          * precedence; the entity's other properties are mapped to HBase columns according to the configured naming policy.
          * A property whose value is {@code null} or an empty value wrapper (an empty {@code Optional}, {@code OptionalInt},
-         * {@code Nullable} and the like, or a {@code Holder} of {@code null}) is not written, so reading the row back leaves it
-         * at the value a new instance has (see {@link AnyPut#create(Object, NamingPolicy)}).</p>
+         * {@code Nullable} and the like, or a {@code Holder} of {@code null}), or, as a rule, a present wrapper holding such an
+         * empty one ({@code Optional.of(Optional.empty())}), is not written, so reading the row back leaves it at the value a
+         * new instance has (see {@link AnyPut#create(Object, NamingPolicy)} and the {@link AnyPut} class documentation).</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -4969,7 +6258,7 @@ public final class HBaseExecutor {
          * @param entityToPut the entity to store; must not be {@code null}
          * @throws IllegalArgumentException if {@code entityToPut} is {@code null}, is not a bean or has missing, multiple or unsupported row-key
          *         properties, its row-key value is {@code null} or an empty value wrapper (no byte representation), empty or exceeds 32,767 bytes,
-         *         a column version is negative, or an encoded column
+         *         a column version is negative or does not fit its versioned map's key type, or an encoded column
          *         family exceeds 127 bytes; also if HBase rejects a mutation with no cells or a cell exceeds the configured maximum KeyValue size; also
          *         if this mapper's table name violates HBase's namespace or table-qualifier naming rules
          * @throws NullPointerException if a versioned column collection or map contains a {@code null}
@@ -4980,7 +6269,7 @@ public final class HBaseExecutor {
         public void put(final T entityToPut) throws IllegalArgumentException, NullPointerException, RuntimeException, UncheckedIOException {
             N.checkArgNotNull(entityToPut, cs.entityToPut);
 
-            hbaseExecutor.put(tableName, AnyPut.create(entityToPut, namingPolicy));
+            hbaseExecutor.put(tableName, AnyPut.create(entityToPut, namingPolicy).val());
         }
 
         /**
@@ -5003,7 +6292,7 @@ public final class HBaseExecutor {
          *        must not contain {@code null} elements
          * @throws IllegalArgumentException if {@code entitiesToPut} is {@code null} or contains a {@code null} element, an entity is not a bean or
          *         has missing, multiple or unsupported row-key properties, its row-key value is {@code null} or an empty value wrapper (no byte
-         *         representation), empty or exceeds 32,767 bytes, a column version is negative, or an encoded column family exceeds 127 bytes;
+         *         representation), empty or exceeds 32,767 bytes, a column version is negative or does not fit its versioned map's key type, or an encoded column family exceeds 127 bytes;
          *         also if HBase rejects a mutation with no cells or a cell exceeds the configured maximum KeyValue size; also
          *         if this mapper's table name violates HBase's namespace or table-qualifier naming rules
          * @throws NullPointerException if a versioned column collection or map contains a {@code null}
@@ -5015,7 +6304,7 @@ public final class HBaseExecutor {
                 throws IllegalArgumentException, NullPointerException, RuntimeException, UncheckedIOException {
             N.checkArgNotNull(entitiesToPut, cs.entitiesToPut);
 
-            hbaseExecutor.put(tableName, AnyPut.create(entitiesToPut, namingPolicy));
+            hbaseExecutor.put(tableName, AnyPut.toPut(entitiesToPut, namingPolicy));
         }
 
         /**
@@ -5084,7 +6373,30 @@ public final class HBaseExecutor {
          * @throws UncheckedIOException if acquiring the table or applying the delete mutations fails with an {@link IOException}
          */
         public void delete(final Collection<? extends T> entitiesToDelete) throws IllegalArgumentException, RuntimeException, UncheckedIOException {
-            deleteByRowKey(N.map(entitiesToDelete, entity -> getRowKey(entity)));
+            if (N.isEmpty(entitiesToDelete)) {
+                hbaseExecutor.delete(tableName, N.<Delete> emptyList());
+                return;
+            }
+
+            final List<Delete> deletes = new ArrayList<>(entitiesToDelete.size());
+            Class<?> cachedClass = null;
+            String cachedPropName = null;
+
+            for (final T entity : entitiesToDelete) {
+                N.checkArgNotNull(entity, cs.entity);
+
+                final Class<?> cls = entity.getClass();
+
+                if (cls != cachedClass) {
+                    final Method rowKeySetMethod = getRowKeySetMethod(cls);
+                    cachedPropName = rowKeySetMethod == null ? rowKeyPropName : Beans.getPropNameByMethod(rowKeySetMethod);
+                    cachedClass = cls;
+                }
+
+                deletes.add(new Delete(toNonNullRowKeyBytes(Beans.getPropValue(entity, cachedPropName))));
+            }
+
+            hbaseExecutor.delete(tableName, deletes);
         }
 
         /**
@@ -5104,7 +6416,7 @@ public final class HBaseExecutor {
          * @throws UncheckedIOException if acquiring the table or applying the delete mutations fails with an {@link IOException}
          */
         public void deleteByRowKey(final K rowKey) throws IllegalArgumentException, RuntimeException, UncheckedIOException {
-            hbaseExecutor.delete(tableName, AnyDelete.of(rowKey));
+            hbaseExecutor.delete(tableName, new Delete(toNonNullRowKeyBytes(rowKey)));
         }
 
         /**
@@ -5127,9 +6439,18 @@ public final class HBaseExecutor {
          * @throws UncheckedIOException if acquiring the table or applying the delete mutations fails with an {@link IOException}
          */
         public void deleteByRowKey(final Collection<? extends K> rowKeys) throws IllegalArgumentException, RuntimeException, UncheckedIOException {
-            final List<AnyDelete> anyDeletes = N.map(rowKeys, AnyDelete::of);
+            if (N.isEmpty(rowKeys)) {
+                hbaseExecutor.delete(tableName, N.<Delete> emptyList());
+                return;
+            }
 
-            hbaseExecutor.delete(tableName, anyDeletes);
+            final List<Delete> deletes = new ArrayList<>(rowKeys.size());
+
+            for (final K rowKey : rowKeys) {
+                deletes.add(new Delete(toNonNullRowKeyBytes(rowKey)));
+            }
+
+            hbaseExecutor.delete(tableName, deletes);
         }
 
         /**

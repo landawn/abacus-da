@@ -50,7 +50,7 @@ public class DynamoDBExecutorBaseReview20261103Test {
         };
     }
 
-    // Pins the 2026-11-02 fix (passes on HEAD) through the public row readers of BOTH executors, for every null-rejecting or
+    // Pins the 2026-11-02 fix (passes on the earlier code) through the public row readers of BOTH executors, for every null-rejecting or
     // sorted row container of the 2026-11-03 cross-cut: a NULL attribute (or, for a sorted collection, a value that cannot be
     // compared with the others) is an IllegalArgumentException naming the attribute, with the JDK exception as its cause, never
     // a bare NullPointerException/ClassCastException. Containers that accept the value (TreeMap values, ArrayList) keep it.
@@ -151,7 +151,7 @@ public class DynamoDBExecutorBaseReview20261103Test {
     public record RecordBook(List<Address> addresses) {
     }
 
-    // Pins the corrected toEntity Javadoc (passes on HEAD): a dotted path through a collection property is left to the
+    // Pins the corrected toEntity Javadoc (passes on the earlier code): a dotted path through a collection property is left to the
     // dependency's path setter, which reads that property from the builder of a builder-based target and so fails the item
     // with ClassCastException; a record target (whose values are its constructor arguments) gets a one-element list holding the
     // new nested bean.
@@ -236,12 +236,13 @@ public class DynamoDBExecutorBaseReview20261103Test {
         }
     }
 
-    // Pins the exact toEntity Javadoc wording (verifier v6, passes on HEAD): the path setter writes a dotted attribute through a
-    // collection into its FIRST element (an L attribute read earlier keeps one element, now overwritten; no element is
-    // appended), and in a builder-based target it fails on the first property of the path, also when the collection is further
-    // down the path ("shelf.tags.name", whose first property is a plain nested bean).
+    // Pins the exact toEntity Javadoc wording: the path setter writes a dotted attribute through a collection into its FIRST
+    // element (an L attribute read earlier keeps one element, now overwritten; no element is appended). In a builder-based
+    // target only a path whose first property is the collection fails (see the test above): when the collection is further
+    // down the path ("shelf.tags.name", whose first property is a plain nested bean), the first intermediate is created for
+    // the builder as on any other path, and the path setter writes the rest into it.
     @Test
-    public void testDottedPath_ThroughCollection_WritesFirstElement_BuilderFailsOnFirstProperty() {
+    public void testDottedPath_ThroughCollection_WritesFirstElement_BuilderWritesBehindItsFirstProperty() {
         final Map<String, AttributeValue> v1Item = new LinkedHashMap<>();
         v1Item.put("addresses", new AttributeValue().withL(new AttributeValue().withM(Map.of("city", new AttributeValue("Rome")))));
         v1Item.put("addresses.city", new AttributeValue("Paris"));
@@ -264,12 +265,13 @@ public class DynamoDBExecutorBaseReview20261103Test {
             assertEquals(1, addresses.size());
             assertEquals("Paris", addresses.get(0).getCity());
         }, () -> {
-            final ClassCastException e = assertThrows(ClassCastException.class, () -> DynamoDBExecutor.toEntity(v1Deep, BuiltLibrary.class));
-            assertTrue(e.getMessage().contains("Builder"), e.getMessage());
+            final List<Tag> tags = DynamoDBExecutor.toEntity(v1Deep, BuiltLibrary.class).getShelf().getTags();
+            assertEquals(1, tags.size());
+            assertEquals("t1", tags.get(0).getName());
         }, () -> {
-            final ClassCastException e = assertThrows(ClassCastException.class,
-                    () -> com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toEntity(v2Deep, BuiltLibrary.class));
-            assertTrue(e.getMessage().contains("Builder"), e.getMessage());
+            final List<Tag> tags = com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toEntity(v2Deep, BuiltLibrary.class).getShelf().getTags();
+            assertEquals(1, tags.size());
+            assertEquals("t1", tags.get(0).getName());
         });
     }
 }

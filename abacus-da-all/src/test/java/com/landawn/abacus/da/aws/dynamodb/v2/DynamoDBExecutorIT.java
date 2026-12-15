@@ -1082,7 +1082,7 @@ public class DynamoDBExecutorIT extends TestBase {
      * Live end-to-end check of the v2 AsyncDynamoDBExecutor early-completion fix against DynamoDB Local. A 6-item partition read with
      * Limit 1 is a 7-request pagination (the 6th page still carries a LastEvaluatedKey). For every auto-paginating entry point
      * (executor list/query with Map, LinkedHashMap and entity rows; Mapper list/query) the real page-2 response is held back while the
-     * returned future is cancelled or timed out with orTimeout(...); once page 2 is released, no page-3 request may follow (HEAD kept
+     * returned future is cancelled or timed out with orTimeout(...); once page 2 is released, no page-3 request may follow (the earlier code kept
      * requesting every remaining page). Without early completion every entry point still returns all 6 items over 7 real requests.
      */
     @Test

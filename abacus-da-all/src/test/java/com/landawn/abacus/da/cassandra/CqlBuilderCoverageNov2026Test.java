@@ -181,13 +181,14 @@ class CqlBuilderCoverageNov2026Test {
                 + "INSERT INTO \"order\" (\"myCol\") VALUES (?) USING TTL 60; APPLY BATCH", cql);
     }
 
-    /** An apostrophe inside a column name opens an unterminated literal for the scanner; the clause is not applied. */
+    /**
+     * An apostrophe inside a column name opens an unterminated literal. It used to render, and the per-row scan then
+     * dropped the TTL from every row but the last; the column name is now rejected before anything is rendered.
+     */
     @Test
     void batchInsertWithUnbalancedQuoteInColumnNameLeavesStatementUnchangedByTtl() {
-        final String cql = PSC.batchInsert(Arrays.asList(N.asMap("it's", 1), N.asMap("it's", 2))).into("items").usingTTL(60).build().query();
-
-        // The second row's apostrophe closes the literal opened in the first row, so the TTL lands on that row only.
-        assertEquals("BEGIN BATCH INSERT INTO items (it's) VALUES (?); INSERT INTO items (it's) VALUES (?) USING TTL 60; APPLY BATCH", cql);
+        assertThrows(IllegalArgumentException.class,
+                () -> PSC.batchInsert(Arrays.asList(N.asMap("it's", 1), N.asMap("it's", 2))).into("items").usingTTL(60).build().query());
     }
 
     /** A balanced dollar-quoted run in a quoted identifier is skipped by the scanner; the clause still lands per row. */
@@ -449,14 +450,18 @@ class CqlBuilderCoverageNov2026Test {
     void usingOptionPlacementScansThroughDollarQuotesLiteralsAndComments() {
         assertEquals("UPDATE items USING TTL 60 SET value = ? WHERE key = $$v$$",
                 PSC.update("items").set("value").where("key = $$v$$").usingTTL(60).build().query());
-        assertEquals("UPDATE items USING TTL 60 SET value = ? WHERE key = 'unterminated",
-                PSC.update("items").set("value").where("key = 'unterminated").usingTTL(60).build().query());
-        assertEquals("UPDATE items USING TTL 60 SET value = ? WHERE key = 1 ",
+        // A raw WHERE expression or append(...) fragment that leaves a quote open would swallow the clauses after it:
+        // rejected up front.
+        assertThrows(IllegalArgumentException.class, () -> PSC.update("items").set("value").where("key = 'unterminated"));
+        assertThrows(IllegalArgumentException.class, () -> PSC.update("items").set("value").append(" WHERE key = 'unterminated"));
+        assertEquals("UPDATE items USING TTL 60 SET value = ? WHERE key = 'it''s $$'",
+                PSC.update("items").set("value").append(" WHERE key = 'it''s $$'").usingTTL(60).build().query());
+        assertEquals("UPDATE items USING TTL 60 SET value = ? WHERE key = 1",
                 PSC.update("items").set("value").where("key = 1 -- done").usingTTL(60).build().query());
         assertEquals("UPDATE items USING TTL 60 SET value = ? WHERE key = 1",
                 PSC.update("items").set("value").where("key = /* c */ 1").usingTTL(60).build().query());
-        assertEquals("UPDATE items USING TTL 60 SET value = ? WHERE key = 1 ",
-                PSC.update("items").set("value").where("key = 1 /* open").usingTTL(60).build().query());
+        // an unclosed block comment is rejected like an unclosed quote (see CqlReview20261120Test)
+        assertThrows(IllegalArgumentException.class, () -> PSC.update("items").set("value").where("key = 1 /* open"));
     }
 
     /** Odd identifier characters are rejected as table references after the part scanners evaluate them. */
@@ -530,7 +535,8 @@ class CqlBuilderCoverageNov2026Test {
     @Test
     void colonTokenAfterSeparatorAndArithmeticOperandsInsideBraces() {
         ParsedCqlAssert.of("UPDATE t SET m = {loc: (:lat, :lon)} WHERE id = :id", "UPDATE t SET m = {loc: (?, ?)} WHERE id = ?", "lat", "lon", "id");
-        ParsedCqlAssert.of("UPDATE t SET m = {:x} WHERE id = :id", "UPDATE t SET m = {:x} WHERE id = ?", "id");
+        // A marker that starts a literal entry is a set element / map key marker, bound like any other.
+        ParsedCqlAssert.of("UPDATE t SET m = {:x} WHERE id = :id", "UPDATE t SET m = {?} WHERE id = ?", "x", "id");
         // A ":n}" token that closes an unspaced literal stays literal syntax, not a bind marker.
         ParsedCqlAssert.of("UPDATE t SET m = {b: 3, :2} WHERE id = :id", "UPDATE t SET m = {b: 3, :2} WHERE id = ?", "id");
     }
@@ -660,18 +666,20 @@ class CqlBuilderCoverageNov2026Test {
         assertEquals("\uD83D\uDE00", restored.getAttributes("find").get("note"));
     }
 
-    /** A null attribute value passes the XML character check and serializes as an empty attribute value. */
+    /**
+     * A null attribute value is rejected by {@code add(...)} with an {@link IllegalArgumentException}, leaving the mapper
+     * unchanged. This replaces the earlier behaviour, where the value was stored, written as an empty attribute value and
+     * reloaded as {@code ""}, so the reloaded mapper differed from the saved one.
+     */
     @Test
-    void nullAttributeValueRoundTripsAsEmptyString() {
+    void nullAttributeValueIsRejected() {
         final CqlMapper mapper = new CqlMapper();
         final Map<String, String> attrs = new HashMap<>();
         attrs.put("note", null);
-        mapper.add("find", "SELECT * FROM items", attrs);
-        final ByteArrayOutputStream output = new ByteArrayOutputStream();
-        mapper.saveTo(output);
 
-        final CqlMapper restored = CqlMapper.loadFrom(new ByteArrayInputStream(output.toByteArray()));
-        assertEquals("", restored.getAttributes("find").get("note"));
+        final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> mapper.add("find", "SELECT * FROM items", attrs));
+        assertTrue(e.getMessage().contains("'note'"), e.getMessage());
+        assertFalse(mapper.containsId("find"));
     }
 
     /** A wrong root element is reported as RuntimeException; loadFrom also logs per the configured logger level. */

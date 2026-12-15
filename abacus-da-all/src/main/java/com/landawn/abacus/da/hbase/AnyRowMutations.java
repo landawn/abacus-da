@@ -42,11 +42,11 @@ import com.landawn.abacus.util.N;
  * HBase only because every mutation in this batch shares that row key — HBase rejects any
  * mutation whose row key differs from the one this {@code AnyRowMutations} was created with.</p>
  *
- * <p>Unlike the other {@code Any*} types in this package, {@code AnyRowMutations} is a thin
- * adapter and does not extend {@link AnyOperation} / {@link AnyMutation}. It implements
- * {@link Row} for row-key access and ordering interop; to submit through
- * {@code Table#mutateRow(RowMutations)}-style APIs, pass the wrapped {@link RowMutations}
- * obtained from {@link #val()}.</p>
+ * <p>Unlike {@link AnyPut}, {@link AnyDelete}, {@link AnyAppend}, and {@link AnyIncrement},
+ * {@code AnyRowMutations} is a thin adapter that wraps {@link RowMutations} directly rather than a
+ * single {@link Mutation}. It implements {@link Row} for row-key access and ordering interop; to
+ * submit through {@code Table.mutateRow(RowMutations)}-style APIs, pass the wrapped
+ * {@link RowMutations} obtained from {@link #val()}.</p>
  *
  * <p>Any {@link Mutation} subtype accepted by {@link RowMutations} may be added here, but which
  * subtypes the client can encode depends on how the batch is submitted:</p>

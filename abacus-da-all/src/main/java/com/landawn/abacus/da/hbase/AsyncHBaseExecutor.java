@@ -126,7 +126,10 @@ import com.landawn.abacus.util.stream.Stream;
  * <li><strong>Thread Pool Sizing</strong>: The default pool runs at most {@code max(64, CPU_CORES * 8)} operations at once; further submissions queue</li>
  * <li><strong>Connection Sharing</strong>: Shares the underlying HBase {@code Connection} with the wrapped {@link HBaseExecutor}</li>
  * <li><strong>Resource Management</strong>: Scan streams open and own an HBase {@code ResultScanner} when consumed; close them after use</li>
- * <li><strong>Error Handling</strong>: Exceptions thrown by the underlying call are propagated through the returned {@code ContinuableFuture}</li>
+ * <li><strong>Error Handling</strong>: Exceptions thrown by the underlying call are propagated through the returned {@code ContinuableFuture};
+ *     a {@code null} mandatory argument (table name, operation, target type...) is rejected synchronously, before submission, with an
+ *     {@link IllegalArgumentException} thrown by the method itself, as are a shut-down or refusing executor
+ *     ({@link IllegalStateException}, {@link RejectedExecutionException})</li>
  * </ul>
  *
  * <p><strong>Lazy scan exception:</strong> scan methods submit creation of a lazy
@@ -223,12 +226,17 @@ public final class AsyncHBaseExecutor {
      * @param get the Get operation specifying the row (and optionally column filters) to check for existence
      * @return a {@link ContinuableFuture} that completes with {@code true} if the Get matches one or
      *         more cells, {@code false} otherwise. Wraps {@link HBaseExecutor#exists(String, Get)}.
+     * @throws IllegalArgumentException if {@code tableName} or {@code get} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#exists(String, Get)
      * @see Get
      */
-    public ContinuableFuture<Boolean> exists(final String tableName, final Get get) throws IllegalStateException, RejectedExecutionException {
+    public ContinuableFuture<Boolean> exists(final String tableName, final Get get)
+            throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
+        N.checkArgNotNull(get, cs.get);
+
         return asyncExecutor.execute(() -> hbaseExecutor.exists(tableName, get));
     }
 
@@ -263,12 +271,17 @@ public final class AsyncHBaseExecutor {
      * @return a ContinuableFuture whose value is a {@code List<Boolean>} in the same order as
      *         {@code gets}; the i-th entry is {@code true} if the i-th Get would match one or
      *         more cells, {@code false} otherwise. Wraps {@link HBaseExecutor#exists(String, List)}.
+     * @throws IllegalArgumentException if {@code tableName} or {@code gets} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#exists(String, List)
      * @see Get
      */
-    public ContinuableFuture<List<Boolean>> exists(final String tableName, final List<Get> gets) throws IllegalStateException, RejectedExecutionException {
+    public ContinuableFuture<List<Boolean>> exists(final String tableName, final List<Get> gets)
+            throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
+        N.checkArgNotNull(gets, cs.gets);
+
         return asyncExecutor.execute(() -> hbaseExecutor.exists(tableName, gets));
     }
 
@@ -300,7 +313,7 @@ public final class AsyncHBaseExecutor {
      * @param anyGet the AnyGet operation builder specifying the row to check
      * @return a {@link ContinuableFuture} that completes with {@code true} if the row exists,
      *         {@code false} otherwise. Wraps {@link HBaseExecutor#exists(String, AnyGet)}.
-     * @throws IllegalArgumentException if {@code anyGet} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName} or {@code anyGet} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#exists(String, AnyGet)
@@ -308,6 +321,7 @@ public final class AsyncHBaseExecutor {
      */
     public ContinuableFuture<Boolean> exists(final String tableName, final AnyGet anyGet)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(anyGet, cs.anyGet);
 
         return asyncExecutor.execute(() -> hbaseExecutor.exists(tableName, anyGet));
@@ -345,7 +359,7 @@ public final class AsyncHBaseExecutor {
      *         order of {@code anyGets}; each entry is {@code true} if the corresponding AnyGet
      *         matches one or more cells, {@code false} otherwise. Wraps
      *         {@link HBaseExecutor#exists(String, Collection)}.
-     * @throws IllegalArgumentException if {@code anyGets} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName} or {@code anyGets} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#exists(String, Collection)
@@ -353,6 +367,7 @@ public final class AsyncHBaseExecutor {
      */
     public ContinuableFuture<List<Boolean>> exists(final String tableName, final Collection<AnyGet> anyGets)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(anyGets, cs.anyGets);
 
         return asyncExecutor.execute(() -> hbaseExecutor.exists(tableName, anyGets));
@@ -389,13 +404,18 @@ public final class AsyncHBaseExecutor {
      * @param get the Get operation specifying the row and columns to retrieve
      * @return a {@link ContinuableFuture} containing the Result object with the retrieved data
      *         (possibly empty). Wraps {@link HBaseExecutor#get(String, Get)}.
+     * @throws IllegalArgumentException if {@code tableName} or {@code get} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#get(String, Get)
      * @see Get
      * @see Result
      */
-    public ContinuableFuture<Result> get(final String tableName, final Get get) throws IllegalStateException, RejectedExecutionException {
+    public ContinuableFuture<Result> get(final String tableName, final Get get)
+            throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
+        N.checkArgNotNull(get, cs.get);
+
         return asyncExecutor.execute(() -> hbaseExecutor.get(tableName, get));
     }
 
@@ -430,13 +450,18 @@ public final class AsyncHBaseExecutor {
      * @return a ContinuableFuture whose value is a {@code List<Result>} in the same order as
      *         {@code gets}; rows that do not exist are represented by {@linkplain Result#isEmpty() empty}
      *         Result entries. Wraps {@link HBaseExecutor#get(String, List)}.
+     * @throws IllegalArgumentException if {@code tableName} or {@code gets} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#get(String, List)
      * @see Get
      * @see Result
      */
-    public ContinuableFuture<List<Result>> get(final String tableName, final List<Get> gets) throws IllegalStateException, RejectedExecutionException {
+    public ContinuableFuture<List<Result>> get(final String tableName, final List<Get> gets)
+            throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
+        N.checkArgNotNull(gets, cs.gets);
+
         return asyncExecutor.execute(() -> hbaseExecutor.get(tableName, gets));
     }
 
@@ -467,7 +492,7 @@ public final class AsyncHBaseExecutor {
      * @param anyGet the AnyGet operation builder specifying the row and columns
      * @return a {@link ContinuableFuture} containing the Result object with the retrieved data
      *         (possibly empty). Wraps {@link HBaseExecutor#get(String, AnyGet)}.
-     * @throws IllegalArgumentException if {@code anyGet} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName} or {@code anyGet} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#get(String, AnyGet)
@@ -475,6 +500,7 @@ public final class AsyncHBaseExecutor {
      */
     public ContinuableFuture<Result> get(final String tableName, final AnyGet anyGet)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(anyGet, cs.anyGet);
 
         return asyncExecutor.execute(() -> hbaseExecutor.get(tableName, anyGet));
@@ -508,7 +534,7 @@ public final class AsyncHBaseExecutor {
      * @param anyGets the collection of AnyGet builders specifying the rows to retrieve
      * @return a {@link ContinuableFuture} containing a list of Result objects in the iteration
      *         order of {@code anyGets}. Wraps {@link HBaseExecutor#get(String, Collection)}.
-     * @throws IllegalArgumentException if {@code anyGets} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName} or {@code anyGets} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#get(String, Collection)
@@ -516,6 +542,7 @@ public final class AsyncHBaseExecutor {
      */
     public ContinuableFuture<List<Result>> get(final String tableName, final Collection<AnyGet> anyGets)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(anyGets, cs.anyGets);
 
         return asyncExecutor.execute(() -> hbaseExecutor.get(tableName, anyGets));
@@ -552,7 +579,7 @@ public final class AsyncHBaseExecutor {
      * @param targetType the class to convert the result to
      * @return a {@link ContinuableFuture} containing the converted object. Wraps
      *         {@link HBaseExecutor#get(String, Get, Class)}.
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName}, {@code get} or {@code targetType} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#get(String, Get, Class)
@@ -560,6 +587,8 @@ public final class AsyncHBaseExecutor {
      */
     public <T> ContinuableFuture<T> get(final String tableName, final Get get, final Class<T> targetType)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
+        N.checkArgNotNull(get, cs.get);
         N.checkArgNotNull(targetType, cs.targetType);
 
         return asyncExecutor.execute(() -> hbaseExecutor.get(tableName, get, targetType));
@@ -596,7 +625,7 @@ public final class AsyncHBaseExecutor {
      * @param targetType the class to convert each non-empty result to
      * @return a ContinuableFuture whose value is a {@code List<T>} of converted objects,
      *         with empty/missing rows skipped. Wraps {@link HBaseExecutor#get(String, List, Class)}.
-     * @throws IllegalArgumentException if {@code targetType} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName}, {@code gets} or {@code targetType} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#get(String, List, Class)
@@ -604,6 +633,8 @@ public final class AsyncHBaseExecutor {
      */
     public <T> ContinuableFuture<List<T>> get(final String tableName, final List<Get> gets, final Class<T> targetType)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
+        N.checkArgNotNull(gets, cs.gets);
         N.checkArgNotNull(targetType, cs.targetType);
 
         return asyncExecutor.execute(() -> hbaseExecutor.get(tableName, gets, targetType));
@@ -638,7 +669,7 @@ public final class AsyncHBaseExecutor {
      * @param targetType the class to convert the result to
      * @return a {@link ContinuableFuture} containing the converted object. Wraps
      *         {@link HBaseExecutor#get(String, AnyGet, Class)}.
-     * @throws IllegalArgumentException if {@code anyGet} or {@code targetType} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName}, {@code anyGet} or {@code targetType} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#get(String, AnyGet, Class)
@@ -646,6 +677,7 @@ public final class AsyncHBaseExecutor {
      */
     public <T> ContinuableFuture<T> get(final String tableName, final AnyGet anyGet, final Class<T> targetType)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(anyGet, cs.anyGet);
         N.checkArgNotNull(targetType, cs.targetType);
 
@@ -683,7 +715,7 @@ public final class AsyncHBaseExecutor {
      * @param targetType the class to convert each non-empty result to
      * @return a ContinuableFuture whose value is a {@code List<T>} of converted objects,
      *         with empty/missing rows skipped. Wraps {@link HBaseExecutor#get(String, Collection, Class)}.
-     * @throws IllegalArgumentException if {@code anyGets} or {@code targetType} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName}, {@code anyGets} or {@code targetType} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#get(String, Collection, Class)
@@ -691,6 +723,7 @@ public final class AsyncHBaseExecutor {
      */
     public <T> ContinuableFuture<List<T>> get(final String tableName, final Collection<AnyGet> anyGets, final Class<T> targetType)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(anyGets, cs.anyGets);
         N.checkArgNotNull(targetType, cs.targetType);
 
@@ -706,7 +739,11 @@ public final class AsyncHBaseExecutor {
      *
      * <p><b>Important:</b> the returned Stream opens and owns an HBase scanner when consumed and must be closed
      * (e.g., via try-with-resources or by exhausting it with a terminal operation that closes it)
-     * to release server-side resources.</p>
+     * to release server-side resources. Because opening the table and scanner is deferred until the stream
+     * is consumed, a malformed {@code tableName} throws {@link IllegalArgumentException} on first stream
+     * consumption, {@code getTable}/{@code getScanner} {@link java.io.IOException}s throw
+     * {@link com.landawn.abacus.exception.UncheckedIOException}, and row-fetch {@link java.io.IOException}s
+     * inside {@code ResultScanner.iterator()} throw {@link java.io.UncheckedIOException}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -753,7 +790,11 @@ public final class AsyncHBaseExecutor {
      * is more efficient than scanning the entire family when only specific columns are needed.</p>
      *
      * <p><b>Important:</b> the returned Stream opens and owns an HBase scanner when consumed and must be closed
-     * after use to release server-side resources.</p>
+     * after use to release server-side resources. Because opening the table and scanner is deferred until the
+     * stream is consumed, a malformed {@code tableName} throws {@link IllegalArgumentException} on first stream
+     * consumption, {@code getTable}/{@code getScanner} {@link java.io.IOException}s throw
+     * {@link com.landawn.abacus.exception.UncheckedIOException}, and row-fetch {@link java.io.IOException}s
+     * inside {@code ResultScanner.iterator()} throw {@link java.io.UncheckedIOException}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -820,10 +861,12 @@ public final class AsyncHBaseExecutor {
      *      .thenRunAsync(stream -> { try (stream) { stream.forEach(System.out::println); } }); // returns ContinuableFuture<Void>
      *
      * // Negative: the scan stream is lazy, so get() returns a stream successfully even for a bad
-     * // table; the table is first contacted when the stream fetches its first row, and HBase's scanner
-     * // iterator wraps that failure (e.g. a TableNotFoundException) in a java.io.UncheckedIOException.
+     * // table; on consumption, malformed tableName throws IllegalArgumentException, getTable/getScanner
+     * // IOExceptions throw com.landawn.abacus.exception.UncheckedIOException, and row-fetch IOExceptions
+     * // inside ResultScanner.iterator() throw java.io.UncheckedIOException (TableNotFoundException may
+     * // surface at getScanner or first row fetch depending on client region-location lookup).
      * try (Stream<Result> s = async.scan("badTable", family).get()) {
-     *     s.count(); // throws java.io.UncheckedIOException (not com.landawn.abacus.exception.UncheckedIOException)
+     *     s.count(); // throws UncheckedIOException when opening the scanner or fetching rows
      * }              // the get() above only throws InterruptedException, ExecutionException
      * }</pre>
      *
@@ -872,10 +915,12 @@ public final class AsyncHBaseExecutor {
      * }                           // throws InterruptedException, ExecutionException
      *
      * // Negative: the scan stream is lazy, so get() returns a stream successfully even for a bad
-     * // table; the table is first contacted when the stream fetches its first row, and HBase's scanner
-     * // iterator wraps that failure (e.g. a TableNotFoundException) in a java.io.UncheckedIOException.
+     * // table; on consumption, malformed tableName throws IllegalArgumentException, getTable/getScanner
+     * // IOExceptions throw com.landawn.abacus.exception.UncheckedIOException, and row-fetch IOExceptions
+     * // inside ResultScanner.iterator() throw java.io.UncheckedIOException (TableNotFoundException may
+     * // surface at getScanner or first row fetch depending on client region-location lookup).
      * try (Stream<Result> s = async.scan("badTable", family, qualifier).get()) {
-     *     s.count(); // throws java.io.UncheckedIOException (not com.landawn.abacus.exception.UncheckedIOException)
+     *     s.count(); // throws UncheckedIOException when opening the scanner or fetching rows
      * }              // the get() above only throws InterruptedException, ExecutionException
      * }</pre>
      *
@@ -922,10 +967,12 @@ public final class AsyncHBaseExecutor {
      * }                                      // throws InterruptedException, ExecutionException
      *
      * // Negative: the scan stream is lazy, so get() returns a stream successfully even for a bad
-     * // table; the table is first contacted when the stream fetches its first row, and HBase's scanner
-     * // iterator wraps that failure (e.g. a TableNotFoundException) in a java.io.UncheckedIOException.
+     * // table; on consumption, malformed tableName throws IllegalArgumentException, getTable/getScanner
+     * // IOExceptions throw com.landawn.abacus.exception.UncheckedIOException, and row-fetch IOExceptions
+     * // inside ResultScanner.iterator() throw java.io.UncheckedIOException (TableNotFoundException may
+     * // surface at getScanner or first row fetch depending on client region-location lookup).
      * try (Stream<Result> s = async.scan("badTable", AnyScan.create()).get()) {
-     *     s.count(); // throws java.io.UncheckedIOException (not com.landawn.abacus.exception.UncheckedIOException)
+     *     s.count(); // throws UncheckedIOException when opening the scanner or fetching rows
      * }              // the get() above only throws InterruptedException, ExecutionException
      * }</pre>
      *
@@ -973,10 +1020,12 @@ public final class AsyncHBaseExecutor {
      *      .thenRunAsync(stream -> { try (stream) { stream.forEach(System.out::println); } }); // returns ContinuableFuture<Void>
      *
      * // Negative: the scan stream is lazy, so get() returns a stream successfully even for a bad
-     * // table; the table is first contacted when the stream fetches its first row, and HBase's scanner
-     * // iterator wraps that failure (e.g. a TableNotFoundException) in a java.io.UncheckedIOException.
+     * // table; on consumption, malformed tableName throws IllegalArgumentException, getTable/getScanner
+     * // IOExceptions throw com.landawn.abacus.exception.UncheckedIOException, and row-fetch IOExceptions
+     * // inside ResultScanner.iterator() throw java.io.UncheckedIOException (TableNotFoundException may
+     * // surface at getScanner or first row fetch depending on client region-location lookup).
      * try (Stream<Result> s = async.scan("badTable", new Scan()).get()) {
-     *     s.count(); // throws java.io.UncheckedIOException (not com.landawn.abacus.exception.UncheckedIOException)
+     *     s.count(); // throws UncheckedIOException when opening the scanner or fetching rows
      * }              // the get() above only throws InterruptedException, ExecutionException
      * }</pre>
      *
@@ -1006,7 +1055,11 @@ public final class AsyncHBaseExecutor {
      * {@link Result} to {@code T} using {@link HBaseExecutor}'s entity-mapping facilities.</p>
      *
      * <p><b>Important:</b> the returned Stream opens and owns an HBase scanner when consumed and must be closed
-     * after use.</p>
+     * after use. Because opening the table and scanner is deferred until the stream is consumed, a malformed
+     * {@code tableName} throws {@link IllegalArgumentException} on first stream consumption,
+     * {@code getTable}/{@code getScanner} {@link java.io.IOException}s throw
+     * {@link com.landawn.abacus.exception.UncheckedIOException}, and row-fetch {@link java.io.IOException}s
+     * inside {@code ResultScanner.iterator()} throw {@link java.io.UncheckedIOException}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1073,10 +1126,12 @@ public final class AsyncHBaseExecutor {
      * }                           // throws InterruptedException, ExecutionException
      *
      * // Negative: the scan stream is lazy, so get() returns a stream successfully even for a bad
-     * // table; the table is first contacted when the stream fetches its first row, and HBase's scanner
-     * // iterator wraps that failure (e.g. a TableNotFoundException) in a java.io.UncheckedIOException.
+     * // table; on consumption, malformed tableName throws IllegalArgumentException, getTable/getScanner
+     * // IOExceptions throw com.landawn.abacus.exception.UncheckedIOException, and row-fetch IOExceptions
+     * // inside ResultScanner.iterator() throw java.io.UncheckedIOException (TableNotFoundException may
+     * // surface at getScanner or first row fetch depending on client region-location lookup).
      * try (Stream<String> s = async.scan("badTable", "info", "name", String.class).get()) {
-     *     s.count(); // throws java.io.UncheckedIOException (not com.landawn.abacus.exception.UncheckedIOException)
+     *     s.count(); // throws UncheckedIOException when opening the scanner or fetching rows
      * }              // the get() above only throws InterruptedException, ExecutionException
      * }</pre>
      *
@@ -1127,10 +1182,12 @@ public final class AsyncHBaseExecutor {
      * }                           // throws InterruptedException, ExecutionException
      *
      * // Negative: the scan stream is lazy, so get() returns a stream successfully even for a bad
-     * // table; the table is first contacted when the stream fetches its first row, and HBase's scanner
-     * // iterator wraps that failure (e.g. a TableNotFoundException) in a java.io.UncheckedIOException.
+     * // table; on consumption, malformed tableName throws IllegalArgumentException, getTable/getScanner
+     * // IOExceptions throw com.landawn.abacus.exception.UncheckedIOException, and row-fetch IOExceptions
+     * // inside ResultScanner.iterator() throw java.io.UncheckedIOException (TableNotFoundException may
+     * // surface at getScanner or first row fetch depending on client region-location lookup).
      * try (Stream<User> s = async.scan("badTable", family, User.class).get()) {
-     *     s.count(); // throws java.io.UncheckedIOException (not com.landawn.abacus.exception.UncheckedIOException)
+     *     s.count(); // throws UncheckedIOException when opening the scanner or fetching rows
      * }              // the get() above only throws InterruptedException, ExecutionException
      * }</pre>
      *
@@ -1181,10 +1238,12 @@ public final class AsyncHBaseExecutor {
      * }                           // throws InterruptedException, ExecutionException
      *
      * // Negative: the scan stream is lazy, so get() returns a stream successfully even for a bad
-     * // table; the table is first contacted when the stream fetches its first row, and HBase's scanner
-     * // iterator wraps that failure (e.g. a TableNotFoundException) in a java.io.UncheckedIOException.
+     * // table; on consumption, malformed tableName throws IllegalArgumentException, getTable/getScanner
+     * // IOExceptions throw com.landawn.abacus.exception.UncheckedIOException, and row-fetch IOExceptions
+     * // inside ResultScanner.iterator() throw java.io.UncheckedIOException (TableNotFoundException may
+     * // surface at getScanner or first row fetch depending on client region-location lookup).
      * try (Stream<String> s = async.scan("badTable", family, qualifier, String.class).get()) {
-     *     s.count(); // throws java.io.UncheckedIOException (not com.landawn.abacus.exception.UncheckedIOException)
+     *     s.count(); // throws UncheckedIOException when opening the scanner or fetching rows
      * }              // the get() above only throws InterruptedException, ExecutionException
      * }</pre>
      *
@@ -1236,10 +1295,12 @@ public final class AsyncHBaseExecutor {
      * }                                  // throws InterruptedException, ExecutionException
      *
      * // Negative: the scan stream is lazy, so get() returns a stream successfully even for a bad
-     * // table; the table is first contacted when the stream fetches its first row, and HBase's scanner
-     * // iterator wraps that failure (e.g. a TableNotFoundException) in a java.io.UncheckedIOException.
+     * // table; on consumption, malformed tableName throws IllegalArgumentException, getTable/getScanner
+     * // IOExceptions throw com.landawn.abacus.exception.UncheckedIOException, and row-fetch IOExceptions
+     * // inside ResultScanner.iterator() throw java.io.UncheckedIOException (TableNotFoundException may
+     * // surface at getScanner or first row fetch depending on client region-location lookup).
      * try (Stream<User> s = async.scan("badTable", AnyScan.create(), User.class).get()) {
-     *     s.count(); // throws java.io.UncheckedIOException (not com.landawn.abacus.exception.UncheckedIOException)
+     *     s.count(); // throws UncheckedIOException when opening the scanner or fetching rows
      * }              // the get() above only throws InterruptedException, ExecutionException
      * }</pre>
      *
@@ -1292,10 +1353,12 @@ public final class AsyncHBaseExecutor {
      *      .thenRunAsync(stream -> { try (stream) { stream.forEach(System.out::println); } }); // returns ContinuableFuture<Void>
      *
      * // Negative: the scan stream is lazy, so get() returns a stream successfully even for a bad
-     * // table; the table is first contacted when the stream fetches its first row, and HBase's scanner
-     * // iterator wraps that failure (e.g. a TableNotFoundException) in a java.io.UncheckedIOException.
+     * // table; on consumption, malformed tableName throws IllegalArgumentException, getTable/getScanner
+     * // IOExceptions throw com.landawn.abacus.exception.UncheckedIOException, and row-fetch IOExceptions
+     * // inside ResultScanner.iterator() throw java.io.UncheckedIOException (TableNotFoundException may
+     * // surface at getScanner or first row fetch depending on client region-location lookup).
      * try (Stream<User> s = async.scan("badTable", new Scan(), User.class).get()) {
-     *     s.count(); // throws java.io.UncheckedIOException (not com.landawn.abacus.exception.UncheckedIOException)
+     *     s.count(); // throws UncheckedIOException when opening the scanner or fetching rows
      * }              // the get() above only throws InterruptedException, ExecutionException
      * }</pre>
      *
@@ -1349,12 +1412,17 @@ public final class AsyncHBaseExecutor {
      * @param put the Put operation containing the row key and cells to store
      * @return a {@link ContinuableFuture} that completes with {@code null} when the put operation
      *         finishes. Wraps {@link HBaseExecutor#put(String, Put)}.
+     * @throws IllegalArgumentException if {@code tableName} or {@code put} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#put(String, Put)
      * @see Put
      */
-    public ContinuableFuture<Void> put(final String tableName, final Put put) throws IllegalStateException, RejectedExecutionException {
+    public ContinuableFuture<Void> put(final String tableName, final Put put)
+            throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
+        N.checkArgNotNull(put, cs.put);
+
         return asyncExecutor.execute(() -> {
             hbaseExecutor.put(tableName, put);
 
@@ -1392,12 +1460,17 @@ public final class AsyncHBaseExecutor {
      * @param puts the list of Put operations to execute
      * @return a {@link ContinuableFuture} that completes with {@code null} when all put operations
      *         finish. Wraps {@link HBaseExecutor#put(String, List)}.
+     * @throws IllegalArgumentException if {@code tableName} or {@code puts} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#put(String, List)
      * @see Put
      */
-    public ContinuableFuture<Void> put(final String tableName, final List<Put> puts) throws IllegalStateException, RejectedExecutionException {
+    public ContinuableFuture<Void> put(final String tableName, final List<Put> puts)
+            throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
+        N.checkArgNotNull(puts, cs.puts);
+
         return asyncExecutor.execute(() -> {
             hbaseExecutor.put(tableName, puts);
 
@@ -1431,7 +1504,7 @@ public final class AsyncHBaseExecutor {
      * @param anyPut the AnyPut builder specifying the row and cells to store
      * @return a {@link ContinuableFuture} that completes with {@code null} when the put operation
      *         finishes. Wraps {@link HBaseExecutor#put(String, AnyPut)}.
-     * @throws IllegalArgumentException if {@code anyPut} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName} or {@code anyPut} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#put(String, AnyPut)
@@ -1439,6 +1512,7 @@ public final class AsyncHBaseExecutor {
      */
     public ContinuableFuture<Void> put(final String tableName, final AnyPut anyPut)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(anyPut, cs.anyPut);
 
         return asyncExecutor.execute(() -> {
@@ -1478,7 +1552,7 @@ public final class AsyncHBaseExecutor {
      * @param anyPuts the collection of AnyPut builders specifying the rows to store
      * @return a {@link ContinuableFuture} that completes with {@code null} when all put operations
      *         finish. Wraps {@link HBaseExecutor#put(String, Collection)}.
-     * @throws IllegalArgumentException if {@code anyPuts} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName} or {@code anyPuts} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#put(String, Collection)
@@ -1486,6 +1560,7 @@ public final class AsyncHBaseExecutor {
      */
     public ContinuableFuture<Void> put(final String tableName, final Collection<AnyPut> anyPuts)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(anyPuts, cs.anyPuts);
 
         return asyncExecutor.execute(() -> {
@@ -1525,12 +1600,17 @@ public final class AsyncHBaseExecutor {
      * @param delete the Delete operation specifying the row and cells to delete
      * @return a {@link ContinuableFuture} that completes with {@code null} when the delete
      *         operation finishes. Wraps {@link HBaseExecutor#delete(String, Delete)}.
+     * @throws IllegalArgumentException if {@code tableName} or {@code delete} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#delete(String, Delete)
      * @see Delete
      */
-    public ContinuableFuture<Void> delete(final String tableName, final Delete delete) throws IllegalStateException, RejectedExecutionException {
+    public ContinuableFuture<Void> delete(final String tableName, final Delete delete)
+            throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
+        N.checkArgNotNull(delete, cs.delete);
+
         return asyncExecutor.execute(() -> {
             hbaseExecutor.delete(tableName, delete);
 
@@ -1577,12 +1657,17 @@ public final class AsyncHBaseExecutor {
      *        are removed from it by the HBase client
      * @return a {@link ContinuableFuture} that completes with {@code null} when all delete
      *         operations finish. Wraps {@link HBaseExecutor#delete(String, List)}.
+     * @throws IllegalArgumentException if {@code tableName} or {@code deletes} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#delete(String, List)
      * @see Delete
      */
-    public ContinuableFuture<Void> delete(final String tableName, final List<Delete> deletes) throws IllegalStateException, RejectedExecutionException {
+    public ContinuableFuture<Void> delete(final String tableName, final List<Delete> deletes)
+            throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
+        N.checkArgNotNull(deletes, cs.deletes);
+
         return asyncExecutor.execute(() -> {
             hbaseExecutor.delete(tableName, deletes);
 
@@ -1617,7 +1702,7 @@ public final class AsyncHBaseExecutor {
      * @param anyDelete the AnyDelete builder specifying the row and cells to delete
      * @return a {@link ContinuableFuture} that completes with {@code null} when the delete
      *         operation finishes. Wraps {@link HBaseExecutor#delete(String, AnyDelete)}.
-     * @throws IllegalArgumentException if {@code anyDelete} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName} or {@code anyDelete} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#delete(String, AnyDelete)
@@ -1625,6 +1710,7 @@ public final class AsyncHBaseExecutor {
      */
     public ContinuableFuture<Void> delete(final String tableName, final AnyDelete anyDelete)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(anyDelete, cs.anyDelete);
 
         return asyncExecutor.execute(() -> {
@@ -1663,7 +1749,7 @@ public final class AsyncHBaseExecutor {
      * @param anyDeletes the collection of AnyDelete builders specifying the rows to delete
      * @return a {@link ContinuableFuture} that completes with {@code null} when all delete
      *         operations finish. Wraps {@link HBaseExecutor#delete(String, Collection)}.
-     * @throws IllegalArgumentException if {@code anyDeletes} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName} or {@code anyDeletes} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#delete(String, Collection)
@@ -1671,6 +1757,7 @@ public final class AsyncHBaseExecutor {
      */
     public ContinuableFuture<Void> delete(final String tableName, final Collection<AnyDelete> anyDeletes)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(anyDeletes, cs.anyDeletes);
 
         return asyncExecutor.execute(() -> {
@@ -1712,7 +1799,7 @@ public final class AsyncHBaseExecutor {
      * @param rm the AnyRowMutations builder containing the atomic mutations
      * @return a {@link ContinuableFuture} that completes with {@code null} when the mutations
      *         finish. Wraps {@link HBaseExecutor#mutateRow(String, AnyRowMutations)}.
-     * @throws IllegalArgumentException if {@code rm} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName} or {@code rm} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#mutateRow(String, AnyRowMutations)
@@ -1720,6 +1807,7 @@ public final class AsyncHBaseExecutor {
      */
     public ContinuableFuture<Void> mutateRow(final String tableName, final AnyRowMutations rm)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(rm, cs.rm);
 
         return asyncExecutor.execute(() -> {
@@ -1761,12 +1849,17 @@ public final class AsyncHBaseExecutor {
      * @param rm the RowMutations object containing the atomic mutations
      * @return a {@link ContinuableFuture} that completes with {@code null} when the mutations
      *         finish. Wraps {@link HBaseExecutor#mutateRow(String, RowMutations)}.
+     * @throws IllegalArgumentException if {@code tableName} or {@code rm} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#mutateRow(String, RowMutations)
      * @see RowMutations
      */
-    public ContinuableFuture<Void> mutateRow(final String tableName, final RowMutations rm) throws IllegalStateException, RejectedExecutionException {
+    public ContinuableFuture<Void> mutateRow(final String tableName, final RowMutations rm)
+            throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
+        N.checkArgNotNull(rm, cs.rm);
+
         return asyncExecutor.execute(() -> {
             hbaseExecutor.mutateRow(tableName, rm);
 
@@ -1805,7 +1898,7 @@ public final class AsyncHBaseExecutor {
      * @return a {@link ContinuableFuture} containing post-append values when return-results is
      *         enabled; it may contain {@code null} when disabled. Wraps
      *         {@link HBaseExecutor#append(String, AnyAppend)}.
-     * @throws IllegalArgumentException if {@code append} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName} or {@code append} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#append(String, AnyAppend)
@@ -1814,6 +1907,7 @@ public final class AsyncHBaseExecutor {
      */
     public ContinuableFuture<Result> append(final String tableName, final AnyAppend append)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(append, cs.append);
 
         return asyncExecutor.execute(() -> hbaseExecutor.append(tableName, append));
@@ -1849,13 +1943,18 @@ public final class AsyncHBaseExecutor {
      * @return a {@link ContinuableFuture} containing post-append values when return-results is
      *         enabled; it may contain {@code null} when disabled. Wraps
      *         {@link HBaseExecutor#append(String, Append)}.
+     * @throws IllegalArgumentException if {@code tableName} or {@code append} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#append(String, Append)
      * @see Append
      * @see Result
      */
-    public ContinuableFuture<Result> append(final String tableName, final Append append) throws IllegalStateException, RejectedExecutionException {
+    public ContinuableFuture<Result> append(final String tableName, final Append append)
+            throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
+        N.checkArgNotNull(append, cs.append);
+
         return asyncExecutor.execute(() -> hbaseExecutor.append(tableName, append));
     }
 
@@ -1892,7 +1991,7 @@ public final class AsyncHBaseExecutor {
      * @return a {@link ContinuableFuture} containing post-increment values when return-results is
      *         enabled; callers that disable return-results must not rely on its value. Wraps
      *         {@link HBaseExecutor#increment(String, AnyIncrement)}.
-     * @throws IllegalArgumentException if {@code increment} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName} or {@code increment} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#increment(String, AnyIncrement)
@@ -1901,6 +2000,7 @@ public final class AsyncHBaseExecutor {
      */
     public ContinuableFuture<Result> increment(final String tableName, final AnyIncrement increment)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(increment, cs.increment);
 
         return asyncExecutor.execute(() -> hbaseExecutor.increment(tableName, increment));
@@ -1938,13 +2038,18 @@ public final class AsyncHBaseExecutor {
      * @return a {@link ContinuableFuture} containing post-increment values when return-results is
      *         enabled; callers that disable return-results must not rely on its value. Wraps
      *         {@link HBaseExecutor#increment(String, Increment)}.
+     * @throws IllegalArgumentException if {@code tableName} or {@code increment} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#increment(String, Increment)
      * @see Increment
      * @see Result
      */
-    public ContinuableFuture<Result> increment(final String tableName, final Increment increment) throws IllegalStateException, RejectedExecutionException {
+    public ContinuableFuture<Result> increment(final String tableName, final Increment increment)
+            throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
+        N.checkArgNotNull(increment, cs.increment);
+
         return asyncExecutor.execute(() -> hbaseExecutor.increment(tableName, increment));
     }
 
@@ -1983,12 +2088,15 @@ public final class AsyncHBaseExecutor {
      * @param amount the amount to increment by (can be negative for decrement)
      * @return a {@link ContinuableFuture} containing the new value after the increment. Wraps
      *         {@link HBaseExecutor#incrementColumnValue(String, Object, String, String, long)}.
+     * @throws IllegalArgumentException if {@code tableName} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#incrementColumnValue(String, Object, String, String, long)
      */
     public ContinuableFuture<Long> incrementColumnValue(final String tableName, final Object rowKey, final String family, final String qualifier,
-            final long amount) throws IllegalStateException, RejectedExecutionException {
+            final long amount) throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
+
         return asyncExecutor.execute(() -> hbaseExecutor.incrementColumnValue(tableName, rowKey, family, qualifier, amount));
     }
 
@@ -2024,13 +2132,16 @@ public final class AsyncHBaseExecutor {
      * @param durability the durability level for this operation
      * @return a {@link ContinuableFuture} containing the new value after the increment. Wraps
      *         {@link HBaseExecutor#incrementColumnValue(String, Object, String, String, long, Durability)}.
+     * @throws IllegalArgumentException if {@code tableName} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#incrementColumnValue(String, Object, String, String, long, Durability)
      * @see Durability
      */
     public ContinuableFuture<Long> incrementColumnValue(final String tableName, final Object rowKey, final String family, final String qualifier,
-            final long amount, final Durability durability) throws IllegalStateException, RejectedExecutionException {
+            final long amount, final Durability durability) throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
+
         return asyncExecutor.execute(() -> hbaseExecutor.incrementColumnValue(tableName, rowKey, family, qualifier, amount, durability));
     }
 
@@ -2066,12 +2177,15 @@ public final class AsyncHBaseExecutor {
      * @param amount the amount to increment by (can be negative for decrement)
      * @return a {@link ContinuableFuture} containing the new value after the increment. Wraps
      *         {@link HBaseExecutor#incrementColumnValue(String, Object, byte[], byte[], long)}.
+     * @throws IllegalArgumentException if {@code tableName} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#incrementColumnValue(String, Object, byte[], byte[], long)
      */
     public ContinuableFuture<Long> incrementColumnValue(final String tableName, final Object rowKey, final byte[] family, final byte[] qualifier,
-            final long amount) throws IllegalStateException, RejectedExecutionException {
+            final long amount) throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
+
         return asyncExecutor.execute(() -> hbaseExecutor.incrementColumnValue(tableName, rowKey, family, qualifier, amount));
     }
 
@@ -2109,13 +2223,16 @@ public final class AsyncHBaseExecutor {
      * @param durability the durability level for this operation
      * @return a {@link ContinuableFuture} containing the new value after the increment. Wraps
      *         {@link HBaseExecutor#incrementColumnValue(String, Object, byte[], byte[], long, Durability)}.
+     * @throws IllegalArgumentException if {@code tableName} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#incrementColumnValue(String, Object, byte[], byte[], long, Durability)
      * @see Durability
      */
     public ContinuableFuture<Long> incrementColumnValue(final String tableName, final Object rowKey, final byte[] family, final byte[] qualifier,
-            final long amount, final Durability durability) throws IllegalStateException, RejectedExecutionException {
+            final long amount, final Durability durability) throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
+
         return asyncExecutor.execute(() -> hbaseExecutor.incrementColumnValue(tableName, rowKey, family, qualifier, amount, durability));
     }
 
@@ -2152,13 +2269,16 @@ public final class AsyncHBaseExecutor {
      * @param rowKey the row key used to locate the region server / region whose channel is returned
      * @return a {@link ContinuableFuture} containing the {@code CoprocessorRpcChannel} for the
      *         row's region. Wraps {@link HBaseExecutor#coprocessorService(String, Object)}.
+     * @throws IllegalArgumentException if {@code tableName} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#coprocessorService(String, Object)
      * @see CoprocessorRpcChannel
      */
     public ContinuableFuture<CoprocessorRpcChannel> coprocessorService(final String tableName, final Object rowKey)
-            throws IllegalStateException, RejectedExecutionException {
+            throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
+
         return asyncExecutor.execute(() -> hbaseExecutor.coprocessorService(tableName, rowKey));
     }
 
@@ -2201,7 +2321,7 @@ public final class AsyncHBaseExecutor {
      * @return a {@link ContinuableFuture} containing a map from region name bytes to the result
      *         returned by {@code callable} for that region. Wraps
      *         {@link HBaseExecutor#coprocessorService(String, Class, Object, Object, Batch.Call)}.
-     * @throws IllegalArgumentException if {@code callable} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName} or {@code callable} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#coprocessorService(String, Class, Object, Object, Batch.Call)
@@ -2209,6 +2329,7 @@ public final class AsyncHBaseExecutor {
      */
     public <T extends Service, R> ContinuableFuture<Map<byte[], R>> coprocessorService(final String tableName, final Class<T> service, final Object startRowKey,
             final Object endRowKey, final Batch.Call<T, R> callable) throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(callable, cs.callable);
 
         return asyncExecutor.execute(() -> hbaseExecutor.coprocessorService(tableName, service, startRowKey, endRowKey, callable));
@@ -2254,7 +2375,7 @@ public final class AsyncHBaseExecutor {
      * @param callback the callback that receives each region's result
      * @return a {@link ContinuableFuture} that completes with {@code null} when all calls finish.
      *         Wraps {@link HBaseExecutor#coprocessorService(String, Class, Object, Object, Batch.Call, Batch.Callback)}.
-     * @throws IllegalArgumentException if {@code callable} or {@code callback} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName}, {@code callable} or {@code callback} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#coprocessorService(String, Class, Object, Object, Batch.Call, Batch.Callback)
@@ -2264,6 +2385,7 @@ public final class AsyncHBaseExecutor {
     public <T extends Service, R> ContinuableFuture<Void> coprocessorService(final String tableName, final Class<T> service, final Object startRowKey,
             final Object endRowKey, final Batch.Call<T, R> callable, final Batch.Callback<R> callback)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(callable, cs.callable);
         N.checkArgNotNull(callback, cs.callback);
 
@@ -2311,6 +2433,7 @@ public final class AsyncHBaseExecutor {
      * @param responsePrototype the prototype instance used to parse responses
      * @return a {@link ContinuableFuture} containing a map of region names (byte arrays) to their
      *         corresponding response messages. Wraps {@link HBaseExecutor#batchCoprocessorService(String, Descriptors.MethodDescriptor, Message, Object, Object, Message)}.
+     * @throws IllegalArgumentException if {@code tableName} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#batchCoprocessorService(String, Descriptors.MethodDescriptor, Message, Object, Object, Message)
@@ -2318,7 +2441,9 @@ public final class AsyncHBaseExecutor {
      */
     public <R extends Message> ContinuableFuture<Map<byte[], R>> batchCoprocessorService(final String tableName,
             final Descriptors.MethodDescriptor methodDescriptor, final Message request, final Object startRowKey, final Object endRowKey,
-            final R responsePrototype) throws IllegalStateException, RejectedExecutionException {
+            final R responsePrototype) throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
+
         return asyncExecutor
                 .execute(() -> hbaseExecutor.batchCoprocessorService(tableName, methodDescriptor, request, startRowKey, endRowKey, responsePrototype));
     }
@@ -2365,7 +2490,7 @@ public final class AsyncHBaseExecutor {
      * @param callback the callback that receives each region's response
      * @return a {@link ContinuableFuture} that completes with {@code null} when all calls finish.
      *         Wraps {@link HBaseExecutor#batchCoprocessorService(String, Descriptors.MethodDescriptor, Message, Object, Object, Message, Batch.Callback)}.
-     * @throws IllegalArgumentException if {@code callback} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName} or {@code callback} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#batchCoprocessorService(String, Descriptors.MethodDescriptor, Message, Object, Object, Message, Batch.Callback)
@@ -2375,6 +2500,7 @@ public final class AsyncHBaseExecutor {
     public <R extends Message> ContinuableFuture<Void> batchCoprocessorService(final String tableName, final Descriptors.MethodDescriptor methodDescriptor,
             final Message request, final Object startRowKey, final Object endRowKey, final R responsePrototype, final Batch.Callback<R> callback)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(callback, cs.callback);
 
         return asyncExecutor.execute(() -> {

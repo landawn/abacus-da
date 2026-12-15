@@ -19,7 +19,6 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -27,15 +26,26 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
+import org.neo4j.ogm.annotation.EndNode;
+import org.neo4j.ogm.annotation.Relationship;
+import org.neo4j.ogm.annotation.StartNode;
 import org.neo4j.ogm.context.MappingContext;
+import org.neo4j.ogm.cypher.BooleanOperator;
 import org.neo4j.ogm.cypher.Filter;
 import org.neo4j.ogm.cypher.Filters;
 import org.neo4j.ogm.cypher.function.FilterFunction;
 import org.neo4j.ogm.cypher.query.Pagination;
 import org.neo4j.ogm.cypher.query.SortOrder;
+import org.neo4j.ogm.metadata.AnnotationInfo;
+import org.neo4j.ogm.metadata.ClassInfo;
+import org.neo4j.ogm.metadata.FieldInfo;
+import org.neo4j.ogm.metadata.MetaData;
+import org.neo4j.ogm.metadata.ObjectAnnotations;
+import org.neo4j.ogm.model.Result;
 import org.neo4j.ogm.session.Neo4jSession;
 import org.neo4j.ogm.session.Session;
 import org.neo4j.ogm.session.SessionFactory;
+import org.neo4j.ogm.transaction.AbstractTransaction;
 import org.neo4j.ogm.transaction.Transaction;
 import org.neo4j.ogm.transaction.TransactionManager;
 
@@ -44,8 +54,8 @@ import com.landawn.abacus.da.cs;
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
 import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.stream.Stream;
 import com.landawn.abacus.util.u.Optional;
+import com.landawn.abacus.util.stream.Stream;
 
 /**
  * A thin executor that wraps the <a href="https://neo4j.com/docs/ogm-manual/current/">Neo4j OGM</a>
@@ -66,15 +76,27 @@ import com.landawn.abacus.util.u.Optional;
  *       executor has pooled sessions reaches only sessions opened later, while the pooled ones keep the
  *       old configuration. Configure the factory before the executor's first operation.</li>
  *   <li><b>Release:</b> Any transaction left open on the session is rolled back, then
- *       {@link Session#clear()} is invoked and Neo4j-OGM's cache of graph IDs by primary-index value, which
+ *       {@link Session#clear()} and {@code session.withBookmark(null)} are invoked and Neo4j-OGM's cache of graph IDs
+ *       by primary-index value, which
  *       {@code clear()} keeps, is emptied before the session is offered back to the queue, so that no entity
- *       state carries over to the next operation (a session whose cache cannot be emptied is not pooled). An
+ *       or causal-bookmark state carries over to the next operation (a session on which {@code clear()} or the bookmark reset
+ *       fails, or whose cache cannot be emptied, is discarded instead of pooled). An
  *       operation therefore knows nothing of the state an entity was loaded with by an earlier operation; see
  *       {@link #save(Object)} for what a save of such an entity writes.
  *       If the queue is full the session is silently dropped
  *       (no {@code close()} call is made; the OGM {@link Session} has no {@code close} operation).
- *       A runtime failure while inspecting, rolling back, or clearing a returned session is logged
- *       and the session is discarded. The session return has try-with-resources semantics: once the
+ *       A runtime failure while inspecting, rolling back, clearing, or resetting the bookmark of a returned session is logged
+ *       and the session is discarded. A session is also discarded, without a further rollback attempt, when its
+ *       leftover transaction stays attached in a terminal state ({@code CLOSED}, {@code ROLLEDBACK} or
+ *       {@code COMMITTED}), or when a transaction that is not Neo4j-OGM's own
+ *       {@link org.neo4j.ogm.transaction.AbstractTransaction} is still attached after 4096 rollback/close unwinds (an unwind
+ *       counts toward that limit also when the session reports a different {@code AbstractTransaction} instance than in the
+ *       previous unwind). The nested levels of one Neo4j-OGM transaction, opened by calling {@code beginTransaction()}
+ *       repeatedly, are unwound completely, so that its root level is rolled back, unless there are more than
+ *       2<sup>24</sup> (16,777,216): after that many unwinds of any transaction the session is discarded the same way (this stops
+ *       a custom {@code TransactionManager} that re-extends the transaction it is closing, which would otherwise make the
+ *       session return loop forever).
+ *       The session return has try-with-resources semantics: once the
  *       database operation itself has thrown, nothing raised while returning its session &mdash; an
  *       {@link Error} included &mdash; can replace that exception; it is attached to the operation's
  *       exception as a suppressed exception instead. An {@code Error} raised by the session return
@@ -84,7 +106,8 @@ import com.landawn.abacus.util.u.Optional;
  *       session's transaction manager without committing it, so the discarded session is not kept
  *       reachable by the manager's thread-local state.
  *       Other session-level state mutated by callers of {@link #run(Consumer)}/{@link #call(Function)}
- *       — registered event listeners, bookmarks, load strategy — is <i>not</i> reset and would leak
+ *       — registered event listeners, load strategy, and for a {@link org.neo4j.ogm.session.Neo4jSession} its write
+ *       protection ({@code addWriteProtection}/{@code setWriteProtectionStrategy}) — is <i>not</i> reset and would leak
  *       into subsequent borrowers; do not mutate such configuration on a pooled session.</li>
  *   <li><b>Transactions:</b> Each operation uses Neo4j-OGM's per-call transaction handling unless
  *       callers use {@link #run(Consumer)} or {@link #call(Function)} to open a multi-statement
@@ -113,9 +136,14 @@ import com.landawn.abacus.util.u.Optional;
  * conventional.</p>
  *
  * <h2>Load Depth</h2>
- * <p>A {@code depth} of {@code -1} (unlimited) is accepted by the {@code load}/{@code loadAll} overloads for
- * node-entity classes only: for a relationship-entity class Neo4j-OGM rejects any negative {@code depth} with an
- * {@link IllegalArgumentException} before querying the database.</p>
+ * <p>For a node-entity class the {@code load}/{@code loadAll} overloads accept any {@code depth}: {@code 0} loads the
+ * node only, a positive value that many hops, and any negative value (e.g. {@code -1}) is unlimited. A relationship-entity
+ * class is always loaded together with its start and end nodes and needs a positive {@code depth}: Neo4j-OGM rejects a
+ * negative {@code depth} with an {@link IllegalArgumentException} and a {@code depth} of {@code 0} with an
+ * {@link org.neo4j.ogm.exception.core.InvalidDepthException}, both before querying the database (the
+ * {@code loadAll(Collection, ...)} overloads return a {@code null} or empty {@code objects} collection as it is, before either
+ * check).
+ * {@link #save(Object, int)} accepts any {@code depth} for both kinds of class.</p>
  *
  * <h2>Filter Arguments</h2>
  * <p>Neo4j-OGM resolves the {@link Filter}s it is given in place, against the class it loads or counts: it records
@@ -128,7 +156,44 @@ import com.landawn.abacus.util.u.Optional;
  * The caller's {@code Filter} and {@code Filters} objects are therefore neither resolved nor re-indexed: a filter can
  * be reused for another class, and a {@code Filters} object still sends each of its filters under a parameter of its
  * own after one of them was passed to a single-{@code Filter} overload. Each copy is resolved exactly as its original
- * would be.</p>
+ * would be, except for its operator: the {@link org.neo4j.ogm.cypher.BooleanOperator} of a standalone copy (a single
+ * {@code Filter}) or of the leading copy (the first filter of a {@code Filters} object or iterable) is reset to
+ * {@code NONE}, since nothing precedes it. A filter still carrying {@code OR} from an earlier {@code .or(...)} chain is
+ * therefore accepted with {@code AND} semantics when it is used on its own or as the leading filter. Without the reset,
+ * Neo4j-OGM would ignore the operator of a leading filter on a property of the class itself (no nested property name and
+ * no nested path), of a leading filter with a nested path, and of a leading nested filter on a node entity whose filters
+ * are all nested to the same entity, but it would reject a leftover {@code OR} with an
+ * {@link UnsupportedOperationException} when nested filters (a nested property name or a nested path) are combined with
+ * other filters (one with neither, or one nested to another entity), and for a relationship entity it would write a
+ * leftover {@code AND} or {@code OR} of a leading filter with a nested property name and no nested path verbatim, as
+ * invalid Cypher ({@code WHERE ( OR ...}); filters with a nested path are built into a separate node query, which ignores
+ * the leading operator. For a relationship-entity class, an {@code AND} is also reset to {@code NONE} on the
+ * first copy that filters on the start node and on the first copy that filters on the end node (filters with a nested
+ * property name and no nested path, grouped as Neo4j-OGM groups them: the name is matched to a relationship field of the
+ * class ignoring case, and the field's resolved direction decides the group &mdash; an {@code @EndNode} field is in the
+ * end-node group, otherwise an {@code @StartNode} field or a field whose {@code @Relationship} direction is
+ * {@code OUTGOING} is in the start-node group, and any other field is in the end-node group): Neo4j-OGM moves those filters
+ * into a start-node and an end-node group and writes each
+ * group's first operator verbatim, so an ordinary chain such as {@code [years > 1, AND owner.name = 'bob']} became the
+ * invalid {@code WHERE ( AND n.name = ... ) AND r0.years > ...}. Every condition stays conjunctive (Neo4j-OGM itself joins
+ * the end-node group to the start-node group with {@code AND}). An {@code OR} there is left as it is: Neo4j-OGM rejects it
+ * with an {@link UnsupportedOperationException} when nested filters are combined with a filter without a nested path or
+ * with filters nested to another label; otherwise it writes the {@code OR} verbatim, which for a relationship entity
+ * whose start and end nodes share a label is invalid Cypher when it lands first in a group (for example
+ * {@code [since > 1, AND to.name, OR from.name]} renders {@code WHERE ( OR n.name = ... AND m.name = ... )}). The caller's
+ * filter keeps its operator, and an argument passed as it is (see below) is sent with its operator unchanged.</p>
+ * <p><b>Known Neo4j-OGM limitation</b> (5.0.7 through 5.0.11, not corrected here): for a relationship-entity class, the
+ * direction of the relationship in the generated {@code MATCH} follows the first filter with a nested property name or
+ * nested path. When that filter has a nested property name and is in the end-node group described above (on the
+ * {@code @EndNode} field or on any other field that does not resolve to {@code OUTGOING}), Neo4j-OGM writes
+ * {@code MATCH (n)<-[r0:TYPE]-(m:End)} (the start node gets its label only when a start-node filter is also given:
+ * {@code MATCH (n:Start)<-[r0:TYPE]-(m:End)}), the reverse of the stored {@code (start)-[:TYPE]->(end)}, so
+ * {@code count} and {@code loadAll} find only relationships that run the other way (typically none). Put a start-node
+ * filter before such end-node filters, or use a Cypher query when filtering on the end node by nested property names
+ * only. A nested path that starts at the end node is matched in the right direction on its own (Neo4j-OGM binds the end
+ * node to {@code n}: {@code ... WITH n MATCH (n)<-[r0:TYPE]-(m)}), but placed before start-node filters it gives a
+ * reversed {@code MATCH} (followed by a start-node nested path) or a contradictory one (followed by a start-node nested
+ * property name, {@code n} then carries both node labels); put the start-node filters first there too.</p>
  * <p>An argument is passed to Neo4j-OGM as it is, and so still modified in place, when one of its filters cannot be
  * copied faithfully: an instance of a {@code Filter} subclass, a filter whose nested path holds an instance of a
  * {@code Filter.NestedPathSegment} subclass, or a {@code null} element (Neo4j-OGM then throws a
@@ -151,7 +216,7 @@ import com.landawn.abacus.util.u.Optional;
  * {@code null} there is:</p>
  * <ul>
  *   <li>silently accepted, with the meaning documented on that parameter, for a {@code null}
- *       {@link Filters} (no filtering, so <i>every</i> node of the type is loaded),
+ *       {@link Filters} (no filtering, so <i>every</i> entity of the type is loaded),
  *       {@link Pagination} (no paging), {@link SortOrder} of a class-based {@code loadAll} overload (no
  *       ordering), {@code objects} collection (returned as-is) or {@code possibleEntity} in
  *       {@link #getGraphId(Object)} ({@code null} is returned);</li>
@@ -216,9 +281,30 @@ public final class Neo4jExecutor {
 
     private static final Logger logger = LoggerFactory.getLogger(Neo4jExecutor.class);
 
+    /**
+     * How many rollback/close unwinds the session return attempts on a leftover transaction that stays attached, counting
+     * only unwinds of a transaction that is not Neo4j-OGM's {@link AbstractTransaction}, or of one that is a different instance
+     * than in the previous unwind; the nesting levels of one {@code AbstractTransaction} are unwound up to
+     * {@link #MAX_TX_UNWIND_PASSES}.
+     */
+    private static final int MAX_TX_UNWIND_DEPTH = 4096;
+
+    /**
+     * Absolute limit on the rollback/close unwinds (of any transaction, counted or not by {@link #MAX_TX_UNWIND_DEPTH}) the
+     * session return attempts before it discards the session without a further rollback: 2<sup>24</sup> (16,777,216). Each
+     * unwind of one Neo4j-OGM {@link AbstractTransaction} pops one nesting level (one per {@code beginTransaction()} call),
+     * so a transaction nested fewer levels deep than this is always unwound completely and rolled back. The limit exists to
+     * stop a custom {@code TransactionManager} that re-extends the transaction it is closing, which would otherwise keep the
+     * session return looping forever; such a session is discarded after a few seconds of unwinding.
+     */
+    private static final int MAX_TX_UNWIND_PASSES = 1 << 24;
+
     private final LinkedBlockingQueue<Session> sessionPool = new LinkedBlockingQueue<>(8192);
 
     private final SessionFactory sessionFactory;
+
+    /** {@link #MAX_TX_UNWIND_PASSES}, or a lower limit set by a test through the package-private constructor. */
+    private final int maxTxUnwindPasses;
 
     /**
      * Constructs a {@code Neo4jExecutor} that borrows sessions from the supplied
@@ -250,10 +336,23 @@ public final class Neo4jExecutor {
      * @throws IllegalArgumentException if {@code sessionFactory} is {@code null}
      */
     public Neo4jExecutor(final SessionFactory sessionFactory) throws IllegalArgumentException {
+        this(sessionFactory, MAX_TX_UNWIND_PASSES);
+    }
+
+    /**
+     * Test hook: like {@link #Neo4jExecutor(SessionFactory)}, with a lower absolute unwind limit than
+     * {@link #MAX_TX_UNWIND_PASSES}, so that a test can reach it quickly.
+     *
+     * @param sessionFactory the Neo4j {@link SessionFactory} used to open new sessions on demand
+     * @param maxTxUnwindPasses the absolute limit on rollback/close unwinds of a leftover transaction (see {@link #MAX_TX_UNWIND_PASSES})
+     * @throws IllegalArgumentException if {@code sessionFactory} is {@code null}
+     */
+    Neo4jExecutor(final SessionFactory sessionFactory, final int maxTxUnwindPasses) throws IllegalArgumentException {
         if (sessionFactory == null) {
             throw new IllegalArgumentException("sessionFactory cannot be null");
         }
         this.sessionFactory = sessionFactory;
+        this.maxTxUnwindPasses = maxTxUnwindPasses;
     }
 
     /**
@@ -306,18 +405,22 @@ public final class Neo4jExecutor {
      * Session session = executor.openSession();
      * try {
      *     Person person = session.load(Person.class, 123L);
-     *     person.setName("Updated Name");
-     *     session.save(person);
+     *     if (person != null) {
+     *         person.setName("Updated Name");
+     *         session.save(person);
+     *     }
      * } finally {
      *     // Release the session's mapping context (no close() to call)
      *     session.clear();
      * }
      *
      * // Prefer using run() or call() for automatic session management
-     * executor.run(session -> {
-     *     Person person = session.load(Person.class, 123L);
-     *     person.setName("Updated Name");
-     *     session.save(person);
+     * executor.run(s -> {
+     *     Person person = s.load(Person.class, 123L);
+     *     if (person != null) {
+     *         person.setName("Updated Name");
+     *         s.save(person);
+     *     }
      * });
      * }</pre>
      *
@@ -351,8 +454,10 @@ public final class Neo4jExecutor {
      * // Execute operations without return value
      * executor.run(session -> {
      *     Person person = session.load(Person.class, 123L);
-     *     person.setName("John Doe");
-     *     session.save(person);
+     *     if (person != null) {
+     *         person.setName("John Doe");
+     *         session.save(person);
+     *     }
      * });
      *
      * // Multi-statement transaction
@@ -436,7 +541,7 @@ public final class Neo4jExecutor {
      * @param targetClass the OGM-mapped class to load
      * @param id the configured primary-index value, or a native graph ID for an entity class
      *           without a primary index
-     * @return the loaded entity, or {@code null} if no node with that ID exists
+     * @return the loaded entity, or {@code null} if no entity with that ID exists
      * @throws IllegalArgumentException if {@code targetClass} or {@code id} is {@code null}; also thrown by Neo4j-OGM if
      *         {@code targetClass} is not a managed entity class, or if the type of {@code id} does not match the class's
      *         primary index (or is not a {@code Long} native graph ID for a class without a primary index)
@@ -472,13 +577,17 @@ public final class Neo4jExecutor {
      * @param targetClass the OGM-mapped class to load
      * @param id the configured primary-index value, or a native graph ID for an entity class
      *           without a primary index
-     * @param depth the depth of relationships to traverse: {@code 0} for the node only, a positive
-     *              integer for that many hops, or {@code -1} for unlimited (node-entity classes only)
-     * @return the loaded entity, or {@code null} if no node with that ID exists
+     * @param depth the depth of relationships to traverse: for a node-entity class {@code 0} for the node only, a positive
+     *              integer for that many hops, or any negative value (e.g. {@code -1}) for unlimited; a relationship-entity class,
+     *              which is always loaded with its start and end nodes, needs a positive value (see "Load Depth" in the class
+     *              documentation)
+     * @return the loaded entity, or {@code null} if no entity with that ID exists
      * @throws IllegalArgumentException if {@code targetClass} or {@code id} is {@code null}; also thrown by Neo4j-OGM if
      *         {@code targetClass} is not a managed entity class, if the type of {@code id} does not match the class's
      *         primary index (or is not a {@code Long} native graph ID for a class without a primary index), or if
      *         {@code depth} is negative for a relationship-entity class
+     * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} for a
+     *         relationship-entity class
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
      * @see #load(Class, Serializable)
@@ -494,9 +603,9 @@ public final class Neo4jExecutor {
     /**
      * Loads multiple mapped entities from Neo4j by their identifiers.
      * <p>
-     * This method efficiently retrieves multiple nodes in a single database operation.
-     * Uses the OGM default load depth of 1, so immediate relationships are loaded along with node
-     * properties; use {@link #loadAll(Class, Collection, int)} with depth 0 to load properties only.
+     * This method efficiently retrieves multiple entities in a single database operation.
+     * Uses the OGM default load depth of 1, so immediate relationships are loaded along with entity
+     * properties; use {@link #loadAll(Class, Collection, int)} with depth 0 to load a node entity's properties only.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -514,12 +623,12 @@ public final class Neo4jExecutor {
      * Collection<Object> unmapped = executor.loadAll(Object.class, List.of(1L));          // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class
      * @param ids primary-index values, or native graph IDs for a class without a primary index, each of the ID field's
      *            Java type: an ID of another type (such as an {@code Integer} for a {@code Long} ID) never matches, so its
      *            entity is silently missing from the result ({@link #load(Class, Serializable)} rejects such an ID instead)
-     * @return collection of loaded node entities, or an empty collection if no nodes are found
+     * @return collection of loaded entities, or an empty collection if no entities are found
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
@@ -537,7 +646,7 @@ public final class Neo4jExecutor {
      * Loads multiple mapped entities from Neo4j by their identifiers with a specified relationship
      * depth.
      * <p>
-     * This method efficiently retrieves multiple nodes and their relationships in a single
+     * This method efficiently retrieves multiple entities and their relationships in a single
      * database operation. The depth parameter controls how deeply connected nodes are loaded.
      *
      * <p><b>Usage Examples:</b></p>
@@ -553,14 +662,18 @@ public final class Neo4jExecutor {
      * Collection<Person> none = executor.loadAll(Person.class, Collections.emptyList(), 1); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class
      * @param ids primary-index values, or native graph IDs for a class without a primary index, each of the ID field's
      *            Java type: an ID of another type (such as an {@code Integer} for a {@code Long} ID) never matches, so its
      *            entity is silently missing from the result ({@link #load(Class, Serializable)} rejects such an ID instead)
-     * @param depth the depth of relationships to load (0 = node only, -1 = infinite for node-entity classes only)
-     * @return collection of loaded node entities with relationships, may be empty if no nodes found
+     * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
+     *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
+     *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
+     * @return collection of loaded entities with relationships, may be empty if no entities are found
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}; also thrown by Neo4j-OGM if {@code depth} is negative for a
+     *         relationship-entity class
+     * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} for a
      *         relationship-entity class
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
@@ -577,8 +690,8 @@ public final class Neo4jExecutor {
     /**
      * Loads multiple mapped entities from Neo4j by their identifiers with a specified sort order.
      * <p>
-     * This method retrieves multiple nodes and applies the specified sorting to the results.
-     * The OGM default load depth of 1 applies: immediate relationships are loaded along with node properties.
+     * This method retrieves multiple entities and applies the specified sorting to the results.
+     * The OGM default load depth of 1 applies: immediate relationships are loaded along with entity properties.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -596,13 +709,13 @@ public final class Neo4jExecutor {
      * Collection<Person> none = executor.loadAll(Person.class, Collections.emptyList(), byName); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class
      * @param ids primary-index values, or native graph IDs for a class without a primary index, each of the ID field's
      *            Java type: an ID of another type (such as an {@code Integer} for a {@code Long} ID) never matches, so its
      *            entity is silently missing from the result ({@link #load(Class, Serializable)} rejects such an ID instead)
      * @param sortOrder the sort order specification for results; must not be {@code null}
-     * @return collection of loaded node entities sorted as specified, may be empty if no nodes found
+     * @return collection of loaded entities sorted as specified, may be empty if no entities are found
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
@@ -620,7 +733,7 @@ public final class Neo4jExecutor {
      * Loads multiple mapped entities from Neo4j by their identifiers with a specified sort order
      * and relationship depth.
      * <p>
-     * This method retrieves multiple nodes and their relationships, applying the specified sorting
+     * This method retrieves multiple entities and their relationships, applying the specified sorting
      * to the results. The depth parameter controls how deeply connected nodes are loaded.
      *
      * <p><b>Usage Examples:</b></p>
@@ -636,15 +749,19 @@ public final class Neo4jExecutor {
      * Collection<Person> none = executor.loadAll(Person.class, Collections.emptyList(), byName, 1); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class
      * @param ids primary-index values, or native graph IDs for a class without a primary index, each of the ID field's
      *            Java type: an ID of another type (such as an {@code Integer} for a {@code Long} ID) never matches, so its
      *            entity is silently missing from the result ({@link #load(Class, Serializable)} rejects such an ID instead)
      * @param sortOrder the sort order specification for results; must not be {@code null}
-     * @param depth the depth of relationships to load (0 = node only, -1 = infinite for node-entity classes only)
-     * @return collection of loaded node entities with relationships, sorted as specified
+     * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
+     *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
+     *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
+     * @return collection of loaded entities with relationships, sorted as specified
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}; also thrown by Neo4j-OGM if {@code depth} is negative for a
+     *         relationship-entity class
+     * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} for a
      *         relationship-entity class
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
@@ -661,7 +778,7 @@ public final class Neo4jExecutor {
     /**
      * Loads multiple mapped entities from Neo4j by their identifiers with pagination.
      * <p>
-     * This method retrieves a subset of nodes based on pagination settings, allowing
+     * This method retrieves a subset of entities based on pagination settings, allowing
      * efficient handling of large result sets. The OGM default load depth of 1 applies (immediate relationships are loaded too).
      *
      * <p><b>Usage Examples:</b></p>
@@ -678,14 +795,14 @@ public final class Neo4jExecutor {
      * Collection<Person> none = executor.loadAll(Person.class, ids, farPage);     // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class
      * @param ids primary-index values, or native graph IDs for a class without a primary index, each of the ID field's
      *            Java type: an ID of another type (such as an {@code Integer} for a {@code Long} ID) never matches, so its
      *            entity is silently missing from the result ({@link #load(Class, Serializable)} rejects such an ID instead)
      * @param pagination pagination settings (page number and size, or an explicit offset); may be
      *                   {@code null} for no pagination
-     * @return collection of loaded node entities for the specified page, may be empty
+     * @return collection of loaded entities for the specified page, may be empty
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
@@ -703,7 +820,7 @@ public final class Neo4jExecutor {
      * Loads multiple mapped entities from Neo4j by their identifiers with pagination and
      * relationship depth.
      * <p>
-     * This method retrieves a subset of nodes and their relationships based on pagination settings,
+     * This method retrieves a subset of entities and their relationships based on pagination settings,
      * allowing efficient handling of large result sets with related data.
      *
      * <p><b>Usage Examples:</b></p>
@@ -719,16 +836,20 @@ public final class Neo4jExecutor {
      * Collection<Person> none = executor.loadAll(Person.class, Collections.emptyList(), page, 1); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class
      * @param ids primary-index values, or native graph IDs for a class without a primary index, each of the ID field's
      *            Java type: an ID of another type (such as an {@code Integer} for a {@code Long} ID) never matches, so its
      *            entity is silently missing from the result ({@link #load(Class, Serializable)} rejects such an ID instead)
      * @param pagination pagination settings (page number and size, or an explicit offset); may be
      *                   {@code null} for no pagination
-     * @param depth the depth of relationships to load (0 = node only, -1 = infinite for node-entity classes only)
-     * @return collection of loaded node entities with relationships for the specified page
+     * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
+     *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
+     *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
+     * @return collection of loaded entities with relationships for the specified page
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}; also thrown by Neo4j-OGM if {@code depth} is negative for a
+     *         relationship-entity class
+     * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} for a
      *         relationship-entity class
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
@@ -746,7 +867,7 @@ public final class Neo4jExecutor {
      * Loads multiple mapped entities from Neo4j by their identifiers with sort order and
      * pagination.
      * <p>
-     * This method retrieves a subset of sorted nodes based on pagination settings.
+     * This method retrieves a subset of sorted entities based on pagination settings.
      * The combination of sorting and pagination provides efficient navigation through
      * large, ordered result sets.
      *
@@ -763,15 +884,15 @@ public final class Neo4jExecutor {
      * Collection<Person> none = executor.loadAll(Person.class, ids, byName, new Pagination(99, 2)); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class
      * @param ids primary-index values, or native graph IDs for a class without a primary index, each of the ID field's
      *            Java type: an ID of another type (such as an {@code Integer} for a {@code Long} ID) never matches, so its
      *            entity is silently missing from the result ({@link #load(Class, Serializable)} rejects such an ID instead)
      * @param sortOrder the sort order specification for results; must not be {@code null}
      * @param pagination pagination settings (page number and size, or an explicit offset); may be
      *                   {@code null} for no pagination
-     * @return collection of loaded, sorted node entities for the specified page
+     * @return collection of loaded, sorted entities for the specified page
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
@@ -809,17 +930,21 @@ public final class Neo4jExecutor {
      *     executor.loadAll(Person.class, Collections.emptyList(), byAgeDesc, page, 1); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class
      * @param ids primary-index values, or native graph IDs for a class without a primary index, each of the ID field's
      *            Java type: an ID of another type (such as an {@code Integer} for a {@code Long} ID) never matches, so its
      *            entity is silently missing from the result ({@link #load(Class, Serializable)} rejects such an ID instead)
      * @param sortOrder the sort order specification for results; must not be {@code null}
      * @param pagination pagination settings (page number and size, or an explicit offset); may be
      *                   {@code null} for no pagination
-     * @param depth the depth of relationships to load (0 = node only, -1 = infinite for node-entity classes only)
-     * @return collection of loaded, sorted node entities with relationships for the specified page
+     * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
+     *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
+     *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
+     * @return collection of loaded, sorted entities with relationships for the specified page
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}; also thrown by Neo4j-OGM if {@code depth} is negative for a
+     *         relationship-entity class
+     * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} for a
      *         relationship-entity class
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
@@ -835,7 +960,7 @@ public final class Neo4jExecutor {
     }
 
     /**
-     * Reloads a collection of existing node entities from Neo4j.
+     * Reloads a collection of existing entities from Neo4j.
      * <p>
      * This method extracts the identifiers from the provided entities and returns entities loaded
      * in the borrowed session; it does not mutate the supplied instances or collection. The
@@ -855,10 +980,10 @@ public final class Neo4jExecutor {
      * Collection<Person> empty = executor.loadAll(Collections.<Person> emptyList()); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param objects collection of node entities to reload; may be {@code null} or empty, in which
+     * @param <T> the mapped entity type
+     * @param objects collection of mapped entities to reload; may be {@code null} or empty, in which
      *                case it is returned unchanged without a database round-trip
-     * @return collection of reloaded node entities with current database state
+     * @return collection of reloaded entities with current database state
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
      * @see #loadAll(Collection, int)
@@ -868,7 +993,7 @@ public final class Neo4jExecutor {
     }
 
     /**
-     * Reloads a collection of existing node entities from Neo4j with specified relationship depth.
+     * Reloads a collection of existing entities from Neo4j with specified relationship depth.
      * <p>
      * This method reloads the provided entities from the database by identifier and loads their
      * relationships up to the specified depth. As with {@link #loadAll(Collection)}, the result holds
@@ -887,13 +1012,17 @@ public final class Neo4jExecutor {
      * Collection<Person> empty = executor.loadAll(Collections.<Person> emptyList(), 1); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param objects collection of node entities to reload; may be {@code null} or empty, in which
+     * @param <T> the mapped entity type
+     * @param objects collection of mapped entities to reload; may be {@code null} or empty, in which
      *                case it is returned unchanged without a database round-trip
-     * @param depth the depth of relationships to load (0 = node only, -1 = infinite for node-entity classes only)
-     * @return collection of reloaded node entities with relationships and current database state
+     * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
+     *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
+     *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
+     * @return collection of reloaded entities with relationships and current database state
      * @throws IllegalArgumentException thrown by Neo4j-OGM if {@code depth} is negative and {@code objects} is a non-empty collection of
      *         relationship entities
+     * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} and
+     *         {@code objects} is a non-empty collection of relationship entities
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
      * @see #loadAll(Collection)
@@ -903,7 +1032,7 @@ public final class Neo4jExecutor {
     }
 
     /**
-     * Reloads a collection of existing node entities from Neo4j with specified sort order.
+     * Reloads a collection of existing entities from Neo4j with specified sort order.
      * <p>
      * This method reloads the provided entities from the database by identifier and returns the
      * newly loaded instances sorted according to the specified order; the supplied instances are
@@ -925,11 +1054,11 @@ public final class Neo4jExecutor {
      * Collection<Person> empty = executor.loadAll(Collections.<Person> emptyList(), byName); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param objects collection of node entities to reload; may be {@code null} or empty, in which
+     * @param <T> the mapped entity type
+     * @param objects collection of mapped entities to reload; may be {@code null} or empty, in which
      *                case it is returned unchanged without a database round-trip
      * @param sortOrder the sort order specification for results; must not be {@code null}
-     * @return collection of reloaded, sorted node entities with current database state
+     * @return collection of reloaded, sorted entities with current database state
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
      * @see #loadAll(Collection, SortOrder, int)
@@ -940,7 +1069,7 @@ public final class Neo4jExecutor {
     }
 
     /**
-     * Reloads a collection of existing node entities from Neo4j with sort order and relationship depth.
+     * Reloads a collection of existing entities from Neo4j with sort order and relationship depth.
      * <p>
      * This method reloads the provided entities by identifier, loads their relationships to the
      * specified depth, and returns the newly loaded instances sorted according to the specified
@@ -960,14 +1089,18 @@ public final class Neo4jExecutor {
      * Collection<Person> empty = executor.loadAll(Collections.<Person> emptyList(), byName, 1); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param objects collection of node entities to reload; may be {@code null} or empty, in which
+     * @param <T> the mapped entity type
+     * @param objects collection of mapped entities to reload; may be {@code null} or empty, in which
      *                case it is returned unchanged without a database round-trip
      * @param sortOrder the sort order specification for results; must not be {@code null}
-     * @param depth the depth of relationships to load (0 = node only, -1 = infinite for node-entity classes only)
-     * @return collection of reloaded, sorted node entities with relationships
+     * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
+     *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
+     *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
+     * @return collection of reloaded, sorted entities with relationships
      * @throws IllegalArgumentException thrown by Neo4j-OGM if {@code depth} is negative and {@code objects} is a non-empty collection of
      *         relationship entities
+     * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} and
+     *         {@code objects} is a non-empty collection of relationship entities
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
      * @see #loadAll(Collection, SortOrder)
@@ -978,7 +1111,7 @@ public final class Neo4jExecutor {
     }
 
     /**
-     * Reloads a collection of existing node entities from Neo4j with pagination.
+     * Reloads a collection of existing entities from Neo4j with pagination.
      * <p>
      * This method reloads the provided entities by identifier and returns a paginated subset of
      * the newly loaded instances; the supplied instances are not modified.
@@ -998,12 +1131,12 @@ public final class Neo4jExecutor {
      * Collection<Person> empty = executor.loadAll(Collections.<Person> emptyList(), page); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param objects collection of node entities to reload; may be {@code null} or empty, in which
+     * @param <T> the mapped entity type
+     * @param objects collection of mapped entities to reload; may be {@code null} or empty, in which
      *                case it is returned unchanged without a database round-trip
      * @param pagination pagination settings (page number and size, or an explicit offset); may be
      *                   {@code null} for no pagination
-     * @return paginated collection of reloaded node entities with current database state
+     * @return paginated collection of reloaded entities with current database state
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
      * @see #loadAll(Collection, Pagination, int)
@@ -1014,7 +1147,7 @@ public final class Neo4jExecutor {
     }
 
     /**
-     * Reloads a collection of existing node entities from Neo4j with pagination and relationship depth.
+     * Reloads a collection of existing entities from Neo4j with pagination and relationship depth.
      * <p>
      * This method reloads the provided entities by identifier together with their relationships
      * and returns a paginated subset of the newly loaded instances; the supplied instances are not
@@ -1034,15 +1167,19 @@ public final class Neo4jExecutor {
      * Collection<Person> empty = executor.loadAll(Collections.<Person> emptyList(), page, 1); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param objects collection of node entities to reload; may be {@code null} or empty, in which
+     * @param <T> the mapped entity type
+     * @param objects collection of mapped entities to reload; may be {@code null} or empty, in which
      *                case it is returned unchanged without a database round-trip
      * @param pagination pagination settings (page number and size, or an explicit offset); may be
      *                   {@code null} for no pagination
-     * @param depth the depth of relationships to load (0 = node only, -1 = infinite for node-entity classes only)
-     * @return paginated collection of reloaded node entities with relationships
+     * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
+     *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
+     *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
+     * @return paginated collection of reloaded entities with relationships
      * @throws IllegalArgumentException thrown by Neo4j-OGM if {@code depth} is negative and {@code objects} is a non-empty collection of
      *         relationship entities
+     * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} and
+     *         {@code objects} is a non-empty collection of relationship entities
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
      * @see #loadAll(Collection, Pagination)
@@ -1053,7 +1190,7 @@ public final class Neo4jExecutor {
     }
 
     /**
-     * Reloads a collection of existing node entities from Neo4j with sort order and pagination.
+     * Reloads a collection of existing entities from Neo4j with sort order and pagination.
      * <p>
      * This method reloads the provided entities by identifier, sorts the newly loaded instances
      * according to the specified order, and returns a paginated subset; the supplied instances are
@@ -1075,13 +1212,13 @@ public final class Neo4jExecutor {
      * Collection<Person> empty = executor.loadAll(Collections.<Person> emptyList(), byName, page); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param objects collection of node entities to reload; may be {@code null} or empty, in which
+     * @param <T> the mapped entity type
+     * @param objects collection of mapped entities to reload; may be {@code null} or empty, in which
      *                case it is returned unchanged without a database round-trip
      * @param sortOrder the sort order specification for results; must not be {@code null}
      * @param pagination pagination settings (page number and size, or an explicit offset); may be
      *                   {@code null} for no pagination
-     * @return paginated collection of reloaded, sorted node entities
+     * @return paginated collection of reloaded, sorted entities
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
      * @see #loadAll(Collection, SortOrder, Pagination, int)
@@ -1093,7 +1230,7 @@ public final class Neo4jExecutor {
     }
 
     /**
-     * Reloads a collection of existing node entities from Neo4j with sort order, pagination, and relationship depth.
+     * Reloads a collection of existing entities from Neo4j with sort order, pagination, and relationship depth.
      * <p>
      * This is the most comprehensive reload method for existing entities, providing full control
      * over sorting, pagination, and relationship loading. Perfect for building complex data views
@@ -1115,16 +1252,20 @@ public final class Neo4jExecutor {
      *     executor.loadAll(Collections.<Person> emptyList(), byAgeDesc, page, 1); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param objects collection of node entities to reload; may be {@code null} or empty, in which
+     * @param <T> the mapped entity type
+     * @param objects collection of mapped entities to reload; may be {@code null} or empty, in which
      *                case it is returned unchanged without a database round-trip
      * @param sortOrder the sort order specification for results; must not be {@code null}
      * @param pagination pagination settings (page number and size, or an explicit offset); may be
      *                   {@code null} for no pagination
-     * @param depth the depth of relationships to load (0 = node only, -1 = infinite for node-entity classes only)
-     * @return paginated collection of reloaded, sorted node entities with relationships
+     * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
+     *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
+     *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
+     * @return paginated collection of reloaded, sorted entities with relationships
      * @throws IllegalArgumentException thrown by Neo4j-OGM if {@code depth} is negative and {@code objects} is a non-empty collection of
      *         relationship entities
+     * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} and
+     *         {@code objects} is a non-empty collection of relationship entities
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
      * @see #loadAll(Collection, SortOrder, Pagination)
@@ -1137,11 +1278,11 @@ public final class Neo4jExecutor {
     }
 
     /**
-     * Loads all nodes of the specified type from Neo4j.
+     * Loads all entities of the specified type from Neo4j.
      * <p>
-     * This method retrieves all nodes of the given type from the database.
-     * The OGM default load depth of 1 applies: immediate relationships are loaded along with node properties.
-     * Use with caution on large datasets as it loads all matching nodes.
+     * This method retrieves all entities of the given type from the database.
+     * The OGM default load depth of 1 applies: immediate relationships are loaded along with entity properties.
+     * Use with caution on large datasets as it loads all matching entities.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1159,9 +1300,9 @@ public final class Neo4jExecutor {
      * Collection<Object> unmapped = executor.loadAll(Object.class);  // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type to load
-     * @return collection of all nodes of the specified type, may be empty
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class to load
+     * @return collection of all entities of the specified type, may be empty
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
@@ -1175,11 +1316,11 @@ public final class Neo4jExecutor {
     }
 
     /**
-     * Loads all nodes of the specified type from Neo4j with relationship depth.
+     * Loads all entities of the specified type from Neo4j with relationship depth.
      * <p>
-     * This method retrieves all nodes of the given type and their relationships
+     * This method retrieves all entities of the given type and their relationships
      * up to the specified depth. Use with caution on large datasets as it loads
-     * all matching nodes and their relationships.
+     * all matching entities and their relationships.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1191,11 +1332,15 @@ public final class Neo4jExecutor {
      * Collection<Object> unmapped = executor.loadAll(Object.class, 1); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type to load
-     * @param depth the depth of relationships to load (0 = node only, -1 = infinite for node-entity classes only)
-     * @return collection of all nodes of the specified type with relationships, may be empty
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class to load
+     * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
+     *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
+     *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
+     * @return collection of all entities of the specified type with relationships, may be empty
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}; also thrown by Neo4j-OGM if {@code depth} is negative for a
+     *         relationship-entity class
+     * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} for a
      *         relationship-entity class
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
@@ -1209,11 +1354,11 @@ public final class Neo4jExecutor {
     }
 
     /**
-     * Loads all nodes of the specified type from Neo4j with sort order.
+     * Loads all entities of the specified type from Neo4j with sort order.
      * <p>
-     * This method retrieves all nodes of the given type and sorts them according
+     * This method retrieves all entities of the given type and sorts them according
      * to the specified order. The OGM default load depth of 1 applies (immediate relationships are loaded too). Use with caution
-     * on large datasets as it loads and sorts all matching nodes.
+     * on large datasets as it loads and sorts all matching entities.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1227,10 +1372,10 @@ public final class Neo4jExecutor {
      * Collection<Object> unmapped = executor.loadAll(Object.class, byName); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type to load
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class to load
      * @param sortOrder the sort order specification for results; may be {@code null} for no ordering
-     * @return collection of all sorted nodes of the specified type, may be empty
+     * @return collection of all sorted entities of the specified type, may be empty
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
@@ -1244,11 +1389,11 @@ public final class Neo4jExecutor {
     }
 
     /**
-     * Loads all nodes of the specified type from Neo4j with sort order and relationship depth.
+     * Loads all entities of the specified type from Neo4j with sort order and relationship depth.
      * <p>
-     * This method retrieves all nodes of the given type, loads their relationships to
+     * This method retrieves all entities of the given type, loads their relationships to
      * the specified depth, and sorts the results. Use with caution on large datasets
-     * as it loads all matching nodes with their relationships.
+     * as it loads all matching entities with their relationships.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1260,12 +1405,16 @@ public final class Neo4jExecutor {
      * Collection<Object> unmapped = executor.loadAll(Object.class, byName, 1); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type to load
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class to load
      * @param sortOrder the sort order specification for results; may be {@code null} for no ordering
-     * @param depth the depth of relationships to load (0 = node only, -1 = infinite for node-entity classes only)
-     * @return collection of all sorted nodes with relationships, may be empty
+     * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
+     *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
+     *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
+     * @return collection of all sorted entities with relationships, may be empty
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}; also thrown by Neo4j-OGM if {@code depth} is negative for a
+     *         relationship-entity class
+     * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} for a
      *         relationship-entity class
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
@@ -1279,11 +1428,11 @@ public final class Neo4jExecutor {
     }
 
     /**
-     * Loads a paginated subset of nodes of the specified type from Neo4j.
+     * Loads a paginated subset of entities of the specified type from Neo4j.
      * <p>
-     * This method retrieves a specific page of nodes of the given type, allowing
+     * This method retrieves a specific page of entities of the given type, allowing
      * efficient navigation through large datasets. The OGM default load depth of 1 applies (immediate relationships are loaded too).
-     * Recommended approach for handling large node collections.
+     * Recommended approach for handling large entity collections.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1297,11 +1446,11 @@ public final class Neo4jExecutor {
      * Collection<Person> none = executor.loadAll(Person.class, new Pagination(9999, 20)); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type to load
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class to load
      * @param pagination pagination settings (page number and size, or an explicit offset); may be
      *                   {@code null} for no pagination
-     * @return paginated collection of nodes of the specified type, may be empty
+     * @return paginated collection of entities of the specified type, may be empty
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
@@ -1315,9 +1464,9 @@ public final class Neo4jExecutor {
     }
 
     /**
-     * Loads a paginated subset of nodes of the specified type from Neo4j with relationship depth.
+     * Loads a paginated subset of entities of the specified type from Neo4j with relationship depth.
      * <p>
-     * This method retrieves a specific page of nodes and their relationships, providing
+     * This method retrieves a specific page of entities and their relationships, providing
      * efficient navigation through large datasets with related data. Combines pagination
      * with relationship loading for optimal memory usage.
      *
@@ -1331,13 +1480,17 @@ public final class Neo4jExecutor {
      * Collection<Person> none = executor.loadAll(Person.class, new Pagination(9999, 20), 1); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type to load
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class to load
      * @param pagination pagination settings (page number and size, or an explicit offset); may be
      *                   {@code null} for no pagination
-     * @param depth the depth of relationships to load (0 = node only, -1 = infinite for node-entity classes only)
-     * @return paginated collection of nodes with relationships, may be empty
+     * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
+     *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
+     *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
+     * @return paginated collection of entities with relationships, may be empty
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}; also thrown by Neo4j-OGM if {@code depth} is negative for a
+     *         relationship-entity class
+     * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} for a
      *         relationship-entity class
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
@@ -1352,10 +1505,10 @@ public final class Neo4jExecutor {
     }
 
     /**
-     * Loads a paginated, sorted subset of nodes of the specified type from Neo4j.
+     * Loads a paginated, sorted subset of entities of the specified type from Neo4j.
      * <p>
-     * This method retrieves a specific page of nodes, sorted according to the specified
-     * order. Ideal for building paginated, sorted views of large node collections.
+     * This method retrieves a specific page of entities, sorted according to the specified
+     * order. Ideal for building paginated, sorted views of large entity collections.
      * The OGM default load depth of 1 applies (immediate relationships are loaded too).
      *
      * <p><b>Usage Examples:</b></p>
@@ -1370,12 +1523,12 @@ public final class Neo4jExecutor {
      * Collection<Person> none = executor.loadAll(Person.class, byName, new Pagination(9999, 20)); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type to load
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class to load
      * @param sortOrder the sort order specification for results; may be {@code null} for no ordering
      * @param pagination pagination settings (page number and size, or an explicit offset); may be
      *                   {@code null} for no pagination
-     * @return paginated collection of sorted nodes of the specified type, may be empty
+     * @return paginated collection of sorted entities of the specified type, may be empty
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
@@ -1391,7 +1544,7 @@ public final class Neo4jExecutor {
     }
 
     /**
-     * Loads a paginated, sorted subset of nodes of the specified type from Neo4j with relationship depth.
+     * Loads a paginated, sorted subset of entities of the specified type from Neo4j with relationship depth.
      * <p>
      * This is the most comprehensive loadAll method for class-based loading, providing full control
      * over sorting, pagination, and relationship loading. Perfect for building complex, navigable
@@ -1409,14 +1562,18 @@ public final class Neo4jExecutor {
      *     executor.loadAll(Person.class, byAgeDesc, new Pagination(9999, 20), 1); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type to load
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class to load
      * @param sortOrder the sort order specification for results; may be {@code null} for no ordering
      * @param pagination pagination settings (page number and size, or an explicit offset); may be
      *                   {@code null} for no pagination
-     * @param depth the depth of relationships to load (0 = node only, -1 = infinite for node-entity classes only)
-     * @return paginated collection of sorted nodes with relationships, may be empty
+     * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
+     *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
+     *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
+     * @return paginated collection of sorted entities with relationships, may be empty
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}; also thrown by Neo4j-OGM if {@code depth} is negative for a
+     *         relationship-entity class
+     * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} for a
      *         relationship-entity class
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
@@ -1432,11 +1589,11 @@ public final class Neo4jExecutor {
     }
 
     /**
-     * Loads nodes of the specified type from Neo4j that match the given filter criteria.
+     * Loads entities of the specified type from Neo4j that match the given filter criteria.
      * <p>
-     * This method retrieves nodes that satisfy the specified filter conditions.
-     * The OGM default load depth of 1 applies: immediate relationships are loaded along with node properties.
-     * This is the primary method for filtered node retrieval.
+     * This method retrieves entities that satisfy the specified filter conditions.
+     * The OGM default load depth of 1 applies: immediate relationships are loaded along with entity properties.
+     * This is the primary method for filtered entity retrieval.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1451,11 +1608,12 @@ public final class Neo4jExecutor {
      * Collection<Person> none = executor.loadAll(Person.class, impossible); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type to load
-     * @param filter the filter criteria to apply when loading nodes; must not be {@code null}. A copy of it is sent, so
-     *               it is not modified, unless it cannot be copied faithfully (see "Filter Arguments" in the class documentation)
-     * @return collection of nodes matching the filter criteria, may be empty
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class to load
+     * @param filter the filter criteria to apply; must not be {@code null}. A copy of it is sent, so
+     *               it is not modified, unless it cannot be copied faithfully (see "Filter Arguments" in the class documentation).
+     *               The copy's {@code BooleanOperator} is reset to {@code NONE}, so an {@code AND}/{@code OR} left from an earlier chain is ignored
+     * @return collection of entities matching the filter criteria, may be empty
      * @throws IllegalArgumentException if {@code targetClass} or {@code filter} is {@code null}
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
@@ -1472,9 +1630,9 @@ public final class Neo4jExecutor {
     }
 
     /**
-     * Loads nodes of the specified type from Neo4j that match the filter criteria with relationship depth.
+     * Loads entities of the specified type from Neo4j that match the filter criteria with relationship depth.
      * <p>
-     * This method retrieves nodes that satisfy the filter conditions and loads their
+     * This method retrieves entities that satisfy the filter conditions and loads their
      * relationships up to the specified depth. Combines filtering with relationship
      * loading for comprehensive data retrieval.
      *
@@ -1489,14 +1647,19 @@ public final class Neo4jExecutor {
      * Collection<Person> none = executor.loadAll(Person.class, impossible, 1); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type to load
-     * @param filter the filter criteria to apply when loading nodes; must not be {@code null}. A copy of it is sent, so
-     *               it is not modified, unless it cannot be copied faithfully (see "Filter Arguments" in the class documentation)
-     * @param depth the depth of relationships to load (0 = node only, -1 = infinite for node-entity classes only)
-     * @return collection of filtered nodes with relationships, may be empty
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class to load
+     * @param filter the filter criteria to apply; must not be {@code null}. A copy of it is sent, so
+     *               it is not modified, unless it cannot be copied faithfully (see "Filter Arguments" in the class documentation).
+     *               The copy's {@code BooleanOperator} is reset to {@code NONE}, so an {@code AND}/{@code OR} left from an earlier chain is ignored
+     * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
+     *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
+     *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
+     * @return collection of filtered entities with relationships, may be empty
      * @throws IllegalArgumentException if {@code targetClass} or {@code filter} is {@code null}; also thrown by Neo4j-OGM if {@code depth} is
      *         negative for a relationship-entity class
+     * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} for a
+     *         relationship-entity class
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
      * @see #loadAll(Class, Filter)
@@ -1512,9 +1675,9 @@ public final class Neo4jExecutor {
     }
 
     /**
-     * Loads nodes of the specified type that match the filter criteria with sort order.
+     * Loads entities of the specified type that match the filter criteria with sort order.
      * <p>
-     * This method retrieves nodes that satisfy the filter conditions and sorts them
+     * This method retrieves entities that satisfy the filter conditions and sorts them
      * according to the specified order. Combines filtering with sorting for organized
      * data retrieval. The OGM default load depth of 1 applies (immediate relationships are loaded too).
      *
@@ -1532,12 +1695,13 @@ public final class Neo4jExecutor {
      * Collection<Person> none = executor.loadAll(Person.class, impossible, byName); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type to load
-     * @param filter the filter criteria to apply when loading nodes; must not be {@code null}. A copy of it is sent, so
-     *               it is not modified, unless it cannot be copied faithfully (see "Filter Arguments" in the class documentation)
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class to load
+     * @param filter the filter criteria to apply; must not be {@code null}. A copy of it is sent, so
+     *               it is not modified, unless it cannot be copied faithfully (see "Filter Arguments" in the class documentation).
+     *               The copy's {@code BooleanOperator} is reset to {@code NONE}, so an {@code AND}/{@code OR} left from an earlier chain is ignored
      * @param sortOrder the sort order specification for results; may be {@code null} for no ordering
-     * @return collection of filtered, sorted nodes, may be empty
+     * @return collection of filtered, sorted entities, may be empty
      * @throws IllegalArgumentException if {@code targetClass} or {@code filter} is {@code null}
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
@@ -1556,9 +1720,9 @@ public final class Neo4jExecutor {
     }
 
     /**
-     * Loads nodes of the specified type that match the filter criteria with sort order and relationship depth.
+     * Loads entities of the specified type that match the filter criteria with sort order and relationship depth.
      * <p>
-     * This method retrieves nodes that satisfy the filter conditions, loads their relationships
+     * This method retrieves entities that satisfy the filter conditions, loads their relationships
      * to the specified depth, and sorts the results. Provides comprehensive filtered data
      * retrieval with complete relationship information.
      *
@@ -1574,15 +1738,20 @@ public final class Neo4jExecutor {
      * Collection<Person> none = executor.loadAll(Person.class, impossible, byName, 1); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type to load
-     * @param filter the filter criteria to apply when loading nodes; must not be {@code null}. A copy of it is sent, so
-     *               it is not modified, unless it cannot be copied faithfully (see "Filter Arguments" in the class documentation)
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class to load
+     * @param filter the filter criteria to apply; must not be {@code null}. A copy of it is sent, so
+     *               it is not modified, unless it cannot be copied faithfully (see "Filter Arguments" in the class documentation).
+     *               The copy's {@code BooleanOperator} is reset to {@code NONE}, so an {@code AND}/{@code OR} left from an earlier chain is ignored
      * @param sortOrder the sort order specification for results; may be {@code null} for no ordering
-     * @param depth the depth of relationships to load (0 = node only, -1 = infinite for node-entity classes only)
-     * @return collection of filtered, sorted nodes with relationships, may be empty
+     * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
+     *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
+     *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
+     * @return collection of filtered, sorted entities with relationships, may be empty
      * @throws IllegalArgumentException if {@code targetClass} or {@code filter} is {@code null}; also thrown by Neo4j-OGM if {@code depth} is
      *         negative for a relationship-entity class
+     * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} for a
+     *         relationship-entity class
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
      * @see #loadAll(Class, Filter, SortOrder)
@@ -1600,9 +1769,9 @@ public final class Neo4jExecutor {
     }
 
     /**
-     * Loads a paginated subset of nodes that match the filter criteria.
+     * Loads a paginated subset of entities that match the filter criteria.
      * <p>
-     * This method retrieves a specific page of nodes that satisfy the filter conditions.
+     * This method retrieves a specific page of entities that satisfy the filter conditions.
      * Combines filtering with pagination for efficient handling of large filtered datasets.
      * The OGM default load depth of 1 applies (immediate relationships are loaded too).
      *
@@ -1618,13 +1787,14 @@ public final class Neo4jExecutor {
      * Collection<Person> none = executor.loadAll(Person.class, adult, new Pagination(9999, 20)); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type to load
-     * @param filter the filter criteria to apply when loading nodes; must not be {@code null}. A copy of it is sent, so
-     *               it is not modified, unless it cannot be copied faithfully (see "Filter Arguments" in the class documentation)
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class to load
+     * @param filter the filter criteria to apply; must not be {@code null}. A copy of it is sent, so
+     *               it is not modified, unless it cannot be copied faithfully (see "Filter Arguments" in the class documentation).
+     *               The copy's {@code BooleanOperator} is reset to {@code NONE}, so an {@code AND}/{@code OR} left from an earlier chain is ignored
      * @param pagination pagination settings (page number and size, or an explicit offset); may be
      *                   {@code null} for no pagination
-     * @return paginated collection of filtered nodes, may be empty
+     * @return paginated collection of filtered entities, may be empty
      * @throws IllegalArgumentException if {@code targetClass} or {@code filter} is {@code null}
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
@@ -1643,9 +1813,9 @@ public final class Neo4jExecutor {
     }
 
     /**
-     * Loads a paginated subset of nodes that match the filter criteria with relationship depth.
+     * Loads a paginated subset of entities that match the filter criteria with relationship depth.
      * <p>
-     * This method retrieves a specific page of nodes that satisfy the filter conditions
+     * This method retrieves a specific page of entities that satisfy the filter conditions
      * and loads their relationships to the specified depth. Combines filtering, pagination,
      * and relationship loading for comprehensive data management.
      *
@@ -1660,16 +1830,21 @@ public final class Neo4jExecutor {
      * Collection<Person> none = executor.loadAll(Person.class, adult, new Pagination(9999, 20), 1); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type to load
-     * @param filter the filter criteria to apply when loading nodes; must not be {@code null}. A copy of it is sent, so
-     *               it is not modified, unless it cannot be copied faithfully (see "Filter Arguments" in the class documentation)
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class to load
+     * @param filter the filter criteria to apply; must not be {@code null}. A copy of it is sent, so
+     *               it is not modified, unless it cannot be copied faithfully (see "Filter Arguments" in the class documentation).
+     *               The copy's {@code BooleanOperator} is reset to {@code NONE}, so an {@code AND}/{@code OR} left from an earlier chain is ignored
      * @param pagination pagination settings (page number and size, or an explicit offset); may be
      *                   {@code null} for no pagination
-     * @param depth the depth of relationships to load (0 = node only, -1 = infinite for node-entity classes only)
-     * @return paginated collection of filtered nodes with relationships, may be empty
+     * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
+     *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
+     *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
+     * @return paginated collection of filtered entities with relationships, may be empty
      * @throws IllegalArgumentException if {@code targetClass} or {@code filter} is {@code null}; also thrown by Neo4j-OGM if {@code depth} is
      *         negative for a relationship-entity class
+     * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} for a
+     *         relationship-entity class
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
      * @see #loadAll(Class, Filter, Pagination)
@@ -1687,9 +1862,9 @@ public final class Neo4jExecutor {
     }
 
     /**
-     * Loads a paginated, sorted subset of nodes that match the filter criteria.
+     * Loads a paginated, sorted subset of entities that match the filter criteria.
      * <p>
-     * This method retrieves a specific page of nodes that satisfy the filter conditions
+     * This method retrieves a specific page of entities that satisfy the filter conditions
      * and sorts them according to the specified order. Combines filtering, sorting,
      * and pagination for building organized, navigable data views.
      *
@@ -1707,14 +1882,15 @@ public final class Neo4jExecutor {
      *     executor.loadAll(Person.class, adult, byName, new Pagination(9999, 20)); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type to load
-     * @param filter the filter criteria to apply when loading nodes; must not be {@code null}. A copy of it is sent, so
-     *               it is not modified, unless it cannot be copied faithfully (see "Filter Arguments" in the class documentation)
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class to load
+     * @param filter the filter criteria to apply; must not be {@code null}. A copy of it is sent, so
+     *               it is not modified, unless it cannot be copied faithfully (see "Filter Arguments" in the class documentation).
+     *               The copy's {@code BooleanOperator} is reset to {@code NONE}, so an {@code AND}/{@code OR} left from an earlier chain is ignored
      * @param sortOrder the sort order specification for results; may be {@code null} for no ordering
      * @param pagination pagination settings (page number and size, or an explicit offset); may be
      *                   {@code null} for no pagination
-     * @return paginated collection of filtered, sorted nodes, may be empty
+     * @return paginated collection of filtered, sorted entities, may be empty
      * @throws IllegalArgumentException if {@code targetClass} or {@code filter} is {@code null}
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
@@ -1734,7 +1910,7 @@ public final class Neo4jExecutor {
     }
 
     /**
-     * Loads a paginated, sorted subset of nodes that match the filter criteria with relationship depth.
+     * Loads a paginated, sorted subset of entities that match the filter criteria with relationship depth.
      * <p>
      * This is the most comprehensive filtered loadAll method, providing full control over
      * filtering, sorting, pagination, and relationship loading. Perfect for building
@@ -1753,17 +1929,22 @@ public final class Neo4jExecutor {
      *     executor.loadAll(Person.class, adult, byAgeDesc, new Pagination(9999, 20), 1); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type to load
-     * @param filter the filter criteria to apply when loading nodes; must not be {@code null}. A copy of it is sent, so
-     *               it is not modified, unless it cannot be copied faithfully (see "Filter Arguments" in the class documentation)
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class to load
+     * @param filter the filter criteria to apply; must not be {@code null}. A copy of it is sent, so
+     *               it is not modified, unless it cannot be copied faithfully (see "Filter Arguments" in the class documentation).
+     *               The copy's {@code BooleanOperator} is reset to {@code NONE}, so an {@code AND}/{@code OR} left from an earlier chain is ignored
      * @param sortOrder the sort order specification for results; may be {@code null} for no ordering
      * @param pagination pagination settings (page number and size, or an explicit offset); may be
      *                   {@code null} for no pagination
-     * @param depth the depth of relationships to load (0 = node only, -1 = infinite for node-entity classes only)
-     * @return paginated collection of filtered, sorted nodes with relationships, may be empty
+     * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
+     *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
+     *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
+     * @return paginated collection of filtered, sorted entities with relationships, may be empty
      * @throws IllegalArgumentException if {@code targetClass} or {@code filter} is {@code null}; also thrown by Neo4j-OGM if {@code depth} is
      *         negative for a relationship-entity class
+     * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} for a
+     *         relationship-entity class
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
      * @see #loadAll(Class, Filter, SortOrder, Pagination)
@@ -1782,12 +1963,12 @@ public final class Neo4jExecutor {
     }
 
     /**
-     * Loads nodes of the specified type from Neo4j that match the given multiple filter criteria.
+     * Loads entities of the specified type from Neo4j that match the given multiple filter criteria.
      * <p>
      * This method retrieves entities that satisfy the logical expression encoded by the
      * {@link Filters} object. Use {@link Filters#and(Filter)} and {@link Filters#or(Filter)} to
      * specify how each filter after the first is joined to the preceding expression.
-     * The OGM default load depth of 1 applies: immediate relationships are loaded along with node properties.
+     * The OGM default load depth of 1 applies: immediate relationships are loaded along with entity properties.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1804,16 +1985,25 @@ public final class Neo4jExecutor {
      * Collection<Person> none = executor.loadAll(Person.class, impossible); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type to load
-     * @param filters the multiple filter criteria to apply when loading nodes; may be {@code null}
-     *                or empty, in which case every node of {@code targetClass} is loaded. Copies of its filters are
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class to load
+     * @param filters the multiple filter criteria to apply; may be {@code null}
+     *                or empty, in which case every entity of {@code targetClass} is loaded. Copies of its filters are
      *                sent, so they are not modified, unless one of them cannot be copied faithfully (see "Filter Arguments" in the class
-     *                documentation)
+     *                documentation). The leading copy's {@code BooleanOperator} is reset to {@code NONE}; the others keep theirs,
+     *                except that for a relationship-entity class an {@code AND} on the first start-node and the first end-node
+     *                filter is reset to {@code NONE} as well (see "Filter Arguments", which also describes Neo4j-OGM's
+     *                reversed direction when the first nested filter is on the end node)
      * @return collection of entities matching the combined filter expression, possibly empty
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
-     *         load query
+     *         load query. Neo4j-OGM also throws, before querying, a {@code MissingOperatorException} for a filter after the first
+     *         without a {@link org.neo4j.ogm.cypher.BooleanOperator} (for a relationship-entity class only for one that is not the first
+     *         of its group: Neo4j-OGM keeps relationship-property filters, start-node filters, end-node filters, nested paths from the
+     *         start node and nested paths from the end node in separate groups, which it joins with {@code AND}), and an
+     *         {@code UnsupportedOperationException} for an {@code OR} on a filter that is not nested or on the first filter nested to an
+     *         entity when nested filters (a nested property name or a nested path) are combined with filters that are not nested or are
+     *         nested to another entity (see "Filter Arguments" in the class documentation)
      * @see #loadAll(Class, Filters, int)
      * @see #loadAll(Class, Filter)
      * @see org.neo4j.ogm.cypher.Filters
@@ -1821,13 +2011,13 @@ public final class Neo4jExecutor {
     public <T> Collection<T> loadAll(final Class<T> targetClass, final Filters filters) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        final Filters filtersCopy = FilterCopier.copiesOf(filters);
+        final Filters filtersCopy = FilterCopier.copiesOf(filters, relationshipEntityInfoOrNull(targetClass));
 
         return withSession(session -> session.loadAll(targetClass, filtersCopy));
     }
 
     /**
-     * Loads nodes of the specified type that match the multiple filter criteria with relationship depth.
+     * Loads entities of the specified type that match the multiple filter criteria with relationship depth.
      * <p>
      * This method retrieves entities that satisfy the combined filter expression and loads their
      * relationships up to the specified depth. Combines complex filtering with relationship
@@ -1846,31 +2036,44 @@ public final class Neo4jExecutor {
      * Collection<Person> none = executor.loadAll(Person.class, impossible, 1); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type to load
-     * @param filters the multiple filter criteria to apply when loading nodes; may be {@code null}
-     *                or empty, in which case every node of {@code targetClass} is loaded. Copies of its filters are
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class to load
+     * @param filters the multiple filter criteria to apply; may be {@code null}
+     *                or empty, in which case every entity of {@code targetClass} is loaded. Copies of its filters are
      *                sent, so they are not modified, unless one of them cannot be copied faithfully (see "Filter Arguments" in the class
-     *                documentation)
-     * @param depth the depth of relationships to load (0 = node only, -1 = infinite for node-entity classes only)
-     * @return collection of filtered nodes with relationships, may be empty
+     *                documentation). The leading copy's {@code BooleanOperator} is reset to {@code NONE}; the others keep theirs,
+     *                except that for a relationship-entity class an {@code AND} on the first start-node and the first end-node
+     *                filter is reset to {@code NONE} as well (see "Filter Arguments", which also describes Neo4j-OGM's
+     *                reversed direction when the first nested filter is on the end node)
+     * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
+     *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
+     *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
+     * @return collection of filtered entities with relationships, may be empty
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}; also thrown by Neo4j-OGM if {@code depth} is negative for a
      *         relationship-entity class
+     * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} for a
+     *         relationship-entity class
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
-     *         load query
+     *         load query. Neo4j-OGM also throws, before querying, a {@code MissingOperatorException} for a filter after the first
+     *         without a {@link org.neo4j.ogm.cypher.BooleanOperator} (for a relationship-entity class only for one that is not the first
+     *         of its group: Neo4j-OGM keeps relationship-property filters, start-node filters, end-node filters, nested paths from the
+     *         start node and nested paths from the end node in separate groups, which it joins with {@code AND}), and an
+     *         {@code UnsupportedOperationException} for an {@code OR} on a filter that is not nested or on the first filter nested to an
+     *         entity when nested filters (a nested property name or a nested path) are combined with filters that are not nested or are
+     *         nested to another entity (see "Filter Arguments" in the class documentation)
      * @see #loadAll(Class, Filters)
      * @see org.neo4j.ogm.cypher.Filters
      */
     public <T> Collection<T> loadAll(final Class<T> targetClass, final Filters filters, final int depth) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        final Filters filtersCopy = FilterCopier.copiesOf(filters);
+        final Filters filtersCopy = FilterCopier.copiesOf(filters, relationshipEntityInfoOrNull(targetClass));
 
         return withSession(session -> session.loadAll(targetClass, filtersCopy, depth));
     }
 
     /**
-     * Loads nodes of the specified type that match multiple filter criteria with sort order.
+     * Loads entities of the specified type that match multiple filter criteria with sort order.
      * <p>
      * This method retrieves entities that satisfy the combined filter expression and sorts them
      * according to the specified order. Combines complex filtering with sorting for
@@ -1892,17 +2095,26 @@ public final class Neo4jExecutor {
      * Collection<Person> none = executor.loadAll(Person.class, impossible, byName); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type to load
-     * @param filters the multiple filter criteria to apply when loading nodes; may be {@code null}
-     *                or empty, in which case every node of {@code targetClass} is loaded. Copies of its filters are
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class to load
+     * @param filters the multiple filter criteria to apply; may be {@code null}
+     *                or empty, in which case every entity of {@code targetClass} is loaded. Copies of its filters are
      *                sent, so they are not modified, unless one of them cannot be copied faithfully (see "Filter Arguments" in the class
-     *                documentation)
+     *                documentation). The leading copy's {@code BooleanOperator} is reset to {@code NONE}; the others keep theirs,
+     *                except that for a relationship-entity class an {@code AND} on the first start-node and the first end-node
+     *                filter is reset to {@code NONE} as well (see "Filter Arguments", which also describes Neo4j-OGM's
+     *                reversed direction when the first nested filter is on the end node)
      * @param sortOrder the sort order specification for results; may be {@code null} for no ordering
-     * @return collection of filtered, sorted nodes, may be empty
+     * @return collection of filtered, sorted entities, may be empty
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
-     *         load query
+     *         load query. Neo4j-OGM also throws, before querying, a {@code MissingOperatorException} for a filter after the first
+     *         without a {@link org.neo4j.ogm.cypher.BooleanOperator} (for a relationship-entity class only for one that is not the first
+     *         of its group: Neo4j-OGM keeps relationship-property filters, start-node filters, end-node filters, nested paths from the
+     *         start node and nested paths from the end node in separate groups, which it joins with {@code AND}), and an
+     *         {@code UnsupportedOperationException} for an {@code OR} on a filter that is not nested or on the first filter nested to an
+     *         entity when nested filters (a nested property name or a nested path) are combined with filters that are not nested or are
+     *         nested to another entity (see "Filter Arguments" in the class documentation)
      * @see #loadAll(Class, Filters, SortOrder, int)
      * @see org.neo4j.ogm.cypher.Filters
      * @see org.neo4j.ogm.cypher.query.SortOrder
@@ -1911,13 +2123,13 @@ public final class Neo4jExecutor {
             throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        final Filters filtersCopy = FilterCopier.copiesOf(filters);
+        final Filters filtersCopy = FilterCopier.copiesOf(filters, relationshipEntityInfoOrNull(targetClass));
 
         return withSession(session -> session.loadAll(targetClass, filtersCopy, sortOrder));
     }
 
     /**
-     * Loads nodes of the specified type that match multiple filter criteria with sort order and relationship depth.
+     * Loads entities of the specified type that match multiple filter criteria with sort order and relationship depth.
      * <p>
      * This method retrieves entities that satisfy the combined filter expression, loads their
      * relationships to the specified depth, and sorts the results. Provides comprehensive
@@ -1937,19 +2149,32 @@ public final class Neo4jExecutor {
      * Collection<Person> none = executor.loadAll(Person.class, impossible, byName, 1); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type to load
-     * @param filters the multiple filter criteria to apply when loading nodes; may be {@code null}
-     *                or empty, in which case every node of {@code targetClass} is loaded. Copies of its filters are
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class to load
+     * @param filters the multiple filter criteria to apply; may be {@code null}
+     *                or empty, in which case every entity of {@code targetClass} is loaded. Copies of its filters are
      *                sent, so they are not modified, unless one of them cannot be copied faithfully (see "Filter Arguments" in the class
-     *                documentation)
+     *                documentation). The leading copy's {@code BooleanOperator} is reset to {@code NONE}; the others keep theirs,
+     *                except that for a relationship-entity class an {@code AND} on the first start-node and the first end-node
+     *                filter is reset to {@code NONE} as well (see "Filter Arguments", which also describes Neo4j-OGM's
+     *                reversed direction when the first nested filter is on the end node)
      * @param sortOrder the sort order specification for results; may be {@code null} for no ordering
-     * @param depth the depth of relationships to load (0 = node only, -1 = infinite for node-entity classes only)
-     * @return collection of filtered, sorted nodes with relationships, may be empty
+     * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
+     *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
+     *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
+     * @return collection of filtered, sorted entities with relationships, may be empty
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}; also thrown by Neo4j-OGM if {@code depth} is negative for a
      *         relationship-entity class
+     * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} for a
+     *         relationship-entity class
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
-     *         load query
+     *         load query. Neo4j-OGM also throws, before querying, a {@code MissingOperatorException} for a filter after the first
+     *         without a {@link org.neo4j.ogm.cypher.BooleanOperator} (for a relationship-entity class only for one that is not the first
+     *         of its group: Neo4j-OGM keeps relationship-property filters, start-node filters, end-node filters, nested paths from the
+     *         start node and nested paths from the end node in separate groups, which it joins with {@code AND}), and an
+     *         {@code UnsupportedOperationException} for an {@code OR} on a filter that is not nested or on the first filter nested to an
+     *         entity when nested filters (a nested property name or a nested path) are combined with filters that are not nested or are
+     *         nested to another entity (see "Filter Arguments" in the class documentation)
      * @see #loadAll(Class, Filters, SortOrder)
      * @see org.neo4j.ogm.cypher.Filters
      * @see org.neo4j.ogm.cypher.query.SortOrder
@@ -1958,13 +2183,13 @@ public final class Neo4jExecutor {
             throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        final Filters filtersCopy = FilterCopier.copiesOf(filters);
+        final Filters filtersCopy = FilterCopier.copiesOf(filters, relationshipEntityInfoOrNull(targetClass));
 
         return withSession(session -> session.loadAll(targetClass, filtersCopy, sortOrder, depth));
     }
 
     /**
-     * Loads a paginated subset of nodes that match multiple filter criteria.
+     * Loads a paginated subset of entities that match multiple filter criteria.
      * <p>
      * This method retrieves a specific page of entities that satisfy the combined filter expression.
      * Combines complex filtering with pagination for efficient handling of large filtered
@@ -1983,18 +2208,27 @@ public final class Neo4jExecutor {
      * Collection<Person> none = executor.loadAll(Person.class, filters, new Pagination(9999, 20)); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type to load
-     * @param filters the multiple filter criteria to apply when loading nodes; may be {@code null}
-     *                or empty, in which case every node of {@code targetClass} is loaded. Copies of its filters are
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class to load
+     * @param filters the multiple filter criteria to apply; may be {@code null}
+     *                or empty, in which case every entity of {@code targetClass} is loaded. Copies of its filters are
      *                sent, so they are not modified, unless one of them cannot be copied faithfully (see "Filter Arguments" in the class
-     *                documentation)
+     *                documentation). The leading copy's {@code BooleanOperator} is reset to {@code NONE}; the others keep theirs,
+     *                except that for a relationship-entity class an {@code AND} on the first start-node and the first end-node
+     *                filter is reset to {@code NONE} as well (see "Filter Arguments", which also describes Neo4j-OGM's
+     *                reversed direction when the first nested filter is on the end node)
      * @param pagination pagination settings (page number and size, or an explicit offset); may be
      *                   {@code null} for no pagination
-     * @return paginated collection of filtered nodes, may be empty
+     * @return paginated collection of filtered entities, may be empty
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
-     *         load query
+     *         load query. Neo4j-OGM also throws, before querying, a {@code MissingOperatorException} for a filter after the first
+     *         without a {@link org.neo4j.ogm.cypher.BooleanOperator} (for a relationship-entity class only for one that is not the first
+     *         of its group: Neo4j-OGM keeps relationship-property filters, start-node filters, end-node filters, nested paths from the
+     *         start node and nested paths from the end node in separate groups, which it joins with {@code AND}), and an
+     *         {@code UnsupportedOperationException} for an {@code OR} on a filter that is not nested or on the first filter nested to an
+     *         entity when nested filters (a nested property name or a nested path) are combined with filters that are not nested or are
+     *         nested to another entity (see "Filter Arguments" in the class documentation)
      * @see #loadAll(Class, Filters, Pagination, int)
      * @see org.neo4j.ogm.cypher.Filters
      * @see org.neo4j.ogm.cypher.query.Pagination
@@ -2003,13 +2237,13 @@ public final class Neo4jExecutor {
             throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        final Filters filtersCopy = FilterCopier.copiesOf(filters);
+        final Filters filtersCopy = FilterCopier.copiesOf(filters, relationshipEntityInfoOrNull(targetClass));
 
         return withSession(session -> session.loadAll(targetClass, filtersCopy, pagination));
     }
 
     /**
-     * Loads a paginated subset of nodes that match multiple filter criteria with relationship depth.
+     * Loads a paginated subset of entities that match multiple filter criteria with relationship depth.
      * <p>
      * This method retrieves a specific page of entities that satisfy the combined filter expression
      * and loads their relationships to the specified depth. Combines complex filtering,
@@ -2027,20 +2261,33 @@ public final class Neo4jExecutor {
      * Collection<Person> none = executor.loadAll(Person.class, filters, new Pagination(9999, 20), 1); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type to load
-     * @param filters the multiple filter criteria to apply when loading nodes; may be {@code null}
-     *                or empty, in which case every node of {@code targetClass} is loaded. Copies of its filters are
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class to load
+     * @param filters the multiple filter criteria to apply; may be {@code null}
+     *                or empty, in which case every entity of {@code targetClass} is loaded. Copies of its filters are
      *                sent, so they are not modified, unless one of them cannot be copied faithfully (see "Filter Arguments" in the class
-     *                documentation)
+     *                documentation). The leading copy's {@code BooleanOperator} is reset to {@code NONE}; the others keep theirs,
+     *                except that for a relationship-entity class an {@code AND} on the first start-node and the first end-node
+     *                filter is reset to {@code NONE} as well (see "Filter Arguments", which also describes Neo4j-OGM's
+     *                reversed direction when the first nested filter is on the end node)
      * @param pagination pagination settings (page number and size, or an explicit offset); may be
      *                   {@code null} for no pagination
-     * @param depth the depth of relationships to load (0 = node only, -1 = infinite for node-entity classes only)
-     * @return paginated collection of filtered nodes with relationships, may be empty
+     * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
+     *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
+     *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
+     * @return paginated collection of filtered entities with relationships, may be empty
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}; also thrown by Neo4j-OGM if {@code depth} is negative for a
      *         relationship-entity class
+     * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} for a
+     *         relationship-entity class
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
-     *         load query
+     *         load query. Neo4j-OGM also throws, before querying, a {@code MissingOperatorException} for a filter after the first
+     *         without a {@link org.neo4j.ogm.cypher.BooleanOperator} (for a relationship-entity class only for one that is not the first
+     *         of its group: Neo4j-OGM keeps relationship-property filters, start-node filters, end-node filters, nested paths from the
+     *         start node and nested paths from the end node in separate groups, which it joins with {@code AND}), and an
+     *         {@code UnsupportedOperationException} for an {@code OR} on a filter that is not nested or on the first filter nested to an
+     *         entity when nested filters (a nested property name or a nested path) are combined with filters that are not nested or are
+     *         nested to another entity (see "Filter Arguments" in the class documentation)
      * @see #loadAll(Class, Filters, Pagination)
      * @see org.neo4j.ogm.cypher.Filters
      * @see org.neo4j.ogm.cypher.query.Pagination
@@ -2049,13 +2296,13 @@ public final class Neo4jExecutor {
             throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        final Filters filtersCopy = FilterCopier.copiesOf(filters);
+        final Filters filtersCopy = FilterCopier.copiesOf(filters, relationshipEntityInfoOrNull(targetClass));
 
         return withSession(session -> session.loadAll(targetClass, filtersCopy, pagination, depth));
     }
 
     /**
-     * Loads a paginated, sorted subset of nodes that match multiple filter criteria.
+     * Loads a paginated, sorted subset of entities that match multiple filter criteria.
      * <p>
      * This method retrieves a specific page of entities that satisfy the combined filter expression
      * and sorts them according to the specified order. Combines complex filtering, sorting,
@@ -2076,19 +2323,28 @@ public final class Neo4jExecutor {
      *     executor.loadAll(Person.class, filters, byName, new Pagination(9999, 20)); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type to load
-     * @param filters the multiple filter criteria to apply when loading nodes; may be {@code null}
-     *                or empty, in which case every node of {@code targetClass} is loaded. Copies of its filters are
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class to load
+     * @param filters the multiple filter criteria to apply; may be {@code null}
+     *                or empty, in which case every entity of {@code targetClass} is loaded. Copies of its filters are
      *                sent, so they are not modified, unless one of them cannot be copied faithfully (see "Filter Arguments" in the class
-     *                documentation)
+     *                documentation). The leading copy's {@code BooleanOperator} is reset to {@code NONE}; the others keep theirs,
+     *                except that for a relationship-entity class an {@code AND} on the first start-node and the first end-node
+     *                filter is reset to {@code NONE} as well (see "Filter Arguments", which also describes Neo4j-OGM's
+     *                reversed direction when the first nested filter is on the end node)
      * @param sortOrder the sort order specification for results; may be {@code null} for no ordering
      * @param pagination pagination settings (page number and size, or an explicit offset); may be
      *                   {@code null} for no pagination
-     * @return paginated collection of filtered, sorted nodes, may be empty
+     * @return paginated collection of filtered, sorted entities, may be empty
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
-     *         load query
+     *         load query. Neo4j-OGM also throws, before querying, a {@code MissingOperatorException} for a filter after the first
+     *         without a {@link org.neo4j.ogm.cypher.BooleanOperator} (for a relationship-entity class only for one that is not the first
+     *         of its group: Neo4j-OGM keeps relationship-property filters, start-node filters, end-node filters, nested paths from the
+     *         start node and nested paths from the end node in separate groups, which it joins with {@code AND}), and an
+     *         {@code UnsupportedOperationException} for an {@code OR} on a filter that is not nested or on the first filter nested to an
+     *         entity when nested filters (a nested property name or a nested path) are combined with filters that are not nested or are
+     *         nested to another entity (see "Filter Arguments" in the class documentation)
      * @see #loadAll(Class, Filters, SortOrder, Pagination, int)
      * @see org.neo4j.ogm.cypher.Filters
      * @see org.neo4j.ogm.cypher.query.SortOrder
@@ -2098,13 +2354,13 @@ public final class Neo4jExecutor {
             throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        final Filters filtersCopy = FilterCopier.copiesOf(filters);
+        final Filters filtersCopy = FilterCopier.copiesOf(filters, relationshipEntityInfoOrNull(targetClass));
 
         return withSession(session -> session.loadAll(targetClass, filtersCopy, sortOrder, pagination));
     }
 
     /**
-     * Loads a paginated, sorted subset of nodes that match multiple filter criteria with relationship depth.
+     * Loads a paginated, sorted subset of entities that match multiple filter criteria with relationship depth.
      * <p>
      * This is the most comprehensive filtered loadAll method using Filters, providing complete control
      * over complex filtering, sorting, pagination, and relationship loading. Perfect for building
@@ -2125,21 +2381,34 @@ public final class Neo4jExecutor {
      *     executor.loadAll(Person.class, filters, byAgeDesc, new Pagination(9999, 20), 1); // returns empty collection
      * }</pre>
      *
-     * @param <T> the node type
-     * @param targetClass the class representing the node type to load
-     * @param filters the multiple filter criteria to apply when loading nodes; may be {@code null}
-     *                or empty, in which case every node of {@code targetClass} is loaded. Copies of its filters are
+     * @param <T> the mapped entity type
+     * @param targetClass the OGM-mapped entity class to load
+     * @param filters the multiple filter criteria to apply; may be {@code null}
+     *                or empty, in which case every entity of {@code targetClass} is loaded. Copies of its filters are
      *                sent, so they are not modified, unless one of them cannot be copied faithfully (see "Filter Arguments" in the class
-     *                documentation)
+     *                documentation). The leading copy's {@code BooleanOperator} is reset to {@code NONE}; the others keep theirs,
+     *                except that for a relationship-entity class an {@code AND} on the first start-node and the first end-node
+     *                filter is reset to {@code NONE} as well (see "Filter Arguments", which also describes Neo4j-OGM's
+     *                reversed direction when the first nested filter is on the end node)
      * @param sortOrder the sort order specification for results; may be {@code null} for no ordering
      * @param pagination pagination settings (page number and size, or an explicit offset); may be
      *                   {@code null} for no pagination
-     * @param depth the depth of relationships to load (0 = node only, -1 = infinite for node-entity classes only)
-     * @return paginated collection of filtered, sorted nodes with relationships, may be empty
+     * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
+     *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
+     *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
+     * @return paginated collection of filtered, sorted entities with relationships, may be empty
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}; also thrown by Neo4j-OGM if {@code depth} is negative for a
      *         relationship-entity class
+     * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} for a
+     *         relationship-entity class
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
-     *         load query
+     *         load query. Neo4j-OGM also throws, before querying, a {@code MissingOperatorException} for a filter after the first
+     *         without a {@link org.neo4j.ogm.cypher.BooleanOperator} (for a relationship-entity class only for one that is not the first
+     *         of its group: Neo4j-OGM keeps relationship-property filters, start-node filters, end-node filters, nested paths from the
+     *         start node and nested paths from the end node in separate groups, which it joins with {@code AND}), and an
+     *         {@code UnsupportedOperationException} for an {@code OR} on a filter that is not nested or on the first filter nested to an
+     *         entity when nested filters (a nested property name or a nested path) are combined with filters that are not nested or are
+     *         nested to another entity (see "Filter Arguments" in the class documentation)
      * @see #loadAll(Class, Filters, SortOrder, Pagination)
      * @see org.neo4j.ogm.cypher.Filters
      * @see org.neo4j.ogm.cypher.query.SortOrder
@@ -2149,7 +2418,7 @@ public final class Neo4jExecutor {
             throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        final Filters filtersCopy = FilterCopier.copiesOf(filters);
+        final Filters filtersCopy = FilterCopier.copiesOf(filters, relationshipEntityInfoOrNull(targetClass));
 
         return withSession(session -> session.loadAll(targetClass, filtersCopy, sortOrder, pagination, depth));
     }
@@ -2237,7 +2506,9 @@ public final class Neo4jExecutor {
      *               when event listeners are registered with the {@link SessionFactory}. A {@code null} element fails
      *               with a {@link NullPointerException}
      * @param depth the depth of related entities to traverse and persist: {@code 0} for the node
-     *              only, a positive integer for that many hops, or {@code -1} for unlimited
+     *              only, a positive integer for that many hops, or any negative value (e.g. {@code -1}) for unlimited. A
+     *              relationship entity is always written together with its start and end nodes, also for {@code 0} and for a
+     *              negative value; {@code depth} then counts from each of those two nodes
      * @throws IllegalArgumentException if {@code object} is {@code null}; also thrown by Neo4j-OGM if {@code object} is
      *         neither an array nor an {@code Iterable} and is not an instance of a mapped entity class
      * @throws RuntimeException if OGM cannot map the supplied object, the database cannot be reached, or Neo4j rejects a write or constraint
@@ -2281,11 +2552,13 @@ public final class Neo4jExecutor {
      * executor.delete(inactive);   // every inactive Person node is removed (OGM sends one DELETE statement per entity)
      * }</pre>
      *
-     * @param object a mapped entity, an array of mapped entities, or an {@link Iterable} of mapped
-     *               entities to delete; must not be {@code null}. A {@code null} element of an array or
-     *               {@code Iterable} fails with a {@link NullPointerException} before anything is deleted
+     * @param object a mapped entity, an object array ({@code Object[]}) of mapped entities, or an {@link Iterable}
+     *               of mapped entities to delete; must not be {@code null}. A {@code null} element of an array or
+     *               {@code Iterable} fails with a {@link NullPointerException}, and a primitive array fails with a
+     *               {@link ClassCastException}, before anything is deleted
      * @throws IllegalArgumentException if {@code object} is {@code null}; also thrown by Neo4j-OGM, before anything is
-     *         deleted, if {@code object} (or one of its elements) is not an instance of a mapped entity class
+     *         deleted, if {@code object} (other than a primitive array, which throws {@link ClassCastException}) or one
+     *         of its elements is not an instance of a mapped entity class
      * @throws RuntimeException if OGM cannot resolve the objects to delete, the database cannot be reached, or Neo4j rejects the delete query
      * @see #deleteAll(Class)
      */
@@ -2439,7 +2712,7 @@ public final class Neo4jExecutor {
             logger.debug("Executing Cypher: {}", cypher);
         }
 
-        return withSession(session -> Stream.of(session.query(cypher, parameters).iterator()));
+        return withSession(session -> toRowStream(session.query(cypher, parameters)));
     }
 
     /**
@@ -2499,7 +2772,7 @@ public final class Neo4jExecutor {
             logger.debug("Executing Cypher: {}", cypher);
         }
 
-        return withSession(session -> Stream.of(session.query(cypher, parameters, readOnly).iterator()));
+        return withSession(session -> toRowStream(session.query(cypher, parameters, readOnly)));
     }
 
     /**
@@ -2561,7 +2834,19 @@ public final class Neo4jExecutor {
             logger.debug("Executing Cypher: {}", cypher);
         }
 
-        return withSession(session -> Stream.of(session.query(targetClass, cypher, parameters).iterator()));
+        return withSession(session -> Stream.of(session.query(targetClass, cypher, parameters)));
+    }
+
+    private static Stream<Map<String, Object>> toRowStream(final Result result) {
+        if (result == null) {
+            return Stream.empty();
+        }
+
+        // Same rows as result.iterator() for OGM's only Result implementation: QueryResultModel.iterator() iterates the
+        // very Iterable queryResults() returns (materialized rows). The null branches are defensive, for custom Results.
+        final Iterable<Map<String, Object>> rows = result.queryResults();
+
+        return Stream.of(rows != null ? rows : result);
     }
 
     /**
@@ -2620,16 +2905,26 @@ public final class Neo4jExecutor {
      * @param filters OGM {@link Filter}s whose {@link org.neo4j.ogm.cypher.BooleanOperator}s define
      *                how each filter is joined to the preceding one; pass an empty iterable to
      *                count all entities of {@code targetClass}. The filters of a {@link Filters} object or of
-     *                any other iterable are copied as described above. Unlike the
+     *                any other iterable are copied as described above, the leading copy's
+     *                {@code BooleanOperator} being reset to {@code NONE} (for a relationship-entity class, also an
+     *                {@code AND} on the first start-node and the first end-node filter; see "Filter Arguments" in the
+     *                class documentation, which also describes Neo4j-OGM's reversed direction when the first nested
+     *                filter is on the end node). Unlike the
      *                {@link Filters} overloads of {@code loadAll}, a {@code null} iterable is <i>not</i>
      *                accepted here
      * @return the number of entities of {@code targetClass} that satisfy the supplied filter
      *         expression
      * @throws IllegalArgumentException if {@code targetClass} or {@code filters} is {@code null}
      * @throws RuntimeException if {@code targetClass} is not a mapped entity class (Neo4j-OGM rejects it with a plain
-     *         {@code RuntimeException}, whereas {@link #count(Class)} returns {@code 0} for it), if a filter after the first
-     *         has no {@link org.neo4j.ogm.cypher.BooleanOperator}, if OGM cannot map the filters, the database cannot be
-     *         reached, or Neo4j rejects the count query
+     *         {@code RuntimeException}, whereas {@link #count(Class)} returns {@code 0} for it), if OGM cannot map the filters, the
+     *         database cannot be reached, or Neo4j rejects the count query. Neo4j-OGM also throws, before querying, a
+     *         {@code MissingOperatorException} for a filter after the first without a {@link org.neo4j.ogm.cypher.BooleanOperator}
+     *         (for a relationship-entity class only for one that is not the first of its group: Neo4j-OGM keeps relationship-property
+     *         filters, start-node filters, end-node filters, nested paths from the start node and nested paths from the end node in
+     *         separate groups, which it joins with {@code AND}), and an {@code UnsupportedOperationException} for an {@code OR} on a
+     *         filter that is not nested or on the first filter nested to an entity when nested filters (a nested property name or a
+     *         nested path) are combined with filters that are not nested or are nested to another entity (see "Filter Arguments" in
+     *         the class documentation)
      * @see #count(Class)
      * @see org.neo4j.ogm.cypher.Filter
      */
@@ -2639,9 +2934,24 @@ public final class Neo4jExecutor {
 
         // WHY: OGM resolves the filters it is given in place, and only Filters.add indexes them (the filters of a plain list
         // share one parameter name); copies indexed by position avoid both without touching the caller's objects (FilterCopier)
-        final Iterable<Filter> indexedFilters = FilterCopier.indexedCopiesOf(filters);
+        final Iterable<Filter> indexedFilters = FilterCopier.indexedCopiesOf(filters, relationshipEntityInfoOrNull(targetClass));
 
         return withSession(session -> session.count(targetClass, indexedFilters));
+    }
+
+    /**
+     * Returns the metadata of {@code targetClass} if the session factory maps it as a relationship entity, otherwise
+     * {@code null} (also when the metadata is unavailable or cannot classify it; Neo4j-OGM then reports any problem itself).
+     */
+    private ClassInfo relationshipEntityInfoOrNull(final Class<?> targetClass) {
+        try {
+            final MetaData metaData = sessionFactory.metaData();
+            final ClassInfo classInfo = metaData == null ? null : metaData.classInfo(targetClass.getName());
+
+            return classInfo != null && metaData.isRelationshipEntity(targetClass.getName()) ? classInfo : null;
+        } catch (final RuntimeException e) {
+            return null;
+        }
     }
 
     /**
@@ -2763,11 +3073,18 @@ public final class Neo4jExecutor {
      * {@link #withSession(Function)} for a {@code body} that produces no value.
      */
     private void runWithSession(final Consumer<? super Session> body) {
-        withSession(session -> {
-            body.accept(session);
+        final Session session = getSession();
+        Throwable primary = null;
 
-            return null;
-        });
+        try {
+            body.accept(session);
+        } catch (final Throwable e) {
+            primary = e;
+
+            throw e;
+        } finally {
+            closeSession(session, primary);
+        }
     }
 
     /**
@@ -2802,7 +3119,11 @@ public final class Neo4jExecutor {
             // ("extended") OGM transaction - beginTransaction() called again on the same session -
             // each rollback()/close() pair only marks ROLLBACK_PENDING and pops one nesting level;
             // only the root-level pair actually rolls back, hence the loop.
-            while (true) {
+            Transaction previousTx = null;
+            int unwindCount = 0;
+            int passCount = 0;
+
+            for (;;) {
                 final Transaction tx;
 
                 try {
@@ -2819,6 +3140,43 @@ public final class Neo4jExecutor {
                     break;
                 }
 
+                final Transaction.Status status;
+
+                try {
+                    status = tx.status();
+                } catch (final RuntimeException e) {
+                    discardSession(session, tx,
+                            "Failed to read the status of a transaction left on a returned session; discarding the session without a rollback", e);
+
+                    return;
+                }
+
+                // WHY: the unwind limit must not cut short the unwinding of Neo4j-OGM's own nested transaction, or the
+                // session is discarded with a detach only and the native transaction is never rolled back. For the same
+                // AbstractTransaction instance as in the previous pass every pair makes progress: rollback(), close() and
+                // status() are final there; below the root, rollback() only marks ROLLBACK_PENDING and close() decrements the
+                // private extension counter, calling nothing else; at the root, rollback() hands the close to the
+                // TransactionManager, whose close action marks the transaction ROLLEDBACK, and close() ends with status CLOSED,
+                // either of which the terminal-state check below catches. Only a TransactionManager that re-extends the
+                // transaction it is closing without running that close action can keep it open (a driver alone cannot: its
+                // native rollback runs inside the close action); MAX_TX_UNWIND_PASSES bounds that case. Only a pass that this
+                // does not cover - a Transaction of another kind, or a different instance than in the previous pass (a manager
+                // handing out a new transaction each time) - counts toward MAX_TX_UNWIND_DEPTH.
+                final boolean countsTowardUnwindLimit = !(tx instanceof AbstractTransaction) || tx != previousTx;
+
+                // A custom TransactionManager or already-closed Transaction that stays attached instead of clearing
+                // getTransaction() must neither receive rollback() in a terminal state nor spin forever in finally.
+                if (status == Transaction.Status.CLOSED || status == Transaction.Status.ROLLEDBACK || status == Transaction.Status.COMMITTED
+                        || (countsTowardUnwindLimit && unwindCount >= MAX_TX_UNWIND_DEPTH) || passCount >= maxTxUnwindPasses) {
+                    discardSession(session, tx,
+                            "A transaction left on a returned session stayed attached in a terminal state or past the unwind limit;"
+                                    + " discarding the session without a further rollback",
+                            new IllegalStateException("Transaction on returned session did not detach during cleanup (status=" + status + ", unwindCount="
+                                    + unwindCount + ", passCount=" + passCount + ")"));
+
+                    return;
+                }
+
                 try {
                     tx.rollback();
                 } catch (final RuntimeException e) {
@@ -2833,7 +3191,7 @@ public final class Neo4jExecutor {
                         }
                     }
 
-                    discardSession(session, tx, e);
+                    discardSession(session, tx, "Failed to roll back a transaction left open on a returned session; discarding the session", e);
 
                     return;
                 }
@@ -2841,10 +3199,17 @@ public final class Neo4jExecutor {
                 try {
                     tx.close();
                 } catch (final RuntimeException e) {
-                    discardSession(session, tx, e);
+                    discardSession(session, tx, "Failed to close a rolled-back transaction left on a returned session; discarding the session", e);
 
                     return;
                 }
+
+                if (countsTowardUnwindLimit) {
+                    unwindCount++;
+                }
+
+                passCount++;
+                previousTx = tx;
             }
 
             try {
@@ -2852,6 +3217,21 @@ public final class Neo4jExecutor {
             } catch (final RuntimeException e) {
                 if (logger.isWarnEnabled()) {
                     logger.warn("Failed to clear a returned session; discarding the session", e);
+                }
+
+                return;
+            }
+
+            // WHY: a separate try so a failed reset is logged as what it is, not as a failed clear().
+            try {
+                // WHY: Neo4j-OGM stores the bookmark of the last committed transaction on the session (5.0.x
+                // AbstractTransactionManager.bookmark -> withBookmark), and only getLastBookmark() reads it back; neo4j-ogm-core
+                // never sends it with a later transaction. Without the reset, a run(...)/call(...) callback that borrows this pooled
+                // session would get an unrelated earlier operation's bookmark from getLastBookmark().
+                session.withBookmark(null);
+            } catch (final RuntimeException e) {
+                if (logger.isWarnEnabled()) {
+                    logger.warn("Failed to reset the bookmark of a returned session; discarding the session", e);
                 }
 
                 return;
@@ -2866,34 +3246,41 @@ public final class Neo4jExecutor {
     }
 
     /**
-     * Discards a returned session whose leftover transaction could not be rolled back (or closed):
-     * releases it through {@link #releaseDiscardedSession} and logs {@code failure} with every secondary
-     * failure attached, whatever the release did. An {@code Error} thrown by the release leaves this method
+     * Discards a returned session whose leftover transaction could not be rolled back (or closed), or stayed attached in a
+     * terminal state or past {@link #MAX_TX_UNWIND_DEPTH} counted unwinds (only unwinds of a transaction that is not Neo4j-OGM's
+     * {@link AbstractTransaction}, or of a different instance than in the previous unwind, count) or past
+     * {@link #MAX_TX_UNWIND_PASSES} unwinds in all, or whose status could not be read:
+     * releases it through {@link #releaseDiscardedSession} and logs {@code reason} with {@code failure} (every secondary
+     * failure attached), whatever the release did. An {@code Error} thrown by the release leaves this method
      * with {@code failure} attached as a suppressed exception; {@link #closeSession(Session, Throwable)} then
      * lets it propagate only when the operation that borrowed the session completed normally, otherwise it
      * becomes a suppressed exception of the operation's own exception.
+     *
+     * @param reason the warning logged with {@code failure}; each call site states what actually went wrong (only the
+     *            failed-{@code rollback()} site says a rollback failed - the status-read and terminal/unwind-limit sites
+     *            never attempted one)
      */
-    private static void discardSession(final Session session, final Transaction tx, final RuntimeException failure) {
+    private static void discardSession(final Session session, final Transaction tx, final String reason, final RuntimeException failure) {
         try {
             releaseDiscardedSession(session, tx, failure);
         } catch (final Error releaseError) {
             // WHY: releaseDiscardedSession lets an Error propagate on purpose, but the Error must not erase the
-            // rollback failure it interrupted: attach it as suppressed (it is the reason the release ran at all).
+            // clean-up failure it interrupted: attach it as suppressed (it is the reason the release ran at all).
             addSuppressedIfDistinct(releaseError, failure);
 
             throw releaseError;
         } finally {
-            // WHY: in finally, not after the release, so the rollback failure is still logged when the release
+            // WHY: in finally, not after the release, so the clean-up failure is still logged when the release
             // throws an Error; otherwise it would only survive as a suppressed exception of that Error.
             if (logger.isWarnEnabled()) {
-                logger.warn("Failed to roll back a transaction left open on a returned session; discarding the session", failure);
+                logger.warn(reason, failure);
             }
         }
     }
 
     /**
      * Best-effort release of a session that is being discarded because its leftover transaction
-     * could not be rolled back. Never throws a {@code RuntimeException}: secondary runtime failures are
+     * could not be cleaned up (see {@link #discardSession}). Never throws a {@code RuntimeException}: secondary runtime failures are
      * attached to {@code failure} (which the caller logs) so they cannot replace the operation's own
      * exception. An {@code Error} is deliberately not caught: it propagates out of the clean-up, past the
      * rest of this release (a failed detach is then not followed by {@code clear()}), and the caller
@@ -3042,8 +3429,11 @@ public final class Neo4jExecutor {
          * other iterable), indexed by position, or the original filter objects when the input is empty or a filter cannot
          * be copied faithfully. General iterables are first snapshotted; collections and {@code Filters} retain their identity
          * on this fallback path.
+         *
+         * @param relationshipEntity the metadata of the counted/loaded class if it is a relationship entity, otherwise
+         *        {@code null} (see {@link #resetFirstNodeFilterOperators(Filters, ClassInfo)})
          */
-        static Iterable<Filter> indexedCopiesOf(final Iterable<Filter> filters) {
+        static Iterable<Filter> indexedCopiesOf(final Iterable<Filter> filters, final ClassInfo relationshipEntity) {
             final Iterable<Filter> replayable;
 
             if (filters instanceof Collection<?> || filters instanceof Filters) {
@@ -3056,21 +3446,21 @@ public final class Neo4jExecutor {
                 replayable = snapshot;
             }
 
-            final Filters copies = copiesOrNull(replayable);
+            final Filters copies = copiesOrNull(replayable, relationshipEntity);
 
             return copies == null ? replayable : copies;
         }
 
         /**
-         * {@link #indexedCopiesOf(Iterable)} for the {@code Filters} argument of {@code loadAll}, which may be {@code null}
+         * {@link #indexedCopiesOf(Iterable, ClassInfo)} for the {@code Filters} argument of {@code loadAll}, which may be {@code null}
          * (returned as it is).
          */
-        static Filters copiesOf(final Filters filters) {
+        static Filters copiesOf(final Filters filters, final ClassInfo relationshipEntity) {
             if (filters == null) {
                 return null;
             }
 
-            final Filters copies = copiesOrNull(filters);
+            final Filters copies = copiesOrNull(filters, relationshipEntity);
 
             return copies == null ? filters : copies;
         }
@@ -3080,20 +3470,20 @@ public final class Neo4jExecutor {
          * resolves and re-indexes it in place, as it always has).
          */
         static Filter copyOrSelf(final Filter filter) {
-            final Filter copy = FUNCTION_FIELD == null ? null : copyOf(filter);
+            final Filter copy = FUNCTION_FIELD == null ? null : copyOf(filter, false);
 
             return copy == null ? filter : copy;
         }
 
-        private static Filters copiesOrNull(final Iterable<Filter> filters) {
-            if (FUNCTION_FIELD == null) {
+        private static Filters copiesOrNull(final Iterable<Filter> filters, final ClassInfo relationshipEntity) {
+            if (FUNCTION_FIELD == null || (filters instanceof final Collection<?> c && c.isEmpty()) || (filters instanceof final Filters f && f.isEmpty())) {
                 return null;
             }
 
             final Filters copies = new Filters();
 
             for (final Filter filter : filters) {
-                final Filter copy = copyOf(filter);
+                final Filter copy = copyOf(filter, !copies.isEmpty());
 
                 // All or nothing: adding an uncopyable original to the new Filters object would re-index it.
                 if (copy == null) {
@@ -3103,15 +3493,117 @@ public final class Neo4jExecutor {
                 copies.add(copy);
             }
 
-            return copies.isEmpty() ? null : copies;
+            if (copies.isEmpty()) {
+                return null;
+            }
+
+            if (relationshipEntity != null) {
+                resetFirstNodeFilterOperators(copies, relationshipEntity);
+            }
+
+            return copies;
         }
 
         /**
-         * Copies every field of {@code filter} except its index, or returns {@code null} for a {@code null} filter (Neo4j-OGM's
+         * Resets an {@code AND} to {@code NONE} on the first copy that filters on the start node, and on the first copy that
+         * filters on the end node, of the relationship entity {@code relationshipEntity} (copies with a nested property name
+         * but no nested path).
+         *
+         * <p>WHY: Neo4j-OGM (5.0.7-5.0.11, {@code FilteredQueryBuilder.constructRelationshipQuery}) moves such filters into a
+         * start-node and an end-node group and writes each group's first operator verbatim:
+         * {@code ( AND n.name = ... ) AND r0.years > ...} for an ordinary {@code [years > 1, AND owner.name = 'bob']} chain, which
+         * Neo4j rejects. With {@code NONE} the start-node group needs no operator, and Neo4j-OGM itself writes the
+         * {@code AND} before an end-node group whose first operator is {@code NONE}, so the Cypher is valid and every condition
+         * stays conjunctive. Only {@code AND} is reset: an {@code OR} there is rejected by Neo4j-OGM with an
+         * {@link UnsupportedOperationException} or written verbatim.</p>
+         *
+         * <p>The groups are determined as Neo4j-OGM determines them ({@code SessionDelegate.updateRelationship}): the nested
+         * property name is resolved case-insensitively ({@code ClassInfo.relationshipFieldByName}), and a filter whose field
+         * resolves to the {@code OUTGOING} direction (see {@link #isOutgoing(FieldInfo)}: an {@code @StartNode} field or an
+         * {@code OUTGOING} {@code @Relationship} field without {@code @EndNode}) is in the start-node group, any other in the
+         * end-node group. Resetting a filter that is not first in its group would make Neo4j-OGM throw a
+         * {@code MissingOperatorException}, so nothing is reset when a node filter names an owner type other than the
+         * relationship entity, or a name that resolves to no field (Neo4j-OGM then fails or groups the filters itself).</p>
+         */
+        private static void resetFirstNodeFilterOperators(final Filters copies, final ClassInfo relationshipEntity) {
+            final List<Filter> nodeFilters = new ArrayList<>(4);
+            final List<Boolean> startNodeGroups = new ArrayList<>(4);
+
+            for (final Filter copy : copies) {
+                if (!isNodeFilter(copy)) {
+                    continue;
+                }
+
+                if (copy.getOwnerEntityType() != null && !relationshipEntity.name().equals(copy.getOwnerEntityType().getName())) {
+                    return;
+                }
+
+                final FieldInfo field = relationshipEntity.relationshipFieldByName(copy.getNestedPropertyName());
+
+                if (field == null) {
+                    return;
+                }
+
+                nodeFilters.add(copy);
+                startNodeGroups.add(isOutgoing(field));
+            }
+
+            boolean startNodeGroupSeen = false;
+            boolean endNodeGroupSeen = false;
+
+            for (int i = 0, size = nodeFilters.size(); i < size; i++) {
+                final boolean first;
+
+                if (startNodeGroups.get(i)) {
+                    first = !startNodeGroupSeen;
+                    startNodeGroupSeen = true;
+                } else {
+                    first = !endNodeGroupSeen;
+                    endNodeGroupSeen = true;
+                }
+
+                if (first && nodeFilters.get(i).getBooleanOperator() == BooleanOperator.AND) {
+                    nodeFilters.get(i).setBooleanOperator(BooleanOperator.NONE);
+                }
+            }
+        }
+
+        /**
+         * Returns {@code true} if Neo4j-OGM 5.0.x resolves a nested filter on {@code field} to {@code OUTGOING}, the start-node
+         * group of {@code FilteredQueryBuilder}: as in {@code SessionDelegate.updateRelationship}, {@code @EndNode} wins over
+         * {@code @StartNode}, which wins over the {@code @Relationship} direction ({@code UNDIRECTED} by default).
+         */
+        private static boolean isOutgoing(final FieldInfo field) {
+            final ObjectAnnotations annotations = field.getAnnotations();
+
+            if (annotations == null || annotations.get(EndNode.class) != null) {
+                return false;
+            }
+
+            if (annotations.get(StartNode.class) != null) {
+                return true;
+            }
+
+            final AnnotationInfo relationship = annotations.get(Relationship.class);
+
+            return relationship != null
+                    && Relationship.Direction.OUTGOING.name().equals(relationship.get(Relationship.DIRECTION, Relationship.Direction.UNDIRECTED.name()));
+        }
+
+        /** Returns {@code true} for a filter on a property of a nested entity that has no deep nested path. */
+        private static boolean isNodeFilter(final Filter filter) {
+            return filter.isNested() && !filter.isDeepNested();
+        }
+
+        /**
+         * Copies every field of {@code filter} except its index (and its {@code BooleanOperator} when the copy is a
+         * standalone or leading filter, where a leftover {@code AND}/{@code OR} from an earlier {@code Filters} chain
+         * would make Neo4j-OGM emit invalid Cypher on nested relationship-entity filters or reject conjunctive nested
+         * node filters as {@code OR}), or returns {@code null} for a {@code null} filter (Neo4j-OGM's
          * {@code NullPointerException} is kept) and for a {@code Filter} or {@code NestedPathSegment} subclass, whose
          * additional state or overridden rendering a plain copy would lose.
          */
-        private static Filter copyOf(final Filter filter) {
+        private static Filter copyOf(final Filter filter, final boolean keepBooleanOperator) {
             if (filter == null || filter.getClass() != Filter.class) {
                 return null;
             }
@@ -3150,7 +3642,11 @@ public final class Neo4jExecutor {
             // WHY: the function is shared, not copied: OGM's functions are immutable (ignoreCase() replaces the filter's
             // function) and are handed the rendering filter's own parameter namer, so the copy renders with its own index
             final Filter copy = new Filter(filter.getPropertyName(), function);
-            copy.setBooleanOperator(filter.getBooleanOperator());
+
+            if (keepBooleanOperator) {
+                copy.setBooleanOperator(filter.getBooleanOperator());
+            }
+
             copy.setNegated(filter.isNegated());
             copy.setOwnerEntityType(filter.getOwnerEntityType());
             copy.setNestedEntityTypeLabel(filter.getNestedEntityTypeLabel());
@@ -3192,9 +3688,10 @@ public final class Neo4jExecutor {
         }
 
         private static Set<String> instanceFieldNames(final Class<?> cls) {
-            final Set<String> names = new HashSet<>();
+            final Field[] declaredFields = cls.getDeclaredFields();
+            final Set<String> names = N.newHashSet(declaredFields.length);
 
-            for (final Field field : cls.getDeclaredFields()) {
+            for (final Field field : declaredFields) {
                 if (!Modifier.isStatic(field.getModifiers()) && !field.isSynthetic()) {
                     names.add(field.getName());
                 }

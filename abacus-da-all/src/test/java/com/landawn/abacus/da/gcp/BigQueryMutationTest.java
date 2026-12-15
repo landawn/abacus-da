@@ -935,4 +935,98 @@ public class BigQueryMutationTest extends BigQueryExecutorTestSupport {
             this.price = price;
         }
     }
+
+    @Test
+    public void testUpdateExcludesColumnSpelledKeyAndSkipsNonUpdatableGetters() throws Throwable {
+        final ColumnKeyedEntity entity = new ColumnKeyedEntity();
+        entity.setCustomerId("C-1");
+        entity.setName("Alice");
+
+        final QueryJobConfiguration config = r2SliceLCapture(() -> executor.update(entity, N.asSet("customer_id")));
+        assertEquals("UPDATE column_keyed_entity SET name = ? WHERE customer_id = ?", config.getQuery());
+        assertEquals(java.util.Arrays.asList("Alice", "C-1"), sliceLParameterTexts(config));
+
+        final ColumnKeyedEntity onlyKeyNonNull = new ColumnKeyedEntity();
+        onlyKeyNonNull.setCustomerId("C-1");
+        assertThrows(IllegalArgumentException.class, () -> executor.update(onlyKeyNonNull, N.asSet("customer_id")));
+        assertEquals(0, onlyKeyNonNull.explodingReadOnlyCalls);
+
+        final java.util.Set<String> nullKeySet = new java.util.HashSet<>();
+        nullKeySet.add(null);
+        assertThrows(IllegalArgumentException.class, () -> executor.update(entity, nullKeySet));
+        assertThrows(IllegalArgumentException.class, () -> executor.update(entity, N.asSet("")));
+
+        final ConcurrentKeyedMapEntity mapEntity = new ConcurrentKeyedMapEntity();
+        mapEntity.put("id", "1");
+        mapEntity.put("name", "Bob");
+        assertThrows(IllegalArgumentException.class, () -> executor.update(mapEntity, nullKeySet));
+        assertThrows(IllegalArgumentException.class, () -> executor.update(mapEntity, N.asSet("")));
+
+        final RangeEntity rangeEntity = new RangeEntity();
+        rangeEntity.setId(1L);
+        final com.google.cloud.bigquery.FieldElementType dateType = com.google.cloud.bigquery.FieldElementType.newBuilder().setType("DATE").build();
+        rangeEntity.setPeriod(com.google.cloud.bigquery.Range.of("[2024-01-01, 2024-12-31)", dateType));
+        final QueryJobConfiguration insertRangeConfig = r2SliceLCapture(() -> executor.insert(rangeEntity));
+        assertEquals(com.google.cloud.bigquery.StandardSQLTypeName.RANGE, insertRangeConfig.getPositionalParameters().get(1).getType());
+    }
+
+    @com.landawn.abacus.annotation.Entity
+    public static class ColumnKeyedEntity {
+        @com.landawn.abacus.annotation.Id
+        @com.landawn.abacus.annotation.Column("customer_id")
+        private String customerId;
+        private String name;
+        @com.landawn.abacus.annotation.ReadOnly
+        private String derived = "ignore";
+        int explodingReadOnlyCalls;
+
+        public String getCustomerId() {
+            return customerId;
+        }
+
+        public void setCustomerId(final String customerId) {
+            this.customerId = customerId;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public String getDerived() {
+            explodingReadOnlyCalls++;
+            throw new IllegalStateException("Read-only getter should not be invoked by prepareUpdate");
+        }
+    }
+
+    @com.landawn.abacus.annotation.Entity
+    @com.landawn.abacus.annotation.Table("concurrent_map")
+    public static class ConcurrentKeyedMapEntity extends java.util.concurrent.ConcurrentHashMap<String, Object> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public static class RangeEntity {
+        @com.landawn.abacus.annotation.Id
+        private long id;
+        private com.google.cloud.bigquery.Range period;
+
+        public long getId() {
+            return id;
+        }
+
+        public void setId(final long id) {
+            this.id = id;
+        }
+
+        public com.google.cloud.bigquery.Range getPeriod() {
+            return period;
+        }
+
+        public void setPeriod(final com.google.cloud.bigquery.Range period) {
+            this.period = period;
+        }
+    }
 }

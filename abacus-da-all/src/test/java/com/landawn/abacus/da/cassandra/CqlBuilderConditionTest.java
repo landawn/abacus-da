@@ -185,7 +185,7 @@ public class CqlBuilderConditionTest extends TestBase {
      * Registered keys are excluded at every site that drops key columns -- update(Class[, excluded]) (implicit SET list,
      * also when USING keeps it pending), set(Class[, excluded]) / set(bean[, excluded]) (withIdPropNames) and
      * delete(Class[, excluded]) (column DELETE) -- in a positional, a named and a raw-literal dialect. assertAll reports
-     * every case, so the HEAD run shows each site rendering the key columns, not only the first one.
+     * every case, so a run against the earlier code shows each site rendering the key columns, not only the first one.
      */
     @Test
     public void test_coverageCQ_registeredKeys_excludedAtEverySiteAndOverload() {
@@ -228,7 +228,7 @@ public class CqlBuilderConditionTest extends TestBase {
                             PSC.delete(CoverageCqRegKeyItem.class).from(CoverageCqRegKeyItem.class).where(key).build().query()),
                     () -> assertEquals("DELETE name FROM coverage_cq_reg_key_item WHERE user_id = :userId AND tenant_id = :tenantId",
                             NSC.delete(CoverageCqRegKeyItem.class, N.asSet("score")).from(CoverageCqRegKeyItem.class).where(key).build().query()),
-                    // Excluding every non-key property leaves nothing to SET (on HEAD the key columns were still set).
+                    // Excluding every non-key property leaves nothing to SET (in earlier versions the key columns were still set).
                     () -> assertThrows(IllegalArgumentException.class,
                             () -> PSC.update("coverage_cq_reg_key_item").set(CoverageCqRegKeyItem.class, N.asSet("name", "score"))));
 

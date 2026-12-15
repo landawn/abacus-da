@@ -152,6 +152,8 @@ public class CassandraMemoryRegressionTest extends TestBase {
         final List<Row> rows = new ArrayList<>();
         for (final String value : List.of("first", "second")) {
             final Row row = mock(Row.class);
+            // A driver row carries its result set's ColumnDefinitions (the row mappers read a row with other ones by its own).
+            when(row.getColumnDefinitions()).thenReturn(columns);
             when(row.getObject(0)).thenAnswer(invocation -> {
                 decoded.incrementAndGet();
                 if (failure != null && "first".equals(value)) {
@@ -182,6 +184,7 @@ public class CassandraMemoryRegressionTest extends TestBase {
         final List<com.datastax.driver.core.Row> rows = new ArrayList<>();
         for (final String value : List.of("first", "second")) {
             final com.datastax.driver.core.Row row = mock(com.datastax.driver.core.Row.class);
+            when(row.getColumnDefinitions()).thenReturn(columns);
             when(row.getObject(0)).thenAnswer(invocation -> {
                 decoded.incrementAndGet();
                 if (failure != null && "first".equals(value)) {

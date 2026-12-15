@@ -94,8 +94,9 @@ class CassandraRowMappingTest {
             final Row second = row(new String[] { "name" }, "Grace");
             final ResultSet rows = result(first, second);
             when(fixture.session.execute(any(Statement.class))).thenReturn(rows);
+            // Each row is passed with its own column definitions; before this change every row got the first row's.
             final BiFunction<ColumnDefinitions, Row, String> mapper = (metadata, row) -> {
-                assertSame(first.getColumnDefinitions(), metadata);
+                assertSame(row.getColumnDefinitions(), metadata);
                 return (String) row.getObject(0);
             };
             try (var values = fixture.executor.stream(new SimpleStatement("SELECT name FROM items"), mapper)) {
@@ -641,7 +642,7 @@ class CassandraRowMappingTest {
 
     // The test above reaches readRow's map branch (a nested row of an extractData column) and createRowMapper's collection and map
     // branches (toList), but not readRow's collection branch: a nested row of an extractData column typed ImmutableList was the
-    // ArrayList stand-in on HEAD. Pinned: toEntity (whose setter already converted the stand-in) and a List property, which keeps it.
+    // ArrayList stand-in in earlier versions. Pinned: toEntity (whose setter already converted the stand-in) and a List property, which keeps it.
     @Test
     void r2K_aNestedRowReadIntoAnImmutableCollectionTypeIsOfThatType() {
         final Row nested = row(new String[] { "id", "name" }, 7L, "Ada");
@@ -661,7 +662,7 @@ class CassandraRowMappingTest {
 
     // r2X (second-pass cross-check): a row class the factories cannot create and N.convert cannot copy their stand-in into (EnumMap,
     // whose keys must be enums; AbstractQueue) fails with IllegalArgumentException from toRowClass, through toList (createRowMapper)
-    // and findFirst (readRow), where HEAD returned the HashMap / LinkedList stand-in typed as that class. Same as BigQuery/DynamoDB.
+    // and findFirst (readRow), where the earlier code returned the HashMap / LinkedList stand-in typed as that class. Same as BigQuery/DynamoDB.
     @Test
     void r2X_aRowClassTheStandInCannotBecomeFailsWithIllegalArgumentException() {
         final Row row = row(new String[] { "id", "name" }, 7L, "Ada");

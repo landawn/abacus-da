@@ -30,7 +30,7 @@ import com.landawn.abacus.util.N;
  * {@link AnyGet}, {@link AnyScan}) and {@link AnyMutation} (and its concrete subclasses
  * {@link AnyPut}, {@link AnyDelete}, {@link AnyAppend}, {@link AnyIncrement}). Attribute
  * values supplied to {@link #setAttribute(String, Object)} are converted to byte arrays via
- * {@link HBaseExecutor#toValueBytes(Object)} before being stored on the underlying HBase
+ * {@link HBaseExecutor#toRawBytes(Object)} before being stored on the underlying HBase
  * operation. That conversion preserves {@code byte[]} values and the remaining bytes of a
  * {@link java.nio.ByteBuffer}; strings use HBase's UTF-8 encoding and other objects use their
  * Abacus string representation. It is not a general-purpose object serialization format.</p>
@@ -49,6 +49,8 @@ import com.landawn.abacus.util.N;
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
+ * AnyGet anyOperation = AnyGet.of("user123");
+ *
  * // Set custom attributes
  * anyOperation.setAttribute("client.version", "1.0.0")
  *             .setAttribute("request.type", "batch")
@@ -69,24 +71,19 @@ import com.landawn.abacus.util.N;
 abstract class AnyOperationWithAttributes<AOWA extends AnyOperationWithAttributes<AOWA>> extends AnyOperation<AOWA> {
 
     /**
-     * The underlying HBase {@link OperationWithAttributes} that every method on this class
-     * delegates to. The same instance is also stored as {@link AnyOperation#op} on the superclass
-     * — this typed reference avoids repeated casts in attribute-related calls. Set once in the
-     * constructor and never reassigned.
-     */
-    protected final OperationWithAttributes owa;
-
-    /**
      * Constructs a new {@code AnyOperationWithAttributes} that delegates to the supplied HBase
-     * {@link OperationWithAttributes}. The wrapped operation is also passed to the superclass
-     * constructor as the underlying {@link AnyOperation#op}.
+     * {@link OperationWithAttributes}. The wrapped operation is stored in the superclass
+     * {@link AnyOperation#op} field.
      *
      * @param owa the HBase {@link OperationWithAttributes} to wrap; must not be {@code null}
      * @throws IllegalArgumentException if {@code owa} is {@code null}
      */
     protected AnyOperationWithAttributes(final OperationWithAttributes owa) throws IllegalArgumentException {
         super(owa);
-        this.owa = owa;
+    }
+
+    private OperationWithAttributes owa() {
+        return (OperationWithAttributes) op;
     }
 
     /**
@@ -104,7 +101,7 @@ abstract class AnyOperationWithAttributes<AOWA extends AnyOperationWithAttribute
      * @see #getAttributesMap()
      */
     public byte[] getAttribute(final String name) {
-        return owa.getAttribute(name);
+        return owa().getAttribute(name);
     }
 
     /**
@@ -120,14 +117,17 @@ abstract class AnyOperationWithAttributes<AOWA extends AnyOperationWithAttribute
      * @see #setAttribute(String, Object)
      */
     public Map<String, byte[]> getAttributesMap() {
-        return owa.getAttributesMap();
+        return owa().getAttributesMap();
     }
 
     /**
      * Sets or replaces an attribute on this operation. The {@code value} is converted to a byte
-     * array via {@link HBaseExecutor#toValueBytes(Object)} before being stored. Byte arrays are
+     * array via {@link HBaseExecutor#toRawBytes(Object)} before being stored. Byte arrays are
      * passed through, {@link java.nio.ByteBuffer} values contribute their remaining bytes,
-     * strings use UTF-8, and other values are encoded from their Abacus string representation.
+     * strings use UTF-8, and other values are encoded from their Abacus string representation; a present value wrapper
+     * ({@code Optional}, {@code Nullable}, {@code Holder}) is encoded as the value it holds, so a wrapped {@code byte[]} is
+     * stored as its raw bytes (an empty attribute value for a wrapped empty array). An attribute is never escaped the way a
+     * cell of a wrapper-of-{@code byte[]} property is.
      *
      * <p><strong>Common use cases:</strong></p>
      * <ul>
@@ -139,7 +139,7 @@ abstract class AnyOperationWithAttributes<AOWA extends AnyOperationWithAttribute
      *
      * @param name the attribute name; null/blank handling is delegated to the underlying
      *             {@link OperationWithAttributes}, which is not validated here
-     * @param value the attribute value, converted to bytes via {@link HBaseExecutor#toValueBytes(Object)}.
+     * @param value the attribute value, converted to bytes via {@link HBaseExecutor#toRawBytes(Object)}.
      *              A {@code null} value is forwarded as a {@code null} byte array, which per the
      *              {@link OperationWithAttributes#setAttribute(String, byte[])} contract removes
      *              any attribute previously stored under {@code name}. An empty value wrapper such as
@@ -148,10 +148,12 @@ abstract class AnyOperationWithAttributes<AOWA extends AnyOperationWithAttribute
      * @return this instance, to allow fluent method chaining
      * @throws RuntimeException if converting {@code value} to bytes invokes a failing string conversion
      * @see #getAttribute(String)
-     * @see HBaseExecutor#toValueBytes(Object)
+     * @see HBaseExecutor#toRawBytes(Object)
      */
     public AOWA setAttribute(final String name, final Object value) throws RuntimeException {
-        owa.setAttribute(name, HBaseExecutor.toValueBytes(value));
+        // WHY raw: an attribute is read back as its bytes (getAttribute), never through the legacy-text decoding of a cell, so
+        // the cell escape of toValueBytes (a wrapped empty array as "[]", a wrapped "[]" as "[91, 93]") must not apply.
+        owa().setAttribute(name, HBaseExecutor.toRawBytes(value));
 
         return (AOWA) this;
     }
@@ -165,7 +167,7 @@ abstract class AnyOperationWithAttributes<AOWA extends AnyOperationWithAttribute
      * @see #setId(String)
      */
     public String getId() {
-        return owa.getId();
+        return owa().getId();
     }
 
     /**
@@ -179,6 +181,8 @@ abstract class AnyOperationWithAttributes<AOWA extends AnyOperationWithAttribute
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
+     * AnyGet operation = AnyGet.of("user123");
+     *
      * // Class.method format for debugging
      * operation.setId("UserService.getUserProfile");
      *
@@ -201,7 +205,7 @@ abstract class AnyOperationWithAttributes<AOWA extends AnyOperationWithAttribute
     public AOWA setId(final String id) throws IllegalArgumentException {
         N.checkArgNotNull(id, cs.id);
 
-        owa.setId(id);
+        owa().setId(id);
 
         return (AOWA) this;
     }
@@ -216,7 +220,7 @@ abstract class AnyOperationWithAttributes<AOWA extends AnyOperationWithAttribute
      * @see #setPriority(int)
      */
     public int getPriority() {
-        return owa.getPriority();
+        return owa().getPriority();
     }
 
     /**
@@ -233,7 +237,7 @@ abstract class AnyOperationWithAttributes<AOWA extends AnyOperationWithAttribute
      * @see #getPriority()
      */
     public AOWA setPriority(final int priority) {
-        owa.setPriority(priority);
+        owa().setPriority(priority);
 
         return (AOWA) this;
     }

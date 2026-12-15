@@ -45,7 +45,7 @@ public class AsyncMongoCollectionExecutorDeepReview2026StreamCancellationTest {
 
     @Test
     public void testStreamingMethodInventoryIncludesAllCancellationSensitiveOverloads() {
-        Assertions.assertEquals(19, streamingMethods().size(), streamingMethods()::toString);
+        Assertions.assertEquals(25, streamingMethods().size(), streamingMethods()::toString);
     }
 
     @ParameterizedTest(name = "{0}")

@@ -38,7 +38,8 @@ class MongoDocumentBoundaryTest {
         assertEquals(new LinkedHashMap<>(row), copy);
         assertNotSame(row, copy);
         assertEquals(List.of("first", "last"), List.copyOf(copy.keySet()));
-        assertThrows(ArrayStoreException.class, () -> MongoDBBase.readRow(new Document("value", 7), String[].class));
+        // A positional value that is not of the component type is converted to it (it failed with ArrayStoreException before).
+        assertArrayEquals(new String[] { "7" }, MongoDBBase.readRow(new Document("value", 7), String[].class));
     }
 
     @Test

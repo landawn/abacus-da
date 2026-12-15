@@ -49,7 +49,7 @@ public class MongoCollectionStreamingTest extends MongoCollectionExecutorTestSup
     @Test
     @SuppressWarnings("unchecked")
     public void testAggregateSingleValueRowTypeSkipsDocumentsWithoutAValue() {
-        // Pins the behavior documented on aggregate(List, Class) (and the mapper's aggregate) this round: for a single-value
+        // Pins the behavior documented on aggregate(List, Class) (and the mapper's aggregate) in this change: for a single-value
         // rowType an output document that yields no value (an empty document, or BSON null for a non-primitive rowType) is
         // skipped, as Reactive Streams forbids null elements; a primitive rowType receives its default for BSON null.
         final org.mockito.MockSettings lenient = org.mockito.Mockito.withSettings().strictness(org.mockito.quality.Strictness.LENIENT);

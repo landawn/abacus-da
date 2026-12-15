@@ -194,6 +194,12 @@ public final class ParsedCql {
     // the text reaches Cassandra unchanged and is rejected there.
     private static final char DEFAULT_MASKED_HASH = (char) 0xE002;
 
+    // SqlParser also treats '`' as a MySQL backtick-quoted identifier opener, which swallows placeholders until the next '`'
+    // (or EOF) and hides mixed parameter styles. CQL has no backtick quotes, so '`' outside literals and comments is masked too.
+    private static final char DEFAULT_MASKED_BACKTICK = (char) 0xE003;
+
+    private static final char FAST_PROBE_PRIVATE_USE_LIMIT = (char) 0xE02F;
+
     private static final char LAST_PRIVATE_USE_CHAR = (char) 0xF8FF;
 
     private static final SqlParser.Tokenizer CQL_TOKENIZER = SqlParser.tokenizer(SqlParser.TokenizerConfig.builder()
@@ -206,7 +212,8 @@ public final class ParsedCql {
             .withoutSeparator("?||")
             .build());
 
-    private static final BracketMask DEFAULT_BRACKET_MASK = new BracketMask(DEFAULT_MASKED_LEFT_BRACKET, DEFAULT_MASKED_RIGHT_BRACKET, DEFAULT_MASKED_HASH);
+    private static final BracketMask DEFAULT_BRACKET_MASK = new BracketMask(DEFAULT_MASKED_LEFT_BRACKET, DEFAULT_MASKED_RIGHT_BRACKET, DEFAULT_MASKED_HASH,
+            DEFAULT_MASKED_BACKTICK);
 
     private final String cql;
 
@@ -246,9 +253,12 @@ public final class ParsedCql {
      *
      * @param cql the non-null raw CQL statement to parse
      * @throws IllegalArgumentException if a recognized data operation contains a named placeholder with an empty name,
-     *         mixes parameter styles ({@code ?}, {@code :name}, {@code #{name}}), or contains a MyBatis placeholder
-     *         missing its closing brace; also if brackets, or a {@code #} that does not open a MyBatis marker, require
-     *         masking but fewer than three unused mask characters are available
+     *         a native named placeholder that is backtick-quoted or whose name runs into a backtick ({@code :`x`},
+     *         {@code :x`y`}, {@code {f::`x`}}), a native named placeholder whose unquoted name runs into a string literal or
+     *         quoted identifier ({@code :x'a'}, {@code :x"a"}, {@code {f::x'a'}}), mixes parameter styles ({@code ?},
+     *         {@code :name}, {@code #{name}}; markers between backticks count, since a backtick is ordinary text in CQL), or
+     *         contains a MyBatis placeholder missing its closing brace; also if brackets, backticks, or a {@code #} that does
+     *         not open a MyBatis marker require masking but fewer than four unused mask characters are available
      */
     private ParsedCql(final String cql) throws IllegalArgumentException {
         this.cql = cql.trim();
@@ -259,7 +269,7 @@ public final class ParsedCql {
         // them and treat quote characters, "--", "#" or "/*" inside them as literal/comment starts. Each complete
         // constant is therefore replaced by an opaque placeholder before tokenization and restored when appended.
         // Ordinary quoted CQL literals treat backslashes as data; double them temporarily for the SQL tokenizer.
-        // Collection brackets and bare '#' are masked too (see BracketMask), with private-use characters that the
+        // Collection brackets, bare '#' and '`' are masked too (see BracketMask), with private-use characters that the
         // statement does not contain.
         final boolean hasBrackets = this.cql.indexOf('[') >= 0 || this.cql.indexOf(']') >= 0;
         BracketMask bracketMask = hasBrackets ? BracketMask.of(this.cql) : null;
@@ -279,17 +289,18 @@ public final class ParsedCql {
             return;
         }
 
-        if (bracketMask == null && hasBareHash(this.cql)) {
-            // Unmasked, SqlParser would drop a bare '#' and the rest of its line as a MySQL hash comment (see DEFAULT_MASKED_HASH).
+        if (bracketMask == null && (hasBareHash(this.cql) || this.cql.indexOf('`') >= 0)) {
+            // Unmasked, SqlParser would drop a bare '#' and the rest of its line as a MySQL hash comment (see DEFAULT_MASKED_HASH)
+            // or swallow everything until the next '`' (or EOF) as a MySQL backtick-quoted identifier.
             bracketMask = BracketMask.of(this.cql);
 
             if (bracketMask == null) {
                 throw new IllegalArgumentException(
-                        "Cannot parse a CQL statement with '#' that contains every candidate mask character (U+E000-U+F8FF and all other usable non-ASCII characters)");
+                        "Cannot parse a CQL statement with '#' or '`' that contains every candidate mask character (U+E000-U+F8FF and all other usable non-ASCII characters)");
             }
         }
 
-        final List<String> dollarQuotedStrings = new ArrayList<>(0);
+        final List<String> dollarQuotedStrings = this.cql.contains("$$") ? new ArrayList<>(2) : List.of();
         final String maskedCql = maskCqlStrings(removeDoubleSlashComments(this.cql), dollarQuotedStrings, bracketMask);
         final List<String> words = (bracketMask == null ? CQL_TOKENIZER : bracketMask.tokenizer).tokenize(maskedCql);
         final boolean isOpSqlPrefix = isOpSqlPrefix(words);
@@ -303,8 +314,9 @@ public final class ParsedCql {
             try {
                 // [0] is the current {...} depth; [1] is 1 while scanning a $$...$$ string across tokens.
                 final int[] literalState = new int[2];
-                // The open '{' / '[' / '(' literals, subscripts, tuples and argument lists, innermost last.
-                final StringBuilder openContainers = new StringBuilder();
+                // The open '{' / '[' / '(' literals, subscripts, tuples and argument lists, innermost last (null when none can open).
+                final StringBuilder openContainers = maskedCql.indexOf('{') >= 0 || maskedCql.indexOf('(') >= 0
+                        || (bracketMask != null && maskedCql.indexOf(bracketMask.left) >= 0) ? new StringBuilder() : null;
                 final TokenReader tokens = new TokenReader(words);
 
                 while (tokens.hasNext()) {
@@ -320,7 +332,8 @@ public final class ParsedCql {
 
                     final int prevCurlyDepth = literalState[0];
                     // Innermost open container is '[' or '(' (not a '{' literal), so a ':' here cannot be a field separator.
-                    final boolean prevInsideNonLiteralContainer = openContainers.length() > 0 && openContainers.charAt(openContainers.length() - 1) != '{';
+                    final boolean prevInsideNonLiteralContainer = openContainers != null && openContainers.length() > 0
+                            && openContainers.charAt(openContainers.length() - 1) != '{';
                     // The token starts inside an unterminated dollar quote: nothing in it is a marker.
                     final boolean startsInDollarQuote = literalState[1] != 0;
                     final boolean dollarQuotedToken = updateLiteralState(literalState, openContainers, word, bracketMask);
@@ -334,21 +347,31 @@ public final class ParsedCql {
                     // Inside braces, a ':name' token right after an arithmetic operator is a marker (see the native-marker
                     // branch below), and it may be a map KEY ("{-:k: 1}"), with SqlParser gluing the separator to it.
                     final boolean nativeMarkerAfterOperatorInBraces = prevCurlyDepth > 0 && tokens.followsArithmeticOperator();
+                    // WHY: a ':name' token that starts an entry of a '{...}' literal, right after its '{' or a ',', is a map KEY
+                    // or set ELEMENT marker ("{:k: 'v'}", "{'a': 1, :k: 2}", "tags + {:tag}"): a ':' there cannot be a
+                    // key/value or field separator, which needs a key before it, and the CQL grammar accepts a bind marker
+                    // there as it does for a map value or list element (both rewritten here). It was left in the CQL
+                    // uncounted, so named binding never supplied its value. As after an operator, SqlParser may glue the
+                    // key's separator and value to it (TokenReader splits a marker glued to the '{' into a token of its own).
+                    final boolean nativeMarkerAtEntryStart = prevCurlyDepth > 0 && !prevInsideNonLiteralContainer && tokens.followsLiteralEntryStart()
+                            && word.length() > 1 && word.charAt(0) == _PREFIX_OF_NAMED_PARAMETER && isLiteralEntryMarkerNameStart(word.charAt(1));
+                    // Where a ':name' token may be a map key, its name ends before a glued key/value separator.
+                    final boolean nativeMarkerMayBeMapKey = nativeMarkerAfterOperatorInBraces || nativeMarkerAtEntryStart;
                     // Where a ':name' token is a marker rather than literal syntax (see the native-marker branch below).
                     final boolean nativeMarkerPosition = prevCurlyDepth == 0 || prevInsideNonLiteralContainer || tokens.followsLiteralValueSeparator()
-                            || tokens.followsArithmeticOperator();
+                            || tokens.followsArithmeticOperator() || nativeMarkerAtEntryStart;
                     // WHY: a ':name' token is skipped when it holds dollar-quoted text, but a marker ending a nested literal map
                     // key ("{{f: :x}:$$v$$}", masked ":x}:$$0$$}") or a map-key marker after an operator ("{-:k:$$v$$}") can
                     // have a complete dollar-quoted VALUE glued after its name, which left ":x" / ":k" in the CQL uncounted.
                     // As for "#{k}:$$v$$" (the MyBatis branch below), such a token is scanned when it does not start inside a dollar quote and its
                     // first "$$" lies after the marker name's end; a name that itself runs into "$$" is still never a marker.
                     final boolean nativeMarkerToken = !word.isEmpty() && word.charAt(0) == _PREFIX_OF_NAMED_PARAMETER
-                            && (!dollarQuotedToken || (!startsInDollarQuote && isDollarQuoteAfterNativeMarkerName(word, nativeMarkerAfterOperatorInBraces)));
+                            && (!dollarQuotedToken || (!startsInDollarQuote && isDollarQuoteAfterNativeMarkerName(word, nativeMarkerMayBeMapKey)));
                     // WHY: such a key may also carry its glued value marker ("{-:k::v}"), and so may a marker that ends a nested
                     // literal used as a map key ("{{f: :x}::v}", where the name ends at the '}'). The embedded branch would keep
                     // ":k" / ":x" as literal text, leaving that marker in the CQL uncounted, so the native-marker branch takes it.
                     final boolean nativeKeyWithEmbeddedValue = embeddedMarkerIndex > 0 && nativeMarkerToken && nativeMarkerPosition
-                            && (nativeMarkerAfterOperatorInBraces || word.lastIndexOf('}', embeddedMarkerIndex) > 0);
+                            && (nativeMarkerMayBeMapKey || word.lastIndexOf('}', embeddedMarkerIndex) > 0);
                     // Set when "field::name" markers left in the token are to be rewritten (see the loop after the branches).
                     boolean rewriteEmbeddedMarkers = false;
 
@@ -376,6 +399,12 @@ public final class ParsedCql {
 
                                 while (tokens.hasNext()) {
                                     word = tokens.next(literalState);
+
+                                    if (word.startsWith("/*")) {
+                                        // Block comments retained in "-- Keep comments" mode are unscanned and cannot close '#{...}'.
+                                        continue;
+                                    }
+
                                     updateLiteralState(literalState, openContainers, word, bracketMask);
                                     rightBracketIndex = word.indexOf('}');
 
@@ -395,13 +424,14 @@ public final class ParsedCql {
                                 content = markerContent.toString();
                             }
 
-                            // Restore brackets in property expressions such as #{ids[0]} too.
-                            final String namedParameter = unmaskBrackets(extractIbatisNamedParameter(content), bracketMask);
+                            // Restore the masked '[', ']', '#' and '`' characters and doubled backslashes inside quoted literals
+                            // in property expressions such as #{ids[0]} or #{`x`}.
+                            final String namedParameter = restoreParameterName(extractIbatisNamedParameter(content), bracketMask);
 
                             if (Strings.isEmpty(namedParameter)) {
-                                // The content is masked text: show '#', '[' and ']' as written, not their mask characters.
+                                // The content is masked text: show '#', '`', '[' and ']' as written, not their mask characters.
                                 throw new IllegalArgumentException(
-                                        "Invalid named parameter: #{" + unmaskBrackets(content, bracketMask) + "}. Parameter name cannot be empty.");
+                                        "Invalid named parameter: #{" + restoreParameterName(content, bracketMask) + "}. Parameter name cannot be empty.");
                             }
 
                             if (localNamedParameters == null) {
@@ -438,14 +468,43 @@ public final class ParsedCql {
                         // separator. Cassandra's grammar accepts a bind marker as that operand.
                         if (nativeMarkerPosition) {
                             if (word.length() == 1) {
-                                throw new IllegalArgumentException("Invalid named parameter: " + word + ". Parameter name cannot be empty.");
+                                // WHY: CQL has no backtick quoting, so a '`' is masked into a token separator and ":`x`" reaches
+                                // here as a bare ":" followed by the masked backtick. Reject it as backtick quoting (the bare ':'
+                                // would otherwise be reported as an empty name); read without the mask, SqlParser took "`x`" for a
+                                // quoted identifier and the marker became a '?' named "`x`", a name no Map key or property matches.
+                                if (isFollowedByBacktick(tokens, literalState, bracketMask)) {
+                                    throw backtickGluedNamedParameter(word, bracketMask);
+                                }
+
+                                // WHY the hint: a name separated from its ':' (": k", which Cassandra itself reads as the marker k)
+                                // reached here as a bare ':' too, and the message did not say how to write the marker.
+                                throw new IllegalArgumentException("Invalid named parameter: " + word
+                                        + ". Parameter name cannot be empty; write the name right after the ':' (as in :id), with no space between.");
                             } else {
-                                // WHY: after an operator inside braces the marker may be a map KEY ("{-:k: 1}", "{1 * :k:2}")
-                                // with the key/value separator (and an unspaced value) glued to it. Ending the name there keeps
-                                // the separator in the CQL; otherwise ":k:" became the marker "k:" and the CQL "{-? 1}".
-                                final int parameterNameEnd = nativeMarkerAfterOperatorInBraces ? literalNamedParameterNameEnd(word)
-                                        : namedParameterNameEnd(word, 1);
-                                final String namedParameter = word.substring(1, parameterNameEnd);
+                                // WHY: after an operator inside braces, or at the start of a literal entry, the marker may be a
+                                // map KEY ("{-:k: 1}", "{1 * :k:2}", "{:k:'v'}") with the key/value separator (and an unspaced
+                                // value) glued to it. Ending the name there keeps the separator in the CQL; otherwise ":k:"
+                                // became the marker "k:" and the CQL "{-? 1}".
+                                final int parameterNameEnd = nativeMarkerMayBeMapKey ? literalNamedParameterNameEnd(word) : namedParameterNameEnd(word, 1);
+
+                                // WHY: a name that runs to the end of its token is glued to the masked backtick starting the next
+                                // one (":x`y`", "::`x`", ":x::`y`", "{f: 1 + ::`x`}"). Without this check the marker would be named
+                                // "x" / ":" / "x::" and the backtick text left in the CQL ("?`y`"), which Cassandra rejects at
+                                // prepare; reject it like ":`x`".
+                                if (parameterNameEnd == word.length() && isFollowedByBacktick(tokens, literalState, bracketMask)) {
+                                    throw backtickGluedNamedParameter(word, bracketMask);
+                                }
+
+                                // WHY: SqlParser keeps a quote glued to the word before it, so a string literal or quoted
+                                // identifier glued to a marker (:x'a', :x"a", {f: :x'a'}) arrived in the marker's token,
+                                // and the unquoted name ran on into it: the literal vanished from the CQL ("a = ?") and became part
+                                // of the parameter name ("x'a'"), so positional values ran a different statement and a Map was
+                                // asked for a key it cannot hold. A quote right after a bind marker is a CQL syntax error.
+                                if (isQuoteGluedNamedParameter(word, 1, parameterNameEnd)) {
+                                    throw quoteGluedNamedParameter(word.substring(0, parameterNameEnd), bracketMask);
+                                }
+
+                                final String namedParameter = restoreParameterName(word.substring(1, parameterNameEnd), bracketMask);
 
                                 if (Strings.isEmpty(namedParameter)) {
                                     throw new IllegalArgumentException("Invalid named parameter: " + word + ". Parameter name cannot be empty.");
@@ -473,6 +532,15 @@ public final class ParsedCql {
                         }
                     }
 
+                    // WHY: the glued form of the backtick case above. "{f::`x`}" reaches here as a token ending in the field
+                    // separator plus a bare ':' ("{f::"), the masked backtick starting the next token, so neither marker scan
+                    // sees a name and the statement would be passed on unchanged with no parameter. Reject it with the same
+                    // message as ":`x`" (read without the backtick mask, it became "{f:?}" with a '?' named "`x`", a name no
+                    // Map key or property matches).
+                    if (literalState[0] > 0 && word.endsWith("::") && isFollowedByBacktick(tokens, literalState, bracketMask)) {
+                        throw backtickGluedNamedParameter(PREFIX_OF_NAMED_PARAMETER, bracketMask);
+                    }
+
                     // Rewrites each unspaced "field::name" marker in the token at brace depth > 0, left to right; a nested
                     // literal glued to an enclosing map's separator can carry more than one ("{{f::x}::v}").
                     while (rewriteEmbeddedMarkers) {
@@ -483,7 +551,18 @@ public final class ParsedCql {
                         }
 
                         final int parameterNameEnd = namedParameterNameEnd(word, markerIndex + 2);
-                        final String namedParameter = word.substring(markerIndex + 2, parameterNameEnd);
+
+                        // WHY: the glued field form of ":x`y`" ("{f::x`y`}", "{-:k::x`y`}"): see the native-marker branch.
+                        if (parameterNameEnd == word.length() && isFollowedByBacktick(tokens, literalState, bracketMask)) {
+                            throw backtickGluedNamedParameter(word.substring(markerIndex + 1), bracketMask);
+                        }
+
+                        // WHY: the glued field form of ":x'a'" ("{f::x'a'}"): see the native-marker branch.
+                        if (isQuoteGluedNamedParameter(word, markerIndex + 2, parameterNameEnd)) {
+                            throw quoteGluedNamedParameter(word.substring(markerIndex + 1, parameterNameEnd), bracketMask);
+                        }
+
+                        final String namedParameter = restoreParameterName(word.substring(markerIndex + 2, parameterNameEnd), bracketMask);
 
                         if (Strings.isEmpty(namedParameter)) {
                             throw new IllegalArgumentException("Invalid named parameter in literal token: " + word);
@@ -522,7 +601,9 @@ public final class ParsedCql {
     /**
      * Updates brace/dollar-quote state and the stack of open <code>'&#123;'</code>/{@code '['}/{@code '('} containers
      * (innermost last; brackets appear here as the characters of {@code bracketMask}, and are not tracked when it is
-     * {@code null}), and reports whether any part of this token is dollar quoted.
+     * {@code null}), and reports whether any part of this token is dollar quoted. {@code openContainers} is {@code null}
+     * when the statement has no character that can open a container; the brace depth in {@code state[0]} is then still
+     * tracked, but no container stack is kept.
      */
     private static boolean updateLiteralState(final int[] state, final StringBuilder openContainers, final String word, final BracketMask bracketMask) {
         boolean dollarQuotedToken = state[1] != 0;
@@ -558,18 +639,24 @@ public final class ParsedCql {
                 i++;
             } else if (ch == '{') {
                 state[0]++;
-                openContainers.append('{');
+
+                if (openContainers != null) {
+                    openContainers.append('{');
+                }
             } else if (ch == '}' && state[0] > 0) {
                 state[0]--;
-                final int index = openContainers.lastIndexOf("{");
-                openContainers.setLength(index < 0 ? 0 : index); // also drops any '[' / '(' left unclosed inside the braces
-            } else if (ch == '(') {
+
+                if (openContainers != null) {
+                    final int index = openContainers.lastIndexOf("{");
+                    openContainers.setLength(index < 0 ? 0 : index); // also drops any '[' / '(' left unclosed inside the braces
+                }
+            } else if (openContainers != null && ch == '(') {
                 openContainers.append('(');
-            } else if (ch == ')' && openContainers.length() > 0 && openContainers.charAt(openContainers.length() - 1) == '(') {
+            } else if (openContainers != null && ch == ')' && openContainers.length() > 0 && openContainers.charAt(openContainers.length() - 1) == '(') {
                 openContainers.setLength(openContainers.length() - 1);
-            } else if (bracketMask != null && ch == bracketMask.left) {
+            } else if (openContainers != null && bracketMask != null && ch == bracketMask.left) {
                 openContainers.append('[');
-            } else if (bracketMask != null && ch == bracketMask.right && openContainers.length() > 0
+            } else if (openContainers != null && bracketMask != null && ch == bracketMask.right && openContainers.length() > 0
                     && openContainers.charAt(openContainers.length() - 1) == '[') {
                 openContainers.setLength(openContainers.length() - 1);
             }
@@ -591,7 +678,8 @@ public final class ParsedCql {
     /**
      * Returns {@code true} if the first {@code $$} of a token that starts with a native {@code :name} marker lies at or after
      * the end of that marker's name (as the native-marker branch computes it: {@link #literalNamedParameterNameEnd(String)}
-     * for a possible map key after an arithmetic operator inside braces, otherwise {@link #namedParameterNameEnd(String, int)}),
+     * for a possible map key after an arithmetic operator inside braces or at the start of a literal entry, otherwise
+     * {@link #namedParameterNameEnd(String, int)}),
      * so the dollar-quoted text is glued after the marker rather than part of its name.
      */
     private static boolean isDollarQuoteAfterNativeMarkerName(final String word, final boolean mayBeMapKey) {
@@ -680,6 +768,8 @@ public final class ParsedCql {
         private boolean lastLiteralValueSeparator;
         private boolean previousArithmeticOperator;
         private boolean lastArithmeticOperator;
+        private boolean previousLiteralEntryStart;
+        private boolean lastLiteralEntryStart;
 
         TokenReader(final List<String> words) {
             this.words = words;
@@ -692,7 +782,20 @@ public final class ParsedCql {
         String next(final int[] literalState) {
             final String word = pendingWord == null ? words.get(index++) : pendingWord;
             final int start = pendingWord == null ? 0 : pendingStart;
-            final int splitIndex = literalState[1] != 0 || word.startsWith("/*", start) ? -1 : indexOfGluedLiteralIbatisParameter(word, start, literalState[0]);
+            int splitIndex = -1;
+
+            if (literalState[1] == 0 && !word.startsWith("/*", start)) {
+                splitIndex = indexOfGluedLiteralIbatisParameter(word, start, literalState[0]);
+
+                // A native marker glued to a literal's opening brace ("{:k:'v'}", "{:a") is split off as well, so the
+                // native-marker branch sees it as a token of its own that starts a literal entry.
+                final int entryMarkerIndex = indexOfGluedLiteralEntryMarker(word, start);
+
+                if (entryMarkerIndex > start && (splitIndex <= start || entryMarkerIndex < splitIndex)) {
+                    splitIndex = entryMarkerIndex;
+                }
+            }
+
             final String result;
 
             if (splitIndex > start) {
@@ -714,13 +817,35 @@ public final class ParsedCql {
             }
 
             previousArithmeticOperator = lastArithmeticOperator;
+            previousLiteralEntryStart = lastLiteralEntryStart;
 
             if (!isCommentOrSpaceToken(result)) {
                 // Only an exact single-character operator token: SqlParser keeps "+=", "->", "||" etc. as tokens of their own.
                 lastArithmeticOperator = result.length() == 1 && "+-*/%".indexOf(result.charAt(0)) >= 0;
+                // A ',' token, or a token ending in a literal's opening '{' (not a MyBatis "#{"); the caller checks that the
+                // innermost open container is a '{' literal.
+                lastLiteralEntryStart = SK.COMMA.equals(result) || (result.endsWith("{") && !result.endsWith(LEFT_OF_IBATIS_NAMED_PARAMETER));
             }
 
             return result;
+        }
+
+        /**
+         * Returns {@code true} if the previous non-blank, non-comment token is a {@code ,} or ends in an opening
+         * <code>&#123;</code> that is not part of a MyBatis marker, so the current token starts an entry if the innermost
+         * open container is a <code>&#123;...&#125;</code> literal.
+         */
+        boolean followsLiteralEntryStart() {
+            return previousLiteralEntryStart;
+        }
+
+        /** Returns the first character of the next token without consuming it, or {@code 0} if there is none. */
+        char peekFirstChar() {
+            if (pendingWord != null) {
+                return pendingWord.charAt(pendingStart);
+            }
+
+            return index < words.size() && !words.get(index).isEmpty() ? words.get(index).charAt(0) : 0;
         }
 
         boolean followsLiteralValueSeparator() {
@@ -791,6 +916,114 @@ public final class ParsedCql {
     }
 
     /**
+     * Finds a native {@code :name} marker glued to a literal's opening brace ({@code {:k:'v'}}, {@code {:a}): returns the
+     * index of the {@code ':'} that directly follows a <code>&#123;</code> (outside quoted literals, and not the brace of a
+     * MyBatis <code>#&#123;</code>) and is followed by the start of a name (see
+     * {@link #isLiteralEntryMarkerNameStart(char)}), or -1.
+     *
+     * @param word the token containing the unconsumed span
+     * @param fromIndex the inclusive start of the unconsumed span
+     * @return the marker's index in {@code word}, or {@code -1} if no split is needed
+     */
+    private static int indexOfGluedLiteralEntryMarker(final String word, final int fromIndex) {
+        if (word.indexOf("{:", fromIndex) < 0) {
+            return -1;
+        }
+
+        char quoteChar = 0;
+
+        for (int i = fromIndex, len = word.length(); i + 2 < len; i++) {
+            final char ch = word.charAt(i);
+
+            if (quoteChar != 0) {
+                if (ch == '\\') {
+                    i++;
+                } else if (ch == quoteChar) {
+                    if (i + 1 < len && word.charAt(i + 1) == quoteChar) {
+                        i++;
+                    } else {
+                        quoteChar = 0;
+                    }
+                }
+            } else if (ch == '\'' || ch == '"') {
+                quoteChar = ch;
+            } else if (ch == '{' && word.charAt(i + 1) == _PREFIX_OF_NAMED_PARAMETER && (i == 0 || word.charAt(i - 1) != '#')
+                    && isLiteralEntryMarkerNameStart(word.charAt(i + 2))) {
+                return i + 1;
+            }
+        }
+
+        return -1;
+    }
+
+    /**
+     * Returns {@code true} if {@code ch}, the character after the {@code ':'} of a marker that starts a
+     * <code>&#123;...&#125;</code> literal entry, starts a name: a letter, {@code _} or the {@code "} of a quoted name. Anything
+     * else ({@code {b: 3, :2}}, {@code {::x}}, a lone {@code ':'}) is left as literal text, as before.
+     */
+    private static boolean isLiteralEntryMarkerNameStart(final char ch) {
+        return Character.isLetter(ch) || ch == '_' || ch == '"';
+    }
+
+    /**
+     * Returns {@code true} if the next token starts with a masked backtick outside any dollar quote, that is, if a marker
+     * name ending the current token is glued to a {@code `}. {@code bracketMask} is never {@code null} when the statement
+     * contains a backtick.
+     */
+    private static boolean isFollowedByBacktick(final TokenReader tokens, final int[] literalState, final BracketMask bracketMask) {
+        return bracketMask != null && literalState[1] == 0 && tokens.peekFirstChar() == bracketMask.backtick;
+    }
+
+    /**
+     * Creates the exception for a native named marker glued to a backtick ({@code :`x`}, {@code :x`y`},
+     * {@code {f::`x`}}): CQL has no backtick quoting, so the marker would otherwise get a wrong name.
+     *
+     * @param markerText the marker text before the backtick (possibly masked), for example {@code ":"} or {@code ":x"}
+     */
+    private static IllegalArgumentException backtickGluedNamedParameter(final String markerText, final BracketMask bracketMask) {
+        return new IllegalArgumentException("Invalid named parameter: " + restoreParameterName(markerText, bracketMask)
+                + "`...`. Backtick-quoted parameter names are not supported in CQL; write the name unquoted, for example :name.");
+    }
+
+    /**
+     * Returns {@code true} if the marker name {@code word[nameStart, nameEnd)} is unquoted (does not start with {@code '}
+     * or {@code "}) but contains a {@code '} or {@code "}: a string literal or quoted identifier glued to the marker, which
+     * SqlParser leaves in the marker's token ({@code :x'a'}, {@code :x"a"}).
+     */
+    private static boolean isQuoteGluedNamedParameter(final String word, final int nameStart, final int nameEnd) {
+        if (nameStart >= nameEnd) {
+            return false;
+        }
+
+        final char first = word.charAt(nameStart);
+
+        if (first == '\'' || first == '"') {
+            return false;
+        }
+
+        for (int i = nameStart + 1; i < nameEnd; i++) {
+            final char ch = word.charAt(i);
+
+            if (ch == '\'' || ch == '"') {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Creates the exception for a native named marker whose unquoted name runs into a glued string literal or quoted
+     * identifier ({@code :x'a'}, {@code {f::x"a"}}).
+     *
+     * @param markerText the marker text including the glued quote (possibly masked), for example {@code ":x'a'"}
+     */
+    private static IllegalArgumentException quoteGluedNamedParameter(final String markerText, final BracketMask bracketMask) {
+        return new IllegalArgumentException("Invalid named parameter: " + restoreParameterName(markerText, bracketMask)
+                + ". An unquoted parameter name cannot contain ' or \"; a string literal or quoted identifier glued to a named parameter is not valid CQL.");
+    }
+
+    /**
      * Returns the end of the marker name that starts at {@code parameterNameStart} in {@code word}. SqlParser leaves the
      * braces that close enclosing literals attached to a marker (<code>:street&#125;</code> in
      * <code>&#123;street: :street&#125;</code>), and, when such a literal is itself a map key, the glued separator and value
@@ -815,8 +1048,8 @@ public final class ParsedCql {
     }
 
     /**
-     * Returns the end of the name of a {@code :name} token that follows an arithmetic operator inside braces, where it
-     * may be a map key. An unquoted name ends before a glued map key/value separator ({@code k} in {@code :k:2}, and
+     * Returns the end of the name of a {@code :name} token that follows an arithmetic operator inside braces or starts an
+     * entry of a <code>&#123;...&#125;</code> literal, where it may be a map key. An unquoted name ends before a glued map key/value separator ({@code k} in {@code :k:2}, and
      * in <code>:k&#125;:</code> for a key that closes a nested literal); without one, the name ends as in
      * {@link #namedParameterNameEnd(String, int)}. A quoted name
      * ({@code :"k"}) needs no check (SqlParser ends the token at its closing quote), and a {@code ':'} directly after
@@ -919,9 +1152,11 @@ public final class ParsedCql {
      * still recognizes as dollar quoted. Backslashes in ordinary quoted literals/identifiers are doubled temporarily
      * because SqlParser recognizes backslash escaping while CQL does not. If {@code bracketMask} is not {@code null},
      * every {@code [} / {@code ]} outside quoted regions, dollar-quoted constants and comments is replaced by its
-     * left / right character, and every {@code #} there that does not open a MyBatis <code>#&#123;</code> marker by its
-     * hash character. A {@code $$} inside an ordinary quoted region or comment is left untouched, and an
-     * unterminated {@code $$} is left as-is.
+     * left / right character, every {@code #} there that does not open a MyBatis <code>#&#123;</code> marker by its
+     * hash character, and every {@code `} there by its backtick character (CQL has no backtick quoting, while SqlParser
+     * would read everything up to the next {@code `}, or to the end, as one MySQL quoted identifier and hide the markers
+     * in it). A {@code $$} inside an ordinary quoted region or comment is left untouched, and an unterminated
+     * {@code $$} is left as-is.
      * {@code //} comments must already have been removed (see {@link #removeDoubleSlashComments(String)}).
      */
     private static String maskCqlStrings(final String cql, final List<String> dollarQuotedStrings, final BracketMask bracketMask) {
@@ -988,6 +1223,8 @@ public final class ParsedCql {
                 result.append(bracketMask.right);
             } else if (maskBrackets && ch == '#' && (i + 1 >= len || cql.charAt(i + 1) != '{')) {
                 result.append(bracketMask.hash); // not a CQL comment: keep it out of SqlParser's MySQL hash-comment handling
+            } else if (maskBrackets && ch == '`') {
+                result.append(bracketMask.backtick); // CQL has no backtick quotes: keep it out of SqlParser's MySQL identifier quoting
             } else {
                 result.append(ch);
             }
@@ -998,7 +1235,7 @@ public final class ParsedCql {
 
     /**
      * Appends a token to {@code result}, reversing {@link #maskCqlStrings(String, List, BracketMask)}: restores
-     * dollar-quoted constants, masked brackets and masked {@code #}, and removes the extra backslash from every encoded pair
+     * dollar-quoted constants, masked brackets, masked {@code #} and masked {@code `}, and removes the extra backslash from every encoded pair
      * inside an ordinary quoted region.
      * Placeholder-like text inside an ordinary quoted region, and comment tokens (retained only in "-- Keep comments"
      * mode), are left untouched.
@@ -1007,8 +1244,8 @@ public final class ParsedCql {
             final BracketMask bracketMask) {
         final boolean maskBrackets = bracketMask != null;
 
-        if (isCommentOrSpaceToken(word) || (word.indexOf("$$") < 0 && word.indexOf('\\') < 0
-                && !(maskBrackets && (word.indexOf(bracketMask.left) >= 0 || word.indexOf(bracketMask.right) >= 0 || word.indexOf(bracketMask.hash) >= 0)))) {
+        if (isCommentOrSpaceToken(word) || (word.indexOf("$$") < 0 && word.indexOf('\\') < 0 && !(maskBrackets && (word.indexOf(bracketMask.left) >= 0
+                || word.indexOf(bracketMask.right) >= 0 || word.indexOf(bracketMask.hash) >= 0 || word.indexOf(bracketMask.backtick) >= 0)))) {
             result.append(word);
             return;
         }
@@ -1057,6 +1294,8 @@ public final class ParsedCql {
                 result.append(']');
             } else if (maskBrackets && ch == bracketMask.hash) {
                 result.append('#');
+            } else if (maskBrackets && ch == bracketMask.backtick) {
+                result.append('`');
             } else {
                 result.append(ch);
             }
@@ -1064,11 +1303,48 @@ public final class ParsedCql {
     }
 
     /**
-     * Replaces the masked bracket and hash characters in {@code text} with {@code [} / {@code ]} / {@code #}; returns it
-     * as-is if {@code bracketMask} is {@code null}.
+     * Restores masked characters and doubled backslashes inside quoted literals/identifiers on an extracted parameter name
+     * (reversing {@link #maskCqlStrings(String, List, BracketMask)} on text that will not pass through {@code appendRestoredCqlStrings}).
+     */
+    private static String restoreParameterName(final String text, final BracketMask bracketMask) {
+        final String unmasked = unmaskBrackets(text, bracketMask);
+
+        if (unmasked.indexOf('\\') < 0) {
+            return unmasked;
+        }
+
+        final StringBuilder sb = new StringBuilder(unmasked.length());
+        char quoteChar = 0;
+
+        for (int i = 0, len = unmasked.length(); i < len; i++) {
+            final char ch = unmasked.charAt(i);
+            sb.append(ch);
+
+            if (quoteChar != 0) {
+                if (ch == '\\' && i + 1 < len && unmasked.charAt(i + 1) == '\\') {
+                    i++;
+                } else if (ch == quoteChar) {
+                    if (i + 1 < len && unmasked.charAt(i + 1) == quoteChar) {
+                        sb.append(unmasked.charAt(++i));
+                    } else {
+                        quoteChar = 0;
+                    }
+                }
+            } else if (ch == '\'' || ch == '"') {
+                quoteChar = ch;
+            }
+        }
+
+        return sb.length() == unmasked.length() ? unmasked : sb.toString();
+    }
+
+    /**
+     * Replaces the masked bracket, hash and backtick characters in {@code text} with {@code [} / {@code ]} / {@code #} / {@code `};
+     * returns it as-is if {@code bracketMask} is {@code null}.
      */
     private static String unmaskBrackets(final String text, final BracketMask bracketMask) {
-        return bracketMask == null ? text : text.replace(bracketMask.left, '[').replace(bracketMask.right, ']').replace(bracketMask.hash, '#');
+        return bracketMask == null ? text
+                : text.replace(bracketMask.left, '[').replace(bracketMask.right, ']').replace(bracketMask.hash, '#').replace(bracketMask.backtick, '`');
     }
 
     /**
@@ -1086,40 +1362,57 @@ public final class ParsedCql {
     }
 
     /**
-     * Three unused non-ASCII characters standing in for {@code [}, {@code ]} and a bare {@code #} (one that does not
-     * open a MyBatis marker) during tokenization, plus the tokenizer that treats them as single-character separators.
-     * Private-use characters are preferred.
+     * Four unused non-ASCII characters standing in for {@code [}, {@code ]}, a bare {@code #} (one that does not
+     * open a MyBatis marker), and {@code `} during tokenization, plus the tokenizer that treats them as single-character
+     * separators. Private-use characters are preferred.
      */
     private static final class BracketMask {
         final char left;
         final char right;
         final char hash;
+        final char backtick;
         final SqlParser.Tokenizer tokenizer;
 
-        BracketMask(final char left, final char right, final char hash) {
+        BracketMask(final char left, final char right, final char hash, final char backtick) {
             this.left = left;
             this.right = right;
             this.hash = hash;
+            this.backtick = backtick;
             // The default separators also include PostgreSQL JSON operators that start with '?' ("?-", "?|", "?&",
             // "?#", "?-|", "?||"). CQL has none of them, and keeping them would glue a bind marker to the next
             // character, so that "a = ?-1" yields the token "?-" and the marker is not counted.
             // CQL's slice operator ".." (for example "m[:from..:to]") is added as a separator: '.' and ':' are not
             // separators, so ":from..:to" would otherwise be ONE token, read as a single marker named "from..:to".
-            this.tokenizer = SqlParser
-                    .tokenizer(CQL_TOKENIZER.tokenizerConfig().toBuilder().withSeparator(left).withSeparator(right).withSeparator(hash).build());
+            this.tokenizer = SqlParser.tokenizer(
+                    CQL_TOKENIZER.tokenizerConfig().toBuilder().withSeparator(left).withSeparator(right).withSeparator(hash).withSeparator(backtick).build());
         }
 
         /**
          * Returns the cached default mask, or, if the statement already contains one of its characters (anywhere,
-         * including literals and comments), a mask built from the first three usable characters the statement does not
+         * including literals and comments), a mask built from the first four usable characters the statement does not
          * contain, so that a real character is never mistaken for a masked one on restore. Private-use characters
          * are tried first, then any other non-ASCII BMP character that SqlParser gives no meaning of its own (not a
-         * surrogate, whitespace or identifier character). Returns {@code null} if fewer than three usable characters
+         * surrogate, whitespace or identifier character). Returns {@code null} if fewer than four usable characters
          * are absent from the statement.
          */
         static BracketMask of(final String cql) {
-            if (cql.indexOf(DEFAULT_MASKED_LEFT_BRACKET) < 0 && cql.indexOf(DEFAULT_MASKED_RIGHT_BRACKET) < 0 && cql.indexOf(DEFAULT_MASKED_HASH) < 0) {
+            if (cql.indexOf(DEFAULT_MASKED_LEFT_BRACKET) < 0 && cql.indexOf(DEFAULT_MASKED_RIGHT_BRACKET) < 0 && cql.indexOf(DEFAULT_MASKED_HASH) < 0
+                    && cql.indexOf(DEFAULT_MASKED_BACKTICK) < 0) {
                 return DEFAULT_BRACKET_MASK;
+            }
+
+            final char[] maskChars = new char[4];
+            int found = 0;
+
+            // Probe a small private-use window via indexOf before allocating an 8 KB BMP BitSet.
+            for (int ch = DEFAULT_MASKED_LEFT_BRACKET; ch <= FAST_PROBE_PRIVATE_USE_LIMIT && found < maskChars.length; ch++) {
+                if (cql.indexOf((char) ch) < 0) {
+                    maskChars[found++] = (char) ch;
+                }
+            }
+
+            if (found == maskChars.length) {
+                return new BracketMask(maskChars[0], maskChars[1], maskChars[2], maskChars[3]);
             }
 
             final BitSet used = new BitSet(Character.MAX_VALUE + 1);
@@ -1128,10 +1421,7 @@ public final class ParsedCql {
                 used.set(cql.charAt(i));
             }
 
-            final char[] maskChars = new char[3];
-            int found = 0;
-
-            for (int ch = DEFAULT_MASKED_LEFT_BRACKET; ch <= LAST_PRIVATE_USE_CHAR && found < maskChars.length; ch++) {
+            for (int ch = FAST_PROBE_PRIVATE_USE_LIMIT + 1; ch <= LAST_PRIVATE_USE_CHAR && found < maskChars.length; ch++) {
                 if (!used.get(ch)) {
                     maskChars[found++] = (char) ch;
                 }
@@ -1143,7 +1433,7 @@ public final class ParsedCql {
                 }
             }
 
-            return found < maskChars.length ? null : new BracketMask(maskChars[0], maskChars[1], maskChars[2]);
+            return found < maskChars.length ? null : new BracketMask(maskChars[0], maskChars[1], maskChars[2], maskChars[3]);
         }
 
         // A mask character must stay a lone separator token: SqlParser joins identifier characters into words (and
@@ -1303,9 +1593,12 @@ public final class ParsedCql {
      * @param cql the non-null CQL text; the untrimmed string is used as the cache key when eligible
      * @return an immutable parsed result, newly created or retrieved from the cache
      * @throws IllegalArgumentException if {@code cql} is null; if a recognized data operation contains an empty
-     *         named placeholder, mixed parameter styles, or a MyBatis placeholder missing its closing brace;
-     *         or if brackets, or a {@code #} that does not open a MyBatis marker, require masking but fewer than three
-     *         unused mask characters are available
+     *         named placeholder, a native named placeholder that is backtick-quoted or whose name runs into a backtick
+     *         ({@code :`x`}, {@code :x`y`}, {@code {f::`x`}}) or, unquoted, into a string literal or quoted identifier
+     *         ({@code :x'a'}, {@code :x"a"}), mixed parameter styles (markers between backticks count,
+     *         since a backtick is ordinary text in CQL), or a MyBatis placeholder missing its closing brace;
+     *         or if brackets, backticks, or a {@code #} that does not open a MyBatis marker require masking but fewer
+     *         than four unused mask characters are available
      */
     public static ParsedCql parse(final String cql) throws IllegalArgumentException {
         N.checkArgNotNull(cql, cs.cql);
@@ -1428,6 +1721,18 @@ public final class ParsedCql {
      * still counted: {@code DELETE FROM t WHERE k = ? # AND c = ?} keeps its text and has two parameters (Cassandra
      * rejects the {@code #} when the statement is prepared). A statement that starts with such a {@code #} is not a
      * recognized data operation.</p>
+     * <p>CQL has no backtick quoting either: outside string literals, dollar-quoted constants and comments a {@code `} is
+     * ordinary text, and markers between backticks are still counted, so {@code a = :a AND b = `?`} is rejected for mixing
+     * parameter styles. A native named marker that is backtick-quoted or whose name runs into a backtick ({@code :`x`},
+     * {@code :x`y`}, {@code `:x`}, {@code ::`x`}, {@code {f::`x`}}) is rejected with an {@link IllegalArgumentException}
+     * (Cassandra would reject the backtick when the statement is prepared); a marker separated from a backtick by
+     * whitespace ({@code :x `y`}) is not. Inside a MyBatis
+     * marker, backticks are part of the property name: {@code #{a`b}} and {@code #{`x`}} contribute the names
+     * {@code a`b} and {@code `x`} (the whole marker is replaced by {@code ?}, so no backtick reaches Cassandra).
+     * Likewise, a native named marker whose unquoted name runs into a string literal or quoted identifier glued to it
+     * ({@code :x'a'}, {@code :x"a"}, {@code {f: :x'a'}}, {@code {f::x'a'}}) is rejected with an
+     * {@link IllegalArgumentException} instead of taking the literal into its name; a quoted name such as {@code :"x"} is
+     * not affected.</p>
      * <p>Statements whose first keyword is not a recognized data operation are not scanned for
      * placeholders; only surrounding whitespace and trailing semicolons are removed.</p>
      *
@@ -1442,24 +1747,27 @@ public final class ParsedCql {
      * <p>MyBatis property names are trimmed, and attributes after the first comma are ignored: for example,
      * {@code #{ userId, jdbcType=BIGINT }} contributes the name {@code userId} to {@link #namedParameters()}.</p>
      *
-     * <p><b>Known limitation.</b> Inside braces, a native named marker ({@code :name}) is recognized only when it follows a map/UDT field
+     * <p>Inside braces, a native named marker ({@code :name}) is recognized when it follows a map/UDT field
      * separator ({@code {street: :street}}, {@code {street::street}}), follows an arithmetic operator
      * ({@code +}, {@code -}, {@code *}, {@code /} or {@code %}; for example <code>&#123;f: 1 + :x&#125;</code>,
-     * <code>&#123;'a': -:x&#125;</code> or the second marker of <code>&#123;f: :x - :y&#125;</code>), or sits directly
-     * inside a {@code [...]} or
-     * {@code (...)} nested in the braces (for example the tuple in {@code {loc: (:lat, :lon)}}). A native named marker written directly after <code>&#123;</code> or after {@code ,} inside braces — for example
-     * <code>tags + &#123;:tag&#125;</code> or
-     * <code>&#123;:a, :b&#125;</code> — is <i>not</i> rewritten and is <i>not</i> counted: <code>&#123;</code>
-     * does not start a new token, and a named marker after {@code ,} inside braces is taken for a map key. The same
-     * applies to a native marker that follows a type hint in a field or map value, such as
-     * <code>&#123;f: (int) :x&#125;</code>: it cannot be told apart from a tuple map key followed by its separator,
-     * as in <code>&#123;(1, 2) :3&#125;</code>. Such a
-     * statement reaches the driver with the native marker still in it and will not bind correctly.
-     * Binding a whole collection, for example {@code tags = tags + ?} with a {@code Set} value, or writing the
-     * statement with positional {@code ?} markers avoids this parser limitation.</p>
+     * <code>&#123;'a': -:x&#125;</code> or the second marker of <code>&#123;f: :x - :y&#125;</code>), sits directly
+     * inside a {@code [...]} or {@code (...)} nested in the braces (for example the tuple in {@code {loc: (:lat, :lon)}}),
+     * or starts an entry of the literal, directly after its <code>&#123;</code> or a {@code ,}, as a map key or set
+     * element whose name starts with a letter, {@code _} or {@code "}: <code>tags + &#123;:tag&#125;</code>,
+     * <code>&#123;:a, :b&#125;</code>, <code>&#123;:k: 'v'&#125;</code> and <code>&#123;'a': 1, :k::v&#125;</code> become
+     * <code>tags + &#123;?&#125;</code>, <code>&#123;?, ?&#125;</code>, <code>&#123;?: 'v'&#125;</code> and
+     * <code>&#123;'a': 1, ?:?&#125;</code>.</p>
+     *
+     * <p><b>Known limitation.</b> A native marker that follows a type hint in a field or map value, such as
+     * <code>&#123;f: (int) :x&#125;</code>, is <i>not</i> rewritten and is <i>not</i> counted: it cannot be told apart from
+     * a tuple map key followed by its separator, as in <code>&#123;(1, 2) :3&#125;</code>. Such a statement reaches the
+     * driver with the native marker still in it and will not bind correctly. Writing the statement with positional
+     * {@code ?} markers avoids this parser limitation.</p>
      *
      * <p>Marker recognition does not verify whether Cassandra accepts a marker in that location. Callers use
-     * this text for statement preparation; grammar and server-version compatibility are outside this parser's scope.</p>
+     * this text for statement preparation; grammar and server-version compatibility are outside this parser's scope.
+     * Cassandra 5.0, for example, rejects any bind marker inside a list, set or map literal ("bind variables are not
+     * supported inside collection literals"), while it accepts one in a UDT literal or a subscript ({@code m[?] = ?}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

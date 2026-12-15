@@ -316,4 +316,71 @@ public class BigQueryExecutorDeepReview2026MappingTest extends TestBase {
             return computed;
         }
     }
+
+    // A parity check, not a regression test: with abacus-common 8.3.4, propInfo.clazz already equals jsonXmlType.javaType() for
+    // both a @JsonXmlField(type = ...) property and a type variable bound by a subclass, so converting a scalar cell to the raw
+    // class (as the earlier code did) gives the same Long and StringBuilder. The case where the type arguments matter is
+    // extractDataConvertsScalarCellsWithThePropertyTypeArgumentsLikeToList below.
+    @Test
+    public void extractDataHonorsJsonXmlTypeAndBoundTypeVariableProperties() {
+        final FieldList fields = FieldList.of(Field.of("typed", StandardSQLTypeName.INT64), Field.of("value", StandardSQLTypeName.STRING));
+        final FieldValueList row = FieldValueList.of(Arrays.asList(primitive("42"), primitive("abc")), fields);
+        final com.google.cloud.bigquery.TableResult tableResult = org.mockito.Mockito.mock(com.google.cloud.bigquery.TableResult.class);
+        org.mockito.Mockito.when(tableResult.getSchema()).thenReturn(com.google.cloud.bigquery.Schema.of(fields));
+        org.mockito.Mockito.when(tableResult.getTotalRows()).thenReturn(1L);
+        org.mockito.Mockito.when(tableResult.iterateAll()).thenReturn(List.of(row));
+
+        final com.landawn.abacus.util.Dataset dataset = BigQueryExecutor.extractData(tableResult, SbBoxWithTypedObject.class);
+        assertEquals(Long.valueOf(42L), dataset.getColumn("typed").get(0));
+        org.junit.jupiter.api.Assertions.assertInstanceOf(StringBuilder.class, dataset.getColumn("value").get(0));
+        assertEquals("abc", dataset.getColumn("value").get(0).toString());
+    }
+
+    /**
+     * A non-text cell that is not already of the property's class is converted with the property's full type, type arguments
+     * included, as toEntity converts it. The client hands a top-level RANGE cell over as a {@code Range}, which a
+     * {@code List<String>} or {@code Set<Long>} property cannot take: converting to the raw {@code List}/{@code Set} class
+     * (the earlier code) wrapped the Range itself, so the Dataset column, and every bean later built from it, held a {@code List<String>}
+     * whose element is a Range (heap pollution, ClassCastException only on element access), while toList rejected the same row.
+     * Now extractData rejects it with the same exception as toList. RED before the fix (no exception, Range element).
+     */
+    @Test
+    public void extractDataConvertsScalarCellsWithThePropertyTypeArgumentsLikeToList() {
+        final com.google.cloud.bigquery.FieldElementType dateElement = com.google.cloud.bigquery.FieldElementType.newBuilder().setType("DATE").build();
+        final com.google.cloud.bigquery.Range range = com.google.cloud.bigquery.Range.of("[2020-01-01, 2020-02-01)", dateElement);
+
+        for (final Class<?> beanClass : List.<Class<?>> of(StringListBox.class, LongSetBox.class)) {
+            final FieldList fields = FieldList.of(Field.newBuilder("value", StandardSQLTypeName.RANGE).setRangeElementType(dateElement).build());
+            final FieldValueList row = FieldValueList.of(Arrays.asList(FieldValue.of(FieldValue.Attribute.RANGE, range)), fields);
+            final com.google.cloud.bigquery.TableResult tableResult = org.mockito.Mockito.mock(com.google.cloud.bigquery.TableResult.class);
+            org.mockito.Mockito.when(tableResult.getSchema()).thenReturn(com.google.cloud.bigquery.Schema.of(fields));
+            org.mockito.Mockito.when(tableResult.getTotalRows()).thenReturn(1L);
+            org.mockito.Mockito.when(tableResult.iterateAll()).thenReturn(List.of(row));
+
+            final RuntimeException toListFailure = org.junit.jupiter.api.Assertions.assertThrows(RuntimeException.class,
+                    () -> BigQueryExecutor.toList(tableResult, beanClass), beanClass.getSimpleName());
+            final RuntimeException extractFailure = org.junit.jupiter.api.Assertions.assertThrows(RuntimeException.class,
+                    () -> BigQueryExecutor.extractData(tableResult, beanClass), beanClass.getSimpleName());
+            assertEquals(toListFailure.getClass(), extractFailure.getClass(), beanClass.getSimpleName());
+        }
+    }
+
+    public static class StringListBox extends DottedBox<List<String>> {
+    }
+
+    public static class LongSetBox extends DottedBox<java.util.Set<Long>> {
+    }
+
+    public static class SbBoxWithTypedObject extends DottedBox<StringBuilder> {
+        @com.landawn.abacus.annotation.JsonXmlField(type = "java.lang.Long")
+        private Object typed;
+
+        public Object getTyped() {
+            return typed;
+        }
+
+        public void setTyped(final Object typed) {
+            this.typed = typed;
+        }
+    }
 }

@@ -730,25 +730,16 @@ public class CqlBuilderTest extends TestBase {
     // ---- 2026-10-21 cassfix2 ----
 
     /**
-     * Pins the Dsl.forDialect Javadoc: a KEBAB_CASE dialect is accepted, but every statement method of the returned Dsl
-     * throws IllegalArgumentException, because hyphenated names are not valid unquoted CQL identifiers.
+     * Pins the Dsl.forDialect Javadoc: there is no KEBAB_CASE dialect to pass, because SqlDialect's builder rejects that naming
+     * policy (since abacus-query 4.10.1; hyphenated names are not valid unquoted CQL identifiers).
      */
     @Test
-    public void cassfix2_kebabCaseDsl_isAcceptedButEveryStatementMethodThrows() {
-        final com.landawn.abacus.query.SqlDialect kebab = com.landawn.abacus.query.SqlDialect.builder()
+    public void cassfix2_kebabCaseDialect_isRejectedWhenBuilt() {
+        final com.landawn.abacus.query.SqlDialect.SqlDialectBuilder kebab = com.landawn.abacus.query.SqlDialect.builder()
                 .namingPolicy(com.landawn.abacus.util.NamingPolicy.KEBAB_CASE)
-                .sqlPolicy(com.landawn.abacus.query.SqlDialect.SqlPolicy.PARAMETERIZED_SQL)
-                .build();
-        final CqlBuilder.Dsl dsl = CqlBuilder.Dsl.forDialect(kebab);
+                .sqlPolicy(com.landawn.abacus.query.SqlDialect.SqlPolicy.PARAMETERIZED_SQL);
 
-        assertNotNull(dsl);
-        org.junit.jupiter.api.Assertions.assertAll(() -> assertThrows(IllegalArgumentException.class, () -> dsl.select("firstName").from("t").build().query()),
-                () -> assertThrows(IllegalArgumentException.class, () -> dsl.select("firstName").from(Account.class).build().query()),
-                () -> assertThrows(IllegalArgumentException.class, () -> dsl.renderCondition(Filters.eq("firstName", 1), null).build().query()),
-                () -> assertThrows(IllegalArgumentException.class, () -> dsl.renderCondition(Filters.eq("firstName", 1), Account.class).build().query()),
-                () -> assertThrows(IllegalArgumentException.class, () -> dsl.insert("firstName").into("t").build().query()),
-                () -> assertThrows(IllegalArgumentException.class, () -> dsl.update("t").set("firstName").where(Filters.eq("id", 1)).build().query()),
-                () -> assertThrows(IllegalArgumentException.class, () -> dsl.deleteFrom("t").where(Filters.eq("firstName", 1)).build().query()),
+        org.junit.jupiter.api.Assertions.assertAll(() -> assertThrows(IllegalArgumentException.class, kebab::build),
                 // Predefined dialects are unaffected.
                 () -> assertEquals("SELECT first_name AS \"firstName\" FROM t", PSC.select("firstName").from("t").build().query()));
     }
@@ -1186,7 +1177,7 @@ public class CqlBuilderTest extends TestBase {
     }
 
     /**
-     * Regression (verify of apply-cql): a column reference whose dotted chain has a quoted part kept a reserved unquoted part
+     * Regression: a column reference whose dotted chain has a quoted part kept a reserved unquoted part
      * bare ({@code order."x"}, {@code "Order".desc}), although a table reference of the same shape was quoted
      * ({@code "order"."x"}) and the class Javadoc quotes "each part of a dotted name". Quoted parts stay as written.
      */
@@ -1507,8 +1498,9 @@ public class CqlBuilderTest extends TestBase {
     }
 
     /**
-     * Pin for the class Javadoc (doc corrected this round): a sub-entity property's columns are prefixed with the sub-entity
-     * CLASS's table name and only the SELECT alias carries the property name, in every clause; the bare-name expansion is not
+     * Pin for the class Javadoc (doc corrected in this change): a sub-entity property's columns are prefixed with the sub-entity
+     * CLASS's table name and only the SELECT alias carries the property name, in SELECT, WHERE and DELETE (SET and INSERT reject
+     * it); the bare-name expansion is not
      * keyword-quoted while select(entityClass, true) is; an {@code @Column} bean property is a plain column (UDT field form).
      */
     @Test
@@ -1521,9 +1513,10 @@ public class CqlBuilderTest extends TestBase {
                         PSC.select(SliceI2Person.class, true).from("t").build().query()),
                 () -> assertEquals("SELECT id AS \"id\" FROM t WHERE slice_i2_addr.street = ?",
                         PSC.select("id").from("t", SliceI2Person.class).where(Filters.eq("home.street", 1)).build().query()),
-                () -> assertEquals("UPDATE t SET slice_i2_addr.street = ? WHERE id = ?",
-                        PSC.update("t", SliceI2Person.class).set("home.street").where(Filters.eq("id", 1)).build().query()),
-                () -> assertEquals("INSERT INTO t (slice_i2_addr.street) VALUES (?)", PSC.insert("home.street").into("t", SliceI2Person.class).build().query()),
+                // abacus-query 4.10.0: a SET or INSERT target that belongs to the sub-entity's table is rejected (it rendered
+                // slice_i2_addr.street, which Cassandra rejects as well).
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.update("t", SliceI2Person.class).set("home.street")),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.insert("home.street").into("t", SliceI2Person.class)),
                 () -> assertEquals("DELETE slice_i2_addr.street FROM t WHERE id = ?",
                         PSC.delete("home.street").from("t", SliceI2Person.class).where(Filters.eq("id", 1)).build().query()),
                 () -> assertEquals("UPDATE t SET work.street = ? WHERE id = ?",
@@ -1598,9 +1591,10 @@ public class CqlBuilderTest extends TestBase {
     }
 
     /**
-     * Pin (r2C, unchanged from HEAD): set(map, excluded) still hands the parent the excluded names themselves, next to the keys
-     * the set matches, so a {@code null} or non-String key equal to an excluded element is still dropped before the parent
-     * validates the keys (insert(map, excluded) validates the keys first, as the parent always did there).
+     * set(map, excluded) rejects a {@code null} or non-String key even when it equals an excluded element, as insert(map, excluded)
+     * always did. Before abacus-query 4.10.0 such a key was dropped by the parent's map lookup; 4.10.0 keeps a null key (and
+     * rejects it) and failed a non-String key with a ClassCastException, which CqlBuilder now reports as the parent's
+     * IllegalArgumentException for the key. Neither the map nor the set is modified.
      */
     @Test
     @SuppressWarnings({ "rawtypes", "unchecked" })
@@ -1620,20 +1614,27 @@ public class CqlBuilderTest extends TestBase {
         intKey.put("a", 2);
         final java.util.Set<String> seven = new java.util.HashSet(N.asList(7));
 
-        org.junit.jupiter.api.Assertions.assertAll(
-                () -> assertEquals("UPDATE t SET a = ? WHERE id = ?", PSC.update("t").set(nullKey, nullAndB).where(Filters.eq("id", 1)).build().query()),
-                () -> assertEquals("UPDATE t SET a = ?, b = ? WHERE id = ?", PSC.update("t").set(nullKey, onlyNull).where(Filters.eq("id", 1)).build().query()),
-                () -> assertEquals("UPDATE t SET a = ? WHERE id = ?", PSC.update("t").set(intKey, seven).where(Filters.eq("id", 1)).build().query()),
-                () -> assertThrows(IllegalArgumentException.class, () -> PSC.insert(nullKey, nullAndB)), () -> assertEquals(3, nullKey.size()),
-                () -> assertEquals(2, nullAndB.size()));
+        org.junit.jupiter.api.Assertions.assertAll(() -> assertThrows(IllegalArgumentException.class, () -> PSC.update("t").set(nullKey, nullAndB)),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.update("t").set(nullKey, onlyNull)),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.update("t").set(intKey, seven)),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.insert(nullKey, nullAndB)),
+                // The state checks still come first.
+                () -> assertThrows(IllegalStateException.class, () -> PSC.select("a").from("t").set(intKey, seven)),
+                // The builder is left as it was: a retry with String keys renders normally.
+                () -> {
+                    final com.landawn.abacus.da.cassandra.CqlBuilder update = PSC.update("t");
+                    assertThrows(IllegalArgumentException.class, () -> update.set(intKey, seven));
+                    assertEquals("UPDATE t SET a = ? WHERE id = ?",
+                            update.set(N.asMap("a", 2, "b", 3), N.asSet("b")).where(Filters.eq("id", 1)).build().query());
+                }, () -> assertEquals(3, nullKey.size()), () -> assertEquals(2, nullAndB.size()), () -> assertEquals(2, intKey.size()));
     }
 
     /**
-     * fixC: set(Class|bean, excluded) of a keyed class, set(map, excluded) and insert(map, excluded) now ask the caller's set
+     * set(Class|bean, excluded) of a keyed class, set(map, excluded) and insert(map, excluded) now ask the caller's set
      * about each name (see above). A set whose contains(String) throws ClassCastException or NullPointerException (a
-     * TreeSet&lt;Integer&gt; passed as a raw Set, a comparator that cannot compare a String) failed those calls, although HEAD
+     * TreeSet&lt;Integer&gt; passed as a raw Set, a comparator that cannot compare a String) failed those calls, although the earlier code
      * and the parent's own paths (N.excludeAll's safeContains) treat such a probe as "not excluded". It excludes nothing again.
-     * The column-delete factory delete(Class, excluded) failed the same way (on HEAD too) and now tolerates it as well.
+     * The column-delete factory delete(Class, excluded) failed the same way (in earlier versions too) and now tolerates it as well.
      */
     @Test
     @SuppressWarnings({ "rawtypes", "unchecked" })
@@ -1685,10 +1686,8 @@ public class CqlBuilderTest extends TestBase {
             });
             checks.add(() -> assertEquals("DELETE first_name, last_name FROM t WHERE id = ?",
                     PSC.delete(SliceI2KeyedUser.class, rejecting).from("t").where(Filters.eq("id", 1)).build().query(), name));
-            // As on HEAD, set(map) still drops a non-String key merely equal to an element (the parent's map lookup), after
-            // the String key "a" is asked about.
-            checks.add(() -> assertEquals("UPDATE t SET a = ? WHERE id = ?", PSC.update("t").set(intKey, rejecting).where(Filters.eq("id", 1)).build().query(),
-                    name));
+            // set(map) rejects a non-String key, as insert(map) does, also when it equals an element of the set.
+            checks.add(() -> assertThrows(IllegalArgumentException.class, () -> PSC.update("t").set(intKey, rejecting), name));
             // Pins (unchanged): the parent's paths already ignored such a probe; insert(map) still rejects a non-String key
             // before any probe; neither the set nor the map is modified.
             checks.add(() -> assertEquals("UPDATE t SET street = ?, \"desc\" = ? WHERE id = ?",

@@ -2120,7 +2120,7 @@ public class BigQueryMappingTest extends BigQueryExecutorTestSupport {
      * The client decodes a RANGE cell into a {@code Range} (Attribute.RANGE), not text. A String target received the Range's
      * toString(), AutoValue's debug text {@code Range{startInner=2020-01-01, endInner=null, type=FieldElementType{type=DATE}}};
      * it now receives the RANGE literal BigQuery sent ({@code UNBOUNDED} for an open bound), on every read path. A Range or
-     * Object target and raw rows keep the Range itself. RED on HEAD for every text case.
+     * Object target and raw rows keep the Range itself. RED on the earlier code for every text case.
      */
     @Test
     public void testRangeCellReadsAsRangeLiteralIntoTextTargets_sliceL() throws Exception {
@@ -2162,7 +2162,7 @@ public class BigQueryMappingTest extends BigQueryExecutorTestSupport {
     /**
      * Review 2026-10-27 r2E: the RANGE literal for every bound shape (open start, both open, a NULL bound, which Range.of reads like
      * UNBOUNDED) and for TIMESTAMP and DATETIME elements, whose bound text is kept as sent; for CharSequence targets other than String;
-     * and for a RANGE field of a STRUCT read into a nested bean's String property (RED on HEAD). A Map row keeps the Range itself.
+     * and for a RANGE field of a STRUCT read into a nested bean's String property (RED on the earlier code). A Map row keeps the Range itself.
      */
     @Test
     public void testRangeLiteralBoundsElementTypesAndNestedTargets_r2E() throws Exception {
@@ -2281,6 +2281,113 @@ public class BigQueryMappingTest extends BigQueryExecutorTestSupport {
 
         public void setAddr(final SliceLAddr addr) {
             this.addr = addr;
+        }
+    }
+
+    @Test
+    public void testRepeatedRangeAndStructIterableAndFieldValueListArray() throws Exception {
+        final com.google.cloud.bigquery.FieldElementType dateType = com.google.cloud.bigquery.FieldElementType.newBuilder().setType("DATE").build();
+        final com.google.cloud.bigquery.Range r1 = com.google.cloud.bigquery.Range.of("[2020-01-01, 2020-12-31)", dateType);
+        final com.google.cloud.bigquery.Range r2 = com.google.cloud.bigquery.Range.of("[2021-01-01, UNBOUNDED)", dateType);
+
+        final Field repeatedRangeField = Field.newBuilder("periods", StandardSQLTypeName.RANGE)
+                .setRangeElementType(dateType)
+                .setMode(Field.Mode.REPEATED)
+                .build();
+        final Field nestedRangeField = Field.newBuilder("period", StandardSQLTypeName.RANGE).setRangeElementType(dateType).build();
+        final Field repeatedStructField = Field.newBuilder("items", StandardSQLTypeName.STRUCT, FieldList.of(nestedRangeField))
+                .setMode(Field.Mode.REPEATED)
+                .build();
+        final FieldList fields = FieldList.of(repeatedRangeField, repeatedRangeField.toBuilder().setName("period_texts").build(),
+                repeatedRangeField.toBuilder().setName("builders").build(), repeatedStructField);
+
+        // SDK wire shape inside REPEATED: schema-less PRIMITIVE String literals, plus Attribute.RANGE elements
+        final FieldValue wireRanges = FieldValue.of(FieldValue.Attribute.REPEATED,
+                Arrays.asList(FieldValue.of(FieldValue.Attribute.PRIMITIVE, "[2020-01-01, 2020-12-31)"),
+                        FieldValue.of(FieldValue.Attribute.PRIMITIVE, "[2021-01-01, NULL)")));
+        final FieldValue typedRanges = FieldValue.of(FieldValue.Attribute.REPEATED,
+                Arrays.asList(FieldValue.of(FieldValue.Attribute.RANGE, r1), FieldValue.of(FieldValue.Attribute.RANGE, r2)));
+        final FieldValue wireStructItems = FieldValue.of(FieldValue.Attribute.REPEATED, Arrays.asList(FieldValue.of(FieldValue.Attribute.RECORD,
+                FieldValueList.of(Arrays.asList(FieldValue.of(FieldValue.Attribute.PRIMITIVE, "[2020-01-01, 2020-12-31)"))))));
+
+        final FieldValueList row = FieldValueList.of(Arrays.asList(wireRanges, typedRanges, typedRanges, wireStructItems), fields);
+        final RepeatedRangeHolder mapped = BigQueryExecutor.toEntity(fields, row, RepeatedRangeHolder.class);
+
+        assertEquals(Arrays.asList(r1, r2), mapped.getPeriods());
+        assertEquals(Arrays.asList("[2020-01-01, 2020-12-31)", "[2021-01-01, UNBOUNDED)"), mapped.getPeriodTexts());
+        assertEquals(2, mapped.getBuilders().length);
+        assertEquals("[2020-01-01, 2020-12-31)", mapped.getBuilders()[0].toString());
+        assertEquals("[2021-01-01, UNBOUNDED)", mapped.getBuilders()[1].toString());
+        assertEquals(r1, mapped.getItems().get(0).getPeriod());
+
+        // Iterable.class rejected for STRUCT across all read paths, while FieldValueList and FieldValueList[] keep the raw record
+        final FieldList structFields = FieldList.of(Field.of("payload", StandardSQLTypeName.STRUCT, R2SLICEL_PAIR));
+        final FieldValueList struct = FieldValueList.of(Arrays.asList(verifyCell("1"), verifyCell("x")), R2SLICEL_PAIR);
+        final FieldValueList structRow = FieldValueList.of(Arrays.asList(FieldValue.of(FieldValue.Attribute.RECORD, struct)), structFields);
+        when(mockTableResult.getTotalRows()).thenReturn(1L);
+        when(mockTableResult.getSchema()).thenReturn(Schema.of(structFields));
+        when(mockTableResult.getValues()).thenReturn(List.of(structRow));
+        when(mockTableResult.iterateAll()).thenReturn(List.of(structRow));
+        when(mockBigQuery.query(any(QueryJobConfiguration.class))).thenReturn(mockTableResult);
+
+        assertThrows(IllegalArgumentException.class, () -> executor.queryForSingleValue(Iterable.class, "SELECT payload FROM t"));
+        assertThrows(IllegalArgumentException.class, () -> executor.queryForSingleNonNull(Iterable.class, "SELECT payload FROM t"));
+        assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toList(mockTableResult, Iterable.class));
+        assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toList(mockTableResult, Iterable[].class));
+        assertThrows(IllegalArgumentException.class, () -> executor.list(Iterable.class, "SELECT payload FROM t"));
+        assertThrows(IllegalArgumentException.class, () -> executor.stream(Iterable.class, "SELECT payload FROM t").toList());
+        assertTrue(executor.queryForSingleValue(FieldValueList.class, "SELECT payload FROM t").orElseNull() == struct);
+        assertTrue(BigQueryExecutor.toList(mockTableResult, FieldValueList[].class).get(0)[0] == struct);
+    }
+
+    public static class RepeatedRangeItem {
+        private com.google.cloud.bigquery.Range period;
+
+        public com.google.cloud.bigquery.Range getPeriod() {
+            return period;
+        }
+
+        public void setPeriod(final com.google.cloud.bigquery.Range period) {
+            this.period = period;
+        }
+    }
+
+    public static class RepeatedRangeHolder {
+        private List<com.google.cloud.bigquery.Range> periods;
+        private List<String> periodTexts;
+        private StringBuilder[] builders;
+        private List<RepeatedRangeItem> items;
+
+        public List<com.google.cloud.bigquery.Range> getPeriods() {
+            return periods;
+        }
+
+        public void setPeriods(final List<com.google.cloud.bigquery.Range> periods) {
+            this.periods = periods;
+        }
+
+        public List<String> getPeriodTexts() {
+            return periodTexts;
+        }
+
+        public void setPeriodTexts(final List<String> periodTexts) {
+            this.periodTexts = periodTexts;
+        }
+
+        public StringBuilder[] getBuilders() {
+            return builders;
+        }
+
+        public void setBuilders(final StringBuilder[] builders) {
+            this.builders = builders;
+        }
+
+        public List<RepeatedRangeItem> getItems() {
+            return items;
+        }
+
+        public void setItems(final List<RepeatedRangeItem> items) {
+            this.items = items;
         }
     }
 }

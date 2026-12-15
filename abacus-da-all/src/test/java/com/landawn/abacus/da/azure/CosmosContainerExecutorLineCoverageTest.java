@@ -28,6 +28,7 @@ import com.landawn.abacus.query.AbstractQueryBuilder.SP;
 import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.util.ImmutableList;
+import com.landawn.abacus.util.NamingPolicy;
 
 /**
  * Line-coverage for the Cosmos SQL projection and condition helpers that the existing executor tests do not reach.
@@ -73,12 +74,15 @@ public class CosmosContainerExecutorLineCoverageTest extends MockitoTestBase {
         assertSame(original, method.invoke(null, original));
     }
 
-    /** A table name with whitespace is not one source token, so the generated {@code FROM} text is kept. */
+    /**
+     * A table name with whitespace is not a valid Cosmos DB FROM source ({@code FROM sales orders c} is a syntax error), so it is
+     * dropped and the query reads {@code FROM c}.
+     */
     @Test
-    public void testSpacedTableNameStaysInTheFromClause() {
+    public void testSpacedTableNameIsDroppedFromTheFromClause() {
         final String sql = capture(Filters.eq("id", "1"), SpacedTableItem.class);
 
-        assertEquals("SELECT * FROM sales orders c WHERE c.id = @p0", sql);
+        assertEquals("SELECT * FROM c WHERE c.id = @p0", sql);
         assertEquals("1", query.getValue().getParameters().get(0).getValue(String.class));
     }
 
@@ -101,26 +105,26 @@ public class CosmosContainerExecutorLineCoverageTest extends MockitoTestBase {
     }
 
     /**
-     * An {@code IS NULL} / {@code IS NOT NULL} written inside an unclosed bracket has no operand boundary, so the phrase is copied
-     * through instead of being wrapped in {@code IS_NULL}.
+     * An {@code IS NULL} / {@code IS NOT NULL} written inside an index bracket is bounded by the enclosing {@code [}, like by an
+     * enclosing {@code (}, and is wrapped in {@code IS_NULL}. (Before, the scan gave up at the bracket and copied the phrase through as
+     * {@code c.tags[c.name IS null]}, which Cosmos DB rejects.)
      */
     @Test
-    public void testIsNullInsideUnclosedBracketIsLeftInPlace() {
-        // NULL is a Cosmos literal, so the qualifier lower-cases it before the IS NULL rewrite sees the phrase.
-        assertAll(() -> assertEquals("SELECT * FROM item c WHERE c.tags[c.name IS null]", capture(Filters.expr("tags[name IS NULL]"))),
-                () -> assertEquals("SELECT * FROM item c WHERE c.tags[c.name IS NOT null]", capture(Filters.expr("tags[name IS NOT NULL]"))));
+    public void testIsNullInsideIndexBracketIsRewritten() {
+        assertAll(() -> assertEquals("SELECT * FROM item c WHERE c.tags[IS_NULL(c.name)]", capture(Filters.expr("tags[name IS NULL]"))),
+                () -> assertEquals("SELECT * FROM item c WHERE c.tags[NOT IS_NULL(c.name)]", capture(Filters.expr("tags[name IS NOT NULL]"))));
     }
 
     /**
-     * {@code a IS NULL} is emitted as the whole projection, with no quoted alias. The IS NULL scan still walks that short
-     * prefix and leaves the predicate text in place, and the projection rewrite then rejects it.
+     * {@code a IS NULL} (no property of the entity) is emitted as the whole projection, with no quoted alias. Its text is the result
+     * key, and the expression is qualified and rewritten like a WHERE condition. (Before, the projection rewrite rejected it with
+     * "Unexpected generated projection: a IS NULL".)
      */
     @Test
-    public void testIsNullInSelectListKeepsThePredicateText() {
-        final IllegalStateException error = assertThrows(IllegalStateException.class,
-                () -> executor.streamItems(List.of("a IS NULL"), null, Item.class).toList());
+    public void testIsNullInSelectListIsRewritten() {
+        executor.streamItems(List.of("a IS NULL"), null, Item.class).toList();
 
-        assertEquals("Unexpected generated projection: a IS NULL", error.getMessage());
+        assertEquals("SELECT VALUE { \"a IS NULL\": IS_NULL(c.a) } FROM item c", query.getValue().getQueryText());
     }
 
     /** Opposite-case {@code SELECT} with nothing after it is not a FROM-less subquery, and the name stays a property. */
@@ -194,10 +198,10 @@ public class CosmosContainerExecutorLineCoverageTest extends MockitoTestBase {
     /** A projection that is not {@code SELECT ... FROM ...} is rejected before any alias is read. */
     @Test
     public void testProjectionWithoutFromIsRejected() throws Exception {
-        final Method method = CosmosContainerExecutor.class.getDeclaredMethod("toCosmosProjection", SP.class);
+        final Method method = CosmosContainerExecutor.class.getDeclaredMethod("toCosmosProjection", SP.class, Collection.class, List.class, NamingPolicy.class);
         method.setAccessible(true);
         final InvocationTargetException thrown = assertThrows(InvocationTargetException.class,
-                () -> method.invoke(null, new SP("SELECT 1", ImmutableList.empty())));
+                () -> method.invoke(null, new SP("SELECT 1", ImmutableList.empty()), List.of("1"), null, NamingPolicy.CAMEL_CASE));
         final IllegalStateException error = assertInstanceOf(IllegalStateException.class, thrown.getCause());
 
         assertEquals("Unexpected generated SELECT query: SELECT 1", error.getMessage());

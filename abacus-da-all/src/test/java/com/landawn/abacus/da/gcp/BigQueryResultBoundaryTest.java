@@ -73,4 +73,19 @@ class BigQueryResultBoundaryTest extends BigQueryExecutorTestSupport {
         final FieldValueList row = FieldValueList.of(List.of(verifyCell("1"), verifyCell("2")), fields);
         assertThrows(IllegalArgumentException.class, () -> N.convert(row, Long.class));
     }
+
+    @Test
+    void rowWidthMismatchRejectedAcrossArrayCollectionBeanAndExtractData() {
+        final FieldList twoFields = FieldList.of(Field.of("first", StandardSQLTypeName.INT64), Field.of("second", StandardSQLTypeName.INT64));
+        final FieldValueList oneCellRow = FieldValueList.of(List.of(verifyCell("1")));
+        when(mockTableResult.getSchema()).thenReturn(com.google.cloud.bigquery.Schema.of(twoFields));
+        when(mockTableResult.getTotalRows()).thenReturn(1L);
+        when(mockTableResult.getNumDmlAffectedRows()).thenReturn(null);
+        when(mockTableResult.iterateAll()).thenReturn(List.of(oneCellRow));
+
+        assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toList(mockTableResult, Object[].class));
+        assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toList(mockTableResult, List.class));
+        assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toList(mockTableResult, TestEntity.class));
+        assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.extractData(mockTableResult, TestEntity.class));
+    }
 }

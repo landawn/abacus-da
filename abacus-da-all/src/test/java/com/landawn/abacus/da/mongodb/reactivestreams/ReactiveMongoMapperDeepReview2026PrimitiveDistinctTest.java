@@ -14,6 +14,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.Mock;
 
 import com.landawn.abacus.da.MockitoTestBase;
+import com.landawn.abacus.da.mongodb.NullGroupKeyStages;
 
 import reactor.core.publisher.Flux;
 import reactor.test.StepVerifier;
@@ -38,7 +39,7 @@ public class ReactiveMongoMapperDeepReview2026PrimitiveDistinctTest extends Mock
         StepVerifier.create(mapper.distinct("age", filter)).verifyComplete();
 
         final Document group = new Document("$group", new Document("_id", "$age"));
-        final Document nonNullGroup = new Document("$match", new Document("_id", new Document("$ne", null)));
+        final Document nonNullGroup = NullGroupKeyStages.nonNullKeyMatch("_id");
         assertEquals(List.of(group, nonNullGroup), pipelines.get(0));
         assertEquals(3, pipelines.get(1).size());
         assertEquals(group, pipelines.get(1).get(1));

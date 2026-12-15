@@ -1133,7 +1133,7 @@ public class DynamoDBExecutorTest extends DynamoDBExecutorTestSupport {
         final List<Object> nonFinite = List.of(Double.NaN, Float.POSITIVE_INFINITY, com.landawn.abacus.util.MutableDouble.of(Double.NaN),
                 com.landawn.abacus.util.MutableFloat.of(Float.POSITIVE_INFINITY), adder);
 
-        // HEAD only checked Double/Float, so the mutable and adder types were written as N=NaN / N=Infinity.
+        // The earlier code only checked Double/Float, so the mutable and adder types were written as N=NaN / N=Infinity.
         org.junit.jupiter.api.Assertions.assertAll(nonFinite.stream().<org.junit.jupiter.api.function.Executable> map(value -> () -> {
             final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toAttributeValue(value));
             assertTrue(e.getMessage().startsWith("DynamoDB numbers must be finite"), e.getMessage());
@@ -1203,7 +1203,7 @@ public class DynamoDBExecutorTest extends DynamoDBExecutorTestSupport {
     @SuppressWarnings({ "unchecked", "rawtypes" })
     @Test
     public void testToValue_SetListAndEmptyContainerValuesAreFreshMutableCopies() {
-        // HEAD returned the AttributeValue's own SS/NS/BS list and its own empty L/M, so mutating a converted value
+        // The earlier code returned the AttributeValue's own SS/NS/BS list and its own empty L/M, so mutating a converted value
         // mutated the source item (and every other entity/map converted from it).
         final AttributeValue ss = new AttributeValue().withSS("a", "b");
         final AttributeValue ns = new AttributeValue().withNS("1", "2.5");
@@ -1607,7 +1607,7 @@ public class DynamoDBExecutorTest extends DynamoDBExecutorTestSupport {
     // ---- 2026-10-27 sliceA ----
 
     /**
-     * Pins the write rules the toItem/toUpdateItem Javadoc now states (doc-only, so this passes on HEAD too): every non-null
+     * Pins the write rules the toItem/toUpdateItem Javadoc now states (doc-only, so this passes on the earlier code too): every non-null
      * bean property is written, one marked transient, @Transient or @NonColumn included (the markers are not consulted);
      * CAMEL_CASE keeps Map keys and Object[] names as they are, while another naming policy converts them.
      */
@@ -1636,7 +1636,7 @@ public class DynamoDBExecutorTest extends DynamoDBExecutorTestSupport {
     }
 
     /**
-     * Pins the mapper rules the Mapper/mapper(Class) Javadoc now states (doc-only, so this passes on HEAD too): without an
+     * Pins the mapper rules the Mapper/mapper(Class) Javadoc now states (doc-only, so this passes on the earlier code too): without an
      * annotated ID property, a property named "id" is the key by convention; a mapper fills its table name into the caller's
      * request object itself, so the same request is afterwards rejected by a mapper of another table.
      */
@@ -1668,7 +1668,7 @@ public class DynamoDBExecutorTest extends DynamoDBExecutorTestSupport {
     }
 
     /**
-     * Pins the target-construction rules the toEntity Javadoc now states (doc-only, so this passes on HEAD too): a record row type
+     * Pins the target-construction rules the toEntity Javadoc now states (doc-only, so this passes on the earlier code too): a record row type
      * is built through its canonical constructor by getItem, a Mapper and query(QueryRequest, Class) (whose Dataset columns are
      * the record components), and a bean with only a constructor taking some of its properties fails with
      * UnsupportedOperationException once an item is present.
@@ -1743,7 +1743,7 @@ public class DynamoDBExecutorTest extends DynamoDBExecutorTestSupport {
      * query and scan results, list, scan and batchGetItem (the row mappers), for the sorted and navigable immutable kinds too. A
      * creatable row class (TreeMap, LinkedList, TreeSet, and the HashMap/ArrayList of the Map/List interfaces) is still returned as
      * the factory builds it. A row class that the stand-in cannot be converted to (EnumMap, whose keys must be enums, or
-     * AbstractQueue) now fails with IllegalArgumentException where HEAD returned HashMap/LinkedList rows typed as that class;
+     * AbstractQueue) now fails with IllegalArgumentException where the earlier code returned HashMap/LinkedList rows typed as that class;
      * ImmutableBiMap and ImmutableCollection still fail as before, and an empty result converts nothing.
      */
     @Test
