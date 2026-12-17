@@ -7,11 +7,15 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.Set;
 
 import org.junit.jupiter.api.Test;
@@ -21,7 +25,9 @@ import com.google.cloud.bigquery.FieldList;
 import com.google.cloud.bigquery.FieldValue;
 import com.google.cloud.bigquery.FieldValueList;
 import com.google.cloud.bigquery.StandardSQLTypeName;
+import com.landawn.abacus.annotation.JsonXmlField;
 import com.landawn.abacus.util.Dataset;
+import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.N;
 
 public class BigQueryGenericMappingTest extends BigQueryExecutorTestSupport {
@@ -313,13 +319,9 @@ public class BigQueryGenericMappingTest extends BigQueryExecutorTestSupport {
 
     // ---- 2026-10-04 main (type variables bound to text types) ----
 
-    // The up-front conversion of the 2026-10-04 fix skipped every text-typed property (to keep setPropValue's isJsonRawValue handling),
-    // but a type variable bound to a text type has an erased Object field that takes any value as is: a
-    // List<FixBq2Box<StringBuilder>> element held the cell String and a List<FixBq2Box<String>> element whose value came
-    // from a REPEATED STRING sub-field held the List - both threw ClassCastException on read (the JSON codec used before
-    // typed them). A subclass binding (FixBq3SbBox extends FixBq2Box<StringBuilder>) and a FixBq2Box<StringBuilder> STRUCT
-    // property had the same erased field. Text properties declared as text keep going through setPropValue (pin in
-    // testOrdinaryTypedPropertiesUnchanged_fixBQ2).
+    // An erased Object slot accepts both a String intended for a StringBuilder and a
+    // repeated List intended for String. Convert before assignment so reading a bound
+    // type variable from a nested record or subclass does not fail with ClassCastException.
     @Test
     public void testTypeVariablesBoundToTextTypesAreConverted() throws Exception {
         final FieldList valueSub = fixBq2ValueFields(StandardSQLTypeName.STRING);
@@ -442,6 +444,207 @@ public class BigQueryGenericMappingTest extends BigQueryExecutorTestSupport {
         assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(fields, row, FormattedValueHolder.class));
         fixBqStubResult(fields, row);
         assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.extractData(mockTableResult, FormattedValueHolder.class));
+    }
+
+    public record TextRow(String plain, @JsonXmlField(isJsonRawValue = true) String raw, @com.fasterxml.jackson.annotation.JsonRawValue String jackson,
+            @com.alibaba.fastjson2.annotation.JSONField(jsonDirect = true) String fastjson,
+            @com.fasterxml.jackson.annotation.JsonRawValue(false) String disabled, @JsonXmlField(isJsonRawValue = true) StringBuilder builder,
+            @JsonXmlField(isJsonRawValue = true) CharSequence sequence) {
+    }
+
+    public static class GenericText<T> {
+        @JsonXmlField(isJsonRawValue = true)
+        public T raw;
+    }
+
+    public static final class RawText extends GenericText<String> {
+    }
+
+    @Test
+    void rawJsonFieldsUseTheSameRepresentationForRecordsGenericBeansAndDatasets() throws Exception {
+        final var names = List.of("plain", "raw", "jackson", "fastjson", "disabled", "builder", "sequence");
+        final var fields = FieldList.of(names.stream().map(name -> Field.of(name, StandardSQLTypeName.STRING)).toList());
+        final var green = FieldValue.of(FieldValue.Attribute.PRIMITIVE, FixBq2Color.GREEN);
+        final var input = FieldValueList.of(Collections.nCopies(names.size(), green), fields);
+
+        final var record = BigQueryExecutor.toEntity(fields, input, TextRow.class);
+        final String quoted = "\"GREEN\"";
+        assertEquals("GREEN", record.plain());
+        assertEquals("GREEN", record.disabled());
+        assertEquals(quoted, record.raw());
+        assertEquals(quoted, record.jackson());
+        assertEquals(quoted, record.fastjson());
+        assertEquals(quoted, record.builder().toString());
+        assertEquals(quoted, record.sequence());
+        assertEquals(quoted, BigQueryExecutor.toEntity(fields, input, RawText.class).raw);
+
+        fixBqStubResult(fields, input);
+        final Dataset dataset = BigQueryExecutor.extractData(mockTableResult, TextRow.class);
+        for (final var name : names) {
+            final String expected = name.equals("plain") || name.equals("disabled") ? "GREEN" : quoted;
+            assertEquals(expected, dataset.getColumn(name).getFirst().toString(), name);
+        }
+    }
+
+    public record TextRows(List<TextRow> rows) {
+    }
+
+    @Test
+    void manuallySuppliedScalarsFollowTheSameTextRulesAsClientCells() {
+        final var sub = FieldList.of(Field.of("plain", StandardSQLTypeName.STRING), Field.of("raw", StandardSQLTypeName.STRING),
+                Field.of("builder", StandardSQLTypeName.STRING));
+        final var fields = FieldList.of(verifyRepeatedStruct("rows", sub));
+        final var green = FixBq2Color.GREEN;
+        final var cell = FieldValue.of(FieldValue.Attribute.PRIMITIVE, green);
+        final var repeated = FieldValue.of(FieldValue.Attribute.REPEATED, List.of(Map.of("plain", green, "raw", Optional.of(green), "builder", green),
+                List.of(cell, cell, cell), List.of(OptionalInt.of(3), OptionalInt.empty(), Optional.of(OptionalInt.of(3)))));
+        final var input = FieldValueList.of(List.of(repeated), fields);
+        final var rows = BigQueryExecutor.toEntity(fields, input, TextRows.class).rows();
+
+        assertEquals(3, rows.size());
+        for (final var row : rows.subList(0, 2)) {
+            assertEquals("GREEN", row.plain());
+            assertEquals("\"GREEN\"", row.raw());
+            assertEquals("\"GREEN\"", row.builder().toString());
+        }
+        assertEquals("3", rows.getLast().plain());
+        assertNull(rows.getLast().raw());
+        assertEquals("3", rows.getLast().builder().toString());
+    }
+
+    @Test
+    void suppliedBinaryTextUsesRemainingBytesAndPreservesTheBuffer() throws Exception {
+        final var sub = FieldList.of(Field.of("plain", StandardSQLTypeName.BYTES), Field.of("raw", StandardSQLTypeName.BYTES),
+                Field.of("builder", StandardSQLTypeName.BYTES));
+        final var fields = FieldList.of(verifyRepeatedStruct("rows", sub));
+        final byte[] all = { 9, 1, 2, 8 };
+        final var direct = ByteBuffer.allocateDirect(4).put(all).flip();
+        for (final var buffer : List.of(ByteBuffer.wrap(all), direct, direct.asReadOnlyBuffer(), ByteBuffer.wrap(all).asReadOnlyBuffer())) {
+            buffer.position(1).limit(3).mark();
+            final var binary = FieldValue.of(FieldValue.Attribute.PRIMITIVE, buffer);
+            final var row = FieldValueList.of(List.of(binary, FieldValue.of(FieldValue.Attribute.PRIMITIVE, new byte[] { 1, 2 }), binary), sub);
+            final var record = BigQueryExecutor.toEntity(sub, row, TextRow.class);
+            assertEquals("AQI=", record.plain());
+            assertEquals("AQI=", record.raw());
+            assertEquals("AQI=", record.builder().toString());
+
+            final var supplied = FieldValue.of(FieldValue.Attribute.REPEATED, List.of(List.of(buffer, buffer.slice(), Optional.of(buffer))));
+            final var input = FieldValueList.of(List.of(supplied), fields);
+            final var nested = BigQueryExecutor.toEntity(fields, input, TextRows.class).rows().getFirst();
+            assertEquals("AQI=", nested.plain());
+            assertEquals("AQI=", nested.raw());
+            assertEquals("AQI=", nested.builder().toString());
+            fixBqStubResult(sub, row);
+            assertEquals("AQI=", BigQueryExecutor.extractData(mockTableResult, TextRow.class).getColumn("plain").getFirst());
+            assertEquals(1, buffer.position());
+            assertEquals(3, buffer.limit());
+            assertEquals(1, buffer.reset().position());
+        }
+    }
+
+    public record BinaryText(List<String> texts, List<Optional<String>> wrapped, StringBuilder[] builders, CharSequence combined) {
+    }
+
+    @Test
+    void repeatedBinaryTextMatchesTheClientBase64Representation() {
+        final var names = List.of("texts", "wrapped", "builders", "combined");
+        final var fields = FieldList.of(names.stream().map(name -> fixBqRepeatedField(name, StandardSQLTypeName.BYTES)).toList());
+        final var empty = ByteBuffer.wrap(new byte[] { 4 }).position(1);
+        final var elements = List.of(verifyCell("AQI="), new byte[] { 3 }, ByteBuffer.wrap(new byte[] { 4 }),
+                FieldValue.of(FieldValue.Attribute.PRIMITIVE, empty), Optional.of(ByteBuffer.wrap(new byte[] { 5 })));
+        final var input = FieldValueList.of(Collections.nCopies(names.size(), FieldValue.of(FieldValue.Attribute.REPEATED, elements)), fields);
+        final var row = BigQueryExecutor.toEntity(fields, input, BinaryText.class);
+        final var expected = List.of("AQI=", "Aw==", "BA==", "", "BQ==");
+        assertEquals(expected, row.texts());
+        assertEquals(expected.stream().map(Optional::of).toList(), row.wrapped());
+        assertEquals(expected, Arrays.stream(row.builders()).map(StringBuilder::toString).toList());
+        assertEquals(N.toJson(expected), row.combined());
+
+        final var json = FieldList.of(Field.of("raw", StandardSQLTypeName.JSON));
+        final var bytes = FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, new byte[] { 1, 2 })), json);
+        assertEquals("[1, 2]", BigQueryExecutor.toEntity(json, bytes, TextRow.class).raw());
+    }
+
+    public record TextGroups(Map<String, CharSequence> single, List<Map<Long, String>> rows, List<List<CharSequence>> positions) {
+    }
+
+    @Test
+    void typedStructsReadBinaryTextBeforeConvertingTheOuterMapOrList() {
+        final var sub = FieldList.of(Field.of("01", StandardSQLTypeName.BYTES), fixBqRepeatedField("02", StandardSQLTypeName.BYTES));
+        final var fields = FieldList.of(fixBq2Struct("single", sub), verifyRepeatedStruct("rows", sub), verifyRepeatedStruct("positions", sub));
+        final byte[] bytes = { 1, 2 };
+        final var buffer = ByteBuffer.wrap(bytes);
+        final var elements = List.of(buffer, bytes);
+        final var sdkRow = fixBqRecord(FieldValue.of(FieldValue.Attribute.PRIMITIVE, buffer), FieldValue.of(FieldValue.Attribute.REPEATED, elements));
+        final var named = FieldValue.of(FieldValue.Attribute.REPEATED, List.of(sdkRow, Map.of(1L, bytes, 2L, elements)));
+        final var positions = FieldValue.of(FieldValue.Attribute.REPEATED, List.of(sdkRow, List.of(bytes, elements)));
+        final var row = BigQueryExecutor.toEntity(fields, FieldValueList.of(List.of(sdkRow, named, positions), fields), TextGroups.class);
+        final String both = "[\"AQI=\", \"AQI=\"]";
+        assertEquals(Map.of("01", "AQI=", "02", both), row.single());
+        assertEquals(Collections.nCopies(2, Map.of(1L, "AQI=", 2L, both)), row.rows());
+        assertEquals(Collections.nCopies(2, List.of("AQI=", both)), row.positions());
+        assertEquals(0, buffer.position());
+    }
+
+    @Test
+    void byteArrayToTextRequiresAnUnambiguousFieldWhenMapKeysAreConverted() {
+        final var sub = FieldList.of(Field.of("01", StandardSQLTypeName.BYTES), Field.of("1", StandardSQLTypeName.JSON));
+        final var fields = FieldList.of(verifyRepeatedStruct("rows", sub));
+        final byte[] bytes = { 1, 2 };
+        final var ambiguous = FieldValue.of(FieldValue.Attribute.REPEATED, List.of(Map.of(1L, bytes)));
+        final var row = FieldValueList.of(List.of(ambiguous), fields);
+        assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(fields, row, TextGroups.class));
+
+        final var named = FieldValue.of(FieldValue.Attribute.REPEATED, List.of(Map.of("01", bytes), Map.of("1", bytes)));
+        final var rows = BigQueryExecutor.toEntity(fields, FieldValueList.of(List.of(named), fields), TextGroups.class).rows();
+        assertEquals(List.of(Map.of(1L, "AQI="), Map.of(1L, "[1, 2]")), rows);
+    }
+
+    @Test
+    void rawJsonTextIsNotQuotedAgainAndCyclesFailBeforeSerialization() throws Exception {
+        final var field = FieldList.of(Field.of("raw", StandardSQLTypeName.JSON));
+        final String text = "{\"a\":1}";
+        final var supplied = FieldValueList.of(List.of(verifyCell(text)), field);
+        assertEquals(text, BigQueryExecutor.toEntity(field, supplied, TextRow.class).raw());
+        assertEquals(text, BigQueryExecutor.toEntity(field, supplied, RawText.class).raw);
+        final var list = new ArrayList<Object>();
+        list.add(Optional.of(list));
+        final var loop = FieldValue.of(FieldValue.Attribute.PRIMITIVE, Map.of("nested", list));
+        final var input = FieldValueList.of(List.of(loop), field);
+        assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(field, input, TextRow.class));
+        assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(field, input, RawText.class));
+        fixBqStubResult(field, input);
+        assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.extractData(mockTableResult, TextRow.class));
+    }
+
+    @Test
+    void emptyWrappersAndEmptyTextRemainDistinctForRawJson() throws Exception {
+        final var fields = FieldList.of(Field.of("raw", StandardSQLTypeName.JSON));
+        final var mutableField = FieldList.of(Field.of("tags_json", StandardSQLTypeName.JSON));
+        for (final Object empty : List.of(Optional.empty(), Holder.of(null), Optional.of(Optional.empty()), OptionalInt.empty(),
+                com.landawn.abacus.util.u.OptionalLong.empty(), com.landawn.abacus.util.u.Nullable.empty())) {
+            final var cells = List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, empty));
+            final var input = FieldValueList.of(cells, fields);
+            assertNull(BigQueryExecutor.toEntity(mutableField, FieldValueList.of(cells, mutableField), FixBq2Typed.class).getTagsJson());
+            assertNull(BigQueryExecutor.toEntity(fields, input, RawText.class).raw);
+            assertNull(BigQueryExecutor.toEntity(fields, input, TextRow.class).raw());
+            fixBqStubResult(fields, input);
+            assertNull(BigQueryExecutor.extractData(mockTableResult, TextRow.class).getColumn("raw").getFirst());
+        }
+
+        final var text = FieldValueList.of(List.of(verifyCell("")), fields);
+        assertEquals("", BigQueryExecutor.toEntity(fields, text, TextRow.class).raw());
+        final var array = FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, new Object[0])), fields);
+        assertEquals("[]", BigQueryExecutor.toEntity(fields, array, TextRow.class).raw());
+    }
+
+    @Test
+    void textConversionPreservesSharedAcyclicArrayMembers() {
+        final var fields = FieldList.of(Field.of("raw", StandardSQLTypeName.STRING));
+        final var child = new Object[] { Optional.of(verifyCell("7")) };
+        final Object[] pair = { child, child };
+        final var input = FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, pair)), fields);
+        assertEquals(N.toJson(pair), BigQueryExecutor.toEntity(fields, input, TextRow.class).raw());
     }
 
     public static class GenericValue<T> {
@@ -617,7 +820,7 @@ public class BigQueryGenericMappingTest extends BigQueryExecutorTestSupport {
         private FixBq2Color color;
         private Object anything;
         private String tagsText;
-        @com.landawn.abacus.annotation.JsonXmlField(isJsonRawValue = true)
+        @JsonXmlField(isJsonRawValue = true)
         private String tagsJson;
         private char initial;
 

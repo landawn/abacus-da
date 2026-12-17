@@ -10,18 +10,26 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
 
 import org.junit.jupiter.api.Test;
 
+import com.datastax.driver.core.LocalDate;
+import com.landawn.abacus.annotation.Column;
+import com.landawn.abacus.annotation.Id;
+import com.landawn.abacus.da.entity.Users;
 import com.landawn.abacus.exception.DuplicateResultException;
 import com.landawn.abacus.query.AbstractQueryBuilder.SP;
 import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.ImmutableList;
+import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.NamingPolicy;
 import com.landawn.abacus.util.stream.Stream;
 import com.landawn.abacus.util.u.Nullable;
@@ -203,7 +211,7 @@ public class CassandraExecutorBaseTest extends CassandraExecutorBaseTestSupport 
         b.setId(2L);
         Condition cond = TestCassandraExecutor.exposedEntityToConditionCollection(TestEntity.class, Arrays.asList(a, b));
         assertNotNull(cond);
-        assertTrue(cond.toString().toLowerCase().contains("in"));
+        assertTrue(cond.toString().toLowerCase(Locale.ROOT).contains("in"));
     }
 
     @Test
@@ -225,7 +233,7 @@ public class CassandraExecutorBaseTest extends CassandraExecutorBaseTestSupport 
         e.setSessionId("s1");
         Condition cond = TestCassandraExecutor.exposedEntityToCondition(e);
         assertNotNull(cond);
-        assertTrue(cond.toString().toLowerCase().contains("and"));
+        assertTrue(cond.toString().toLowerCase(Locale.ROOT).contains("and"));
     }
 
     @Test
@@ -374,11 +382,108 @@ public class CassandraExecutorBaseTest extends CassandraExecutorBaseTestSupport 
     }
 
     @Test
+    public void namedKeysBindScalarValuesInKeyOrder() {
+        final UUID uuid = UUID.fromString("bb60613b-184c-4b04-a7be-0b5ae8529906");
+        assertEquals(Filters.eq("id", uuid), CassandraExecutorBase.idsToCondition(Users.class, N.asMap("id", uuid)));
+        assertEquals(Filters.eq("id", uuid), CassandraExecutorBase.idsToCondition(OptionalKey.class, Map.of("id", uuid)));
+        assertEquals(Filters.eq("id", 1L), CassandraExecutorBase.idsToCondition(TestEntity.class, Map.of("id", 1L)));
+
+        final Map<String, String> keys = new LinkedHashMap<>();
+        keys.put("sessionId", "s1");
+        keys.put("user_id", "u1");
+        final Condition named = CassandraExecutorBase.idsToCondition(CompositeKeyEntity.class, keys);
+        assertEquals(CassandraExecutorBase.idsToCondition(CompositeKeyEntity.class, "u1", "s1"), named);
+        assertEquals(Map.of("sessionId", "s1", "user_id", "u1"), keys);
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void namedScalarKeysFollowTheDeclaredColumnAfterReregistration() {
+        // One bean exercises different key declarations without relying on an inferred numeric id.
+        final Map<String, Object> values = Map.of("label", "key", "optionalLabel", "key", "counter", 7L, "jdkCount", 8L, "abacusCount", 9, "created", 10L,
+                "instant", 11L, "delay", "PT1S", "payload", new byte[] { 1, 2 }, "address", "127.0.0.1");
+
+        try {
+            values.forEach((name, value) -> {
+                CassandraExecutorBase.registerKeys(ScalarKeys.class, List.of(name));
+                assertEquals(Filters.eq(name, value), CassandraExecutorBase.idsToCondition(ScalarKeys.class, Map.of(name, value)), name);
+            });
+        } finally {
+            CassandraExecutorBase.entityKeyNamesMap.remove(ScalarKeys.class);
+        }
+    }
+
+    @Test
+    public void malformedNamedKeysAreRejectedBeforeDispatch() {
+        final RecordingExecutor recording = new RecordingExecutor();
+        final Map<String, Object> nullKey = new HashMap<>();
+        nullKey.put("id", null);
+
+        for (final Map<?, ?> keys : List.of(Map.of(), nullKey, Map.of("other", "x"), Map.of("id", ""), Map.of(1, "x"), Map.of("", 7),
+                Map.of("id", 1, "other", 2), Map.of("id", Filters.QME), Map.of("id", Filters.eq("other", 2)))) {
+            assertThrows(IllegalArgumentException.class, () -> recording.delete(TestEntity.class, keys));
+        }
+
+        final Map<String, String> duplicate = new IdentityHashMap<>();
+        duplicate.put(new String("userId"), "u1");
+        duplicate.put(new String("userId"), "u2");
+        for (final Map<?, ?> keys : List.of(duplicate, Map.of("userId", "u1"), Map.of("userId", "u1", "user_id", "u2"), Map.of("userId", "u1", "sessionId", ""),
+                Map.of("userId", "u1", "label", "value"))) {
+            assertThrows(IllegalArgumentException.class, () -> recording.exists(CompositeKeyEntity.class, keys));
+        }
+
+        assertTrue(recording.recorded.isEmpty());
+    }
+
+    @Test
+    public void aMapCanBeTheKeyItselfEvenIfItContainsAnIdField() {
+        final Map<String, String> fields = Map.of("id", "value");
+        for (final Class<?> entity : List.of(MapKey.class, WrappedMapKey.class, UdtKey.class, ObjectKey.class)) {
+            assertEquals(Filters.eq("id", fields), CassandraExecutorBase.idsToCondition(entity, fields), entity.getSimpleName());
+        }
+
+        final Condition composite = CassandraExecutorBase.idsToCondition(CompositeWithMap.class, fields, 42L);
+        assertEquals(Filters.and(Filters.eq("id", fields), Filters.eq("sequence", 42L)), composite);
+        assertEquals(composite, CassandraExecutorBase.idsToCondition(CompositeWithMap.class, Map.of("sequence", 42L, "id", fields)));
+    }
+
+    @Test
+    public void namedKeysMatchPositionalConditionsInSyncAndAsyncOperations() throws Exception {
+        assertNamedKeyMatchesPositionalKey(TestEntity.class, 7L);
+    }
+
+    @Test
+    public void driver3DateKeysMatchPositionalConditionsInSyncAndAsyncOperations() throws Exception {
+        final LocalDate date = LocalDate.fromYearMonthDay(2024, 2, 29);
+        assertEquals(Filters.eq("id", date), CassandraExecutorBase.idsToCondition(Driver3DateKey.class, Map.of("id", date)));
+        assertNamedKeyMatchesPositionalKey(Driver3DateKey.class, date);
+    }
+
+    private static void assertNamedKeyMatchesPositionalKey(final Class<?> entity, final Object id) throws Exception {
+        final RecordingExecutor recording = new RecordingExecutor();
+        final Map<String, Object> key = Map.of("id", id);
+
+        recording.exists(entity, id);
+        recording.exists(entity, key);
+        recording.recordingAsync().exists(entity, key).get();
+
+        recording.delete(entity, List.of("name"), id);
+        recording.delete(entity, List.of("name"), key);
+        recording.recordingAsync().delete(entity, List.of("name"), key).get();
+
+        assertEquals(6, recording.recorded.size());
+        assertEquals(recording.recorded.get(0), recording.recorded.get(1));
+        assertEquals(recording.recorded.get(0), recording.recorded.get(2));
+        assertEquals(recording.recorded.get(3), recording.recorded.get(4));
+        assertEquals(recording.recorded.get(3), recording.recorded.get(5));
+    }
+
+    @Test
     public void testIdsToCondition_compositeKey() {
         // Multi-key entity with matching id count -> AND condition
         Condition cond = TestCassandraExecutor.exposedIdsToCondition(CompositeKeyEntity.class, "u1", "s1");
         assertNotNull(cond);
-        assertTrue(cond.toString().toLowerCase().contains("and"));
+        assertTrue(cond.toString().toLowerCase(Locale.ROOT).contains("and"));
     }
 
     @Test
@@ -807,5 +912,57 @@ public class CassandraExecutorBaseTest extends CassandraExecutorBaseTestSupport 
         final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> executor.update(entity, new ArrayList<>()));
 
         assertTrue(e.getMessage().contains("propNamesToUpdate"), e.getMessage());
+    }
+
+    public static class ScalarKeys {
+        public CharSequence label;
+        public java.util.Optional<CharSequence> optionalLabel;
+        public java.util.concurrent.atomic.AtomicLong counter;
+        public java.util.OptionalLong jdkCount;
+        public OptionalInt abacusCount;
+        public java.util.Calendar created;
+        public java.time.Instant instant;
+        public java.time.Duration delay;
+        public byte[] payload;
+        public java.net.InetAddress address;
+    }
+
+    public static class OptionalKey {
+        @Id
+        public java.util.Optional<UUID> id;
+    }
+
+    public static class Driver3DateKey {
+        @Id
+        public LocalDate id;
+        public String name;
+    }
+
+    public static class MapKey {
+        @Id
+        public Map<String, String> id;
+    }
+
+    public static class WrappedMapKey {
+        @Id
+        public Optional<Map<String, String>> id;
+    }
+
+    public static class UdtKey {
+        @Id
+        @Column
+        public TestEntity id;
+    }
+
+    public static class ObjectKey {
+        @Id
+        public Object id;
+    }
+
+    public static class CompositeWithMap {
+        @Id
+        public Map<String, String> id;
+        @Id
+        public long sequence;
     }
 }

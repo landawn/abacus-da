@@ -323,9 +323,11 @@ public class BigQueryExecutorReview20261120R10Test extends BigQueryExecutorTestS
         assertThrows(UnsupportedOperationException.class, () -> executor.list(LongDateBean.class, "SELECT day, name FROM t"));
         assertThrows(UnsupportedOperationException.class, () -> BigQueryExecutor.toList(twoRows, LongDateBean.class));
         // One mapper, both rows: the failed build is not kept, so the second row fails the same way as the first.
-        final Iterator<LongDateBean> rowIterator = executor.stream(LongDateBean.class, "SELECT day, name FROM t").iterator();
-        assertThrows(UnsupportedOperationException.class, rowIterator::next);
-        assertThrows(UnsupportedOperationException.class, rowIterator::next);
+        try (Stream<LongDateBean> rows = executor.stream(LongDateBean.class, "SELECT day, name FROM t")) {
+            final Iterator<LongDateBean> rowIterator = rows.iterator();
+            assertThrows(UnsupportedOperationException.class, rowIterator::next);
+            assertThrows(UnsupportedOperationException.class, rowIterator::next);
+        }
 
         // A valid bean is unaffected, with and without a table schema.
         final FieldList beanFields = FieldList.of(Field.of("name", StandardSQLTypeName.STRING), Field.of("score", StandardSQLTypeName.INT64));

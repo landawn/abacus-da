@@ -533,12 +533,15 @@ class HBaseFix20261208Test extends TestBase {
             assertArrayEquals(value, cellValues(cells, "m").get(9L), "map cell " + label);
         }
 
-        // A large cell that IS legacy text is still read as its versions (the same version many times over here).
+        // A large legacy cell is read as its distinct versions even when one appears many times.
         final byte[] largeLegacyList = Bytes.toBytes("[" + items + "\"3:[3]\"]");
         final OptionalBytesBoxes legacy = HBaseExecutor.toEntity(result(cell("l", 100L, largeLegacyList)), OptionalBytesBoxes.class);
 
-        assertEquals((1 << 20) / 12 + 1, legacy.getList().getValue().size());
-        assertEquals(3L, legacy.getList().getValue().get((1 << 20) / 12).version());
+        // The repeated wrapped arrays have different identities but identical stored bytes.
+        assertEquals(2, legacy.getList().getValue().size());
+        assertEquals(5L, legacy.getList().getValue().getFirst().version());
+        assertEquals(3L, legacy.getList().getValue().getLast().version());
+        assertArrayEquals(new byte[] { 3 }, legacy.getList().getValue().getLast().value().orElseThrow());
         assertArrayEquals(ONE_TWO, legacy.getList().getValue().get(0).value().orElseThrow());
     }
 

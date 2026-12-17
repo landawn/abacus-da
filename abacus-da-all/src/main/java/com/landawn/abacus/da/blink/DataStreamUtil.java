@@ -15,17 +15,11 @@
 package com.landawn.abacus.da.blink;
 
 /**
- * Package-private placeholder utility class for Apache Flink {@code DataStream} (streaming) operations.
- *
- * <p>This class is reserved for a future implementation of Flink {@code DataStream} helper methods.
- * It currently exposes no API and is not visible outside this package.</p>
+ * Reserved for Apache Flink streaming operations on {@code DataStream}.
  *
  * @see DataSetUtil
  */
 final class DataStreamUtil {
-
-    // Utility class - prevent instantiation
     private DataStreamUtil() {
-        // utility class - prevent instantiation
     }
 }

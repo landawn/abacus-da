@@ -267,13 +267,10 @@ public class AnyGetTest extends TestBase {
     // Additional contracts
 
     @Test
-    public void testNullFamilyAndQualifier_tolerated() {
-        // HBase tolerates null family/qualifier (byte[] comparator handles null; null qualifier -> empty).
-        AnyGet get = AnyGet.of("row").addFamily((String) null).addFamily((byte[]) null);
-        assertEquals(1, get.numFamilies());
-
-        AnyGet cols = AnyGet.of("row").addColumn((String) null, null).addColumn("cf", (String) null).addColumn(Bytes.toBytes("cf2"), null);
-        assertEquals(3, cols.numFamilies());
+    public void testNullQualifierDenotesTheEmptyQualifier() {
+        final AnyGet get = AnyGet.of("row").addColumn("cf", null).addColumn(Bytes.toBytes("cf2"), null);
+        assertEquals(2, get.numFamilies());
+        get.getFamilyMap().values().forEach(qualifiers -> assertArrayEquals(new byte[0], qualifiers.first()));
     }
 
     @Test
@@ -392,37 +389,36 @@ public class AnyGetTest extends TestBase {
         return org.apache.hadoop.hbase.shaded.protobuf.ProtobufUtil.toGet(get.val());
     }
 
-    /**
-     * Pins the null-family docs of addFamily/addColumn/setColumnFamilyTimeRange: the null is accepted and stored here,
-     * but HBase cannot serialize it, so building the request fails with NullPointerException.
-     */
     @Test
-    public void testNullFamily_acceptedHereButFailsWhenGetRequestIsBuilt_sliceF() {
-        assertEquals(1, AnyGet.of("row").addFamily((String) null).numFamilies());
+    public void invalidFamiliesAreRejectedBeforeChangingTheQuery() {
+        final AnyGet query = AnyGet.of("row");
+        for (final String name : new String[] { null, "", "f".repeat(128), "é".repeat(64) }) {
+            final byte[] family = name == null ? null : Bytes.toBytes(name);
+            assertThrows(IllegalArgumentException.class, () -> query.addFamily(name));
+            assertThrows(IllegalArgumentException.class, () -> query.addFamily(family));
+            assertThrows(IllegalArgumentException.class, () -> query.addColumn(name, "q"));
+            assertThrows(IllegalArgumentException.class, () -> query.addColumn(family, Bytes.toBytes("q")));
+            assertThrows(IllegalArgumentException.class, () -> query.setColumnFamilyTimeRange(name, 1L, 2L));
+            assertThrows(IllegalArgumentException.class, () -> query.setColumnFamilyTimeRange(family, 1L, 2L));
+        }
 
-        assertThrows(NullPointerException.class, () -> toProto(AnyGet.of("row").addFamily((String) null)));
-        assertThrows(NullPointerException.class, () -> toProto(AnyGet.of("row").addFamily((byte[]) null)));
-        assertThrows(NullPointerException.class, () -> toProto(AnyGet.of("row").addColumn((String) null, "q")));
-        assertThrows(NullPointerException.class, () -> toProto(AnyGet.of("row").addColumn((byte[]) null, Bytes.toBytes("q"))));
-        assertThrows(NullPointerException.class, () -> toProto(AnyGet.of("row").setColumnFamilyTimeRange((String) null, 1L, 2L)));
-        assertThrows(NullPointerException.class, () -> toProto(AnyGet.of("row").setColumnFamilyTimeRange((byte[]) null, 1L, 2L)));
+        assertEquals(0, query.numFamilies());
+        assertTrue(query.getColumnFamilyTimeRange().isEmpty());
     }
 
-    /** An empty family, unlike a null one, is serialized as an empty family name when the request is built. */
     @Test
-    public void testEmptyFamily_isSerializedWhenGetRequestIsBuilt_sliceF() throws Exception {
-        final org.apache.hadoop.hbase.shaded.protobuf.generated.ClientProtos.Get wholeFamily = toProto(AnyGet.of("row").addFamily(""));
-        assertEquals(1, wholeFamily.getColumnCount());
-        assertTrue(wholeFamily.getColumn(0).getFamily().isEmpty());
+    public void maximumFamilyLengthAndEmptyQualifierCanBeSerialized() throws Exception {
+        final String name = "é".repeat(63) + "x";
+        final var wholeFamily = toProto(AnyGet.of("row").addFamily(name));
+        assertEquals(127, wholeFamily.getColumn(0).getFamily().size());
         assertEquals(0, wholeFamily.getColumn(0).getQualifierCount());
 
-        final org.apache.hadoop.hbase.shaded.protobuf.generated.ClientProtos.Get oneColumn = toProto(
-                AnyGet.of("row").addColumn(new byte[0], Bytes.toBytes("q")).setColumnFamilyTimeRange("", 1L, 2L));
-        assertEquals(1, oneColumn.getColumnCount());
-        assertTrue(oneColumn.getColumn(0).getFamily().isEmpty());
-        assertArrayEquals(Bytes.toBytes("q"), oneColumn.getColumn(0).getQualifier(0).toByteArray());
-        assertEquals(1, oneColumn.getCfTimeRangeCount());
-        assertTrue(oneColumn.getCfTimeRange(0).getColumnFamily().isEmpty());
+        final var column = toProto(AnyGet.of("row").addColumn(Bytes.toBytes(name), null).setColumnFamilyTimeRange(name, 1L, 2L));
+        assertEquals(1, column.getColumnCount());
+        assertEquals(127, column.getColumn(0).getFamily().size());
+        assertTrue(column.getColumn(0).getQualifier(0).isEmpty());
+        assertEquals(1, column.getCfTimeRangeCount());
+        assertEquals(127, column.getCfTimeRange(0).getColumnFamily().size());
     }
 
     // ---- 2026-10-27 sliceP ----

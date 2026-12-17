@@ -489,6 +489,17 @@ public class BigQueryExecutorFix20261214Test extends BigQueryExecutorTestSupport
             assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.extractData(result(fields, row), IterableHolders.class), name);
         }
 
+        // A repeated scalar column is one-dimensional. Its individual numbers are not iterables.
+        for (final String name : List.of("list", "wrappedList", "longList")) {
+            final FieldList scalarElements = FieldList.of(fixBqRepeatedField(name, StandardSQLTypeName.INT64));
+            final FieldValueList values = FieldValueList.of(List.of(numbers), scalarElements);
+            assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(scalarElements, values, IterableHolders.class), name);
+        }
+
+        final FieldList json = FieldList.of(Field.of("numbers", StandardSQLTypeName.JSON));
+        final FieldValueList encoded = FieldValueList.of(List.of(verifyCell("[1, 2]")), json);
+        assertEquals(Optional.of(List.of(1L, 2L)), BigQueryExecutor.toEntity(json, encoded, IterableHolders.class).getNumbers());
+
         // A REPEATED column is the List of its elements, also as a wrapper's content, typed for an Iterable<Long>.
         final FieldList fields = FieldList.of(fixBqRepeatedField("plain", StandardSQLTypeName.INT64), fixBqRepeatedField("wrapped", StandardSQLTypeName.INT64),
                 fixBqRepeatedField("numbers", StandardSQLTypeName.INT64), Field.newBuilder("plainArray", StandardSQLTypeName.STRUCT, repeatedFields).build(),
@@ -557,8 +568,7 @@ public class BigQueryExecutorFix20261214Test extends BigQueryExecutorTestSupport
      * An {@code Iterable<E>} reads a REPEATED column exactly as a {@code List<E>} does, natively decoded: it held the DATE text
      * of an {@code Iterable<com.google.cloud.Date>} (or failed), and failed on the epoch seconds of an {@code Iterable<Instant>},
      * the fractional TIME of an {@code Iterable<java.sql.Time>}, the base64 of an {@code Iterable<byte[]>} and the STRUCT elements
-     * of an {@code Iterable<List<Long>>}. Where no cell is left to decode (a map read from a STRUCT), an element that cannot be
-     * built as an {@code E} is rejected, never kept as text.
+     * of an {@code Iterable<List<Long>>}. A map read from a STRUCT uses the nested field schema too.
      */
     @Test
     public void iterableReadsARepeatedColumnAsAListOfItsElementType() {
@@ -595,12 +605,10 @@ public class BigQueryExecutorFix20261214Test extends BigQueryExecutorTestSupport
         assertEquals(expectedDates, dataset.getColumn("dates").get(0));
         assertEquals(List.of(INSTANT), dataset.getColumn("stamps").get(0));
 
-        // From a map read from a STRUCT the elements are converted from their text, which cannot build a com.google.cloud.Date.
+        // A repeated DATE field inside a STRUCT uses the same native conversion as a repeated column.
         final FieldList mapFields = FieldList.of(Field.newBuilder("dateMap", StandardSQLTypeName.STRUCT, repeatedDates).build());
         final FieldValueList mapRow = FieldValueList.of(List.of(dateStruct), mapFields);
-        final IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
-                () -> BigQueryExecutor.toEntity(mapFields, mapRow, DecodedIterables.class));
-        assertTrue(e.getMessage().contains("com.google.cloud.Date"), e.getMessage());
+        assertEquals(Map.of("r", expectedDates), BigQueryExecutor.toEntity(mapFields, mapRow, DecodedIterables.class).getDateMap());
     }
 
     /**

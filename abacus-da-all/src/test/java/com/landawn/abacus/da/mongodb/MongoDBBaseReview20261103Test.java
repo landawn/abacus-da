@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -1105,11 +1106,7 @@ class MongoDBBaseReview20261103Test {
         }
     }
 
-    /**
-     * Pins the toEntity Javadoc (the same rule as DynamoDBExecutorBase's): a dotted path through a collection property is left
-     * whole to the dependency's path setter, which writes into the first element of the collection, or into a new bean it adds
-     * when the collection is missing or empty; in a builder-based target it fails with ClassCastException.
-     */
+    /** Dotted keys populate the first element, creating one if the collection is missing or empty. */
     @Test
     void dottedKeyThroughACollectionProperty_writesIntoTheFirstElement() {
         final Document existing = new Document("addresses", new ArrayList<>(List.of(new Document("city", "a"), new Document("city", "b"))))
@@ -1130,8 +1127,26 @@ class MongoDBBaseReview20261103Test {
     }
 
     @Test
-    void dottedKeyThroughACollectionProperty_ofABuilderTarget_failsWithClassCastException() {
-        assertThrows(ClassCastException.class, () -> MongoDBBase.toEntity(new Document("name", "n").append("addresses.city", "Paris"), BuiltBook.class));
+    void completeBuilderCollectionReplacesPriorElementAndRetainsRemainingMembers() {
+        final Document input = new Document("addresses.city", "old").append("addresses", List.of(new Document("city", "Paris"), new Document("city", "Oslo")))
+                .append("addresses.zip", 75001);
+        final List<Address> values = MongoDBBase.toEntity(input, BuiltBook.class).getAddresses();
+        assertEquals(2, values.size());
+        assertEquals("Paris", values.getFirst().getCity());
+        assertEquals(75001L, values.getFirst().getZip());
+        assertEquals("Oslo", values.getLast().getCity());
+        assertNull(values.getLast().getZip());
+    }
+
+    @Test
+    void dottedKeysIntoABuilderCollectionShareTheFirstElement() {
+        final BuiltBook book = MongoDBBase.toEntity(new Document("name", "n").append("addresses.city", "Paris").append("addresses.zip", 75001),
+                BuiltBook.class);
+        assertEquals("n", book.getName());
+        assertEquals(1, book.getAddresses().size());
+        assertEquals("Paris", book.getAddresses().getFirst().getCity());
+        assertEquals(75001L, book.getAddresses().getFirst().getZip());
+
         // A plain key of the collection property is read as usual.
         assertEquals("Paris",
                 MongoDBBase.toEntity(new Document("name", "n").append("addresses", List.of(new Document("city", "Paris"))), BuiltBook.class)

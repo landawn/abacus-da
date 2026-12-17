@@ -146,7 +146,7 @@ class HBaseReview20261119Test extends TestBase {
     }
 
     /**
-     * Regression guard (correct before this change too; pins the WHY of AnyPut's PutEntityMeta, which caches no encoded byte[]):
+     * Entity metadata may share encoded qualifiers because the cell constructor copies them.
      * HBase keeps the family byte[] passed to {@code Put.addColumn} by reference as the key of each Put's live family map, so the
      * Puts of one batch must not share a family key array; a shared one would be a single mutable key of every Put's map.
      */

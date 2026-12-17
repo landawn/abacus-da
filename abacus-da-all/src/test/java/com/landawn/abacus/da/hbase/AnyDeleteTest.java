@@ -20,8 +20,11 @@ import java.util.NavigableMap;
 import java.util.TreeMap;
 
 import org.apache.hadoop.hbase.Cell;
+import org.apache.hadoop.hbase.KeyValue;
 import org.apache.hadoop.hbase.client.Delete;
 import org.apache.hadoop.hbase.client.Durability;
+import org.apache.hadoop.hbase.shaded.protobuf.ProtobufUtil;
+import org.apache.hadoop.hbase.shaded.protobuf.generated.ClientProtos.MutationProto.MutationType;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.junit.jupiter.api.Test;
 
@@ -97,14 +100,25 @@ public class AnyDeleteTest extends TestBase {
 
     // Updates and deletes
 
-    // add(Cell) -- exercise the residual uncovered method.
+    @Test
+    void rejectingAnOrdinaryCellKeepsTheExistingMarkersSerializable() throws Exception {
+        final byte[] key = Bytes.toBytes("r");
+        final Cell put = new KeyValue(key, Bytes.toBytes("cf"), Bytes.toBytes("q"), Bytes.toBytes("new"));
+        final Delete nativeDelete = new Delete(key).add(put);
+        assertThrows(java.io.IOException.class, () -> ProtobufUtil.toMutation(MutationType.DELETE, nativeDelete));
+
+        final AnyDelete delete = AnyDelete.of(key).addColumns("cf", "q", 13L);
+        assertThrows(IllegalArgumentException.class, () -> delete.add(put));
+        assertEquals(1, delete.size());
+        final Delete decoded = ProtobufUtil.toDelete(ProtobufUtil.toMutation(MutationType.DELETE, delete.val()));
+        assertEquals(1, decoded.size());
+        assertEquals(Cell.Type.DeleteColumn, decoded.getFamilyCellMap().firstEntry().getValue().getFirst().getType());
+    }
 
     @Test
     public void testAddCell_acceptsDeleteMarkerCell() throws Exception {
         byte[] row = Bytes.toBytes("rk");
-        // Construct a delete-family marker cell using KeyValue with Type.DeleteFamily.
-        Cell deleteMarker = new org.apache.hadoop.hbase.KeyValue(row, Bytes.toBytes("cf"), null, org.apache.hadoop.hbase.HConstants.LATEST_TIMESTAMP,
-                org.apache.hadoop.hbase.KeyValue.Type.DeleteFamily);
+        Cell deleteMarker = new KeyValue(row, Bytes.toBytes("cf"), null, org.apache.hadoop.hbase.HConstants.LATEST_TIMESTAMP, KeyValue.Type.DeleteFamily);
 
         AnyDelete delete = AnyDelete.of("rk");
         AnyDelete returned = delete.add(deleteMarker);
@@ -176,7 +190,7 @@ public class AnyDeleteTest extends TestBase {
     }
 
     @Test
-    public void testOf_copyExistingDelete_copiesAttributesAndPriorityButNotDurability() {
+    public void testOf_copyExistingDelete_preservesAttributesPriorityAndDurability() {
         Delete orig = new Delete(Bytes.toBytes("k"));
         orig.setAttribute("trace", Bytes.toBytes("t1"));
         orig.setPriority(7);
@@ -186,8 +200,10 @@ public class AnyDeleteTest extends TestBase {
 
         assertArrayEquals(Bytes.toBytes("t1"), copy.getAttribute("trace"));
         assertEquals(7, copy.getPriority());
-        // Documented: HBase's Delete(Delete) copy constructor resets durability to USE_DEFAULT.
-        assertEquals(Durability.USE_DEFAULT, copy.getDurability());
+        assertEquals(Durability.SKIP_WAL, copy.getDurability());
+        copy.setDurability(Durability.SYNC_WAL);
+        assertEquals(Durability.SYNC_WAL, copy.getDurability());
+        assertEquals(Durability.SKIP_WAL, orig.getDurability());
 
         // The copied attribute map is independent of the source.
         copy.setAttribute("trace", (byte[]) null);
@@ -438,13 +454,13 @@ public class AnyDeleteTest extends TestBase {
     }
 
     @Test
-    public void testOf_withTimestampAndFamilyMap_retainsMapByReferenceAndAcceptsNegativeTimestamp() {
-        NavigableMap<byte[], List<Cell>> familyMap = new TreeMap<>(Bytes.BYTES_COMPARATOR);
-        AnyDelete delete = AnyDelete.of("row", -1L, familyMap);
+    public void testOf_withTimestampAndFamilyMap_retainsMapAndChecksTimestamp() {
+        final NavigableMap<byte[], List<Cell>> familyMap = new TreeMap<>(Bytes.BYTES_COMPARATOR);
+        final AnyDelete delete = AnyDelete.of("row", 0L, familyMap);
 
         assertSame(familyMap, delete.getFamilyCellMap());
-        // Documented: this overload does not validate the timestamp, unlike the sibling factories.
-        assertEquals(-1L, delete.getTimestamp());
+        assertEquals(0L, delete.getTimestamp());
+        assertThrows(IllegalArgumentException.class, () -> AnyDelete.of("row", -1L, familyMap));
         assertThrows(IllegalArgumentException.class, () -> AnyDelete.of("row", -1L));
         assertThrows(IllegalArgumentException.class, () -> AnyDelete.of("row", 0, 3, -1L));
     }
@@ -470,47 +486,26 @@ public class AnyDeleteTest extends TestBase {
 
     // ---- 2026-10-24 sliceP ----
 
-    /**
-     * Pins the {@code @param family} docs of every addFamily/addFamilyVersion/addColumn/addColumns overload: a null family is
-     * accepted and queued here; a single delete then fails with NullPointerException while HBase builds the request
-     * (ProtobufUtil.toMutation(DELETE, delete), as RequestConverter.buildMutateRequest does), while a batch delete carries
-     * no column data in the proto (RequestConverter.buildNoDataRegionAction) and the client's default KeyValueCodec writes
-     * the tombstone with an empty family.
-     */
     @Test
-    public void testNullFamily_singleDeleteFailsWhenRequestIsBuilt_batchSendsEmptyFamily_sliceP() throws Exception {
-        final byte[] q = Bytes.toBytes("q");
-        final List<java.util.function.Supplier<AnyDelete>> overloads = Arrays.asList( //
-                () -> AnyDelete.of("row").addFamily((String) null), //
-                () -> AnyDelete.of("row").addFamily((String) null, 5L), //
-                () -> AnyDelete.of("row").addFamily((byte[]) null), //
-                () -> AnyDelete.of("row").addFamily((byte[]) null, 5L), //
-                () -> AnyDelete.of("row").addFamilyVersion((String) null, 5L), //
-                () -> AnyDelete.of("row").addFamilyVersion((byte[]) null, 5L), //
-                () -> AnyDelete.of("row").addColumn((String) null, "q"), //
-                () -> AnyDelete.of("row").addColumn((String) null, "q", 5L), //
-                () -> AnyDelete.of("row").addColumn((byte[]) null, q), //
-                () -> AnyDelete.of("row").addColumn((byte[]) null, q, 5L), //
-                () -> AnyDelete.of("row").addColumns((String) null, "q"), //
-                () -> AnyDelete.of("row").addColumns((String) null, "q", 5L), //
-                () -> AnyDelete.of("row").addColumns((byte[]) null, q), //
-                () -> AnyDelete.of("row").addColumns((byte[]) null, q, 5L));
+    public void invalidFamiliesLeaveQueuedDeleteMarkersIntactForSingleAndBatchRequests() throws Exception {
+        final AnyDelete delete = AnyDelete.of("row").addColumn("cf", "q");
+        final List<java.util.function.Consumer<AnyDelete>> overloads = new java.util.ArrayList<>(nullFamilyAdders());
+        overloads.addAll(addersFor(""));
+        for (final var add : overloads) {
+            assertThrows(IllegalArgumentException.class, () -> add.accept(delete));
+            assertEquals(1, delete.numFamilies());
+            assertEquals(1, delete.size());
+        }
 
-        org.junit.jupiter.api.Assertions.assertAll(overloads.stream().map(overload -> (org.junit.jupiter.api.function.Executable) () -> {
-            assertEquals(1, overload.get().size());
-            assertThrows(NullPointerException.class, () -> org.apache.hadoop.hbase.shaded.protobuf.ProtobufUtil
-                    .toMutation(org.apache.hadoop.hbase.shaded.protobuf.generated.ClientProtos.MutationProto.MutationType.DELETE, overload.get().val()));
-            final Cell sent = encodeAsBatchCellBlock(overload.get().val());
-            assertEquals(0, sent.getFamilyLength());
-            assertArrayEquals(Bytes.toBytes("row"), org.apache.hadoop.hbase.CellUtil.cloneRow(sent));
-        }));
+        final Cell sent = encodeAsBatchCellBlock(delete.val());
+        assertArrayEquals(Bytes.toBytes("cf"), org.apache.hadoop.hbase.CellUtil.cloneFamily(sent));
+        assertArrayEquals(Bytes.toBytes("q"), org.apache.hadoop.hbase.CellUtil.cloneQualifier(sent));
+        assertArrayEquals(Bytes.toBytes("row"), org.apache.hadoop.hbase.CellUtil.cloneRow(sent));
 
-        // control: a real family builds into one column of the request
-        assertEquals(1,
-                org.apache.hadoop.hbase.shaded.protobuf.ProtobufUtil
-                        .toMutation(org.apache.hadoop.hbase.shaded.protobuf.generated.ClientProtos.MutationProto.MutationType.DELETE,
-                                AnyDelete.of("row").addFamily("cf").val())
-                        .getColumnValueCount());
+        final var request = org.apache.hadoop.hbase.shaded.protobuf.ProtobufUtil
+                .toMutation(org.apache.hadoop.hbase.shaded.protobuf.generated.ClientProtos.MutationProto.MutationType.DELETE, delete.val());
+        assertEquals(1, request.getColumnValueCount());
+        assertArrayEquals(Bytes.toBytes("cf"), request.getColumnValue(0).getFamily().toByteArray());
     }
 
     /** Encodes the single tombstone of {@code delete} the way a batch delete sends it and decodes it back. */
@@ -536,13 +531,11 @@ public class AnyDeleteTest extends TestBase {
         return decoded;
     }
 
-    /**
-     * Pins the of(rowKey, timestamp, familyMap) {@code @param timestamp} doc: a negative default timestamp is accepted, but
-     * the no-timestamp addFamily/addColumn/addColumns overloads then reject it; explicit-timestamp overloads still work.
-     */
+    /** A native Delete built with an unchecked family map can carry a negative timestamp into a copy. */
     @Test
     public void testNegativeDefaultTimestamp_rejectedByNoTimestampAdders_sliceP() {
-        final java.util.function.Supplier<AnyDelete> negative = () -> AnyDelete.of("row", -1L, new TreeMap<byte[], List<Cell>>(Bytes.BYTES_COMPARATOR));
+        final java.util.function.Supplier<AnyDelete> negative = () -> AnyDelete
+                .of(new Delete(Bytes.toBytes("row"), -1L, new TreeMap<>(Bytes.BYTES_COMPARATOR)));
         final byte[] cf = Bytes.toBytes("cf");
         final byte[] q = Bytes.toBytes("q");
 
@@ -600,8 +593,7 @@ public class AnyDeleteTest extends TestBase {
                     assertFalse(delete.getFamilyCellMap().containsKey(tooLongBytes));
 
                     // what the server receives is still the one-column delete, not a whole-row delete
-                    final Delete decoded = org.apache.hadoop.hbase.shaded.protobuf.ProtobufUtil.toDelete(org.apache.hadoop.hbase.shaded.protobuf.ProtobufUtil
-                            .toMutation(org.apache.hadoop.hbase.shaded.protobuf.generated.ClientProtos.MutationProto.MutationType.DELETE, delete.val()));
+                    final Delete decoded = ProtobufUtil.toDelete(ProtobufUtil.toMutation(MutationType.DELETE, delete.val()));
                     assertEquals(1, decoded.size());
                 })));
     }
@@ -619,7 +611,10 @@ public class AnyDeleteTest extends TestBase {
             final NavigableMap<byte[], List<Cell>> familyMap = new TreeMap<>(Bytes.BYTES_COMPARATOR);
             final List<Cell> preExisting = new java.util.ArrayList<>();
             familyMap.put(tooLongBytes, preExisting);
+            assertThrows(IllegalArgumentException.class, () -> AnyDelete.of("row", 7L, familyMap));
+            familyMap.clear();
             final AnyDelete delete = AnyDelete.of("row", 7L, familyMap);
+            familyMap.put(tooLongBytes, preExisting);
 
             assertThrows(IllegalArgumentException.class, () -> adder.accept(delete));
             assertSame(preExisting, delete.getFamilyCellMap().get(tooLongBytes));
@@ -653,9 +648,7 @@ public class AnyDeleteTest extends TestBase {
      * Verifies the failed-add cleanup for the other failure the {@code @throws} names ("the cell exceeds HBase's maximum size"):
      * a copied native delete built with HBase's {@code Delete(byte[], long, NavigableMap)}, which does not check the row length,
      * makes every add* fail building its KeyValue ("Row &gt; 32767"). (of(rowKey, ts, familyMap) itself now rejects such a row.)
-     * The entry the call created is removed for a named family and for a {@code null} family (a {@code null} key in the
-     * BYTES_COMPARATOR map), the exception carries HBase's message, and a cell already queued for the family is kept (before this fix
-     * the addFamily overloads emptied it before failing).
+     * The failed add leaves no new entry, and cells already queued for this family are preserved.
      */
     @Test
     public void testFailedAdd_oversizedRowFromFamilyMapFactory_removesTheNewEntry_r2sliceP() {
@@ -664,8 +657,7 @@ public class AnyDeleteTest extends TestBase {
 
         assertThrows(IllegalArgumentException.class, () -> AnyDelete.of(longRow, 7L, new TreeMap<byte[], List<Cell>>(Bytes.BYTES_COMPARATOR)));
 
-        final List<java.util.function.Consumer<AnyDelete>> adders = new java.util.ArrayList<>(addersFor("cf"));
-        adders.addAll(nullFamilyAdders());
+        final List<java.util.function.Consumer<AnyDelete>> adders = addersFor("cf");
 
         org.junit.jupiter.api.Assertions.assertAll(adders.stream().map(adder -> (org.junit.jupiter.api.function.Executable) () -> {
             final AnyDelete delete = AnyDelete.of(new Delete(longRow, 7L, new TreeMap<byte[], List<Cell>>(Bytes.BYTES_COMPARATOR)));
@@ -722,8 +714,8 @@ public class AnyDeleteTest extends TestBase {
                     assertEquals(queued, delete.getFamilyCellMap().get(Bytes.toBytes("cf")), "adder #" + i);
                 }));
 
-        // the same for a family over 127 bytes that the family-map factory accepted as a key (with a queued cell): the addFamily
-        // overloads (String and byte[], with and without timestamp) fail with HBase's message and leave the cell in place
+        // The caller can still add an oversized key to the live map after construction. A failed
+        // family add must preserve the markers in that entry.
         final String longFamily = "f".repeat(Byte.MAX_VALUE + 1);
         final List<java.util.function.Consumer<AnyDelete>> familyAdders = addersFor(longFamily).subList(0, 4);
 
@@ -733,8 +725,8 @@ public class AnyDeleteTest extends TestBase {
                     final List<Cell> queued = new java.util.ArrayList<>();
                     queued.add(new org.apache.hadoop.hbase.KeyValue(Bytes.toBytes("row"), Bytes.toBytes("cf"), Bytes.toBytes("x"), 3L,
                             org.apache.hadoop.hbase.KeyValue.Type.DeleteColumn));
-                    familyMap.put(Bytes.toBytes(longFamily), queued);
                     final AnyDelete delete = AnyDelete.of("row", 7L, familyMap);
+                    familyMap.put(Bytes.toBytes(longFamily), queued);
 
                     final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> familyAdders.get(i).accept(delete));
                     assertEquals("Family > " + Byte.MAX_VALUE, e.getMessage());
@@ -742,7 +734,7 @@ public class AnyDeleteTest extends TestBase {
                     assertEquals(1, delete.size(), "adder #" + i);
                 }));
 
-        // a negative timestamp is still HBase's own check, which runs before the family is touched
+        // Timestamp validation precedes any family access.
         final AnyDelete delete = AnyDelete.of("row").addColumn("cf", "x");
         final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> delete.addFamily(Bytes.toBytes("f".repeat(200)), -1L));
         assertTrue(e.getMessage().startsWith("Timestamp cannot be negative"), e.getMessage());

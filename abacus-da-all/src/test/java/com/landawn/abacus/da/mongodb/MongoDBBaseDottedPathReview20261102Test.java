@@ -11,6 +11,7 @@ import org.bson.types.ObjectId;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.annotation.AccessFieldByMethod;
+import com.landawn.abacus.annotation.Entity;
 
 /**
  * Regression tests for the 2026-11-02 review of {@link MongoDBBase}: dotted document keys whose property path passes through a
@@ -169,6 +170,67 @@ public class MongoDBBaseDottedPathReview20261102Test {
         assertEquals("Paris", holder.getAddress().getCity());
         assertEquals(75001L, holder.getAddress().getZip());
         assertNull(MongoDB.toEntity(new Document("name", "n"), BuiltHolder.class).getAddress());
+    }
+
+    @Test
+    public void completeBuilderValuesReplaceEarlierDottedUpdatesEvenWhenNull() {
+        final Document data = new Document("address.city", "old").append("address", new Document("city", "Paris")).append("address.zip", 75001);
+        final BuiltHolder updated = MongoDB.toEntity(data, BuiltHolder.class);
+        assertEquals("Paris", updated.getAddress().getCity());
+        assertEquals(75001L, updated.getAddress().getZip());
+
+        data.put("address", null);
+        final BuiltHolder cleared = MongoDB.toEntity(data, BuiltHolder.class);
+        assertNull(cleared.getAddress().getCity());
+        assertEquals(75001L, cleared.getAddress().getZip());
+    }
+
+    public static final class BuiltBox<T> {
+        private final T value;
+
+        private BuiltBox(final T value) {
+            this.value = value;
+        }
+
+        public T getValue() {
+            return value;
+        }
+
+        public static <T> Builder<T> builder() {
+            return new Builder<>();
+        }
+
+        public static final class Builder<T> {
+            private T value;
+
+            public Builder<T> value(final T value) {
+                this.value = value;
+                return this;
+            }
+
+            public BuiltBox<T> build() {
+                return new BuiltBox<>(value);
+            }
+        }
+    }
+
+    public record Boxes(BuiltBox<Address> single, BuiltBox<List<Address>> multiple) {
+    }
+
+    @Test
+    public void directAndDottedFieldsShareTheSameValueAcrossParameterizedBuilderDescriptors() {
+        final Document single = new Document("value", new Document("city", "Paris")).append("value.zip", 75001);
+        final Document multiple = new Document("value", List.of(new Document("city", "Rome"), new Document("city", "Oslo"))).append("value.zip", 100);
+        final Boxes boxes = MongoDB.toEntity(new Document("single", single).append("multiple", multiple), Boxes.class);
+
+        assertEquals("Paris", boxes.single().getValue().getCity());
+        assertEquals(75001L, boxes.single().getValue().getZip());
+        final List<Address> values = boxes.multiple().getValue();
+        assertEquals(2, values.size());
+        assertEquals("Rome", values.getFirst().getCity());
+        assertEquals(100L, values.getFirst().getZip());
+        assertEquals("Oslo", values.getLast().getCity());
+        assertNull(values.getLast().getZip());
     }
 
     /** The getter returns a defensive copy; the setter stores its argument. */
@@ -398,11 +460,24 @@ public class MongoDBBaseDottedPathReview20261102Test {
         }
     }
 
-    // Guard (passes on the earlier code): a path through a collection is left whole to the dependency's path setter, which creates the book
-    // and a list holding one Address that takes the value. Creating the book here first and leaving only the collection to the
-    // path setter made it walk again through the copying getter, so the list went into a detached copy and the value was lost.
+    @AccessFieldByMethod
+    public static class CopyingSetterBookOwner {
+        private AddressBook book;
+
+        public AddressBook getBook() {
+            return book;
+        }
+
+        public void setBook(final AddressBook value) {
+            book = new AddressBook();
+            book.setAddresses(value.getAddresses());
+        }
+    }
+
+    // The collection belongs to the bean stored by the owner. Following the getter again can
+    // return a detached copy, while populating a setter's original argument can lose the value.
     @Test
-    public void testDottedKey_CollectionIntermediate_LeftWholeToPathSetter() {
+    public void collectionPathsSurviveCopyingAccessors() {
         final PlainBookOwner plain = MongoDB.toEntity(new Document("book.addresses.city", "Paris"), PlainBookOwner.class);
 
         assertEquals(1, plain.getBook().getAddresses().size());
@@ -412,6 +487,64 @@ public class MongoDBBaseDottedPathReview20261102Test {
 
         assertEquals(1, addresses == null ? 0 : addresses.size());
         assertEquals("Paris", addresses.get(0).getCity());
+
+        final AddressBook stored = MongoDB
+                .toEntity(new Document("book.addresses.city", "Paris").append("book.addresses.zip", 75001), CopyingSetterBookOwner.class)
+                .getBook();
+        assertEquals(1, stored.getAddresses().size());
+        assertEquals("Paris", stored.getAddresses().getFirst().getCity());
+        assertEquals(75001L, stored.getAddresses().getFirst().getZip());
+    }
+
+    public record ComputedView(String name) {
+        public long getZip() {
+            return 1;
+        }
+
+        public Address getAddress() {
+            return new Address();
+        }
+    }
+
+    @Test
+    public void computedRecordPropertiesAreSkippedBeforeDecoding() {
+        final ComputedView expected = new ComputedView("n");
+        assertEquals(expected, MongoDB.toEntity(new Document("name", "n").append("zip", "invalid"), ComputedView.class));
+        assertEquals(expected, MongoDB.toEntity(new Document("name", "n").append("address.zip", "invalid"), ComputedView.class));
+        assertEquals(expected, MongoDB.toEntity(new Document("name", "n").append("address", new Document("zip", "invalid")), ComputedView.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(new Document("address.zip", "invalid"), AddressHolder.class));
+    }
+
+    @Entity
+    @AccessFieldByMethod
+    public static class ReadOnlyAddressOwner {
+        private String name;
+        private final Address home = new Address();
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public Address getHome() {
+            return home;
+        }
+
+        public Address getWork() {
+            return null;
+        }
+    }
+
+    @Test
+    public void readOnlyIntermediatesRequireAnExistingChild() {
+        final ReadOnlyAddressOwner owner = MongoDB.toEntity(new Document("work.city", "Paris").append("home.city", "Rome").append("name", "n"),
+                ReadOnlyAddressOwner.class);
+        assertEquals("n", owner.getName());
+        assertEquals("Rome", owner.getHome().getCity());
+        assertNull(owner.getWork());
     }
 
     @Test

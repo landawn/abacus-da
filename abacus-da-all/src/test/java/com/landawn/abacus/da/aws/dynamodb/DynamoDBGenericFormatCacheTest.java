@@ -15,13 +15,16 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.annotation.JsonXmlConfig;
 import com.landawn.abacus.annotation.JsonXmlField;
+import com.landawn.abacus.da.TypedJson;
 import com.landawn.abacus.exception.ParsingException;
+import com.landawn.abacus.type.Type;
 
 public class DynamoDBGenericFormatCacheTest {
     private static final long DATE_TOKEN = 20240102L;
@@ -30,12 +33,52 @@ public class DynamoDBGenericFormatCacheTest {
     @BeforeEach
     void startWithColdFormatCaches() throws Exception {
         // Each ordering must start cold: an earlier parameterized invocation must not decide its cache history.
-        // The format caches are declared by the shared abstract parent, so one clear covers both executors.
-        for (final String name : List.of("jsonScalarFormatPool", "jsonDateFormatPool")) {
-            final Field field = DynamoDBExecutorBase.class.getDeclaredField(name);
-            field.setAccessible(true);
-            ((Map<?, ?>) field.get(null)).clear();
+        // The JSON reader shares property metadata across adapters and both SDK versions.
+        final ClassValue<?> formats = formatCache();
+        for (final Class<?> owner : List.of(DateBox.class, NumberBox.class, FormattedDateBox.class, UnformattedDateBox.class, MixedBox.class)) {
+            formats.remove(owner);
         }
+    }
+
+    private static ClassValue<?> formatCache() throws ReflectiveOperationException {
+        final Field field = TypedJson.class.getDeclaredField("propertyFormats");
+        field.setAccessible(true);
+        return (ClassValue<?>) field.get(null);
+    }
+
+    @Test
+    void oneEntryPerPropertySupportsNumericTemporalAndOrdinaryBindings() throws ReflectiveOperationException {
+        for (int round = 0; round < 2; round++) {
+            assertEquals(FORMATTED_DATE, readMixed("date", "20240102"));
+            assertEquals(0.5d, readMixed("number", "\"50%\""));
+            assertEquals(Optional.of(50L), readMixed("wrapper", "50"));
+            assertEquals("20240102", readMixed("text", "\"20240102\""));
+        }
+
+        // The cache must not accumulate bindings or retain their PropInfo instances.
+        final Map<?, ?> cached = (Map<?, ?>) formatCache().get(MixedBox.class);
+        assertEquals(List.of("value"), List.copyOf(cached.keySet()));
+    }
+
+    private static Object readMixed(final String binding, final String token) throws ReflectiveOperationException {
+        final Type<?> type = Type.of(MixedBindings.class.getField(binding).getGenericType());
+        return ((MixedBox<?>) TypedJson.read("{\"value\":" + token + "}", type)).value;
+    }
+
+    public static class MixedBindings {
+        public MixedBox<Date> date;
+        public MixedBox<Number> number;
+        public MixedBox<Optional<Long>> wrapper;
+        public MixedBox<String> text;
+    }
+
+    @JsonXmlConfig(dateFormat = "yyyyMMdd", timeZone = "UTC", numberFormat = "0%")
+    public static class MixedBox<T> {
+        public T value;
+
+        // Route every binding through the shared reader, including String.
+        @JsonXmlField(numberFormat = "#,##0.00")
+        public Optional<Long> formatted;
     }
 
     @ParameterizedTest
@@ -51,7 +94,7 @@ public class DynamoDBGenericFormatCacheTest {
         }
 
         // A numeric JSON token must use the date pattern, rather than being treated as epoch milliseconds.
-        // Native warmup reaches the date cache without populating the scalar cache; JSON warmup reaches both.
+        // Both a native attribute and a serialized object must use the resolved owning type.
         for (final boolean nativeContainers : List.of(false, true)) {
             assertFormattedDate(sdkV2, nativeContainers);
             assertDateWrapper(sdkV2, nativeContainers);

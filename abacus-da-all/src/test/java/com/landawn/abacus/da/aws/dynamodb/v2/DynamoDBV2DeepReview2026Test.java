@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -234,6 +235,33 @@ public class DynamoDBV2DeepReview2026Test extends DynamoDBExecutorTestSupport {
             .lastEvaluatedKey(LAST_KEY)
             .build();
 
+    @Test
+    void completedPagesCannotReenterPaginationThroughAnInlineClientExecutor() throws Exception {
+        for (final boolean list : List.of(true, false)) {
+            final DynamoDbAsyncClient client = mock(DynamoDbAsyncClient.class);
+            final AtomicInteger inlineCallbacks = new AtomicInteger();
+            final CompletableFuture<QueryResponse> first = new CompletableFuture<>() {
+                @Override
+                public Executor defaultExecutor() {
+                    return task -> {
+                        inlineCallbacks.incrementAndGet();
+                        task.run();
+                    };
+                }
+            };
+            first.complete(PAGE_WITH_MORE);
+            when(client.query(any(QueryRequest.class))).thenReturn(first).thenReturn(CompletableFuture.completedFuture(QueryResponse.builder().build()));
+
+            try (AsyncDynamoDBExecutor executor = new AsyncDynamoDBExecutor(client)) {
+                assertEquals(1, list ? executor.list(CANCEL_TEST_REQUEST).get(5, TimeUnit.SECONDS).size()
+                        : executor.query(CANCEL_TEST_REQUEST).get(5, TimeUnit.SECONDS).size());
+            }
+
+            verify(client, times(2)).query(any(QueryRequest.class));
+            assertEquals(0, inlineCallbacks.get(), "inline callbacks recurse once per already-completed page");
+        }
+    }
+
     private static void awaitDependent(final CompletableFuture<?> page) {
         final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
 
@@ -264,6 +292,30 @@ public class DynamoDBV2DeepReview2026Test extends DynamoDBExecutorTestSupport {
 
         assertEquals(0, RecordingRow.CONVERTED.get());
         verify(client, times(1)).query(any(QueryRequest.class));
+    }
+
+    @Test
+    public void cancellationWhileReadingTheContinuationKeyPreventsTheNextRequest() throws Exception {
+        for (final boolean list : List.of(true, false)) {
+            final DynamoDbAsyncClient client = mock(DynamoDbAsyncClient.class);
+            final ObservedPageFuture<QueryResponse> first = new ObservedPageFuture<>();
+            when(client.query(any(QueryRequest.class))).thenReturn(first);
+
+            try (AsyncDynamoDBExecutor executor = new AsyncDynamoDBExecutor(client)) {
+                final CompletableFuture<?> result = list ? executor.list(CANCEL_TEST_REQUEST) : executor.query(CANCEL_TEST_REQUEST);
+                final QueryResponse page = mock(QueryResponse.class);
+                // Reproduce a timeout after the decoder's last completion check without timing a race.
+                when(page.lastEvaluatedKey()).thenAnswer(call -> {
+                    result.cancel(false);
+                    return LAST_KEY;
+                });
+
+                first.complete(page);
+                first.awaitPageChain();
+                assertTrue(result.isCancelled());
+                verify(client).query(any(QueryRequest.class));
+            }
+        }
     }
 
     @Test

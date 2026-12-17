@@ -11,9 +11,15 @@ import static org.mockito.Mockito.when;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.SequencedCollection;
+import java.util.SequencedMap;
+import java.util.SequencedSet;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CopyOnWriteArraySet;
 
 import org.junit.jupiter.api.Test;
 
@@ -28,9 +34,100 @@ import com.google.cloud.bigquery.StandardSQLTypeName;
 import com.google.cloud.bigquery.TableResult;
 import com.landawn.abacus.annotation.JsonXmlField;
 import com.landawn.abacus.da.AllocationAssertions;
+import com.landawn.abacus.util.ImmutableBiMap;
+import com.landawn.abacus.util.ImmutableCollection;
+import com.landawn.abacus.util.ImmutableMap;
 import com.landawn.abacus.util.N;
 
 class BigQueryCollectionConstructionTest {
+    @Test
+    void sequencedAndImmutableRowsRetainOrderAndRespectDuplicatePolicies() {
+        final TableResult table = result(stringRow("c", "a", "c", null));
+        final List<String> values = Arrays.asList("c", "a", "c", null);
+        final List<String> unique = Arrays.asList("c", "a", null);
+
+        final SequencedMap<?, ?> map = BigQueryExecutor.toList(table, SequencedMap.class).getFirst();
+        final SequencedCollection<?> collection = BigQueryExecutor.toList(table, SequencedCollection.class).getFirst();
+        final SequencedSet<?> set = BigQueryExecutor.toList(table, SequencedSet.class).getFirst();
+        final ImmutableCollection<?> immutable = BigQueryExecutor.toList(table, ImmutableCollection.class).getFirst();
+        final CopyOnWriteArraySet<?> copyOnWrite = BigQueryExecutor.toList(table, CopyOnWriteArraySet.class).getFirst();
+
+        assertEquals(List.of("c0", "c1", "c2", "c3"), List.copyOf(map.sequencedKeySet()));
+        assertEquals(values, new ArrayList<>(map.sequencedValues()));
+        assertEquals(values, new ArrayList<>(collection));
+        assertEquals(values, new ArrayList<>(immutable));
+        assertEquals(unique, new ArrayList<>(set));
+        assertEquals(unique, new ArrayList<>(copyOnWrite));
+        assertThrows(UnsupportedOperationException.class, immutable::clear);
+    }
+
+    @Test
+    void nestedStructAndRepeatedStructMapsAreFinishedAtEveryLevel() {
+        final FieldList subFields = FieldList.of(Field.of("z", StandardSQLTypeName.STRING), Field.of("a", StandardSQLTypeName.STRING));
+        final FieldList fields = FieldList.of(Field.of("one", StandardSQLTypeName.STRUCT, subFields),
+                Field.newBuilder("many", StandardSQLTypeName.STRUCT, subFields).setMode(Field.Mode.REPEATED).build());
+        final FieldValue struct = FieldValue.of(FieldValue.Attribute.RECORD, FieldValueList.of(List.of(cell("z"), cell("a"))));
+        final FieldValueList row = FieldValueList.of(List.of(struct, FieldValue.of(FieldValue.Attribute.REPEATED, List.of(struct))), fields);
+        final TableResult table = result(row);
+
+        final ImmutableMap<?, ?> immutable = BigQueryExecutor.toList(table, ImmutableMap.class).getFirst();
+        assertInstanceOf(ImmutableMap.class, immutable.get("one"));
+        assertInstanceOf(ImmutableMap.class, ((List<?>) immutable.get("many")).getFirst());
+
+        final SequencedMap<?, ?> sequenced = BigQueryExecutor.toList(table, SequencedMap.class).getFirst();
+        assertEquals(List.of("z", "a"), List.copyOf(((SequencedMap<?, ?>) sequenced.get("one")).sequencedKeySet()));
+
+        final Map<String, Object> supplied = BigQueryExecutor.toMap(fields, row, LinkedHashMap::new);
+        assertInstanceOf(LinkedHashMap.class, supplied.get("one"));
+        assertInstanceOf(LinkedHashMap.class, ((List<?>) supplied.get("many")).getFirst());
+    }
+
+    @Test
+    void bidirectionalRowsRejectDuplicatesAtTheOffendingColumn() {
+        final ImmutableBiMap<?, ?> map = BigQueryExecutor.toList(result(stringRow("a", "b")), ImmutableBiMap.class).getFirst();
+        assertEquals(Map.of("c0", "a", "c1", "b"), map);
+
+        final IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                () -> BigQueryExecutor.toList(result(stringRow("a", "a")), ImmutableBiMap.class));
+        assertTrue(error.getMessage().contains("Field (c1, a)"), error.getMessage());
+        assertInstanceOf(IllegalArgumentException.class, error.getCause());
+    }
+
+    @Test
+    void repeatedPropertiesPreserveSequencedAndImmutableCollectionTypes() {
+        final FieldList fields = repeatedFields(StandardSQLTypeName.INT64);
+        final FieldValueList row = repeatedRow(fields, cell("3"), cell("1"), cell("3"));
+
+        final SequencedValues ordered = BigQueryExecutor.toEntity(fields, row, SequencedValues.class);
+        final ImmutableValues immutable = BigQueryExecutor.toEntity(fields, row, ImmutableValues.class);
+        assertEquals(List.of(3L, 1L), List.copyOf(ordered.values()));
+        assertEquals(List.of(3L, 1L, 3L), List.copyOf(immutable.values()));
+    }
+
+    public record SequencedValues(SequencedSet<Long> values) {
+    }
+
+    public record ImmutableValues(ImmutableCollection<Long> values) {
+    }
+
+    @Test
+    void typedSequencedStructsRetainSchemaOrderBeforeAndAfterRepetition() {
+        final FieldList subFields = FieldList.of(Field.of("z", StandardSQLTypeName.INT64), Field.of("a", StandardSQLTypeName.INT64));
+        final FieldList fields = FieldList.of(Field.of("one", StandardSQLTypeName.STRUCT, subFields),
+                Field.newBuilder("many", StandardSQLTypeName.STRUCT, subFields).setMode(Field.Mode.REPEATED).build());
+        final FieldValue struct = FieldValue.of(FieldValue.Attribute.RECORD, FieldValueList.of(List.of(cell("3"), cell("1"))));
+        final FieldValueList row = FieldValueList.of(List.of(struct, FieldValue.of(FieldValue.Attribute.REPEATED, List.of(struct))), fields);
+
+        final SequencedStructs result = BigQueryExecutor.toEntity(fields, row, SequencedStructs.class);
+        for (final SequencedMap<String, Long> map : List.of(result.one(), result.many().getFirst())) {
+            assertEquals(List.of("z", "a"), List.copyOf(map.sequencedKeySet()));
+            assertEquals(List.of(3L, 1L), List.copyOf(map.sequencedValues()));
+        }
+    }
+
+    public record SequencedStructs(SequencedMap<String, Long> one, List<SequencedMap<String, Long>> many) {
+    }
+
     @Test
     void boundedQueueRowsWorkForListStreamAndRegisteredConversion() throws Exception {
         final FieldValueList row = stringRow("alpha", "beta");

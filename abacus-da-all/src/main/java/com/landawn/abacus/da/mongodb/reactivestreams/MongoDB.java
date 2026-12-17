@@ -24,17 +24,9 @@ import com.mongodb.reactivestreams.client.MongoCollection;
 import com.mongodb.reactivestreams.client.MongoDatabase;
 
 /**
- * Reactive MongoDB database executor providing reactive streams support for non-blocking database operations.
- *
- * <p>This class extends {@link MongoDBBase} and integrates with MongoDB's
- * <strong>reactive streams</strong> driver
- * ({@link com.mongodb.reactivestreams.client.MongoDatabase}) to provide
- * Publisher-Subscriber based database operations. Database-operation methods on the produced
- * executors and mappers return {@link org.reactivestreams.Publisher Publisher}-valued results rather
- * than blocking on the calling thread; this facade's database/collection accessors and factories
- * return configured handles synchronously. The resulting API is suitable for reactive programming
- * patterns, backpressure handling, and integration with frameworks such as Project Reactor, RxJava,
- * and Akka Streams.</p>
+ * Provides collection handles, executors and typed mappers for the MongoDB Reactive Streams driver.
+ * The factories validate their arguments and return configured handles synchronously. Executor and
+ * mapper operations return {@link org.reactivestreams.Publisher Publishers} for the database work.
  *
  * <p>For a blocking, synchronous variant built on the standard MongoDB driver, see
  * {@link com.landawn.abacus.da.mongodb.MongoDB}.</p>
@@ -47,41 +39,10 @@ import com.mongodb.reactivestreams.client.MongoDatabase;
  * {@code distinct}, {@code aggregate}, the grouping methods, {@code mapReduce} and {@code watch} return their publisher
  * and signal it on subscription (see {@link MongoCollectionExecutor}).</p>
  *
- * <h2>Key Features</h2>
- * <h3>Core Capabilities:</h3>
- * <ul>
- *   <li><strong>Reactive Streams:</strong> Full Publisher-Subscriber pattern support with backpressure</li>
- *   <li><strong>Non-blocking I/O:</strong> Driver I/O operations are represented as Publishers for
- *       asynchronous execution</li>
- *   <li><strong>Framework Integration:</strong> Compatible with Reactor, RxJava, and other reactive libraries</li>
- *   <li><strong>Stream Processing:</strong> Natural integration with stream processing pipelines</li>
- *   <li><strong>Resource Management:</strong> The driver manages cursor and connection-pool behavior;
- *       the caller remains responsible for the owning MongoDB client</li>
- *   <li><strong>Error Propagation:</strong> Driver failures use Publisher error signals; factory argument
- *       validation can fail synchronously</li>
- * </ul>
- *
- * <h3>Reactive Patterns:</h3>
- * <p>This executor supports various reactive patterns:</p>
- * <ul>
- *   <li><strong>Cold Publishers:</strong> Operations that start when subscribed to</li>
- *   <li><strong>Backpressure:</strong> Subscriber-controlled flow of data</li>
- *   <li><strong>Error Handling:</strong> Exception propagation through reactive streams</li>
- *   <li><strong>Completion Signals:</strong> Proper stream completion notification</li>
- * </ul>
- *
- * <h3>Thread Safety:</h3>
- * <p>This class is thread-safe. All operations can be called concurrently from multiple threads.
- * The underlying reactive streams implementation handles thread safety and concurrency.</p>
- *
- * <h3>Performance Considerations:</h3>
- * <ul>
- *   <li>MongoDB I/O represented by a Publisher starts on subscription; handle creation and argument
- *       validation happen immediately</li>
- *   <li>Backpressure prevents memory overflow with large result sets</li>
- *   <li>Connection pooling is managed by the MongoDB reactive driver</li>
- *   <li>Use proper Scheduler for computational work to avoid blocking I/O threads</li>
- * </ul>
+ * <p>The wrapper can be shared between threads. Keep the owning client open until all subscriptions
+ * have terminated or been cancelled. Backpressure limits demand for streamed rows, while operations
+ * such as {@code query} collect all matching rows into memory. Limit large queries at the source
+ * or use {@link MongoCollectionExecutor#list(org.bson.conversions.Bson)} for incremental processing.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -90,9 +51,8 @@ import com.mongodb.reactivestreams.client.MongoDatabase;
  * MongoCollectionExecutor executor = reactiveMongoDB.collectionExecutor("users");
  * 
  * // With Project Reactor:
- * Flux<String> flux = executor.list(Filters.eq("status", "active"))
- *     .filter(doc -> doc.getInteger("age") > 18)
- *     .map(doc -> doc.getString("name"))
+ * Flux<String> flux = executor.list(Filters.gt("age", 18))
+ *     .mapNotNull(doc -> doc.getString("name"))
  *     .doOnNext(System.out::println);
  *
  * // Subscribe to start processing:
@@ -104,10 +64,7 @@ import com.mongodb.reactivestreams.client.MongoDatabase;
  *
  * // Type-safe reactive mapping:
  * MongoCollectionMapper<User> mapper = reactiveMongoDB.collectionMapper(User.class);
- * Flux<User> users = mapper.list(Filters.eq("department", "Engineering"))
- *     .take(100)  // Limit processing
- *     .buffer(10) // Process in batches
- *     .flatMap(batch -> processBatch(batch));
+ * Flux<User> users = mapper.list(Filters.eq("department", "Engineering")).take(100);
  * }</pre>
  *
  * <p><strong>Important:</strong> Define a {@code String}- or {@code ObjectId}-typed "id" property (or one
@@ -310,9 +267,7 @@ public final class MongoDB extends MongoDBBase {
      * @see org.reactivestreams.Publisher
      */
     public MongoCollectionExecutor collectionExecutor(final String collectionName) throws IllegalArgumentException {
-        N.checkArgNotEmpty(collectionName, cs.collectionName);
-
-        return new MongoCollectionExecutor(mongoDatabase.getCollection(collectionName));
+        return new MongoCollectionExecutor(collection(collectionName));
     }
 
     /**
@@ -439,12 +394,11 @@ public final class MongoDB extends MongoDBBase {
      * @see org.reactivestreams.Publisher
      * @see #collectionMapper(Class)
      */
-    @SuppressWarnings("rawtypes")
     public <T> MongoCollectionMapper<T> collectionMapper(final String collectionName, final Class<T> rowType) throws IllegalArgumentException {
         N.checkArgNotEmpty(collectionName, cs.collectionName);
         N.checkArgNotNull(rowType, cs.rowType);
 
-        return new MongoCollectionMapper(collectionExecutor(collectionName), rowType);
+        return new MongoCollectionMapper<>(collectionExecutor(collectionName), rowType);
     }
 
     /**
@@ -493,12 +447,11 @@ public final class MongoDB extends MongoDBBase {
      * @see MongoCollectionMapper
      * @see com.mongodb.reactivestreams.client.MongoCollection
      */
-    @SuppressWarnings("rawtypes")
     public <T> MongoCollectionMapper<T> collectionMapper(final MongoCollection<Document> collection, final Class<T> rowType) throws IllegalArgumentException {
         N.checkArgNotNull(collection, cs.collection);
         N.checkArgNotNull(rowType, cs.rowType);
 
-        return new MongoCollectionMapper(collectionExecutor(collection), rowType);
+        return new MongoCollectionMapper<>(collectionExecutor(collection), rowType);
     }
 
     /**
@@ -519,8 +472,9 @@ public final class MongoDB extends MongoDBBase {
      * @return an instance of {@code rowType} populated from {@code row}
      * @throws IllegalArgumentException if {@code rowType} is a {@link java.util.Collection} or {@link java.util.Map} type that cannot be
      *         instantiated or that rejects a field value (a {@code null} value in an {@code ArrayDeque} or {@code ConcurrentHashMap}, or values
-     *         a {@code TreeSet} cannot compare, for example), if a bean {@code rowType} cannot be populated from the row, if a scalar {@code rowType} is requested for a row with multiple
-     *         non-{@code _id} fields, if {@code rowType} is a {@code BsonArray} or {@code BsonDocument} subclass other than
+     *         a {@code TreeSet} cannot compare, for example), if two fields map to the same key, if a bean cannot be populated,
+     *         if a scalar {@code rowType} is requested for a row with multiple non-{@code _id} fields,
+     *         if {@code rowType} is a {@code BsonArray} or {@code BsonDocument} subclass other than
      *         {@link org.bson.RawBsonArray} and {@link org.bson.RawBsonDocument}, or if a field value cannot be converted to {@code rowType}
      * @throws ArrayStoreException if {@code rowType} is a reference-array type and a row value converted to its component type is
      *         still not an instance of it (a value that cannot be converted to it fails with {@link IllegalArgumentException})

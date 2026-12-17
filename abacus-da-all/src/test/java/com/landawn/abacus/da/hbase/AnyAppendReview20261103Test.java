@@ -4,7 +4,7 @@
 
 package com.landawn.abacus.da.hbase;
 
-import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import java.util.TreeMap;
@@ -15,20 +15,17 @@ import org.junit.jupiter.api.Test;
 
 class AnyAppendReview20261103Test {
 
-    // Re-verifies s03's "no twin needed" for the AnyPut negative-default-timestamp @throws: Append.addColumn never checks the
-    // default timestamp (unlike Put.addColumn), so an append built or copied with a negative one queues its cells with it.
     @Test
-    void negativeDefaultTimestampIsNotRejectedByAddColumn() {
-        final AnyAppend built = AnyAppend.of(Bytes.toBytes("r"), -1L, new TreeMap<>(Bytes.BYTES_COMPARATOR));
-        final AnyAppend copied = AnyAppend.of(new Append(Bytes.toBytes("r"), -1L, new TreeMap<>(Bytes.BYTES_COMPARATOR)));
+    void negativeDefaultTimestampCannotBeQueuedEvenThroughANativeCopy() {
+        final byte[] row = Bytes.toBytes("r");
+        assertThrows(IllegalArgumentException.class, () -> AnyAppend.of(row, -1L, new TreeMap<>(Bytes.BYTES_COMPARATOR)));
 
-        for (final AnyAppend append : new AnyAppend[] { built, copied }) {
-            append.addColumn("cf", "q", "v").addColumn(Bytes.toBytes("cf"), Bytes.toBytes("q2"), Bytes.toBytes("w"));
-        }
-
-        assertAll(() -> assertEquals(-1L, built.getTimestamp()), () -> assertEquals(-1L, built.get("cf", "q").get(0).getTimestamp()),
-                () -> assertEquals(-1L, built.get("cf", "q2").get(0).getTimestamp()), () -> assertEquals(2, built.size()),
-                () -> assertEquals(-1L, copied.getTimestamp()), () -> assertEquals(-1L, copied.get("cf", "q").get(0).getTimestamp()),
-                () -> assertEquals(2, copied.size()));
+        // The native family-map constructor can bypass the normal timestamp checks.
+        final AnyAppend copied = AnyAppend.of(new Append(row, -1L, new TreeMap<>(Bytes.BYTES_COMPARATOR)));
+        assertThrows(IllegalArgumentException.class, () -> copied.addColumn("cf", "q", "v"));
+        assertThrows(IllegalArgumentException.class, () -> copied.addColumn(Bytes.toBytes("cf"), Bytes.toBytes("q"), Bytes.toBytes("v")));
+        assertEquals(0, copied.numFamilies());
+        copied.setTimestamp(5L).addColumn("cf", "q", "v");
+        assertEquals(5L, copied.get("cf", "q").get(0).getTimestamp());
     }
 }

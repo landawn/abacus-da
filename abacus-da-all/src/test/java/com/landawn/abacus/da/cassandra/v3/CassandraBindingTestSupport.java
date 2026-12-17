@@ -1,0 +1,205 @@
+/*
+ * Copyright (C) 2026 HaiYang Li
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except
+ * in compliance with the License. You may obtain a copy of the License at
+ *
+ * https://www.apache.org/licenses/LICENSE-2.0
+ */
+
+package com.landawn.abacus.da.cassandra.v3;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Function;
+
+import org.mockito.Answers;
+
+import com.datastax.driver.core.BoundStatement;
+import com.datastax.driver.core.CodecRegistry;
+import com.datastax.driver.core.DataType;
+import com.datastax.driver.core.ProtocolVersion;
+import com.datastax.driver.core.TupleType;
+import com.datastax.driver.core.TypeCodec;
+import com.datastax.driver.core.UDTValue;
+import com.datastax.driver.core.UserType;
+import com.google.common.reflect.TypeToken;
+
+/** Offline UDT definitions, codecs and prepared statements shared by driver 3 binding tests. */
+@SuppressWarnings("deprecation") // Exercises the legacy driver 3 API.
+final class CassandraBindingTestSupport {
+    static final String POSITIONAL = "UPDATE t SET c = ? WHERE id = ?";
+    static final String NAMED = "UPDATE t SET c = :c WHERE id = :id";
+    static final String SINGLE_POSITIONAL = "UPDATE t SET c = ? WHERE id = 1";
+    static final String SINGLE_NAMED = "UPDATE t SET c = :c WHERE id = 1";
+
+    static final CodecRegistry REGISTRY = new CodecRegistry();
+    static final UserType ADDR = userType(REGISTRY, "addr", "street", DataType.text(), "zip", DataType.cint());
+    static final UserType INNER = userType(REGISTRY, "inner", "a", DataType.cint());
+    static final TupleType INT_TEXT = TupleType.of(ProtocolVersion.V4, REGISTRY, DataType.cint(), DataType.text());
+
+    private CassandraBindingTestSupport() {
+    }
+
+    // Driver 3 has no public constructor for a standalone UDT definition.
+    static UserType userType(final CodecRegistry registry, final String name, final Object... namesAndTypes) {
+        try {
+            final var fieldConstructor = UserType.Field.class.getDeclaredConstructor(String.class, DataType.class);
+            fieldConstructor.setAccessible(true);
+            final List<UserType.Field> fields = new ArrayList<>();
+
+            for (int i = 0; i < namesAndTypes.length; i += 2) {
+                fields.add(fieldConstructor.newInstance(namesAndTypes[i], namesAndTypes[i + 1]));
+            }
+
+            final var typeConstructor = UserType.class.getDeclaredConstructor(String.class, String.class, boolean.class, Collection.class,
+                    ProtocolVersion.class, CodecRegistry.class);
+            typeConstructor.setAccessible(true);
+
+            return typeConstructor.newInstance("ks", name, false, fields, ProtocolVersion.V4, registry);
+        } catch (final ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    static UDTValue addr(final String street, final int zip) {
+        return ADDR.newValue().setString("street", street).setInt("zip", zip);
+    }
+
+    static UDTValue inner(final int a) {
+        return INNER.newValue().setInt("a", a);
+    }
+
+    // Compare the wire value chosen by each write path. Looking only at the objects
+    // supplied to bind() would miss a codec which silently changes the encoded value.
+    static void assertEncoded(final CodecRegistry registry, final TypeCodec<?> nativeCodec, final Object input, final Object expected) {
+        final DataType type = nativeCodec.getCqlType();
+        try (Fixture fixture = Fixture.of(registry, type)) {
+            fixture.bind(POSITIONAL, input, 1);
+            assertEquals(expected, nativeCodec.deserialize(fixture.encoded[0], ProtocolVersion.V4));
+            fixture.bind(NAMED, Map.of("c", java.util.Optional.of(input), "id", 1));
+            assertEquals(expected, nativeCodec.deserialize(fixture.encoded[0], ProtocolVersion.V4));
+        }
+        try (Fixture fixture = Fixture.single(registry, type)) {
+            fixture.bind(SINGLE_POSITIONAL, input);
+            assertEquals(expected, nativeCodec.deserialize(fixture.encoded[0], ProtocolVersion.V4));
+        }
+        final UserType holder = userType(registry, "grouped", "items", type);
+        final UDTValue stored = CassandraExecutor.UDTCodec.create(holder, Map.class).serialize(Map.of("items", input));
+        assertEquals(expected, nativeCodec.deserialize(stored.getBytesUnsafe(0), ProtocolVersion.V4));
+    }
+
+    /** Captures both initial bind values and the bytes written by explicit per-parameter codecs. */
+    static final class Fixture implements AutoCloseable {
+        final List<Object[]> binds;
+        final ByteBuffer[] encoded;
+        final CassandraExecutor executor;
+
+        Fixture(final CodecRegistry registry, final String[] names, final DataType... types) {
+            final CassandraTestFixture driver = new CassandraTestFixture(registry);
+            executor = driver.executor;
+            binds = driver.values;
+            encoded = new ByteBuffer[types.length];
+            when(driver.columns.size()).thenReturn(names.length);
+
+            for (int i = 0; i < names.length; i++) {
+                when(driver.columns.getType(i)).thenReturn(types[i]);
+                when(driver.columns.getName(i)).thenReturn(names[i]);
+            }
+
+            // Replace capture-only binding with the same by-value serialization used by driver 3.
+            doAnswer(inv -> {
+                final Object[] values = ((Object[]) inv.getRawArguments()[0]).clone();
+
+                for (int i = 0; i < values.length; i++) {
+                    if (values[i] != null) {
+                        final ByteBuffer bytes = registry.codecFor(types[i], values[i]).serialize(values[i], ProtocolVersion.V4);
+                        encoded[i] = bytes;
+                    }
+                }
+
+                binds.add(values);
+                // A per-parameter codec is supplied to set(), after the initial bind.
+                return mock(BoundStatement.class, call -> {
+                    if ("set".equals(call.getMethod().getName()) && call.getArgument(0) instanceof final Integer index
+                            && call.getArgument(2) instanceof final TypeCodec<?> codec) {
+                        @SuppressWarnings("unchecked")
+                        final ByteBuffer bytes = ((TypeCodec<Object>) codec).serialize(call.getArgument(1), ProtocolVersion.V4);
+                        encoded[index] = bytes;
+                    }
+                    return Answers.RETURNS_SELF.answer(call);
+                });
+            }).when(driver.prepared).bind(any(Object[].class));
+        }
+
+        static Fixture of(final CodecRegistry registry, final DataType type) {
+            return new Fixture(registry, new String[] { "c", "id" }, type, DataType.cint());
+        }
+
+        static Fixture single(final CodecRegistry registry, final DataType type) {
+            return new Fixture(registry, new String[] { "c" }, type);
+        }
+
+        Object[] bind(final String query, final Object... parameters) {
+            binds.clear();
+            Arrays.fill(encoded, null);
+            executor.prepareStatement(query, parameters);
+            assertEquals(1, binds.size());
+            return binds.get(0);
+        }
+
+        @Override
+        public void close() {
+            executor.close();
+        }
+    }
+
+    // A codec for values of javaClass stored as the CQL type of the inner codec.
+    static class MappedCodec<T, I> extends TypeCodec<T> {
+        private final TypeCodec<I> inner;
+        private final Function<T, I> toInner;
+        private final Function<I, T> fromInner;
+
+        MappedCodec(final Class<T> javaClass, final TypeCodec<I> inner, final Function<T, I> toInner, final Function<I, T> fromInner) {
+            this(TypeToken.of(javaClass), inner, toInner, fromInner);
+        }
+
+        MappedCodec(final TypeToken<T> javaType, final TypeCodec<I> inner, final Function<T, I> toInner, final Function<I, T> fromInner) {
+            super(inner.getCqlType(), javaType);
+            this.inner = inner;
+            this.toInner = toInner;
+            this.fromInner = fromInner;
+        }
+
+        @Override
+        public ByteBuffer serialize(final T value, final ProtocolVersion protocolVersion) {
+            return value == null ? null : inner.serialize(toInner.apply(value), protocolVersion);
+        }
+
+        @Override
+        public T deserialize(final ByteBuffer bytes, final ProtocolVersion protocolVersion) {
+            final I value = inner.deserialize(bytes, protocolVersion);
+            return value == null ? null : fromInner.apply(value);
+        }
+
+        @Override
+        public T parse(final String value) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public String format(final T value) {
+            return String.valueOf(value);
+        }
+    }
+}

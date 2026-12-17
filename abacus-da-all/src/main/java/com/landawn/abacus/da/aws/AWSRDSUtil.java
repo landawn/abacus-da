@@ -15,18 +15,11 @@
 package com.landawn.abacus.da.aws;
 
 /**
- * Placeholder utility class for Amazon RDS (Relational Database Service) operations.
- *
- * <p>This class is reserved for a future implementation of AWS RDS helper methods.
- * It currently exposes no public API; the type exists only to anchor the package
- * namespace and prevent accidental subclassing or instantiation.</p>
+ * Reserved for Amazon Relational Database Service (RDS) helpers.
  *
  * @see AWSS3Util
  */
 final class AWSRDSUtil { //NOSONAR
-
-    // Utility class - prevent instantiation
     private AWSRDSUtil() {
-        // utility class - prevent instantiation
     }
 }

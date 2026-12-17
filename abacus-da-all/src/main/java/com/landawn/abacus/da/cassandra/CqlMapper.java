@@ -580,8 +580,8 @@ public final class CqlMapper {
      * @param attrs optional attributes map for statement metadata (may be null or empty); an {@code id} entry is ignored
      *         ({@code id} names the statement), as when loading XML
      * @throws IllegalArgumentException if {@code id} is null or empty, {@code parsedCql} is null,
-     *         the id already exists, an attribute name is {@code null}, or an attribute other than {@code id} has a
-     *         {@code null} value (XML cannot hold either)
+     *         the id already exists, an attribute name is {@code null}, or an attribute other than {@code id}
+     *         occurs more than once by name or has a {@code null} value
      * @see ParsedCql
      */
     public void add(final String id, final ParsedCql parsedCql, final Map<String, String> attrs) throws IllegalArgumentException {
@@ -650,8 +650,8 @@ public final class CqlMapper {
      * @param attrs optional attributes map for statement metadata (can be null); an {@code id} entry is ignored
      *         ({@code id} names the statement), as when loading XML
      * @throws IllegalArgumentException if {@code id} is null or empty, {@code cql} is null, the ID already exists,
-     *         an attribute name is {@code null}, an attribute other than {@code id} has a {@code null} value (XML cannot
-     *         hold either), or the CQL is invalid (see {@link ParsedCql#parse(String)})
+     *         an attribute name is {@code null}, an attribute other than {@code id} occurs more than once by name
+     *         or has a {@code null} value, or the CQL is invalid (see {@link ParsedCql#parse(String)})
      */
     public void add(final String id, final String cql, final Map<String, String> attrs) throws IllegalArgumentException {
         N.checkArgNotEmpty(id, cs.id);
@@ -678,34 +678,37 @@ public final class CqlMapper {
      * written as XML either; it used to be stored and failed only later, at {@link #saveTo(OutputStream)}, with a
      * {@code DOMException}. It is rejected here, when the statement is added.</p>
      *
-     * @throws IllegalArgumentException if an attribute name is {@code null}, or an attribute other than {@code id} has a
-     *         {@code null} value
+     * @throws IllegalArgumentException if an attribute name is {@code null}, or an attribute other than {@code id}
+     *         occurs more than once by name or has a {@code null} value
      */
     private static ImmutableMap<String, String> copyAttributes(final String id, final Map<String, String> attrs) throws IllegalArgumentException {
         if (N.isEmpty(attrs)) {
             return null;
         }
 
-        boolean hasIdAttribute = false;
+        // Validate the same entries that we store. A live map can expose different values on a second traversal.
+        final Map<String, String> copy = LinkedHashMap.newLinkedHashMap(attrs.size());
 
         for (final Map.Entry<String, String> attr : attrs.entrySet()) {
-            if (attr.getKey() == null) {
+            final String name = attr.getKey();
+
+            if (name == null) {
                 throw new IllegalArgumentException("An attribute name for '" + id + "' is null; XML attribute names cannot be null");
-            } else if (ID.equals(attr.getKey())) {
-                hasIdAttribute = true;
-            } else if (attr.getValue() == null) {
-                throw new IllegalArgumentException("Attribute '" + attr.getKey() + "' for '" + id + "' has a null value; XML attributes cannot be null");
+            } else if (ID.equals(name)) {
+                continue;
+            }
+
+            final String value = attr.getValue();
+
+            if (value == null) {
+                throw new IllegalArgumentException("Attribute '" + name + "' for '" + id + "' has a null value; XML attributes cannot be null");
+            } else if (copy.put(name, value) != null) {
+                // Maps with identity-based keys can hold two equal names. XML cannot represent both values.
+                throw new IllegalArgumentException("Duplicate attribute '" + name + "' for '" + id + "'");
             }
         }
 
-        if (!hasIdAttribute) {
-            return ImmutableMap.copyOf(attrs);
-        }
-
-        final Map<String, String> copy = new LinkedHashMap<>(attrs);
-        copy.remove(ID);
-
-        return copy.isEmpty() ? null : ImmutableMap.copyOf(copy);
+        return copy.isEmpty() ? null : ImmutableMap.wrap(copy);
     }
 
     /**

@@ -788,17 +788,19 @@ public class MongoDBBaseTest extends MockitoTestBase {
     }
 
     @Test
-    public void testToEntityElementConversionKeepsSpecialContainersAndUninstantiableElements() {
-        // Companion pin for the element conversion: declared containers the plain List/Set/Map fast paths cannot build
-        // (EnumSet) still come out right, and elements of an abstract bean type, which cannot be instantiated, stay as
-        // they were instead of failing the whole read.
-        final Document row = new Document("colorSet", new ArrayList<>(Arrays.asList("RED"))).append("shapes",
-                new ArrayList<>(Arrays.asList(new Document("name", "x"))));
+    public void testToEntityElementConversionKeepsSpecialContainersAndMatchingConcreteElements() {
+        final AbstractShape shape = new AbstractShape() {
+        };
+        shape.setName("x");
+        final Document row = new Document("colorSet", new ArrayList<>(Arrays.asList("RED"))).append("shapes", List.of(shape));
 
         final SpecialContainerEntity entity = MongoDBBase.toEntity(row, SpecialContainerEntity.class);
 
         assertEquals(java.util.EnumSet.of(Color.RED), entity.getColorSet());
-        assertEquals(new Document("name", "x"), ((List<?>) entity.getShapes()).get(0));
+        assertSame(shape, entity.getShapes().getFirst());
+        // Returning a Document here used to make the first typed get() throw ClassCastException.
+        row.put("shapes", List.of(new Document("name", "x")));
+        assertThrows(UnsupportedOperationException.class, () -> MongoDBBase.toEntity(row, SpecialContainerEntity.class));
     }
 
     @Test

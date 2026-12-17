@@ -20,6 +20,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.CellComparator;
+import org.apache.hadoop.hbase.client.Delete;
 import org.apache.hadoop.hbase.client.Result;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.junit.jupiter.api.Test;
@@ -107,12 +108,11 @@ class AnyPutReview20261102Test {
         }
     }
 
-    // A delete built through of(Object, long, NavigableMap) keeps a negative default timestamp unvalidated; the no-timestamp
-    // marker overloads then reuse it and HBase rejects it (documented on each overload), leaving no family entry behind.
+    // Native family-map constructors can still supply invalid timestamps to the copy factory.
     @Test
     void negativeDefaultTimestampIsRejectedByEveryNoTimestampDeleteMarker() {
         final List<Runnable> calls = new ArrayList<>();
-        final AnyDelete delete = AnyDelete.of("row", -1L, new TreeMap<>(Bytes.BYTES_COMPARATOR));
+        final AnyDelete delete = AnyDelete.of(new Delete(Bytes.toBytes("row"), -1L, new TreeMap<>(Bytes.BYTES_COMPARATOR)));
 
         calls.add(() -> delete.addFamily("f"));
         calls.add(() -> delete.addFamily(Bytes.toBytes("f")));

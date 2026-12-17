@@ -84,38 +84,21 @@ import com.landawn.abacus.util.stream.Stream;
  * task whose maps (key conditions, filters, expression attribute values) are still the caller's. Keep these arguments
  * unchanged until the future completes (for a stream, until it is consumed), or pass copies.</p>
  *
- * <p><strong>Key Features:</strong></p>
- * <ul>
- *   <li>Non-blocking analogues of the direct DynamoDB operations on {@link DynamoDBExecutor}. This class
- *       exposes no entity {@code Mapper} operations; those remain on the synchronous executor.</li>
- *   <li>Automatic type conversion between DynamoDB {@link AttributeValue}s and Java objects.</li>
- *   <li>Support for batch operations, queries, and scans.</li>
- *   <li>Memory-efficient streaming for large result sets (automatic pagination).</li>
- *   <li>Seamless interop with the {@link ContinuableFuture} API for composition and chaining.</li>
- * </ul>
+ * <p>The synchronous executor owns the client. Wait for outstanding work and finish consuming any
+ * lazy streams before closing it. Entity mappers are available through {@link #sync()}.</p>
  *
- * <p><strong>Thread Safety:</strong> This class is thread-safe and may be shared across multiple
- * threads; both the wrapped {@link DynamoDBExecutor} and the {@link AsyncExecutor} are themselves
- * thread-safe.</p>
- *
- * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * // Create an async executor
- * AsyncDynamoDBExecutor asyncExecutor = new DynamoDBExecutor(dynamoDBClient).async();
- *
- * // Perform async operations
- * Map<String, AttributeValue> key = Map.of("id", new AttributeValue("123"));
- * asyncExecutor.getItem("MyTable", key)
- *     .thenRunAsync(item -> System.out.println("Found: " + item));
- *
- * // Or block for the result:
- * Map<String, Object> item = asyncExecutor.getItem("MyTable", key).get();
+ * try (DynamoDBExecutor executor = new DynamoDBExecutor(client)) {
+ *     Map<String, AttributeValue> key = DynamoDBExecutor.asKey("id", "123");
+ *     ContinuableFuture<User> pending = executor.async().getItem("Users", key, User.class);
+ *     User user = pending.get();
+ * }
  * }</pre>
  *
- * <p><b>Naming convention:</b> method names are identical to the synchronous {@link DynamoDBExecutor}
- * (the AWS DynamoDB SDK vocabulary: {@code getItem}, {@code query}, {@code scan}, {@code putItem},
- * {@code updateItem}, {@code deleteItem}, plus abacus-style {@code list}/{@code stream}); each result is
- * wrapped in a {@code ContinuableFuture}.</p>
+ * <p><b>Naming convention</b></p>
+ * <p>Methods retain the names of their synchronous {@link DynamoDBExecutor} counterparts,
+ * including {@code getItem}, {@code query}, {@code scan}, {@code putItem}, {@code updateItem},
+ * {@code deleteItem}, {@code list} and {@code stream}. Operations return a {@link ContinuableFuture}.</p>
  *
  * @see DynamoDBExecutor
  * @see ContinuableFuture
@@ -272,17 +255,8 @@ public final class AsyncDynamoDBExecutor {
     /**
      * Asynchronously retrieves an item using a complete GetItemRequest for maximum control.
      *
-     * <p>This method provides the most flexibility by accepting a fully configured GetItemRequest,
-     * allowing you to specify all available DynamoDB parameters including projection expressions,
-     * expression attribute names, consistent read settings, and return consumed capacity options.</p>
-     *
-     * <p><b>Advanced Features Available:</b></p>
-     * <ul>
-     * <li>Projection expressions to retrieve only specific attributes</li>
-     * <li>Expression attribute names for reserved word handling</li>
-     * <li>Consistent read configuration per request</li>
-     * <li>Return consumed capacity for monitoring read capacity usage</li>
-     * </ul>
+     * <p>The request controls the projection and read consistency. Only the converted item is returned.
+     * To inspect consumed capacity, call {@code sync().dynamoDBClient().getItem(request)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -337,15 +311,6 @@ public final class AsyncDynamoDBExecutor {
      * <p>This method performs an eventually consistent read by default and automatically converts the
      * DynamoDB item to the specified Java type. The conversion handles primitive types, collections,
      * nested objects, records, builders, and custom POJOs with getter/setter methods.</p>
-     *
-     * <p><b>Type Conversion Features:</b></p>
-     * <ul>
-     * <li>Automatic mapping from DynamoDB AttributeValues to Java types</li>
-     * <li>Support for primitives, wrappers, String, and numeric types</li>
-     * <li>Handling of complex types like Lists, Sets, and Maps</li>
-     * <li>Null-safe conversion for missing or null attributes</li>
-     * <li>Custom POJO mapping using reflection</li>
-     * </ul>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -466,17 +431,8 @@ public final class AsyncDynamoDBExecutor {
     /**
      * Asynchronously retrieves an item using a GetItemRequest and converts it to the target type.
      *
-     * <p>This method provides the most flexibility by combining full request control with automatic type conversion.
-     * You can use all DynamoDB features including projection expressions, consistent read options, and expression
-     * attribute names while maintaining type safety and asynchronous execution benefits.</p>
-     *
-     * <p><b>Advanced Features Available:</b></p>
-     * <ul>
-     * <li>Projection expressions for retrieving specific attributes only</li>
-     * <li>Expression attribute names for reserved words handling</li>
-     * <li>Return consumed capacity for cost monitoring</li>
-     * <li>Consistent read configuration per request</li>
-     * </ul>
+     * <p>The request controls projection and read consistency. Only the converted item is returned.
+     * To inspect consumed capacity, call {@code sync().dynamoDBClient().getItem(request)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -654,18 +610,9 @@ public final class AsyncDynamoDBExecutor {
     /**
      * Asynchronously performs a batch get operation using a complete BatchGetItemRequest for maximum control.
      *
-     * <p>This method provides full control over batch get operations by accepting a fully configured
-     * BatchGetItemRequest. You can retrieve up to 100 items across multiple tables with a single
-     * asynchronous operation, with full control over consistency, projections, and capacity monitoring.</p>
-     *
-     * <p><b>Advanced Batch Features:</b></p>
-     * <ul>
-     * <li>Up to 100 items per request (16 MB limit) across multiple tables</li>
-     * <li>Per-table projection expressions for attribute selection</li>
-     * <li>Consistent read configuration per table</li>
-     * <li>Return consumed capacity for monitoring and optimization</li>
-     * <li>Expression attribute names for reserved word handling</li>
-     * </ul>
+     * <p>The request supports a different projection and read consistency for each table. The result
+     * contains only items returned by the service. To inspect consumed capacity or retry unprocessed keys,
+     * call {@code sync().dynamoDBClient().batchGetItem(request)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -737,14 +684,6 @@ public final class AsyncDynamoDBExecutor {
      * each item to the specified target type. This provides type safety and eliminates the need
      * for manual conversion from DynamoDB's AttributeValue format.</p>
      *
-     * <p><b>Type Conversion Benefits:</b></p>
-     * <ul>
-     * <li>Compile-time type safety with generic return types</li>
-     * <li>Automatic mapping from DynamoDB AttributeValues to Java objects</li>
-     * <li>Support for all standard Java types and custom POJOs</li>
-     * <li>Null handling for missing attributes</li>
-     * </ul>
-     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * KeysAndAttributes orderKeys = new KeysAndAttributes()
@@ -801,12 +740,6 @@ public final class AsyncDynamoDBExecutor {
      * Asynchronously performs a batch get with type conversion, forwarding
      * {@code returnConsumedCapacity} to the service. The completed value is only the converted
      * per-table item lists; capacity metrics are not exposed on this API.
-     *
-     * <p><b>Notes:</b></p>
-     * <ul>
-     * <li>Type-safe retrieval with automatic conversion to {@code targetClass}</li>
-     * <li>{@code returnConsumedCapacity} is a wire flag only (not returned on the future result)</li>
-     * </ul>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -923,11 +856,12 @@ public final class AsyncDynamoDBExecutor {
      * item.put("age", new AttributeValue().withN("30"));
      *
      * // Typical: fire-and-react callback
-     * asyncExecutor.putItem("Users", item)
+     * ContinuableFuture<PutItemResult> future = asyncExecutor.putItem("Users", item);
+     * future
      *     .thenRunAsync(result -> System.out.println("Item saved successfully")); // returns ContinuableFuture<Void>; runs after the put completes
      *
      * // Typical: block until the write completes
-     * PutItemResult result = asyncExecutor.putItem("Users", item).get(); // returns a non-null PutItemResult
+     * PutItemResult result = future.get();
      *
      * // Edge: without a returnValues setting, no previous attributes are reported
      * Map<String, AttributeValue> old = result.getAttributes(); // returns null (use the returnValues overload for ALL_OLD)
@@ -952,18 +886,8 @@ public final class AsyncDynamoDBExecutor {
     /**
      * Asynchronously puts an item into the specified DynamoDB table with return value specification.
      *
-     * <p>This method creates a new item or replaces an existing item with the same primary key.
-     * The returnValues parameter allows you to retrieve information about the replaced item,
-     * which is useful for tracking changes, implementing optimistic locking, or maintaining audit logs.</p>
-     *
-     * <p><b>Return Value Options:</b></p>
-     * <ul>
-     * <li><b>NONE</b> - No values returned (default, most efficient)</li>
-     * <li><b>ALL_OLD</b> - Returns all attributes of the old item, if it existed</li>
-     * <li><b>UPDATED_OLD</b> - Not applicable for PutItem (use UpdateItem instead)</li>
-     * <li><b>ALL_NEW</b> - Not applicable for PutItem (use UpdateItem instead)</li>
-     * <li><b>UPDATED_NEW</b> - Not applicable for PutItem (use UpdateItem instead)</li>
-     * </ul>
+     * <p>Creates an item or replaces the entire item with the same key. Use {@code ALL_OLD} to see
+     * the prior attributes. To prevent an overwrite, use a condition in {@link #putItem(PutItemRequest)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -974,7 +898,8 @@ public final class AsyncDynamoDBExecutor {
      * );
      *
      * // Typical: request the previous attributes via "ALL_OLD"
-     * asyncExecutor.putItem("Users", newItem, "ALL_OLD")
+     * ContinuableFuture<PutItemResult> future = asyncExecutor.putItem("Users", newItem, "ALL_OLD");
+     * future
      *     .thenRunAsync((result, ex) -> {
      *         if (ex != null) {
      *             logger.error("Put item failed", ex);
@@ -982,18 +907,14 @@ public final class AsyncDynamoDBExecutor {
      *         }
      *         Map<String, AttributeValue> oldItem = result.getAttributes();
      *         if (oldItem != null && !oldItem.isEmpty()) {
-     *             System.out.println("Replaced existing user: " + oldItem.get("name").getS());
-     *             System.out.println("Old version: " + oldItem.get("version").getN());
+     *             System.out.println("Replaced item: " + oldItem);
      *         } else {
      *             System.out.println("Created new user");
      *         }
      *     }); // returns ContinuableFuture<Void>; the result's getAttributes() holds the prior item when it existed
      *
      * // Typical: block and inspect the prior attributes
-     * PutItemResult result = asyncExecutor.putItem("Users", newItem, "ALL_OLD").get(); // returns a non-null PutItemResult
-     *
-     * // Edge: with "NONE" the result carries no prior attributes
-     * Map<String, AttributeValue> old = asyncExecutor.putItem("Users", newItem, "NONE").get().getAttributes(); // returns null
+     * PutItemResult result = future.get();
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the SDK cannot send the putItem request or DynamoDB rejects it (for example an invalid
@@ -1056,9 +977,6 @@ public final class AsyncDynamoDBExecutor {
      *             return;
      *         }
      *         System.out.println("Consumed capacity: " + result.getConsumedCapacity().getCapacityUnits());
-     *         if (result.getAttributes() != null) {
-     *             System.out.println("Replaced existing item");
-     *         }
      *     }); // returns ContinuableFuture<Void>; runs after the put completes
      *
      * // Typical: block for the result
@@ -1131,25 +1049,9 @@ public final class AsyncDynamoDBExecutor {
     /**
      * Asynchronously performs a batch write operation to put or delete multiple items across one or more tables.
      *
-     * <p>This method allows you to perform up to 25 put or delete operations in a single call, with a
-     * maximum total request size of 16 MB. Batch write operations provide better throughput than individual
-     * write operations and are useful for bulk data loading or deletion.</p>
-     *
-     * <p><b>Key Features:</b></p>
-     * <ul>
-     * <li>Up to 25 put or delete requests in a single batch</li>
-     * <li>Can write to multiple tables in one operation</li>
-     * <li>Unprocessed items are reported in the result so they can be retried</li>
-     * <li>More cost-effective than individual writes</li>
-     * </ul>
-     *
-     * <p><b>Important Notes:</b></p>
-     * <ul>
-     * <li>Individual item writes are atomic, but the batch as a whole is not</li>
-     * <li>Some items may fail while others succeed</li>
-     * <li>Check result for unprocessed items and retry if needed</li>
-     * <li>No condition expressions or return values supported</li>
-     * </ul>
+     * <p>A batch can include up to 25 puts or deletes across tables, within the 16 MB request limit.
+     * Each write is atomic, but the batch can succeed partially. Check {@code getUnprocessedItems()}
+     * and retry only those entries.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1166,7 +1068,8 @@ public final class AsyncDynamoDBExecutor {
      * Map<String, List<WriteRequest>> requestItems = Map.of("Users", writeRequests);
      *
      * // Typical: callback that checks for unprocessed items
-     * asyncExecutor.batchWriteItem(requestItems)
+     * ContinuableFuture<BatchWriteItemResult> future = asyncExecutor.batchWriteItem(requestItems);
+     * future
      *     .thenRunAsync((result, ex) -> {
      *         if (ex != null) {
      *             logger.error("Batch write failed", ex);
@@ -1180,7 +1083,7 @@ public final class AsyncDynamoDBExecutor {
      *     }); // returns ContinuableFuture<Void>; the callback receives the BatchWriteItemResult
      *
      * // Typical: block for the result
-     * BatchWriteItemResult result = asyncExecutor.batchWriteItem(requestItems).get(); // returns a non-null BatchWriteItemResult
+     * BatchWriteItemResult result = future.get();
      *
      * // Edge: when everything was processed, the unprocessed-items map is empty (or null)
      * Map<String, List<WriteRequest>> unprocessed = result.getUnprocessedItems(); // returns an empty map (or null) on full success
@@ -1307,11 +1210,12 @@ public final class AsyncDynamoDBExecutor {
      *     .withValue(new AttributeValue().withN("1")));
      *
      * // Typical: fire-and-react callback
-     * asyncExecutor.updateItem("Users", key, updates)
+     * ContinuableFuture<UpdateItemResult> future = asyncExecutor.updateItem("Users", key, updates);
+     * future
      *     .thenRunAsync(result -> System.out.println("User updated")); // returns ContinuableFuture<Void>; runs after the update completes
      *
      * // Typical: block until the update completes
-     * UpdateItemResult result = asyncExecutor.updateItem("Users", key, updates).get(); // returns a non-null UpdateItemResult
+     * UpdateItemResult result = future.get();
      *
      * // Edge: without a returnValues setting, no attributes are reported back
      * Map<String, AttributeValue> changed = result.getAttributes(); // returns null (use the returnValues overload to fetch them)
@@ -1339,9 +1243,8 @@ public final class AsyncDynamoDBExecutor {
     /**
      * Asynchronously updates specific attributes of an item in the specified DynamoDB table with return value specification.
      *
-     * <p>This method performs partial updates on an existing item, modifying only the specified attributes
-     * while leaving other attributes unchanged. The returnValues parameter controls what data is returned
-     * after the update, which is useful for retrieving the updated values without an additional read operation.</p>
+     * <p>Applies the specified actions, creating an item if the key is absent. Use {@code returnValues}
+     * to read changed attributes in the same request.</p>
      *
      * <p><b>Return Value Options:</b></p>
      * <ul>
@@ -1365,7 +1268,8 @@ public final class AsyncDynamoDBExecutor {
      *     .withValue(new AttributeValue().withN("-1")));  // Decrement by 1
      *
      * // Typical: request the post-update state via "ALL_NEW"
-     * asyncExecutor.updateItem("Products", key, updates, "ALL_NEW")
+     * ContinuableFuture<UpdateItemResult> future = asyncExecutor.updateItem("Products", key, updates, "ALL_NEW");
+     * future
      *     .thenRunAsync((result, ex) -> {
      *         if (ex != null) {
      *             logger.error("Update failed", ex);
@@ -1377,10 +1281,7 @@ public final class AsyncDynamoDBExecutor {
      *     }); // returns ContinuableFuture<Void>; the result's getAttributes() holds all post-update attributes
      *
      * // Typical: block and read the post-update attributes
-     * UpdateItemResult result = asyncExecutor.updateItem("Products", key, updates, "ALL_NEW").get(); // returns a non-null UpdateItemResult
-     *
-     * // Edge: with "NONE" the result carries no attributes
-     * Map<String, AttributeValue> attrs = asyncExecutor.updateItem("Products", key, updates, "NONE").get().getAttributes(); // returns null
+     * UpdateItemResult result = future.get();
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the SDK cannot send the updateItem request or DynamoDB rejects it (for example an invalid
@@ -1490,7 +1391,8 @@ public final class AsyncDynamoDBExecutor {
      * );
      *
      * // Typical: fire-and-react callback
-     * asyncExecutor.deleteItem("Users", key)
+     * ContinuableFuture<DeleteItemResult> future = asyncExecutor.deleteItem("Users", key);
+     * future
      *     .thenRunAsync((result, ex) -> {
      *         if (ex != null) {
      *             System.err.println("Delete failed: " + ex.getMessage());
@@ -1500,11 +1402,7 @@ public final class AsyncDynamoDBExecutor {
      *     }); // returns ContinuableFuture<Void>; the callback receives the DeleteItemResult or the failure
      *
      * // Typical: block until the delete completes
-     * DeleteItemResult result = asyncExecutor.deleteItem("Users", key).get(); // returns a non-null DeleteItemResult
-     *
-     * // Edge: deleting a key that does not exist still completes normally (no error)
-     * Map<String, AttributeValue> absent = Map.of("userId", new AttributeValue("does-not-exist"));
-     * DeleteItemResult none = asyncExecutor.deleteItem("Users", absent).get(); // returns a non-null DeleteItemResult; getAttributes() is null
+     * DeleteItemResult result = future.get();
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the SDK cannot send the deleteItem request or DynamoDB rejects it (for example an invalid
@@ -1544,7 +1442,8 @@ public final class AsyncDynamoDBExecutor {
      * );
      *
      * // Typical: request the deleted attributes via "ALL_OLD"
-     * asyncExecutor.deleteItem("Orders", key, "ALL_OLD")
+     * ContinuableFuture<DeleteItemResult> future = asyncExecutor.deleteItem("Orders", key, "ALL_OLD");
+     * future
      *     .thenRunAsync((result, ex) -> {
      *         if (ex != null) {
      *             logger.error("Delete failed", ex);
@@ -1561,11 +1460,7 @@ public final class AsyncDynamoDBExecutor {
      *     }); // returns ContinuableFuture<Void>; the result's getAttributes() holds the deleted item when it existed
      *
      * // Typical: block and inspect the deleted attributes
-     * DeleteItemResult result = asyncExecutor.deleteItem("Orders", key, "ALL_OLD").get(); // returns a non-null DeleteItemResult
-     *
-     * // Edge: deleting a missing key with "ALL_OLD" returns a result whose getAttributes() is null
-     * Map<String, AttributeValue> miss = Map.of("orderId", new AttributeValue("nope"));
-     * Map<String, AttributeValue> old = asyncExecutor.deleteItem("Orders", miss, "ALL_OLD").get().getAttributes(); // returns null
+     * DeleteItemResult result = future.get();
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the SDK cannot send the deleteItem request or DynamoDB rejects it (for example an invalid
@@ -1624,11 +1519,7 @@ public final class AsyncDynamoDBExecutor {
      *             }
      *             return;
      *         }
-     *         if (result.getAttributes() != null) {
-     *             System.out.println("Deleted user: " + result.getAttributes().get("name").getS());
-     *         } else {
-     *             System.out.println("User was already deleted");
-     *         }
+     *         System.out.println("Deleted item: " + result.getAttributes());
      *         System.out.println("Consumed capacity: " + result.getConsumedCapacity().getCapacityUnits());
      *     }); // returns ContinuableFuture<Void>; getAttributes() holds the deleted item (ReturnValue.ALL_OLD)
      *
@@ -1714,21 +1605,8 @@ public final class AsyncDynamoDBExecutor {
      * applies any specified filter conditions, and converts each item to the specified target type.
      * It automatically handles pagination when the request does not specify an exclusive start key.</p>
      *
-     * <p><b>Type Conversion Benefits:</b></p>
-     * <ul>
-     * <li>Compile-time type safety with generic return types</li>
-     * <li>Automatic conversion from DynamoDB AttributeValues to Java objects</li>
-     * <li>Support for primitive types, collections, and custom POJOs</li>
-     * <li>Null-safe handling of missing or null attributes</li>
-     * </ul>
-     *
-     * <p><b>Important Notes:</b></p>
-     * <ul>
-     * <li>Automatically retrieves all pages when no exclusive start key is supplied</li>
-     * <li>May perform multiple synchronous API calls internally</li>
-     * <li>Results are loaded entirely into memory</li>
-     * <li>Consider using stream() for very large result sets</li>
-     * </ul>
+     * <p>The list retains every decoded row. Use {@link #stream(QueryRequest, Class)} to consume
+     * rows incrementally.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1856,18 +1734,8 @@ public final class AsyncDynamoDBExecutor {
     /**
      * Asynchronously executes a DynamoDB query and returns the results as a Dataset with type information.
      *
-     * <p>This method performs a query operation and returns the results in a Dataset format
-     * with the specified target class for type conversion and validation. The Dataset provides
-     * a tabular view of the data with additional analytical capabilities and type safety.</p>
-     *
-     * <p><b>Dataset Benefits:</b></p>
-     * <ul>
-     * <li>Tabular data representation with column names and types</li>
-     * <li>Type-safe column access and manipulation</li>
-     * <li>Built-in data analysis and aggregation operations</li>
-     * <li>Easy conversion to other formats (CSV, JSON, etc.)</li>
-     * <li>Filtering, sorting, and transformation operations</li>
-     * </ul>
+     * <p>Map rows supply the union of attribute names in first-seen order. For a bean class,
+     * the mapped bean's properties define the columns.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2018,16 +1886,6 @@ public final class AsyncDynamoDBExecutor {
      * {@link #query(QueryRequest, Class)}, which return a single page when the request sets {@code exclusiveStartKey}, the
      * stream only starts from that key and still continues to the last page; a {@code Limit} is the page size, not a cap on
      * the streamed rows.</p>
-     *
-     * <p><b>Stream Benefits:</b></p>
-     * <ul>
-     * <li>Memory-efficient processing - items loaded lazily as consumed</li>
-     * <li>Automatic pagination - seamlessly fetches additional pages</li>
-     * <li>Type-safe operations with generics</li>
-     * <li>Functional programming support (map, filter, reduce, etc.)</li>
-     * <li>Parallel processing capabilities</li>
-     * <li>Early termination support (limit, findFirst, etc.)</li>
-     * </ul>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2265,21 +2123,8 @@ public final class AsyncDynamoDBExecutor {
     /**
      * Asynchronously performs a scan operation using a complete ScanRequest for maximum control.
      *
-     * <p>This method provides the most flexibility for scan operations by accepting a fully configured
-     * ScanRequest. You can specify all available DynamoDB scan parameters including filter expressions,
-     * projection expressions, parallel scan segments, pagination settings, and capacity monitoring.</p>
-     *
-     * <p><b>Advanced Scan Features Available:</b></p>
-     * <ul>
-     * <li>Filter expressions for complex filtering logic</li>
-     * <li>Projection expressions for attribute selection</li>
-     * <li>Expression attribute names and values for reserved words</li>
-     * <li>Parallel scan with segment and total segments parameters</li>
-     * <li>Consistent read configuration</li>
-     * <li>Return consumed capacity for monitoring</li>
-     * <li>Index name for scanning secondary indexes</li>
-     * <li>Limit and exclusive start key for pagination control</li>
-     * </ul>
+     * <p>The request controls filtering, projection, read consistency, and the scan segment.
+     * To inspect consumed capacity, call {@code sync().dynamoDBClient().scan(request)}.</p>
      *
      * <p><b>Pagination:</b> an {@code exclusiveStartKey} set on the request is only where the scan starts: the stream then
      * continues to the last page. A {@code Limit} is the page size, not a cap on the streamed rows.</p>
@@ -2299,8 +2144,7 @@ public final class AsyncDynamoDBExecutor {
      *         ":active", new AttributeValue("ACTIVE"),
      *         ":minAge", new AttributeValue().withN("18")
      *     ))
-     *     .withProjectionExpression("userId, #name, email, age")
-     *     .withReturnConsumedCapacity(ReturnConsumedCapacity.TOTAL);
+     *     .withProjectionExpression("userId, #name, email, #age");
      *
      * // Typical: callback over the filtered scan
      * asyncExecutor.scan(request)

@@ -143,16 +143,13 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
      * <pre>{@code
      * AnyScan query = AnyScan.create();
      *
-     * // Filter rows where age column equals 30
+     * // Match an age written by AnyPut.addColumn("profile", "age", 30) as decimal text.
      * Filter filter = new SingleColumnValueFilter(
-     *     family, qualifier,
-     *     CompareOperator.EQUAL,
-     *     Bytes.toBytes(30)
+     *     Bytes.toBytes("profile"), Bytes.toBytes("age"), CompareOperator.EQUAL, Bytes.toBytes("30")
      * );
-     * query.setFilter(filter);
      *
-     * // Combine multiple filters
      * FilterList filterList = new FilterList(FilterList.Operator.MUST_PASS_ALL);
+     * filterList.addFilter(filter);
      * filterList.addFilter(new PrefixFilter(Bytes.toBytes("user:")));
      * filterList.addFilter(new PageFilter(100));
      * query.setFilter(filterList);
@@ -169,7 +166,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
     public AQ setFilter(final Filter filter) throws IncompatibleFilterException {
         query().setFilter(filter);
 
-        return (AQ) this;
+        return self();
     }
 
     /**
@@ -220,7 +217,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
 
         query().setAuthorizations(authorizations);
 
-        return (AQ) this;
+        return self();
     }
 
     /**
@@ -267,7 +264,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
 
         query().setACL(user, perms);
 
-        return (AQ) this;
+        return self();
     }
 
     /**
@@ -301,7 +298,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
 
         query().setACL(perms);
 
-        return (AQ) this;
+        return self();
     }
 
     /**
@@ -338,7 +335,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
     public AQ setConsistency(final Consistency consistency) {
         query().setConsistency(consistency);
 
-        return (AQ) this;
+        return self();
     }
 
     /**
@@ -375,7 +372,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
     public AQ setReplicaId(final int id) {
         query().setReplicaId(id);
 
-        return (AQ) this;
+        return self();
     }
 
     /**
@@ -416,7 +413,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
 
         query().setIsolationLevel(level);
 
-        return (AQ) this;
+        return self();
     }
 
     /**
@@ -482,7 +479,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
     public AQ setLoadColumnFamiliesOnDemand(final boolean value) {
         query().setLoadColumnFamiliesOnDemand(value);
 
-        return (AQ) this;
+        return self();
     }
 
     /**
@@ -547,24 +544,18 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
      *        System.currentTimeMillis());
      * }</pre>
      *
-     * @param cf the column-family name; converted to bytes via
-     *           {@link HBaseExecutor#toFamilyQualifierBytes(String)} (a {@code null} name is
-     *           tolerated and forwarded to the underlying {@link Query} as a {@code null} array, but
-     *           HBase cannot serialize a {@code null} family: executing the query then fails with a
-     *           {@code NullPointerException} while the request is built)
+     * @param cf the column family name, encoded as UTF-8
      * @param minStamp minimum timestamp, in milliseconds, inclusive
      * @param maxStamp maximum timestamp, in milliseconds, exclusive
      * @return this query instance, to allow fluent method chaining
-     * @throws IllegalArgumentException if {@code minStamp} or {@code maxStamp} is negative or if
-     *         {@code maxStamp < minStamp}
+     * @throws IllegalArgumentException if {@code cf} is null, empty or longer than 127 bytes,
+     *         a timestamp is negative or the upper bound precedes the lower bound
      * @see #setColumnFamilyTimeRange(byte[], long, long)
      * @see #getColumnFamilyTimeRange()
      * @see TimeRange
      */
     public AQ setColumnFamilyTimeRange(final String cf, final long minStamp, final long maxStamp) throws IllegalArgumentException {
-        query().setColumnFamilyTimeRange(toFamilyQualifierBytes(cf), minStamp, maxStamp);
-
-        return (AQ) this;
+        return setColumnFamilyTimeRange(toFamilyQualifierBytes(cf), minStamp, maxStamp);
     }
 
     /**
@@ -593,21 +584,19 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
      * query.setColumnFamilyTimeRange(cfBytes, startTime, endTime);
      * }</pre>
      *
-     * @param cf the column-family name as a byte array; forwarded to the underlying {@link Query}
-     *           (a {@code null} array is tolerated here, but HBase cannot serialize it: executing the
-     *           query then fails with a {@code NullPointerException} while the request is built)
+     * @param cf the column family name in bytes
      * @param minStamp minimum timestamp, in milliseconds, inclusive
      * @param maxStamp maximum timestamp, in milliseconds, exclusive
      * @return this query instance, to allow fluent method chaining
-     * @throws IllegalArgumentException if {@code minStamp} or {@code maxStamp} is negative or if
-     *         {@code maxStamp < minStamp}
+     * @throws IllegalArgumentException if {@code cf} is null, empty or longer than 127 bytes,
+     *         a timestamp is negative or the upper bound precedes the lower bound
      * @see #setColumnFamilyTimeRange(String, long, long)
      * @see #getColumnFamilyTimeRange()
      * @see TimeRange
      */
     public AQ setColumnFamilyTimeRange(final byte[] cf, final long minStamp, final long maxStamp) throws IllegalArgumentException {
-        query().setColumnFamilyTimeRange(cf, minStamp, maxStamp);
+        query().setColumnFamilyTimeRange(checkFamily(cf), minStamp, maxStamp);
 
-        return (AQ) this;
+        return self();
     }
 }

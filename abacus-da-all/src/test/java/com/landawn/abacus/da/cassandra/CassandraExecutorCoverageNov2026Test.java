@@ -226,10 +226,7 @@ class CassandraExecutorCoverageNov2026Test extends CassandraExecutorBaseTestSupp
                         CassandraExecutor.toList(rows("v", DataTypes.TIMESTAMP, new Object[] { Instant.EPOCH }), OffsetDateTime.class).get(0)));
     }
 
-    // ------------------------------------------------------------------
-    // CassandraExecutor.wrappedValue / toParameterValue wrappers (1325)
-    // ------------------------------------------------------------------
-
+    // Primitive optionals bind their contents when present and CQL null when empty.
     @Test
     void abacusOptionalIntWrappersBindTheirContentOrNull() {
         try (Fixture fixture = new Fixture(new String[] { "v" }, DataTypes.INT)) {

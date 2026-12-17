@@ -15,17 +15,11 @@
 package com.landawn.abacus.da.blink;
 
 /**
- * Package-private placeholder utility class for Apache Flink {@code DataSet} (batch processing) operations.
- *
- * <p>This class is reserved for a future implementation of Flink {@code DataSet} helper methods.
- * It currently exposes no API and is not visible outside this package.</p>
+ * Reserved for Apache Flink batch operations on {@code DataSet}.
  *
  * @see DataStreamUtil
  */
 final class DataSetUtil {
-
-    // Utility class - prevent instantiation
     private DataSetUtil() {
-        // utility class - prevent instantiation
     }
 }

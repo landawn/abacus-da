@@ -18,26 +18,21 @@ import java.util.Collection;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
-import java.util.TimeZone;
 
-import org.bson.BsonValue;
 import org.bson.Document;
 import org.bson.codecs.configuration.CodecConfigurationException;
 import org.bson.conversions.Bson;
 import org.bson.types.Binary;
 import org.bson.types.Code;
 import org.bson.types.ObjectId;
-import org.bson.types.Symbol;
 
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.da.cs;
-import com.landawn.abacus.da.mongodb.MongoDBBase;
-import com.landawn.abacus.type.Type;
+import com.landawn.abacus.da.mongodb.MongoCollectionSupport;
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.N;
 import com.mongodb.MongoException;
 import com.mongodb.bulk.BulkWriteResult;
-import com.mongodb.client.model.Aggregates;
 import com.mongodb.client.model.BulkWriteOptions;
 import com.mongodb.client.model.CountOptions;
 import com.mongodb.client.model.DeleteOptions;
@@ -99,9 +94,9 @@ import reactor.core.publisher.Mono;
  *       arguments, are BSON field names, so the mapped id property is addressed as {@code _id}: no {@code id} field
  *       is stored, so {@code Filters.eq("id", value)} matches nothing and {@code queryForString("id", filter)}
  *       completes empty even for a matched document.</li>
- *   <li><strong>BSON {@code null} and missing fields:</strong> both surface as Java {@code null} in the mapped entity (a
- *       primitive property keeps its default value, such as {@code 0}); a single-value read of such a field
- *       ({@code queryForInt}, {@code queryForString}, ...) completes empty instead (see "No {@code null} elements" below).</li>
+ *   <li>An omitted field leaves a mutable bean's initialized property untouched. Explicit BSON {@code null}
+ *       uses the target property's null conversion. A missing or null field makes wrapper-valued reads such
+ *       as {@code queryForInt} or {@code queryForString} complete empty.</li>
  *   <li><strong>Generated {@code _id}:</strong> when the {@code _id} value is omitted, the driver assigns an
  *       {@link ObjectId}. A bean entity (or any other non-{@link Document} entity, such as a {@code Map}) is
  *       copied into a new document, so the generated value is <strong>not</strong> written back: its id
@@ -148,6 +143,11 @@ import reactor.core.publisher.Mono;
  *   <li>Use MongoDB-compatible data types for serialization</li>
  *   <li>Be thread-safe if used across stream boundaries</li>
  * </ul>
+ *
+ * <p>In a named Dataset projection, ordinary fields use the converted bean properties. Exact Java
+ * property names take priority over {@code @Column} names. Exact column names take priority over
+ * case variants. A selected {@code _id} reads the mapped identifier when available. Dotted fields
+ * retain their nested BSON values after any required bean conversion succeeds.</p>
  *
  * <h3 id="single-value-rows">Single-Value Dataset Row Types:</h3>
  * <p>The Dataset {@code query} methods read the documents as {@link MongoCollectionExecutor}'s Dataset {@code query} with the mapped
@@ -280,7 +280,7 @@ public final class MongoCollectionMapper<T> {
         this.collectionExecutor = N.checkArgNotNull(collectionExecutor, cs.collectionExecutor);
         this.rowType = N.checkArgNotNull(resultClass, cs.resultClass);
         this.singleValueRowType = isSingleValueRowType(this.rowType);
-        this.excludeNullDistinctGroup = this.singleValueRowType && MongoCollectionExecutor.excludesNullGroupKey(this.rowType);
+        this.excludeNullDistinctGroup = this.singleValueRowType && MongoCollectionSupport.excludesNullGroupKey(this.rowType);
     }
 
     /**
@@ -765,7 +765,7 @@ public final class MongoCollectionMapper<T> {
      *     .switchIfEmpty(Mono.error(new NoSuchElementException("none")))
      *     .subscribe(u -> {}, err -> System.err.println(err.getMessage()));   // onError on empty
      *
-     * // Edge: empty filter returns the natural-order first document of the collection.
+     * // An empty filter selects a document in unspecified order.
      * Mono<User> anyOne = userMapper.findFirst(Filters.empty());   // first document, or empty if none
      *
      * // Negative: a null filter is rejected with IllegalArgumentException, thrown synchronously
@@ -853,7 +853,7 @@ public final class MongoCollectionMapper<T> {
      * // Typical: sort picks WHICH document becomes "first" — descending score yields the top scorer.
      * Collection<String> fields = Arrays.asList("name", "score", "updatedAt");
      * Bson filter = Filters.gte("score", 90);
-     * Bson sort = Sorts.descending("score");
+     * Bson sort = Sorts.descending("score", "_id");
      * Mono<User> top = userMapper.findFirst(fields, filter, sort);   // cold; highest-score match
      * top.subscribe(user -> System.out.println("Top scorer: " + user.getName()));
      *
@@ -875,7 +875,7 @@ public final class MongoCollectionMapper<T> {
      *        name in it is not rejected when this method is called: the driver signals an {@link IllegalArgumentException} on
      *        subscription, when it encodes the projection
      * @param filter the query filter to match documents
-     * @param sort the sort specification for ordering results (can be null for natural order)
+     * @param sort the sort specification for ordering results (can be null for unspecified order)
      * @return a Mono that emits the first matching projected entity with applied sorting, or empty if no documents match
      * @throws IllegalArgumentException if {@code filter} is null
      * @see Bson
@@ -929,7 +929,7 @@ public final class MongoCollectionMapper<T> {
      *
      * @param projection the BSON projection specification for field selection (can be null to select all fields)
      * @param filter the query filter to match documents
-     * @param sort the sort specification for ordering results (can be null for natural order)
+     * @param sort the sort specification for ordering results (can be null for unspecified order)
      * @return a Mono that emits the first matching projected entity with applied sorting, or empty if no documents match
      * @throws IllegalArgumentException if {@code filter} is null
      * @see Bson
@@ -1085,7 +1085,7 @@ public final class MongoCollectionMapper<T> {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Typical: projected first page — skip 0, take up to 50.
-     * List<String> fields = Arrays.asList("id", "name", "status");
+     * List<String> fields = Arrays.asList("name", "status");
      * Bson filter = Filters.eq("active", true);
      * Flux<User> users = userMapper.list(fields, filter, 0, 50);   // cold; up to 50 partial Users
      * users.subscribe(u -> processUser(u));
@@ -1130,7 +1130,7 @@ public final class MongoCollectionMapper<T> {
      * // Typical: newest-first ordering via a descending sort on createdAt.
      * List<String> fields = Arrays.asList("name", "createdAt");
      * Bson filter = Filters.eq("status", "pending");
-     * Bson sort = Sorts.descending("createdAt");
+     * Bson sort = Sorts.descending("createdAt", "_id");
      * Flux<User> recentPending = userMapper.list(fields, filter, sort);   // cold; newest pending first
      * recentPending.subscribe(u -> System.out.println(u.getName()));
      *
@@ -1152,7 +1152,7 @@ public final class MongoCollectionMapper<T> {
      *        name in it is not rejected when this method is called: the driver signals an {@link IllegalArgumentException} on
      *        subscription, when it encodes the projection
      * @param filter the query filter to match documents against
-     * @param sort the sort specification for ordering results (can be null for natural order)
+     * @param sort the sort specification for ordering results (can be null for unspecified order)
      * @return a Flux that emits sorted matching entities with specified fields
      * @throws IllegalArgumentException if {@code filter} is null
      * @see com.mongodb.client.model.Sorts
@@ -1172,9 +1172,9 @@ public final class MongoCollectionMapper<T> {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Typical: top-10 leaderboard — descending score, first page.
-     * List<String> fields = Arrays.asList("id", "name", "score");
+     * List<String> fields = Arrays.asList("name", "score");
      * Bson filter = Filters.gte("score", 80);
-     * Bson sort = Sorts.descending("score");
+     * Bson sort = Sorts.descending("score", "_id");
      * Flux<User> topScorers = userMapper.list(fields, filter, sort, 0, 10);   // cold; up to 10 highest scorers
      * topScorers.subscribe(u -> System.out.println(u.getName() + ": " + u.getScore()));
      *
@@ -1196,7 +1196,7 @@ public final class MongoCollectionMapper<T> {
      *        name in it is not rejected when this method is called: when {@code count} is positive, the driver signals an
      *        {@link IllegalArgumentException} on subscription, when it encodes the projection (a {@code count} of 0 sends no projection)
      * @param filter the query filter to match documents against
-     * @param sort the sort specification for ordering results (can be null for natural order)
+     * @param sort the sort specification for ordering results (can be null for unspecified order)
      * @param offset the number of documents to skip (must be {@code >= 0})
      * @param count the maximum number of documents to return (must be {@code >= 0}; {@code 0} yields an empty result)
      * @return a Flux that emits the fully controlled query results
@@ -1221,7 +1221,7 @@ public final class MongoCollectionMapper<T> {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Typical: include name/email, drop _id; null sort means natural order (sort is optional here).
+     * // Typical: include name/email, drop _id; null sort leaves order unspecified (sort is optional here).
      * Bson projection = Projections.fields(
      *     Projections.include("name", "email"),
      *     Projections.excludeId()
@@ -1245,7 +1245,7 @@ public final class MongoCollectionMapper<T> {
      *
      * @param projection the BSON projection document for field selection (can be null to select all fields)
      * @param filter the query filter to match documents against
-     * @param sort the sort specification for ordering results (can be null for natural order)
+     * @param sort the sort specification for ordering results (can be null for unspecified order)
      * @return a Flux that emits matching entities with projection applied
      * @throws IllegalArgumentException if {@code filter} is null
      * @see com.mongodb.client.model.Projections
@@ -1265,7 +1265,7 @@ public final class MongoCollectionMapper<T> {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Typical: projected, sorted first page of up to 100.
-     * Bson projection = Projections.include("id", "name", "tags");
+     * Bson projection = Projections.include("_id", "name", "tags");
      * Bson filter = Filters.in("tags", "premium", "verified");
      * Bson sort = Sorts.ascending("name");
      * Flux<User> premiumUsers = userMapper.list(projection, filter, sort, 0, 100);   // cold; up to 100 projected Users
@@ -1275,7 +1275,7 @@ public final class MongoCollectionMapper<T> {
      * userMapper.list(projection, filter, sort, 1_000_000, 100)
      *     .count().subscribe(n -> System.out.println("rows: " + n));   // emits 0
      *
-     * // Edge: null sort is tolerated -> natural order, still paginated.
+     * // Edge: Pagination works with an unspecified order when sort is null.
      * Flux<User> unsortedPage = userMapper.list(projection, filter, (Bson) null, 0, 100);   // no sort applied
      *
      * // Negative: a negative offset is rejected with IllegalArgumentException.
@@ -1287,7 +1287,7 @@ public final class MongoCollectionMapper<T> {
      *
      * @param projection the BSON projection document for field selection (can be null to select all fields)
      * @param filter the query filter to match documents against
-     * @param sort the sort specification for ordering results (can be null for natural order)
+     * @param sort the sort specification for ordering results (can be null for unspecified order)
      * @param offset the number of documents to skip (must be {@code >= 0})
      * @param count the maximum number of documents to return (must be {@code >= 0}; {@code 0} yields an empty result)
      * @return a Flux that emits the fully controlled query results with projection
@@ -1708,10 +1708,10 @@ public final class MongoCollectionMapper<T> {
      *
      * <p><b>Empty vs. present semantics:</b> the returned {@code Mono} completes <i>empty</i> when no
      * document matches the filter, or when a matching document's named field is absent or BSON null.
-     * Otherwise it emits the converted {@code String} value and then completes. Subscribers cannot
-     * distinguish "no document matched" from "document matched but value is null" purely from the
-     * reactive signal — use the blocking sync API when that distinction is required, or supply a
-     * fallback for both cases via {@code defaultIfEmpty(...)}.</p>
+     * Otherwise it emits the converted {@code String} value and then completes. To distinguish a
+     * missing document from a null field, use {@link MongoCollectionExecutor#findFirst(Bson)} via
+     * {@link #collectionExecutor()} and inspect the document. {@code defaultIfEmpty(...)} supplies
+     * one fallback for all empty results.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1869,15 +1869,10 @@ public final class MongoCollectionMapper<T> {
      * <p><b>Empty vs. present semantics:</b> the returned {@code Mono} completes <i>empty</i> when no
      * document matches the filter, or when a matching document's named field is absent or BSON null (or
      * holds a value that converts to {@code null}, such as empty text requested as a number or date).
-     * Otherwise it emits the converted value and then completes. Subscribers cannot distinguish "no
-     * document matched" from "document matched but value is null" purely from the reactive signal —
-     * use the blocking sync API when that distinction is required. Exception: for a <i>primitive</i>
-     * {@code valueType} (for example {@code int.class}), a matched document whose field is absent or
-     * BSON null is converted to the primitive default (for example {@code 0}), which is emitted instead
-     * of completing empty; use the wrapper type (for example {@code Integer.class}) to get the
-     * empty-{@code Mono} behavior. Likewise a holder {@code valueType} whose default value is not {@code null} (such as
-     * {@code Optional.class}, {@code OptionalInt.class}, {@code Nullable.class} or {@code Holder.class}) emits its empty
-     * holder, such as {@code Optional.empty()}, for such a matched document.</p>
+     * Otherwise it emits the converted value and then completes. For a nonempty matching document,
+     * a primitive target such as {@code int.class} produces its default value for a missing or null field.
+     * A holder target such as {@code Optional.class} produces an empty holder. To inspect whether the
+     * document exists, use {@link MongoCollectionExecutor#findFirst(Bson)} via {@link #collectionExecutor()}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1933,9 +1928,8 @@ public final class MongoCollectionMapper<T> {
      * {@code Mono} completes. Even when no documents match, the {@code Mono} emits an empty
      * {@code Dataset} rather than completing empty.</p>
      *
-     * <p><b>Note:</b> all matching documents are materialised into memory before the {@code
-     * Dataset} is emitted, so this is not suitable for very large result sets — use
-     * {@link #list(Bson)} (streaming {@code Flux}) instead in that case.</p>
+     * <p>The result retains all returned cells in memory. For incremental processing of large
+     * result sets, use the {@code Flux} returned by {@link #list(Bson)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2074,7 +2068,7 @@ public final class MongoCollectionMapper<T> {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Typical: projected first page of up to 50 rows.
-     * List<String> fields = Arrays.asList("id", "name", "salary");
+     * List<String> fields = Arrays.asList("name", "salary");
      * Bson filter = Filters.gt("salary", 50000);
      * Mono<Dataset> highEarners = userMapper.query(fields, filter, 0, 50);   // cold; one Dataset (<=50 rows)
      * highEarners.subscribe(data -> System.out.println("rows: " + data.size()));
@@ -2132,7 +2126,7 @@ public final class MongoCollectionMapper<T> {
      * userMapper.query(fields, Filters.eq("status", "no-such-status"), sort)
      *     .subscribe(data -> System.out.println("rows: " + data.size()));   // emits Dataset with size 0
      *
-     * // Edge: null sort is tolerated -> rows in natural order.
+     * // Edge: A null sort leaves row order unspecified.
      * Mono<Dataset> unsorted = userMapper.query(fields, filter, (Bson) null);   // no sort applied; not an error
      *
      * // Negative: a null filter is rejected with IllegalArgumentException, thrown synchronously
@@ -2147,7 +2141,7 @@ public final class MongoCollectionMapper<T> {
      *        is a Dataset column, so a null or duplicated name makes the publisher signal an {@link IllegalArgumentException} on
      *        subscription
      * @param filter the query filter to match documents against
-     * @param sort the sort specification for ordering results (can be null for natural order)
+     * @param sort the sort specification for ordering results (can be null for unspecified order)
      * @return a Mono that emits a sorted Dataset with projected fields
      * @throws IllegalArgumentException if {@code filter} is null, or if the mapped type is not a supported Dataset row type (such as
      *         {@code String}, {@code MutableInt} or {@code Pair}). A single-value mapped type (such as {@code Binary} or {@code Holder})
@@ -2162,19 +2156,17 @@ public final class MongoCollectionMapper<T> {
     /**
      * Queries documents with complete control over projection, filtering, sorting, and pagination.
      *
-     * <p>Provides full control over query execution with field projection, filtering, sorting,
-     * and pagination, returning results as a Dataset for structured data manipulation. A dotted field name such as
-     * {@code "address.city"} becomes a column holding the nested value, read from the returned document rather
-     * than converted through the mapped type; a dotted path that traverses a non-null value that is not a
-     * {@link Document} (such as an array) fails with a {@link ClassCastException} signalled through the
-     * publisher.</p>
+     * <p>Returns a page with one column per selected field. A dotted field such as {@code "address.city"}
+     * contributes the nested value. When the mapped type is a single-value class and one field is selected,
+     * the value is converted to that type. Traversing a non-null parent other than a {@link Document}
+     * signals a {@link ClassCastException}.</p>
      * 
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Typical: top-10 leaderboard Dataset.
-     * List<String> fields = Arrays.asList("id", "name", "score", "rank");
+     * List<String> fields = Arrays.asList("name", "score", "rank");
      * Bson filter = Filters.gte("score", 80);
-     * Bson sort = Sorts.descending("score");
+     * Bson sort = Sorts.descending("score", "_id");
      * Mono<Dataset> topPlayers = userMapper.query(fields, filter, sort, 0, 10);   // cold; one Dataset (<=10 rows)
      * topPlayers.subscribe(data -> System.out.println("rows: " + data.size()));
      *
@@ -2196,7 +2188,7 @@ public final class MongoCollectionMapper<T> {
      *        is a Dataset column, so a null or duplicated name makes the publisher signal an {@link IllegalArgumentException} on
      *        subscription
      * @param filter the query filter to match documents against
-     * @param sort the sort specification for ordering results (can be null for natural order)
+     * @param sort the sort specification for ordering results (can be null for unspecified order)
      * @param offset the number of documents to skip (must be {@code >= 0})
      * @param count the maximum number of documents to return (must be {@code >= 0}; {@code 0} yields an empty result)
      * @return a Mono that emits a fully controlled Dataset result
@@ -2233,7 +2225,7 @@ public final class MongoCollectionMapper<T> {
      * userMapper.query(projection, Filters.eq("type", "no-such-type"), sort)
      *     .subscribe(data -> System.out.println("rows: " + data.size()));   // emits Dataset with size 0
      *
-     * // Edge: null sort is tolerated (it is optional here) -> natural order.
+     * // Edge: A null sort leaves row order unspecified.
      * Mono<Dataset> unsorted = userMapper.query(projection, filter, (Bson) null);   // no sort applied; not an error
      *
      * // Negative: a null filter is rejected with IllegalArgumentException, thrown synchronously
@@ -2246,7 +2238,7 @@ public final class MongoCollectionMapper<T> {
      *
      * @param projection the BSON projection document for field selection (can be null to select all fields)
      * @param filter the query filter to match documents against
-     * @param sort the sort specification for ordering results (can be null for natural order)
+     * @param sort the sort specification for ordering results (can be null for unspecified order)
      * @return a Mono that emits a Dataset with projection and sorting applied
      * @throws IllegalArgumentException if {@code filter} is null, or if the mapped type is not a supported Dataset row type (such as
      *         {@code String}, {@code MutableInt} or {@code Pair}). A single-value mapped type (such as {@code Binary} or {@code Holder})
@@ -2267,9 +2259,9 @@ public final class MongoCollectionMapper<T> {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Typical: most-recent 1000 metrics as one projected, sorted Dataset.
-     * Bson projection = Projections.include("id", "metrics", "timestamp");
+     * Bson projection = Projections.include("_id", "metrics", "timestamp");
      * Bson filter = Filters.gte("timestamp", startDate);
-     * Bson sort = Sorts.descending("timestamp");
+     * Bson sort = Sorts.descending("timestamp", "_id");
      * Mono<Dataset> recentMetrics = userMapper.query(projection, filter, sort, 0, 1000);   // cold; one Dataset (<=1000 rows)
      * recentMetrics.subscribe(data -> System.out.println("rows: " + data.size()));
      *
@@ -2277,7 +2269,7 @@ public final class MongoCollectionMapper<T> {
      * userMapper.query(projection, filter, sort, 1_000_000, 1000)
      *     .subscribe(data -> System.out.println("rows: " + data.size()));   // emits Dataset with size 0
      *
-     * // Edge: null sort is tolerated -> natural order, still paginated.
+     * // Edge: Pagination works with an unspecified order when sort is null.
      * Mono<Dataset> unsorted = userMapper.query(projection, filter, (Bson) null, 0, 1000);   // no sort applied
      *
      * // Negative: a negative offset is rejected with IllegalArgumentException.
@@ -2289,7 +2281,7 @@ public final class MongoCollectionMapper<T> {
      *
      * @param projection the BSON projection document for field selection (can be null to select all fields)
      * @param filter the query filter to match documents against
-     * @param sort the sort specification for ordering results (can be null for natural order)
+     * @param sort the sort specification for ordering results (can be null for unspecified order)
      * @param offset the number of documents to skip (must be {@code >= 0})
      * @param count the maximum number of documents to return (must be {@code >= 0}; {@code 0} yields an empty result)
      * @return a Mono that emits a fully controlled Dataset with projection
@@ -2503,9 +2495,9 @@ public final class MongoCollectionMapper<T> {
      * from the provided entity in a reactive manner. The entity is converted to update operations automatically.
      * Returns a Mono that emits the update result.</p>
      *
-     * <p>A bean entity is converted via {@link com.landawn.abacus.da.mongodb.MongoDBBase#toDocument(Object)} and wrapped
-     * in {@code {$set: ...}} after its immutable {@code _id} is removed; properties whose getter returns {@code null} are
-     * dropped, so entity nulls cannot clear fields through this path. Because {@code update} is typed {@code T}, a
+     * <p>Bean properties are wrapped in {@code $set} after the immutable {@code _id} is removed.
+     * Null bean properties are skipped, so a bean cannot clear fields through this path.
+     * Because {@code update} is typed {@code T}, a
      * driver-built update such as {@code Updates.set(...)} can be passed here only when {@code T} is {@link Bson}
      * itself (or {@code Object}); a {@link Document} mapper can pass an operator document such as
      * {@code new Document("$set", new Document(field, null))}, which is also used verbatim. For a bean mapper, use
@@ -3234,7 +3226,7 @@ public final class MongoCollectionMapper<T> {
      *     .subscribe(r -> System.out.println("deleted: " + r.getDeletedCount()));   // emits 0
      *
      * // Edge: an empty filter deletes EVERY document in the collection — use with care.
-     * userMapper.deleteMany(Filters.empty()).subscribe(r -> System.out.println("wiped: " + r.getDeletedCount()));
+     * // userMapper.deleteMany(Filters.empty()).subscribe(...);
      *
      * // Negative: a null filter throws IllegalArgumentException synchronously (at the call site,
      * // before any Mono is returned), because filter is validated eagerly.
@@ -3380,18 +3372,14 @@ public final class MongoCollectionMapper<T> {
     }
 
     /**
-     * Executes multiple write operations in a single bulk request.
+     * Submits a batch of write operations.
      *
-     * <p>Performs a batch of mixed write operations (inserts, updates, deletes) in a single bulk
-     * request. Each individual write is atomic on its target document, but the bulk as a whole is
-     * <b>not</b> atomic across documents — it is not a transaction. This method provides maximum
-     * flexibility for complex bulk operations and ensures optimal performance when multiple
-     * different operations need to be executed.</p>
+     * <p>The driver may split a mixed or large batch into several commands. Writes are atomic
+     * per document. Earlier successful writes can remain applied after a later failure.</p>
      * 
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Typical: mixed insert/update/delete in one round-trip; result.getModifiedCount() is one of
-     * // several per-type counts.
+     * // Submit insert, update and delete models together and inspect the result.
      * List<WriteModel<Document>> operations = Arrays.asList(
      *     new InsertOneModel<>(doc1),
      *     new UpdateOneModel<>(filter, update),
@@ -3627,7 +3615,8 @@ public final class MongoCollectionMapper<T> {
      * 
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * FindOneAndUpdateOptions options = new FindOneAndUpdateOptions().upsert(true);
+     * FindOneAndUpdateOptions options = new FindOneAndUpdateOptions().upsert(true)
+     *     .returnDocument(ReturnDocument.AFTER);
      * userMapper.findOneAndUpdate(filter, updatesList, options)
      *     .subscribe(user -> System.out.println("Merged updates applied"));
      * }</pre>
@@ -3918,71 +3907,11 @@ public final class MongoCollectionMapper<T> {
     public Flux<T> distinct(final String fieldName) throws IllegalArgumentException {
         N.checkArgNotEmpty(fieldName, cs.fieldName);
 
-        return collectionExecutor.aggregate(distinctPipeline(fieldName, null, singleValueRowType, excludeNullDistinctGroup), rowType);
-    }
-
-    // Routes distinct through a $group/$project pipeline (like groupBy) so each distinct scalar value
-    // comes back as a {fieldName: value} document decodable into the mapped entity type, as documented.
-    // The driver's native distinct(fieldName, entityClass) decodes each raw VALUE with the entity codec
-    // and throws BsonInvalidOperationException for any scalar field. Mirrors the blocking
-    // MongoCollectionMapper.distinct(...).
-    private static List<Bson> distinctPipeline(final String fieldName, final Bson filter, final boolean singleValueRowType,
-            final boolean excludeNullDistinctGroup) {
-        MongoDBBase.checkGroupFieldPath(fieldName);
-
-        final Bson groupStage = new Document("$group", new Document("_id", "$" + fieldName));
-        final Bson tailStage;
-
-        // A single-value rowType (e.g. String) reads the value straight from the {_id: value} group rows (readRow
-        // uses an _id-only row's id). Re-projecting it as {fieldName: "$_id"} would nest a dotted fieldName
-        // ("a.b" -> {a: {b: value}}), and the scalar conversion would then receive the embedded document.
-        if (singleValueRowType) {
-            // Primitive conversion or non-null wrapper defaults (Optional.empty(), Nullable.empty(), ...) would turn a null
-            // group key into a non-null element before mapNotNull can discard it (MongoCollectionExecutor.excludesNullGroupKey,
-            // the same rule as groupBy).
-            tailStage = excludeNullDistinctGroup ? MongoCollectionExecutor.nonNullGroupKeyMatch("_id") : null;
-        } else {
-            final Document project = new Document("_id", 0).append(fieldName, "$_id");
-
-            tailStage = new Document("$project", fieldName.startsWith("_id.") ? MongoDBBase.rebuildEmbeddedIdProjection(project) : project);
-        }
-
-        if (filter == null) {
-            return tailStage == null ? List.of(groupStage) : List.of(groupStage, tailStage);
-        } else {
-            final Bson matchStage = Aggregates.match(filter);
-
-            return tailStage == null ? List.of(matchStage, groupStage) : List.of(matchStage, groupStage, tailStage);
-        }
+        return collectionExecutor.aggregate(MongoCollectionSupport.distinctPipeline(fieldName, null, singleValueRowType, excludeNullDistinctGroup), rowType);
     }
 
     private static boolean isSingleValueRowType(final Class<?> rowType) {
-        if (rowType.isAssignableFrom(Document.class)) {
-            return false;
-        } else if (isBsonValueClass(rowType)) {
-            // Binary, Code, Symbol and some BsonValue classes (BsonRegularExpression, BsonString, ...) report a bean Type, but readRow
-            // reads them as the single value of the row (MongoDBBase.isBsonValueClass). Routed as beans, the $project stage nested a
-            // dotted path ({a: {b: v}}, {_id: {part: v}}), so the value read was the embedded document (a Binary failed with
-            // NullPointerException, a Code came back as Code{code=null}), and the server returned a Code or Symbol as plain text,
-            // which could not be read back.
-            return true;
-        } else if (TimeZone.class.isAssignableFrom(rowType)) {
-            // WHY: the same rule as MongoCollectionExecutor.isSingleValueType: MongoDBBase reads a TimeZone (and every subclass)
-            // as one value, the stored zone id, although its Type is a bean; routed as a bean, distinct/groupBy of a dotted
-            // field converted the nested {a: {b: zone}} document and failed.
-            return true;
-        }
-
-        final Type<?> type = N.typeOf(rowType);
-
-        return !(type.isObjectArray() || type.isCollection() || type.isMap() || type.isBean());
-    }
-
-    // Mirrors MongoDBBase.isBsonValueClass (package-private in another package): the BSON value row types readRow reads as a
-    // single value.
-    private static boolean isBsonValueClass(final Class<?> cls) {
-        return Binary.class.isAssignableFrom(cls) || Code.class.isAssignableFrom(cls) || Symbol.class.isAssignableFrom(cls)
-                || (BsonValue.class.isAssignableFrom(cls) && !(Map.class.isAssignableFrom(cls) || Collection.class.isAssignableFrom(cls)));
+        return !rowType.isAssignableFrom(Document.class) && MongoCollectionSupport.isSingleValueType(rowType);
     }
 
     /**
@@ -4032,7 +3961,7 @@ public final class MongoCollectionMapper<T> {
         N.checkArgNotEmpty(fieldName, cs.fieldName);
         N.checkArgNotNull(filter, cs.filter);
 
-        return collectionExecutor.aggregate(distinctPipeline(fieldName, filter, singleValueRowType, excludeNullDistinctGroup), rowType);
+        return collectionExecutor.aggregate(MongoCollectionSupport.distinctPipeline(fieldName, filter, singleValueRowType, excludeNullDistinctGroup), rowType);
     }
 
     /**

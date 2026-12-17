@@ -3,8 +3,11 @@ package com.landawn.abacus.da.aws.dynamodb;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 import java.nio.ByteBuffer;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -121,6 +124,33 @@ public class DynamoDBNativeWrapperRegressionTest {
         assertNull(nativeResult.getHolderArray()[0].value());
         assertNull(nativeResult.getHolderArrays().get(0)[0]);
         assertNull(serializedResult.getHolderArray()[0]);
+    }
+
+    @Test
+    public void cyclicWrappersFailWithoutLoopingOrCallingRecursiveEquals() {
+        final Holder<Object> self = new Holder<>();
+        self.setValue(self);
+        final Holder<Object> indirect = new Holder<>();
+        indirect.setValue(Optional.of(Nullable.of(Holder.of(indirect))));
+
+        for (final Object cycle : List.of(self, Optional.of(indirect))) {
+            assertTimeoutPreemptively(Duration.ofSeconds(30), () -> {
+                assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toAttributeValue(cycle));
+                assertThrows(IllegalArgumentException.class, () -> com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toAttributeValue(cycle));
+            });
+        }
+    }
+
+    @Test
+    public void deeplyNestedWrappersStillEncodeReadableBytes() {
+        final ByteBuffer source = sourceBuffer(false);
+        Object wrapped = source;
+        for (int i = 0; i < 100; i++) {
+            wrapped = Holder.of(Optional.of(wrapped));
+        }
+        assertEquals(source, DynamoDBExecutor.toAttributeValue(wrapped).getB());
+        assertArrayEquals(new byte[] { 1, 2, -3 }, com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toAttributeValue(wrapped).b().asByteArray());
+        assertEquals(1, source.position());
     }
 
     private static ByteBuffer sourceBuffer(final boolean empty) {

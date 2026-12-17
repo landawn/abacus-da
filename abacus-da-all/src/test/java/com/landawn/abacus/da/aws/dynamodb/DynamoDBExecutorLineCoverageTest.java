@@ -16,21 +16,14 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import java.lang.reflect.Field;
-import java.lang.reflect.InaccessibleObjectException;
-import java.lang.reflect.Modifier;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
-import java.util.Set;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -57,7 +50,6 @@ import com.amazonaws.services.dynamodbv2.model.UpdateItemRequest;
 import com.amazonaws.services.dynamodbv2.model.UpdateItemResult;
 import com.landawn.abacus.logging.LoggerFactory;
 import com.landawn.abacus.util.Dataset;
-import com.landawn.abacus.util.InternalUtil;
 import com.landawn.abacus.util.stream.Stream;
 
 public class DynamoDBExecutorLineCoverageTest extends DynamoDBExecutorTestSupport {
@@ -141,7 +133,7 @@ public class DynamoDBExecutorLineCoverageTest extends DynamoDBExecutorTestSuppor
     void queryStreamSkipsAnEmptyPageThenRejectsNextAfterTheLastPage() {
         final Map<String, AttributeValue> resume = Map.of("id", new AttributeValue().withS("start"));
         final QueryResult emptyPage = new QueryResult().withItems(Collections.emptyList()).withLastEvaluatedKey(resume);
-        final QueryResult rowPage = new QueryResult().withItems(List.of(item("row-1")));
+        final QueryResult rowPage = new QueryResult().withItems(List.of(item("row-1"), item("row-2")));
         final List<Map<String, AttributeValue>> queryStartKeys = new ArrayList<>();
         when(mockDynamoDBClient.query(any(QueryRequest.class))).thenAnswer(invocation -> {
             final QueryRequest sent = invocation.getArgument(0);
@@ -151,17 +143,14 @@ public class DynamoDBExecutorLineCoverageTest extends DynamoDBExecutorTestSuppor
 
         final QueryRequest request = new QueryRequest().withTableName("Users");
         try (Stream<TestEntity> rows = executor.stream(request, TestEntity.class)) {
-            final Iterator<?> pages = pageIterator(rows, DynamoDBExecutor.class);
-
-            assertTrue(pages.hasNext());
-            @SuppressWarnings("unchecked")
-            final List<Map<String, AttributeValue>> page = (List<Map<String, AttributeValue>>) pages.next();
-            assertEquals("row-1", page.get(0).get("id").getS());
-            assertEquals(1, page.size());
-            assertFalse(pages.hasNext());
-
-            final NoSuchElementException ex = assertThrows(NoSuchElementException.class, pages::next);
-            assertEquals(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX, ex.getMessage());
+            final Iterator<TestEntity> items = rows.iterator();
+            assertTrue(queryStartKeys.isEmpty());
+            assertTrue(items.hasNext());
+            assertTrue(items.hasNext());
+            assertEquals("row-1", items.next().getId());
+            assertEquals("row-2", items.next().getId());
+            assertFalse(items.hasNext());
+            assertThrows(NoSuchElementException.class, items::next);
         }
 
         verify(mockDynamoDBClient, times(2)).query(any(QueryRequest.class));
@@ -173,7 +162,7 @@ public class DynamoDBExecutorLineCoverageTest extends DynamoDBExecutorTestSuppor
     @Test
     void scanStreamCarriesTheLastEvaluatedKeyAndRejectsNextWhenExhausted() {
         final Map<String, AttributeValue> resume = Map.of("id", new AttributeValue().withS("start"));
-        final ScanResult first = new ScanResult().withItems(List.of(item("a"))).withLastEvaluatedKey(resume);
+        final ScanResult first = new ScanResult().withItems(List.of(item("a"), item("a2"))).withLastEvaluatedKey(resume);
         final ScanResult second = new ScanResult().withItems(List.of(item("b")));
         final List<Map<String, AttributeValue>> scanStartKeys = new ArrayList<>();
         when(mockDynamoDBClient.scan(any(ScanRequest.class))).thenAnswer(invocation -> {
@@ -183,18 +172,14 @@ public class DynamoDBExecutorLineCoverageTest extends DynamoDBExecutorTestSuppor
         });
 
         try (Stream<TestEntity> rows = executor.scan(new ScanRequest().withTableName("Users"), TestEntity.class)) {
-            final Iterator<?> pages = pageIterator(rows, DynamoDBExecutor.class);
-
-            @SuppressWarnings("unchecked")
-            final List<Map<String, AttributeValue>> pageOne = (List<Map<String, AttributeValue>>) pages.next();
-            @SuppressWarnings("unchecked")
-            final List<Map<String, AttributeValue>> pageTwo = (List<Map<String, AttributeValue>>) pages.next();
-            assertEquals("a", pageOne.get(0).get("id").getS());
-            assertEquals("b", pageTwo.get(0).get("id").getS());
-            assertFalse(pages.hasNext());
-
-            final NoSuchElementException ex = assertThrows(NoSuchElementException.class, pages::next);
-            assertEquals(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX, ex.getMessage());
+            final Iterator<TestEntity> items = rows.iterator();
+            assertTrue(scanStartKeys.isEmpty());
+            assertEquals("a", items.next().getId());
+            assertEquals("a2", items.next().getId());
+            assertEquals(1, scanStartKeys.size());
+            assertEquals("b", items.next().getId());
+            assertFalse(items.hasNext());
+            assertThrows(NoSuchElementException.class, items::next);
         }
 
         verify(mockDynamoDBClient, times(2)).scan(any(ScanRequest.class));
@@ -307,7 +292,7 @@ public class DynamoDBExecutorLineCoverageTest extends DynamoDBExecutorTestSuppor
         final ScanRequest request = new ScanRequest();
 
         try (Stream<TestEntity> rows = mapper.scan(request)) {
-            assertFalse(pageIterator(rows, DynamoDBExecutor.class).hasNext());
+            assertFalse(rows.iterator().hasNext());
         }
 
         assertEquals("TestTable", request.getTableName());
@@ -320,92 +305,6 @@ public class DynamoDBExecutorLineCoverageTest extends DynamoDBExecutorTestSuppor
         final Map<String, AttributeValue> row = new LinkedHashMap<>();
         row.put("id", new AttributeValue().withS(id));
         return row;
-    }
-
-    /**
-     * Finds the page iterator the executor nested in the stream. JDK collections are read through
-     * their public APIs, and private fields of {@code java.base} are left closed.
-     */
-    public static Iterator<?> pageIterator(final Object root, final Class<?> enclosing) {
-        final ArrayDeque<Object> pending = new ArrayDeque<>();
-        final Set<Object> seen = Collections.newSetFromMap(new IdentityHashMap<>());
-        pending.add(root);
-
-        while (!pending.isEmpty()) {
-            final Object current = pending.removeFirst();
-            if (current == null || !seen.add(current)) {
-                continue;
-            }
-            if (current instanceof Iterator<?> iterator && enclosing.equals(iterator.getClass().getEnclosingClass())) {
-                return iterator;
-            }
-            enqueueReachable(current, pending);
-        }
-
-        throw new AssertionError("No page iterator enclosed by " + enclosing.getName());
-    }
-
-    private static void enqueueReachable(final Object current, final ArrayDeque<Object> pending) {
-        if (current instanceof Object[] array) {
-            enqueueAll(array, pending);
-            return;
-        }
-        if (current instanceof Map<?, ?> map) {
-            for (final Map.Entry<?, ?> entry : map.entrySet()) {
-                enqueue(entry.getKey(), pending);
-                enqueue(entry.getValue(), pending);
-            }
-            return;
-        }
-        if (current instanceof Collection<?> collection) {
-            enqueueAll(collection.toArray(), pending);
-        }
-        if (isPlatformType(current.getClass())) {
-            return;
-        }
-
-        Class<?> type = current.getClass();
-        while (type != null && type != Object.class && !isPlatformType(type)) {
-            for (final Field field : type.getDeclaredFields()) {
-                if (field.getType().isPrimitive() || Modifier.isStatic(field.getModifiers())) {
-                    continue;
-                }
-                final Object value;
-                try {
-                    field.setAccessible(true);
-                    value = field.get(current);
-                } catch (final InaccessibleObjectException ignored) {
-                    continue;
-                } catch (final IllegalAccessException e) {
-                    throw new IllegalStateException(e);
-                }
-                if (value instanceof Object[] array) {
-                    enqueueAll(array, pending);
-                } else {
-                    enqueue(value, pending);
-                }
-            }
-            type = type.getSuperclass();
-        }
-    }
-
-    private static void enqueueAll(final Object[] values, final ArrayDeque<Object> pending) {
-        for (final Object value : values) {
-            enqueue(value, pending);
-        }
-    }
-
-    private static void enqueue(final Object value, final ArrayDeque<Object> pending) {
-        if (value == null || value instanceof String || value instanceof Number || value instanceof Class<?> || value instanceof Enum<?>) {
-            return;
-        }
-        pending.add(value);
-    }
-
-    /** {@code java.base} and the other platform modules do not open their private fields to this test. */
-    private static boolean isPlatformType(final Class<?> type) {
-        final String name = type.getName();
-        return name.startsWith("java.") || name.startsWith("javax.") || name.startsWith("jdk.") || name.startsWith("sun.") || name.startsWith("com.sun.");
     }
 
     public static Level enableDebug(final Class<?> type) {

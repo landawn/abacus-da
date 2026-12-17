@@ -57,50 +57,8 @@ import com.landawn.abacus.util.HBaseColumn;
 import com.landawn.abacus.util.NamingPolicy;
 
 /**
- * Closes the 2026-11-01 JaCoCo gaps of {@link HBaseExecutor} and the {@code Any*} operation
- * wrappers: driver interaction branches (coprocessor throwable wrapping, close, lazy scan
- * stream, debug logging), static row-key registration validation, and the result-to-entity
- * mapping paths (versioned containers, nested-bean qualifier routing, contested cells,
- * qualifier-variant claims).
- *
- * <h2>Unreachable gaps</h2>
- * <ul>
- * <li>HBaseExecutor 327-328 (constructor admin-leak cleanup): needs an {@link IOException}
- *     thrown after {@code conn.getAdmin()} succeeded, but the only call in between (the
- *     {@code AsyncHBaseExecutor} constructor) cannot throw one, so {@code tmpAdmin} is always
- *     {@code null} when the finally block runs exceptionally.</li>
- * <li>HBaseExecutor 631 branch outcome: needs a bean-typed property carrying a present but
- *     EMPTY {@code @Column} value; ParserUtil normalizes an empty {@code @Column} to absent.</li>
- * <li>HBaseExecutor 704 branch outcome ({@code columnFieldMap == null}): every family the
- *     cell-writer map writes was registered in the family map by some property - a variant
- *     dropped as claimed is claimed exactly because another property registered it.</li>
- * <li>HBaseExecutor 901 ternary null arm and 904 false outcome (readsBackIntoWriter): a
- *     flattened bean's qualifier enters the cell-writer map only through a matching nested
- *     column/name, so the nested writer is never null and the nested qualifier map always
- *     resolves the qualifier back to the writing property.</li>
- * <li>HBaseExecutor 977 positive ternary match and 978 return (findNestedBeanOwner): a
- *     qualifier reaching the nested-bean search is written by no flattened bean of the family,
- *     and the name/{@code @Column} match there re-derives exactly the coordinates whose absence
- *     already caused the earlier registration/routing checks to reject it.</li>
- * <li>HBaseExecutor 1438 / 1456 false outcome: {@code familyColumnValueTypeMap} always gains the
- *     family in the same pass that registers {@code familyColumnMapMap}/{@code familyColumnCollectionMap},
- *     so the {@code familyTypeMap != null} guard is always true when reached.</li>
- * <li>HBaseExecutor 1490 / 1495: concurrency guard - sequentially getRowKeySetMethod resolves and
- *     registers the row key (clearing the family-map cache) before the sole-writer map is built,
- *     so a sole-writer entry for the row-key property can never be observed.</li>
- * <li>HBaseExecutor 1526 / 1527: the EMPTY-qualifier fallback is held by a scalar only in that
- *     scalar's own unfixed family, which no other property writes, so a contested cell never
- *     resolves to a non-bean fallback.</li>
- * <li>HBaseExecutor 1575 branch outcome ({@code familyPropInfo == null}): fieldName always
- *     originates from maps keyed by registered property names, so the lookup cannot miss.</li>
- * <li>HBaseExecutor 2034 branch outcome and 2035-2036 (checkEntityClass rejection): the only call
- *     site is AnyPut's private create, and every public AnyPut.create entry rejects a non-bean
- *     earlier through ParserUtil.getBeanInfo, so the executor-level rejection message is dead.</li>
- * <li>AnyGet 627-628, AnyScan 924-925, AnyIncrement 641-642: the wrapped HBase
- *     {@code setTimeRange} implementations validate their arguments with
- *     {@link IllegalArgumentException} and never throw the declared checked {@link IOException},
- *     so the wrapping catch blocks are dead with the installed driver.</li>
- * </ul>
+ * Checks HBase client interactions and resource lifetimes, row-key registration,
+ * versioned values, and family and qualifier aliases shared by several properties.
  */
 class HBaseExecutorCoverageNov2026Test {
 
@@ -514,7 +472,7 @@ class HBaseExecutorCoverageNov2026Test {
     }
 
     // ========================================================================================================
-    // nested-bean qualifier routing (isNestedBeanQualifier / findNestedBeanOwner surroundings)
+    // nested-bean qualifier routing
     // ========================================================================================================
 
     @Test
@@ -586,7 +544,7 @@ class HBaseExecutorCoverageNov2026Test {
     @Test
     void fixedFamilyInnerBeanQualifierAmbiguityIsContestedAndResolvesThroughTheQualifierMap() {
         // (cff, foo_bar) is written by both the foo_bar and fooBar properties of FixedFamilyInner under
-        // different naming policies: readsBackIntoWriter reports the ambiguity (contested), and the cell
+        // different naming policies. Neither has an exclusive claim to the cell, so it
         // keeps the routing of the EMPTY-qualifier fallback resolved through the inner bean's own map.
         final Result result = resultOf(cell("r", "cff", "plain", "p"), cell("r", "cff", "fx", "fv"), cell("r", "cff", "foo_bar", "fb"));
 

@@ -23,6 +23,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -43,6 +44,8 @@ import com.azure.cosmos.models.SqlQuerySpec;
 import com.azure.cosmos.util.CosmosPagedIterable;
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.annotation.NonColumn;
+import com.landawn.abacus.da.ContainerTypes;
+import com.landawn.abacus.da.DottedPaths;
 import com.landawn.abacus.da.cs;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
@@ -61,61 +64,24 @@ import com.landawn.abacus.query.condition.ComposableCell;
 import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.query.condition.Junction;
 import com.landawn.abacus.query.condition.SubQuery;
+import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.Beans;
-import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.ImmutableMap;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.NamingPolicy;
-import com.landawn.abacus.util.ObjIterator;
 import com.landawn.abacus.util.OperationType;
 import com.landawn.abacus.util.Strings;
 import com.landawn.abacus.util.u.Optional;
 import com.landawn.abacus.util.stream.Stream;
 
 /**
- * Comprehensive executor for Azure Cosmos DB container operations providing a high-level, simplified interface
- * for document database operations with built-in query building capabilities.
+ * Performs document operations and streams query results from one Azure Cosmos DB {@link CosmosContainer}.
+ * The caller supplies the container and manages its client. Item operations expose SDK responses, including
+ * request charges and entity tags. A missing item produces an empty result from {@link #get(String, PartitionKey, Class)}
+ * or {@code null} from {@link #gett(String, PartitionKey, Class)}.
  *
- * <p>This class serves as a sophisticated wrapper around the Azure Cosmos DB Java SDK's {@link CosmosContainer},
- * offering developer-friendly methods for all common document operations. It seamlessly integrates with the
- * Abacus query building framework to provide structured, fluent query construction while maintaining full access
- * to Cosmos DB's advanced features.</p>
- *
- * <h2>Core Capabilities</h2>
- * <h3>Document and Query Operations</h3>
- * <ul>
- * <li><strong>Document Operations:</strong>
- *     <ul>
- *     <li>Create, read, update, delete operations with type safety</li>
- *     <li>Upsert operations for create-or-update scenarios</li>
- *     <li>Patch operations for efficient partial updates</li>
- *     </ul>
- * </li>
- * <li><strong>Advanced Querying:</strong>
- *     <ul>
- *     <li>SQL-like queries with parameter binding</li>
- *     <li>Integration with SqlBuilder for dynamic query construction</li>
- *     <li>Support for cross-partition and single-partition queries</li>
- *     <li>Streaming results for large result sets</li>
- *     </ul>
- * </li>
- * <li><strong>Cosmos DB Integration:</strong>
- *     <ul>
- *     <li>Automatic partition key handling</li>
- *     <li>Request units (RU) tracking and optimization</li>
- *     <li>Consistency level configuration</li>
- *     <li>Per-item indexing directive support</li>
- *     </ul>
- * </li>
- * <li><strong>Developer Experience:</strong>
- *     <ul>
- *     <li>Automatic POJO ↔ JSON conversion</li>
- *     <li>Configurable naming policies for field mapping</li>
- *     <li>Exception handling and error reporting</li>
- *     <li>Stream-based result processing</li>
- *     </ul>
- * </li>
- * </ul>
+ * <p>Pass Cosmos SQL or a {@link SqlQuerySpec} directly, or use a {@link Condition} to build a query with
+ * bound values. The configured naming policy applies to generated queries. The SDK controls document serialization.</p>
  *
  * <p><b>Basic Usage Examples:</b></p>
  * <pre>{@code
@@ -175,7 +141,7 @@ import com.landawn.abacus.util.stream.Stream;
  *        .forEach(System.out::println);
  * }</pre>
  *
- * <h3>Partition Key Considerations</h3>
+ * <h2>Partition Key Considerations</h2>
  * <p>Cosmos DB requires partition keys for optimal performance. This executor handles partition keys in several ways:</p>
  * <ul>
  * <li>Automatic extraction from document objects when possible</li>
@@ -183,11 +149,11 @@ import com.landawn.abacus.util.stream.Stream;
  * <li>Cross-partition query support with performance implications</li>
  * </ul>
  *
- * <h3>Request Units (RU) Management</h3>
+ * <h2>Request Units (RU) Management</h2>
  * <p>Most operations return response objects that include RU consumption information, enabling cost monitoring
  * and optimization. The executor supports request options for fine-tuning performance characteristics.</p>
  *
- * <h3>Thread Safety</h3>
+ * <h2>Thread Safety</h2>
  * <p>This class is thread-safe and designed for concurrent use. The underlying {@link CosmosContainer}
  * is thread-safe, and this executor maintains no mutable state that would cause thread safety issues.
  * Mutable SDK request-options objects, however, should not be modified or shared across concurrent calls.</p>
@@ -202,37 +168,20 @@ import com.landawn.abacus.util.stream.Stream;
  * {@link CosmosQueryRequestOptions} passed with them, so reusing that object for a query scopes the query to that partition.
  * Use a new options object for each call.</p>
  *
- * <h3>Streaming and Read-Ahead</h3>
- * <p>The {@code streamItems} and {@code streamAllItems} methods read the SDK's {@link CosmosPagedIterable} page by page. No page
- * is requested until the stream is consumed, a stream closed without being consumed sends no request, and closing a stream
- * cancels the reads still in progress. Once consumption starts, however, the SDK's query pipeline (which also serves
- * {@code readAllItems}) reads ahead on its own, whatever the consumer requests: it fetches page after page until its internal
- * Reactor buffers are full, which with azure-cosmos 4.83 is somewhat more than 256 pages ahead of the consumer for a query
- * (Reactor's default {@code flatMap} concurrency, plus the prefetch of the partitions being read) and about 85 to 105 pages for
- * {@code readAllItems} (by default the SDK sizes that prefetch by the number of CPUs). When an availability strategy of the
- * end-to-end latency policy applies to two or more regions, the SDK also passes the pages of {@code readAllItems} through a
- * default-concurrency {@code flatMap}, so it too reads more than 256 pages ahead. The options' {@code maxBufferedItemCount}
- * and {@code maxDegreeOfParallelism} do not lower that bound much: they only size the prefetch of each partition (the
- * buffered item count divided by the page size and the number of partitions read at once, at most 32 pages), so a small
- * {@code maxBufferedItemCount} lowers the read-ahead by up to about 30 pages, while the fixed share stays (the 256-page
- * {@code flatMap} of a query, and about 64 pages from the two {@code flatMap}s with which the SDK resolves the container and
- * partition of {@code readAllItems}). {@code maxDegreeOfParallelism} lets a cross-partition query read several partitions
- * at once (by default they are read one after another, except by an {@code ORDER BY} query, which reads all of them at
- * once). The SDK also passes a page on only after it has read the next one. Abacus streams close themselves when a terminal
- * operation completes, so {@code first()} typically reads two pages and {@code limit(n).toList()} about one page more than
- * it needs; but a stream consumed more slowly than the service responds can hold that many pages in memory, and a stream
- * iterated through {@code iterator()} or abandoned before a terminal operation keeps the SDK reading until it is closed, so
- * close it (for example with try-with-resources). A Cosmos service failure is raised as a {@link CosmosException} when the
- * stream is consumed. A {@link CosmosPagedIterable} returned by {@code queryItems}
- * or {@code readAllItems} reads ahead the same way through its {@code iterableByPage()}, and about another 200 to 250 pages
- * further (a second {@code flatMap} flattens the pages into items) when it is iterated item by item or through its
- * {@code stream()}, which also starts reading as soon as that stream is created.</p>
+ * <h2>Streaming and Read-Ahead</h2>
+ * <p>{@code streamItems} and {@code streamAllItems} subscribe to the SDK's page stream on first consumption.
+ * Closing an unused stream sends no requests. A terminal operation closes the stream and cancels outstanding reads.
+ * When using {@code iterator()}, close the stream explicitly with try-with-resources. Service failures surface as a
+ * {@link CosmosException} during consumption.</p>
  *
- * <h3>Lifecycle</h3>
+ * <p>The SDK may read ahead by hundreds of pages, even for a short-circuiting operation. Its partition prefetch
+ * options do not bound the entire pipeline. Reading by page avoids the additional buffering of the SDK's item stream.</p>
+ *
+ * <h2>Lifecycle</h2>
  * <p>This executor does not own or close the client from which the container was obtained. The caller remains
  * responsible for closing the owning {@code CosmosClient} when it is no longer needed.</p>
  *
- * <h3>Naming Policy Integration</h3>
+ * <h2>Naming Policy Integration</h2>
  * <p>The executor supports configurable naming policies for mapping Java property names to Cosmos DB field names
  * when constructing queries through the {@link SqlBuilder}-based overloads (the {@link Condition}-based
  * {@code streamItems} methods). Supported policies are:</p>
@@ -290,7 +239,8 @@ public class CosmosContainerExecutor {
     // The literal keywords and udf are reserved only in this exact lower-case spelling (c.NULL is an ordinary property path).
     private static final Set<String> COSMOS_LOWER_CASE_RESERVED_WORDS = Set.of("true", "false", "null", "undefined", "udf");
 
-    private static final List<String> COSMOS_LOGICAL_KEYWORDS = List.of("AND", "OR", "NOT");
+    private static final List<String> COSMOS_OPERAND_BOUNDARIES = List.of("WHERE", "AND", "OR", "NOT");
+    private static final List<String> UNSUPPORTED_IS_TESTS = List.of("NAN", "INFINITE", "UNKNOWN");
 
     // Keywords directly followed by an operand expression. Any other name or literal before AND/OR/BETWEEN in the condition
     // completes an operand (clause keywords such as VALUE or TOP occur only inside subqueries, so there they are property names).
@@ -329,6 +279,7 @@ public class CosmosContainerExecutor {
 
     private final CosmosContainer cosmosContainer;
     private final NamingPolicy namingPolicy;
+    private final Dsl dsl;
 
     /**
      * Constructs a new CosmosContainerExecutor with the default naming policy.
@@ -357,11 +308,7 @@ public class CosmosContainerExecutor {
      * @throws IllegalArgumentException if {@code cosmosContainer} is null
      */
     public CosmosContainerExecutor(final CosmosContainer cosmosContainer) throws IllegalArgumentException {
-        if (cosmosContainer == null) {
-            throw new IllegalArgumentException("cosmosContainer cannot be null");
-        }
-        this.cosmosContainer = cosmosContainer;
-        this.namingPolicy = NamingPolicy.SNAKE_CASE;
+        this(cosmosContainer, NamingPolicy.SNAKE_CASE);
     }
 
     /**
@@ -407,12 +354,13 @@ public class CosmosContainerExecutor {
         if (namingPolicy == null) {
             throw new IllegalArgumentException("namingPolicy cannot be null");
         }
-        // Fail fast: prepareQuery supports only these three policies; without this check an
-        // unsupported policy would surface as an IllegalStateException on the first Condition-based query.
-        if (namingPolicy != NamingPolicy.SNAKE_CASE && namingPolicy != NamingPolicy.SCREAMING_SNAKE_CASE && namingPolicy != NamingPolicy.CAMEL_CASE) {
-            throw new IllegalArgumentException(
+        dsl = switch (namingPolicy) {
+            case SNAKE_CASE -> PSC;
+            case SCREAMING_SNAKE_CASE -> PAC;
+            case CAMEL_CASE -> PLC;
+            default -> throw new IllegalArgumentException(
                     "Unsupported naming policy: " + namingPolicy + ". Only SNAKE_CASE, SCREAMING_SNAKE_CASE and CAMEL_CASE are supported");
-        }
+        };
         this.cosmosContainer = cosmosContainer;
         this.namingPolicy = namingPolicy;
     }
@@ -920,24 +868,21 @@ public class CosmosContainerExecutor {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Option 1: Delete using full object
      * CosmosItemResponse<Product> current = executor.readItem(
      *     "prod123", new PartitionKey("Electronics"), Product.class);
      * Product productToDelete = current.getItem();
      *
-     * CosmosItemResponse<Object> response = executor.deleteItem(productToDelete, null);
-     * System.out.println("Delete RU cost: " + response.getRequestCharge());
-     *
-     * // Option 2: Delete with conditional options
      * CosmosItemRequestOptions options = new CosmosItemRequestOptions();
      * options.setIfMatchETag(current.getETag()); // Only delete if not modified
      *
      * try {
-     *     executor.deleteItem(productToDelete, options);
-     *     System.out.println("Item deleted successfully");
+     *     CosmosItemResponse<Object> response = executor.deleteItem(productToDelete, options);
+     *     System.out.println("Delete RU cost: " + response.getRequestCharge());
      * } catch (CosmosException e) {
      *     if (e.getStatusCode() == 412) {
      *         System.out.println("Delete failed: Item was modified");
+     *     } else {
+     *         throw e;
      *     }
      * }
      * }</pre>
@@ -1081,15 +1026,7 @@ public class CosmosContainerExecutor {
      */
     public <T> Optional<T> get(final String itemId, final PartitionKey partitionKey, final Class<T> targetClass)
             throws IllegalArgumentException, CosmosException, IllegalStateException {
-        try {
-            return Optional.ofNullable(readItem(itemId, partitionKey, targetClass).getItem());
-        } catch (final CosmosException e) {
-            if (e.getStatusCode() == HttpURLConnection.HTTP_NOT_FOUND) {
-                return Optional.empty();
-            }
-
-            throw e;
-        }
+        return Optional.ofNullable(gett(itemId, partitionKey, targetClass));
     }
 
     /**
@@ -1126,15 +1063,7 @@ public class CosmosContainerExecutor {
      */
     public <T> Optional<T> get(final String itemId, final PartitionKey partitionKey, final CosmosItemRequestOptions options, final Class<T> targetClass)
             throws IllegalArgumentException, CosmosException, IllegalStateException {
-        try {
-            return Optional.ofNullable(readItem(itemId, partitionKey, options, targetClass).getItem());
-        } catch (final CosmosException e) {
-            if (e.getStatusCode() == HttpURLConnection.HTTP_NOT_FOUND) {
-                return Optional.empty();
-            }
-
-            throw e;
-        }
+        return Optional.ofNullable(gett(itemId, partitionKey, options, targetClass));
     }
 
     /**
@@ -1380,14 +1309,7 @@ public class CosmosContainerExecutor {
      */
     public <T> FeedResponse<T> readMany(final List<CosmosItemIdentity> itemIdentityList, final Class<T> targetClass)
             throws IllegalArgumentException, CosmosException {
-        N.checkArgNotNull(itemIdentityList, cs.itemIdentityList);
-        N.checkArgNotNull(targetClass, cs.targetClass);
-
-        for (final CosmosItemIdentity identity : itemIdentityList) {
-            if (identity == null) {
-                throw new IllegalArgumentException("itemIdentityList cannot contain null elements");
-            }
-        }
+        checkReadManyArguments(itemIdentityList, targetClass);
 
         return cosmosContainer.readMany(itemIdentityList, targetClass);
     }
@@ -1438,6 +1360,12 @@ public class CosmosContainerExecutor {
      */
     public <T> FeedResponse<T> readMany(final List<CosmosItemIdentity> itemIdentityList, final String sessionToken, final Class<T> targetClass)
             throws IllegalArgumentException, CosmosException {
+        checkReadManyArguments(itemIdentityList, targetClass);
+
+        return cosmosContainer.readMany(itemIdentityList, sessionToken, targetClass);
+    }
+
+    private static void checkReadManyArguments(final List<CosmosItemIdentity> itemIdentityList, final Class<?> targetClass) {
         N.checkArgNotNull(itemIdentityList, cs.itemIdentityList);
         N.checkArgNotNull(targetClass, cs.targetClass);
 
@@ -1446,8 +1374,6 @@ public class CosmosContainerExecutor {
                 throw new IllegalArgumentException("itemIdentityList cannot contain null elements");
             }
         }
-
-        return cosmosContainer.readMany(itemIdentityList, sessionToken, targetClass);
     }
 
     /**
@@ -1599,10 +1525,7 @@ public class CosmosContainerExecutor {
      */
     @Beta
     public <T> Stream<T> streamAllItems(final PartitionKey partitionKey, final Class<T> targetClass) throws IllegalArgumentException {
-        N.checkArgNotNull(partitionKey, cs.partitionKey);
-        N.checkArgNotNull(targetClass, cs.targetClass);
-
-        return streamByPage(cosmosContainer.readAllItems(partitionKey, targetClass));
+        return streamByPage(readAllItems(partitionKey, targetClass));
     }
 
     /**
@@ -1645,10 +1568,7 @@ public class CosmosContainerExecutor {
     @Beta
     public <T> Stream<T> streamAllItems(final PartitionKey partitionKey, final CosmosQueryRequestOptions options, final Class<T> targetClass)
             throws IllegalArgumentException {
-        N.checkArgNotNull(partitionKey, cs.partitionKey);
-        N.checkArgNotNull(targetClass, cs.targetClass);
-
-        return streamByPage(cosmosContainer.readAllItems(partitionKey, options, targetClass));
+        return streamByPage(readAllItems(partitionKey, options, targetClass));
     }
 
     /**
@@ -1683,12 +1603,11 @@ public class CosmosContainerExecutor {
      * }</pre>
      *
      * @param <T> the type of the items in the query result
-     * @param query the SQL query string (e.g., "SELECT * FROM c WHERE c.status = 'active'", must not be null)
+     * @param query the nonblank SQL query string
      * @param targetClass the class type for deserializing the query results (must not be null)
      * @return a CosmosPagedIterable for iterating through query results;
      *         Cosmos service failures are raised as {@link CosmosException} when the returned results are consumed.
-     * @throws IllegalArgumentException if {@code query} or {@code targetClass} is null. Neither is checked eagerly by the SDK, so an unchecked
-     *         null would only fail once the result is consumed.
+     * @throws IllegalArgumentException if {@code query} or {@code targetClass} is null, or the query text is null or blank
      */
     public <T> CosmosPagedIterable<T> queryItems(final String query, final Class<T> targetClass) throws IllegalArgumentException {
         return queryItems(query, null, targetClass);
@@ -1736,19 +1655,19 @@ public class CosmosContainerExecutor {
      * }</pre>
      *
      * @param <T> the type of the items in the query result
-     * @param query the SQL query string (must not be null)
+     * @param query the nonblank SQL query string
      * @param options query options controlling execution behavior (can be null for default behavior)
      * @param targetClass the class type for deserializing the query results (must not be null)
      * @return a CosmosPagedIterable for iterating through query results;
      *         Cosmos service failures are raised as {@link CosmosException} when the returned results are consumed.
-     * @throws IllegalArgumentException if {@code query} or {@code targetClass} is null. Neither is checked eagerly by the SDK, so an unchecked
-     *         null would only fail once the result is consumed. The SDK also throws it, when the query is created, if {@code options} sets both
-     *         a partition key and a feed range.
+     * @throws IllegalArgumentException if {@code query} or {@code targetClass} is null, or the query text is null or blank,
+     *         or if {@code options} sets both a partition key and a feed range
      */
     public <T> CosmosPagedIterable<T> queryItems(final String query, final CosmosQueryRequestOptions options, final Class<T> targetClass)
             throws IllegalArgumentException {
         N.checkArgNotNull(query, cs.query);
         N.checkArgNotNull(targetClass, cs.targetClass);
+        checkQueryText(query);
 
         return cosmosContainer.queryItems(query, options, targetClass);
     }
@@ -1782,12 +1701,11 @@ public class CosmosContainerExecutor {
      * }</pre>
      *
      * @param <T> the type of the items in the query result
-     * @param querySpec the SQL query specification with parameters (must not be null)
+     * @param querySpec the SQL query specification with nonblank query text
      * @param targetClass the class type for deserializing the query results (must not be null)
      * @return a CosmosPagedIterable for iterating through query results;
      *         Cosmos service failures are raised as {@link CosmosException} when the returned results are consumed.
-     * @throws IllegalArgumentException if {@code querySpec} or {@code targetClass} is null. Neither is checked eagerly by the SDK, so an
-     *         unchecked null would only fail once the result is consumed.
+     * @throws IllegalArgumentException if {@code querySpec} or {@code targetClass} is null, or the query text is null or blank
      *
      * @see SqlQuerySpec for parameterized query construction
      * @see com.azure.cosmos.models.SqlParameter for parameter specification
@@ -1828,14 +1746,13 @@ public class CosmosContainerExecutor {
      * }</pre>
      *
      * @param <T> the type of the items in the query result
-     * @param querySpec the SQL query specification with bound parameters (must not be null)
+     * @param querySpec the SQL query specification with nonblank query text
      * @param options query options controlling execution behavior (can be null for defaults)
      * @param targetClass the class type for deserializing the query results (must not be null)
      * @return a CosmosPagedIterable for iterating through query results;
      *         Cosmos service failures are raised as {@link CosmosException} when the returned results are consumed.
-     * @throws IllegalArgumentException if {@code querySpec} or {@code targetClass} is null. Neither is checked eagerly by the SDK, so an
-     *         unchecked null would only fail once the result is consumed. The SDK also throws it, when the query is created, if
-     *         {@code options} sets both a partition key and a feed range.
+     * @throws IllegalArgumentException if {@code querySpec} or {@code targetClass} is null, or the query text is null or blank,
+     *         or if {@code options} sets both a partition key and a feed range
      * @see SqlQuerySpec
      * @see CosmosQueryRequestOptions
      */
@@ -1843,8 +1760,15 @@ public class CosmosContainerExecutor {
             throws IllegalArgumentException {
         N.checkArgNotNull(querySpec, cs.querySpec);
         N.checkArgNotNull(targetClass, cs.targetClass);
+        checkQueryText(querySpec.getQueryText());
 
         return cosmosContainer.queryItems(querySpec, options, targetClass);
+    }
+
+    private static void checkQueryText(final String query) {
+        if (Strings.isBlank(query)) {
+            throw new IllegalArgumentException("Query text must not be null or blank");
+        }
     }
 
     /**
@@ -1885,12 +1809,11 @@ public class CosmosContainerExecutor {
      * }</pre>
      *
      * @param <T> the type of the items in the query result
-     * @param query the SQL query string (must not be null)
+     * @param query the nonblank SQL query string
      * @param targetClass the class type for deserializing the query results (must not be null)
      * @return a Stream of query results for functional processing;
      *         Cosmos service failures are raised as {@link CosmosException} when the returned results are consumed.
-     * @throws IllegalArgumentException if {@code query} or {@code targetClass} is null. Neither is checked eagerly by the SDK, so an unchecked
-     *         null would only fail once the result is consumed.
+     * @throws IllegalArgumentException if {@code query} or {@code targetClass} is null, or the query text is null or blank
      *
      * @see #queryItems(String, Class) for paginated results
      */
@@ -1926,21 +1849,17 @@ public class CosmosContainerExecutor {
      * }</pre>
      *
      * @param <T> the type of the items in the query result
-     * @param query the SQL query string (must not be null)
+     * @param query the nonblank SQL query string
      * @param options query options controlling execution behavior (can be null for default behavior)
      * @param targetClass the class type for deserializing the query results (must not be null)
      * @return a Stream of query results for functional processing;
      *         Cosmos service failures are raised as {@link CosmosException} when the returned results are consumed.
-     * @throws IllegalArgumentException if {@code query} or {@code targetClass} is null. Neither is checked eagerly by the SDK, so an unchecked
-     *         null would only fail once the result is consumed. The SDK also throws it, when the query is created, if {@code options} sets both
-     *         a partition key and a feed range.
+     * @throws IllegalArgumentException if {@code query} or {@code targetClass} is null, or the query text is null or blank,
+     *         or if {@code options} sets both a partition key and a feed range
      */
     public final <T> Stream<T> streamItems(final String query, final CosmosQueryRequestOptions options, final Class<T> targetClass)
             throws IllegalArgumentException {
-        N.checkArgNotNull(query, cs.query);
-        N.checkArgNotNull(targetClass, cs.targetClass);
-
-        return streamByPage(cosmosContainer.queryItems(query, options, targetClass));
+        return streamByPage(queryItems(query, options, targetClass));
     }
 
     /**
@@ -1976,12 +1895,11 @@ public class CosmosContainerExecutor {
      * }</pre>
      *
      * @param <T> the type of the items in the query result
-     * @param querySpec the SQL query specification with parameters (must not be null)
+     * @param querySpec the SQL query specification with nonblank query text
      * @param targetClass the class type for deserializing the query results (must not be null)
      * @return a Stream of query results for functional processing;
      *         Cosmos service failures are raised as {@link CosmosException} when the returned results are consumed.
-     * @throws IllegalArgumentException if {@code querySpec} or {@code targetClass} is null. Neither is checked eagerly by the SDK, so an
-     *         unchecked null would only fail once the result is consumed.
+     * @throws IllegalArgumentException if {@code querySpec} or {@code targetClass} is null, or the query text is null or blank
      */
     public final <T> Stream<T> streamItems(final SqlQuerySpec querySpec, final Class<T> targetClass) throws IllegalArgumentException {
         return streamItems(querySpec, null, targetClass);
@@ -2021,21 +1939,17 @@ public class CosmosContainerExecutor {
      * }</pre>
      *
      * @param <T> the type of the items in the query result
-     * @param querySpec the SQL query specification with parameters (must not be null)
+     * @param querySpec the SQL query specification with nonblank query text
      * @param options query options controlling execution behavior (can be null for default behavior)
      * @param targetClass the class type for deserializing the query results (must not be null)
      * @return a Stream of query results for functional processing;
      *         Cosmos service failures are raised as {@link CosmosException} when the returned results are consumed.
-     * @throws IllegalArgumentException if {@code querySpec} or {@code targetClass} is null. Neither is checked eagerly by the SDK, so an
-     *         unchecked null would only fail once the result is consumed. The SDK also throws it, when the query is created, if
-     *         {@code options} sets both a partition key and a feed range.
+     * @throws IllegalArgumentException if {@code querySpec} or {@code targetClass} is null, or the query text is null or blank,
+     *         or if {@code options} sets both a partition key and a feed range
      */
     public final <T> Stream<T> streamItems(final SqlQuerySpec querySpec, final CosmosQueryRequestOptions options, final Class<T> targetClass)
             throws IllegalArgumentException {
-        N.checkArgNotNull(querySpec, cs.querySpec);
-        N.checkArgNotNull(targetClass, cs.targetClass);
-
-        return streamByPage(cosmosContainer.queryItems(querySpec, options, targetClass));
+        return streamByPage(queryItems(querySpec, options, targetClass));
     }
 
     /**
@@ -2069,7 +1983,9 @@ public class CosmosContainerExecutor {
      * whole comparison. Arithmetic, coalesce ({@code ??}) and shift operators ({@code <<}, {@code >>}, {@code >>>}) stay inside the
      * operand: {@code x >> 1 IS NULL} becomes {@code IS_NULL(c.x >> 1)}. So does a positional placeholder: in a raw subquery,
      * {@code (? IS NULL OR t = ?)} becomes {@code (IS_NULL(@p0) OR t = @p1)} and {@code t.a + ? IS NULL} becomes
-     * {@code IS_NULL(t.a + @p0)}. Cosmos DB has no {@code IS [NOT] NAN}, {@code IS [NOT] INFINITE} or {@code IS [NOT] UNKNOWN} test
+     * {@code IS_NULL(t.a + @p0)}. A bound {@code IS ?} or {@code IS NOT ?} becomes a comparison even when the
+     * placeholder touches a keyword, so {@code t.x IS NOT?AND t.y IS?} becomes {@code t.x != @p0 AND t.y = @p1}.
+     * Cosmos DB has no {@code IS [NOT] NAN}, {@code IS [NOT] INFINITE} or {@code IS [NOT] UNKNOWN} test
      * (a JSON number is never NaN or infinite), so a condition from {@code Filters.isNaN}, {@code isNotNaN}, {@code isInfinite} or
      * {@code isNotInfinite}, or such a test in a raw expression, is rejected with an {@code IllegalArgumentException}; test for a number
      * with {@code Filters.expr("IS_NUMBER(x)")} instead.</p>
@@ -2097,23 +2013,23 @@ public class CosmosContainerExecutor {
      * {@link com.landawn.abacus.annotation.Column @Column} name that is not a property path, such as
      * {@code first-name}, {@code a b} or {@code o'clock}, is written with the bracket accessor too ({@code c["first-name"]},
      * {@code c["o'clock"]}), in conditions and selections alike, also inside the text of a {@code Filters.subQuery(...)}; a dotted
-     * name that is not a path as a whole, such as {@code @Column("a.b-c")}, is one field ({@code c["a.b-c"]}). Spelled in a raw
+     * name that is not a path as a whole, such as {@code @Column(name = "a.b-c")}, is one field ({@code c["a.b-c"]}). Spelled in a raw
      * expression ({@code Filters.expr("first-name = 'x'")}), such a column name is read as that column, as the SQL builder reads it,
-     * also when its first segment is a property: with {@code @Column("x-1")} next to a property {@code x}, {@code Filters.expr("x-1 > 0")}
+     * also when its first segment is a property: with {@code @Column(name = "x-1")} next to a property {@code x}, {@code Filters.expr("x-1 > 0")}
      * is {@code c["x-1"] > 0}, so write arithmetic on {@code x} with spaces ({@code x - 1 > 0} is {@code c.x - 1 > 0}). It is not read
-     * as the column when the builder qualifies a later segment as a property: with {@code @Column("e-mail")} and a property
+     * as the column when the builder qualifies a later segment as a property: with {@code @Column(name = "e-mail")} and a property
      * {@code mail} (with or without a property {@code e}), {@code e-mail} stays the arithmetic {@code c.e-c.mail}, while with only a
      * property {@code e} it is the column {@code c["e-mail"]}; nor under {@link NamingPolicy#SCREAMING_SNAKE_CASE}, which upper-cases
-     * it ({@code FIRST-NAME} becomes {@code c.FIRST-c.NAME}). A column name that is a number ({@code @Column("2023")}) is the column
+     * it ({@code FIRST-NAME} becomes {@code c.FIRST-c.NAME}). A column name that is a number ({@code @Column(name = "2023")}) is the column
      * only where the SQL builder writes it after the alias ({@code Filters.eq("y2023", 1)} is {@code c["2023"] = @p0}); a bare number
      * in a raw expression, a selected expression or sub-query text ({@code year = 2023}) stays the number. So does one that spells a
-     * numeric name holding a {@code .} or {@code +} ({@code @Column("1.5")}, {@code ".5"}, {@code "+7"}): {@code year > 1.5} is
+     * numeric name holding a {@code .} or {@code +} ({@code @Column(name = "1.5")}, {@code ".5"}, {@code "+7"}): {@code year > 1.5} is
      * {@code c.year > 1.5} whatever columns the entity declares. Every numeric column is reached through its property name, in a
-     * value condition, a selection and a raw expression alike: with {@code @Column("1.5") rate}, {@code Filters.expr("rate > 1.5")} is
+     * value condition, a selection and a raw expression alike: with {@code @Column(name = "1.5") rate}, {@code Filters.expr("rate > 1.5")} is
      * {@code c["1.5"] > 1.5}. A
-     * {@code @Column} name that is a path is sent as written: {@code @Column("address.city")} is the
+     * {@code @Column} name that is a path is sent as written: {@code @Column(name = "address.city")} is the
      * nested path {@code c.address.city}, so a stored field whose name holds a dot is mapped with the bracket accessor,
-     * {@code @Column("c[\"address.city\"]")}. A name after a {@code .} is a member name, also after a spaced {@code .}: {@code meta . firstName} stays
+     * {@code @Column(name = "c[\"address.city\"]")}. A name after a {@code .} is a member name, also after a spaced {@code .}: {@code meta . firstName} stays
      * {@code c.meta . firstName}, even if {@code firstName} is a property. The naming policy still converts such a member name as it
      * converts every name of a raw expression ({@code meta . firstName} and {@code meta.firstName} become {@code c.meta . first_name}
      * and {@code c.meta.first_name} under {@link NamingPolicy#SNAKE_CASE}), except one glued to a {@code .} that follows whitespace
@@ -2146,7 +2062,7 @@ public class CosmosContainerExecutor {
      * latter as a named parameter), are mapped like every other name of the expression, in conditions and selections alike:
      * {@code Filters.expr("[firstName IS NULL] = [true]")} renders {@code [IS_NULL(c.first_name)] = [true]} under
      * {@link NamingPolicy#SNAKE_CASE}, a property with a {@code @Column} name is that column
-     * ({@code ARRAY_CONTAINS([firstName, lastName], 'a')} with {@code @Column("fn") firstName} is
+     * ({@code ARRAY_CONTAINS([firstName, lastName], 'a')} with {@code @Column(name = "fn") firstName} is
      * {@code ARRAY_CONTAINS([c.fn, c.last_name], 'a')}), and a path through a collection or an array of beans is rejected there
      * too. Inside a subquery written in the expression, where the SQL builder converts and qualifies the other names as it does
      * outside, the names in an array literal or glued to a {@code :} are the exception: they stay as written. The SQL builder ends
@@ -2182,7 +2098,7 @@ public class CosmosContainerExecutor {
      * a column name) as that property, also a keyword: under {@link NamingPolicy#SCREAMING_SNAKE_CASE} a keyword in any letter case
      * when the entity has a property named like it, under {@link NamingPolicy#CAMEL_CASE} and {@link NamingPolicy#SNAKE_CASE} the
      * keyword in that property's lower-case spelling, and under every policy one spelled like a {@code @Column} name
-     * ({@code @Column("VALUE")}). A clause keyword of a subquery written in the expression or a selected expression ({@code SELECT},
+     * ({@code @Column(name = "VALUE")}). A clause keyword of a subquery written in the expression or a selected expression ({@code SELECT},
      * {@code DISTINCT}, {@code TOP} and {@code VALUE} of its projection, {@code FROM}, {@code IN} and {@code JOIN} of its FROM
      * clause, {@code WHERE}, {@code ORDER BY}, {@code GROUP BY}, {@code OFFSET}, {@code LIMIT} and {@code AS}) mapped so
      * ({@code SELECT value t FROM t IN c.tags} became {@code SELECT c["value"] t ...}, which Cosmos DB runs as a projection of
@@ -2207,7 +2123,7 @@ public class CosmosContainerExecutor {
      * ({@code [x IS NOT NULL]} is {@code [NOT IS_NULL(c.X)]}), while the property is the property where it is written by its own
      * name ({@code [not - 1]}). Any
      * other word is mapped there as outside the brackets under every naming policy, so a column named like a clause keyword
-     * ({@code @Column("VALUE")}) is that column in both ({@code [VALUE] = tags} is {@code [c["VALUE"]] = c.tags} under
+     * ({@code @Column(name = "VALUE")}) is that column in both ({@code [VALUE] = tags} is {@code [c["VALUE"]] = c.tags} under
      * {@link NamingPolicy#CAMEL_CASE}). An object-literal key is a member
      * name of the object, not a property reference: it is sent exactly as written under every naming policy, after <code>{</code>
      * and after {@code ,} alike, also in a nested object, while the member's value is an expression and is mapped. So
@@ -2225,64 +2141,46 @@ public class CosmosContainerExecutor {
      * {@code VALUE}, as it always does in SQL generated from conditions and in valid Cosmos SQL text. The coalesce operator {@code ??}
      * is never counted.</p>
      *
-     * <p>A property whose type is a bean, or a collection of beans, is a sub-entity to the SQL builder, which maps a path through it
-     * to the sub-entity class's table ({@code address.city} for {@code homeAddress.city} on a property {@code homeAddress} of type
-     * {@code Address}), a field no document has. In a condition, such a path addresses the nested document field instead:
-     * {@code Filters.eq("homeAddress.city", "x")} renders {@code c.homeAddress.city = @p0}, and so does the path spelled in a raw
-     * expression ({@code Filters.expr("UPPER(homeAddress.city) = 'X'")}, {@code c.homeAddress.city}). Each segment is named as a
-     * top-level property is, by its {@code @Column} name or else by its name under the naming policy
-     * ({@code c.home_address.zip_code} under {@link NamingPolicy#SNAKE_CASE}), with the bracket accessor for a name that is a reserved
-     * word or no plain identifier ({@code c.homeAddress["house-no"]}); a nested {@code @Column} name that is itself a path continues
-     * the nested path as written ({@code @Column("geo.city")} is {@code c.homeAddress.geo.city}), without a leading item alias
-     * ({@code @Column("c.geo.city")} and {@code @Column("c[\"first.name\"]")} are {@code c.homeAddress.geo.city} and
-     * {@code c.homeAddress["first.name"]}). A path through a collection or an array of beans ({@code homes.city} on a property
-     * {@code List<Address> homes} or {@code Address[] homes} without {@code @Column}) has no value
-     * in Cosmos DB, where a member access on an array is undefined, so a condition holding one, as a value condition or in a raw
-     * expression, and a selected text holding one, is rejected with an {@code IllegalArgumentException}; test the
-     * elements with a subquery
-     * ({@code Filters.exists(Filters.subQuery("SELECT VALUE 1 FROM t IN c.homes WHERE t.city = ?", List.of("x")))}, nested once
-     * more for each further collection or array on the path) or an index
-     * ({@code homes[0].city}). What is rejected is exactly a path whose every segment names a mapped property (not
-     * {@code @NonColumn} or {@code @Transient}) of the bean class reached so far, in any spelling the bean's property lookup
-     * resolves (another letter case, underscores, a {@code @JsonXmlField} alias: {@code children.Id} and {@code HOMES.city} are
-     * rejected like {@code children.id} and {@code homes.city}), whose segments before the last are beans,
-     * collections of beans or arrays of beans without {@code @Column}, at least one of them a collection or an array, and whose
-     * last segment is any such property, a column, a bean or another collection or array ({@code homes.country} and
-     * {@code homes.phones} are rejected like {@code homes.city}); at any depth, also where the
-     * classes refer to themselves or each other ({@code children.children.id} on {@code Node[] children}). Any other spelling is
-     * not rejected: an unknown member ({@code homes.other}), a path through any other container ({@code Optional<Address>},
-     * {@code Map<String, Address>}) or through a container marked {@code @Column}, and a path that is not a key of the SQL
-     * builder's mapping and runs through beans only ({@code parent.parent.id} on a self-referential {@code Node parent}, which is
-     * the document path {@code c.parent.parent.id}) are sent as written under the naming policy, except that a path whose first
-     * segment spells exactly a property that is no sub-entity (a map, a bean marked {@code @Column}, any other property; not one named
-     * {@code c}, which is the item alias there) is written
-     * like a sub-entity path as far as it runs through beans: each segment that spells exactly a property of the bean reached so far
-     * by that property's {@code @Column} name or else its name under the naming policy, the rest under the naming policy. So
-     * {@code meta.k} with {@code @Column("m") Map<String, Object> meta} is {@code c.m.k}, as {@code meta} is {@code c.m}, in a value
-     * condition, a raw expression and a selection alike, and {@code named.city} with {@code @Column("addr") Address named} is
-     * {@code c.addr.city}; a {@code @Column} name that is not a path is the bracket accessor there too
-     * ({@code c["first-name"].k}). Selecting a sub-entity property
-     * ({@code homeAddress}), which the SQL builder expands into the sub-entity's columns, through {@code selectPropNames} is rejected
-     * with an {@code IllegalArgumentException}, and so is a selected text that holds, anywhere, a path the SQL builder maps through
-     * a sub-entity's table: a path to one of the sub-entity's own columns, at any depth the builder expands
-     * ({@code homeAddress.city}, {@code homeAddress.country.isoCode}, {@code UPPER(homeAddress.city)},
-     * {@code flag ? homeAddress.city : id}, {@code c.homeAddress.city}, {@code [homeAddress.city]}). A path through a sub-entity
-     * that the builder does not map that way, one that ends at a nested bean or at a collection of beans, is not rejected: it is
-     * selected as the document path ({@code homeAddress.country} is {@code c.homeAddress.country}, or
-     * {@code c.home_address.country} under {@link NamingPolicy#SNAKE_CASE}). A path through beans only is mapped by the SQL
-     * builder, and so rewritten in a condition and rejected in a selection, only when it spells the property name exactly and
-     * directly joins its segments with {@code .}; {@code HomeAddress.city}, {@code homeAddress .city},
-     * {@code homes[0].city}, a path through a {@code @JsonXmlField} alias and a quoted text are
-     * sent as written. A condition on such a whole property ({@code Filters.isNull("homeAddress")}, {@code Filters.eq("homes", x)},
-     * also inside {@code and}/{@code or}/{@code not}), which the SQL builder expands into the sub-entity's column list
-     * ({@code c.address.city, IS_NULL(c.address.zip)}, a query Cosmos DB rejects), is rejected with an
-     * {@code IllegalArgumentException} too; its property name is matched like the builder's property lookup, case-insensitively and
-     * by alias. Annotate such a property with
-     * {@link com.landawn.abacus.annotation.Column @Column} (without a name) so that it is mapped as an ordinary property
-     * ({@code c.homeAddress.city} under {@link NamingPolicy#CAMEL_CASE}; selecting it projects the whole nested object; a
-     * {@code @NonColumn} property is expanded all the same, so it needs the bracket accessor), or write the
-     * path with the bracket accessor, whose names are sent as written, for example
-     * {@code Filters.expr("c[\"homeAddress\"][\"city\"] = 'x'")}.</p>
+     * <p><b>Nested members.</b> A condition such as {@code Filters.eq("homeAddress.city", "x")} addresses
+     * {@code c.homeAddress.city} under {@link NamingPolicy#CAMEL_CASE}. The same mapping applies inside expressions such as
+     * {@code Filters.expr("UPPER(homeAddress.city) = 'X'")}. Use exact Java property names joined by dots. Each segment
+     * uses its {@link com.landawn.abacus.annotation.Column @Column} name or the configured naming policy. For example,
+     * {@code homeAddress.zipCode} becomes {@code c.home_address.zip_code} under {@link NamingPolicy#SNAKE_CASE}.
+     * The executor follows generic bindings and recursive references for the length of the supplied path.</p>
+     *
+     * <p>Reserved words and names such as {@code house-no} use bracket accessors. A nested column name that is itself
+     * a path continues the enclosing path. Both {@code @Column(name = "geo.city")} and {@code @Column(name = "c.geo.city")} on a
+     * member of {@code home} address {@code c.home.geo.city}. A leading {@code c.} or {@code c[} refers to the item alias.
+     * For a map such as {@code @Column(name = "m") Map<String, Object> meta}, {@code meta.k} addresses {@code c.m.k}.
+     * An unknown suffix follows the naming policy. Use {@code c["homeAddress"]["city"]} to specify stored names directly.</p>
+     *
+     * <p><b>Arrays.</b> A member access on an array is undefined in Cosmos DB. For a collection or array of beans,
+     * {@code homes.city} would silently yield no value. The executor rejects it with {@code IllegalArgumentException}
+     * in a condition, raw expression or projection. This applies to {@code Address[]}, {@code List<Address>}, {@code Iterable<Address>},
+     * a subclass such as {@code Homes extends ArrayList<Address>} and a {@code List<T>} whose owner binds
+     * {@code T} to {@code Address}. Select the entire array with {@code c["homes"]}, use an index such as
+     * {@code homes[0].city}, or test elements with one subquery for each array on the path.</p>
+     * <pre>{@code
+     * Filters.exists(Filters.subQuery("SELECT VALUE 1 FROM t IN c.homes WHERE t.city = ?", List.of("x")))
+     * }</pre>
+     *
+     * <p>Each segment must resolve to a mapped property for the array check to apply. It prefers exact Java property names
+     * and then exact column names before alternate case, underscores and {@code @JsonXmlField} aliases.
+     * The last segment may itself be a bean or another array, as in {@code homes.country} or {@code homes.phones}.
+     * An unknown member, {@code @NonColumn}, {@code @Transient}, or
+     * traversal through a map, {@code Optional} or a property explicitly marked {@code @Column} ends the check.</p>
+     *
+     * <p><b>Sub-entities.</b> The SQL builder can expand a bean or a collection of beans into the columns of a separate
+     * table. A whole property used as a condition operand, such as {@code Filters.isNull("homeAddress")}, or selected
+     * by name is rejected if the builder expands it. This also applies to alternate spellings and aliases.
+     * Use {@code @Column} without a name to treat the property as one column. For a {@code @NonColumn} property,
+     * use a bracket accessor such as {@code Filters.expr("IS_NULL(c[\"homeAddress\"])")}.</p>
+     *
+     * <p>A selection is also rejected if it contains a path the builder expands through a sub-entity table, including
+     * {@code UPPER(homeAddress.city)}, {@code c.homeAddress.city} and {@code [homeAddress.city]}. This expansion
+     * requires exact property names joined directly by dots. A path ending at a nested object or array can still be
+     * selected when the builder leaves that path intact. For example, {@code homeAddress.country} can select the
+     * nested object at {@code c.homeAddress.country} under {@link NamingPolicy#CAMEL_CASE}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2406,7 +2304,9 @@ public class CosmosContainerExecutor {
      * the configured naming policy.</p>
      *
      * <p>The selection is sent as a {@code SELECT VALUE} object with one member per selected property or expression, keyed by the
-     * selected text ({@code "flag ? a : b": c.flag ? c.a : c.b}). A selected expression is qualified and rewritten like the condition
+     * selected text ({@code "flag ? a : b": c.flag ? c.a : c.b}). Distinct spellings retain distinct keys, even if they
+     * map to the same expression. Repeating a selection emits the same key again, so use distinct names for separate results.
+     * A selected expression is qualified and rewritten like the condition
      * (see {@link #streamItems(Condition, Class)}): every property reference gets the {@code c} alias, including names that are not
      * properties of the entity, a conditional ({@code flag ? a : b}) or index bracket ({@code [name IS NULL]} becomes
      * {@code [IS_NULL(c.name)]}) is supported, and {@code x IS NULL} becomes {@code IS_NULL(c.x)}. A name inside an array literal or
@@ -2452,7 +2352,7 @@ public class CosmosContainerExecutor {
      * }</pre>
      *
      * @param <T> the type of the items to stream
-     * @param selectPropNames collection of property names to select (null or empty for SELECT *, selecting all fields)
+     * @param selectPropNames property names to select in encounter order (null or empty selects all fields)
      * @param whereClause the condition object defining the WHERE clause (can be null for no filter)
      * @param targetClass the class type for deserializing the results (must not be null)
      * @return a Stream of items with only selected properties populated;
@@ -2529,13 +2429,13 @@ public class CosmosContainerExecutor {
      * Stream<Product> allFieldsStream = executor.streamItems(
      *     null,  // Select all fields
      *     eq("featured", true),
-     *     options,
+     *     new CosmosQueryRequestOptions(),
      *     Product.class
      * );
      * }</pre>
      *
      * @param <T> the type of the items to stream
-     * @param selectPropNames collection of property names to select (null or empty for SELECT *, selecting all fields)
+     * @param selectPropNames property names to select in encounter order (null or empty selects all fields)
      * @param whereClause the condition object defining the WHERE clause (can be null for no filter)
      * @param options query options controlling execution behavior (can be null for default behavior)
      * @param targetClass the class type for deserializing the results (must not be null)
@@ -2567,7 +2467,7 @@ public class CosmosContainerExecutor {
     @Beta
     public final <T> Stream<T> streamItems(final Collection<String> selectPropNames, final Condition whereClause, final CosmosQueryRequestOptions options,
             final Class<T> targetClass) throws IllegalArgumentException, IllegalStateException {
-        final SP sp = prepareQuery(targetClass, selectPropNames, whereClause);
+        final SP sp = prepareQuery(targetClass, selectPropNames, whereClause, 0);
 
         return streamByPage(cosmosContainer.queryItems(toSqlQuerySpec(sp), options, targetClass));
     }
@@ -2577,45 +2477,24 @@ public class CosmosContainerExecutor {
      * the SDK detects when the query is created are still thrown by the calling method.
      */
     private static <T> Stream<T> streamByPage(final CosmosPagedIterable<T> pagedIterable) {
-        // WHY: CosmosPagedIterable.stream() subscribes at once to the SDK's item flux, which flattens the pages with a flatMap that
-        // requests 256 pages on top of the SDK pipeline's own read-ahead, so it read several hundred pages ahead (461 measured against a
-        // fake gateway with azure-cosmos 4.83), also for a stream never consumed, and closing the stream did not cancel it.
-        // streamByPage() adds only the blocking iterator's one-page prefetch to the pipeline's own read-ahead (for a query, a flatMap
-        // of 256 pages plus the partition prefetch: 261 to 273 pages measured; readAllItems has no such flatMap (unless an
-        // availability strategy applies to two or more regions, which adds a default-concurrency one), only the about 64
-        // pages of its two container/partition flatMaps plus the partition prefetch: 85 to 105 measured, with 2 to 64 CPUs; no
-        // option lowers either much) and cancels the subscription when the stream is closed, which the abacus stream does after its
-        // terminal operation; deferring it sends nothing until the stream is consumed. Failures are still thrown on consumption, as
-        // before. What must hold: the page stream is created (subscribed) only by the first hasNext()/next() of a consumed stream,
-        // and closing a stream that was never consumed creates and cancels nothing. The deferral is written out here (an
-        // ObjIterator.defer supplier that runs on first use, and an onClose that closes only a page stream that exists) instead of
-        // using Stream.defer, so that this does not depend on what Stream.defer does on close: up to abacus-common 8.3.4, closing a
-        // deferred stream that was never consumed ran its supplier, which subscribed and requested the first page only to cancel
-        // it (8.3.5 no longer does).
-        final Holder<java.util.stream.Stream<FeedResponse<T>>> pages = new Holder<>();
-
-        return Stream.of(ObjIterator.<FeedResponse<T>> defer(() -> {
-            final java.util.stream.Stream<FeedResponse<T>> pageStream = pagedIterable.streamByPage();
+        // The SDK subscribes as soon as streamByPage() is called. Defer the subscription until the first
+        // iterator advance and keep cancellation attached to the stream, even after a short-circuiting operation.
+        return Stream.defer(() -> {
+            final java.util.stream.Stream<FeedResponse<T>> pages = pagedIterable.streamByPage();
 
             try {
-                final java.util.Iterator<FeedResponse<T>> iterator = pageStream.iterator();
-                pages.setValue(pageStream);
-                return iterator;
-            } catch (final Throwable e) {
+                return Stream.of(pages.iterator()).onClose(pages::close);
+            } catch (final RuntimeException | Error failure) {
+                // No stream has taken ownership yet. Preserve an iterator failure if cleanup also fails.
                 try {
-                    pageStream.close();
-                } catch (final Throwable suppressed) {
-                    e.addSuppressed(suppressed);
+                    pages.close();
+                } catch (final RuntimeException | Error closeFailure) {
+                    if (closeFailure != failure) {
+                        failure.addSuppressed(closeFailure);
+                    }
                 }
 
-                throw e;
-            }
-        })).onClose(() -> {
-            final java.util.stream.Stream<FeedResponse<T>> pageStream = pages.value();
-
-            if (pageStream != null) {
-                pages.setValue(null);
-                pageStream.close();
+                throw failure;
             }
         }).flatmap(page -> N.nullToEmpty(page.getResults()));
     }
@@ -2650,54 +2529,31 @@ public class CosmosContainerExecutor {
      * @throws IllegalArgumentException if the number of unquoted positional placeholders differs from the supplied parameter count
      */
     private static String rewritePositionalParameters(final String query, final int parameterCount) throws IllegalArgumentException {
-        final StringBuilder sb = new StringBuilder(query.length() + parameterCount * 3);
         final int len = query.length();
-        int replaced = 0;
+        final StringBuilder sb = new StringBuilder(len + parameterCount * 3);
         int totalPlaceholders = 0;
-        char quote = 0;
+        int copied = 0;
 
         for (int i = 0; i < len; i++) {
             final char ch = query.charAt(i);
 
-            if (quote != 0) {
-                sb.append(ch);
-
-                if (ch == '\\' && i + 1 < len) {
-                    // Cosmos string literals use JSON-style backslash escapes. Copy the escaped
-                    // character verbatim so an escaped quote cannot terminate the literal.
-                    sb.append(query.charAt(++i));
-                } else if (ch == quote && i + 1 < len && query.charAt(i + 1) == quote) {
-                    // Keep doubled delimiters inside the quoted region so embedded question marks are not treated as placeholders.
-                    sb.append(query.charAt(++i));
-                } else if (ch == quote) {
-                    quote = 0;
-                }
-            } else if (ch == '\'' || ch == '"') {
-                quote = ch;
-                sb.append(ch);
+            if (ch == '\'' || ch == '"') {
+                i = cosmosStringEnd(query, i, len) - 1;
             } else if (ch == '?' && i + 1 < len && query.charAt(i + 1) == '?') {
-                // "??" is the Cosmos DB coalesce operator from a raw expression such as "(c.discount ?? 0) > 1", never two
-                // placeholders: SqlBuilder always separates its placeholders with an operator, keyword, or comma. Pairing left to
-                // right ("???" = "??" + one placeholder), skipping string literals, matches how abacus-query's ParsedSql counts the
-                // user-written bindings of a raw sub-query, so both counts agree; the comments it skips are no longer in the query
-                // (toCosmosColumnNames removed them).
-                sb.append(ch).append(query.charAt(++i));
-            } else if (ch == '?' && isCosmosTernaryDelimiter(query, i)) {
-                // The conditional operator of a raw expression or subquery ("flag ? a : b", "(t ? 1 : 0) = 1"). Counted as a placeholder,
-                // it failed every condition that also carried a parameter value with a count mismatch. A placeholder never follows a
-                // complete operand: the SQL builder emits it after an operator, comma, opening bracket or keyword ("= ?", "IN (?, ?)",
-                // "BETWEEN ? AND ?", "LIKE ?"), and so does valid Cosmos SQL text. The same rule ends an IS NULL operand.
-                sb.append(ch);
-            } else if (ch == '?') {
-                totalPlaceholders++;
-
-                if (replaced < parameterCount) {
-                    sb.append("@p").append(replaced++);
-                } else {
-                    sb.append(ch);
+                // Match the query builder's left-to-right pairing. A run of "???" ends with a placeholder.
+                i++;
+            } else if (ch == '?' && !isCosmosTernaryDelimiter(query, i)) {
+                sb.append(query, copied, i);
+                // A positional '?' separates tokens by itself. Its named replacement must
+                // stay separate from an adjacent keyword, especially in "?AND" and "VALUE?".
+                if (i > 0 && isCosmosNamePart(query, i - 1)) {
+                    sb.append(' ');
                 }
-            } else {
-                sb.append(ch);
+                sb.append("@p").append(totalPlaceholders++);
+                copied = i + 1;
+                if (copied < len && isCosmosNamePart(query, copied)) {
+                    sb.append(' ');
+                }
             }
         }
 
@@ -2705,18 +2561,7 @@ public class CosmosContainerExecutor {
             throw new IllegalArgumentException("Query parameter count mismatch: expected " + parameterCount + " placeholders but found " + totalPlaceholders);
         }
 
-        return sb.toString();
-    }
-
-    /**
-     * Builds the Cosmos query using the configured naming policy and mapped properties.
-     *
-     * @throws IllegalArgumentException if {@code targetClass} is null or the selected properties or condition cannot be represented by the SQL builder
-     * @throws IllegalStateException if a requested projection cannot be converted to a Cosmos VALUE object
-     */
-    private SP prepareQuery(final Class<?> targetClass, final Collection<String> selectPropNames, final Condition whereClause)
-            throws IllegalArgumentException, IllegalStateException {
-        return prepareQuery(targetClass, selectPropNames, whereClause, 0);
+        return copied == 0 ? query : sb.append(query, copied, len).toString();
     }
 
     /**
@@ -2726,33 +2571,17 @@ public class CosmosContainerExecutor {
      * @throws IllegalArgumentException if {@code targetClass} is null or the selected properties or condition cannot be represented by the SQL builder
      * @throws IllegalStateException if a requested projection cannot be converted to a Cosmos VALUE object
      */
-    private SP prepareQuery(final Class<?> targetClass, final Collection<String> selectPropNames, final Condition whereClause, final int count)
+    private SP prepareQuery(final Class<?> targetClass, final Collection<String> requestedNames, final Condition whereClause, final int count)
             throws IllegalArgumentException, IllegalStateException {
         N.checkArgNotNull(targetClass, cs.targetClass);
+        // An unordered collection can yield a different order on each traversal. Both SQL renderings
+        // and the positional projection check must work from the same sequence.
+        final List<String> selectPropNames = requestedNames == null ? List.of() : new ArrayList<>(requestedNames);
         // NO_MAPPING for most entities: only one with a sub-entity property, an array of beans, a number-like @Column name, a
         // @Column name other than the property's name under the naming policy or a bean marked @Column needs its own mapping
         final CosmosSqlBuilder.Mapping cosmosMapping = CosmosSqlBuilder.mapping(targetClass, namingPolicy);
         checkNoSubEntitySelection(targetClass, selectPropNames, namingPolicy, cosmosMapping);
         checkNoSubEntityCondition(targetClass, whereClause);
-
-        final Dsl dsl;
-
-        switch (namingPolicy) {
-            case SNAKE_CASE:
-                dsl = PSC;
-                break;
-
-            case SCREAMING_SNAKE_CASE:
-                dsl = PAC;
-                break;
-
-            case CAMEL_CASE:
-                dsl = PLC;
-                break;
-
-            default:
-                throw new IllegalStateException("Unsupported naming policy: " + namingPolicy);
-        }
 
         final ImmutableMap<String, ColumnInfo> cosmosPropColumnInfoMap = cosmosMapping.map();
         final SqlBuilder sqlBuilder;
@@ -3012,7 +2841,7 @@ public class CosmosContainerExecutor {
             final char ch = query.charAt(i);
 
             if (ch == '\'' || ch == '"') {
-                i = (opensSqlQuotedAlias(query, i) ? sqlQuotedIdentifierEnd(query, i, len) : cosmosStringEnd(query, i, len)) - 1;
+                i = quotedTokenEnd(query, i, len) - 1;
             } else if (i + 1 < len && (ch == '-' && query.charAt(i + 1) == '-' || ch == '/' && query.charAt(i + 1) == '*')) {
                 i = cosmosCommentEnd(query, i, len) - 1;
             } else if (ch == '(' && startsWithCosmosKeyword(query, skipCosmosWhitespaceAndComments(query, i + 1), "SELECT")) {
@@ -3288,11 +3117,26 @@ public class CosmosContainerExecutor {
 
         /** The end of the raw expression that holds {@code index} of {@link #query}, or {@code -1} if none holds it. */
         int rawExpressionEnd(final int index) {
-            if (rawRanges != null) {
-                for (int i = 0; i < rawRanges.length && rawRanges[i] <= index; i += 2) {
-                    if (index < rawRanges[i + 1]) {
-                        return rawRanges[i + 1];
-                    }
+            if (rawRanges == null) {
+                return -1;
+            }
+
+            // rawRanges() verifies increasing, disjoint [start, end) pairs. Re-scanning them for each
+            // subscript would visit all earlier expressions repeatedly on long compound conditions.
+            int low = 0;
+            int high = rawRanges.length / 2 - 1;
+
+            while (low <= high) {
+                final int mid = (low + high) >>> 1;
+                final int start = rawRanges[2 * mid];
+                final int end = rawRanges[2 * mid + 1];
+
+                if (index < start) {
+                    high = mid - 1;
+                } else if (index >= end) {
+                    low = mid + 1;
+                } else {
+                    return end;
                 }
             }
 
@@ -3341,15 +3185,33 @@ public class CosmosContainerExecutor {
         }
     }
 
+    /** Validate before either SQL builder takes ownership of a pooled buffer. */
+    private static List<String> checkedSelection(final Collection<String> names) {
+        if (N.isEmpty(names)) {
+            return List.of("*");
+        }
+
+        final List<String> selection = names instanceof final List<String> list ? list : new ArrayList<>(names);
+
+        for (int i = 0; i < selection.size(); i++) {
+            if (Strings.isBlank(selection.get(i))) {
+                throw new IllegalArgumentException("propOrColumnNames[" + i + "] must not be null, empty, or blank");
+            }
+        }
+
+        return selection;
+    }
+
     /**
      * The SQL builder of {@link #asWrittenCosmosQuery}: what {@code Dsl.PSB.select(...)} creates (no naming policy, no entity
      * class), which records where it renders each raw expression ({@code appendStringExpr}).
      */
     private static final class AsWrittenSqlBuilder extends SqlBuilder {
 
-        // the start and end in the builder's buffer of each raw expression rendered, and the text rendered there
-        private final List<int[]> rawExpressionRanges = new ArrayList<>(2);
-        private final List<String> rawExpressionTexts = new ArrayList<>(2);
+        private record RawExpression(int start, String text) {
+        }
+
+        private final List<RawExpression> expressions = new ArrayList<>(2);
 
         private AsWrittenSqlBuilder(final List<String> propOrColumnNames) {
             super(Dsl.PSB.sqlDialect());
@@ -3366,16 +3228,7 @@ public class CosmosContainerExecutor {
          * @throws IllegalArgumentException if {@code selectPropNames} holds a null, empty or blank element
          */
         static AsWrittenSqlBuilder select(final Collection<String> selectPropNames) throws IllegalArgumentException {
-            final List<String> propOrColumnNames = N.isEmpty(selectPropNames) ? Arrays.asList("*") : new ArrayList<>(selectPropNames);
-
-            // Checked before the constructor takes the builder's pooled buffer, as the Dsl factory does.
-            for (int i = 0, size = propOrColumnNames.size(); i < size; i++) {
-                if (Strings.isBlank(propOrColumnNames.get(i))) {
-                    throw new IllegalArgumentException("propOrColumnNames[" + i + "] must not be null, empty, or blank");
-                }
-            }
-
-            return new AsWrittenSqlBuilder(propOrColumnNames);
+            return new AsWrittenSqlBuilder(checkedSelection(selectPropNames));
         }
 
         @Override
@@ -3387,8 +3240,7 @@ public class CosmosContainerExecutor {
             final int end = _sb.length();
 
             if (end > start) {
-                rawExpressionRanges.add(new int[] { start, end });
-                rawExpressionTexts.add(_sb.substring(start, end));
+                expressions.add(new RawExpression(start, _sb.substring(start, end)));
             }
         }
 
@@ -3397,26 +3249,28 @@ public class CosmosContainerExecutor {
          * {@code null} if there is none or one is not found where it was rendered (the built text drops a leading space).
          */
         int[] rawRanges(final String query) {
-            final int size = rawExpressionRanges.size();
+            final int size = expressions.size();
 
             if (size == 0) {
                 return null;
             }
 
-            final int shift = query.startsWith(rawExpressionTexts.get(0), rawExpressionRanges.get(0)[0]) ? 0 : 1;
+            final RawExpression first = expressions.get(0);
+            final int shift = query.startsWith(first.text(), first.start()) ? 0 : 1;
             final int[] ranges = new int[size * 2];
             int previousEnd = 0;
 
             for (int i = 0; i < size; i++) {
-                final int start = rawExpressionRanges.get(i)[0] - shift;
+                final RawExpression expression = expressions.get(i);
+                final int start = expression.start() - shift;
 
                 // a range out of order (an expression rendered inside another) or not where it was rendered: not told reliably
-                if (start < previousEnd || !query.startsWith(rawExpressionTexts.get(i), start)) {
+                if (start < previousEnd || !query.startsWith(expression.text(), start)) {
                     return null;
                 }
 
                 ranges[2 * i] = start;
-                ranges[2 * i + 1] = previousEnd = rawExpressionRanges.get(i)[1] - shift;
+                ranges[2 * i + 1] = previousEnd = start + expression.text().length();
             }
 
             return ranges;
@@ -3507,7 +3361,7 @@ public class CosmosContainerExecutor {
 
                 if (j + end - i > outEnd || !out.regionMatches(j, in, i, end - i)) {
                     // A quote glued to a name opens no literal of a valid query: it is part of a column name that the column-name
-                    // pass writes with the bracket accessor (o'clock for @Column("o'clock"), as in "[o'clock] = tags"). There the
+                    // pass writes with the bracket accessor (o'clock for @Column(name = "o'clock"), as in "[o'clock] = tags"). There the
                     // two texts merely cannot be read side by side, and the query is checked as one that cannot be mapped.
                     if (j < outEnd && out.charAt(j) == ch && (i == inStart || !isSqlNameChar(in.charAt(i - 1)))) {
                         // WHY: the two texts agree up to the quote that opens this literal and differ inside it, so the SQL builder
@@ -3562,7 +3416,15 @@ public class CosmosContainerExecutor {
 
                         if (outSubQueryLast >= 0 && outSubQueryLast < outEnd && out.charAt(outSubQueryLast) == ')') {
                             sb.append(')');
-                            itemChanged |= !sb.substring(mark).equals(out.substring(j, outSubQueryLast + 1));
+
+                            if (selectList && !itemChanged) {
+                                itemChanged = sb.length() - mark != outSubQueryLast + 1 - j;
+
+                                for (int k = j; !itemChanged && k <= outSubQueryLast; k++) {
+                                    itemChanged = sb.charAt(mark + k - j) != out.charAt(k);
+                                }
+                            }
+
                             i = inSubQueryEnd;
                             j = outSubQueryLast + 1;
                             continue;
@@ -3756,7 +3618,7 @@ public class CosmosContainerExecutor {
         // mapped as that property (c.X IS c["NOT"] null). Inside the brackets the keyword was a keyword before names there were
         // mapped, and stays one; the property is still the property where it is written by its own name ([not - 1]). WHY only
         // these keywords: any other word, such as VALUE or ORDER, is a name wherever it can stand in an expression, so a column
-        // named so (@Column("VALUE")) is that column inside the brackets as outside them; converted by the naming policy alone it
+        // named so (@Column(name = "VALUE")) is that column inside the brackets as outside them; converted by the naming policy alone it
         // was value under CAMEL_CASE and SNAKE_CASE, a member no document has.
         if (propColumnInfoMap != null && (COSMOS_EXPRESSION_KEYWORDS.contains(word) || "ESCAPE".equals(word) && (nextChar == '\'' || nextChar == '"'))
                 && Beans.isBeanClass(targetClass)) {
@@ -3873,7 +3735,7 @@ public class CosmosContainerExecutor {
             return endsWithCosmosSelectClauseStart(in, previous); // SELECT *, SELECT DISTINCT *, not a product
         } else if (previousChar == '?') {
             return in.charAt(previous - 1) != '?' && !isCosmosTernaryDelimiter(in, previous)
-                    && !endsWithCosmosWord(in, skipBackCosmosWhitespace(in, previous, subQueryStart), "TOP", subQueryStart);
+                    && !endsWithCosmosWord(in, skipBackCosmosWhitespace(in, previous, subQueryStart + 1), "TOP", subQueryStart);
         } else if (!isCosmosNamePart(in, previous)) {
             return false;
         }
@@ -3903,14 +3765,14 @@ public class CosmosContainerExecutor {
         // WHY not the count of TOP n: the projection follows it (SELECT TOP 1 in FROM ...), so a word there is an operand, not a
         // clause keyword; written back as one, a property named in was sent bare (SELECT TOP 1 in), a syntax error.
         return !(COSMOS_KEYWORDS_BEFORE_OPERAND.contains(token) || "FROM".equals(token) || "JOIN".equals(token) || "AS".equals(token) || "ORDER".equals(token)
-                || "GROUP".equals(token)) && !endsWithCosmosWord(in, skipBackCosmosWhitespace(in, tokenStart, subQueryStart), "TOP", subQueryStart);
+                || "GROUP".equals(token)) && !endsWithCosmosWord(in, skipBackCosmosWhitespace(in, tokenStart, subQueryStart + 1), "TOP", subQueryStart);
     }
 
-    /** The index after the last character before {@code index} of {@code in} that is not whitespace, but not before {@code subQueryStart + 1}. */
-    private static int skipBackCosmosWhitespace(final String in, final int index, final int subQueryStart) {
+    /** The index after the last character before {@code index} of {@code in} that is not whitespace, but not before {@code start}. */
+    private static int skipBackCosmosWhitespace(final CharSequence in, final int index, final int start) {
         int end = index;
 
-        while (end > subQueryStart + 1 && Character.isWhitespace(in.charAt(end - 1))) {
+        while (end > start && Character.isWhitespace(in.charAt(end - 1))) {
             end--;
         }
 
@@ -4101,8 +3963,8 @@ public class CosmosContainerExecutor {
                     wordEnd++;
                 }
 
-                // WHY: the builder writes the column of some properties as a bracket accessor itself (a number-like @Column("2.5"),
-                // or a stored name written as @Column("c[\"geo.city\"]")), whose quoted part was then compared with the literal of
+                // WHY: the builder writes the column of some properties as a bracket accessor itself (a number-like @Column(name = "2.5"),
+                // or a stored name written as @Column(name = "c[\"geo.city\"]")), whose quoted part was then compared with the literal of
                 // the query as written: geo["k"] = 'x' was rejected as if "k" had been changed to "geo.city". The accessor is passed
                 // as a whole, as the name it renders.
                 final String accessor = isAsciiNameStart(ch) && (i == inStart || in.charAt(i - 1) != '@' && in.charAt(i - 1) != '.')
@@ -4137,7 +3999,7 @@ public class CosmosContainerExecutor {
 
     /**
      * What the SQL builder renders for {@code word} ({@link CosmosSqlBuilder#renderedName}) if that is a bracket accessor
-     * ({@code c["2.5"]}, a {@code @Column("c[\"geo.city\"]")} name), else {@code null}, also for a word the builder rejects.
+     * ({@code c["2.5"]}, a {@code @Column(name = "c[\"geo.city\"]")} name), else {@code null}, also for a word the builder rejects.
      */
     private static String renderedBracketAccessor(final String word, final ImmutableMap<String, ColumnInfo> propColumnInfoMap,
             final NamingPolicy namingPolicy) {
@@ -4178,20 +4040,11 @@ public class CosmosContainerExecutor {
     /** The number of items of the select list {@code query[start, end)}: one more than its commas outside quotes, parentheses, brackets and braces. */
     private static int countTopLevelSqlItems(final String query, final int start, final int end) {
         int count = 1;
-        int depth = 0;
+        int comma = findTopLevelToken(query, start, end, ",", false);
 
-        for (int i = start; i < end; i++) {
-            final char ch = query.charAt(i);
-
-            if (ch == '\'' || ch == '"') {
-                i = (opensSqlQuotedAlias(query, i) ? sqlQuotedIdentifierEnd(query, i, end) : cosmosStringEnd(query, i, end)) - 1;
-            } else if (ch == '(' || ch == '[' || ch == '{') {
-                depth++;
-            } else if ((ch == ')' || ch == ']' || ch == '}') && depth > 0) {
-                depth--;
-            } else if (ch == ',' && depth == 0) {
-                count++;
-            }
+        while (comma >= 0) {
+            count++;
+            comma = findTopLevelToken(query, comma + 1, end, ",", false);
         }
 
         return count;
@@ -4210,6 +4063,11 @@ public class CosmosContainerExecutor {
         } else {
             sb.append(" AS \"").append(out.substring(start, end).strip().replace("\"", "\"\"")).append('"');
         }
+    }
+
+    // A generated alias doubles quotes and treats backslashes literally. Cosmos strings allow backslash escapes too.
+    private static int quotedTokenEnd(final String text, final int start, final int end) {
+        return opensSqlQuotedAlias(text, start) ? sqlQuotedIdentifierEnd(text, start, end) : cosmosStringEnd(text, start, end);
     }
 
     /** The index after the quoted SQL identifier (a quote in it is doubled) that opens at {@code quoteIndex}, or {@code end}. */
@@ -4274,42 +4132,14 @@ public class CosmosContainerExecutor {
      * {@link #appendCosmosNamesMapped} skips them), or {@code end}.
      */
     private static int cosmosSubQueryEnd(final String text, final int openIndex, final int end) {
-        int depth = 0;
-
-        for (int i = openIndex; i < end; i++) {
-            final char ch = text.charAt(i);
-
-            if (ch == '\'' || ch == '"') {
-                i = cosmosStringEnd(text, i, end) - 1;
-            } else if (i + 1 < end && (ch == '-' && text.charAt(i + 1) == '-' || ch == '/' && text.charAt(i + 1) == '*')) {
-                i = cosmosCommentEnd(text, i, end) - 1;
-            } else if (ch == '(') {
-                depth++;
-            } else if (ch == ')' && --depth == 0) {
-                return i + 1;
-            }
-        }
-
-        return end;
+        final int close = closingDelimiter(text, openIndex, end, '(', ')', true);
+        return close < 0 ? end : close + 1;
     }
 
     /** The index after the {@code )} that closes the {@code (} at {@code openIndex}, outside string literals, or {@code end}. */
     private static int cosmosParenthesisEnd(final String text, final int openIndex, final int end) {
-        int depth = 0;
-
-        for (int i = openIndex; i < end; i++) {
-            final char ch = text.charAt(i);
-
-            if (ch == '\'' || ch == '"') {
-                i = cosmosStringEnd(text, i, end) - 1;
-            } else if (ch == '(') {
-                depth++;
-            } else if (ch == ')' && --depth == 0) {
-                return i + 1;
-            }
-        }
-
-        return end;
+        final int close = closingDelimiter(text, openIndex, end, '(', ')', false);
+        return close < 0 ? end : close + 1;
     }
 
     /**
@@ -4317,6 +4147,10 @@ public class CosmosContainerExecutor {
      * string literals are skipped), or {@code -1}.
      */
     private static int cosmosArrayEnd(final String text, final int openIndex, final int end) {
+        return closingDelimiter(text, openIndex, end, '[', ']', false);
+    }
+
+    private static int closingDelimiter(final String text, final int openIndex, final int end, final char open, final char close, final boolean skipComments) {
         int depth = 0;
 
         for (int i = openIndex; i < end; i++) {
@@ -4324,9 +4158,11 @@ public class CosmosContainerExecutor {
 
             if (ch == '\'' || ch == '"') {
                 i = cosmosStringEnd(text, i, end) - 1;
-            } else if (ch == '[') {
+            } else if (skipComments && i + 1 < end && (ch == '-' && text.charAt(i + 1) == '-' || ch == '/' && text.charAt(i + 1) == '*')) {
+                i = cosmosCommentEnd(text, i, end) - 1;
+            } else if (ch == open) {
                 depth++;
-            } else if (ch == ']' && --depth == 0) {
+            } else if (ch == close && --depth == 0) {
                 return i;
             }
         }
@@ -4434,10 +4270,8 @@ public class CosmosContainerExecutor {
      * <p>A path is matched the way the SQL builder maps it: a dotted name, not quoted, not after a {@code .} or {@code @} and not
      * followed by {@code (}, optionally after the item alias ({@code c.}), that is exactly (case-sensitively, without
      * {@code @JsonXmlField} aliases) a column path of a sub-entity property, that is a path to one of the sub-entity's own columns
-     * at any depth the builder expands. Anything else ({@code HomeAddress.city}, a path through an alias, {@code homeAddress .city},
-     * {@code homes[0].city}, and a path that ends at a nested bean or collection of beans, {@code homeAddress.country}) is rendered
-     * as written under the naming policy, which is the document path, so it is not rejected. A sub-entity property selected by
-     * itself is matched like the builder's property lookup, that is also case-insensitively and by alias.</p>
+     * at any depth the builder expands. Other names, including indexed members and paths ending at a bean, follow the
+     * ordinary document mapping. A sub-entity property selected by itself is matched case-insensitively and by alias.</p>
      *
      * <p>A selected text holding a path through a collection or an array of beans, matched the same way, is rejected too, and
      * this is tested first, so that such a path gets the message that is true of it whether or not the builder also maps it
@@ -4495,7 +4329,7 @@ public class CosmosContainerExecutor {
                     propColumnNames = QueryUtil.propToColumnNameMap(targetClass, namingPolicy);
                 }
 
-                root = findSubEntityPathRoot(name, propColumnNames);
+                root = findSubEntityPathRoot(name, propColumnNames, cosmosMapping);
             }
 
             if (root != null) {
@@ -4586,13 +4420,12 @@ public class CosmosContainerExecutor {
     }
 
     /**
-     * Returns the root property of the first unquoted dotted name in {@code text} that the SQL builder maps through a sub-entity
-     * table, that is a key of {@code propColumnNames} holding a {@code .} (only sub-entity column paths do; a property name never
-     * does), or {@code null}. Like the builder, a name after {@code .} or {@code @} or followed by {@code (} is not mapped, and a
-     * leading item alias ({@code c.homeAddress.city}) is dropped.
+     * Returns the root of the first unquoted dotted path that the builder expands through a sub-entity table.
+     * The Cosmos mapping omits the builder's guesses about collection elements. A name after {@code .} or
+     * {@code @} or followed by {@code (} is left alone. A leading item alias ({@code c.homeAddress.city}) is dropped.
      */
-    private static String findSubEntityPathRoot(final String text, final Map<String, String> propColumnNames) {
-        final String path = findMappedPath(text, propColumnNames::containsKey);
+    private static String findSubEntityPathRoot(final String text, final Map<String, String> propColumnNames, final CosmosSqlBuilder.Mapping mapping) {
+        final String path = findMappedPath(text, name -> propColumnNames.containsKey(name) && (mapping.map() == null || mapping.map().containsKey(name)));
 
         return path == null ? null : path.substring(0, path.indexOf('.'));
     }
@@ -4652,7 +4485,7 @@ public class CosmosContainerExecutor {
      *
      * <p>The SQL builder emits such a column name verbatim, bare or, when it is shaped like one SQL identifier, after the alias
      * ({@code c.first-name}). Qualified as a property path it was arithmetic ({@code c.first-c.name}) or a syntax error
-     * ({@code c.a c.b}), and a quote in it ({@code o'clock}, {@code @Table("o'neil")}) opened a string literal that swallowed the rest
+     * ({@code c.a c.b}), and a quote in it ({@code o'clock}, {@code @Table(name = "o'neil")}) opened a string literal that swallowed the rest
      * of the query, so parameters were miscounted. Only text outside string literals is rewritten, and only a whole name: not one
      * directly after {@code .}, {@code @} or a name character, or directly followed by {@code .} or a name character, which is part of
      * a longer path or name. A raw expression that spells such a column name ({@code Filters.expr("first-name = 'x'")}) is read as
@@ -4664,7 +4497,7 @@ public class CosmosContainerExecutor {
      *
      * <p>The same pass removes the comments of the query, which only raw sub-query text can still hold (the SQL builder removes them
      * from {@code Filters.expr} text and rejects them in selections): outside string literals and the SQL builder's quoted aliases,
-     * and outside a column name or FROM source the builder emitted verbatim ({@code c.a--b} for {@code @Column("a--b")}), each
+     * and outside a column name or FROM source the builder emitted verbatim ({@code c.a--b} for {@code @Column(name = "a--b")}), each
      * {@code --} comment up to (not including) the next line feed or carriage return or the end of the text, and each
      * {@code /* *}{@code /} comment (not nested) up to and including the next <code>*&#47;</code> or the end of the text, as
      * abacus-query's ParsedSql reads them, is replaced with one space. WHY: each later rewrite (placeholders, ternaries, IS tests, the
@@ -4758,25 +4591,9 @@ public class CosmosContainerExecutor {
         final String aliasPrefix = COSMOS_ALIAS + ".";
         boolean fromSeen = false;
         int depth = 0;
-        char quote = 0;
-        boolean sqlIdentifier = false;
 
         for (int i = 0; i < len; i++) {
             final char ch = query.charAt(i);
-
-            if (quote != 0) {
-                sb.append(ch);
-
-                if (ch == '\\' && !sqlIdentifier && i + 1 < len) {
-                    sb.append(query.charAt(++i));
-                } else if (ch == quote && i + 1 < len && query.charAt(i + 1) == quote) {
-                    sb.append(query.charAt(++i));
-                } else if (ch == quote) {
-                    quote = 0;
-                }
-
-                continue;
-            }
 
             if (!fromSeen && depth == 0 && fromClause != null && query.startsWith(fromClause, i)
                     && (i + fromClause.length() == len || query.charAt(i + fromClause.length()) == ' ')) {
@@ -4800,7 +4617,7 @@ public class CosmosContainerExecutor {
                         matchEnd = afterAlias + columnName.length();
                         break;
                     } else if (!isAliasQualifiedCosmosNumber(columnName) && isCosmosColumnNameAt(query, i, columnName)) {
-                        // WHY: with @Column("2023") a bare number in raw text ("year = 2023", "year + 2023", sub-query text) became the
+                        // WHY: with @Column(name = "2023") a bare number in raw text ("year = 2023", "year + 2023", sub-query text) became the
                         // field c["2023"], silently comparing against another field. The SQL builder writes such a name after the alias
                         // (c.2023) for the property, so a bare occurrence is the number it spells. A numeric name it would write bare
                         // (1.5) is not among columnNames: CosmosSqlBuilder renders its property as c["1.5"] itself.
@@ -4821,29 +4638,16 @@ public class CosmosContainerExecutor {
 
             // After the FROM source and the column names, which the SQL builder emits verbatim and which may hold "--" (c.a--b).
             if (removeComments && i + 1 < len && (ch == '-' && query.charAt(i + 1) == '-' || ch == '/' && query.charAt(i + 1) == '*')) {
-                int end;
-
-                if (ch == '-') {
-                    end = i + 2;
-
-                    while (end < len && query.charAt(end) != '\n' && query.charAt(end) != '\r') {
-                        end++;
-                    }
-                } else {
-                    final int close = query.indexOf("*/", i + 2);
-                    end = close < 0 ? len : close + 2;
-                }
-
                 sb.append(' ');
-                i = end - 1;
+                i = cosmosCommentEnd(query, i, len) - 1;
                 continue;
             }
 
             if (ch == '\'' || ch == '"') {
-                quote = ch;
-                // WHY: in the builder's alias (AS "CONCAT(name,""\"""")") a backslash is no escape; read as one, it skipped the
-                // closing quote, so the rest of the query was taken for string content and left unrewritten.
-                sqlIdentifier = opensSqlQuotedAlias(query, i);
+                final int end = quotedTokenEnd(query, i, len);
+                sb.append(query, i, end);
+                i = end - 1;
+                continue;
             } else if (ch == '(' || ch == '[' || ch == '{') {
                 depth++;
             } else if ((ch == ')' || ch == ']' || ch == '}') && depth > 0) {
@@ -5002,33 +4806,20 @@ public class CosmosContainerExecutor {
         }
 
         final int len = query.length();
-        char quote = 0;
-        boolean sqlIdentifier = false;
 
         for (int i = 0; i < len; i++) {
             final char ch = query.charAt(i);
 
-            if (quote != 0) {
-                if (ch == '\\' && !sqlIdentifier && i + 1 < len) {
-                    i++;
-                } else if (ch == quote && i + 1 < len && query.charAt(i + 1) == quote) {
-                    i++;
-                } else if (ch == quote) {
-                    quote = 0;
-                }
-            } else if (ch == '\'' || ch == '"') {
-                quote = ch;
-                // the builder's quoted alias is a SQL identifier: '\' is no escape there (see opensSqlQuotedAlias)
-                sqlIdentifier = opensSqlQuotedAlias(query, i);
-            } else if ((ch == 'I' || ch == 'i') && startsWithCosmosKeyword(query, i, "IS")
-                    && (i == 0 || !isCosmosNamePart(query, i - 1) && query.charAt(i - 1) != '.' && query.charAt(i - 1) != '@')) {
+            if (ch == '\'' || ch == '"') {
+                i = quotedTokenEnd(query, i, len) - 1;
+            } else if (startsCosmosIsTest(query, i)) {
                 int next = skipCosmosWhitespace(query, i + "IS".length());
 
                 if (startsWithCosmosKeyword(query, next, "NOT")) {
                     next = skipCosmosWhitespace(query, next + "NOT".length());
                 }
 
-                for (final String test : new String[] { "NAN", "INFINITE", "UNKNOWN" }) {
+                for (final String test : UNSUPPORTED_IS_TESTS) {
                     if (next > i + "IS".length() && startsWithCosmosKeyword(query, next, test)) {
                         final String clause = query.substring(i, next + test.length());
 
@@ -5042,7 +4833,7 @@ public class CosmosContainerExecutor {
         }
     }
 
-    private static int skipCosmosWhitespace(final String text, final int start) {
+    private static int skipCosmosWhitespace(final CharSequence text, final int start) {
         int i = start;
 
         while (i < text.length() && Character.isWhitespace(text.charAt(i))) {
@@ -5076,7 +4867,7 @@ public class CosmosContainerExecutor {
      * is a syntax error, a dotted name such as {@code FROM sales.orders c} would iterate the {@code orders} property of every
      * item, and a name holding whitespace ({@code FROM sales orders c}) is a source, an alias and a stray name, a syntax error. Such a
      * source is dropped, leaving {@code FROM c}, which queries the container under the alias. Only a subquery source, wrapped as a
-     * whole in one pair of parentheses and starting with {@code SELECT} ({@code @Table("(SELECT VALUE ...)")}), is kept as written
+     * whole in one pair of parentheses and starting with {@code SELECT} ({@code @Table(name = "(SELECT VALUE ...)")}), is kept as written
      * (see {@link #isParenthesizedCosmosSource}); other parenthesized text ({@code (orders)}) is dropped too.
      */
     private static SP toCosmosFromSource(final SP sp) {
@@ -5122,56 +4913,32 @@ public class CosmosContainerExecutor {
         final int len = query.length();
         StringBuilder sb = null;
         int lastCopied = 0;
-        char quote = 0;
 
         for (int i = 0; i < len; i++) {
             final char ch = query.charAt(i);
 
-            if (quote != 0) {
-                if (ch == '\\' && i + 1 < len) {
-                    i++;
-                } else if (ch == quote && i + 1 < len && query.charAt(i + 1) == quote) {
-                    i++;
-                } else if (ch == quote) {
-                    quote = 0;
-                }
-            } else if (ch == '\'' || ch == '"') {
-                quote = ch;
+            if (ch == '\'' || ch == '"') {
+                i = cosmosStringEnd(query, i, len) - 1;
             } else if (ch == '.' && i > 0 && i + 1 < len) {
-                int targetEnd = i - 1;
-
-                while (targetEnd >= 0 && Character.isWhitespace(query.charAt(targetEnd))) {
-                    targetEnd--;
-                }
-
-                int nameStart = i + 1;
-
-                while (nameStart < len && Character.isWhitespace(query.charAt(nameStart))) {
-                    nameStart++;
-                }
+                final int targetEnd = skipBackCosmosWhitespace(query, i, 0) - 1;
+                final int nameStart = skipCosmosWhitespace(query, i + 1);
 
                 if (targetEnd >= 0 && nameStart < len && isCosmosMemberAccessTarget(query, targetEnd, targetEnd < i - 1 || nameStart > i + 1)
                         && isCosmosNameStart(query, nameStart)) {
                     // A leading '$' ($type) is included: the grammar has no '$' token at all, so only c["$type"] can reach such a name.
-                    int nameEnd = nameStart;
-
-                    while (++nameEnd < len && isCosmosNamePart(query, nameEnd)) {
-                        // scan the complete property name
-                    }
-
+                    final int nameEnd = skipCosmosName(query, nameStart);
                     final String name = query.substring(nameStart, nameEnd);
-                    int next = nameEnd;
-
-                    while (next < len && Character.isWhitespace(query.charAt(next))) {
-                        next++;
-                    }
+                    final int next = skipCosmosWhitespace(query, nameEnd);
 
                     if ((isCosmosReservedWord(name) || !isPlainCosmosIdentifier(name)) && (next >= len || query.charAt(next) != '(')) {
                         if (sb == null) {
                             sb = new StringBuilder(len + 16);
                         }
 
-                        sb.append(query, lastCopied, targetEnd + 1).append("[\"").append(name).append("\"]");
+                        // Java identifiers may contain ignorable control characters that require JSON escaping.
+                        sb.append(query, lastCopied, targetEnd + 1).append("[\"");
+                        appendCosmosJsonStringContent(sb, name, 0, name.length(), false);
+                        sb.append("\"]");
                         lastCopied = nameEnd;
                     }
 
@@ -5251,7 +5018,6 @@ public class CosmosContainerExecutor {
      * Whether {@code source} is a subquery wrapped as a whole in one pair of parentheses: it starts with {@code (} that is closed by
      * its last character, and the text inside starts, after optional whitespace, with the keyword {@code SELECT} in any case
      * ({@code (SELECT VALUE t FROM t IN c.tags)}). Any other parenthesized text ({@code ()}, {@code (orders)}) is no valid source.
-     * (A source holding a quote never gets here: {@link #toCosmosColumnNames} already replaced it.)
      */
     private static boolean isParenthesizedCosmosSource(final String source) {
         final int len = source.length();
@@ -5261,29 +5027,7 @@ public class CosmosContainerExecutor {
             return false;
         }
 
-        int depth = 0;
-        char quote = 0;
-
-        for (int i = 0; i < len; i++) {
-            final char ch = source.charAt(i);
-
-            // (a parenthesis inside a string literal, WHERE t.kind = ')', is none: it ended the source there, which was dropped)
-            if (quote != 0) {
-                if (ch == '\\' && i + 1 < len) {
-                    i++;
-                } else if (ch == quote) {
-                    quote = 0;
-                }
-            } else if (ch == '\'' || ch == '"') {
-                quote = ch;
-            } else if (ch == '(') {
-                depth++;
-            } else if (ch == ')' && --depth == 0 && i < len - 1) {
-                return false;
-            }
-        }
-
-        return depth == 0 && quote == 0;
+        return closingDelimiter(source, 0, len, '(', ')', false) == len - 1;
     }
 
     /**
@@ -5360,88 +5104,57 @@ public class CosmosContainerExecutor {
     private static SP toCosmosConditionSyntax(final SP sp, final NamingPolicy namingPolicy) {
         final SP qualifiedSp = qualifyCosmosConditionIdentifiers(sp, namingPolicy);
         final String query = qualifiedSp.query();
-        final String cosmosQuery;
+        StringBuilder sb = null;
+        int copied = 0;
 
-        // "IS" rather than " IS ": an IS test can be glued to the operand before it ("(x)IS NULL") and be followed by any whitespace
-        // ("IS\tNULL"); see cosmosIsTestEnd
-        if (Strings.indexOfIgnoreCase(query, "IS") < 0) {
-            cosmosQuery = query;
-        } else {
-            final StringBuilder sb = new StringBuilder(query.length() + 16);
-            final int len = query.length();
-            char quote = 0;
-            int testEnd;
+        // A test can be glued to the operand, as in "(x)IS NULL". Inspect the IS token once, then
+        // trim whitespace before it only on a match. Retrying every spelling at each space was quadratic.
+        for (int i = 0, len = query.length(); i < len; i++) {
+            final char ch = query.charAt(i);
 
-            for (int i = 0; i < len; i++) {
-                final char ch = query.charAt(i);
+            if (ch == '\'' || ch == '"') {
+                i = cosmosStringEnd(query, i, len) - 1;
+            } else if (startsCosmosIsTest(query, i)) {
+                final IsTest test = cosmosIsTest(query, i);
 
-                if (quote != 0) {
-                    sb.append(ch);
-
-                    if (ch == '\\' && i + 1 < len) {
-                        sb.append(query.charAt(++i));
-                    } else if (ch == quote && i + 1 < len && query.charAt(i + 1) == quote) {
-                        sb.append(query.charAt(++i));
-                    } else if (ch == quote) {
-                        quote = 0;
-                    }
-                } else if (ch == '\'' || ch == '"') {
-                    quote = ch;
-                    sb.append(ch);
-                } else if ((testEnd = cosmosIsTestEnd(query, i, "IS NOT NULL")) > 0) {
-                    final int expressionStart = findCosmosPropertyStart(sb);
-
-                    if (expressionStart < sb.length()) {
-                        final String expression = sb.substring(expressionStart);
-                        truncateBeforeCosmosFunctionCall(sb, expressionStart);
-                        sb.append("NOT IS_NULL(").append(expression).append(')');
-                        i = testEnd - 1;
-                    } else {
-                        sb.append(ch);
-                    }
-                } else if ((testEnd = cosmosIsTestEnd(query, i, "IS NULL")) > 0) {
-                    final int expressionStart = findCosmosPropertyStart(sb);
-
-                    if (expressionStart < sb.length()) {
-                        final String expression = sb.substring(expressionStart);
-                        truncateBeforeCosmosFunctionCall(sb, expressionStart);
-                        sb.append("IS_NULL(").append(expression).append(')');
-                        i = testEnd - 1;
-                    } else {
-                        sb.append(ch);
-                    }
-                } else if ((testEnd = cosmosIsTestEnd(query, i, "IS NOT TRUE")) > 0) {
-                    // Boolean IS/IS NOT conditions are rendered with inline SQL truth-value keywords
-                    // (x IS TRUE), which Cosmos DB does not support; rewrite them to comparisons.
-                    appendCosmosIsComparison(sb, " != true");
-                    i = testEnd - 1;
-                } else if ((testEnd = cosmosIsTestEnd(query, i, "IS NOT FALSE")) > 0) {
-                    appendCosmosIsComparison(sb, " != false");
-                    i = testEnd - 1;
-                } else if ((testEnd = cosmosIsTestEnd(query, i, "IS TRUE")) > 0) {
-                    appendCosmosIsComparison(sb, " = true");
-                    i = testEnd - 1;
-                } else if ((testEnd = cosmosIsTestEnd(query, i, "IS FALSE")) > 0) {
-                    appendCosmosIsComparison(sb, " = false");
-                    i = testEnd - 1;
-                } else if ((testEnd = cosmosIsTestEnd(query, i, "IS NOT ?")) > 0
-                        // WHY: "x IS ?" / "x IS NOT ?" (a bound IS test, as earlier abacus-query versions rendered Filters.is /
-                        // isNot with a Boolean, or as a raw expression or subquery text spells it) has no Cosmos DB form, so it becomes
-                        // an equality test. A "??" after IS is the coalesce operator, not that placeholder, and is left as written
-                        // ("x IS ?? y" must not become "x = ?? y").
-                        && (testEnd >= len || query.charAt(testEnd) != '?')) {
-                    appendCosmosIsComparison(sb, " != ?");
-                    i = testEnd - 1;
-                } else if ((testEnd = cosmosIsTestEnd(query, i, "IS ?")) > 0 && (testEnd >= len || query.charAt(testEnd) != '?')) {
-                    appendCosmosIsComparison(sb, " = ?");
-                    i = testEnd - 1;
-                } else {
-                    sb.append(ch);
+                if (test == null) {
+                    continue;
                 }
-            }
 
-            cosmosQuery = sb.toString();
+                if (sb == null) {
+                    sb = new StringBuilder(len + 16);
+                }
+
+                final int mark = sb.length();
+                sb.append(query, copied, skipBackCosmosWhitespace(query, i, copied));
+
+                if ("NULL".equals(test.value())) {
+                    final int expressionStart = findCosmosPropertyStart(sb);
+
+                    if (expressionStart == sb.length()) {
+                        sb.setLength(mark);
+                        continue;
+                    }
+
+                    // Inserting in place avoids copying the operand to a temporary string. Keep a space
+                    // before the function when the operand was glued to a keyword, as in NOT(x) IS NULL,
+                    // or to a TOP placeholder, which becomes a parameter name (TOP @p0 IS_NULL(...)).
+                    final boolean separate = expressionStart > 0 && (isCosmosNamePart(sb, expressionStart - 1)
+                            || sb.charAt(expressionStart - 1) == '?' && endsWithCosmosSelectClauseStart(sb, expressionStart));
+                    sb.insert(expressionStart, test.negated() ? "NOT IS_NULL(" : "IS_NULL(").append(')');
+                    if (separate) {
+                        sb.insert(expressionStart, ' ');
+                    }
+                } else {
+                    appendCosmosIsComparison(sb, test);
+                }
+
+                copied = test.end();
+                i = copied - 1;
+            }
         }
+
+        final String cosmosQuery = sb == null ? query : sb.append(query, copied, query.length()).toString();
 
         // abacus-query qualifies identifiers inside raw expressions, including an alias after AS. An alias is a
         // name, not a property path: "AS id" must not become "AS c.id", which Cosmos DB rejects as a syntax error.
@@ -5449,96 +5162,67 @@ public class CosmosContainerExecutor {
         return normalizedQuery.equals(query) ? qualifiedSp : new SP(normalizedQuery, qualifiedSp.parameters());
     }
 
-    /**
-     * The end of the IS test {@code test} ({@code "IS NULL"}, {@code "IS NOT ?"}, ...; its words matched in any case and separated by
-     * any run of whitespace) at {@code index} of {@code query}, or {@code -1} if there is none: after a run of whitespace that starts at
-     * {@code index} ({@code x IS NULL}, {@code x\tIS\nNULL}), or starting at {@code index} when glued to the character before it,
-     * which is neither whitespace nor a name character, {@code .} or {@code @} ({@code (x)IS NULL}, {@code LOWER(x)IS TRUE}): the
-     * same IS tests {@link #checkNoUnsupportedIsTest} recognizes. Each keyword must not be directly followed by a name character.
-     */
-    private static int cosmosIsTestEnd(final String query, final int index, final String test) {
-        final int len = query.length();
-        int pos;
+    private static boolean startsCosmosIsTest(final String query, final int index) {
+        final char ch = query.charAt(index);
+        return (ch == 'I' || ch == 'i') && startsWithCosmosKeyword(query, index, "IS")
+                && (index == 0 || !isCosmosNamePart(query, index - 1) && !isQualifiedCosmosName(query, index));
+    }
 
-        if (Character.isWhitespace(query.charAt(index))) {
-            // WHY: only a single space was accepted, so "t.h\tIS NULL", "IS\tNULL", "IS  NULL" and "IS NOT\nNULL" (raw sub-query text)
-            // reached Cosmos DB unconverted, although the IS-test guard read them as IS tests.
-            pos = skipCosmosWhitespace(query, index);
-        } else if (index > 0 && !Character.isWhitespace(query.charAt(index - 1)) && !isCosmosNamePart(query, index - 1) && query.charAt(index - 1) != '.'
-                && query.charAt(index - 1) != '@') {
-            // WHY: only the spaced form was rewritten, so "(x)IS NULL" and "LOWER(x)IS NULL" reached Cosmos DB, which has no IS NULL
-            // and rejects the query, although the IS-test guard already read the glued form as an IS test.
-            pos = index;
-        } else {
-            return -1;
+    private record IsTest(int end, boolean negated, String value) {
+    }
+
+    /** Reads one {@code IS [NOT] NULL}, truth-value or bound test, allowing arbitrary whitespace between words. */
+    private static IsTest cosmosIsTest(final String query, final int index) {
+        // startsWithCosmosKeyword already checks the boundary after IS and NOT.
+        // A single '?' supplies that boundary even without intervening whitespace.
+        int start = skipCosmosWhitespace(query, index + 2);
+        final boolean negated = startsWithCosmosKeyword(query, start, "NOT");
+
+        if (negated) {
+            start = skipCosmosWhitespace(query, start + 3);
         }
 
-        int wordStart = 0;
-
-        while (true) {
-            final int wordEnd = test.indexOf(' ', wordStart);
-            final String word = wordEnd < 0 ? test.substring(wordStart) : test.substring(wordStart, wordEnd);
-
-            if (!query.regionMatches(true, pos, word, 0, word.length())) {
-                return -1;
-            }
-
-            pos += word.length();
-
-            if (!"?".equals(word) && pos < len && isCosmosNamePart(query, pos)) {
-                return -1;
-            }
-
-            if (wordEnd < 0) {
-                return pos;
-            }
-
-            final int next = skipCosmosWhitespace(query, pos);
-
-            if (next == pos) {
-                return -1;
-            }
-
-            pos = next;
-            wordStart = wordEnd + 1;
+        if (startsWithCosmosKeyword(query, start, "NULL")) {
+            return new IsTest(start + 4, negated, "NULL");
+        } else if (startsWithCosmosKeyword(query, start, "TRUE")) {
+            return new IsTest(start + 4, negated, "true");
+        } else if (startsWithCosmosKeyword(query, start, "FALSE")) {
+            return new IsTest(start + 5, negated, "false");
+        } else if (start < query.length() && query.charAt(start) == '?' && !query.startsWith("??", start)
+                && (negated || !isCosmosTernaryDelimiter(query, start))) {
+            // A single bound value becomes a comparison. Keep both coalesce and a
+            // conditional on a subquery alias (SELECT VALUE is?1:0 FROM is IN ...).
+            return new IsTest(start + 1, negated, "?");
         }
+
+        return null;
     }
 
     /**
-     * Cuts {@code sb} back to the start of an IS NULL operand. An operand glued to a keyword ({@code NOT(x) IS NULL}) gets a separating
-     * space, so the function call does not fuse with the keyword ({@code NOTIS_NULL(...)}).
-     */
-    private static void truncateBeforeCosmosFunctionCall(final StringBuilder sb, final int expressionStart) {
-        sb.setLength(expressionStart);
-
-        if (expressionStart > 0 && isCosmosNamePart(sb, expressionStart - 1)) {
-            sb.append(' ');
-        }
-    }
-
-    /**
-     * Appends {@code comparison} ({@code " = true"}, {@code " != ?"}, ...), the Cosmos DB form of an {@code IS [NOT] TRUE},
+     * Appends the comparison ({@code " = true"}, {@code " != ?"}, ...), the Cosmos DB form of an {@code IS [NOT] TRUE},
      * {@code IS [NOT] FALSE} or {@code IS [NOT] ?} test, to the operand that ends {@code sb} ({@link #findCosmosPropertyStart}), in
      * parentheses if a unary {@code NOT} directly precedes that operand: {@code NOT x IS TRUE} becomes {@code NOT (c.x = true)}.
      */
-    private static void appendCosmosIsComparison(final StringBuilder sb, final String comparison) {
+    private static void appendCosmosIsComparison(final StringBuilder sb, final IsTest test) {
         // WHY: SQL reads NOT x IS TRUE as NOT (x IS TRUE), but Cosmos DB binds a unary NOT tighter than a comparison, so the rewritten
         // NOT c.x = true was (NOT c.x) = true, which silently dropped the items whose x is null, missing or not a Boolean. Only after
         // a unary NOT: elsewhere the comparison binds as it always did (a = b IS TRUE stays a = b = true, that is (a = b) = true).
         final int operandStart = findCosmosPropertyStart(sb);
-        int keywordEnd = operandStart;
-
-        while (keywordEnd > 0 && Character.isWhitespace(sb.charAt(keywordEnd - 1))) {
-            keywordEnd--;
-        }
+        final int keywordEnd = skipBackCosmosWhitespace(sb, operandStart, 0);
 
         final int notStart = keywordEnd - "NOT".length();
 
-        if (operandStart < sb.length() && notStart >= 0 && endsWith(sb, keywordEnd, "NOT")
-                && (notStart == 0 || !isCosmosNamePart(sb, notStart - 1) && sb.charAt(notStart - 1) != '.' && sb.charAt(notStart - 1) != '@')) {
-            sb.insert(operandStart, '(').append(comparison).append(')');
-        } else {
-            sb.append(comparison);
+        final boolean parenthesize = operandStart < sb.length() && notStart >= 0 && endsWith(sb, keywordEnd, "NOT")
+                && (notStart == 0 || !isCosmosNamePart(sb, notStart - 1) && !isQualifiedCosmosName(sb, notStart));
+
+        if (parenthesize) {
+            sb.insert(operandStart, '(');
+        }
+
+        sb.append(test.negated() ? " != " : " = ").append(test.value());
+
+        if (parenthesize) {
+            sb.append(')');
         }
     }
 
@@ -5547,29 +5231,16 @@ public class CosmosContainerExecutor {
         final int len = query.length();
         StringBuilder sb = null;
         int lastCopied = 0;
-        char quote = 0;
 
         for (int i = 0; i < len; i++) {
             final char ch = query.charAt(i);
 
-            if (quote != 0) {
-                if (ch == '\\' && i + 1 < len) {
-                    i++;
-                } else if (ch == quote && i + 1 < len && query.charAt(i + 1) == quote) {
-                    i++;
-                } else if (ch == quote) {
-                    quote = 0;
-                }
-            } else if (ch == '\'' || ch == '"') {
-                quote = ch;
+            if (ch == '\'' || ch == '"') {
+                i = cosmosStringEnd(query, i, len) - 1;
             } else if ((ch == 'A' || ch == 'a') && i + 1 < len && (query.charAt(i + 1) == 'S' || query.charAt(i + 1) == 's')
                     && (i == 0 || (!isCosmosNamePart(query, i - 1) && query.charAt(i - 1) != '.')) && i + 2 < len
                     && Character.isWhitespace(query.charAt(i + 2))) {
-                int aliasStart = i + 2;
-
-                while (aliasStart < len && Character.isWhitespace(query.charAt(aliasStart))) {
-                    aliasStart++;
-                }
+                final int aliasStart = skipCosmosWhitespace(query, i + 2);
 
                 if (query.startsWith(tableAliasPrefix, aliasStart)) {
                     if (sb == null) {
@@ -5611,25 +5282,15 @@ public class CosmosContainerExecutor {
     private static String qualifyCosmosIdentifiers(final String query, final int conditionStart, final NamingPolicy namingPolicy) {
         final int len = query.length();
         final StringBuilder sb = new StringBuilder(query.length() + 16).append(query, 0, conditionStart);
-        char quote = 0;
         int subqueryParenthesisDepth = 0;
 
         for (int i = conditionStart; i < len; i++) {
             final char ch = query.charAt(i);
 
-            if (quote != 0) {
-                sb.append(ch);
-
-                if (ch == '\\' && i + 1 < len) {
-                    sb.append(query.charAt(++i));
-                } else if (ch == quote && i + 1 < len && query.charAt(i + 1) == quote) {
-                    sb.append(query.charAt(++i));
-                } else if (ch == quote) {
-                    quote = 0;
-                }
-            } else if (ch == '\'' || ch == '"') {
-                quote = ch;
-                sb.append(ch);
+            if (ch == '\'' || ch == '"') {
+                final int end = cosmosStringEnd(query, i, len);
+                sb.append(query, i, end);
+                i = end - 1;
             } else if (ch == '(' && subqueryParenthesisDepth > 0) {
                 subqueryParenthesisDepth++;
                 sb.append(ch);
@@ -5641,21 +5302,10 @@ public class CosmosContainerExecutor {
                 // syntax error, while c.$type is rewritten to the valid c["$type"] by escapeCosmosReservedPropertyNames.
                 final int identifierStart = i;
 
-                while (++i < len && isCosmosNamePart(query, i)) {
-                    // scan the complete identifier
-                }
-
+                i = skipCosmosName(query, identifierStart);
                 final String identifier = query.substring(identifierStart, i);
-                int previous = identifierStart - 1;
-                int next = i;
-
-                while (previous >= conditionStart && Character.isWhitespace(query.charAt(previous))) {
-                    previous--;
-                }
-
-                while (next < len && Character.isWhitespace(query.charAt(next))) {
-                    next++;
-                }
+                final int previous = skipBackCosmosWhitespace(query, identifierStart, conditionStart) - 1;
+                final int next = skipCosmosWhitespace(query, i);
 
                 final char previousChar = previous < conditionStart ? 0 : query.charAt(previous);
                 final char nextChar = next >= len ? 0 : query.charAt(next);
@@ -5673,11 +5323,7 @@ public class CosmosContainerExecutor {
                 if (COSMOS_ALIAS.equals(identifier) && (previousChar == '{' || previousChar == ',') && i + 1 < len && query.charAt(i) == '.'
                         && isCosmosNameStart(query, i + 1)) {
                     final int keyEnd = skipCosmosName(query, i + 1);
-                    int afterKey = keyEnd;
-
-                    while (afterKey < len && Character.isWhitespace(query.charAt(afterKey))) {
-                        afterKey++;
-                    }
+                    final int afterKey = skipCosmosWhitespace(query, keyEnd);
 
                     if (afterKey < len && query.charAt(afterKey) == ':') {
                         // WHY: the SQL builder qualifies an object-literal key named like a property ("{a: name, b: id}" ->
@@ -5757,22 +5403,26 @@ public class CosmosContainerExecutor {
     }
 
     /** Whether the {@code .} at {@code dotIndex} is a member access: it follows (possibly after whitespace) a name, {@code ]} or {@code )}. */
-    private static boolean isSpacedCosmosMemberAccess(final String query, final int dotIndex, final int conditionStart) {
-        int targetEnd = dotIndex - 1;
-
-        while (targetEnd >= conditionStart && Character.isWhitespace(query.charAt(targetEnd))) {
-            targetEnd--;
-        }
+    private static boolean isSpacedCosmosMemberAccess(final CharSequence query, final int dotIndex, final int conditionStart) {
+        final int targetEnd = skipBackCosmosWhitespace(query, dotIndex, conditionStart) - 1;
 
         return targetEnd >= conditionStart && isCosmosMemberAccessTarget(query, targetEnd, true);
     }
 
-    private static boolean isCosmosExistsSubquery(final String query, final int openingParenthesis, final int conditionStart) {
-        int keywordEnd = openingParenthesis;
-
-        while (keywordEnd > conditionStart && Character.isWhitespace(query.charAt(keywordEnd - 1))) {
-            keywordEnd--;
+    private static boolean isQualifiedCosmosName(final CharSequence text, final int start) {
+        if (start == 0) {
+            return false;
         }
+
+        // Reserved members are escaped after the IS pass. At this point "t . where" still
+        // looks like a clause boundary, while the dot in "1. OR x" belongs to the number.
+        final int previous = skipBackCosmosWhitespace(text, start, 0) - 1;
+        return previous == start - 1 ? text.charAt(previous) == '.' || text.charAt(previous) == '@'
+                : previous >= 0 && text.charAt(previous) == '.' && isSpacedCosmosMemberAccess(text, previous, 0);
+    }
+
+    private static boolean isCosmosExistsSubquery(final String query, final int openingParenthesis, final int conditionStart) {
+        final int keywordEnd = skipBackCosmosWhitespace(query, openingParenthesis, conditionStart);
 
         final int keywordStart = keywordEnd - "EXISTS".length();
         return keywordStart >= conditionStart && query.regionMatches(true, keywordStart, "EXISTS", 0, "EXISTS".length())
@@ -5818,39 +5468,14 @@ public class CosmosContainerExecutor {
     }
 
     private static boolean isCosmosEmptyArrayProjection(final String query, final int projectionStart) {
-        int i = projectionStart + 1;
-        while (i < query.length() && Character.isWhitespace(query.charAt(i))) {
-            i++;
-        }
+        final int i = skipCosmosWhitespace(query, projectionStart + 1);
 
         return i < query.length() && query.charAt(i) == ']';
     }
 
     private static boolean hasCosmosArrayProjection(final String query, final int projectionStart) {
-        int bracketDepth = 0;
-        char quote = 0;
-
-        for (int i = projectionStart; i < query.length(); i++) {
-            final char ch = query.charAt(i);
-
-            if (quote != 0) {
-                if (ch == '\\' && i + 1 < query.length()) {
-                    i++;
-                } else if (ch == quote && i + 1 < query.length() && query.charAt(i + 1) == quote) {
-                    i++;
-                } else if (ch == quote) {
-                    quote = 0;
-                }
-            } else if (ch == '\'' || ch == '"') {
-                quote = ch;
-            } else if (ch == '[') {
-                bracketDepth++;
-            } else if (ch == ']' && --bracketDepth == 0) {
-                return isCosmosFromLessProjectionEnd(query, i + 1);
-            }
-        }
-
-        return false;
+        final int end = cosmosArrayEnd(query, projectionStart, query.length());
+        return end >= 0 && isCosmosFromLessProjectionEnd(query, end + 1);
     }
 
     private static boolean hasCosmosUnaryNumericProjection(final String query, final int projectionStart) {
@@ -5939,21 +5564,12 @@ public class CosmosContainerExecutor {
 
     private static boolean hasCosmosSubqueryFromClause(final String query, final int selectEnd) {
         int parenthesisDepth = 0;
-        char quote = 0;
 
         for (int i = selectEnd; i < query.length(); i++) {
             final char ch = query.charAt(i);
 
-            if (quote != 0) {
-                if (ch == '\\' && i + 1 < query.length()) {
-                    i++;
-                } else if (ch == quote && i + 1 < query.length() && query.charAt(i + 1) == quote) {
-                    i++;
-                } else if (ch == quote) {
-                    quote = 0;
-                }
-            } else if (ch == '\'' || ch == '"') {
-                quote = ch;
+            if (ch == '\'' || ch == '"') {
+                i = cosmosStringEnd(query, i, query.length()) - 1;
             } else if (ch == '(') {
                 parenthesisDepth++;
             } else if (ch == ')') {
@@ -5967,10 +5583,7 @@ public class CosmosContainerExecutor {
                 final int fromEnd = i + "FROM".length();
 
                 if (fromEnd < query.length() && Character.isWhitespace(query.charAt(fromEnd))) {
-                    int sourceStart = fromEnd;
-                    while (sourceStart < query.length() && Character.isWhitespace(query.charAt(sourceStart))) {
-                        sourceStart++;
-                    }
+                    final int sourceStart = skipCosmosWhitespace(query, fromEnd);
 
                     if (sourceStart >= query.length()) {
                         return false;
@@ -5979,10 +5592,7 @@ public class CosmosContainerExecutor {
                     // Without an input source, FROM is a property in expressions such as (select * from + 1), not a clause.
                     final char firstSourceChar = query.charAt(sourceStart);
                     if (isCosmosNameStart(query, sourceStart)) {
-                        int sourceEnd = sourceStart + 1;
-                        while (sourceEnd < query.length() && isCosmosNamePart(query, sourceEnd)) {
-                            sourceEnd++;
-                        }
+                        final int sourceEnd = skipCosmosName(query, sourceStart);
 
                         final String sourceKeyword = query.substring(sourceStart, sourceEnd).toUpperCase(Locale.ROOT);
                         return switch (sourceKeyword) {
@@ -5992,10 +5602,7 @@ public class CosmosContainerExecutor {
                     }
 
                     if (firstSourceChar == '[') {
-                        int elementStart = sourceStart + 1;
-                        while (elementStart < query.length() && Character.isWhitespace(query.charAt(elementStart))) {
-                            elementStart++;
-                        }
+                        final int elementStart = skipCosmosWhitespace(query, sourceStart + 1);
 
                         if (elementStart < query.length()) {
                             final char firstElementChar = query.charAt(elementStart);
@@ -6281,29 +5888,15 @@ public class CosmosContainerExecutor {
         char quote = 0;
 
         while (index > 0) {
-            // " NOT " is a boundary too, so "NOT x IS NULL" renders as "NOT IS_NULL(x)" rather than
-            // "IS_NULL(NOT x)". The whole-token " IS NOT NULL" branch is matched before this method is
-            // ever called, so that form is unaffected.
             if (quote == 0 && parenthesisDepth == 0 && bracketDepth == 0 && braceDepth == 0) {
-                if (endsWith(sb, index, " WHERE ")) {
-                    return index;
-                }
-
-                // WHY: a sub-query's projection keywords end the operand like WHERE does; the scan ran past them to the enclosing
-                // '(' and wrapped the keywords too: EXISTS(IS_NULL(SELECT VALUE t.x) FROM t IN c.tags), a syntax error.
+                // Raw subqueries may use tabs, newlines or no space before a parenthesis. Match whole
+                // WHERE tokens as well as AND/OR/NOT so the operand never swallows a preceding FROM clause.
                 if (endsWithCosmosSelectClauseStart(sb, index)) {
                     return index;
                 }
 
-                // AND/OR/NOT are recognized as whole tokens, also when glued to a preceding ')', ']' or literal or to a following '('
-                // ("(a = 1)AND b IS NULL", "NOT(b) IS NULL"). Requiring surrounding spaces let the scan run on to WHERE and wrap the
-                // preceding predicate: IS_NULL((c.a = 1)AND c.b), which Cosmos DB evaluates as false for every item.
-                if (endsWithLogicalKeyword(sb, index)) {
-                    while (index < sb.length() && Character.isWhitespace(sb.charAt(index))) {
-                        index++;
-                    }
-
-                    return index;
+                if (endsWithOperandBoundary(sb, index)) {
+                    return skipCosmosWhitespace(sb, index);
                 }
             }
 
@@ -6319,7 +5912,9 @@ public class CosmosContainerExecutor {
                 continue;
             }
 
-            if (ch == '\'' || ch == '"') {
+            if (Character.isWhitespace(ch)) {
+                index = skipBackCosmosWhitespace(sb, index, 0);
+            } else if (ch == '\'' || ch == '"') {
                 quote = ch;
                 index--;
             } else if (ch == ')') {
@@ -6362,11 +5957,7 @@ public class CosmosContainerExecutor {
                 final int runStart = startOfCosmosQuestionMarkRun(sb, index - 1);
 
                 if (index - runStart == 1 && isCosmosTernaryDelimiter(sb, index - 1)) {
-                    while (index < sb.length() && Character.isWhitespace(sb.charAt(index))) {
-                        index++;
-                    }
-
-                    return index;
+                    return skipCosmosWhitespace(sb, index);
                 }
 
                 index = runStart;
@@ -6382,11 +5973,7 @@ public class CosmosContainerExecutor {
                 // only: "flag = x IS NULL" -> "c.flag = IS_NULL(c.x)", "a > b IS NULL" -> "c.a > IS_NULL(c.b)". This deliberately
                 // differs from ANSI SQL precedence (where IS binds looser than comparison): without a boundary the scan ran on to
                 // WHERE and rendered IS_NULL(c.flag = c.x), a boolean that is never null, so the predicate silently matched nothing.
-                while (index < sb.length() && Character.isWhitespace(sb.charAt(index))) {
-                    index++;
-                }
-
-                return index;
+                return skipCosmosWhitespace(sb, index);
             } else {
                 index--;
             }
@@ -6396,10 +5983,10 @@ public class CosmosContainerExecutor {
     }
 
     /**
-     * Whether {@code sb[0, endIndex)} ends with whitespace after the keywords that open a projection: {@code SELECT}, optionally
+     * Whether {@code sb[0, endIndex)} ends with the keywords that open a projection: {@code SELECT}, optionally
      * followed by any of {@code TOP n} (a number or {@code ?}), {@code DISTINCT} and {@code VALUE}, each at most once, in any case and
      * separated by whitespace, as in {@code (SELECT VALUE t.x IS NULL FROM t IN c.tags)}. A keyword after a {@code .} or {@code @} is
-     * a name.
+     * a name. A literal, parenthesized operand, parameter or unary operator can start immediately after a keyword.
      */
     private static boolean endsWithCosmosSelectClauseStart(final CharSequence sb, final int endIndex) {
         return endsWithCosmosSelectClauseStart(sb, endIndex, 0);
@@ -6410,8 +5997,17 @@ public class CosmosContainerExecutor {
      * TOP 4) are already taken: by the word at {@code endIndex} that is asked about.
      */
     private static boolean endsWithCosmosSelectClauseStart(final CharSequence sb, final int endIndex, final int seenModifiers) {
-        if (endIndex == 0 || !Character.isWhitespace(sb.charAt(endIndex - 1))) {
+        if (endIndex == 0) {
             return false;
+        }
+
+        if (!Character.isWhitespace(sb.charAt(endIndex - 1))) {
+            // SELECT VALUE-1 and SELECT VALUE? start a projection without whitespace. Keep a
+            // coalesce operator inside its operand instead of treating it as a placeholder.
+            final char next = endIndex == sb.length() ? 0 : sb.charAt(endIndex);
+            if ("([{'\"+-~@?".indexOf(next) < 0 || next == '?' && endIndex + 1 < sb.length() && sb.charAt(endIndex + 1) == '?') {
+                return false;
+            }
         }
 
         int end = endIndex;
@@ -6434,8 +6030,7 @@ public class CosmosContainerExecutor {
                 }
             }
 
-            if (start == end || start > 0 && (sb.charAt(start - 1) == '.' || sb.charAt(start - 1) == '@')
-                    || start > 0 && !Character.isWhitespace(sb.charAt(start - 1)) && sb.charAt(start - 1) != '(') {
+            if (start == end || isQualifiedCosmosName(sb, start) || start > 0 && !Character.isWhitespace(sb.charAt(start - 1)) && sb.charAt(start - 1) != '(') {
                 return false;
             }
 
@@ -6452,7 +6047,7 @@ public class CosmosContainerExecutor {
                 seen |= 4;
             } else if ("SELECT".equals(word)) {
                 return true;
-            } else if ("?".equals(word) || word.chars().allMatch(ch -> ch >= '0' && ch <= '9')) {
+            } else if ("?".equals(word) || isAsciiInteger(word)) {
                 expectTop = true;
             } else if ("VALUE".equals(word) && (seen & 1) == 0) {
                 seen |= 1;
@@ -6468,6 +6063,16 @@ public class CosmosContainerExecutor {
 
             end = start;
         }
+    }
+
+    private static boolean isAsciiInteger(final String word) {
+        for (int i = 0; i < word.length(); i++) {
+            if (word.charAt(i) < '0' || word.charAt(i) > '9') {
+                return false;
+            }
+        }
+
+        return !word.isEmpty();
     }
 
     /** The index of the first {@code ?} of the run of adjacent question marks that ends at {@code lastIndex}. */
@@ -6532,47 +6137,50 @@ public class CosmosContainerExecutor {
                 return ((previous - runStart) % 2 == 0) != flipped;
             }
 
-            return completesCosmosOperandBeforeQuestionMark(text, previous) != flipped;
+            if (previousChar == ')' || previousChar == ']' || previousChar == '}' || previousChar == '\'' || previousChar == '"') {
+                return !flipped;
+            }
+
+            if (!isCosmosNamePart(text, previous)) {
+                return flipped; // an operator, comma, colon, or opening bracket introduces an operand.
+            }
+
+            int tokenStart = previous;
+
+            while (tokenStart > 0 && isCosmosNamePart(text, tokenStart - 1)) {
+                tokenStart--;
+            }
+
+            // A path segment (c.and) or parameter (@p0) is a name, whatever its spelling.
+            if (isQualifiedCosmosName(text, tokenStart)) {
+                return !flipped;
+            }
+            final String word = text.subSequence(tokenStart, previous + 1).toString().toUpperCase(Locale.ROOT);
+            if ("IS".equals(word)) {
+                // IS starts a bound comparison only after an operand. Otherwise it is
+                // itself a name. Look past it iteratively, just as for a preceding '?'.
+                flipped = !flipped;
+                current = tokenStart;
+                continue;
+            }
+            return !COSMOS_KEYWORDS_BEFORE_OPERAND.contains(word) != flipped;
         }
-    }
-
-    /** Whether the token ending at {@code previous} (not a {@code ?} and not whitespace) completes an operand. */
-    private static boolean completesCosmosOperandBeforeQuestionMark(final CharSequence text, final int previous) {
-        final char previousChar = text.charAt(previous);
-
-        if (previousChar == ')' || previousChar == ']' || previousChar == '}' || previousChar == '\'' || previousChar == '"') {
-            return true;
-        }
-
-        if (!isCosmosNamePart(text, previous)) {
-            return false; // an operator, comma, colon, or opening bracket: the '?' is a placeholder operand.
-        }
-
-        int tokenStart = previous;
-
-        while (tokenStart > 0 && isCosmosNamePart(text, tokenStart - 1)) {
-            tokenStart--;
-        }
-
-        // A path segment (c.and) or parameter (@p0) is a name, whatever its spelling.
-        return tokenStart > 0 && (text.charAt(tokenStart - 1) == '.' || text.charAt(tokenStart - 1) == '@')
-                || !COSMOS_KEYWORDS_BEFORE_OPERAND.contains(text.subSequence(tokenStart, previous + 1).toString().toUpperCase(Locale.ROOT));
     }
 
     /**
-     * Whether {@code sb[0, endIndex)} ends with AND, OR, or NOT (any case) as a whole token: not part of a longer identifier, not a
+     * Whether {@code sb[0, endIndex)} ends with WHERE, AND, OR, or NOT (any case) as a whole token: not part of a longer identifier, not a
      * property after a path separator, and not followed by an identifier character.
      */
-    private static boolean endsWithLogicalKeyword(final StringBuilder sb, final int endIndex) {
+    private static boolean endsWithOperandBoundary(final StringBuilder sb, final int endIndex) {
         if (endIndex < sb.length() && isCosmosNamePart(sb, endIndex)) {
             return false;
         }
 
-        for (final String keyword : COSMOS_LOGICAL_KEYWORDS) {
+        for (final String keyword : COSMOS_OPERAND_BOUNDARIES) {
             final int startIndex = endIndex - keyword.length();
 
             if (startIndex >= 0 && endsWith(sb, endIndex, keyword)
-                    && (startIndex == 0 || !isCosmosNamePart(sb, startIndex - 1) && sb.charAt(startIndex - 1) != '.')) {
+                    && (startIndex == 0 || !isCosmosNamePart(sb, startIndex - 1) && !isQualifiedCosmosName(sb, startIndex))) {
                 return true;
             }
         }
@@ -6603,30 +6211,22 @@ public class CosmosContainerExecutor {
     }
 
     private static int indexOfTopLevelKeyword(final String sql, final int fromIndex, final String keyword) {
-        final int len = sql.length();
-        final int limit = len - keyword.length();
+        return findTopLevelToken(sql, fromIndex, sql.length(), keyword, false);
+    }
+
+    /** Skips nested expressions and both kinds of quoted token when locating a clause, alias or projection separator. */
+    private static int findTopLevelToken(final String sql, final int fromIndex, final int end, final String keyword, final boolean last) {
+        final int limit = end - keyword.length();
+        int match = -1;
         int parenDepth = 0;
         int bracketDepth = 0;
         int braceDepth = 0;
-        char quote = 0;
-        boolean sqlIdentifier = false;
 
         for (int i = fromIndex; i <= limit; i++) {
             final char ch = sql.charAt(i);
 
-            if (quote != 0) {
-                if (ch == '\\' && !sqlIdentifier && i + 1 < len) {
-                    i++;
-                } else if (ch == quote && i + 1 < len && sql.charAt(i + 1) == quote) {
-                    i++;
-                } else if (ch == quote) {
-                    quote = 0;
-                }
-            } else if (ch == '\'' || ch == '"') {
-                quote = ch;
-                // WHY: read as an escape, the '\' in an alias such as AS "CONCAT(name,""\"""")" skipped the closing quote, so FROM
-                // was never found and the query was rejected as an unexpected SELECT query.
-                sqlIdentifier = opensSqlQuotedAlias(sql, i);
+            if (ch == '\'' || ch == '"') {
+                i = quotedTokenEnd(sql, i, end) - 1;
             } else if (ch == '(') {
                 parenDepth++;
             } else if (ch == ')' && parenDepth > 0) {
@@ -6640,11 +6240,14 @@ public class CosmosContainerExecutor {
             } else if (ch == '}' && braceDepth > 0) {
                 braceDepth--;
             } else if (parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 && sql.startsWith(keyword, i)) {
-                return i;
+                if (!last) {
+                    return i;
+                }
+                match = i;
             }
         }
 
-        return -1;
+        return match;
     }
 
     /**
@@ -6671,60 +6274,33 @@ public class CosmosContainerExecutor {
             return sp;
         }
 
-        // Each selection as selected (stripped) and as the column-name rewrite renders it, which the SQL builder's unaliased text for it
-        // has gone through by now (UPPER(first-name) is UPPER(c["first-name"])): the entry is keyed by what was selected.
-        final List<String[]> selectedTexts = new ArrayList<>();
-
-        for (final String selectPropName : N.nullToEmpty(selectPropNames)) {
-            if (selectPropName != null) {
-                final String text = selectPropName.strip();
-                selectedTexts.add(new String[] { text, columnNames == null ? text : rewriteCosmosColumnNames(text, columnNames, null, false, false) });
-            }
-        }
-
-        final boolean[] usedSelections = new boolean[selectedTexts.size()];
-
+        // The builder emits one item per selection in encounter order. Matching by position keeps distinct keys
+        // when two spellings render identically and prevents a split expression from borrowing a sibling's key.
+        final Iterator<String> selections = selectPropNames.iterator();
         final StringBuilder sb = new StringBuilder(query.length() + 16).append("SELECT VALUE { ");
         int itemStart = selectPrefix.length();
-        int itemCount = 0;
-        int parenDepth = 0;
-        int bracketDepth = 0;
-        int braceDepth = 0;
-        char quote = 0;
-        boolean sqlIdentifier = false;
 
-        for (int i = selectPrefix.length(); i <= fromIndex; i++) {
-            final boolean atEnd = i == fromIndex;
-            final char ch = atEnd ? ',' : query.charAt(i);
+        while (true) {
+            final int comma = findTopLevelToken(query, itemStart, fromIndex, ",", false);
+            final int itemEnd = comma < 0 ? fromIndex : comma;
+            final int aliasIndex = lastIndexOfTopLevelAs(query, itemStart, itemEnd);
 
-            if (!atEnd && quote != 0) {
-                if (ch == '\\' && !sqlIdentifier && i + 1 < fromIndex) {
-                    i++;
-                } else if (ch == quote && i + 1 < fromIndex && query.charAt(i + 1) == quote) {
-                    i++;
-                } else if (ch == quote) {
-                    quote = 0;
-                }
-            } else if (!atEnd && (ch == '\'' || ch == '"')) {
-                quote = ch;
-                // the builder's quoted alias is a SQL identifier: '\' is no escape there (see opensSqlQuotedAlias)
-                sqlIdentifier = opensSqlQuotedAlias(query, i);
-            } else if (!atEnd && ch == '(') {
-                parenDepth++;
-            } else if (!atEnd && ch == ')' && parenDepth > 0) {
-                parenDepth--;
-            } else if (!atEnd && ch == '[') {
-                bracketDepth++;
-            } else if (!atEnd && ch == ']' && bracketDepth > 0) {
-                bracketDepth--;
-            } else if (!atEnd && ch == '{') {
-                braceDepth++;
-            } else if (!atEnd && ch == '}' && braceDepth > 0) {
-                braceDepth--;
-            } else if (atEnd || (ch == ',' && parenDepth == 0 && bracketDepth == 0 && braceDepth == 0)) {
-                appendCosmosProjectionEntry(sb, query, itemStart, i, itemCount++ > 0, selectedTexts, usedSelections, namingPolicy);
-                itemStart = !atEnd && i + 1 < fromIndex && query.charAt(i + 1) == ' ' ? i + 2 : i + 1;
+            if (!selections.hasNext()) {
+                throw new IllegalStateException("Unexpected generated projection: " + query.substring(itemStart, itemEnd));
             }
+
+            appendCosmosProjectionEntry(sb, query, itemStart, itemEnd, itemStart > selectPrefix.length(), aliasIndex, selections.next(), columnNames,
+                    namingPolicy);
+
+            if (comma < 0) {
+                break;
+            }
+
+            itemStart = comma + 1 < fromIndex && query.charAt(comma + 1) == ' ' ? comma + 2 : comma + 1;
+        }
+
+        if (selections.hasNext()) {
+            throw new IllegalStateException("Missing generated projection: " + selections.next());
         }
 
         sb.append(" }").append(query, fromIndex, query.length());
@@ -6759,17 +6335,14 @@ public class CosmosContainerExecutor {
      * (inside an array literal, glued to a ternary {@code :} as in {@code flag?a:b}, which it reads as a named parameter),
      * {@link #mapCosmosNamesLeftAsWritten} did.
      *
-     * @param selectedTexts each selection, in order, as selected (stripped of surrounding whitespace) and as rewritten by
-     *        {@link #rewriteCosmosColumnNames}; an expression without an alias is keyed by the selected text of the first selection, not
-     *        yet used by an earlier expression (marked in {@code usedSelections}), that it is in either form, or else of any such selection
+     * @param selection the corresponding selection before name conversion
+     * @param columnNames the non-path column names that may have been rewritten as bracket accessors
      * @throws IllegalStateException if the expression is empty or a wildcard ({@code *}, {@code c.*}), which a VALUE object cannot
-     *         hold, has an alias that is not a single quoted identifier (an inline {@code AS label}), or has no alias but is not one of
-     *         the selections
+     *         hold, has an alias that is not a single quoted identifier, or has no alias and matches neither the
+     *         selected expression nor its column-name rewrite
      */
     private static void appendCosmosProjectionEntry(final StringBuilder sb, final String query, final int start, final int end, final boolean prependComma,
-            final List<String[]> selectedTexts, final boolean[] usedSelections, final NamingPolicy namingPolicy) {
-        final int aliasIndex = lastIndexOfTopLevelAs(query, start, end);
-
+            final int aliasIndex, final String selection, final List<String> columnNames, final NamingPolicy namingPolicy) {
         if (aliasIndex < 0) {
             int s = start;
             int e = end;
@@ -6785,26 +6358,17 @@ public class CosmosContainerExecutor {
             // Only a selection the SQL builder emitted exactly as selected is taken as raw text. A part of one selected text that holds
             // a top-level comma ("id, name" renders c.id, c.name AS "id, name") is not, and would be keyed by its rendered text.
             final String rendered = query.substring(s, e);
-            String selectedText = null;
+            final String selectedText = selection.strip();
+            final boolean matches = rendered.equals(selectedText)
+                    || columnNames != null && rendered.equals(rewriteCosmosColumnNames(selectedText, columnNames, null, false, false));
 
-            // An unused selection first: UPPER(first-name) and UPPER(c["first-name"]) render alike, and each keeps its own key.
-            for (int pass = 0; pass < 2 && selectedText == null && s < e; pass++) {
-                for (int k = 0; k < selectedTexts.size(); k++) {
-                    if ((pass == 1 || !usedSelections[k]) && (rendered.equals(selectedTexts.get(k)[0]) || rendered.equals(selectedTexts.get(k)[1]))) {
-                        usedSelections[k] = true;
-                        selectedText = selectedTexts.get(k)[0];
-                        break;
-                    }
-                }
-            }
-
-            if (selectedText == null || query.charAt(e - 1) == '*' && (e - s == 1 || query.charAt(e - 2) == '.')) {
+            if (s == e || !matches || query.charAt(e - 1) == '*' && (e - s == 1 || query.charAt(e - 2) == '.')) {
                 throw new IllegalStateException("Unexpected generated projection: " + query.substring(start, end));
             }
 
             sb.append(prependComma ? ", \"" : "\"");
             appendCosmosJsonStringContent(sb, selectedText, 0, selectedText.length(), false);
-            sb.append("\": ").append(qualifyCosmosIdentifiers(query.substring(s, e), 0, namingPolicy));
+            sb.append("\": ").append(qualifyCosmosIdentifiers(rendered, 0, namingPolicy));
             return;
         }
 
@@ -6837,7 +6401,7 @@ public class CosmosContainerExecutor {
             } else if (ch == '\\' || ch == '"') {
                 sb.append('\\').append(ch);
             } else if (ch < 0x20) {
-                sb.append(String.format(Locale.ROOT, "\\u%04x", (int) ch));
+                sb.append("\\u00").append(Character.forDigit(ch >> 4, 16)).append(Character.forDigit(ch & 0xf, 16));
             } else {
                 sb.append(ch);
             }
@@ -6845,46 +6409,7 @@ public class CosmosContainerExecutor {
     }
 
     private static int lastIndexOfTopLevelAs(final String sql, final int start, final int end) {
-        int lastAs = -1;
-        int parenDepth = 0;
-        int bracketDepth = 0;
-        int braceDepth = 0;
-        char quote = 0;
-        boolean sqlIdentifier = false;
-
-        for (int i = start; i <= end - 4; i++) {
-            final char ch = sql.charAt(i);
-
-            if (quote != 0) {
-                if (ch == '\\' && !sqlIdentifier && i + 1 < end) {
-                    i++;
-                } else if (ch == quote && i + 1 < end && sql.charAt(i + 1) == quote) {
-                    i++;
-                } else if (ch == quote) {
-                    quote = 0;
-                }
-            } else if (ch == '\'' || ch == '"') {
-                quote = ch;
-                // the builder's quoted alias is a SQL identifier: '\' is no escape there (see opensSqlQuotedAlias)
-                sqlIdentifier = opensSqlQuotedAlias(sql, i);
-            } else if (ch == '(') {
-                parenDepth++;
-            } else if (ch == ')' && parenDepth > 0) {
-                parenDepth--;
-            } else if (ch == '[') {
-                bracketDepth++;
-            } else if (ch == ']' && bracketDepth > 0) {
-                bracketDepth--;
-            } else if (ch == '{') {
-                braceDepth++;
-            } else if (ch == '}' && braceDepth > 0) {
-                braceDepth--;
-            } else if (parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 && sql.startsWith(" AS ", i)) {
-                lastAs = i;
-            }
-        }
-
-        return lastAs;
+        return findTopLevelToken(sql, start, end, " AS ", true);
     }
 
     /**
@@ -6922,25 +6447,20 @@ public class CosmosContainerExecutor {
      * <li>a property whose {@code @Column} name is a number the builder writes without the alias ({@code 1.5}, {@code .5},
      * {@code +7}) is the bracket accessor ({@code c["1.5"]}), and the column name itself is no key, so the same text written by the
      * user is the number;</li>
-     * <li>a path through a property that is no sub-entity, which the builder writes by the naming policy alone, is written with the
-     * {@code @Column} name of each property on it ({@code meta.k} with {@code @Column("m") Map meta} is {@code c.m.k};
+     * <li>a path the builder would write by the naming policy alone can still use the
+     * {@code @Column} name of each property on it ({@code meta.k} with {@code @Column(name = "m") Map meta} is {@code c.m.k};
      * {@link #columnPath}).</li>
      * </ul>
      * Only {@link #prepareQuery} creates it, and only for an entity that needs such a mapping.
      */
     private static final class CosmosSqlBuilder extends SqlBuilder {
 
-        /**
-         * The value of every key of the SQL builder's own mapping that is a path through a collection of beans. It is recognized by
-         * identity only, when the SQL builder looks such a key up ({@link CosmosPathMap#get}); its text is never rendered.
-         */
-        private static final ColumnInfo ARRAY_PATH = new ColumnInfo("<path through an array of beans>", false);
-
-        /** {@link #appendCosmosMemberPath}: every segment was appended. */
-        private static final int PATH_COMPLETE = -1;
-
-        /** {@link #appendCosmosMemberPath}: a segment is no property of the bean class it is read from. */
-        private static final int PATH_UNRESOLVED = -2;
+        // An array starts a new scope for the subquery example. Keep its bound element type so
+        // a nested path can continue without rescanning the prefix or losing the owner's arguments.
+        private record PathEnd(int arrayIndex, Type<?> element) {
+            private static final PathEnd COMPLETE = new PathEnd(-1, null);
+            private static final PathEnd UNRESOLVED = new PathEnd(-2, null);
+        }
 
         /**
          * The mapping of an entity class under a naming policy: {@link #cosmosPropColumnInfoMap} ({@code null} if the SQL builder's own
@@ -6964,19 +6484,12 @@ public class CosmosContainerExecutor {
          * on a property {@code List<Address> homes} or {@code Address[] homes}) throws the rejection ({@link #arrayPathRejection}). For
          * the latter ({@code resolvesColumnPaths}), the lookup of a key that has no entry and is a plain dotted name not starting with
          * the item alias ({@link #isPlainSqlDottedName}; never a whole selected expression, which the builder also looks up as one key)
-         * returns its document path where that differs from what the builder renders for a name without an entry
-         * ({@link #columnPath}: {@code meta.k} with
-         * {@code @Column("m") Map meta} is {@code c.m.k}), by the same walk, bounded by the length of the name and not memoized.
+         * resolves a known document path when its stored name differs from the default rendering
+         * ({@link #columnPath}). Unknown members keep the normal SQL builder rendering.
          *
-         * <p>Such a path is a key mapped to {@link #ARRAY_PATH} (the paths the SQL builder's own mapping enumerates through a
-         * collection of beans), or it is no key at all and is recognized by walking it over the bean classes
-         * ({@link #isBeanArrayPath}): a path through an array of beans, which is an ordinary property to the builder, and a path
-         * through a collection the builder does not enumerate (below an array, in a cycle of classes such as
-         * {@code Node { List<Node> more; Node[] children; }}, or deeper than the builder expands sub-entities). WHY a walk and no
-         * keys: enumerating those paths left every self-referential array unrejected (a class was entered once per path) and grew
-         * the cached map combinatorially for densely connected classes (hundreds of thousands of entries). The walk is bounded by
-         * the length of the looked-up name, needs no cycle guard, and runs only for a dotted name that has no entry; every other
-         * lookup is the one hash lookup it was. Nothing is memoized: looked-up names come from user text.</p>
+         * <p>Check array paths only when a dotted name has no direct entry. The walk follows the supplied name
+         * through the current bean and element types. It handles recursive classes and inherited element types
+         * without enumerating every possible path or caching names taken from query text.</p>
          *
          * <p>WHY a throwing lookup: the SQL builder resolves every name of the queried entity (the property of a value condition, a
          * name spelled in a raw expression, an alias-qualified name {@code c.homes.city}) by one {@code get} on this map, or on the
@@ -7010,15 +6523,17 @@ public class CosmosContainerExecutor {
             public ColumnInfo get(final Object key) {
                 final ColumnInfo columnInfo = super.get(key);
 
-                if (columnInfo == null ? isUnmappedArrayPath(key) : columnInfo == ARRAY_PATH) { // NOSONAR identity: the sentinel instance
-                    throw arrayPathRejection(targetClass, (String) key, namingPolicy, null);
+                if (columnInfo != null || !(key instanceof final String name) || name.indexOf('.') <= 0) {
+                    return columnInfo;
+                }
+                final PathKind kind = rejectsArrayPaths ? classifyPath(targetClass, name) : PathKind.DOCUMENT;
+                if (kind == PathKind.ARRAY) {
+                    throw arrayPathRejection(targetClass, name, namingPolicy, null);
                 }
 
-                if (columnInfo == null && resolvesColumnPaths && key instanceof String && isPlainSqlDottedName((String) key)) {
-                    return columnPath(targetClass, (String) key, namingPolicy);
-                }
-
-                return columnInfo;
+                // An unknown name keeps the builder's rendering. Do not walk the bean again, format the
+                // whole expression or allocate a second copy just to discover that nothing changed.
+                return kind == PathKind.DOCUMENT && resolvesColumnPaths && isPlainSqlDottedName(name) ? columnPath(targetClass, name, namingPolicy) : null;
             }
 
             /**
@@ -7060,13 +6575,7 @@ public class CosmosContainerExecutor {
 
             /** Whether a lookup of {@code propPath} throws the rejection. */
             boolean isArrayPath(final String propPath) {
-                final ColumnInfo columnInfo = super.get(propPath);
-
-                return columnInfo == null ? isUnmappedArrayPath(propPath) : columnInfo == ARRAY_PATH; // NOSONAR identity
-            }
-
-            private boolean isUnmappedArrayPath(final Object key) {
-                return rejectsArrayPaths && key instanceof String && ((String) key).indexOf('.') > 0 && isBeanArrayPath(targetClass, (String) key);
+                return !containsKey(propPath) && classifyPath(targetClass, propPath) == PathKind.ARRAY;
             }
 
             @Override
@@ -7222,16 +6731,7 @@ public class CosmosContainerExecutor {
          */
         static SqlBuilder select(final Dsl dsl, final Collection<String> selectPropNames, final Class<?> mappedClass,
                 final ImmutableMap<String, ColumnInfo> mappedPropColumnInfoMap) throws IllegalArgumentException {
-            final List<String> propOrColumnNames = N.isEmpty(selectPropNames) ? Arrays.asList("*") : new ArrayList<>(selectPropNames);
-
-            // Checked before the constructor takes the builder's pooled buffer, as the Dsl factory does.
-            for (int i = 0, size = propOrColumnNames.size(); i < size; i++) {
-                if (Strings.isBlank(propOrColumnNames.get(i))) {
-                    throw new IllegalArgumentException("propOrColumnNames[" + i + "] must not be null, empty, or blank");
-                }
-            }
-
-            return new CosmosSqlBuilder(dsl, propOrColumnNames, mappedClass, mappedPropColumnInfoMap);
+            return new CosmosSqlBuilder(dsl, checkedSelection(selectPropNames), mappedClass, mappedPropColumnInfoMap);
         }
 
         @Override
@@ -7262,130 +6762,100 @@ public class CosmosContainerExecutor {
          * for a name that is not a plain identifier or is a reserved word.</p>
          *
          * <p>A nested {@code @Column} name that is itself a property path continues the path it is nested in, as written: on a
-         * property of a sub-entity {@code home}, {@code @Column("geo.city")} is {@code c.home.geo.city}. At the top level such a
-         * name may start with the item alias, which the query keeps as the alias ({@code @Column("c.geo.city")} is
-         * {@code c.geo.city}, {@code @Column("c[\"first.name\"]")} is {@code c["first.name"]}), and the class of a nested property
+         * property of a sub-entity {@code home}, {@code @Column(name = "geo.city")} is {@code c.home.geo.city}. At the top level such a
+         * name may start with the item alias, which the query keeps as the alias ({@code @Column(name = "c.geo.city")} is
+         * {@code c.geo.city}, {@code @Column(name = "c[\"first.name\"]")} is {@code c["first.name"]}), and the class of a nested property
          * may be queried on its own too. So a leading {@code c.} or {@code c[} of a nested column name is the alias as well, not a
          * member named {@code c}: it is dropped, and the rest continues the nested path ({@code c.home.geo.city},
          * {@code c.home["first.name"]}). WHY: the name was appended whole ({@code c.home.c["first.name"]}), a member no document
          * has. A column named just {@code c} is the member {@code c} ({@code c.home.c}), as it is at the top level ({@code c.c}).</p>
          *
-         * <p>A key that is a path through a collection of beans is mapped to {@link #ARRAY_PATH}. The builder's own mapping has such
-         * keys only for a {@code Collection} of beans ({@code List}, {@code Set}, ...), the only container it expands as a
-         * sub-entity, and only as far as it expands sub-entities. Every other path through a collection or an array of beans
-         * ({@code Address[] homes} without {@code @Column} is an ordinary property to the builder) is no key; the map recognizes it
-         * when it is looked up ({@link CosmosPathMap}, {@link #isBeanArrayPath}). Any other container
-         * ({@code Optional<Address>}, {@code Map<String, Address>}) and a bean, collection or array marked {@code @Column} is an
-         * ordinary property whose document value is an object, or not known to be an array: a path written through one is not
-         * rejected; it is written with the {@code @Column} name of each property on it as far as it runs through beans, and the
-         * rest under the naming policy ({@link #columnPath}).</p>
+         * <p>The builder only enumerates some paths through collections and can infer the wrong element
+         * from a subclass's parameters. Remove these entries so {@link CosmosPathMap} checks all such paths
+         * using the declared element type. An explicit {@code @Column} or a map ends the array check.
+         * The rest of its path follows the naming policy, as described in {@link #columnPath}.</p>
          */
         static Mapping cosmosPropColumnInfoMap(final Class<?> targetClass, final NamingPolicy namingPolicy) {
             if (targetClass == null || Map.class.isAssignableFrom(targetClass) || !Beans.isBeanClass(targetClass)) {
                 return NO_MAPPING;
             }
 
-            final BeanInfo beanInfo = ParserUtil.getBeanInfo(targetClass);
-            // A path through a collection or an array of beans starts with a bean, collection-of-beans (both sub-entities) or
-            // array-of-beans property of the class itself, whatever the classes below refer to (themselves included), so the
-            // class's own properties tell whether there can be one: nothing below is searched. The same holds for a path that is
-            // written otherwise than the builder writes it (isColumnPathRoot).
+            final BeanInfo beanInfo = pathRoot(targetClass);
+            // Inspect only the root. Nested paths are resolved on demand, even when two classes refer to one another.
             boolean arrayPathsPossible = N.notEmpty(beanInfo.subEntityPropNameList);
             boolean columnPathsPossible = false;
-            boolean special = arrayPathsPossible;
+            boolean numericColumn = false;
 
-            for (int i = 0, size = beanInfo.propInfoList.size(); i < size; i++) {
-                final PropInfo propInfo = beanInfo.propInfoList.get(i);
-
-                arrayPathsPossible = arrayPathsPossible || isBeanArray(propInfo);
-                columnPathsPossible = columnPathsPossible || isColumnPathRoot(targetClass, propInfo, namingPolicy);
-                special = special || arrayPathsPossible || columnPathsPossible
-                        || propInfo.columnName.isPresent() && isBareWrittenCosmosNumber(propInfo.columnName.get());
+            for (final PropInfo property : beanInfo.propInfoList) {
+                arrayPathsPossible = arrayPathsPossible || isBeanArray(property);
+                columnPathsPossible = columnPathsPossible || isColumnPathRoot(targetClass, property, namingPolicy);
+                if (arrayPathsPossible && columnPathsPossible) {
+                    break;
+                }
+                numericColumn = numericColumn || property.columnName.isPresent() && isBareWrittenCosmosNumber(property.columnName.get());
             }
 
-            if (!special) {
+            if (!arrayPathsPossible && !columnPathsPossible && !numericColumn) {
                 return NO_MAPPING;
             }
 
             final ImmutableMap<String, String> propColumnNames = QueryUtil.propToColumnNameMap(targetClass, namingPolicy);
-            // WHY always for such a class: a class whose sub-entity paths the builder leaves out as cyclic (Node { Node[] children;
-            // Node parent; }) had no entry to replace and so got no mapping, and its paths through arrays were sent as written.
-            Map<String, ColumnInfo> result = arrayPathsPossible ? new HashMap<>(QueryUtil.propToColumnInfoMap(targetClass, namingPolicy)) : null;
+            final ImmutableMap<String, ColumnInfo> columns = QueryUtil.propToColumnInfoMap(targetClass, namingPolicy);
+            // Build the cached map in place. Copying it again would allocate a second entry for every mapped field.
+            final CosmosPathMap pathMap = arrayPathsPossible || columnPathsPossible
+                    ? new CosmosPathMap(columns, targetClass, namingPolicy, arrayPathsPossible, columnPathsPossible)
+                    : null;
+            final Map<String, ColumnInfo> result = pathMap == null ? new HashMap<>(columns) : pathMap;
 
             for (final Map.Entry<String, String> entry : propColumnNames.entrySet()) {
                 final String propName = entry.getKey();
                 final String columnName = entry.getValue();
-                final ColumnInfo cosmosColumn;
 
                 if (propName.indexOf('.') > 0) {
-                    // only a path through a sub-entity property is a key holding a '.': a property name never does
                     final StringBuilder sb = new StringBuilder(propName.length() + 8).append(COSMOS_ALIAS);
-                    final int pathEnd = appendCosmosMemberPath(sb, targetClass, propName, namingPolicy, true);
+                    final PathEnd end = appendCosmosMemberPath(sb, beanInfo, propName, namingPolicy, false);
 
-                    // PATH_UNRESOLVED: a segment is no property, so the builder's own mapping is kept
-                    cosmosColumn = pathEnd == PATH_COMPLETE ? new ColumnInfo(sb.toString(), false) : pathEnd == PATH_UNRESOLVED ? null : ARRAY_PATH;
+                    if (end == PathEnd.COMPLETE) {
+                        result.put(propName, new ColumnInfo(sb.toString(), false));
+                    } else if (end.element() != null) {
+                        // Tagged<T> extends ArrayList<Address> may have no elements of type T. Drop paths inferred from T
+                        // so filters and projections agree on the members that actually exist on Address.
+                        result.remove(propName);
+                    }
                 } else if (isBareWrittenCosmosNumber(columnName)) {
                     final StringBuilder sb = new StringBuilder(columnName.length() + 5).append(COSMOS_ALIAS).append("[\"");
                     appendCosmosJsonStringContent(sb, columnName, 0, columnName.length(), false);
-                    cosmosColumn = new ColumnInfo(sb.append("\"]").toString(), false);
-                } else {
-                    cosmosColumn = null;
-                }
+                    result.put(propName, new ColumnInfo(sb.append("\"]").toString(), false));
 
-                if (cosmosColumn != null) {
-                    if (result == null) {
-                        result = new HashMap<>(QueryUtil.propToColumnInfoMap(targetClass, namingPolicy));
-                    }
-
-                    // never alias-qualified by the builder (isUnqualified false): the name already is the whole reference
-                    result.put(propName, cosmosColumn);
-
-                    if (cosmosColumn != ARRAY_PATH && propName.indexOf('.') < 0 && !propColumnNames.containsKey(columnName)) { // NOSONAR identity
-                        // WHY: the builder's mapping also has the column name as a key, so a 1.5 the user wrote in a raw expression
-                        // was "mapped" like the property and could not be told from it. Without the key it stays the number.
+                    if (!propColumnNames.containsKey(columnName)) {
+                        // Leave a number such as 1.5 in a raw expression unchanged.
                         result.remove(columnName);
                     }
                 }
             }
 
-            if (result == null && columnPathsPossible) {
-                result = new HashMap<>(QueryUtil.propToColumnInfoMap(targetClass, namingPolicy));
-            }
-
-            if (result == null) {
-                return NO_MAPPING;
-            }
-
-            if (!arrayPathsPossible && !columnPathsPossible) {
-                return new Mapping(ImmutableMap.wrap(result), null);
-            }
-
-            final CosmosPathMap pathMap = new CosmosPathMap(result, targetClass, namingPolicy, arrayPathsPossible, columnPathsPossible);
-
-            return new Mapping(ImmutableMap.wrap(pathMap), arrayPathsPossible ? pathMap : null);
+            return new Mapping(ImmutableMap.wrap(result), arrayPathsPossible ? pathMap : null);
         }
 
-        /**
-         * Whether a path that starts with {@code propInfo}, a property of {@code beanClass}, may be written otherwise than the SQL
-         * builder writes a dotted name it has no key for, which is the whole name under the naming policy: the property is mapped,
-         * is no sub-entity (whose paths the builder's mapping holds), and has a {@code @Column} name other than its name under the
-         * naming policy ({@code @Column("m") Map<String, Object> meta}) or is a bean marked {@code @Column}, whose own properties may
-         * have one ({@link #columnPath}).
-         */
+        // The builder may omit recursive paths and paths through a generic bean. These still need
+        // each segment's @Column name, just like a bean stored as a single column.
         private static boolean isColumnPathRoot(final Class<?> beanClass, final PropInfo propInfo, final NamingPolicy namingPolicy) {
-            if (propInfo.isSubEntity || !isMappedProperty(beanClass, propInfo)) {
-                return false;
-            }
-
-            return propInfo.columnName.isPresent() && !propInfo.columnName.get().equals(normalizeColumnName(propInfo.name, namingPolicy))
-                    || plainBeanClass(propInfo) != null;
+            return isMappedProperty(beanClass, propInfo) && (isPathBean(propInfo.type)
+                    || propInfo.columnName.isPresent() && !propInfo.columnName.get().equals(normalizeColumnName(propInfo.name, namingPolicy)));
         }
 
-        /** The class of {@code propInfo} if it is a bean class, not a {@code Map}, a collection or an array; else {@code null}. */
-        private static Class<?> plainBeanClass(final PropInfo propInfo) {
-            final Class<?> clazz = propInfo.clazz;
+        private static boolean isPathBean(final Type<?> type) {
+            final Class<?> cls = type.javaType();
+            return !cls.isArray() && !type.isCollection() && !Map.class.isAssignableFrom(cls) && Beans.isBeanClass(cls);
+        }
 
-            return !clazz.isArray() && !propInfo.type.isCollection() && !Map.class.isAssignableFrom(clazz) && Beans.isBeanClass(clazz) ? clazz : null;
+        private static BeanInfo pathRoot(final Class<?> root) {
+            return ParserUtil.getBeanInfo(ContainerTypes.boundedBeanType(N.typeOf(root)));
+        }
+
+        private static BeanInfo pathBean(final Type<?> type) {
+            // Getting metadata by raw class loses the T in, for example, Group<Address>.entries of type List<T>.
+            return isPathBean(type) ? ParserUtil.getBeanInfo(ContainerTypes.boundedBeanType(type)) : null;
         }
 
         /**
@@ -7395,27 +6865,24 @@ public class CosmosContainerExecutor {
          * from there each segment that spells exactly a mapped property of the bean the path has reached (through beans only, not
          * through a collection, an array or a map) is written as {@link #appendCosmosMemberPath} writes it, by its {@code @Column}
          * name or else its name under the naming policy, and the rest as the builder renders it: {@code meta.k} with
-         * {@code @Column("m") Map<String, Object> meta} is {@code c.m.k}, {@code named.city} with {@code @Column("addr") Address named}
-         * is {@code c.addr.city}, and {@code @Column("first-name") Map<String, Object> meta} makes {@code meta.k} {@code c["first-name"].k}.
+         * {@code @Column(name = "m") Map<String, Object> meta} is {@code c.m.k}, {@code named.city} with {@code @Column(name = "addr") Address named}
+         * is {@code c.addr.city}, and {@code @Column(name = "first-name") Map<String, Object> meta} makes {@code meta.k} {@code c["first-name"].k}.
          */
         static ColumnInfo columnPath(final Class<?> rootClass, final String propPath, final NamingPolicy namingPolicy) {
-            // WHY: the builder has a key for a property and for each sub-entity path, but a dotted name through any other property
-            // is no key, and it writes such a name by the naming policy alone. With a @Column name that differs, the path read a
-            // member no document has (c.meta.k), while the property on its own is queried by its column (c.m); a path through a
-            // sub-entity, by contrast, is written with each segment's @Column name. Every name the builder resolves, in a value
-            // condition, a raw expression and a selection, is looked up in this map, so the path is written right in all of them.
+            // Resolve the known prefix before applying the naming policy to the rest. Otherwise meta.k
+            // and meta would address different fields when meta is stored under the name "m".
             final String rendered = normalizeColumnName(propPath, namingPolicy);
             final StringBuilder sb = new StringBuilder(propPath.length() + 8).append(COSMOS_ALIAS);
-            Class<?> beanClass = rootClass;
+            BeanInfo owner = pathRoot(rootClass);
             int start = 0;
 
             while (true) {
                 final int dotIndex = propPath.indexOf('.', start);
                 final String segment = propPath.substring(start, dotIndex < 0 ? propPath.length() : dotIndex);
-                final PropInfo propInfo = beanClass == null ? null : ParserUtil.getBeanInfo(beanClass).getPropInfo(segment);
+                final PropInfo propInfo = owner == null ? null : owner.getPropInfo(segment);
 
                 if (propInfo == null || !propInfo.name.equals(segment)
-                        || !(start == 0 ? isColumnPathRoot(beanClass, propInfo, namingPolicy) : isMappedProperty(beanClass, propInfo))) {
+                        || !(start == 0 ? isColumnPathRoot(owner.clazz, propInfo, namingPolicy) : isMappedProperty(owner.clazz, propInfo))) {
                     if (start == 0) {
                         return null;
                     }
@@ -7430,7 +6897,7 @@ public class CosmosContainerExecutor {
                     break;
                 }
 
-                beanClass = plainBeanClass(propInfo);
+                owner = pathBean(propInfo.type);
                 start = dotIndex + 1;
             }
 
@@ -7458,14 +6925,17 @@ public class CosmosContainerExecutor {
             return normalizeColumnName(propPath.substring(start), namingPolicy);
         }
 
-        /**
-         * Whether {@code propInfo} is an array of beans without {@code @Column}: the array counterpart of a collection of beans, which
-         * is a sub-entity property unless it is marked {@code @Column}.
-         */
-        private static boolean isBeanArray(final PropInfo propInfo) {
-            final Class<?> componentType = propInfo.clazz.getComponentType();
+        // A collection subclass can fix or rearrange the type of its elements. The builder sees
+        // Addresses extends ArrayList<Address> as Addresses<Object> and leaves its dotted paths unmapped.
+        private static Type<?> arrayElement(final PropInfo property) {
+            // Cosmos stores an Iterable as an array even though the Java type is not a Collection.
+            final Type<?> type = Iterable.class.equals(property.type.javaType()) ? ContainerTypes.iterableAsList(property.type) : property.type;
+            return type.isCollection() || type.isObjectArray() ? ContainerTypes.element(type) : null;
+        }
 
-            return componentType != null && !propInfo.isMarkedAsColumn && !Map.class.isAssignableFrom(componentType) && Beans.isBeanClass(componentType);
+        private static boolean isBeanArray(final PropInfo property) {
+            final Type<?> element = property.isMarkedAsColumn ? null : arrayElement(property);
+            return element != null && isPathBean(element);
         }
 
         /** Whether the SQL builder maps {@code propInfo}, a property of {@code beanClass}, at all (it is not {@code @NonColumn}, {@code @Transient}, ...). */
@@ -7476,78 +6946,48 @@ public class CosmosContainerExecutor {
                     : !QueryUtil.isNonColumn(N.toSet(table.columnFields()), N.toSet(table.nonColumnFields()), propInfo);
         }
 
+        private enum PathKind {
+            DOCUMENT, ARRAY, UNKNOWN
+        }
+
         /**
-         * Whether {@code propPath} is a property path of {@code rootClass} that runs through a collection or an array of beans, the
-         * path the SQL builder would map (or, through an array, send as written) and no document has:
-         * <ul>
-         * <li>every segment names, in any spelling {@code BeanInfo.getPropInfo} resolves (another letter case, underscores, a
-         * {@code @JsonXmlField} alias), a property that the builder maps (not {@code @NonColumn}, {@code @Transient} or left out by
-         * {@code @Table}) of the bean class the path has reached;</li>
-         * <li>every segment before the last is a bean, a {@code Collection} of beans or an array of beans without {@code @Column}
-         * (the path goes on with its bean or element class), and at least one of them is a collection or an array;</li>
-         * <li>the last segment is any such property, whatever its type: a column, a bean ({@code homes.country}) or another
-         * collection or array ({@code homes.phones}).</li>
-         * </ul>
-         * Anything else is no such path and is sent as written, as before: an unknown member ({@code homes.other}), a path
-         * through another container ({@code Optional}, {@code Map}), and one through
-         * {@code @Column} or {@code @NonColumn} containers. The walk is as long as the path, so a cycle
-         * of classes ({@code children.children.id}) needs no guard.
+         * Classifies a dotted name that has no direct mapping. An array path must resolve every member
+         * of the intervening beans. An explicit column on an array element's bean property
+         * changes its stored name without making the preceding array traversable.
          */
-        static boolean isBeanArrayPath(final Class<?> rootClass, final String propPath) {
-            // WHY: an array of beans is no sub-entity to the SQL builder, so its mapping has no key for a path through one, and
-            // Filters.eq("homes.city", x) on Address[] homes was sent as c.homes.city: undefined for an array, it silently matched
-            // nothing, which is what the same path through a List<Address> is rejected for.
-            final int len = propPath.length();
-            Class<?> beanClass = rootClass;
+        private static PathKind classifyPath(final Class<?> rootClass, final String propPath) {
+            BeanInfo owner = pathRoot(rootClass);
             boolean throughArray = false;
             int start = 0;
 
-            while (beanClass != null && !Map.class.isAssignableFrom(beanClass) && Beans.isBeanClass(beanClass)) {
-                final int dotIndex = propPath.indexOf('.', start);
-                final int end = dotIndex < 0 ? len : dotIndex;
-
+            while (owner != null) {
+                final int dot = propPath.indexOf('.', start);
+                final int end = dot < 0 ? propPath.length() : dot;
                 if (end == start) {
-                    return false;
+                    return PathKind.UNKNOWN;
                 }
 
-                final String propName = propPath.substring(start, end);
-                final PropInfo propInfo = ParserUtil.getBeanInfo(beanClass).getPropInfo(propName);
-
-                // WHY any spelling BeanInfo.getPropInfo resolves (another letter case, underscores, a @JsonXmlField alias), not only
-                // the exact name: only the exact name is a key of the builder's mapping, so children.Id or HOMES.city was no key,
-                // was not walked as a path either, and was sent under the naming policy (c.children.id), reaching the array
-                // unrejected while children.id was rejected. The same path must not pass or fail by its capitalisation; the
-                // whole-property rejection resolves names this way too.
-                if (propInfo == null || !isMappedProperty(beanClass, propInfo)) {
-                    return false;
+                // Resolve aliases and alternate spellings just as the query builder does.
+                final PropInfo property = DottedPaths.property(owner, propPath.substring(start, end));
+                if (property == null || !isMappedProperty(owner.clazz, property)) {
+                    return PathKind.UNKNOWN;
                 }
 
-                if (dotIndex < 0) {
-                    // WHY whatever the last property is: a path that ended at a bean or at another collection or array
-                    // (homes.country, homes.phones) was taken for no such path and sent as written, so
-                    // Filters.isNull("homes.country") on Home[] homes rendered IS_NULL(c.homes.country). That is as undefined as
-                    // c.homes.city: the member is never evaluated on an element, and the condition silently matched nothing.
-                    return throughArray;
+                if (dot < 0) {
+                    // Even a path ending at another collection, such as homes.phones, is undefined on an array.
+                    return throughArray ? PathKind.ARRAY : PathKind.DOCUMENT;
+                }
+                if (property.isMarkedAsColumn && !throughArray) {
+                    return PathKind.DOCUMENT;
                 }
 
-                if (propInfo.isSubEntity) {
-                    if (propInfo.type.isCollection()) {
-                        throughArray = true;
-                        beanClass = propInfo.type.elementType().javaType();
-                    } else {
-                        beanClass = propInfo.clazz;
-                    }
-                } else if (isBeanArray(propInfo)) {
-                    throughArray = true;
-                    beanClass = propInfo.clazz.getComponentType();
-                } else {
-                    return false;
-                }
-
-                start = dotIndex + 1;
+                final Type<?> element = arrayElement(property);
+                throughArray |= element != null;
+                owner = pathBean(element == null ? property.type : element);
+                start = dot + 1;
             }
 
-            return false;
+            return PathKind.UNKNOWN;
         }
 
         /**
@@ -7559,62 +6999,37 @@ public class CosmosContainerExecutor {
         }
 
         /**
-         * Appends to {@code sb} the members of {@code propPath}, a property path of {@code rootClass}, as the document has them (see
-         * {@link #cosmosPropColumnInfoMap}). {@code sb} holds the reference of what {@code rootClass} is stored as: the item alias
-         * {@code c}, or the iterator of a sub-query over an array.
-         *
-         * @param stopAtArray whether to stop at a property before the last that is a collection or an array, whose elements a path
-         *        cannot address; otherwise the path continues with the element class
-         * @return {@link #PATH_COMPLETE}; or {@link #PATH_UNRESOLVED} (what was appended is to be discarded); or, with
-         *         {@code stopAtArray}, the index in {@code propPath} of the {@code .} after the first such property, which is the last
-         *         one appended
+         * Writes the stored names up to and including the first array that would need an iterator.
+         * A path ending at the array itself is complete. Selection hints use bracket accessors even
+         * for plain names, because the SQL builder would otherwise expand them as sub-entities.
          */
-        private static int appendCosmosMemberPath(final StringBuilder sb, final Class<?> rootClass, final String propPath, final NamingPolicy namingPolicy,
-                final boolean stopAtArray) {
-            return appendCosmosMemberPath(sb, rootClass, propPath, namingPolicy, stopAtArray, false);
-        }
-
-        /**
-         * {@link #appendCosmosMemberPath(StringBuilder, Class, String, NamingPolicy, boolean)}; with {@code bracketAccessors}, a member
-         * whose name is a plain identifier is appended with the bracket accessor too ({@code c["main"]["phones"]} for
-         * {@code c.main.phones}): the form the SQL builder sends as written wherever it is used.
-         */
-        private static int appendCosmosMemberPath(final StringBuilder sb, final Class<?> rootClass, final String propPath, final NamingPolicy namingPolicy,
-                final boolean stopAtArray, final boolean bracketAccessors) {
-            Class<?> beanClass = rootClass;
+        private static PathEnd appendCosmosMemberPath(final StringBuilder sb, final BeanInfo root, final String propPath, final NamingPolicy namingPolicy,
+                final boolean bracketAccessors) {
+            BeanInfo owner = root;
             int start = 0;
 
-            while (start <= propPath.length()) {
-                if (beanClass == null || Map.class.isAssignableFrom(beanClass) || !Beans.isBeanClass(beanClass)) {
-                    return PATH_UNRESOLVED;
+            while (owner != null) {
+                final int dot = propPath.indexOf('.', start);
+                final PropInfo property = DottedPaths.property(owner, propPath.substring(start, dot < 0 ? propPath.length() : dot));
+                if (property == null) {
+                    return PathEnd.UNRESOLVED;
                 }
 
-                final int dotIndex = propPath.indexOf('.', start);
-                final boolean last = dotIndex < 0;
-                final PropInfo propInfo = ParserUtil.getBeanInfo(beanClass).getPropInfo(propPath.substring(start, last ? propPath.length() : dotIndex));
-
-                if (propInfo == null) {
-                    return PATH_UNRESOLVED;
+                appendCosmosMemberName(sb, property, namingPolicy, bracketAccessors);
+                if (dot < 0) {
+                    return PathEnd.COMPLETE;
                 }
 
-                appendCosmosMemberName(sb, propInfo, namingPolicy, bracketAccessors);
-
-                final boolean collection = propInfo.type.isCollection();
-
-                if (!last && (collection || propInfo.clazz.isArray())) {
-                    if (stopAtArray) {
-                        return dotIndex;
-                    }
-
-                    beanClass = collection ? propInfo.type.elementType().javaType() : propInfo.clazz.getComponentType();
-                } else {
-                    beanClass = propInfo.clazz;
+                final Type<?> element = arrayElement(property);
+                if (element != null) {
+                    return new PathEnd(dot, element);
                 }
 
-                start = last ? propPath.length() + 1 : dotIndex + 1;
+                owner = pathBean(property.type);
+                start = dot + 1;
             }
 
-            return PATH_COMPLETE;
+            return PathEnd.UNRESOLVED;
         }
 
         /**
@@ -7658,15 +7073,16 @@ public class CosmosContainerExecutor {
             // path to rewrite it to: fail before the query is sent, like a condition on the whole property, and name what does test
             // the elements.
             final StringBuilder arrayPath = new StringBuilder(propPath.length() + 8).append(COSMOS_ALIAS);
-            final int arrayEnd = appendCosmosMemberPath(arrayPath, targetClass, propPath, namingPolicy, true);
+            final BeanInfo root = pathRoot(targetClass);
+            final PathEnd end = appendCosmosMemberPath(arrayPath, root, propPath, namingPolicy, false);
 
-            if (arrayEnd < 0) {
+            if (end.arrayIndex() < 0) {
                 // not reached: only a path that runs through a collection or an array is rejected
                 return new IllegalArgumentException("Cannot use '" + propPath + "': a path through a collection or array of beans of "
                         + targetClass.getSimpleName() + " has no value in Cosmos DB");
             }
 
-            final String arrayProp = propPath.substring(0, arrayEnd);
+            final String arrayProp = propPath.substring(0, end.arrayIndex());
             final String reason = "property '" + arrayProp + "' of " + targetClass.getSimpleName()
                     + " is a collection or array of beans, and a path through an array has no value in Cosmos DB, so the ";
 
@@ -7678,7 +7094,7 @@ public class CosmosContainerExecutor {
                 // bracket accessor is sent as written and selects the array for a collection and an array alike, at any depth and
                 // under every naming policy.
                 final StringBuilder arrayAccessor = new StringBuilder(arrayProp.length() + 16).append(COSMOS_ALIAS);
-                appendCosmosMemberPath(arrayAccessor, targetClass, arrayProp, namingPolicy, false, true);
+                appendCosmosMemberPath(arrayAccessor, root, arrayProp, namingPolicy, true);
 
                 return new IllegalArgumentException("Cannot select '" + selection + "': " + reason
                         + "projection would silently yield no value. Select the array itself with the bracket accessor, " + arrayAccessor
@@ -7693,22 +7109,21 @@ public class CosmosContainerExecutor {
             // example tested t.phones.area_code, a path through an array again, which matches nothing just as the rejected
             // condition would. Each further array is iterated by a nested EXISTS sub-query of its own.
             final StringBuilder example = new StringBuilder(96).append("SELECT VALUE 1 FROM t IN ").append(arrayPath).append(" WHERE ");
-            Class<?> elementClass = arrayElementClass(targetClass, arrayProp);
-            String rest = propPath.substring(arrayEnd + 1);
+            BeanInfo element = pathBean(end.element());
+            String rest = propPath.substring(end.arrayIndex() + 1);
             String iterator = "t";
             int depth = 1;
 
             while (true) {
                 final StringBuilder member = new StringBuilder(rest.length() + 8).append(iterator);
-                final int nextArrayEnd = appendCosmosMemberPath(member, elementClass, rest, namingPolicy, true);
-
-                if (nextArrayEnd < 0) {
-                    example.append(nextArrayEnd == PATH_COMPLETE ? member : iterator + "." + rest).append(" = ?");
+                final PathEnd next = appendCosmosMemberPath(member, element, rest, namingPolicy, false);
+                if (next.arrayIndex() < 0) {
+                    example.append(next == PathEnd.COMPLETE ? member : iterator + "." + rest).append(" = ?");
                     break;
                 }
 
-                elementClass = arrayElementClass(elementClass, rest.substring(0, nextArrayEnd));
-                rest = rest.substring(nextArrayEnd + 1);
+                element = pathBean(next.element());
+                rest = rest.substring(next.arrayIndex() + 1);
                 iterator = "t" + ++depth;
                 example.append("EXISTS (SELECT VALUE 1 FROM ").append(iterator).append(" IN ").append(member).append(" WHERE ");
             }
@@ -7723,34 +7138,6 @@ public class CosmosContainerExecutor {
             return new IllegalArgumentException("Cannot use '" + propPath + "' in a condition: " + reason
                     + "condition would silently match nothing. Test its elements with a subquery, for example Filters.exists(Filters.subQuery(\"" + subQuery
                     + "\", List.of(value)))");
-        }
-
-        /**
-         * The element class of the collection or array that {@code arrayProp}, a path of {@code rootClass} through bean properties,
-         * ends at, or {@code null} if it does not resolve to one.
-         */
-        private static Class<?> arrayElementClass(final Class<?> rootClass, final String arrayProp) {
-            Class<?> beanClass = rootClass;
-            int start = 0;
-
-            while (beanClass != null && !Map.class.isAssignableFrom(beanClass) && Beans.isBeanClass(beanClass)) {
-                final int dotIndex = arrayProp.indexOf('.', start);
-                final PropInfo propInfo = ParserUtil.getBeanInfo(beanClass)
-                        .getPropInfo(arrayProp.substring(start, dotIndex < 0 ? arrayProp.length() : dotIndex));
-
-                if (propInfo == null) {
-                    return null;
-                }
-
-                if (dotIndex < 0) {
-                    return propInfo.type.isCollection() ? propInfo.type.elementType().javaType() : propInfo.clazz.getComponentType();
-                }
-
-                beanClass = propInfo.clazz;
-                start = dotIndex + 1;
-            }
-
-            return null;
         }
     }
 }

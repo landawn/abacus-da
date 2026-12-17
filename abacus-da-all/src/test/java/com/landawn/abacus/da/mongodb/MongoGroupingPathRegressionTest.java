@@ -51,7 +51,11 @@ public class MongoGroupingPathRegressionTest extends TestBase {
     @Test
     public void countColumnNameHasSingleSource() {
         // The executor's count accumulator and the shared collision check must use the same column name.
-        assertEquals(MongoDBBase.GROUP_COUNT_FIELD, MongoCollectionExecutor._COUNT);
+        final AtomicReference<List<? extends Bson>> pipeline = new AtomicReference<>();
+        executor(pipeline).groupByAndCount("status", Map.class).close();
+        final String countField = MongoDBBase.GROUP_COUNT_FIELD;
+        assertEquals(new Document("$sum", 1), ((Document) pipeline.get().get(0)).get("$group", Document.class).get(countField));
+        assertEquals(1, ((Document) pipeline.get().get(1)).get("$project", Document.class).get(countField));
         assertThrows(IllegalArgumentException.class, () -> MongoDBBase.checkGroupFieldNotCountColumn(MongoDBBase.GROUP_COUNT_FIELD, Map.class));
         assertThrows(IllegalArgumentException.class, () -> MongoDBBase.checkGroupFieldNotCountColumn(MongoDBBase.GROUP_COUNT_FIELD + ".value", Object.class));
         MongoDBBase.checkGroupFieldNotCountColumn(MongoDBBase.GROUP_COUNT_FIELD + "er", Map.class);

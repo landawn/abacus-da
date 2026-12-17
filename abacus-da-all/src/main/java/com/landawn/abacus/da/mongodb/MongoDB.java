@@ -35,13 +35,9 @@ import com.mongodb.client.MongoDatabase;
  * <p>For a non-blocking, Publisher-based variant built on the MongoDB reactive streams driver,
  * see {@link com.landawn.abacus.da.mongodb.reactivestreams.MongoDB}.</p>
  *
- * <p>An {@link AsyncExecutor} is held internally and is used by {@link MongoCollectionExecutor}
- * to expose convenience asynchronous wrappers around the otherwise-synchronous driver calls;
- * it does not change the blocking nature of the underlying driver itself.</p>
- *
- * <p>This class has no {@code close()} method: it neither owns nor closes the {@code MongoClient} that created the
- * database. The caller closes that client when it is no longer needed; database operations run through the collections,
- * executors and mappers obtained from this instance then fail with {@link IllegalStateException}.</p>
+ * <p>{@link MongoCollectionExecutor#async()} runs blocking calls on the configured {@link AsyncExecutor}.
+ * The caller owns the {@code MongoClient} and any supplied executor. Keep both alive until all work,
+ * including pending futures and any open streams, has finished.</p>
  *
  * <p><strong>Important:</strong> Define a {@code String}- or {@code ObjectId}-typed "id" property (or one annotated with
  * {@code @Id}) in Java entities to map to MongoDB's "_id" field; an id property of any other type (such as {@code long}) is
@@ -68,23 +64,17 @@ public final class MongoDB extends MongoDBBase {
     private final AsyncExecutor asyncExecutor;
 
     /**
-     * Constructs a MongoDB executor with the specified database and the framework's default
-     * async executor.
-     *
-     * <p>Equivalent to calling {@link #MongoDB(MongoDatabase, AsyncExecutor)} with the shared
-     * default {@code AsyncExecutor}. The database is wrapped with the framework's custom codec
-     * registry so that automatic POJO mapping and BSON type conversions are available on every
-     * collection obtained from this instance. That registry (the driver's default codecs plus the
-     * framework's general bean codec) <i>replaces</i> the registry the supplied database was
-     * configured with, so custom codecs registered on the client or database are not used by
-     * collections obtained through this instance.</p>
+     * Wraps the database using the shared default {@link AsyncExecutor}.
+     * The supplied database's codec registry is replaced by the driver's default codecs and the framework's
+     * general bean codec. To preserve a collection's custom registry, pass its handle directly to
+     * {@link #collectionExecutor(MongoCollection)} or {@link #collectionMapper(MongoCollection, Class)}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * MongoClient client = MongoClients.create("mongodb://localhost:27017");
-     * MongoDatabase database = client.getDatabase("myapp");
-     * MongoDB mongoDB = new MongoDB(database);                 // wraps "myapp", uses DEFAULT_ASYNC_EXECUTOR
-     * MongoDatabase wrapped = mongoDB.db();                    // codec-configured database (not necessarily the same instance passed in)
+     * try (MongoClient client = MongoClients.create("mongodb://localhost:27017")) {
+     *     MongoDB mongoDB = new MongoDB(client.getDatabase("myapp"));
+     *     long users = mongoDB.collectionExecutor("users").count();
+     * }
      *
      * // Edge case: a null database is rejected eagerly.
      * MongoDB bad = new MongoDB((MongoDatabase) null);         // throws IllegalArgumentException
@@ -127,7 +117,6 @@ public final class MongoDB extends MongoDBBase {
      * @see AsyncExecutor
      */
     public MongoDB(final MongoDatabase mongoDB, final AsyncExecutor asyncExecutor) throws IllegalArgumentException {
-        super();
         N.checkArgNotNull(mongoDB, cs.mongoDB);
         N.checkArgNotNull(asyncExecutor, cs.asyncExecutor);
         mongoDatabase = mongoDB.withCodecRegistry(codecRegistry);
@@ -241,9 +230,7 @@ public final class MongoDB extends MongoDBBase {
      * @see MongoCollectionExecutor
      */
     public MongoCollectionExecutor collectionExecutor(final String collectionName) throws IllegalArgumentException {
-        N.checkArgNotEmpty(collectionName, cs.collectionName);
-
-        return new MongoCollectionExecutor(mongoDatabase.getCollection(collectionName), asyncExecutor);
+        return new MongoCollectionExecutor(collection(collectionName), asyncExecutor);
     }
 
     /**
@@ -340,12 +327,11 @@ public final class MongoDB extends MongoDBBase {
      * @see MongoCollectionMapper
      * @see #collectionMapper(Class)
      */
-    @SuppressWarnings("rawtypes")
     public <T> MongoCollectionMapper<T> collectionMapper(final String collectionName, final Class<T> rowType) throws IllegalArgumentException {
         N.checkArgNotEmpty(collectionName, cs.collectionName);
         N.checkArgNotNull(rowType, cs.rowType);
 
-        return new MongoCollectionMapper(collectionExecutor(collectionName), rowType);
+        return new MongoCollectionMapper<>(collectionExecutor(collectionName), rowType);
     }
 
     /**
@@ -383,11 +369,10 @@ public final class MongoDB extends MongoDBBase {
      * @see MongoCollectionMapper
      * @see MongoCollection
      */
-    @SuppressWarnings("rawtypes")
     public <T> MongoCollectionMapper<T> collectionMapper(final MongoCollection<Document> collection, final Class<T> rowType) throws IllegalArgumentException {
         N.checkArgNotNull(collection, cs.collection);
         N.checkArgNotNull(rowType, cs.rowType);
 
-        return new MongoCollectionMapper(collectionExecutor(collection), rowType);
+        return new MongoCollectionMapper<>(collectionExecutor(collection), rowType);
     }
 }

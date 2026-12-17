@@ -18,6 +18,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Function;
 
 import org.apache.hadoop.hbase.client.Append;
 import org.apache.hadoop.hbase.client.Delete;
@@ -173,9 +174,7 @@ class HBaseFix11Test {
     }
 
     /**
-     * Row keys that are not a bare ByteBuffer (null, String, byte[], a value wrapper holding a ByteBuffer, an empty wrapper, an
-     * operation) are converted with {@code toRowKeyBytes} and that copy is sliced, with the same result or exception as the HBase
-     * sliced constructor applied to the converted bytes.
+     * Other key types, including wrapped buffers, must match the HBase sliced constructor applied to the converted bytes.
      */
     @Test
     void testNonByteBufferRowKeysUnchanged() {
@@ -217,23 +216,29 @@ class HBaseFix11Test {
         final long threadId = Thread.currentThread().threadId();
         final List<String> tooLarge = new ArrayList<>();
 
-        for (final Case c : cases()) {
+        final Map<String, Function<Object, byte[]>> factories = new LinkedHashMap<>();
+        factories.put("AnyGet", key -> AnyGet.of(key, 2, 8).getRow());
+        cases().forEach(c -> factories.put(c.name(), key -> c.actual().create(key, 2, 8, TS).getRow()));
+
+        factories.forEach((name, slice) -> {
             for (final ByteBuffer buf : List.of(heap, direct)) {
                 // Warm up (class loading and lambda linkage allocate on first use).
-                assertNotNull(c.actual().create(ByteBuffer.wrap(content(16)).position(1), 2, 8, TS));
+                assertNotNull(slice.apply(ByteBuffer.wrap(content(16)).position(1)));
+                buf.put(3, (byte) 27);
+                for (final Object key : List.of(buf, Optional.of(Optional.of(buf.asReadOnlyBuffer())))) {
+                    final long before = mx.getThreadAllocatedBytes(threadId);
+                    final byte[] row = slice.apply(key);
+                    final long allocated = mx.getThreadAllocatedBytes(threadId) - before;
 
-                final long before = mx.getThreadAllocatedBytes(threadId);
-                final Mutation m = c.actual().create(buf, 2, 8, TS);
-                final long allocated = mx.getThreadAllocatedBytes(threadId) - before;
+                    assertArrayEquals(new byte[] { 27, 0, 0, 0, 0, 0, 0, 0 }, row);
+                    assertEquals(1, buf.position());
 
-                assertEquals(8, m.getRow().length);
-                assertEquals(1, buf.position());
-
-                if (allocated >= (1 << 20)) {
-                    tooLarge.add(c.name() + (buf.isDirect() ? " direct" : " heap") + " allocated " + allocated + " bytes");
+                    if (allocated >= (1 << 20)) {
+                        tooLarge.add(name + " " + key.getClass().getSimpleName() + " allocated " + allocated + " bytes");
+                    }
                 }
             }
-        }
+        });
 
         assertTrue(tooLarge.isEmpty(), tooLarge.toString());
     }

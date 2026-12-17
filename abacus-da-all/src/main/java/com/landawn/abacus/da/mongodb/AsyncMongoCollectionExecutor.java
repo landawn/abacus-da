@@ -67,41 +67,26 @@ import com.mongodb.client.result.InsertOneResult;
 import com.mongodb.client.result.UpdateResult;
 
 /**
- * Asynchronous facade over {@link MongoCollectionExecutor}, providing non-blocking versions of the
- * sync-driver MongoDB operations via the Abacus {@link ContinuableFuture} API. Every public operation of
- * the sync executor (all but its accessors {@code coll()} and {@code async()}) has a counterpart here of the
- * same name and parameters, the whole-collection {@code stream()}/{@code stream(Class)} overloads and the
- * typed {@code groupBy}/{@code groupByAndCount} variants included.
+ * Asynchronous facade over {@link MongoCollectionExecutor}. Its methods submit synchronous driver calls
+ * to an {@link AsyncExecutor} and return a {@link ContinuableFuture} for each result. Each operation
+ * has the same name and parameters as its synchronous counterpart.
  *
- * <p>This class is a thin wrapper: every method submits the equivalent blocking
- * {@link MongoCollectionExecutor} call to a backing {@link AsyncExecutor} and returns a
- * {@link ContinuableFuture} that completes with the result (or completes exceptionally with whatever
- * the underlying sync call would have thrown). Null/empty argument validation is performed
- * <i>eagerly</i>, on the calling thread, before the task is submitted, so an
- * {@link IllegalArgumentException} for a missing argument is thrown from the call site rather than
- * delivered through the future; only failures that depend on the actual database call (or on
- * payload/format/range checks the sync executor performs later, such as a malformed ObjectId string
- * or a negative {@code offset}/{@code count}) surface as the future's completion
- * exception. It is the sync-driver flavour of the async API and
- * should not be confused with the {@code com.landawn.abacus.da.mongodb.reactivestreams} subpackage,
- * whose methods return {@code org.reactivestreams.Publisher} on top of the MongoDB reactive driver.</p>
+ * <p>The default executor runs the database calls on worker threads. With a custom executor, the
+ * execution policy determines whether the caller blocks. For example, {@code new AsyncExecutor(Runnable::run)}
+ * runs a call on the submitting thread. For reactive driver operations see
+ * {@link com.landawn.abacus.da.mongodb.reactivestreams.MongoCollectionExecutor}.</p>
  *
- * <p><b>Arguments are not copied:</b> each task captures the caller's arguments by reference and reads
- * them on a worker thread when it runs; entities, maps and update payloads are converted to BSON only then.
- * Do not modify a passed filter, document, entity, map or collection until the returned future completes
- * (a {@code watch} pipeline list until the change-stream cursor is opened, since the returned iterable keeps it):
- * the task may or may not see the change. A stream-returning method has read its {@code selectPropNames} once
- * the stream is delivered. For example, a list cleared after it was passed to
- * {@link #insertMany(Collection)} makes the future fail with {@link IllegalArgumentException} although the
- * eager check accepted it, and an element added to it may be inserted too.</p>
+ * <p>Null or empty required arguments fail at the call site with {@link IllegalArgumentException}.
+ * The future reports exceptions from the synchronous operation, including invalid ObjectId text,
+ * negative offsets or counts, conversion errors and database errors.</p>
  *
- * <h2>Key Features</h2>
- * <h3>Core Capabilities:</h3>
+ * <p>Arguments are captured by reference. Keep them unchanged while the operation can still use them.
+ * For example, an element added to a list after calling {@link #insertMany(Collection)} could be
+ * inserted too. Cancelling a running task can leave it reading its arguments or executing a write.
+ * A {@code watch} iterable also needs its pipeline until its cursor opens.</p>
+ *
+ * <h2>Using the futures</h2>
  * <ul>
- *   <li><strong>Non-blocking call sites:</strong> Every operation returns a future immediately;
- *       the database work runs on the supplied {@link AsyncExecutor}'s thread pool.</li>
- *   <li><strong>Thread pool control:</strong> The {@link AsyncExecutor} provided at construction
- *       determines parallelism and queueing policy.</li>
  *   <li><strong>Future composition:</strong> {@link ContinuableFuture} supports {@code thenRunAsync}
  *       (Runnable/Consumer/BiConsumer), {@code thenCallAsync}, and {@code map} style chaining, plus
  *       conversion to {@link java.util.concurrent.CompletableFuture} via {@code toCompletableFuture()}.
@@ -116,27 +101,21 @@ import com.mongodb.client.result.UpdateResult;
  *       eager null/empty argument checks are thrown directly from the call site.</li>
  * </ul>
  *
- * <h3>Thread Safety:</h3>
- * <p>This class is thread-safe: instances hold immutable references and all mutating state lives
- * inside MongoDB's {@code MongoCollection}, which is itself thread-safe.</p>
- *
- * <h3>Performance Considerations:</h3>
+ * <p>Instances can be shared between threads. Each in-flight synchronous call occupies a thread
+ * for its duration, so size the executor for the expected number of concurrent calls.</p>
  * <ul>
- *   <li>Each call consumes one thread on the backing {@link AsyncExecutor} for the duration of the
- *       MongoDB call &mdash; size the executor for your expected concurrency.</li>
- *   <li>Use future composition to avoid blocking on individual operations.</li>
  *   <li>Prefer batch operations such as {@link #insertMany(Collection)} or {@link #bulkWrite(List)}
  *       over many parallel single-document calls.</li>
- *   <li>Streams and cursors materialised on the executor thread must still be drained by the caller;
- *       remember to close the returned {@link Stream}, and the {@code MongoCursor} obtained from a
- *       {@link ChangeStreamIterable}.</li>
+ *   <li>Opening a stream runs on the executor. Consuming it can block while fetching further batches.
+ *       Close the delivered {@link Stream} and any cursor opened from a {@link ChangeStreamIterable},
+ *       including when you stop early.</li>
  * </ul>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
  * AsyncMongoCollectionExecutor async = executor.async();
  *
- * // Non-blocking existence check:
+ * // Submit an existence check.
  * ContinuableFuture<Boolean> existsFuture = async.exists("507f1f77bcf86cd799439011");
  * existsFuture.thenRunAsync(exists -> {
  *     if (exists) {
@@ -154,14 +133,17 @@ import com.mongodb.client.result.UpdateResult;
  * Optional<Document> highPriority = findFuture.get();
  * }</pre>
  *
- * <p><b>Naming convention:</b> method names are identical to the synchronous
- * {@link MongoCollectionExecutor} — a hybrid vocabulary of abacus "house" reads
- * ({@code get}/{@code gett}, {@code findFirst}, {@code list}, {@code query}, {@code stream},
- * {@code exists}, {@code count}) and MongoDB-driver writes ({@code insertOne}/{@code insertMany},
- * {@code updateOne}/{@code updateMany}, {@code replaceOne}, {@code deleteOne}/{@code deleteMany}).
- * Each result is wrapped in a {@code ContinuableFuture}.</p>
+ * <p>For named Dataset projections of bean rows, ordinary columns use the converted Java properties.
+ * An exact Java property name takes priority over a declared {@code @Column} name, and an exact
+ * column name takes priority over a case variant. The {@code _id} column uses the mapped identifier
+ * when available. Dotted columns retain the nested BSON values after the document has been successfully
+ * mapped to the bean. An invalid value can therefore fail the mapping even for a dotted column.</p>
  *
- * <h3 id="single-value-rows">Single-Value Dataset Row Types:</h3>
+ * <p>For {@code queryForSingleValue}, a projected array read as a {@code SequencedSet} keeps the first
+ * occurrence of each value. A projected document read as a {@code SequencedMap} preserves field order.
+ * An {@code ImmutableBiMap} requires distinct values.</p>
+ *
+ * <h2 id="single-value-rows">Single-Value Dataset Row Types</h2>
  * <p>Besides a bean, a {@code Map} or a {@link Document} class, the Dataset {@code query} overloads accept as {@code rowType} a
  * single-value class: a class that passes the row-type check because {@code Beans.isBeanClass} accepts it for its getters (a
  * setter is not needed: {@link org.bson.types.Binary}, {@link org.bson.BsonString}, {@link org.bson.types.Code} and
@@ -189,6 +171,12 @@ import com.mongodb.client.result.UpdateResult;
  * {@link MongoCollectionExecutor} throws it, except that a number outside the range of a numeric BSON value class (such as
  * {@code 1L << 40} or {@code 1e20} read as a {@code BsonInt32}, or {@code 1e30} as a {@code BsonInt64}) completes it with an
  * {@link ArithmeticException}.</p>
+ *
+ * <p><b>Naming convention</b></p>
+ * <p>Reads follow the Abacus conventions of {@link MongoCollectionExecutor}, including {@code get},
+ * {@code gett}, {@code findFirst}, {@code list}, {@code query}, {@code stream}, {@code exists} and {@code count}.
+ * Writes use MongoDB driver names such as {@code insertOne}, {@code insertMany}, {@code updateOne},
+ * {@code updateMany}, {@code replaceOne}, {@code deleteOne} and {@code deleteMany}.</p>
  *
  * @see MongoCollectionExecutor
  * @see ContinuableFuture
@@ -245,8 +233,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously checks if a document exists by its ObjectId string representation.
      *
-     * <p>This method returns immediately with a ContinuableFuture that will complete with
-     * the existence check result. The ObjectId string must be a valid 24-character hexadecimal.</p>
+     * <p>The supplied string must contain exactly 24 hexadecimal digits.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -275,9 +262,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously checks if a document exists by its ObjectId.
      *
-     * <p>This method performs non-blocking existence verification using the native ObjectId type.
-     * The operation is executed on the configured thread pool and the result is delivered
-     * through the returned ContinuableFuture.</p>
+     * <p>The supplied ObjectId is used directly as the value of the {@code _id} filter.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -306,7 +291,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously checks if any documents exist matching the specified filter.
      *
-     * <p>This method performs a non-blocking existence check using the provided filter criteria.
+     * <p>Submits an existence check using the provided filter criteria.
      * It's more efficient than retrieving documents when you only need to verify existence.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -336,9 +321,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously returns the total number of documents in the collection.
      *
-     * <p>This method performs a non-blocking count of all documents in the collection.
-     * The operation is executed on the thread pool and the count result is delivered
-     * through the returned ContinuableFuture.</p>
+     * <p>The future reports the exact count. Use {@link #estimatedDocumentCount()} for a metadata-based estimate.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -362,9 +345,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously returns the number of documents matching the specified filter.
      *
-     * <p>This method performs a non-blocking count operation on documents that match
-     * the given filter criteria. The count respects any read preference settings
-     * configured on the collection.</p>
+     * <p>The count respects the collection's read preference.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -393,7 +374,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously returns the count of documents matching the filter with additional options.
      *
-     * <p>This method provides non-blocking count operations with fine-grained control through
+     * <p>This method provides count operations with fine-grained control through
      * CountOptions, including limits, skips, and hints for query optimization.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -486,9 +467,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously retrieves a document by its ObjectId string representation.
      *
-     * <p>This method performs a non-blocking find operation using the provided ObjectId string
-     * to locate a single document. The ObjectId string must be a valid 24-character hexadecimal
-     * representation. The operation is executed on the configured thread pool.</p>
+     * <p>The supplied string must contain exactly 24 hexadecimal digits.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -518,9 +497,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously retrieves a document by its ObjectId.
      *
-     * <p>This method performs a non-blocking find operation using the native ObjectId type
-     * to locate a single document in the collection efficiently. The operation is executed
-     * on the configured thread pool.</p>
+     * <p>The supplied ObjectId is used directly as the value of the {@code _id} filter.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -551,9 +528,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously retrieves and converts a document by its ObjectId string with automatic type conversion.
      *
-     * <p>This method combines non-blocking document retrieval with automatic conversion to the specified
-     * target type. It supports entity classes, Map types, and primitive types based on document structure.
-     * The operation is executed on the configured thread pool.</p>
+     * <p>The synchronous operation converts the matching document to the requested row type.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -585,9 +560,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously retrieves and converts a document by its ObjectId with automatic type conversion.
      *
-     * <p>This method performs non-blocking document retrieval using the native ObjectId and converts
-     * the result to the specified target type. It supports entity classes, Map types, and primitive types.
-     * The operation is executed on the configured thread pool.</p>
+     * <p>The synchronous operation converts the matching document to the requested row type.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -620,10 +593,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously retrieves a document with field projection by ObjectId string and converts to the specified type.
      *
-     * <p>This method combines non-blocking document retrieval with field projection and type conversion. Only the
-     * specified fields are retrieved from the database, reducing network bandwidth and improving performance for
-     * documents with many fields. See {@link #findFirst(Collection, Bson, Bson, Class)} for single-field scalar
-     * projection behavior. The operation is executed on the configured thread pool.</p>
+     * <p>See {@link #findFirst(Collection, Bson, Bson, Class)} for how a single selected field is converted.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -659,11 +629,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously retrieves a document with field projection by ObjectId and converts to the specified type.
      *
-     * <p>This method provides non-blocking document retrieval with projection using the native ObjectId.
-     * Field projection reduces the amount of data transferred and can significantly improve performance
-     * when working with documents containing many fields or large embedded objects. See
-     * {@link #findFirst(Collection, Bson, Bson, Class)} for single-field scalar projection behavior. The operation is
-     * executed on the configured thread pool.</p>
+     * <p>See {@link #findFirst(Collection, Bson, Bson, Class)} for how a single selected field is converted.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -699,10 +665,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously retrieves a document by its ObjectId string, returning null if not found.
      *
-     * <p>This method performs a non-blocking document retrieval that returns a ContinuableFuture completing
-     * with the Document or {@code null} if no document matches the ObjectId. It is the historical
-     * nullable counterpart to {@link #get(String)}. The {@code gett} name is preserved for API
-     * compatibility; prefer {@link #get(String)} when Optional-based handling is clearer.</p>
+     * <p>This is the nullable counterpart of {@link #get(String)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -735,9 +698,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously retrieves a document by its ObjectId, returning null if not found.
      *
-     * <p>This method performs a non-blocking document retrieval using the native ObjectId type,
-     * returning a ContinuableFuture that completes with the Document or {@code null} if no document
-     * matches. Use this method when null handling is preferred over Optional patterns.</p>
+     * <p>This is the nullable counterpart of {@link #get(ObjectId)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -771,9 +732,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously retrieves and converts a document by its ObjectId string, returning null if not found.
      *
-     * <p>This method performs a non-blocking document retrieval with automatic type conversion, returning
-     * a ContinuableFuture that completes with the converted entity or {@code null} if no document matches.
-     * It supports entity classes, Map types, and primitive types based on the document structure.</p>
+     * <p>The future contains the converted document or {@code null} when the filter matches no document.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -810,9 +769,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously retrieves and converts a document by its ObjectId, returning null if not found.
      *
-     * <p>This method performs a non-blocking document retrieval using the native ObjectId with automatic
-     * type conversion. The ContinuableFuture completes with the converted entity or {@code null} if no
-     * document matches. Use this method when null handling is preferred over Optional patterns.</p>
+     * <p>The future contains the converted document or {@code null} when the filter matches no document.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -850,10 +807,8 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously retrieves a document with field projection by ObjectId string, returning null if not found.
      *
-     * <p>This method performs a non-blocking document retrieval with field projection and type conversion.
-     * Only the specified fields are retrieved from the database, reducing network bandwidth and improving
-     * performance. The ContinuableFuture completes with the converted entity or {@code null} if not found (including
-     * when a single projected scalar field is absent; see {@link #findFirst(Collection, Bson, Bson, Class)}).</p>
+     * <p>The future contains the converted document or {@code null} when no document matches.
+     * A missing scalar projection also yields {@code null}. See {@link #findFirst(Collection, Bson, Bson, Class)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -894,11 +849,8 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously retrieves a document with field projection by ObjectId, returning null if not found.
      *
-     * <p>This method performs a non-blocking document retrieval with projection using the native ObjectId.
-     * Field projection reduces the amount of data transferred and can significantly improve performance
-     * when working with documents containing many fields or large embedded objects. The ContinuableFuture
-     * completes with the converted entity or {@code null} if no document matches (or if a single projected
-     * scalar field is absent; see {@link #findFirst(Collection, Bson, Bson, Class)}).</p>
+     * <p>The future contains the converted document or {@code null} when no document matches.
+     * A missing scalar projection also yields {@code null}. See {@link #findFirst(Collection, Bson, Bson, Class)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -940,10 +892,8 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously finds the first document matching the specified filter criteria.
      *
-     * <p>This method performs a non-blocking find operation that returns at most one document matching
-     * the given filter. It's equivalent to a find operation with a limit of 1. The result is wrapped
-     * in an Optional to handle the case where no matching documents exist. The operation is executed
-     * on the configured thread pool.</p>
+     * <p>The query requests at most one result. Supply a sort with a unique tie-breaker
+     * to choose a particular document when several match.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -974,7 +924,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously finds the first document matching the filter and converts it to the specified type.
      *
-     * <p>This method performs a non-blocking find operation for the first document matching the filter
+     * <p>Submits a find operation for the first document matching the filter
      * criteria, with automatic conversion to the target type. The operation returns a ContinuableFuture
      * that completes with an Optional containing the converted entity, or empty if no match is found.</p>
      *
@@ -1009,7 +959,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously finds the first document with field projection and converts it to the specified type.
      *
-     * <p>This method performs a non-blocking find operation with field projection for the first document
+     * <p>Submits a find operation with field projection for the first document
      * matching the filter criteria. Only the specified fields are retrieved from the database, reducing
      * network bandwidth and improving performance while providing automatic type conversion. See
      * {@link #findFirst(Collection, Bson, Bson, Class)} for single-field scalar projection behavior.</p>
@@ -1049,7 +999,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously finds the first document with field projection and sorting, then converts it to the specified type.
      *
-     * <p>This method performs a non-blocking find operation with field projection and sorting for the first document
+     * <p>Submits a find operation with field projection and sorting for the first document
      * matching the filter criteria. The sort parameter determines which document is considered "first" when multiple
      * documents match the filter. Only the specified fields are retrieved, improving performance.
      * When exactly one field is selected (a repeated name, as in {@code ["a", "a"]}, counts as one field) for a scalar
@@ -1062,7 +1012,7 @@ public final class AsyncMongoCollectionExecutor {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Collection<String> fields = Arrays.asList("name", "score");
-     * async.findFirst(fields, Filters.eq("status", "active"), Sorts.descending("score"), User.class)
+     * async.findFirst(fields, Filters.eq("status", "active"), Sorts.descending("score", "_id"), User.class)
      *      .thenRunAsync(topUser -> topUser.ifPresent(u -> System.out.println("Top user: " + u.getName())));
      * }</pre>
      *
@@ -1074,7 +1024,7 @@ public final class AsyncMongoCollectionExecutor {
      *        returned future with an {@link IllegalArgumentException} (the driver rejects it while encoding the query, whatever
      *        {@code rowType} is)
      * @param filter BSON filter criteria to match documents (must not be null)
-     * @param sort BSON sort criteria to determine document order (null for natural order)
+     * @param sort BSON sort criteria to determine document order (null leaves the order unspecified)
      * @param rowType the target type for conversion of the document
      * @return a ContinuableFuture that completes with an Optional containing the converted entity with projected fields, or empty if none found
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
@@ -1118,7 +1068,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param <T> the target type for the document conversion
      * @param projection BSON projection document for field inclusion/exclusion (null for all fields)
      * @param filter BSON filter criteria to match documents (must not be null)
-     * @param sort BSON sort criteria to determine document order (null for natural order)
+     * @param sort BSON sort criteria to determine document order (null leaves the order unspecified)
      * @param rowType the target type for conversion of the document
      * @return a ContinuableFuture that completes with an Optional containing the converted entity with projected fields, or empty if none found
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
@@ -1139,10 +1089,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously retrieves all documents matching the specified filter as a list.
      *
-     * <p>This method performs a non-blocking find operation and returns all matching documents as a
-     * List of Document objects. The operation is executed on the configured thread pool and the
-     * complete result set is delivered through the returned ContinuableFuture. Use this method when
-     * you need to retrieve all matching documents at once.</p>
+     * <p>The future holds the complete result set. Use {@link #stream(Bson)} to process documents incrementally.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1172,9 +1119,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously retrieves all documents matching the filter and converts them to the specified type.
      *
-     * <p>This method performs a non-blocking find operation that returns all documents matching the
-     * filter criteria, with each document automatically converted to the target type. The operation
-     * is executed on the thread pool and results are delivered through the returned ContinuableFuture.
+     * <p>The future holds the complete result set.
      * An object-array or {@link Collection} {@code rowType} is read from each document's sole non-{@code _id} field (a
      * document with several fails the returned future), as described by {@link #list(Collection, Bson, Bson, int, int, Class)}.</p>
      *
@@ -1209,7 +1154,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously retrieves a paginated list of documents matching the filter with offset and limit.
      *
-     * <p>This method performs a non-blocking paginated find operation, retrieving a subset of matching
+     * <p>Submits a paginated find operation, retrieving a subset of matching
      * documents starting from the specified offset and limited to the specified count. Each document
      * is converted to the target type. This is useful for implementing pagination in applications.
      * An object-array or {@link Collection} {@code rowType} is read from each document's sole non-{@code _id} field (a
@@ -1247,7 +1192,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously retrieves documents with field projection matching the filter and converts them to the specified type.
      *
-     * <p>This method performs a non-blocking find operation with field projection, retrieving only the
+     * <p>Submits a find operation with field projection, retrieving only the
      * specified fields for all matching documents. Each document is converted to the target type.
      * This reduces network traffic and improves performance for documents with many fields. A single field selected
      * into a scalar type and an object-array or {@link Collection} {@code rowType} are read as described by
@@ -1287,7 +1232,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously retrieves a paginated list with field projection matching the filter.
      *
-     * <p>This method combines pagination and field projection in a non-blocking operation.
+     * <p>Combines pagination and field projection.
      * Only the specified fields are retrieved for documents within the offset/count range,
      * and each document is converted to the target type. A single field selected into a scalar type and an
      * object-array or {@link Collection} {@code rowType} are read as described by
@@ -1329,7 +1274,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously retrieves sorted documents with field projection matching the filter.
      *
-     * <p>This method performs a non-blocking find operation with field projection and sorting.
+     * <p>Submits a find operation with field projection and sorting.
      * Documents are sorted according to the specified criteria before being returned, with only
      * the specified fields included in each document. A single field selected into a scalar type and an
      * object-array or {@link Collection} {@code rowType} are read as described by
@@ -1350,7 +1295,7 @@ public final class AsyncMongoCollectionExecutor {
      *        returned future with an {@link IllegalArgumentException} (the driver rejects it while encoding the query, whatever
      *        {@code rowType} is)
      * @param filter BSON filter criteria to match documents (must not be null)
-     * @param sort BSON sort criteria to determine document order (null for natural order)
+     * @param sort BSON sort criteria to determine document order (null leaves the order unspecified)
      * @param rowType the target type for conversion of each document
      * @return a ContinuableFuture that completes with a sorted List of converted entities with projected fields
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
@@ -1370,8 +1315,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously retrieves a sorted, paginated list with field projection matching the filter.
      *
-     * <p>This method combines all find operation features: filtering, projection, sorting, and pagination
-     * in a single non-blocking operation. This is the most comprehensive list retrieval method.
+     * <p>For stable page boundaries, include a unique tie-breaker such as {@code _id} in the sort.
      * When exactly one field is selected (a repeated name, as in {@code ["a", "a"]}, counts as one field) into a scalar
      * {@code rowType} (a BSON value type such as {@link org.bson.types.Binary Binary},
      * {@link org.bson.types.Code Code} or {@link org.bson.types.Symbol Symbol} included), that field's value is extracted directly;
@@ -1389,7 +1333,7 @@ public final class AsyncMongoCollectionExecutor {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Collection<String> fields = Arrays.asList("name", "score", "rank");
-     * async.list(fields, Filters.gte("score", 90), Sorts.descending("score"), 0, 10, Player.class)
+     * async.list(fields, Filters.gte("score", 90), Sorts.descending("score", "_id"), 0, 10, Player.class)
      *      .thenRunAsync(topPlayers -> displayLeaderboard(topPlayers));   // Top 10 high scorers
      * }</pre>
      *
@@ -1401,7 +1345,7 @@ public final class AsyncMongoCollectionExecutor {
      *        a null name in it fails the returned future with an {@link IllegalArgumentException} (the driver rejects it while encoding
      *        the query; a {@code count} of 0 sends no projection)
      * @param filter BSON filter criteria to match documents (must not be null)
-     * @param sort BSON sort criteria to determine document order (null for natural order)
+     * @param sort BSON sort criteria to determine document order (null leaves the order unspecified)
      * @param offset the number of documents to skip before starting to return results
      * @param count the maximum number of documents to return
      * @param rowType the target type for conversion of each document
@@ -1453,7 +1397,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param <T> the target type for document conversion
      * @param projection BSON projection document for field inclusion/exclusion (null for all fields)
      * @param filter BSON filter criteria to match documents (must not be null)
-     * @param sort BSON sort criteria to determine document order (null for natural order)
+     * @param sort BSON sort criteria to determine document order (null leaves the order unspecified)
      * @param rowType the target type for conversion of each document
      * @return a ContinuableFuture that completes with a sorted List of converted entities with projected fields
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
@@ -1492,7 +1436,7 @@ public final class AsyncMongoCollectionExecutor {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Bson projection = Projections.fields(Projections.include("name", "score"), Projections.excludeId());
-     * async.list(projection, Filters.gte("level", 10), Sorts.descending("score"), 0, 20, Player.class)
+     * async.list(projection, Filters.gte("level", 10), Sorts.descending("score", "_id"), 0, 20, Player.class)
      *      .thenRunAsync(topPlayers -> updateLeaderboard(topPlayers));
      * }</pre>
      *
@@ -1502,7 +1446,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param <T> the target type for document conversion
      * @param projection BSON projection document for field inclusion/exclusion (null for all fields)
      * @param filter BSON filter criteria to match documents (must not be null)
-     * @param sort BSON sort criteria to determine document order (null for natural order)
+     * @param sort BSON sort criteria to determine document order (null leaves the order unspecified)
      * @param offset the number of documents to skip before starting to return results
      * @param count the maximum number of documents to return
      * @param rowType the target type for conversion of each document
@@ -2400,7 +2344,7 @@ public final class AsyncMongoCollectionExecutor {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * async.query(Arrays.asList("name", "score"), Filters.gte("score", 80),
-     *            Sorts.descending("score"), Student.class)
+     *            Sorts.descending("score", "_id"), Student.class)
      *      .thenRunAsync(dataset -> displayTopStudents(dataset));
      * }</pre>
      *
@@ -2413,7 +2357,7 @@ public final class AsyncMongoCollectionExecutor {
      *        is a Dataset column, so a null or duplicated name fails the returned future with an {@link IllegalArgumentException}, even
      *        when no document matches
      * @param filter the query filter to match documents (must not be null)
-     * @param sort the sort specification (null for natural order)
+     * @param sort the sort specification (null leaves the order unspecified)
      * @param rowType the Dataset row type: a bean class, a Map or {@link Document} class, or a single-value class (see
      *        {@linkplain AsyncMongoCollectionExecutor##single-value-rows Single-Value Dataset Row Types}), which needs exactly one selected
      *        field: the Dataset then has that one column, each cell the field's value converted to {@code rowType} ({@code null} when it
@@ -2441,7 +2385,8 @@ public final class AsyncMongoCollectionExecutor {
      * <p>Comprehensive query method combining all query features: field projection,
      * filtering, sorting, and pagination for maximum control over query results. A dotted field
      * name such as {@code "address.city"} becomes a column holding the nested value, read from the
-     * returned document rather than converted through {@code rowType}.</p>
+     * returned document after any required bean conversion succeeds. For a single-value row type
+     * the selected field itself is converted to {@code rowType}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2460,7 +2405,7 @@ public final class AsyncMongoCollectionExecutor {
      *        is a Dataset column, so a null or duplicated name fails the returned future with an {@link IllegalArgumentException}, even
      *        when no document matches or {@code count} is 0
      * @param filter the query filter to match documents (must not be null)
-     * @param sort the sort specification (null for natural order)
+     * @param sort the sort specification (null leaves the order unspecified)
      * @param offset the number of documents to skip
      * @param count the maximum number of documents to return
      * @param rowType the Dataset row type: a bean class, a Map or {@link Document} class, or a single-value class (see
@@ -2507,7 +2452,7 @@ public final class AsyncMongoCollectionExecutor {
      *
      * @param projection the BSON projection specification (null for all fields)
      * @param filter the query filter to match documents (must not be null)
-     * @param sort the sort specification (null for natural order)
+     * @param sort the sort specification (null leaves the order unspecified)
      * @param rowType the Dataset row type: a bean class, a Map or {@link Document} class, or a single-value class (see
      *        {@linkplain AsyncMongoCollectionExecutor##single-value-rows Single-Value Dataset Row Types}), which needs a projection that
      *        leaves one field, so it must exclude {@code _id} unless {@code _id} is that field (for example
@@ -2553,7 +2498,7 @@ public final class AsyncMongoCollectionExecutor {
      *
      * @param projection the BSON projection specification (null for all fields)
      * @param filter the query filter to match documents (must not be null)
-     * @param sort the sort specification (null for natural order)
+     * @param sort the sort specification (null leaves the order unspecified)
      * @param offset the number of documents to skip
      * @param count the maximum number of documents to return
      * @param rowType the Dataset row type: a bean class, a Map or {@link Document} class, or a single-value class (see
@@ -2890,7 +2835,7 @@ public final class AsyncMongoCollectionExecutor {
      *        name in it fails the returned future with an {@link IllegalArgumentException} (the driver rejects it while encoding the
      *        query)
      * @param filter the query filter to match documents (must not be null)
-     * @param sort the sort specification (null for natural order)
+     * @param sort the sort specification (null leaves the order unspecified)
      * @param rowType the Class object representing the row type
      * @return a ContinuableFuture that completes with a sorted projected typed Stream
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
@@ -2941,7 +2886,7 @@ public final class AsyncMongoCollectionExecutor {
      *        {@code count} is positive, a null name in it fails the returned future with an {@link IllegalArgumentException} (the driver
      *        rejects it while encoding the query; a {@code count} of 0 sends no projection)
      * @param filter the query filter to match documents (must not be null)
-     * @param sort the sort specification (null for natural order)
+     * @param sort the sort specification (null leaves the order unspecified)
      * @param offset the number of documents to skip
      * @param count the maximum number of documents to stream
      * @param rowType the Class object representing the row type
@@ -2991,7 +2936,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param <T> the type to map each document to
      * @param projection the BSON projection specification (null for all fields)
      * @param filter the query filter to match documents (must not be null)
-     * @param sort the sort specification (null for natural order)
+     * @param sort the sort specification (null leaves the order unspecified)
      * @param rowType the Class object representing the row type
      * @return a ContinuableFuture that completes with a projected and sorted typed Stream
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
@@ -3044,7 +2989,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param <T> the type to map each document to
      * @param projection the BSON projection specification (null for all fields)
      * @param filter the query filter to match documents (must not be null)
-     * @param sort the sort specification (null for natural order)
+     * @param sort the sort specification (null leaves the order unspecified)
      * @param offset the number of documents to skip
      * @param count the maximum number of documents to stream
      * @param rowType the Class object representing the row type
@@ -3073,9 +3018,13 @@ public final class AsyncMongoCollectionExecutor {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * async.watch()
-     *      .thenRunAsync(changeStream -> changeStream.forEach(change -> 
-     *          System.out.println("Change detected: " + change.getOperationType())));
+     * async.watch().thenRunAsync(changes -> {
+     *     try (var cursor = changes.iterator()) {
+     *         if (cursor.hasNext()) {
+     *             System.out.println(cursor.next().getOperationType());
+     *         }
+     *     }
+     * });
      * }</pre>
      *
      * <p>The delegated {@code watch} call only creates the change-stream iterable and does not contact the server. A {@link MongoException}
@@ -3101,9 +3050,16 @@ public final class AsyncMongoCollectionExecutor {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * async.watch(Product.class)
-     *      .thenRunAsync(changeStream -> changeStream.forEach(change -> 
-     *          updateInventoryCache(change.getFullDocument())));
+     * async.watch(Product.class).thenRunAsync(changes -> {
+     *     try (var cursor = changes.iterator()) {
+     *         if (cursor.hasNext()) {
+     *             Product product = cursor.next().getFullDocument();
+     *             if (product != null) {
+     *                 updateInventoryCache(product);
+     *             }
+     *         }
+     *     }
+     * });
      * }</pre>
      *
      * <p>The delegated {@code watch} call only creates the change-stream iterable and does not contact the server. A {@link MongoException}
@@ -3210,13 +3166,10 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously inserts a single document into the collection.
      *
-     * <p>This method performs a non-blocking insert operation for a single document. The object can be
-     * a Document, Map, or any entity class with getter/setter methods. Entity objects are converted
-     * via {@link MongoDBBase#toDocument(Object)} (null bean properties dropped; Map null values
-     * preserved). The operation is executed on the configured thread pool. A caller-supplied {@link Document}
-     * is inserted as-is, so the driver populates a generated {@code _id} on it in place; Maps and entities are
-     * converted to new documents, so a generated {@code _id} is not written back to them (read it from
-     * {@link InsertOneResult#getInsertedId()}).</p>
+     * <p>The driver writes a generated {@code _id} directly to a supplied {@link Document}.
+     * {@link MongoDBBase#toDocument(Object)} converts maps and entities to new documents,
+     * preserving null map values and omitting null bean properties. For these inputs,
+     * read the identifier from {@link InsertOneResult#getInsertedId()} after an acknowledged write.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3258,11 +3211,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously inserts a single document with custom options.
      *
-     * <p>This method performs a non-blocking insertion of a single document into the collection
-     * with custom insertion options. The document is converted via {@link MongoDBBase#toDocument(Object)}
-     * (or passed through when already a {@link Document}), and the insertion is executed on the thread pool.
-     * Only a passed-through {@link Document} receives a generated {@code _id} in place; for a converted Map or
-     * entity, read it from {@link InsertOneResult#getInsertedId()}.</p>
+     * <p>Conversion and generated identifier handling follow {@link #insertOne(Object)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3296,7 +3245,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously inserts multiple documents into the collection.
      *
-     * <p>This method performs a non-blocking insertion of multiple documents in a single operation.
+     * <p>Submits an insertion of multiple documents in a single operation.
      * The documents are converted to BSON format and inserted efficiently using MongoDB's bulk
      * write capabilities. This is more efficient than individual insertOne operations. Caller-supplied
      * {@link Document} instances are inserted as-is, so the driver populates a generated {@code _id} on them in
@@ -3337,7 +3286,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously inserts multiple documents with custom options.
      *
-     * <p>This method performs a non-blocking insertion of multiple documents using custom
+     * <p>Submits an insertion of multiple documents using custom
      * insertion options. Options can control ordering behavior, document validation bypass,
      * and error handling strategies for bulk operations. Generated-{@code _id} handling is the same as
      * {@link #insertMany(Collection)}: only caller-supplied {@link Document} instances receive it in place.</p>
@@ -3380,7 +3329,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously updates a single document identified by ObjectId string.
      *
-     * <p>This method performs a non-blocking update operation on the document with the specified
+     * <p>Submits an update operation on the document with the specified
      * ObjectId. A plain document is wrapped in {@code $set}; an explicit update document can contain
      * operators such as {@code $set}, {@code $push}, or {@code $inc}. Only the first matching document
      * is updated. Use {@code replaceOne} to replace the entire document.</p>
@@ -3427,7 +3376,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously updates a single document identified by ObjectId.
      *
-     * <p>This method performs a non-blocking update operation on the document with the specified
+     * <p>Submits an update operation on the document with the specified
      * ObjectId. A plain document is wrapped in {@code $set}; an explicit update document can contain
      * operators such as {@code $set}, {@code $push}, or {@code $inc}. Use {@code replaceOne} to replace
      * the entire document. This variant uses the native ObjectId type for better performance compared
@@ -3476,7 +3425,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously updates a single document matching the specified filter.
      *
-     * <p>This method performs a non-blocking update operation on the first document that matches
+     * <p>Submits an update operation on the first document that matches
      * the provided filter criteria. This is the most flexible update method, allowing complex
      * query conditions beyond simple ID-based lookups.</p>
      *
@@ -3522,7 +3471,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously updates a single document with custom update options.
      *
-     * <p>Performs a non-blocking update with additional options such as upsert,
+     * <p>Submits an update with additional options such as upsert,
      * bypass validation, or custom collation settings.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -3647,7 +3596,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously updates multiple documents matching the specified filter.
      *
-     * <p>This method performs a non-blocking update operation on all documents that match the
+     * <p>Submits an update operation on all documents that match the
      * provided filter criteria. Unlike updateOne, this method updates all matching documents
      * in a single operation, making it efficient for bulk updates.</p>
      * 
@@ -3693,7 +3642,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously updates multiple documents with custom options.
      *
-     * <p>This method performs a non-blocking update operation on all documents that match the
+     * <p>Submits an update operation on all documents that match the
      * provided filter criteria, allowing for additional options such as upsert, collation,
      * validation bypass, and array filters. Write concern is configured on the underlying
      * collection, not on UpdateOptions.</p>
@@ -3819,7 +3768,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously replaces a single document by its ObjectId string representation.
      *
-     * <p>This method performs a non-blocking replace operation on the document with the specified
+     * <p>Submits a replace operation on the document with the specified
      * ObjectId. The entire document is replaced. When the replacement omits {@code _id}, MongoDB
      * retains the matched document's value; a supplied {@code _id} must equal that value. If no
      * document exists with the given ObjectId, no operation is performed.</p>
@@ -3858,7 +3807,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously replaces a single document by its ObjectId.
      *
-     * <p>This method performs a non-blocking replace operation on the document with the specified
+     * <p>Submits a replace operation on the document with the specified
      * ObjectId. The entire document is replaced. When the replacement omits {@code _id}, MongoDB
      * retains the matched document's value; a supplied {@code _id} must equal that value. If no
      * document exists with the given ObjectId, no operation is performed.</p>
@@ -3897,7 +3846,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously replaces a single document matching the specified filter.
      *
-     * <p>This method performs a non-blocking replace operation on the first document that matches
+     * <p>Submits a replace operation on the first document that matches
      * the provided filter criteria. Unlike update operations that modify specific fields, replace
      * operations substitute the entire document. An omitted {@code _id} is retained; a supplied value
      * must equal the matched document's {@code _id}.</p>
@@ -3949,7 +3898,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously replaces a single document matching the specified filter with custom options.
      *
-     * <p>This method performs a non-blocking replace operation with additional control through
+     * <p>Submits a replace operation with additional control through
      * ReplaceOptions. You can specify whether to upsert (insert if no match found) and set
      * other replacement behaviors. The operation replaces the entire document. For a matched document,
      * an omitted {@code _id} is retained and a supplied value must equal the existing {@code _id}.</p>
@@ -3990,9 +3939,9 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously deletes a single document by its ObjectId string representation.
      *
-     * <p>This method performs a non-blocking delete operation on the document with the specified
+     * <p>Submits a delete operation on the document with the specified
      * ObjectId. The ObjectId string must be a valid 24-character hexadecimal representation.
-     * Only one document is deleted, even if multiple documents somehow have the same _id.</p>
+     * At most one matching document is deleted.</p>
      * 
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4031,7 +3980,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously deletes a single document by its ObjectId.
      *
-     * <p>This method performs a non-blocking delete operation on the document with the specified
+     * <p>Submits a delete operation on the document with the specified
      * ObjectId. Only one document is deleted. If no document exists with the given ObjectId,
      * the operation completes successfully with a deleted count of zero.</p>
      *
@@ -4065,7 +4014,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously deletes a single document matching the specified filter.
      *
-     * <p>This method performs a non-blocking delete operation on the first document that matches
+     * <p>Submits a delete operation on the first document that matches
      * the provided filter criteria. Only one document is deleted, even if multiple documents
      * match the filter. If no documents match, the operation completes with a deleted count of zero.</p>
      *
@@ -4098,7 +4047,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously deletes a single document matching the specified filter with custom options.
      *
-     * <p>This method performs a non-blocking delete operation with additional control through
+     * <p>Submits a delete operation with additional control through
      * DeleteOptions. You can specify collation rules and other delete behaviors. Only one
      * document is deleted, even if multiple documents match the filter.</p>
      *
@@ -4135,7 +4084,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously deletes multiple documents matching the specified filter.
      *
-     * <p>This method performs a non-blocking delete operation on all documents that match the
+     * <p>Submits a delete operation on all documents that match the
      * provided filter criteria. This is efficient for removing multiple documents in a single
      * operation. Be cautious with this operation as it can delete many documents at once.</p>
      * 
@@ -4181,7 +4130,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously deletes multiple documents matching the specified filter with custom options.
      *
-     * <p>This method performs a non-blocking delete operation on all matching documents with
+     * <p>Submits a delete operation on all matching documents with
      * additional control through DeleteOptions. You can specify collation rules and other
      * delete behaviors. All documents matching the filter are deleted in a single operation.</p>
      *
@@ -4216,9 +4165,8 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously performs a bulk insert of multiple documents.
      *
-     * <p>This method performs a non-blocking bulk insert operation, efficiently inserting
-     * multiple documents in a single database round trip. The operation is ordered by default,
-     * meaning it stops on the first error encountered.</p>
+     * <p>The driver can split large inserts into multiple batches. By default, inserts run
+     * in order and stop at the first error.</p>
      *
      * <p><b>Generated {@code _id}:</b> the driver populates a generated {@code _id} in place on caller-supplied
      * {@link Document} entries that lack one. Converted entries (beans and Maps) are copies, so a generated
@@ -4254,7 +4202,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously performs a bulk insert of multiple documents with custom options.
      *
-     * <p>This method performs a non-blocking bulk insert operation with additional control
+     * <p>Submits a bulk insert operation with additional control
      * through BulkWriteOptions. You can specify whether the operations should be ordered
      * (stop on first error) or unordered (continue despite errors), and control validation.
      * Entry conversion and generated-{@code _id} handling are the same as {@link #bulkInsert(Collection)}:
@@ -4294,9 +4242,8 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously performs a bulk write operation with multiple write models.
      *
-     * <p>This method performs a non-blocking bulk write operation that can combine different
-     * types of operations (insert, update, replace, delete) in a single database round trip.
-     * Each WriteModel represents a single write operation to be executed.</p>
+     * <p>Combines inserts, updates, replacements and deletes. The driver can send multiple
+     * batches depending on the operation types and sizes.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4332,7 +4279,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously performs a bulk write operation with multiple write models and custom options.
      *
-     * <p>This method performs a non-blocking bulk write operation with additional control
+     * <p>Submits a bulk write operation with additional control
      * through BulkWriteOptions. You can specify whether operations should be ordered,
      * bypass document validation, and control other bulk write behaviors.</p>
      *
@@ -4373,7 +4320,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously finds and updates a single document atomically.
      *
-     * <p>This method performs a non-blocking atomic find-and-update operation. It finds the
+     * <p>Submits an atomic find-and-update operation. It finds the
      * first document matching the filter, applies the update, and returns the document.
      * By default, returns the document before the update was applied.</p>
      *
@@ -4408,7 +4355,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously finds and updates a single document atomically with type conversion.
      *
-     * <p>This method performs a non-blocking atomic find-and-update operation with automatic
+     * <p>Submits an atomic find-and-update operation with automatic
      * deserialization to the specified type. The document is converted to the target class
      * after retrieval.</p>
      *
@@ -4450,7 +4397,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously finds and updates a single document atomically with custom options.
      *
-     * <p>This method performs a non-blocking atomic find-and-update operation with additional
+     * <p>Submits an atomic find-and-update operation with additional
      * control through FindOneAndUpdateOptions. You can specify whether to return the document
      * before or after the update, set projections, sorts, and enable upsert behavior.</p>
      *
@@ -4469,7 +4416,8 @@ public final class AsyncMongoCollectionExecutor {
      * @param filter the query filter to find the document
      * @param update the update operations to apply
      * @param options the options to apply to the operation (null uses defaults)
-     * @return a ContinuableFuture that completes with the found document, or {@code null} if no document matches
+     * @return a future containing the requested document, or {@code null} when there is no match,
+     *         including an upsert that inserts while requesting {@code ReturnDocument.BEFORE}
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code update} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
@@ -4508,7 +4456,8 @@ public final class AsyncMongoCollectionExecutor {
      * @param update the update operations to apply
      * @param options the options to apply to the operation (null uses defaults)
      * @param rowType the class to deserialize the result document into
-     * @return a ContinuableFuture that completes with the found document as the specified type, or {@code null} if no document matches
+     * @return a future containing the requested document, or {@code null} when there is no match,
+     *         including an upsert that inserts while requesting {@code ReturnDocument.BEFORE}
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code update} is null, or if {@code rowType} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
@@ -4528,7 +4477,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously finds and updates a single document using a collection of update operations.
      *
-     * <p>This method performs a non-blocking atomic find-and-update operation where multiple
+     * <p>Submits an atomic find-and-update operation where multiple
      * update operations are combined from a collection. Useful when building dynamic updates
      * from multiple sources or conditions.</p>
      *
@@ -4575,7 +4524,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously finds and updates a single document using a collection of update operations with type conversion.
      *
-     * <p>This method performs a non-blocking atomic find-and-update operation with multiple
+     * <p>Submits an atomic find-and-update operation with multiple
      * update operations and automatic deserialization to the specified type.</p>
      *
      * <p>This overload uses the same aggregation-update pipeline and permitted-stage restrictions
@@ -4640,7 +4589,8 @@ public final class AsyncMongoCollectionExecutor {
      * @param filter the query filter to find the document
      * @param objList the collection of update operations to apply
      * @param options the options to apply to the operation (null uses defaults)
-     * @return a ContinuableFuture that completes with the found document, or {@code null} if no document matches
+     * @return a future containing the requested document, or {@code null} when there is no match,
+     *         including an upsert that inserts while requesting {@code ReturnDocument.BEFORE}
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code objList} is null or empty
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
@@ -4683,7 +4633,8 @@ public final class AsyncMongoCollectionExecutor {
      * @param objList the collection of update operations to apply
      * @param options the options to apply to the operation (null uses defaults)
      * @param rowType the class to deserialize the result document into
-     * @return a ContinuableFuture that completes with the found document as the specified type, or {@code null} if no document matches
+     * @return a future containing the requested document, or {@code null} when there is no match,
+     *         including an upsert that inserts while requesting {@code ReturnDocument.BEFORE}
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code objList} is null or empty, or if {@code rowType} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
@@ -4703,7 +4654,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously finds and replaces a single document atomically.
      *
-     * <p>This method performs a non-blocking atomic find-and-replace operation. It finds the
+     * <p>Submits an atomic find-and-replace operation. It finds the
      * first document matching the filter and replaces it entirely (except the _id) with the
      * replacement document. Returns the document before replacement by default.</p>
      *
@@ -4738,7 +4689,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously finds and replaces a single document atomically with type conversion.
      *
-     * <p>This method performs a non-blocking atomic find-and-replace operation with automatic
+     * <p>Submits an atomic find-and-replace operation with automatic
      * deserialization of the returned document to the specified type.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -4780,7 +4731,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously finds and replaces a single document atomically with custom options.
      *
-     * <p>This method performs a non-blocking atomic find-and-replace operation with additional
+     * <p>Submits an atomic find-and-replace operation with additional
      * control through FindOneAndReplaceOptions. You can specify whether to return the document
      * before or after replacement, enable upsert, and set other behaviors.</p>
      *
@@ -4800,7 +4751,8 @@ public final class AsyncMongoCollectionExecutor {
      * @param filter the query filter to find the document
      * @param replacement the replacement document
      * @param options the options to apply to the operation (null uses defaults)
-     * @return a ContinuableFuture that completes with the found document, or {@code null} if no document matches
+     * @return a future containing the requested document, or {@code null} when there is no match,
+     *         including an upsert that inserts while requesting {@code ReturnDocument.BEFORE}
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code replacement} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
@@ -4826,7 +4778,11 @@ public final class AsyncMongoCollectionExecutor {
      * <pre>{@code
      * FindOneAndReplaceOptions options = new FindOneAndReplaceOptions().projection(Projections.include("name", "email"));
      * async.findOneAndReplace(filter, newUser, options, User.class)
-     *      .thenRunAsync(user -> logUserChange(user));
+     *      .thenRunAsync(user -> {
+     *          if (user != null) {
+     *              logUserChange(user);
+     *          }
+     *      });
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the delegated {@code findOneAndReplace} operation fails while converting documents or
@@ -4840,7 +4796,8 @@ public final class AsyncMongoCollectionExecutor {
      * @param replacement the replacement document
      * @param options the options to apply to the operation (null uses defaults)
      * @param rowType the class to deserialize the result document into
-     * @return a ContinuableFuture that completes with the found document as the specified type, or {@code null} if no document matches
+     * @return a future containing the requested document, or {@code null} when there is no match,
+     *         including an upsert that inserts while requesting {@code ReturnDocument.BEFORE}
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code replacement} is null, or if {@code rowType} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
@@ -4860,7 +4817,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously finds and deletes a single document atomically.
      *
-     * <p>This method performs a non-blocking atomic find-and-delete operation. It finds the
+     * <p>Submits an atomic find-and-delete operation. It finds the
      * first document matching the filter, deletes it, and returns the deleted document.
      * This is useful when you need to retrieve a document while ensuring it's removed.</p>
      *
@@ -4891,13 +4848,17 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously finds and deletes a single document atomically with type conversion.
      *
-     * <p>This method performs a non-blocking atomic find-and-delete operation with automatic
+     * <p>Submits an atomic find-and-delete operation with automatic
      * deserialization of the deleted document to the specified type.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * async.findOneAndDelete(Filters.eq("expired", true), Session.class)
-     *      .thenRunAsync(session -> logExpiredSession(session));
+     *      .thenRunAsync(session -> {
+     *          if (session != null) {
+     *              logExpiredSession(session);
+     *          }
+     *      });
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the delegated {@code findOneAndDelete} operation fails while converting documents or
@@ -4925,7 +4886,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously finds and deletes a single document atomically with custom options.
      *
-     * <p>This method performs a non-blocking atomic find-and-delete operation with additional
+     * <p>Submits an atomic find-and-delete operation with additional
      * control through FindOneAndDeleteOptions. You can specify sort order, projections,
      * and other behaviors for the operation.</p>
      *
@@ -4935,7 +4896,11 @@ public final class AsyncMongoCollectionExecutor {
      *     .sort(Sorts.ascending("priority"))
      *     .projection(Projections.include("taskId", "status"));
      * async.findOneAndDelete(Filters.eq("status", "pending"), options)
-     *      .thenRunAsync(doc -> processNextTask(doc));
+     *      .thenRunAsync(doc -> {
+     *          if (doc != null) {
+     *              processNextTask(doc);
+     *          }
+     *      });
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the delegated {@code findOneAndDelete} operation fails while converting documents or
@@ -4968,7 +4933,11 @@ public final class AsyncMongoCollectionExecutor {
      * <pre>{@code
      * FindOneAndDeleteOptions options = new FindOneAndDeleteOptions().maxTime(5, TimeUnit.SECONDS);
      * async.findOneAndDelete(filter, options, Task.class)
-     *      .thenRunAsync(task -> completeTask(task));
+     *      .thenRunAsync(task -> {
+     *          if (task != null) {
+     *              completeTask(task);
+     *          }
+     *      });
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the delegated {@code findOneAndDelete} operation fails while converting documents or
@@ -4998,7 +4967,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously retrieves distinct values for a specified field.
      *
-     * <p>This method performs a non-blocking operation to get all distinct values of a
+     * <p>Submits an operation to get all distinct values of a
      * specific field across all documents in the collection. Returns the values as a
      * stream of the specified type. This runs MongoDB's native {@code distinct} command, which unwinds an
      * array-valued field: each array element is a separate distinct value (this includes Java array properties,
@@ -5041,7 +5010,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously retrieves distinct values for a specified field with a filter.
      *
-     * <p>This method performs a non-blocking operation to get distinct values of a specific
+     * <p>Submits an operation to get distinct values of a specific
      * field, but only from documents matching the provided filter. Returns the values as
      * a stream of the specified type. As with {@link #distinct(String, Class)}, an array-valued field is
      * unwound: each array element is a separate distinct value.</p>
@@ -5084,7 +5053,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously executes an aggregation pipeline and returns results as Documents.
      *
-     * <p>This method performs a non-blocking aggregation operation using the provided pipeline.
+     * <p>Submits an aggregation operation using the provided pipeline.
      * Aggregation pipelines allow for complex data transformations and analysis operations
      * including filtering, grouping, sorting, and reshaping documents.</p>
      *
@@ -5127,7 +5096,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously executes an aggregation pipeline with type conversion.
      *
-     * <p>This method performs a non-blocking aggregation operation with automatic
+     * <p>Submits an aggregation operation with automatic
      * deserialization of results to the specified type. Useful when the aggregation
      * output matches a known document structure. Result types that can directly hold a {@link Document}
      * (such as {@code Object} or {@link Bson}) receive the raw output documents.</p>
@@ -5136,7 +5105,7 @@ public final class AsyncMongoCollectionExecutor {
      * <pre>{@code
      * List<Bson> pipeline = Arrays.asList(
      *     Aggregates.match(Filters.gte("score", 80)),
-     *     Aggregates.sort(Sorts.descending("score"))
+     *     Aggregates.sort(Sorts.descending("score", "_id"))
      * );
      * async.aggregate(pipeline, StudentResult.class).thenRunAsync(stream ->
      *     stream.limit(10).forEach(result -> System.out.println(result)));
@@ -5174,7 +5143,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously groups documents by a single field.
      *
-     * <p>This method performs a non-blocking group operation on documents by the specified field.
+     * <p>Submits a group operation on documents by the specified field.
      * It's a convenience method that creates an aggregation pipeline with a $group stage; each
      * resulting document is the raw {@code {_id: <field value>}} group document.
      * This is a beta API and may change in future versions.</p>
@@ -5214,7 +5183,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously groups documents by a single field, converting each group to the specified type.
      *
-     * <p>This method performs a non-blocking group operation on documents by the specified field and converts
+     * <p>Submits a group operation on documents by the specified field and converts
      * the results as {@link MongoCollectionExecutor#groupBy(String, Class)} does.
      * {@link Document} results are the raw {@code {_id: <key>}} group documents; other Map, bean, and
      * {@code Object} results receive {@code {<fieldName>: <key>}} rows (a dotted {@code fieldName} such as
@@ -5271,7 +5240,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously groups documents by multiple fields.
      *
-     * <p>This method performs a non-blocking group operation on documents by multiple fields.
+     * <p>Submits a group operation on documents by multiple fields.
      * It's a convenience method that creates an aggregation pipeline with a $group stage
      * for composite grouping; each resulting document is the raw group document whose {@code _id} is the
      * composite key, e.g. {@code {_id: {department: <value>, location: <value>}}}.
@@ -5318,7 +5287,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously groups documents by multiple fields, converting each group to the specified type.
      *
-     * <p>This method performs a non-blocking composite group operation and converts the results as
+     * <p>Submits a composite group operation and converts the results as
      * {@link MongoCollectionExecutor#groupBy(Collection, Class)} does.
      * This is a beta API and may change in future versions.</p>
      *
@@ -5377,10 +5346,8 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously groups documents by a single field and counts frequency in each group.
      *
-     * <p>This method performs a non-blocking group operation that both groups documents by the
-     * specified field and counts the number of documents in each group. It's a convenience method
-     * that creates an aggregation pipeline with a $group stage using a $sum accumulator. Each result is
-     * the raw {@code {_id: <field value>, count: <n>}} group document.</p>
+     * <p>The pipeline uses {@code $group} and {@code $sum} to return one
+     * {@code {_id: <field value>, count: <n>}} document per group.</p>
      *
      * <p>This is a beta API and may change in future versions.</p>
      *
@@ -5431,7 +5398,7 @@ public final class AsyncMongoCollectionExecutor {
      * Asynchronously groups documents by a single field, counts frequency in each group and converts each group to the
      * specified type.
      *
-     * <p>This method performs a non-blocking group-and-count operation and converts the results as
+     * <p>Submits a group-and-count operation and converts the results as
      * {@link MongoCollectionExecutor#groupByAndCount(String, Class)} does.
      * {@link Document} results are the raw {@code {_id: <key>, count: <n>}} group documents; other Map, bean,
      * and {@code Object} results receive {@code {<fieldName>: <key>, count: <n>}} rows. Because each row carries
@@ -5481,10 +5448,8 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously groups documents by multiple fields and counts frequency in each group.
      *
-     * <p>This method performs a non-blocking group operation that groups documents by multiple
-     * fields and counts the number of documents in each group. It's a convenience method that
-     * creates an aggregation pipeline with a $group stage using a $sum accumulator for composite grouping.
-     * Each result is the raw group document {@code {_id: {<field>: <value>, ...}, count: <n>}}.</p>
+     * <p>The pipeline uses {@code $group} and {@code $sum} to return one
+     * {@code {_id: {<field>: <value>, ...}, count: <n>}} document per composite key.</p>
      *
      * <p>Documents that lack one of the group fields and documents holding {@code null} in it form one group; in the
      * {@code _id} key document that field is present with the value {@code null} (for example
@@ -5544,7 +5509,7 @@ public final class AsyncMongoCollectionExecutor {
      * Asynchronously groups documents by multiple fields, counts frequency in each group and converts each group to the
      * specified type.
      *
-     * <p>This method performs a non-blocking composite group-and-count operation and converts the results as
+     * <p>Submits a composite group-and-count operation and converts the results as
      * {@link MongoCollectionExecutor#groupByAndCount(Collection, Class)} does.</p>
      *
      * <p>Documents that lack one of the group fields and documents holding {@code null} in it form one group. In the
@@ -5600,7 +5565,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously executes a map-reduce operation.
      *
-     * <p>This method performs a non-blocking map-reduce operation using JavaScript functions.
+     * <p>Submits a map-reduce operation using JavaScript functions.
      * Note: This method is deprecated as MongoDB recommends using the aggregation framework
      * instead for better performance and functionality.</p>
      *
@@ -5642,7 +5607,7 @@ public final class AsyncMongoCollectionExecutor {
     /**
      * Asynchronously executes a map-reduce operation with type conversion.
      *
-     * <p>This method performs a non-blocking map-reduce operation with automatic
+     * <p>Submits a map-reduce operation with automatic
      * deserialization of results to the specified type. Note: This method is deprecated
      * as MongoDB recommends using the aggregation framework instead.</p>
      *
@@ -5789,28 +5754,17 @@ public final class AsyncMongoCollectionExecutor {
 
         @Override
         public Stream<T> get() throws InterruptedException, ExecutionException {
-            final Stream<T> result = delegate.get();
-
-            // WHY: the stream is the caller's once get has handed it out; this future only holds it so that a cancellation
-            // racing its publication can close it. A completed delegate can no longer be cancelled, so this future must never
-            // close the stream from now on; dropping the reference makes that explicit. (It frees no memory: the delegate
-            // still holds the stream as its result for as long as the future is reachable.)
-            synchronized (this) {
-                stream = null;
-            }
-
-            return result;
+            return delivered(delegate.get());
         }
 
         @Override
         public Stream<T> get(final long timeout, final TimeUnit unit) throws InterruptedException, ExecutionException, TimeoutException {
-            final Stream<T> result = delegate.get(timeout, unit);
+            return delivered(delegate.get(timeout, unit));
+        }
 
-            // the stream is the caller's now: see get()
-            synchronized (this) {
-                stream = null;
-            }
-
+        private synchronized Stream<T> delivered(final Stream<T> result) {
+            // A successful get transfers ownership. The delegate keeps the result available for later get calls.
+            stream = null;
             return result;
         }
     }

@@ -922,7 +922,8 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
         final List<Executable> checks = new ArrayList<>();
 
         for (final Class<?> rowClass : new Class<?>[] { com.landawn.abacus.util.ImmutableMap.class, com.landawn.abacus.util.ImmutableSortedMap.class,
-                com.landawn.abacus.util.ImmutableList.class, com.landawn.abacus.util.ImmutableSet.class }) {
+                com.landawn.abacus.util.ImmutableBiMap.class, java.util.SequencedMap.class, com.landawn.abacus.util.ImmutableList.class,
+                com.landawn.abacus.util.ImmutableSet.class }) {
             checks.add(() -> {
                 final List<?> rows = CassandraExecutor.toList(rows(names, DataTypes.TEXT, values), rowClass);
                 assertEquals(2, rows.size(), rowClass.getSimpleName());
@@ -953,11 +954,9 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
             assertEquals(Map.of("v", "x"), decoded);
         });
 
-        // Pins: mutable and @Entity Map row classes are unchanged; ImmutableBiMap still fails before reading a value.
+        // Mutable and @Entity map rows retain their existing factory.
         checks.add(() -> assertInstanceOf(LinkedHashMap.class, CassandraExecutor.toList(rows(names, DataTypes.TEXT, values), LinkedHashMap.class).get(0)));
         checks.add(() -> assertInstanceOf(R2HEntityMap.class, CassandraExecutor.toList(rows(names, DataTypes.TEXT, values), R2HEntityMap.class).get(0)));
-        checks.add(() -> assertThrows(IllegalArgumentException.class,
-                () -> CassandraExecutor.toList(rows(names, DataTypes.TEXT, values), com.landawn.abacus.util.ImmutableBiMap.class)));
         assertAll(checks);
     }
 
@@ -1106,12 +1105,10 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
         assertAll(checks);
     }
 
-    // r2H (second-pass review): the remaining branches of the final blob-column bind rule (every other wrapper kind of wrappedValue,
-    // the built-in gate for enums, the position guard's boundary). A present wrapper's content follows the
-    // rules of a bare value: an application value is converted by its registered converter, one without a converter stays in its
-    // wrapper (the driver rejects it), text that is not base64 is rejected, a nested wrapper is unwrapped, and a primitive Optional's
-    // number has no blob form. A converter's EMPTY buffer (position 0) is an empty blob and is bound; only a buffer with bytes before
-    // its position and none after it (N.convert's decoding of the value's text) makes the value be bound unchanged.
+    // Nested wrappers follow the same blob rules as bare values. Unsupported content stays in its
+    // wrapper for driver rejection, and invalid Base64 text fails conversion. A converter can return
+    // an empty blob at position zero. A buffer with only consumed bytes signals a text conversion
+    // that produced no usable payload, so the original value goes to the driver.
     @Test
     void r2H_wrapperContentAndConverterBuffersFollowTheBareValueRules() {
         example.cassandra.BlobFixtures.register();
@@ -1173,7 +1170,7 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
     }
 
     // r2X (second-pass cross-check): a row class the factories cannot create and N.convert cannot copy their stand-in into (EnumMap,
-    // whose keys must be enums; AbstractQueue) fails with IllegalArgumentException from asRowClass, through toList (createRowMapper)
+    // whose keys must be enums; AbstractQueue) fails with IllegalArgumentException during row conversion, through toList (createRowMapper)
     // and findFirst (readRow), where the earlier code returned the HashMap / LinkedList stand-in typed as that class. Same as BigQuery/DynamoDB.
     @Test
     void r2X_aRowClassTheStandInCannotBecomeFailsWithIllegalArgumentException() {

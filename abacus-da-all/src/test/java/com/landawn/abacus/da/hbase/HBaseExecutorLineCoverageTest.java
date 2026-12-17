@@ -6,7 +6,6 @@ package com.landawn.abacus.da.hbase;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -20,7 +19,6 @@ import static org.mockito.Mockito.when;
 import java.io.IOException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.logging.Level;
@@ -46,22 +44,15 @@ import com.landawn.abacus.da.MockitoTestBase;
 import com.landawn.abacus.da.hbase.annotation.ColumnFamily;
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.logging.LoggerFactory;
-import com.landawn.abacus.parser.ParserUtil;
-import com.landawn.abacus.parser.ParserUtil.BeanInfo;
-import com.landawn.abacus.parser.ParserUtil.PropInfo;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.HBaseColumn;
-import com.landawn.abacus.util.Tuple;
-import com.landawn.abacus.util.Tuple.Tuple2;
 import com.landawn.abacus.util.function.Function;
 
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
 /**
- * Covers HBaseExecutor lines the existing suites leave unexecuted. Private qualifier
- * and column-map helpers are invoked with real bean metadata; their return values are
- * the contract under test.
+ * Exercises HBase result conversion, qualifier routing, resource handling and error propagation.
  */
 public class HBaseExecutorLineCoverageTest extends MockitoTestBase {
 
@@ -96,7 +87,7 @@ public class HBaseExecutorLineCoverageTest extends MockitoTestBase {
     }
 
     @Test
-    public void toListReturnsDefaultWhenSixArgConversionSeesAnEmptyResult() throws IOException {
+    public void toListReturnsDefaultWhenConversionSeesAnEmptyResult() throws IOException {
         final Result result = mock(Result.class);
         when(result.isEmpty()).thenReturn(false, true);
 
@@ -286,48 +277,51 @@ public class HBaseExecutorLineCoverageTest extends MockitoTestBase {
     }
 
     @Test
-    public void nestedQualifierRoutingFollowsColumnNamesAndNamingVariants() throws Exception {
-        final BeanInfo parent = ParserUtil.getBeanInfo(RoutingParent.class);
+    public void nestedQualifierRoutingFollowsColumnNamesAndNamingVariants() {
+        final RoutingParent exact = HBaseExecutor.toEntity(oneCell("r", "info", "exact_q", "title"), RoutingParent.class);
+        assertEquals("title", exact.nestedExact.titled);
+        assertNull(exact.exactQ);
+        assertNull(exact.otherTitle);
+        assertNull(HBaseExecutor.toEntity(oneCell("r", "info", "missing", "v"), RoutingParent.class).nestedExact);
 
-        assertTrue(invoke(boolean.class, "isNestedBeanQualifier", new Class<?>[] { BeanInfo.class, String.class, String.class, String.class }, parent, "info",
-                "info", "exact_q"));
-        assertFalse(invoke(boolean.class, "isNestedBeanQualifier", new Class<?>[] { BeanInfo.class, String.class, String.class, String.class }, parent, "info",
-                "info", "missing"));
+        final RoutingParent collision = HBaseExecutor.toEntity(oneCell("r", "shared", "user_name", "user"), RoutingParent.class);
+        assertEquals("user", collision.nestedCollision.user_name);
+        assertNull(collision.nestedCollision.userName);
+    }
 
-        final Tuple2<String, Boolean> address = Tuple.of("address", false);
-        final Map<String, Tuple2<String, Boolean>> family = new HashMap<>();
-        family.put("", address);
-        family.put("street", address);
-        assertTrue(
-                invoke(boolean.class, "isSoleRoutableNestedBeanFallback", new Class<?>[] { BeanInfo.class, Map.class, Tuple2.class }, parent, family, address));
+    @Test
+    public void emptyQualifierYieldsToAScalarButPreservesTheOnlyNestedBean() {
+        final Result row = Result.create(List.of(versionedCell("r", "street_name", "", 1, "name"), versionedCell("r", "street_name", "street", 1, "road")));
+        final RoutingParent parent = HBaseExecutor.toEntity(row, RoutingParent.class);
+        assertEquals("name", parent.streetName);
+        assertEquals("road", parent.address.street);
 
-        final Tuple2<String, Boolean> label = Tuple.of("label", false);
-        family.put("", label);
-        assertFalse(
-                invoke(boolean.class, "isSoleRoutableNestedBeanFallback", new Class<?>[] { BeanInfo.class, Map.class, Tuple2.class }, parent, family, label));
+        final RoutingParent scalar = HBaseExecutor.toEntity(oneCell("r", "account_name", "", "first"), RoutingParent.class);
+        assertEquals("first", scalar.account_name);
+        assertNull(scalar.accountName);
+    }
 
-        final PropInfo collision = parent.getPropInfo("nestedCollision");
-        assertFalse(invoke(boolean.class, "readsBackIntoWriter", new Class<?>[] { PropInfo.class, String.class, String.class, String.class }, collision, null,
-                "shared", "user_name"));
+    @Test
+    public void nestedQualifiersRespectExplicitNamesAndExactMatchesBeforeAliases() {
+        for (final String name : List.of("emailAddress", "EmailAddress", "EMAIL_ADDRESS", "email-address")) {
+            final RoutingParent row = HBaseExecutor.toEntity(oneCell("r", "details", name, "alias"), RoutingParent.class);
+            assertEquals("alias", row.details.emailAddress, name);
+            assertNull(row.details.email_address, name);
+        }
 
-        @SuppressWarnings("unchecked")
-        final Map<String, String> nestedColumns = invoke(Map.class, "getNestedColumnFieldNameMap", new Class<?>[] { BeanInfo.class },
-                ParserUtil.getBeanInfo(FixedFamilyNested.class));
-        assertEquals(Map.of("explicit_col", "titled", "emailAddress", "emailAddress", "EmailAddress", "emailAddress", "email_address", "email_address",
-                "EMAIL_ADDRESS", "emailAddress", "email-address", "emailAddress"), nestedColumns);
+        final RoutingParent explicit = HBaseExecutor.toEntity(oneCell("r", "details", "explicit_col", "title"), RoutingParent.class);
+        assertEquals("title", explicit.details.titled);
+        final RoutingParent exact = HBaseExecutor.toEntity(oneCell("r", "details", "email_address", "exact"), RoutingParent.class);
+        assertEquals("exact", exact.details.email_address);
+        assertNull(exact.details.emailAddress);
+    }
 
-        final Tuple2<String, Boolean> primary = Tuple.of("primary", false);
-        final Tuple2<String, Boolean> secondary = Tuple.of("secondary", false);
-        final BeanInfo owner = ParserUtil.getBeanInfo(OwnerParent.class);
-        final Tuple2<String, Boolean> byColumn = invoke(Tuple2.class, "findNestedBeanOwner", new Class<?>[] { BeanInfo.class, List.class, String.class }, owner,
-                List.of(primary, secondary), "city_code");
-        final Tuple2<String, Boolean> byName = invoke(Tuple2.class, "findNestedBeanOwner", new Class<?>[] { BeanInfo.class, List.class, String.class }, owner,
-                List.of(secondary, primary), "street");
-
-        assertEquals("primary", byColumn._1);
-        assertEquals(Boolean.FALSE, byColumn._2);
-        assertEquals("secondary", byName._1);
-        assertEquals(Boolean.FALSE, byName._2);
+    @Test
+    public void twoFlattenedPropertiesCanShareAFamily() {
+        final Result row = Result.create(List.of(versionedCell("r", "info", "city_code", 1, "SFO"), versionedCell("r", "info", "street", 1, "Market")));
+        final OwnerParent owner = HBaseExecutor.toEntity(row, OwnerParent.class);
+        assertEquals("SFO", owner.primary.city);
+        assertEquals("Market", owner.secondary.street);
     }
 
     private static Result oneCell(final String row, final String family, final String qualifier, final String value) {
@@ -475,22 +469,27 @@ public class HBaseExecutorLineCoverageTest extends MockitoTestBase {
 
     @Data
     public static class RoutingParent {
-        private String label;
-
+        @ColumnFamily("street_name")
         private RoutingAddress address;
 
-        @Column("tagged")
-        private RoutingAddress columnBean;
-
-        private RoutingAddress plain;
+        private String streetName;
+        private String account_name;
+        private String accountName;
 
         @ColumnFamily("other")
-        private RoutingAddress otherFam;
+        @Column(name = "exact_q")
+        private String otherTitle;
 
         @ColumnFamily("shared")
         private RoutingCollision nestedCollision;
 
+        @ColumnFamily("info")
         private RoutingExact nestedExact;
+
+        @ColumnFamily("info")
+        private String exactQ;
+
+        private FixedFamilyNested details;
     }
 
     @Data
@@ -508,14 +507,13 @@ public class HBaseExecutorLineCoverageTest extends MockitoTestBase {
     public static class OwnerCity {
         @Column("city_code")
         private String city;
-
-        private String street;
     }
 
     @Data
+    @ColumnFamily("info")
     public static class OwnerParent {
         private OwnerCity primary;
 
-        private OwnerCity secondary;
+        private RoutingAddress secondary;
     }
 }

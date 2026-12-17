@@ -24,8 +24,6 @@ import org.junit.jupiter.api.Test;
 import org.mockito.Mock;
 
 import com.landawn.abacus.da.MockitoTestBase;
-import com.landawn.abacus.da.aws.dynamodb.DynamoDBExecutorLineCoverageTest;
-import com.landawn.abacus.util.InternalUtil;
 import com.landawn.abacus.util.stream.Stream;
 
 import software.amazon.awssdk.services.dynamodb.DynamoDbAsyncClient;
@@ -63,28 +61,24 @@ class AsyncDynamoDBExecutorLineCoverageTest extends MockitoTestBase {
         when(client.query(any(QueryRequest.class))).thenReturn(CompletableFuture.failedFuture(failure));
         when(client.scan(any(ScanRequest.class))).thenReturn(CompletableFuture.failedFuture(failure));
 
-        final Stream<?> query = executor.stream(QueryRequest.builder().tableName("Users").build(), Map.class).join();
-        final Stream<?> scan = executor.scan(ScanRequest.builder().tableName("Users").build(), Map.class).join();
-        final Iterator<?> queryPages = com.landawn.abacus.da.aws.dynamodb.DynamoDBExecutorLineCoverageTest.pageIterator(query, AsyncDynamoDBExecutor.class);
-        final Iterator<?> scanPages = com.landawn.abacus.da.aws.dynamodb.DynamoDBExecutorLineCoverageTest.pageIterator(scan, AsyncDynamoDBExecutor.class);
-
-        assertSame(failure, assertThrows(AssertionError.class, queryPages::hasNext));
-        assertSame(failure, assertThrows(AssertionError.class, scanPages::hasNext));
+        try (Stream<?> query = executor.stream(QueryRequest.builder().tableName("Users").build()).join();
+             Stream<?> scan = executor.scan(ScanRequest.builder().tableName("Users").build()).join()) {
+            assertSame(failure, assertThrows(AssertionError.class, query.iterator()::hasNext));
+            assertSame(failure, assertThrows(AssertionError.class, scan.iterator()::hasNext));
+        }
     }
 
     @Test
-    void queryAndScanPageFailuresWrapANonErrorCause() {
+    void queryAndScanPageFailuresRethrowTheRuntimeCause() {
         final IllegalStateException failure = new IllegalStateException("page failed");
         when(client.query(any(QueryRequest.class))).thenReturn(CompletableFuture.failedFuture(failure));
         when(client.scan(any(ScanRequest.class))).thenReturn(CompletableFuture.failedFuture(failure));
 
-        final Stream<?> query = executor.stream(QueryRequest.builder().tableName("Users").build(), Map.class).join();
-        final Stream<?> scan = executor.scan(ScanRequest.builder().tableName("Users").build(), Map.class).join();
-        final Iterator<?> queryPages = com.landawn.abacus.da.aws.dynamodb.DynamoDBExecutorLineCoverageTest.pageIterator(query, AsyncDynamoDBExecutor.class);
-        final Iterator<?> scanPages = com.landawn.abacus.da.aws.dynamodb.DynamoDBExecutorLineCoverageTest.pageIterator(scan, AsyncDynamoDBExecutor.class);
-
-        assertSame(failure, assertThrows(IllegalStateException.class, queryPages::hasNext));
-        assertSame(failure, assertThrows(IllegalStateException.class, scanPages::hasNext));
+        try (Stream<?> query = executor.stream(QueryRequest.builder().tableName("Users").build()).join();
+             Stream<?> scan = executor.scan(ScanRequest.builder().tableName("Users").build()).join()) {
+            assertSame(failure, assertThrows(IllegalStateException.class, query.iterator()::hasNext));
+            assertSame(failure, assertThrows(IllegalStateException.class, scan.iterator()::hasNext));
+        }
     }
 
     @Test
@@ -92,17 +86,15 @@ class AsyncDynamoDBExecutorLineCoverageTest extends MockitoTestBase {
         when(client.query(any(QueryRequest.class))).thenReturn(CompletableFuture.completedFuture(QueryResponse.builder().build()));
         when(client.scan(any(ScanRequest.class))).thenReturn(CompletableFuture.completedFuture(ScanResponse.builder().build()));
 
-        final Stream<?> query = executor.stream(QueryRequest.builder().tableName("Users").build(), Map.class).join();
-        final Stream<?> scan = executor.scan(ScanRequest.builder().tableName("Users").build(), Map.class).join();
-        final Iterator<?> queryPages = com.landawn.abacus.da.aws.dynamodb.DynamoDBExecutorLineCoverageTest.pageIterator(query, AsyncDynamoDBExecutor.class);
-        final Iterator<?> scanPages = com.landawn.abacus.da.aws.dynamodb.DynamoDBExecutorLineCoverageTest.pageIterator(scan, AsyncDynamoDBExecutor.class);
-
-        assertFalse(queryPages.hasNext());
-        assertFalse(scanPages.hasNext());
-        final NoSuchElementException queryEnd = assertThrows(NoSuchElementException.class, queryPages::next);
-        final NoSuchElementException scanEnd = assertThrows(NoSuchElementException.class, scanPages::next);
-        assertEquals(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX, queryEnd.getMessage());
-        assertEquals(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX, scanEnd.getMessage());
+        try (Stream<?> query = executor.stream(QueryRequest.builder().tableName("Users").build()).join();
+             Stream<?> scan = executor.scan(ScanRequest.builder().tableName("Users").build()).join()) {
+            final Iterator<?> queryRows = query.iterator();
+            final Iterator<?> scanRows = scan.iterator();
+            assertFalse(queryRows.hasNext());
+            assertFalse(scanRows.hasNext());
+            assertThrows(NoSuchElementException.class, queryRows::next);
+            assertThrows(NoSuchElementException.class, scanRows::next);
+        }
     }
 
     @Test

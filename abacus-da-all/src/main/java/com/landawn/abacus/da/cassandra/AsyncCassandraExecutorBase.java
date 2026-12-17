@@ -20,6 +20,7 @@ import java.util.Collection;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.da.cs;
@@ -44,11 +45,9 @@ import com.landawn.abacus.util.stream.Stream;
 /**
  * Abstract base class providing the asynchronous facade for Cassandra executors.
  *
- * <p>This class mirrors the API of {@link CassandraExecutorBase} but returns its results
- * wrapped in {@link ContinuableFuture}, allowing non-blocking execution. Each operation
- * delegates to the wrapped synchronous {@link CassandraExecutorBase} for CQL building and
- * result mapping, while the actual statement execution is performed asynchronously through
- * the abstract {@code execute(...)} methods implemented by concrete subclasses.</p>
+ * <p>Each operation delegates to the backing {@link CassandraExecutorBase} for CQL construction and result
+ * mapping. Concrete subclasses submit statements through the driver asynchronously and expose the result as
+ * a {@link ContinuableFuture}.</p>
  *
  * <p>CQL building, statement preparation, and parameter binding run synchronously on the calling
  * thread, so their failures are thrown directly from the method call. Result mapping (row to entity,
@@ -83,7 +82,8 @@ import com.landawn.abacus.util.stream.Stream;
  *
  * <p>An instance of this class is obtained from the synchronous executor (for example via
  * {@code CassandraExecutor.async()}) and can be converted back to its synchronous counterpart
- * through {@link #sync()}.</p>
+ * through {@link #sync()}. Finish consuming any streams and futures before closing that executor,
+ * which owns the shared driver session.</p>
  *
  * @param <RW> the row type for the Cassandra driver version
  * @param <RS> the result set type for the Cassandra driver version
@@ -171,14 +171,14 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      *
      * @param <T> the entity type
      * @param targetClass the entity class to fetch
-     * @param ids the primary key value(s) identifying the row
+     * @param ids positional values or one key map as described in {@link CassandraExecutorBase#get(Class, Object...)}
      * @return a future whose payload is an {@link Optional} containing the entity, or empty if no
      *         row matches; if more than one row matches, {@code get()} throws an
      *         {@code ExecutionException} whose cause is a
      *         {@link com.landawn.abacus.exception.DuplicateResultException}
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}, if {@code ids} is {@code null} or
      *         empty, if {@code targetClass} is not a bean class, if an id value is {@code null} or an empty character
-     *         sequence, if the length of {@code ids} does not match the registered/annotated key columns of
+     *         sequence, if the positional values or map entries do not match the primary key of
      *         {@code targetClass}, or if an id value is rejected when converted to its column's type (see
      *         <i>Bind Value Conversion</i> in {@link CassandraExecutorBase})
      * @throws RuntimeException if synchronous CQL preparation or parameter binding fails, or the driver rejects request
@@ -217,13 +217,13 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      * @param targetClass the entity class to fetch
      * @param selectPropNames the property names to include in the SELECT clause, or {@code null}
      *                       to select all mapped properties
-     * @param ids the primary key value(s) identifying the row
+     * @param ids positional values or one key map as described in {@link CassandraExecutorBase#get(Class, Object...)}
      * @return a future whose payload is an {@link Optional} containing the entity, or empty if no
      *         row matches; if more than one row matches, {@code get()} throws an {@code ExecutionException} whose cause
      *         is a {@link com.landawn.abacus.exception.DuplicateResultException}
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}, if {@code ids} is {@code null} or
      *         empty, if {@code targetClass} is not a bean class, if an id value is {@code null} or an empty character
-     *         sequence, if the length of {@code ids} does not match the registered/annotated key columns of
+     *         sequence, if the positional values or map entries do not match the primary key of
      *         {@code targetClass}, or if an id value is rejected when converted to its column's type (see
      *         <i>Bind Value Conversion</i> in {@link CassandraExecutorBase})
      * @throws RuntimeException if synchronous CQL preparation or parameter binding fails, or the driver rejects request
@@ -358,13 +358,13 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      *
      * @param <T> the entity type
      * @param targetClass the entity class to fetch
-     * @param ids the primary key value(s) identifying the row
+     * @param ids positional values or one key map as described in {@link CassandraExecutorBase#get(Class, Object...)}
      * @return a future whose payload is the entity instance, or {@code null} if no row matches; if more than one row
      *         matches, {@code get()} throws an {@code ExecutionException} whose cause is a
      *         {@link com.landawn.abacus.exception.DuplicateResultException}
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}, if {@code ids} is {@code null} or
      *         empty, if {@code targetClass} is not a bean class, if an id value is {@code null} or an empty character
-     *         sequence, if the length of {@code ids} does not match the registered/annotated key columns of
+     *         sequence, if the positional values or map entries do not match the primary key of
      *         {@code targetClass}, or if an id value is rejected when converted to its column's type (see
      *         <i>Bind Value Conversion</i> in {@link CassandraExecutorBase})
      * @throws RuntimeException if synchronous CQL preparation or parameter binding fails, or the driver rejects request
@@ -403,13 +403,13 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      * @param targetClass the entity class to fetch
      * @param selectPropNames the property names to include in the SELECT clause, or {@code null}
      *                       to select all mapped properties
-     * @param ids the primary key value(s) identifying the row
+     * @param ids positional values or one key map as described in {@link CassandraExecutorBase#get(Class, Object...)}
      * @return a future whose payload is the entity instance, or {@code null} if no row matches; if more than one row
      *         matches, {@code get()} throws an {@code ExecutionException} whose cause is a
      *         {@link com.landawn.abacus.exception.DuplicateResultException}
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}, if {@code ids} is {@code null} or
      *         empty, if {@code targetClass} is not a bean class, if an id value is {@code null} or an empty character
-     *         sequence, if the length of {@code ids} does not match the registered/annotated key columns of
+     *         sequence, if the positional values or map entries do not match the primary key of
      *         {@code targetClass}, or if an id value is rejected when converted to its column's type (see
      *         <i>Bind Value Conversion</i> in {@link CassandraExecutorBase})
      * @throws RuntimeException if synchronous CQL preparation or parameter binding fails, or the driver rejects request
@@ -521,7 +521,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      * <pre>{@code
      * AsyncCassandraExecutor async = executor.async();
      *
-     * // Typical: fire-and-forget insert, then block to confirm completion.
+     * // Submit the insert, then wait for completion.
      * User u = new User(1L, "Alice");
      * async.insert(u).get(); // returns the driver result set once applied
      *
@@ -596,7 +596,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      * List<User> users = Arrays.asList(new User(1L, "Alice"), new User(2L, "Bob"));
      * async.batchInsert(users, BatchType.LOGGED).get(); // returns the driver result set
      *
-     * // Typical: an UNLOGGED batch for higher-throughput same-partition writes.
+     * // Use an UNLOGGED batch when the writes share a partition.
      * async.batchInsert(users, BatchType.UNLOGGED).get(); // returns the driver result set
      *
      * // Edge: the shipped executors validate the input; an empty list is rejected immediately
@@ -1130,11 +1130,11 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      * }</pre>
      *
      * @param targetClass the entity class identifying the target table
-     * @param ids the primary key value(s) identifying the row(s)
+     * @param ids positional values or one key map as described in {@link CassandraExecutorBase#get(Class, Object...)}
      * @return a future whose payload is the driver result set produced by the DELETE
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}, if {@code ids} is {@code null} or
      *         empty, if {@code targetClass} is not a bean class, if an id value is {@code null} or an empty character
-     *         sequence, if the length of {@code ids} does not match the registered/annotated key columns of
+     *         sequence, if the positional values or map entries do not match the primary key of
      *         {@code targetClass}, or if an id value is rejected when converted to its column's type (see
      *         <i>Bind Value Conversion</i> in {@link CassandraExecutorBase})
      * @throws RuntimeException if synchronous CQL preparation or parameter binding fails, or the driver rejects request
@@ -1168,12 +1168,12 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      * @param targetClass the entity class identifying the target table
      * @param propNamesToDelete the columns to delete; {@code null} deletes the entire row, a
      *                          non-{@code null} value must be non-empty
-     * @param ids the primary key value(s) identifying the row(s)
+     * @param ids positional values or one key map as described in {@link CassandraExecutorBase#get(Class, Object...)}
      * @return a future whose payload is the driver result set produced by the DELETE
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}, if {@code propNamesToDelete} is
      *         non-{@code null} and empty, if {@code ids} is {@code null} or empty, if {@code targetClass} is not a
-     *         bean class, if an id value is {@code null} or an empty character sequence, if the length of {@code ids}
-     *         does not match the registered/annotated key columns of {@code targetClass}, if
+     *         bean class, if a key is null or an empty character sequence, if the positional values or map entries
+     *         do not match the primary key of {@code targetClass}, if
      *         {@code propNamesToDelete} contains a primary-key property, or if an id value is rejected when converted to its
      *         column's type (see <i>Bind Value Conversion</i> in {@link CassandraExecutorBase})
      * @throws RuntimeException if synchronous CQL preparation or parameter binding fails, or the driver rejects request
@@ -1298,14 +1298,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      *         submission; failures after submission are reported by the returned future
      */
     public ContinuableFuture<RS> batchDelete(final Collection<?> entities) throws IllegalArgumentException, RuntimeException {
-        N.checkArgument(N.notEmpty(entities), "'entities' can't be null or empty.");
-
-        final Object firstEntity = N.firstOrNullIfEmpty(entities);
-        N.checkArgNotNull(firstEntity, "The first entity in the collection can't be null.");
-        final Class<?> entityClass = firstEntity.getClass();
-        final Condition cond = CassandraExecutorBase.entityToCondition(entityClass, entities);
-
-        return delete(entityClass, cond);
+        return batchDelete(entities, null);
     }
 
     /**
@@ -1377,12 +1370,12 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      * }</pre>
      *
      * @param targetClass the entity class identifying the target table
-     * @param ids the primary key value(s) to look up
+     * @param ids positional values or one key map as described in {@link CassandraExecutorBase#get(Class, Object...)}
      * @return a future whose payload is {@code true} if at least one matching row exists,
      *         {@code false} otherwise
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}, if {@code ids} is {@code null} or
      *         empty, if {@code targetClass} is not a bean class, if an id value is {@code null} or an empty character
-     *         sequence, if the length of {@code ids} does not match the registered/annotated key columns of
+     *         sequence, if the positional values or map entries do not match the primary key of
      *         {@code targetClass}, or if an id value is rejected when converted to its column's type (see
      *         <i>Bind Value Conversion</i> in {@link CassandraExecutorBase})
      * @throws RuntimeException if synchronous CQL preparation or parameter binding fails, or the driver rejects request
@@ -1627,8 +1620,8 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
     }
 
     /**
-     * Asynchronously executes the supplied CQL query and returns each row as a column-name to
-     * column-value {@code Map}.
+     * Asynchronously executes the supplied CQL query and returns each row as a {@code Map<String, Object>}
+     * keyed by column name in projection order.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1661,7 +1654,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      */
     public final ContinuableFuture<List<Map<String, Object>>> list(final String query, final Object... parameters)
             throws IllegalArgumentException, RuntimeException {
-        return list(CassandraExecutorBase.PROP_MAP_TYPE, query, parameters);
+        return list(CassandraExecutorBase.propertyMapType(), query, parameters);
     }
 
     /**
@@ -1713,7 +1706,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
         return execute(query, parameters).map(memoize(resultSet -> {
             final List<T> result = cassandraExecutor.toList(targetClass, resultSet);
 
-            // WHY: as in the sync list(Class, String, ...): for a raw-row target (Row.class or a supertype) toList returns the
+            // WHY: as in the sync list(Class, String, ...): for Row.class toList returns the
             // driver's ResultSet.all(), which driver 3 returns as the immutable Collections.emptyList() when there is no row
             // (driver 4's result arrives through ResultSets.wrap, whose all() is an ArrayList). A non-empty list is mutable.
             return result.isEmpty() ? new ArrayList<>() : result;
@@ -1964,8 +1957,8 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      * async.stream("SELECT id, name FROM users WHERE status = ?", "active")
      *      .get().forEach(row -> System.out.println(row[0] + "=" + row[1]));
      *
-     * // Typical: count rows by collecting the lazy stream.
-     * long n = async.stream("SELECT id FROM users").get().toList().size(); // total rows
+     * // Count the rows without collecting them into a list.
+     * long n = async.stream("SELECT id FROM users").get().count();
      *
      * // Edge: no matching rows -> the streamed result is empty.
      * boolean empty = async.stream("SELECT id FROM users WHERE id = ?", -1L).get().toList().isEmpty(); // returns true
@@ -2173,8 +2166,8 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
     }
 
     /**
-     * Asynchronously executes the supplied CQL query and returns its first row as a column-name
-     * to column-value {@code Map}.
+     * Asynchronously executes the supplied CQL query and returns its first row as a {@code Map<String, Object>}
+     * keyed by column name in projection order.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2207,7 +2200,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      */
     public final ContinuableFuture<Optional<Map<String, Object>>> findFirst(final String query, final Object... parameters)
             throws IllegalArgumentException, RuntimeException {
-        return findFirst(CassandraExecutorBase.PROP_MAP_TYPE, query, parameters);
+        return findFirst(CassandraExecutorBase.propertyMapType(), query, parameters);
     }
 
     /**
@@ -3029,8 +3022,8 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      * // Typical: read an int from a raw single-column query.
      * int age = async.queryForInt("SELECT age FROM users WHERE id = ?", 1L).get().orElse(0);
      *
-     * // Typical: a COUNT(*) read as an int.
-     * int total = async.queryForInt("SELECT COUNT(*) FROM users").get().orElse(0);
+     * // COUNT(*) returns a 64-bit value.
+     * long total = async.queryForLong("SELECT COUNT(*) FROM users").get().orElse(0L);
      *
      * // Edge: only "no matching row" yields an empty OptionalInt; if a row matches but the
      * // column is NULL, the OptionalInt is PRESENT and holds the primitive default 0.
@@ -3549,7 +3542,8 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
     /**
      * Wraps {@code func} so that it is applied at most once: every later call returns the outcome of
      * the first call (the same result, or the same {@link Throwable} rethrown unchanged: an exception, an error, or a checked
-     * throwable that is neither, thrown sneakily by {@code func}).
+     * throwable that is neither, thrown sneakily by {@code func}). Recursive retrieval from within the mapping
+     * throws {@link IllegalStateException} before it can read a second row from the same cursor.
      *
      * <p>{@link ContinuableFuture#map} re-applies its function inside <i>every</i> {@code get()} call on the
      * returned future. The functions passed to it by this class and its subclasses (the driver 4
@@ -3570,30 +3564,21 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
     }
 
     private static final class MemoizedFunction<T, R> implements Throwables.Function<T, R, Exception> {
-        // Cleared after the first invocation so retained futures release any objects captured by func.
-        private Throwables.Function<? super T, ? extends R, ? extends Exception> func;
-        private boolean applied = false;
-        private R result = null;
-        private Throwable failure = null;
+        // Setting this volatile field to null both releases captured objects and publishes the result or failure.
+        private volatile Throwables.Function<? super T, ? extends R, ? extends Exception> func;
+        private Thread owner;
+        private CompletableFuture<Void> completion;
+        private R result;
+        private Throwable failure;
 
         MemoizedFunction(final Throwables.Function<? super T, ? extends R, ? extends Exception> func) {
             this.func = N.checkArgNotNull(func, cs.func);
         }
 
         @Override
-        public synchronized R apply(final T t) throws Exception {
-            if (!applied) {
-                try {
-                    result = func.apply(t);
-                } catch (final Throwable e) { //NOSONAR
-                    // Every Throwable is cached, not only Exceptions: ContinuableFuture.map reports any Throwable through get(),
-                    // and re-running func after an Error, or after a checked Throwable that is neither an Exception nor an
-                    // Error (sneaky-thrown), would re-read the partially drained cursor and report a different outcome.
-                    failure = e;
-                } finally {
-                    func = null;
-                    applied = true;
-                }
+        public R apply(final T t) throws Exception {
+            if (func != null) {
+                computeOnce(t);
             }
 
             if (failure instanceof final Error error) {
@@ -3605,6 +3590,55 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
             }
 
             return result;
+        }
+
+        private void computeOnce(final T input) {
+            final CompletableFuture<Void> waitFor;
+
+            synchronized (this) {
+                if (func == null) {
+                    return;
+                }
+
+                if (owner == Thread.currentThread()) {
+                    throw new IllegalStateException("Recursive retrieval of a Cassandra result during mapping");
+                }
+
+                if (owner == null) {
+                    owner = Thread.currentThread();
+                    waitFor = null;
+                } else {
+                    if (completion == null) {
+                        completion = new CompletableFuture<>();
+                    }
+
+                    waitFor = completion;
+                }
+            }
+
+            // Mapping may block on more pages. Keep the monitor free while waiting or invoking user code,
+            // and allocate a signal only when concurrent retrievals actually overlap.
+            if (waitFor != null) {
+                waitFor.join();
+                return;
+            }
+
+            try {
+                result = func.apply(input);
+            } catch (final Throwable e) { //NOSONAR
+                // A failure of any kind may have partially consumed the cursor. Replay the original cause.
+                failure = e;
+            } finally {
+                synchronized (this) {
+                    owner = null;
+                    func = null;
+
+                    if (completion != null) {
+                        completion.complete(null);
+                        completion = null;
+                    }
+                }
+            }
         }
 
         // Rethrows a cached Throwable that is neither an Exception nor an Error unchanged, the same way func first threw it.

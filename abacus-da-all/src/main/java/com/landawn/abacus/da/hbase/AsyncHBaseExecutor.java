@@ -41,107 +41,58 @@ import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.stream.Stream;
 
 /**
- * Thread-offloading wrapper for the blocking {@link HBaseExecutor} API. Each operation is submitted
- * to an {@link AsyncExecutor} and represented by a {@link ContinuableFuture}; it does not use HBase's
- * native asynchronous client.
+ * Offloads blocking {@link HBaseExecutor} calls to an {@link AsyncExecutor}. The default
+ * executor runs up to {@code max(64, CPU_CORES * 8)} operations at a time and queues the
+ * rest. Use {@link #sync()} to access the underlying executor, including its typed mappers.
  *
- * <p>All methods in this class are asynchronous counterparts to the synchronous methods in {@link HBaseExecutor}.
- * Each method submits a task that invokes the corresponding synchronous method on the {@link AsyncExecutor}
- * supplied at construction time (or, when none is supplied, on {@link HBaseExecutor#DEFAULT_ASYNC_EXECUTOR},
- * a shared pool of {@code max(64, CPU_CORES * 8)} core threads; its larger maximum size never takes effect
- * because {@link AsyncExecutor} queues further tasks in an unbounded queue, so at most that many operations
- * run at once and later submissions wait). Every method in this class uses that same executor,
- * so the threading model is uniform across operations.</p>
+ * <p>Each call submits one task. Operations can finish in any order. Reuse the returned
+ * {@link ContinuableFuture} for follow-up work. Submitting an append or increment again can
+ * apply the change twice. A failure in the task is reported by {@code get()} as an
+ * {@link java.util.concurrent.ExecutionException}. Required-argument null checks, empty
+ * family checks and task rejection happen on the submitting thread. The worker validates
+ * encoded lengths, including the 127-byte family limit, before accessing the table.</p>
  *
- * <p><b>Ordering guarantees:</b> tasks are submitted to the executor in the order calls are made,
- * but completion order depends on the executor's scheduling and on how long each individual HBase
- * operation takes; concurrent submissions are not serialised. Each returned {@code ContinuableFuture}
- * completes when its single underlying synchronous call returns. A synchronous transform created via
- * {@link ContinuableFuture#map(com.landawn.abacus.util.Throwables.Function)} runs lazily on the thread
- * that calls {@code get()}, and runs again on every {@code get()} call (its result is not cached), whereas
- * the {@code Async} continuations ({@link ContinuableFuture#thenRunAsync},
- * {@link ContinuableFuture#thenCallAsync}, etc.) are dispatched back to the same {@code AsyncExecutor}.
- * Do not {@code map} a scan future through a function that consumes the stream: a second {@code get()}
- * would re-apply it to the already-consumed stream.</p>
+ * <p>{@link ContinuableFuture#thenRunAsync} and {@link ContinuableFuture#thenCallAsync}
+ * dispatch continuations to the same executor.
+ * {@link ContinuableFuture#map(com.landawn.abacus.util.Throwables.Function)} applies its
+ * function on the calling thread each time {@code get()} is invoked. A scan stream can
+ * be consumed only once.</p>
  *
- * <p><b>Arguments are not copied:</b> each task captures the caller's arguments by reference and reads
- * them on a worker thread when it runs. Do not modify a passed collection, {@code Any*} builder or native
- * HBase operation until its future completes (for a scan, until consumption of the returned stream has
- * begun: the scan is read when the scanner opens): the task may or may not see such a change, and neither
- * the HBase operations nor the collections they hold are thread-safe.</p>
+ * <p><b>Scan lifetime</b></p>
+ * <p>The task creates a lazy stream. Opening the table and scanner, fetching rows, and
+ * converting results can block the thread that consumes it. Always close the stream, even
+ * if processing fails or stops early.</p>
  *
- * <p><b>Lifecycle:</b> this wrapper has no {@code close()} of its own; it lives as long as the
- * {@link HBaseExecutor} it wraps. {@link HBaseExecutor#close()} closes the shared {@code Connection} without
- * waiting for submitted tasks and without shutting down the {@link AsyncExecutor}. Calls are still accepted
- * afterwards, but an operation that reaches HBase after the close fails: its future completes with an
- * {@code ExecutionException} (this includes a task that was still queued), and a scan stream fails once it
- * needs rows from the server. Close the executor only after the outstanding futures have completed and
- * their scan streams have been closed.</p>
+ * <p><b>Argument and connection lifetime</b></p>
+ * <p>Operations capture their arguments by reference. Keep collections, byte arrays,
+ * builders and native operations unchanged until the task finishes. For scans, keep them
+ * unchanged until the stream is closed. The HBase client removes successful deletions from
+ * a native {@code List<Delete>} on the worker thread.</p>
  *
- * <h2>Key Features</h2>
- * <ul>
- * <li><strong>Caller-side offloading</strong>: Operations run on worker threads and return a {@code ContinuableFuture}; resolving a future may still block</li>
- * <li><strong>Thread Pool Management</strong>: A single, configurable {@link AsyncExecutor} backs every method</li>
- * <li><strong>Row Key Operations</strong>: Async existence checks, gets, puts, deletes with row key support</li>
- * <li><strong>Batch Operations</strong>: Async batch gets, puts, and deletes for high throughput</li>
- * <li><strong>Scanning</strong>: Async table scans with column family and qualifier filtering</li>
- * <li><strong>Entity Mapping</strong>: {@code get}/{@code scan} overloads taking a {@code Class<T>} convert results to entities here too; only the id-keyed {@code HBaseMapper} CRUD facade is synchronous-only (reachable via {@code sync().mapper(...)})</li>
- * <li><strong>Coprocessor Support</strong>: Async coprocessor execution and batch processing</li>
- * <li><strong>Atomic Operations</strong>: Async increments, appends, and row mutations</li>
- * </ul>
+ * <p>Wait for all tasks to finish and close all scan streams before calling
+ * {@link HBaseExecutor#close()}. Closing the synchronous executor closes the shared HBase
+ * connection without waiting for tasks or shutting down the async executor.</p>
  *
- * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * // Get executor and perform async operations
  * AsyncHBaseExecutor async = hbaseExecutor.async();
+ * ContinuableFuture<User> lookup = async.get("users", AnyGet.of("user123"), User.class);
+ * ContinuableFuture<Void> printed = lookup.thenRunAsync(user -> {
+ *     if (user != null) {
+ *         System.out.println(user);
+ *     }
+ * });
  *
- * // Async existence check
- * ContinuableFuture<Boolean> existsFuture = async.exists("users", AnyGet.of("user123"));
- *
- * // Async get with entity mapping
- * ContinuableFuture<User> userFuture = async.get("users", AnyGet.of("user123"), User.class);
- *
- * // Async batch operations
- * List<AnyPut> puts = Arrays.asList(
- *     AnyPut.of("user1").addColumn("info", "name", "Alice"),
- *     AnyPut.of("user2").addColumn("info", "name", "Bob")
- * );
- * ContinuableFuture<Void> putFuture = async.put("users", puts);
- *
- * // Async scanning with filtering
- * ContinuableFuture<Stream<Result>> scanFuture =
- *     async.scan("users", AnyScan.create().withStartRow("user1").withStopRow("user2"));
- *
- * // Handle the mapped entity on the same AsyncExecutor.
- * async.get("users", AnyGet.of("user123"), User.class)
- *      .thenRunAsync(user -> {
- *          if (user != null) {
- *              System.out.println(user);
- *          }
- *      });
+ * AnyScan scan = AnyScan.create().withStartRow("user1").withStopRow("user2");
+ * try (Stream<Result> rows = async.scan("users", scan).get()) {
+ *     rows.limit(100).forEach(System.out::println);
+ * }
+ * printed.get();
  * }</pre>
  *
- * <h3>Performance Considerations:</h3>
- * <ul>
- * <li><strong>Thread Pool Sizing</strong>: The default pool runs at most {@code max(64, CPU_CORES * 8)} operations at once; further submissions queue</li>
- * <li><strong>Connection Sharing</strong>: Shares the underlying HBase {@code Connection} with the wrapped {@link HBaseExecutor}</li>
- * <li><strong>Resource Management</strong>: Scan streams open and own an HBase {@code ResultScanner} when consumed; close them after use</li>
- * <li><strong>Error Handling</strong>: Exceptions thrown by the underlying call are propagated through the returned {@code ContinuableFuture};
- *     a {@code null} mandatory argument (table name, operation, target type...) is rejected synchronously, before submission, with an
- *     {@link IllegalArgumentException} thrown by the method itself, as are a shut-down or refusing executor
- *     ({@link IllegalStateException}, {@link RejectedExecutionException})</li>
- * </ul>
- *
- * <p><strong>Lazy scan exception:</strong> scan methods submit creation of a lazy
- * {@link Stream}, not execution of the scan itself. The future can therefore complete before a
- * table or scanner has been opened. Opening the scanner and fetching rows happen when the caller
- * consumes the returned stream, on the consuming thread, and may block. The caller owns that
- * stream and must close it.</p>
- *
- * <p><b>Naming convention:</b> method names are identical to the synchronous {@link HBaseExecutor}
- * (the HBase client vocabulary: {@code get}, {@code scan}, {@code put}, {@code delete}, {@code append},
- * {@code increment}, {@code mutateRow}, {@code exists}); each result is wrapped in a
- * {@code ContinuableFuture}.</p>
+ * <p><b>Naming convention</b></p>
+ * <p>Methods retain the synchronous {@link HBaseExecutor} names, including {@code get}, {@code scan},
+ * {@code put}, {@code delete}, {@code append}, {@code increment}, {@code mutateRow} and {@code exists}.
+ * Asynchronous results use {@link ContinuableFuture}.</p>
  *
  * @see HBaseExecutor
  * @see HBaseExecutor#async()
@@ -180,14 +131,9 @@ public final class AsyncHBaseExecutor {
      * the returned instance. Use this when you need to perform blocking operations directly or when
      * integrating with synchronous code paths.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     * HBaseExecutor sync = async.sync();             // returns the wrapped synchronous executor
-     * boolean same = (sync == hbaseExecutor);        // returns true: it is the same instance
-     *
-     * // The returned reference is stable across calls:
-     * boolean stable = (async.sync() == async.sync()); // returns true
+     * HBaseExecutor sync = async.sync();
+     * boolean present = sync.exists("users", AnyGet.of("user123"));
      * }</pre>
      *
      * @return the wrapped {@link HBaseExecutor} instance; never null
@@ -203,23 +149,10 @@ public final class AsyncHBaseExecutor {
      * <p>This is a server-side operation that checks for row existence without transferring
      * any actual cell value to the client, making it efficient for existence checks.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: check an existing row
-     * Boolean present = async.exists("users", new Get(Bytes.toBytes("user123"))).get(); // returns Boolean.TRUE if any cell matches
-     *
-     * // Typical: chain a follow-up action only when present
-     * async.exists("users", new Get(Bytes.toBytes("user123")))
-     *      .thenRunAsync(exists -> { if (exists) System.out.println("user123 exists"); }); // returns ContinuableFuture<Void>
-     *
-     * // Edge: a row that does not exist yields false
-     * Boolean missing = async.exists("users", new Get(Bytes.toBytes("nope"))).get(); // returns Boolean.FALSE
-     *
-     * // Negative: any exception raised by the underlying synchronous call is re-thrown,
-     * // wrapped in an ExecutionException, when the future is resolved via get().
-     * async.exists("badTable", new Get(Bytes.toBytes("k"))).get(); // throws InterruptedException, ExecutionException
+     * Get get = new Get(Bytes.toBytes("user123"));
+     * ContinuableFuture<Boolean> present = async.exists("users", get);
+     * present.thenRunAsync(found -> System.out.println(found)).get();
      * }</pre>
      *
      * @param tableName the name of the HBase table to check
@@ -247,23 +180,10 @@ public final class AsyncHBaseExecutor {
      * that efficiently checks for row existence without transferring data to the client.
      * The returned list will have the same order as the input list.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: batch existence check; result order matches input order
-     * List<Get> gets = Arrays.asList(new Get(Bytes.toBytes("a")), new Get(Bytes.toBytes("b")));
-     * List<Boolean> flags = async.exists("users", gets).get(); // returns e.g. [true, false]; flags.size() == 2
-     *
-     * // Typical: react to the batch result asynchronously
-     * async.exists("users", gets)
-     *      .thenRunAsync(results -> results.forEach(System.out::println)); // returns ContinuableFuture<Void>
-     *
-     * // Edge: an empty input list yields an empty result list
-     * List<Boolean> none = async.exists("users", Collections.<Get>emptyList()).get(); // returns an empty list
-     *
-     * // Negative: any exception from the underlying call surfaces wrapped in ExecutionException
-     * async.exists("badTable", gets).get(); // throws InterruptedException, ExecutionException
+     * List<Get> gets = List.of(new Get(Bytes.toBytes("a")), new Get(Bytes.toBytes("b")));
+     * List<Boolean> flags = async.exists("users", gets).get();
+     * boolean hasB = flags.get(1);
      * }</pre>
      *
      * @param tableName the name of the HBase table to check
@@ -292,21 +212,9 @@ public final class AsyncHBaseExecutor {
      * which allows row keys, column families, and qualifiers to be specified without manual
      * byte-array conversion.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: row-level existence check
-     * Boolean present = async.exists("users", AnyGet.of("user123")).get(); // returns Boolean.TRUE if the row has any cell
-     *
-     * // Typical: narrow the check to a single column
-     * Boolean hasEmail = async.exists("users", AnyGet.of("user123").addColumn("info", "email")).get(); // returns Boolean.TRUE only if that column exists
-     *
-     * // Edge: a non-existent row yields false
-     * Boolean missing = async.exists("users", AnyGet.of("nope")).get(); // returns Boolean.FALSE
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException
-     * async.exists("badTable", AnyGet.of("k")).get(); // throws InterruptedException, ExecutionException
+     * AnyGet get = AnyGet.of("user123").addColumn("info", "email");
+     * boolean hasEmail = async.exists("users", get).get();
      * }</pre>
      *
      * @param tableName the name of the HBase table to check
@@ -334,23 +242,9 @@ public final class AsyncHBaseExecutor {
      * preserves the iteration order of {@code anyGets} so that the i-th entry corresponds to the
      * i-th AnyGet.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: batch existence check; result order matches iteration order
-     * List<AnyGet> gets = Arrays.asList(AnyGet.of("a"), AnyGet.of("b"));
-     * List<Boolean> flags = async.exists("users", gets).get(); // returns e.g. [true, false]; flags.size() == 2
-     *
-     * // Typical: act on the result asynchronously
-     * async.exists("users", gets)
-     *      .thenRunAsync(results -> System.out.println(results)); // returns ContinuableFuture<Void>
-     *
-     * // Edge: an empty collection yields an empty result list
-     * List<Boolean> none = async.exists("users", Collections.<AnyGet>emptyList()).get(); // returns an empty list
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException
-     * async.exists("badTable", gets).get(); // throws InterruptedException, ExecutionException
+     * List<AnyGet> gets = List.of(AnyGet.of("a"), AnyGet.of("b"));
+     * List<Boolean> flags = async.exists("users", gets).get();
      * }</pre>
      *
      * @param tableName the name of the HBase table to check
@@ -381,23 +275,10 @@ public final class AsyncHBaseExecutor {
      * specifications, time ranges, and version limits). If the row does not exist, the Result will
      * be {@linkplain Result#isEmpty() empty}.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: fetch a row and read a cell
-     * Result row = async.get("users", new Get(Bytes.toBytes("user123"))).get(); // returns the row's Result (empty if absent)
+     * Get get = new Get(Bytes.toBytes("user123"));
+     * Result row = async.get("users", get).get();
      * byte[] name = row.getValue(Bytes.toBytes("info"), Bytes.toBytes("name"));
-     *
-     * // Typical: process the Result asynchronously
-     * async.get("users", new Get(Bytes.toBytes("user123")))
-     *      .thenRunAsync(r -> { if (!r.isEmpty()) System.out.println(r); }); // returns ContinuableFuture<Void>
-     *
-     * // Edge: a missing row resolves to an empty Result, not null
-     * Result missing = async.get("users", new Get(Bytes.toBytes("nope"))).get(); // returns a Result where isEmpty() == true
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException
-     * async.get("badTable", new Get(Bytes.toBytes("k"))).get(); // throws InterruptedException, ExecutionException
      * }</pre>
      *
      * @param tableName the name of the HBase table to retrieve from
@@ -427,22 +308,10 @@ public final class AsyncHBaseExecutor {
      * efficient than executing them individually. The returned list maintains the same
      * order as the input list.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: batch fetch; result list is parallel to the input list
-     * List<Get> gets = Arrays.asList(new Get(Bytes.toBytes("a")), new Get(Bytes.toBytes("b")));
-     * List<Result> rows = async.get("users", gets).get(); // returns a list with rows.size() == 2
-     *
-     * // Edge: missing rows are present as empty Results (positions preserved, none dropped)
-     * boolean secondMissing = rows.get(1).isEmpty(); // returns true when row "b" does not exist
-     *
-     * // Edge: an empty input list yields an empty result list
-     * List<Result> none = async.get("users", Collections.<Get>emptyList()).get(); // returns an empty list
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException
-     * async.get("badTable", gets).get(); // throws InterruptedException, ExecutionException
+     * List<Get> gets = List.of(new Get(Bytes.toBytes("a")), new Get(Bytes.toBytes("b")));
+     * List<Result> rows = async.get("users", gets).get();
+     * boolean secondMissing = rows.get(1).isEmpty();
      * }</pre>
      *
      * @param tableName the name of the HBase table to retrieve from
@@ -471,21 +340,9 @@ public final class AsyncHBaseExecutor {
      * <p>Equivalent to {@link #get(String, Get)} but using the fluent {@link AnyGet} wrapper. If
      * the row does not exist, the Result will be {@linkplain Result#isEmpty() empty}.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: fetch the whole row
-     * Result row = async.get("users", AnyGet.of("user123")).get(); // returns the row's Result (empty if absent)
-     *
-     * // Typical: restrict to one column
-     * Result emailOnly = async.get("users", AnyGet.of("user123").addColumn("info", "email")).get(); // returns a Result holding only info:email
-     *
-     * // Edge: a missing row resolves to an empty Result, not null
-     * Result missing = async.get("users", AnyGet.of("nope")).get(); // returns a Result where isEmpty() == true
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException
-     * async.get("badTable", AnyGet.of("k")).get(); // throws InterruptedException, ExecutionException
+     * AnyGet get = AnyGet.of("user123").addColumn("info", "email");
+     * Result email = async.get("users", get).get();
      * }</pre>
      *
      * @param tableName the name of the HBase table to retrieve from
@@ -512,22 +369,10 @@ public final class AsyncHBaseExecutor {
      * <p>The returned list has the same size and order as {@code anyGets}; rows that do not exist
      * are represented by {@linkplain Result#isEmpty() empty} Result entries.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: batch fetch; result list is parallel to the input
-     * List<AnyGet> gets = Arrays.asList(AnyGet.of("a"), AnyGet.of("b"));
-     * List<Result> rows = async.get("users", gets).get(); // returns a list with rows.size() == 2
-     *
-     * // Edge: missing rows are present as empty Results (positions preserved)
-     * boolean firstMissing = rows.get(0).isEmpty(); // returns true when row "a" does not exist
-     *
-     * // Edge: an empty collection yields an empty result list
-     * List<Result> none = async.get("users", Collections.<AnyGet>emptyList()).get(); // returns an empty list
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException
-     * async.get("badTable", gets).get(); // throws InterruptedException, ExecutionException
+     * List<AnyGet> gets = List.of(AnyGet.of("a"), AnyGet.of("b"));
+     * List<Result> rows = async.get("users", gets).get();
+     * boolean firstMissing = rows.get(0).isEmpty();
      * }</pre>
      *
      * @param tableName the name of the HBase table to retrieve from
@@ -555,22 +400,9 @@ public final class AsyncHBaseExecutor {
      * facilities of {@link HBaseExecutor}. If the row does not exist, the conversion returns the
      * target type's default value (for example, {@code null} for a bean type).</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: fetch and map a row to an entity
-     * User user = async.get("users", new Get(Bytes.toBytes("user123")), User.class).get(); // returns a mapped User
-     *
-     * // Typical: continue processing on the async pool
-     * async.get("users", new Get(Bytes.toBytes("user123")), User.class)
-     *      .thenRunAsync(u -> { if (u != null) System.out.println(u); }); // returns ContinuableFuture<Void>
-     *
-     * // Edge: a missing row maps to null (for bean target types)
-     * User missing = async.get("users", new Get(Bytes.toBytes("nope")), User.class).get(); // returns null
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException
-     * async.get("badTable", new Get(Bytes.toBytes("k")), User.class).get(); // throws InterruptedException, ExecutionException
+     * Get get = new Get(Bytes.toBytes("user123"));
+     * User user = async.get("users", get, User.class).get(); // null if the row is missing
      * }</pre>
      *
      * @param <T> the target type for conversion
@@ -601,22 +433,9 @@ public final class AsyncHBaseExecutor {
      * <i>skipped</i>, so the resulting list may contain fewer elements than {@code gets}
      * and does not necessarily correspond positionally to it.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: batch fetch and map; only existing rows appear in the result
-     * List<Get> gets = Arrays.asList(new Get(Bytes.toBytes("a")), new Get(Bytes.toBytes("b")));
-     * List<User> users = async.get("users", gets, User.class).get(); // returns mapped Users; size <= gets.size()
-     *
-     * // Edge: if only "a" exists, the result holds a single element (missing rows dropped, not nulls)
-     * // users.size() == 1 in that case
-     *
-     * // Edge: an empty input list yields an empty result list
-     * List<User> none = async.get("users", Collections.<Get>emptyList(), User.class).get(); // returns an empty list
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException
-     * async.get("badTable", gets, User.class).get(); // throws InterruptedException, ExecutionException
+     * List<Get> gets = List.of(new Get(Bytes.toBytes("a")), new Get(Bytes.toBytes("b")));
+     * List<User> users = async.get("users", gets, User.class).get(); // up to two users
      * }</pre>
      *
      * @param <T> the target type for conversion
@@ -645,22 +464,13 @@ public final class AsyncHBaseExecutor {
      *
      * <p>Equivalent to {@link #get(String, Get, Class)} but using the fluent {@link AnyGet} wrapper.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: fetch and map a single row to an entity
-     * User user = async.get("users", AnyGet.of("user123"), User.class).get(); // returns a mapped User
-     *
-     * // Typical: continue on the async pool
-     * async.get("users", AnyGet.of("user123"), User.class)
-     *      .thenRunAsync(u -> { if (u != null) System.out.println(u); }); // returns ContinuableFuture<Void>
-     *
-     * // Edge: a missing row maps to null (for bean target types)
-     * User missing = async.get("users", AnyGet.of("nope"), User.class).get(); // returns null
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException
-     * async.get("badTable", AnyGet.of("k"), User.class).get(); // throws InterruptedException, ExecutionException
+     * ContinuableFuture<User> lookup = async.get("users", AnyGet.of("user123"), User.class);
+     * lookup.thenRunAsync(user -> {
+     *     if (user != null) {
+     *         System.out.println(user);
+     *     }
+     * }).get();
      * }</pre>
      *
      * @param <T> the target type for conversion
@@ -691,22 +501,9 @@ public final class AsyncHBaseExecutor {
      * <i>skipped</i>, so the resulting list may contain fewer elements than {@code anyGets}
      * and does not necessarily correspond positionally to it.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: batch fetch and map; only existing rows appear in the result
-     * List<AnyGet> gets = Arrays.asList(AnyGet.of("a"), AnyGet.of("b"));
-     * List<User> users = async.get("users", gets, User.class).get(); // returns mapped Users; size <= gets.size()
-     *
-     * // Edge: missing rows are dropped (not represented as null entries)
-     * // if only "a" exists, users.size() == 1
-     *
-     * // Edge: an empty collection yields an empty result list
-     * List<User> none = async.get("users", Collections.<AnyGet>emptyList(), User.class).get(); // returns an empty list
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException
-     * async.get("badTable", gets, User.class).get(); // throws InterruptedException, ExecutionException
+     * List<AnyGet> gets = List.of(AnyGet.of("a"), AnyGet.of("b"));
+     * List<User> users = async.get("users", gets, User.class).get(); // missing rows are omitted
      * }</pre>
      *
      * @param <T> the target type for conversion
@@ -745,31 +542,18 @@ public final class AsyncHBaseExecutor {
      * {@link com.landawn.abacus.exception.UncheckedIOException}, and row-fetch {@link java.io.IOException}s
      * inside {@code ResultScanner.iterator()} throw {@link java.io.UncheckedIOException}.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: consume the stream on the async pool (thenRunAsync takes the resolved value).
-     * // Close the stream after use; it owns the underlying scanner.
-     * async.scan("users", "info")
-     *      .thenRunAsync(stream -> { try (stream) { stream.forEach(System.out::println); } }); // returns ContinuableFuture<Void>
-     *
-     * // Typical: block for the stream, then count rows
-     * try (Stream<Result> s = async.scan("users", "info").get()) {
-     *     long n = s.count(); // returns the number of rows having a cell in family "info"
-     * }                       // throws InterruptedException, ExecutionException
-     *
-     * // Edge: scanning a family with no rows yields an empty (but still closeable) stream
-     * try (Stream<Result> empty = async.scan("emptyTable", "info").get()) {
-     *     long n = empty.count(); // returns 0
-     * }                           // throws InterruptedException, ExecutionException
+     * ContinuableFuture<Stream<Result>> future = async.scan("users", "info");
+     * try (Stream<Result> rows = future.get()) {
+     *     long count = rows.count(); // the scan runs on this thread
+     * }
      * }</pre>
      *
      * @param tableName the name of the HBase table to scan
-     * @param family the column family name to retrieve (as String)
+     * @param family the column family name to retrieve (as String). The encoded name must contain 1 to 127 bytes
      * @return a {@link ContinuableFuture} containing a {@code Stream<Result>} of all rows in the
      *         specified family. Wraps {@link HBaseExecutor#scan(String, String)}.
-     * @throws IllegalArgumentException if {@code tableName} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName} is null, or {@code family} is null or empty
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#scan(String, String)
@@ -779,6 +563,7 @@ public final class AsyncHBaseExecutor {
     public ContinuableFuture<Stream<Result>> scan(final String tableName, final String family)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(tableName, cs.tableName);
+        N.checkArgNotEmpty(family, cs.family);
 
         return asyncExecutor.execute(() -> hbaseExecutor.scan(tableName, family));
     }
@@ -796,33 +581,21 @@ public final class AsyncHBaseExecutor {
      * {@link com.landawn.abacus.exception.UncheckedIOException}, and row-fetch {@link java.io.IOException}s
      * inside {@code ResultScanner.iterator()} throw {@link java.io.UncheckedIOException}.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: map each row's single column to a value on the async pool.
-     * // Close the stream explicitly even though toList() exhausts it.
-     * List<String> names = async.scan("users", "info", "name")
-     *      .thenCallAsync(stream -> {
-     *          try (stream) {
-     *              return stream.map(r -> Bytes.toString(r.getValue(
-     *                      Bytes.toBytes("info"), Bytes.toBytes("name")))).toList();
-     *          }
-     *      })
-     *      .get(); // returns the names; may throw InterruptedException or ExecutionException
-     *
-     * // Edge: a column with no matching rows yields an empty stream
-     * try (Stream<Result> empty = async.scan("users", "info", "missingCol").get()) {
-     *     long n = empty.count(); // returns 0
-     * }                           // throws InterruptedException, ExecutionException
+     * ContinuableFuture<Long> count = async.scan("users", "info", "name").thenCallAsync(rows -> {
+     *     try (rows) {
+     *         return rows.count(); // the scan runs on the async executor
+     *     }
+     * });
+     * long usersWithNames = count.get();
      * }</pre>
      *
      * @param tableName the name of the HBase table to scan
-     * @param family the column family name (as String)
+     * @param family the column family name (as String). The encoded name must contain 1 to 127 bytes
      * @param qualifier the column qualifier name (as String)
      * @return a {@link ContinuableFuture} containing a {@code Stream<Result>} for the specified
      *         column. Wraps {@link HBaseExecutor#scan(String, String, String)}.
-     * @throws IllegalArgumentException if {@code tableName} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName} is null, or {@code family} is null or empty
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#scan(String, String, String)
@@ -832,6 +605,7 @@ public final class AsyncHBaseExecutor {
     public ContinuableFuture<Stream<Result>> scan(final String tableName, final String family, final String qualifier)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(tableName, cs.tableName);
+        N.checkArgNotEmpty(family, cs.family);
 
         return asyncExecutor.execute(() -> hbaseExecutor.scan(tableName, family, qualifier));
     }
@@ -846,35 +620,18 @@ public final class AsyncHBaseExecutor {
      * <p><b>Important:</b> the returned Stream opens and owns an HBase scanner when consumed and must be closed
      * after use.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
      * byte[] family = Bytes.toBytes("info");
-     *
-     * // Typical: block for the stream, then iterate (close it afterwards)
-     * try (Stream<Result> s = async.scan("users", family).get()) {
-     *     long n = s.count(); // returns the number of rows having a cell in family "info"
-     * }                       // throws InterruptedException, ExecutionException
-     *
-     * // Typical: consume on the async pool
-     * async.scan("users", family)
-     *      .thenRunAsync(stream -> { try (stream) { stream.forEach(System.out::println); } }); // returns ContinuableFuture<Void>
-     *
-     * // Negative: the scan stream is lazy, so get() returns a stream successfully even for a bad
-     * // table; on consumption, malformed tableName throws IllegalArgumentException, getTable/getScanner
-     * // IOExceptions throw com.landawn.abacus.exception.UncheckedIOException, and row-fetch IOExceptions
-     * // inside ResultScanner.iterator() throw java.io.UncheckedIOException (TableNotFoundException may
-     * // surface at getScanner or first row fetch depending on client region-location lookup).
-     * try (Stream<Result> s = async.scan("badTable", family).get()) {
-     *     s.count(); // throws UncheckedIOException when opening the scanner or fetching rows
-     * }              // the get() above only throws InterruptedException, ExecutionException
+     * try (Stream<Result> rows = async.scan("users", family).get()) {
+     *     rows.limit(10).forEach(System.out::println);
+     * }
      * }</pre>
      *
      * @param tableName the name of the HBase table to scan
-     * @param family the column family name as a byte array
+     * @param family the column family name as a byte array. The encoded name must contain 1 to 127 bytes
      * @return a {@link ContinuableFuture} containing a {@code Stream<Result>} from the scan. Wraps
      *         {@link HBaseExecutor#scan(String, byte[])}.
-     * @throws IllegalArgumentException if {@code tableName} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName} is null, or {@code family} is null or empty
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#scan(String, byte[])
@@ -884,6 +641,7 @@ public final class AsyncHBaseExecutor {
     public ContinuableFuture<Stream<Result>> scan(final String tableName, final byte[] family)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(tableName, cs.tableName);
+        N.checkArgNotEmpty(family, cs.family);
 
         return asyncExecutor.execute(() -> hbaseExecutor.scan(tableName, family));
     }
@@ -898,38 +656,20 @@ public final class AsyncHBaseExecutor {
      * <p><b>Important:</b> the returned Stream opens and owns an HBase scanner when consumed and must be closed
      * after use.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
      * byte[] family = Bytes.toBytes("info");
      * byte[] qualifier = Bytes.toBytes("name");
-     *
-     * // Typical: block for the column-restricted stream, then count
-     * try (Stream<Result> s = async.scan("users", family, qualifier).get()) {
-     *     long n = s.count(); // returns the number of rows having info:name
-     * }                       // throws InterruptedException, ExecutionException
-     *
-     * // Edge: a qualifier that no row has yields an empty stream
-     * try (Stream<Result> empty = async.scan("users", family, Bytes.toBytes("missing")).get()) {
-     *     long n = empty.count(); // returns 0
-     * }                           // throws InterruptedException, ExecutionException
-     *
-     * // Negative: the scan stream is lazy, so get() returns a stream successfully even for a bad
-     * // table; on consumption, malformed tableName throws IllegalArgumentException, getTable/getScanner
-     * // IOExceptions throw com.landawn.abacus.exception.UncheckedIOException, and row-fetch IOExceptions
-     * // inside ResultScanner.iterator() throw java.io.UncheckedIOException (TableNotFoundException may
-     * // surface at getScanner or first row fetch depending on client region-location lookup).
-     * try (Stream<Result> s = async.scan("badTable", family, qualifier).get()) {
-     *     s.count(); // throws UncheckedIOException when opening the scanner or fetching rows
-     * }              // the get() above only throws InterruptedException, ExecutionException
+     * try (Stream<Result> rows = async.scan("users", family, qualifier).get()) {
+     *     long count = rows.count();
+     * }
      * }</pre>
      *
      * @param tableName the name of the HBase table to scan
-     * @param family the column family name as a byte array
+     * @param family the column family name as a byte array. The encoded name must contain 1 to 127 bytes
      * @param qualifier the column qualifier name as a byte array
      * @return a {@link ContinuableFuture} containing a {@code Stream<Result>} for the specified
      *         column. Wraps {@link HBaseExecutor#scan(String, byte[], byte[])}.
-     * @throws IllegalArgumentException if {@code tableName} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName} is null, or {@code family} is null or empty
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#scan(String, byte[], byte[])
@@ -939,6 +679,7 @@ public final class AsyncHBaseExecutor {
     public ContinuableFuture<Stream<Result>> scan(final String tableName, final byte[] family, final byte[] qualifier)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(tableName, cs.tableName);
+        N.checkArgNotEmpty(family, cs.family);
 
         return asyncExecutor.execute(() -> hbaseExecutor.scan(tableName, family, qualifier));
     }
@@ -953,27 +694,11 @@ public final class AsyncHBaseExecutor {
      * <p><b>Important:</b> the returned Stream opens and owns an HBase scanner when consumed and must be closed
      * after use.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: a bounded scan consumed on the async pool (close the stream after use)
-     * async.scan("users", AnyScan.create().withStartRow("user1").withStopRow("user9").setLimit(100))
-     *      .thenRunAsync(stream -> { try (stream) { stream.forEach(System.out::println); } }); // returns ContinuableFuture<Void>
-     *
-     * // Typical: block for the stream, then collect
-     * try (Stream<Result> s = async.scan("users", AnyScan.create().setLimit(10)).get()) {
-     *     List<Result> first10 = s.toList(); // returns up to 10 rows
-     * }                                      // throws InterruptedException, ExecutionException
-     *
-     * // Negative: the scan stream is lazy, so get() returns a stream successfully even for a bad
-     * // table; on consumption, malformed tableName throws IllegalArgumentException, getTable/getScanner
-     * // IOExceptions throw com.landawn.abacus.exception.UncheckedIOException, and row-fetch IOExceptions
-     * // inside ResultScanner.iterator() throw java.io.UncheckedIOException (TableNotFoundException may
-     * // surface at getScanner or first row fetch depending on client region-location lookup).
-     * try (Stream<Result> s = async.scan("badTable", AnyScan.create()).get()) {
-     *     s.count(); // throws UncheckedIOException when opening the scanner or fetching rows
-     * }              // the get() above only throws InterruptedException, ExecutionException
+     * AnyScan scan = AnyScan.create().withStartRow("user1").withStopRow("user9").setLimit(100);
+     * try (Stream<Result> rows = async.scan("users", scan).get()) {
+     *     List<Result> page = rows.toList();
+     * }
      * }</pre>
      *
      * @param tableName the name of the HBase table to scan
@@ -1005,28 +730,11 @@ public final class AsyncHBaseExecutor {
      * <p><b>Important:</b> the returned Stream opens and owns an HBase scanner when consumed and must be closed
      * after use.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: a native Scan with caching, consumed after blocking for the stream
      * Scan scan = new Scan().withStartRow(Bytes.toBytes("user1")).setCaching(500);
-     * try (Stream<Result> s = async.scan("users", scan).get()) {
-     *     long n = s.count(); // returns the number of rows in [user1, end)
-     * }                       // throws InterruptedException, ExecutionException
-     *
-     * // Typical: consume on the async pool
-     * async.scan("users", new Scan())
-     *      .thenRunAsync(stream -> { try (stream) { stream.forEach(System.out::println); } }); // returns ContinuableFuture<Void>
-     *
-     * // Negative: the scan stream is lazy, so get() returns a stream successfully even for a bad
-     * // table; on consumption, malformed tableName throws IllegalArgumentException, getTable/getScanner
-     * // IOExceptions throw com.landawn.abacus.exception.UncheckedIOException, and row-fetch IOExceptions
-     * // inside ResultScanner.iterator() throw java.io.UncheckedIOException (TableNotFoundException may
-     * // surface at getScanner or first row fetch depending on client region-location lookup).
-     * try (Stream<Result> s = async.scan("badTable", new Scan()).get()) {
-     *     s.count(); // throws UncheckedIOException when opening the scanner or fetching rows
-     * }              // the get() above only throws InterruptedException, ExecutionException
+     * try (Stream<Result> rows = async.scan("users", scan).get()) {
+     *     rows.forEach(System.out::println);
+     * }
      * }</pre>
      *
      * @param tableName the name of the HBase table to scan
@@ -1061,32 +769,21 @@ public final class AsyncHBaseExecutor {
      * {@link com.landawn.abacus.exception.UncheckedIOException}, and row-fetch {@link java.io.IOException}s
      * inside {@code ResultScanner.iterator()} throw {@link java.io.UncheckedIOException}.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: map every row to an entity and process on the async pool (close the stream).
-     * async.scan("users", "info", User.class)
-     *      .thenRunAsync(stream -> { try (stream) { stream.forEach(u -> System.out.println(u.getName())); } }); // returns ContinuableFuture<Void>
-     *
-     * // Typical: block for the stream, then collect entities
-     * try (Stream<User> s = async.scan("users", "info", User.class).get()) {
-     *     List<User> users = s.toList(); // returns the mapped User entities
-     * }                                  // throws InterruptedException, ExecutionException
-     *
-     * // Edge: scanning a family with no rows yields an empty stream
-     * try (Stream<User> empty = async.scan("emptyTable", "info", User.class).get()) {
-     *     long n = empty.count(); // returns 0
-     * }                           // throws InterruptedException, ExecutionException
+     * async.scan("users", "info", User.class).thenRunAsync(users -> {
+     *     try (users) {
+     *         users.forEach(System.out::println);
+     *     }
+     * }).get();
      * }</pre>
      *
      * @param <T> the target type for conversion
      * @param tableName the name of the HBase table to scan
-     * @param family the column family name (as String)
+     * @param family the column family name (as String). The encoded name must contain 1 to 127 bytes
      * @param targetType the class to convert each result to
      * @return a {@link ContinuableFuture} containing a {@code Stream<T>} of converted objects.
      *         Wraps {@link HBaseExecutor#scan(String, String, Class)}.
-     * @throws IllegalArgumentException if {@code tableName} or {@code targetType} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName} or {@code targetType} is null, or {@code family} is null or empty
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#scan(String, String, Class)
@@ -1095,6 +792,7 @@ public final class AsyncHBaseExecutor {
     public <T> ContinuableFuture<Stream<T>> scan(final String tableName, final String family, final Class<T> targetType)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(tableName, cs.tableName);
+        N.checkArgNotEmpty(family, cs.family);
         N.checkArgNotNull(targetType, cs.targetType);
 
         return asyncExecutor.execute(() -> hbaseExecutor.scan(tableName, family, targetType));
@@ -1111,38 +809,20 @@ public final class AsyncHBaseExecutor {
      * <p><b>Important:</b> the returned Stream opens and owns an HBase scanner when consumed and must be closed
      * after use.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: scan a single column and map each row to a value
-     * try (Stream<String> s = async.scan("users", "info", "name", String.class).get()) {
-     *     List<String> names = s.toList(); // returns the per-row mapped values
-     * }                                    // throws InterruptedException, ExecutionException
-     *
-     * // Edge: a column that no row has yields an empty stream
-     * try (Stream<String> empty = async.scan("users", "info", "missingCol", String.class).get()) {
-     *     long n = empty.count(); // returns 0
-     * }                           // throws InterruptedException, ExecutionException
-     *
-     * // Negative: the scan stream is lazy, so get() returns a stream successfully even for a bad
-     * // table; on consumption, malformed tableName throws IllegalArgumentException, getTable/getScanner
-     * // IOExceptions throw com.landawn.abacus.exception.UncheckedIOException, and row-fetch IOExceptions
-     * // inside ResultScanner.iterator() throw java.io.UncheckedIOException (TableNotFoundException may
-     * // surface at getScanner or first row fetch depending on client region-location lookup).
-     * try (Stream<String> s = async.scan("badTable", "info", "name", String.class).get()) {
-     *     s.count(); // throws UncheckedIOException when opening the scanner or fetching rows
-     * }              // the get() above only throws InterruptedException, ExecutionException
+     * try (Stream<String> names = async.scan("users", "info", "name", String.class).get()) {
+     *     List<String> firstTen = names.limit(10).toList();
+     * }
      * }</pre>
      *
      * @param <T> the target type for conversion
      * @param tableName the name of the HBase table to scan
-     * @param family the column family name (as String)
+     * @param family the column family name (as String). The encoded name must contain 1 to 127 bytes
      * @param qualifier the column qualifier name (as String)
      * @param targetType the class to convert each result to
      * @return a {@link ContinuableFuture} containing a {@code Stream<T>} of converted objects.
      *         Wraps {@link HBaseExecutor#scan(String, String, String, Class)}.
-     * @throws IllegalArgumentException if {@code tableName} or {@code targetType} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName} or {@code targetType} is null, or {@code family} is null or empty
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#scan(String, String, String, Class)
@@ -1151,6 +831,7 @@ public final class AsyncHBaseExecutor {
     public <T> ContinuableFuture<Stream<T>> scan(final String tableName, final String family, final String qualifier, final Class<T> targetType)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(tableName, cs.tableName);
+        N.checkArgNotEmpty(family, cs.family);
         N.checkArgNotNull(targetType, cs.targetType);
 
         return asyncExecutor.execute(() -> hbaseExecutor.scan(tableName, family, qualifier, targetType));
@@ -1166,38 +847,20 @@ public final class AsyncHBaseExecutor {
      * <p><b>Important:</b> the returned Stream opens and owns an HBase scanner when consumed and must be closed
      * after use.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
      * byte[] family = Bytes.toBytes("info");
-     *
-     * // Typical: map each row to an entity (close the stream after use)
-     * try (Stream<User> s = async.scan("users", family, User.class).get()) {
-     *     List<User> users = s.toList(); // returns the mapped User entities
-     * }                                  // throws InterruptedException, ExecutionException
-     *
-     * // Edge: an empty table yields an empty stream
-     * try (Stream<User> empty = async.scan("emptyTable", family, User.class).get()) {
-     *     long n = empty.count(); // returns 0
-     * }                           // throws InterruptedException, ExecutionException
-     *
-     * // Negative: the scan stream is lazy, so get() returns a stream successfully even for a bad
-     * // table; on consumption, malformed tableName throws IllegalArgumentException, getTable/getScanner
-     * // IOExceptions throw com.landawn.abacus.exception.UncheckedIOException, and row-fetch IOExceptions
-     * // inside ResultScanner.iterator() throw java.io.UncheckedIOException (TableNotFoundException may
-     * // surface at getScanner or first row fetch depending on client region-location lookup).
-     * try (Stream<User> s = async.scan("badTable", family, User.class).get()) {
-     *     s.count(); // throws UncheckedIOException when opening the scanner or fetching rows
-     * }              // the get() above only throws InterruptedException, ExecutionException
+     * try (Stream<User> users = async.scan("users", family, User.class).get()) {
+     *     List<User> firstTen = users.limit(10).toList();
+     * }
      * }</pre>
      *
      * @param <T> the target type for conversion
      * @param tableName the name of the HBase table to scan
-     * @param family the column family name as a byte array
+     * @param family the column family name as a byte array. The encoded name must contain 1 to 127 bytes
      * @param targetType the class to convert each result to
      * @return a {@link ContinuableFuture} containing a {@code Stream<T>} of converted objects.
      *         Wraps {@link HBaseExecutor#scan(String, byte[], Class)}.
-     * @throws IllegalArgumentException if {@code tableName} or {@code targetType} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName} or {@code targetType} is null, or {@code family} is null or empty
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#scan(String, byte[], Class)
@@ -1206,6 +869,7 @@ public final class AsyncHBaseExecutor {
     public <T> ContinuableFuture<Stream<T>> scan(final String tableName, final byte[] family, final Class<T> targetType)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(tableName, cs.tableName);
+        N.checkArgNotEmpty(family, cs.family);
         N.checkArgNotNull(targetType, cs.targetType);
 
         return asyncExecutor.execute(() -> hbaseExecutor.scan(tableName, family, targetType));
@@ -1221,40 +885,22 @@ public final class AsyncHBaseExecutor {
      * <p><b>Important:</b> the returned Stream opens and owns an HBase scanner when consumed and must be closed
      * after use.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
      * byte[] family = Bytes.toBytes("info");
      * byte[] qualifier = Bytes.toBytes("name");
-     *
-     * // Typical: scan a single column and map each row to a value
-     * try (Stream<String> s = async.scan("users", family, qualifier, String.class).get()) {
-     *     List<String> names = s.toList(); // returns the per-row mapped values
-     * }                                    // throws InterruptedException, ExecutionException
-     *
-     * // Edge: a qualifier no row has yields an empty stream
-     * try (Stream<String> empty = async.scan("users", family, Bytes.toBytes("missing"), String.class).get()) {
-     *     long n = empty.count(); // returns 0
-     * }                           // throws InterruptedException, ExecutionException
-     *
-     * // Negative: the scan stream is lazy, so get() returns a stream successfully even for a bad
-     * // table; on consumption, malformed tableName throws IllegalArgumentException, getTable/getScanner
-     * // IOExceptions throw com.landawn.abacus.exception.UncheckedIOException, and row-fetch IOExceptions
-     * // inside ResultScanner.iterator() throw java.io.UncheckedIOException (TableNotFoundException may
-     * // surface at getScanner or first row fetch depending on client region-location lookup).
-     * try (Stream<String> s = async.scan("badTable", family, qualifier, String.class).get()) {
-     *     s.count(); // throws UncheckedIOException when opening the scanner or fetching rows
-     * }              // the get() above only throws InterruptedException, ExecutionException
+     * try (Stream<String> names = async.scan("users", family, qualifier, String.class).get()) {
+     *     names.forEach(System.out::println);
+     * }
      * }</pre>
      *
      * @param <T> the target type for conversion
      * @param tableName the name of the HBase table to scan
-     * @param family the column family name as a byte array
+     * @param family the column family name as a byte array. The encoded name must contain 1 to 127 bytes
      * @param qualifier the column qualifier name as a byte array
      * @param targetType the class to convert each result to
      * @return a {@link ContinuableFuture} containing a {@code Stream<T>} of converted objects.
      *         Wraps {@link HBaseExecutor#scan(String, byte[], byte[], Class)}.
-     * @throws IllegalArgumentException if {@code tableName} or {@code targetType} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName} or {@code targetType} is null, or {@code family} is null or empty
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#scan(String, byte[], byte[], Class)
@@ -1263,6 +909,7 @@ public final class AsyncHBaseExecutor {
     public <T> ContinuableFuture<Stream<T>> scan(final String tableName, final byte[] family, final byte[] qualifier, final Class<T> targetType)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(tableName, cs.tableName);
+        N.checkArgNotEmpty(family, cs.family);
         N.checkArgNotNull(targetType, cs.targetType);
 
         return asyncExecutor.execute(() -> hbaseExecutor.scan(tableName, family, qualifier, targetType));
@@ -1281,27 +928,11 @@ public final class AsyncHBaseExecutor {
      * <p><b>Important:</b> the returned Stream opens and owns an HBase scanner when consumed and must be closed
      * after use.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: a bounded scan mapped to entities and processed on the async pool (close the stream).
-     * async.scan("users", AnyScan.create().withStartRow("user1").setLimit(50), User.class)
-     *      .thenRunAsync(stream -> { try (stream) { stream.forEach(System.out::println); } }); // returns ContinuableFuture<Void>
-     *
-     * // Typical: block for the stream, then collect entities
-     * try (Stream<User> s = async.scan("users", AnyScan.create().setLimit(50), User.class).get()) {
-     *     List<User> users = s.toList(); // returns up to 50 mapped Users
-     * }                                  // throws InterruptedException, ExecutionException
-     *
-     * // Negative: the scan stream is lazy, so get() returns a stream successfully even for a bad
-     * // table; on consumption, malformed tableName throws IllegalArgumentException, getTable/getScanner
-     * // IOExceptions throw com.landawn.abacus.exception.UncheckedIOException, and row-fetch IOExceptions
-     * // inside ResultScanner.iterator() throw java.io.UncheckedIOException (TableNotFoundException may
-     * // surface at getScanner or first row fetch depending on client region-location lookup).
-     * try (Stream<User> s = async.scan("badTable", AnyScan.create(), User.class).get()) {
-     *     s.count(); // throws UncheckedIOException when opening the scanner or fetching rows
-     * }              // the get() above only throws InterruptedException, ExecutionException
+     * AnyScan scan = AnyScan.create().withStartRow("user1").setLimit(50);
+     * try (Stream<User> users = async.scan("users", scan, User.class).get()) {
+     *     List<User> page = users.toList();
+     * }
      * }</pre>
      *
      * @param <T> the target type for conversion
@@ -1338,28 +969,11 @@ public final class AsyncHBaseExecutor {
      * <p><b>Important:</b> the returned Stream opens and owns an HBase scanner when consumed and must be closed
      * after use.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: a native Scan mapped to entities, consumed after blocking
      * Scan scan = new Scan().withStartRow(Bytes.toBytes("user1")).setCaching(500);
-     * try (Stream<User> s = async.scan("users", scan, User.class).get()) {
-     *     List<User> users = s.toList(); // returns the mapped User entities
-     * }                                  // throws InterruptedException, ExecutionException
-     *
-     * // Typical: process on the async pool
-     * async.scan("users", new Scan(), User.class)
-     *      .thenRunAsync(stream -> { try (stream) { stream.forEach(System.out::println); } }); // returns ContinuableFuture<Void>
-     *
-     * // Negative: the scan stream is lazy, so get() returns a stream successfully even for a bad
-     * // table; on consumption, malformed tableName throws IllegalArgumentException, getTable/getScanner
-     * // IOExceptions throw com.landawn.abacus.exception.UncheckedIOException, and row-fetch IOExceptions
-     * // inside ResultScanner.iterator() throw java.io.UncheckedIOException (TableNotFoundException may
-     * // surface at getScanner or first row fetch depending on client region-location lookup).
-     * try (Stream<User> s = async.scan("badTable", new Scan(), User.class).get()) {
-     *     s.count(); // throws UncheckedIOException when opening the scanner or fetching rows
-     * }              // the get() above only throws InterruptedException, ExecutionException
+     * try (Stream<User> users = async.scan("users", scan, User.class).get()) {
+     *     users.forEach(System.out::println);
+     * }
      * }</pre>
      *
      * @param <T> the target type for conversion
@@ -1393,19 +1007,11 @@ public final class AsyncHBaseExecutor {
      * returned {@link ContinuableFuture} completes with {@code null} when the operation finishes
      * successfully.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     * Put put = new Put(Bytes.toBytes("user123")).addColumn(Bytes.toBytes("info"), Bytes.toBytes("name"), Bytes.toBytes("John"));
-     *
-     * // Typical: block until the put completes
-     * Object done = async.put("users", put).get(); // returns null on success
-     *
-     * // Typical: run a follow-up once the put completes, on the async pool
-     * async.put("users", put).thenRunAsync(() -> System.out.println("Put complete")); // returns ContinuableFuture<Void>
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException
-     * async.put("badTable", put).get(); // throws InterruptedException, ExecutionException
+     * Put put = new Put(Bytes.toBytes("user123"));
+     * put.addColumn(Bytes.toBytes("info"), Bytes.toBytes("name"), Bytes.toBytes("John"));
+     * ContinuableFuture<Void> saved = async.put("users", put);
+     * saved.thenRunAsync(() -> System.out.println("Put complete")).get();
      * }</pre>
      *
      * @param tableName the name of the HBase table to put data into
@@ -1438,22 +1044,13 @@ public final class AsyncHBaseExecutor {
      * individual Put in the list. The returned {@link ContinuableFuture} completes with
      * {@code null} when all put operations finish successfully.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     * List<Put> puts = Arrays.asList(
-     *     new Put(Bytes.toBytes("user1")).addColumn(Bytes.toBytes("info"), Bytes.toBytes("name"), Bytes.toBytes("Alice")),
-     *     new Put(Bytes.toBytes("user2")).addColumn(Bytes.toBytes("info"), Bytes.toBytes("name"), Bytes.toBytes("Bob"))
-     * );
-     *
-     * // Typical: block until all puts complete
-     * Object done = async.put("users", puts).get(); // returns null on success
-     *
-     * // Edge: an empty list is a no-op that still completes successfully
-     * Object none = async.put("users", Collections.<Put>emptyList()).get(); // returns null
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException
-     * async.put("badTable", puts).get(); // throws InterruptedException, ExecutionException
+     * byte[] family = Bytes.toBytes("info");
+     * byte[] name = Bytes.toBytes("name");
+     * List<Put> puts = List.of(
+     *         new Put(Bytes.toBytes("user1")).addColumn(family, name, Bytes.toBytes("Alice")),
+     *         new Put(Bytes.toBytes("user2")).addColumn(family, name, Bytes.toBytes("Bob")));
+     * async.put("users", puts).get();
      * }</pre>
      *
      * @param tableName the name of the HBase table to put data into
@@ -1485,19 +1082,9 @@ public final class AsyncHBaseExecutor {
      * that method for the per-cell overwrite-vs-version semantics. The returned
      * {@link ContinuableFuture} completes with {@code null} when the operation finishes.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: block until the put completes
-     * Object done = async.put("users", AnyPut.of("user123").addColumn("info", "name", "John")).get(); // returns null on success
-     *
-     * // Typical: run a follow-up once the put completes, on the async pool
-     * async.put("users", AnyPut.of("user123").addColumn("info", "name", "John"))
-     *      .thenRunAsync(() -> System.out.println("User saved")); // returns ContinuableFuture<Void>
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException
-     * async.put("badTable", AnyPut.of("user123").addColumn("info", "name", "John")).get(); // throws InterruptedException, ExecutionException
+     * AnyPut put = AnyPut.of("user123").addColumn("info", "name", "John");
+     * async.put("users", put).get();
      * }</pre>
      *
      * @param tableName the name of the HBase table to put data into
@@ -1530,22 +1117,11 @@ public final class AsyncHBaseExecutor {
      * individual AnyPut. The returned {@link ContinuableFuture} completes with {@code null} when
      * all put operations finish successfully.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     * Collection<AnyPut> puts = Arrays.asList(
-     *     AnyPut.of("user1").addColumn("info", "name", "Alice"),
-     *     AnyPut.of("user2").addColumn("info", "name", "Bob")
-     * );
-     *
-     * // Typical: block until all puts complete
-     * Object done = async.put("users", puts).get(); // returns null on success
-     *
-     * // Edge: an empty collection is a no-op that still completes successfully
-     * Object none = async.put("users", Collections.<AnyPut>emptyList()).get(); // returns null
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException
-     * async.put("badTable", puts).get(); // throws InterruptedException, ExecutionException
+     * List<AnyPut> puts = List.of(
+     *         AnyPut.of("user1").addColumn("info", "name", "Alice"),
+     *         AnyPut.of("user2").addColumn("info", "name", "Bob"));
+     * async.put("users", puts).get();
      * }</pre>
      *
      * @param tableName the name of the HBase table to put data into
@@ -1578,22 +1154,10 @@ public final class AsyncHBaseExecutor {
      * an entire row, specific column families, specific qualifiers, or individual versions. The
      * returned {@link ContinuableFuture} completes with {@code null} when the operation finishes.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
      * Delete delete = new Delete(Bytes.toBytes("user123"));
-     *
-     * // Typical: block until the delete completes
-     * Object done = async.delete("users", delete).get(); // returns null on success
-     *
-     * // Typical: run a follow-up once the delete completes, on the async pool
-     * async.delete("users", delete).thenRunAsync(() -> System.out.println("Delete complete")); // returns ContinuableFuture<Void>
-     *
-     * // Edge: deleting a non-existent row still succeeds (no error)
-     * Object missing = async.delete("users", new Delete(Bytes.toBytes("nope"))).get(); // returns null
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException
-     * async.delete("badTable", delete).get(); // throws InterruptedException, ExecutionException
+     * delete.addColumns(Bytes.toBytes("info"), Bytes.toBytes("oldEmail"));
+     * async.delete("users", delete).get(); // remove all versions of info:oldEmail
      * }</pre>
      *
      * @param tableName the name of the HBase table to delete from
@@ -1628,28 +1192,16 @@ public final class AsyncHBaseExecutor {
      * <p>{@code deletes} is handed to {@link HBaseExecutor#delete(String, List)} as-is, and the HBase
      * client <em>modifies</em> it on the worker thread: every successfully applied delete is removed,
      * so once the future completes (also when it fails) the list holds only the deletes that were not
-     * applied. Pass a modifiable list such as an {@link java.util.ArrayList}, and do not read or modify
+     * applied. Pass a modifiable list such as a {@link java.util.ArrayList}, and do not read or modify
      * it until the future completes; with an unmodifiable list ({@code Arrays.asList(...)},
      * {@code List.of(...)}, {@code N.asList(...)}) the deletes are applied and the future then fails
      * with an {@link UnsupportedOperationException} wrapped in an {@code ExecutionException}.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     * List<Delete> deletes = new ArrayList<>(); // must be modifiable: applied deletes are removed from it
-     * deletes.add(new Delete(Bytes.toBytes("user1")));
-     * deletes.add(new Delete(Bytes.toBytes("user2")));
-     *
-     * // Typical: block until all deletes complete
-     * Object done = async.delete("users", deletes).get(); // returns null on success; deletes is then empty
-     *
-     * // Edge: an empty list is a no-op that still completes successfully
-     * Object none = async.delete("users", Collections.<Delete>emptyList()).get(); // returns null
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException. Use a non-empty list:
-     * // deletes is empty by now, and an empty list completes with null without contacting the table.
-     * List<Delete> pending = new ArrayList<>(List.of(new Delete(Bytes.toBytes("user3"))));
-     * async.delete("badTable", pending).get(); // throws InterruptedException, ExecutionException
+     * List<Delete> pending = new ArrayList<>();
+     * pending.add(new Delete(Bytes.toBytes("user1")));
+     * pending.add(new Delete(Bytes.toBytes("user2")));
+     * async.delete("users", pending).get(); // HBase removes successful entries from pending
      * }</pre>
      *
      * @param tableName the name of the HBase table to delete from
@@ -1683,19 +1235,9 @@ public final class AsyncHBaseExecutor {
      * wrapper. The returned {@link ContinuableFuture} completes with {@code null} when the
      * operation finishes.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: block until the delete completes
-     * Object done = async.delete("users", AnyDelete.of("user123")).get(); // returns null on success
-     *
-     * // Typical: run a follow-up once the delete completes, on the async pool
-     * async.delete("users", AnyDelete.of("user123"))
-     *      .thenRunAsync(() -> System.out.println("User deleted")); // returns ContinuableFuture<Void>
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException
-     * async.delete("badTable", AnyDelete.of("user123")).get(); // throws InterruptedException, ExecutionException
+     * AnyDelete delete = AnyDelete.of("user123").addColumn("info", "email");
+     * async.delete("users", delete).get(); // remove only the latest version
      * }</pre>
      *
      * @param tableName the name of the HBase table to delete from
@@ -1727,22 +1269,9 @@ public final class AsyncHBaseExecutor {
      * returned {@link ContinuableFuture} completes with {@code null} when all delete operations
      * finish successfully.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     * Collection<AnyDelete> deletes = Arrays.asList(
-     *     AnyDelete.of("user1"),
-     *     AnyDelete.of("user2").addColumn("info", "email")
-     * );
-     *
-     * // Typical: block until all deletes complete
-     * Object done = async.delete("users", deletes).get(); // returns null on success
-     *
-     * // Edge: an empty collection is a no-op that still completes successfully
-     * Object none = async.delete("users", Collections.<AnyDelete>emptyList()).get(); // returns null
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException
-     * async.delete("badTable", deletes).get(); // throws InterruptedException, ExecutionException
+     * List<AnyDelete> deletes = List.of(AnyDelete.of("user1"), AnyDelete.of("user2").addColumns("info", "email"));
+     * async.delete("users", deletes).get(); // the original list stays intact
      * }</pre>
      *
      * @param tableName the name of the HBase table to delete from
@@ -1776,23 +1305,11 @@ public final class AsyncHBaseExecutor {
      * consistency. The returned {@link ContinuableFuture} completes with {@code null} when the
      * operation finishes.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Setup: a put and a delete on the same row (AnyRowMutations.add throws IOException)
-     * AnyRowMutations rm = AnyRowMutations.of("user123")
-     *     .add(AnyPut.of("user123").addColumn("info", "name", "John").val())
-     *     .add(AnyDelete.of("user123").addColumn("info", "oldEmail").val()); // build the atomic put+delete set
-     *
-     * // Typical: apply both mutations atomically
-     * Object done = async.mutateRow("users", rm).get(); // returns null on success
-     *
-     * // Typical: run a follow-up only after the mutation completes
-     * async.mutateRow("users", rm).thenRunAsync(() -> System.out.println("Row mutated")); // returns ContinuableFuture<Void>
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException
-     * async.mutateRow("badTable", rm).get(); // throws InterruptedException, ExecutionException
+     * AnyRowMutations changes = AnyRowMutations.of("user123")
+     *         .add(AnyPut.of("user123").addColumn("info", "name", "John").val())
+     *         .add(AnyDelete.of("user123").addColumns("info", "oldEmail").val());
+     * async.mutateRow("users", changes).get();
      * }</pre>
      *
      * @param tableName the name of the HBase table
@@ -1826,23 +1343,13 @@ public final class AsyncHBaseExecutor {
      * succeed or all fail. The returned {@link ContinuableFuture} completes with {@code null} when
      * the operation finishes.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Setup: a put and a delete on the same row (RowMutations.add throws IOException)
-     * RowMutations rm = new RowMutations(Bytes.toBytes("user123"));
-     * rm.add(new Put(Bytes.toBytes("user123")).addColumn(Bytes.toBytes("info"), Bytes.toBytes("name"), Bytes.toBytes("John"))); // stage a put on the row
-     * rm.add(new Delete(Bytes.toBytes("user123")).addColumns(Bytes.toBytes("info"), Bytes.toBytes("oldEmail")));                // stage a delete on the same row
-     *
-     * // Typical: apply both mutations atomically
-     * Object done = async.mutateRow("users", rm).get(); // returns null on success
-     *
-     * // Typical: run a follow-up only after the mutation completes
-     * async.mutateRow("users", rm).thenRunAsync(() -> System.out.println("Row mutated")); // returns ContinuableFuture<Void>
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException
-     * async.mutateRow("badTable", rm).get(); // throws InterruptedException, ExecutionException
+     * byte[] row = Bytes.toBytes("user123");
+     * byte[] family = Bytes.toBytes("info");
+     * RowMutations changes = new RowMutations(row);
+     * changes.add(new Put(row).addColumn(family, Bytes.toBytes("name"), Bytes.toBytes("John")));
+     * changes.add(new Delete(row).addColumns(family, Bytes.toBytes("oldEmail")));
+     * async.mutateRow("users", changes).get();
      * }</pre>
      *
      * @param tableName the name of the HBase table
@@ -1877,20 +1384,10 @@ public final class AsyncHBaseExecutor {
      * {@link ContinuableFuture} completes with a {@link Result} containing the new (post-append)
      * cell values. If return-results is disabled, HBase may return {@code null}.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: append to a log column and read back the post-append value
-     * Result r = async.append("users", AnyAppend.of("user123").addColumn("info", "log", "Entry1")).get(); // returns the Result with the new cell values
-     * byte[] log = r.getValue(Bytes.toBytes("info"), Bytes.toBytes("log"));
-     *
-     * // Typical: handle the post-append Result on the async pool
-     * async.append("users", AnyAppend.of("user123").addColumn("info", "log", "Entry2"))
-     *      .thenRunAsync(result -> System.out.println("New value: " + result)); // returns ContinuableFuture<Void>
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException
-     * async.append("badTable", AnyAppend.of("user123").addColumn("info", "log", "x")).get(); // throws InterruptedException, ExecutionException
+     * AnyAppend append = AnyAppend.of("user123").addColumn("info", "log", "Entry1");
+     * Result updated = async.append("users", append).get();
+     * byte[] log = updated.getValue(Bytes.toBytes("info"), Bytes.toBytes("log"));
      * }</pre>
      *
      * @param tableName the name of the HBase table
@@ -1923,19 +1420,11 @@ public final class AsyncHBaseExecutor {
      * {@link ContinuableFuture} completes with the new values; HBase may return {@code null} when
      * {@link Append#setReturnResults(boolean)} is set to {@code false}.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: append to a log column using the native Append API
-     * Append append = new Append(Bytes.toBytes("user123")).addColumn(Bytes.toBytes("info"), Bytes.toBytes("log"), Bytes.toBytes("Entry1"));
-     * Result r = async.append("users", append).get(); // returns the Result with the new cell values
-     *
-     * // Typical: handle the post-append Result on the async pool
-     * async.append("users", append).thenRunAsync(result -> System.out.println(result)); // returns ContinuableFuture<Void>
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException
-     * async.append("badTable", append).get(); // throws InterruptedException, ExecutionException
+     * Append append = new Append(Bytes.toBytes("user123"));
+     * append.addColumn(Bytes.toBytes("info"), Bytes.toBytes("log"), Bytes.toBytes("Entry1"));
+     * ContinuableFuture<Result> updated = async.append("users", append);
+     * updated.thenRunAsync(result -> System.out.println(result)).get();
      * }</pre>
      *
      * @param tableName the name of the HBase table
@@ -1969,21 +1458,10 @@ public final class AsyncHBaseExecutor {
      * disable return-results must not rely on its value. The cells must hold 8-byte long counters, not the decimal text
      * {@code put} and entity mapping write for a number (see {@link HBaseExecutor#increment(String, Increment)}).</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: bump a counter and read the post-increment value from the Result
-     * Result r = async.increment("users", AnyIncrement.of("user123").addColumn("stats", "loginCount", 1)).get(); // returns the Result with the new counter value
-     * long newCount = Bytes.toLong(r.getValue(Bytes.toBytes("stats"), Bytes.toBytes("loginCount")));
-     *
-     * // Typical: handle the post-increment Result on the async pool
-     * async.increment("users", AnyIncrement.of("user123").addColumn("stats", "loginCount", 1))
-     *      .thenRunAsync(result -> System.out.println("New value: " + result)); // returns ContinuableFuture<Void>
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException;
-     * // the get() below throws InterruptedException, ExecutionException
-     * async.increment("badTable", AnyIncrement.of("user123").addColumn("stats", "loginCount", 1)).get();
+     * AnyIncrement increment = AnyIncrement.of("user123").addColumn("stats", "loginCount", 1);
+     * Result updated = async.increment("users", increment).get();
+     * long count = Bytes.toLong(updated.getValue(Bytes.toBytes("stats"), Bytes.toBytes("loginCount")));
      * }</pre>
      *
      * @param tableName the name of the HBase table
@@ -2017,20 +1495,12 @@ public final class AsyncHBaseExecutor {
      * counters, not the decimal text {@code put} and entity mapping write for a number (see
      * {@link HBaseExecutor#increment(String, Increment)}).</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: bump a counter via the native Increment API and read it back
-     * Increment increment = new Increment(Bytes.toBytes("user123")).addColumn(Bytes.toBytes("stats"), Bytes.toBytes("loginCount"), 1L);
-     * Result r = async.increment("users", increment).get();                                       // returns the Result with the new counter value
-     * long count = Bytes.toLong(r.getValue(Bytes.toBytes("stats"), Bytes.toBytes("loginCount"))); // decode the post-increment value
-     *
-     * // Typical: handle the post-increment Result on the async pool
-     * async.increment("users", increment).thenRunAsync(result -> System.out.println(result)); // returns ContinuableFuture<Void>
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException
-     * async.increment("badTable", increment).get(); // throws InterruptedException, ExecutionException
+     * byte[] family = Bytes.toBytes("stats");
+     * byte[] qualifier = Bytes.toBytes("loginCount");
+     * Increment increment = new Increment(Bytes.toBytes("user123")).addColumn(family, qualifier, 1L);
+     * Result updated = async.increment("users", increment).get();
+     * long count = Bytes.toLong(updated.getValue(family, qualifier));
      * }</pre>
      *
      * @param tableName the name of the HBase table
@@ -2063,32 +1533,19 @@ public final class AsyncHBaseExecutor {
      * counter, not the decimal text {@code put} and entity mapping write for a number (see
      * {@link HBaseExecutor#increment(String, Increment)}).</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: increment a counter and read the new value directly
-     * Long newCount = async.incrementColumnValue("users", "user123", "stats", "loginCount", 1).get(); // returns the post-increment value, e.g. 5L
-     *
-     * // Typical: handle the new value on the async pool
-     * async.incrementColumnValue("users", "user123", "stats", "loginCount", 1)
-     *      .thenRunAsync(count -> System.out.println("Login count: " + count)); // returns ContinuableFuture<Void>
-     *
-     * // Edge: a negative amount decrements the counter
-     * Long afterDecrement = async.incrementColumnValue("users", "user123", "stats", "loginCount", -1).get(); // returns the decremented value
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException
-     * async.incrementColumnValue("badTable", "user123", "stats", "loginCount", 1).get(); // throws InterruptedException, ExecutionException
+     * ContinuableFuture<Long> increment = async.incrementColumnValue("users", "user123", "stats", "loginCount", 1);
+     * increment.thenRunAsync(count -> System.out.println(count)).get();
      * }</pre>
      *
      * @param tableName the name of the HBase table
      * @param rowKey the row key (will be converted to bytes)
-     * @param family the column family name (as String)
+     * @param family the column family name (as String). The encoded name must contain 1 to 127 bytes
      * @param qualifier the column qualifier name (as String)
      * @param amount the amount to increment by (can be negative for decrement)
      * @return a {@link ContinuableFuture} containing the new value after the increment. Wraps
      *         {@link HBaseExecutor#incrementColumnValue(String, Object, String, String, long)}.
-     * @throws IllegalArgumentException if {@code tableName} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName} or {@code rowKey} is null, or {@code family} is null or empty
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#incrementColumnValue(String, Object, String, String, long)
@@ -2096,6 +1553,8 @@ public final class AsyncHBaseExecutor {
     public ContinuableFuture<Long> incrementColumnValue(final String tableName, final Object rowKey, final String family, final String qualifier,
             final long amount) throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(tableName, cs.tableName);
+        N.checkArgNotNull(rowKey, cs.rowKey);
+        N.checkArgNotEmpty(family, cs.family);
 
         return asyncExecutor.execute(() -> hbaseExecutor.incrementColumnValue(tableName, rowKey, family, qualifier, amount));
     }
@@ -2109,30 +1568,19 @@ public final class AsyncHBaseExecutor {
      * The returned {@link ContinuableFuture} completes with the new value. The cell must hold an 8-byte long counter, not the
      * decimal text {@code put} and entity mapping write for a number (see {@link HBaseExecutor#increment(String, Increment)}).</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: increment with durable WAL write and read the new value
-     * Long newCount = async.incrementColumnValue("users", "user123", "stats", "loginCount", 1, Durability.SYNC_WAL).get(); // returns the post-increment value
-     *
-     * // Typical: trade durability for throughput (skip the WAL)
-     * Long fast = async.incrementColumnValue("users", "user123", "stats", "loginCount", 1, Durability.SKIP_WAL).get(); // returns the post-increment value
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException;
-     * // the get() below throws InterruptedException, ExecutionException
-     * async.incrementColumnValue("badTable", "user123", "stats", "loginCount", 1, Durability.SYNC_WAL).get();
+     * long count = async.incrementColumnValue("users", "user123", "stats", "loginCount", 1, Durability.SYNC_WAL).get();
      * }</pre>
      *
      * @param tableName the name of the HBase table
      * @param rowKey the row key (will be converted to bytes)
-     * @param family the column family name (as String)
+     * @param family the column family name (as String). The encoded name must contain 1 to 127 bytes
      * @param qualifier the column qualifier name (as String)
      * @param amount the amount to increment by (can be negative for decrement)
      * @param durability the durability level for this operation
      * @return a {@link ContinuableFuture} containing the new value after the increment. Wraps
      *         {@link HBaseExecutor#incrementColumnValue(String, Object, String, String, long, Durability)}.
-     * @throws IllegalArgumentException if {@code tableName} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName} or {@code rowKey} is null, or {@code family} is null or empty
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#incrementColumnValue(String, Object, String, String, long, Durability)
@@ -2141,6 +1589,8 @@ public final class AsyncHBaseExecutor {
     public ContinuableFuture<Long> incrementColumnValue(final String tableName, final Object rowKey, final String family, final String qualifier,
             final long amount, final Durability durability) throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(tableName, cs.tableName);
+        N.checkArgNotNull(rowKey, cs.rowKey);
+        N.checkArgNotEmpty(family, cs.family);
 
         return asyncExecutor.execute(() -> hbaseExecutor.incrementColumnValue(tableName, rowKey, family, qualifier, amount, durability));
     }
@@ -2154,30 +1604,20 @@ public final class AsyncHBaseExecutor {
      * {@link ContinuableFuture} completes with the new value. The cell must hold an 8-byte long counter, not the decimal text
      * {@code put} and entity mapping write for a number (see {@link HBaseExecutor#increment(String, Increment)}).</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
      * byte[] family = Bytes.toBytes("stats");
-     * byte[] qualifier = Bytes.toBytes("loginCount");
-     *
-     * // Typical: increment a counter using byte-array identifiers
-     * Long newCount = async.incrementColumnValue("users", "user123", family, qualifier, 1).get(); // returns the post-increment value
-     *
-     * // Edge: a negative amount decrements the counter
-     * Long afterDecrement = async.incrementColumnValue("users", "user123", family, qualifier, -1).get(); // returns the decremented value
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException
-     * async.incrementColumnValue("badTable", "user123", family, qualifier, 1).get(); // throws InterruptedException, ExecutionException
+     * byte[] qualifier = Bytes.toBytes("credits");
+     * long remaining = async.incrementColumnValue("users", "user123", family, qualifier, -1).get();
      * }</pre>
      *
      * @param tableName the name of the HBase table
      * @param rowKey the row key (will be converted to bytes)
-     * @param family the column family name as a byte array
+     * @param family the column family name as a byte array. The encoded name must contain 1 to 127 bytes
      * @param qualifier the column qualifier name as a byte array
      * @param amount the amount to increment by (can be negative for decrement)
      * @return a {@link ContinuableFuture} containing the new value after the increment. Wraps
      *         {@link HBaseExecutor#incrementColumnValue(String, Object, byte[], byte[], long)}.
-     * @throws IllegalArgumentException if {@code tableName} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName} or {@code rowKey} is null, or {@code family} is null or empty
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#incrementColumnValue(String, Object, byte[], byte[], long)
@@ -2185,6 +1625,8 @@ public final class AsyncHBaseExecutor {
     public ContinuableFuture<Long> incrementColumnValue(final String tableName, final Object rowKey, final byte[] family, final byte[] qualifier,
             final long amount) throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(tableName, cs.tableName);
+        N.checkArgNotNull(rowKey, cs.rowKey);
+        N.checkArgNotEmpty(family, cs.family);
 
         return asyncExecutor.execute(() -> hbaseExecutor.incrementColumnValue(tableName, rowKey, family, qualifier, amount));
     }
@@ -2198,32 +1640,21 @@ public final class AsyncHBaseExecutor {
      * value. The cell must hold an 8-byte long counter, not the decimal text {@code put} and entity mapping write for a number
      * (see {@link HBaseExecutor#increment(String, Increment)}).</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
      * byte[] family = Bytes.toBytes("stats");
      * byte[] qualifier = Bytes.toBytes("loginCount");
-     *
-     * // Typical: durable increment using byte-array identifiers
-     * Long newCount = async.incrementColumnValue("users", "user123", family, qualifier, 1, Durability.SYNC_WAL).get(); // returns the post-increment value
-     *
-     * // Typical: skip the WAL for higher throughput
-     * Long fast = async.incrementColumnValue("users", "user123", family, qualifier, 1, Durability.SKIP_WAL).get(); // returns the post-increment value
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException;
-     * // the get() below throws InterruptedException, ExecutionException
-     * async.incrementColumnValue("badTable", "user123", family, qualifier, 1, Durability.SYNC_WAL).get();
+     * long count = async.incrementColumnValue("users", "user123", family, qualifier, 1, Durability.SYNC_WAL).get();
      * }</pre>
      *
      * @param tableName the name of the HBase table
      * @param rowKey the row key (will be converted to bytes)
-     * @param family the column family name as a byte array
+     * @param family the column family name as a byte array. The encoded name must contain 1 to 127 bytes
      * @param qualifier the column qualifier name as a byte array
      * @param amount the amount to increment by (can be negative for decrement)
      * @param durability the durability level for this operation
      * @return a {@link ContinuableFuture} containing the new value after the increment. Wraps
      *         {@link HBaseExecutor#incrementColumnValue(String, Object, byte[], byte[], long, Durability)}.
-     * @throws IllegalArgumentException if {@code tableName} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName} or {@code rowKey} is null, or {@code family} is null or empty
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#incrementColumnValue(String, Object, byte[], byte[], long, Durability)
@@ -2232,6 +1663,8 @@ public final class AsyncHBaseExecutor {
     public ContinuableFuture<Long> incrementColumnValue(final String tableName, final Object rowKey, final byte[] family, final byte[] qualifier,
             final long amount, final Durability durability) throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(tableName, cs.tableName);
+        N.checkArgNotNull(rowKey, cs.rowKey);
+        N.checkArgNotEmpty(family, cs.family);
 
         return asyncExecutor.execute(() -> hbaseExecutor.incrementColumnValue(tableName, rowKey, family, qualifier, amount, durability));
     }
@@ -2245,24 +1678,9 @@ public final class AsyncHBaseExecutor {
      * the data. The returned {@link ContinuableFuture} completes with the channel that can then be
      * used for coprocessor method invocation.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: obtain the channel for the region hosting "user123"
-     * CoprocessorRpcChannel channel = async.coprocessorService("users", "user123").get(); // returns the RPC channel for that row's region
-     * // ... build a service stub on the channel and invoke an endpoint method ...
-     *
-     * // Typical: use the channel once it is available, on the async pool
-     * async.coprocessorService("users", "user123")
-     *      .thenRunAsync(ch -> System.out.println(ch)); // returns ContinuableFuture<Void>
-     *
-     * // Edge: creating the channel makes no RPC, so a well-formed but non-existent table still yields a
-     * // channel; the missing table is reported only when an endpoint method is invoked through it
-     * CoprocessorRpcChannel unchecked = async.coprocessorService("noSuchTable", "user123").get(); // returns a channel
-     *
-     * // Negative: exceptions from the underlying call (e.g. an illegal table name) surface wrapped in ExecutionException
-     * async.coprocessorService("bad table", "user123").get(); // throws ExecutionException (cause: IllegalArgumentException)
+     * // The region is contacted when a service method uses this channel.
+     * CoprocessorRpcChannel channel = async.coprocessorService("users", "user123").get();
      * }</pre>
      *
      * @param tableName the name of the HBase table
@@ -2293,22 +1711,10 @@ public final class AsyncHBaseExecutor {
      * {@link ContinuableFuture} completes with the aggregated map once every region has
      * responded.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: run a coprocessor endpoint on every selected region from user1 through user9, inclusive.
-     * // MyService is a generated protobuf Service; the Batch.Call invokes one of its methods on each region.
-     * Batch.Call<MyService, Long> call = service -> service.countRows();
-     * ContinuableFuture<Map<byte[], Long>> future = async.coprocessorService("users", MyService.class, "user1", "user9", call); // returns a ContinuableFuture of the per-region map
-     * Map<byte[], Long> perRegion = future.get();                                                                               // returns one entry per region in the range
-     *
-     * // Typical: sum the per-region results once they arrive, on the async pool
-     * async.coprocessorService("users", MyService.class, "user1", "user9", call)
-     *      .thenCallAsync(map -> map.values().stream().mapToLong(Long::longValue).sum()); // returns ContinuableFuture<Long>
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException
-     * async.coprocessorService("badTable", MyService.class, "user1", "user9", call).get(); // throws InterruptedException, ExecutionException
+     * // Given a Batch.Call<MyService, Long> named countRows for your endpoint.
+     * ContinuableFuture<Map<byte[], Long>> counts = async.coprocessorService("users", MyService.class, "user1", "user9", countRows);
+     * long total = counts.thenCallAsync(map -> map.values().stream().mapToLong(Long::longValue).sum()).get();
      * }</pre>
      *
      * @param <T> the coprocessor service type
@@ -2346,23 +1752,12 @@ public final class AsyncHBaseExecutor {
      * all in memory. The returned {@link ContinuableFuture} completes with {@code null} once every
      * coprocessor invocation has finished.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: stream each region's result into a callback as it arrives
-     * Batch.Call<MyService, Long> call = service -> service.countRows();
+     * // Given a Batch.Call<MyService, Long> named countRows for your endpoint.
      * AtomicLong total = new AtomicLong();
-     * Batch.Callback<Long> callback = (region, row, result) -> total.addAndGet(result);
-     * Object done = async.coprocessorService("users", MyService.class, "user1", "user9", call, callback).get(); // returns null when all regions have responded
-     *
-     * // Typical: run a follow-up only after every region has been processed
-     * async.coprocessorService("users", MyService.class, "user1", "user9", call, callback)
-     *      .thenRunAsync(() -> System.out.println("Total = " + total.get())); // returns ContinuableFuture<Void>
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException;
-     * // the get() below throws InterruptedException, ExecutionException
-     * async.coprocessorService("badTable", MyService.class, "user1", "user9", call, callback).get();
+     * Batch.Callback<Long> collect = (region, row, count) -> total.addAndGet(count);
+     * async.coprocessorService("users", MyService.class, "user1", "user9", countRows, collect).get();
+     * System.out.println(total.get());
      * }</pre>
      *
      * @param <T> the coprocessor service type
@@ -2407,21 +1802,12 @@ public final class AsyncHBaseExecutor {
      * returned {@link ContinuableFuture} completes with a map of region names (byte arrays) to their
      * corresponding response messages once every region has responded.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: invoke a protobuf coprocessor method from the user1 region through the user9 region, inclusive.
-     * // methodDescriptor / request / responsePrototype come from your generated protobuf service.
-     * Descriptors.MethodDescriptor methodDescriptor = MyService.getDescriptor().findMethodByName("count");
-     * Message request = CountRequest.getDefaultInstance();
-     * CountResponse responsePrototype = CountResponse.getDefaultInstance();
-     * ContinuableFuture<Map<byte[], CountResponse>> future = async.batchCoprocessorService("users", methodDescriptor, request, "user1", "user9", responsePrototype); // returns a ContinuableFuture of the per-region response map
-     * Map<byte[], CountResponse> perRegion = future.get();                                                                                                           // returns one response message per region in the range
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException;
-     * // the get() below throws InterruptedException, ExecutionException
-     * async.batchCoprocessorService("badTable", methodDescriptor, request, "user1", "user9", responsePrototype).get();
+     * // Use the descriptor and message types generated for your service.
+     * Descriptors.MethodDescriptor method = MyService.getDescriptor().findMethodByName("count");
+     * CountRequest request = CountRequest.getDefaultInstance();
+     * CountResponse prototype = CountResponse.getDefaultInstance();
+     * Map<byte[], CountResponse> counts = async.batchCoprocessorService("users", method, request, "user1", "user9", prototype).get();
      * }</pre>
      *
      * @param <R> the response message type
@@ -2459,25 +1845,12 @@ public final class AsyncHBaseExecutor {
      * of results. The returned {@link ContinuableFuture} completes with {@code null} once every
      * coprocessor invocation has finished.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncHBaseExecutor async = hbaseExecutor.async();
-     *
-     * // Typical: stream each region's protobuf response into a callback as it arrives
-     * Descriptors.MethodDescriptor methodDescriptor = MyService.getDescriptor().findMethodByName("count");
-     * Message request = CountRequest.getDefaultInstance();
-     * CountResponse responsePrototype = CountResponse.getDefaultInstance();
-     * Batch.Callback<CountResponse> callback =
-     *         (region, row, response) -> System.out.println(response);
-     * Object done = async.batchCoprocessorService("users", methodDescriptor, request, "user1", "user9", responsePrototype, callback).get(); // returns null when all regions have responded
-     *
-     * // Typical: run a follow-up only after every region has been processed
-     * async.batchCoprocessorService("users", methodDescriptor, request, "user1", "user9", responsePrototype, callback)
-     *      .thenRunAsync(() -> System.out.println("done")); // returns ContinuableFuture<Void>
-     *
-     * // Negative: exceptions from the underlying call surface wrapped in ExecutionException;
-     * // the get() below throws InterruptedException, ExecutionException
-     * async.batchCoprocessorService("badTable", methodDescriptor, request, "user1", "user9", responsePrototype, callback).get();
+     * Descriptors.MethodDescriptor method = MyService.getDescriptor().findMethodByName("count");
+     * CountRequest request = CountRequest.getDefaultInstance();
+     * CountResponse prototype = CountResponse.getDefaultInstance();
+     * Batch.Callback<CountResponse> print = (region, row, response) -> System.out.println(response);
+     * async.batchCoprocessorService("users", method, request, "user1", "user9", prototype, print).get();
      * }</pre>
      *
      * @param <R> the response message type

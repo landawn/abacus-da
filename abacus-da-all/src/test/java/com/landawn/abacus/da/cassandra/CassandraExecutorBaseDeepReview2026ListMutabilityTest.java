@@ -28,8 +28,8 @@ import com.datastax.oss.driver.api.core.type.codec.registry.CodecRegistry;
 import com.datastax.oss.driver.internal.core.cql.SinglePageResultSet;
 
 /**
- * {@link CassandraExecutorBase#list(Class, String, Object...)} documents a mutable result list. For a raw-row target
- * ({@code Row.class} or a supertype such as {@code Object.class}) the executors return the driver's {@code ResultSet.all()} list,
+ * {@link CassandraExecutorBase#list(Class, String, Object...)} documents a mutable result list. For {@code Row.class}
+ * the executors return the driver's {@code ResultSet.all()} list,
  * which both driver 3 and driver 4 return as the immutable {@code Collections.emptyList()} when there is no row.
  */
 class CassandraExecutorBaseDeepReview2026ListMutabilityTest extends CassandraExecutorBaseTestSupport {

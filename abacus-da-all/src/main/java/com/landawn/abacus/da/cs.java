@@ -367,6 +367,11 @@ public final class cs { // NOSONAR
     public static final String expression = "expression";
 
     /**
+     * Parameter name for an HBase column family.
+     */
+    public static final String family = "family";
+
+    /**
      * Parameter name for a map from HBase column families to their cells or qualifiers.
      */
     public static final String familyMap = "familyMap";

@@ -364,7 +364,7 @@ public class CassandraExecutorTest extends TestBase {
     public void testToListObjectClassReturnsRawRows() {
         // Object.class is assignable from Row, so toList returns the raw driver Row objects
         // (passthrough) without mapping or first-column extraction.
-        when(mockResultSet.all()).thenReturn(Arrays.asList(mockRow));
+        when(mockResultSet.iterator()).thenReturn(List.of(mockRow).iterator());
 
         final List<Object> result = CassandraExecutor.toList(mockResultSet, Object.class);
 
@@ -786,6 +786,20 @@ public class CassandraExecutorTest extends TestBase {
     // Resource lifecycle
 
     @Test
+    public void tryWithResourcesClosesTheSessionOnFailure() {
+        final IllegalStateException expected = new IllegalStateException("mapper failed");
+        final IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> {
+            try (CassandraExecutor owned = executor) {
+                assertSame(mockSession, owned.session());
+                throw expected;
+            }
+        });
+
+        assertSame(expected, thrown);
+        verify(mockSession).close();
+    }
+
+    @Test
     public void testClose() {
         when(mockSession.isClosed()).thenReturn(false);
         executor.close();
@@ -825,8 +839,8 @@ public class CassandraExecutorTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.UDTCodec.create(mockSession, "ks", null, Map.class));
         assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.UDTCodec.create(mockSession, "ks", "udt", null));
 
-        // A null user type is still accepted at construction (the driver's udtOf codec does not validate it).
-        assertNotNull(CassandraExecutor.UDTCodec.create((com.datastax.oss.driver.api.core.type.UserDefinedType) null, Map.class));
+        assertThrows(IllegalArgumentException.class,
+                () -> CassandraExecutor.UDTCodec.create((com.datastax.oss.driver.api.core.type.UserDefinedType) null, Map.class));
     }
 
     @Test
@@ -1119,11 +1133,11 @@ public class CassandraExecutorTest extends TestBase {
         when(displayCol.getName()).thenReturn(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("display"));
         when(mockRow.getColumnDefinitions()).thenReturn(cols);
         when(mockRow.getObject(0)).thenReturn("n1");
-        when(mockRow.getObject(1)).thenReturn("stored");
 
         final SliceNReadOnlyChild entity = CassandraExecutor.toEntity(mockRow, SliceNReadOnlyChild.class);
         assertEquals("n1", entity.getName());
         assertEquals("computed", entity.getDisplay());
+        org.mockito.Mockito.verify(mockRow, org.mockito.Mockito.never()).getObject(1);
 
         // Same for a UDT decoded into such a bean.
         final com.datastax.oss.driver.api.core.type.UserDefinedType userType = new com.datastax.oss.driver.internal.core.type.DefaultUserDefinedType(

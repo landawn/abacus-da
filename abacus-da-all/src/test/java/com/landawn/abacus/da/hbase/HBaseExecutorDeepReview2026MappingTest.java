@@ -1262,14 +1262,13 @@ class HBaseExecutorDeepReview2026MappingTest {
         final RowKeyVariantEntity source = new RowKeyVariantEntity();
         source.setId("r2");
         source.setX("xv");
-        source.setAddr(new IdStreet(null, "st"));
-
-        // (addr.id is not round-tripped: its ("addr", "id") cell is the row key's own coordinate, which ignores it, as before.)
+        source.setAddr(new IdStreet("child-id", "st"));
         assertAll(Arrays.stream(NamingPolicy.values()).map(policy -> (Executable) () -> {
             final RowKeyVariantEntity read = HBaseExecutor.toEntity(toResult(AnyPut.create(source, policy)), RowKeyVariantEntity.class);
 
             assertEquals("r2", read.getId(), policy.name());
             assertEquals("xv", read.getX(), policy.name());
+            assertEquals("child-id", read.getAddr().getId(), policy.name());
             assertEquals("st", read.getAddr().getStreet(), policy.name());
         }));
     }
@@ -1342,7 +1341,7 @@ class HBaseExecutorDeepReview2026MappingTest {
     // ("user_name", "k") has no entry of its own (x registered family "user_name" first) and is listed for two properties: the
     // row key userName (its SNAKE_CASE family) and userNAME (also "user_name" under SNAKE_CASE). AnyPut.create never writes the
     // row key, so only userNAME writes that cell, yet it was marked contested and a SNAKE_CASE write of userNAME read back as
-    // null. (Under UPPER_CAMEL/SCREAMING_SNAKE/KEBAB its cell is one the row key registered itself, which ignores mapped cells.)
+    // null. Other policies can also map it directly to the row key, which must not displace the actual writer.
     @Test
     void cellSharedOnlyWithTheRowKeyReadsBackIntoItsOneWriter() {
         final RowKeySharedCellEntity source = new RowKeySharedCellEntity();
@@ -1355,10 +1354,7 @@ class HBaseExecutorDeepReview2026MappingTest {
 
             assertEquals("rk", read.getUserName(), policy.name());
             assertEquals("xv", read.getX(), policy.name());
-
-            if (policy == NamingPolicy.CAMEL_CASE || policy == NamingPolicy.SNAKE_CASE || policy == NamingPolicy.NO_CHANGE) {
-                assertEquals("v", read.getUserNAME(), policy.name());
-            }
+            assertEquals("v", read.getUserNAME(), policy.name());
         }));
     }
 

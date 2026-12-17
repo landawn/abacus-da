@@ -15,15 +15,21 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.SequencedMap;
+import java.util.Set;
 
 import org.junit.jupiter.api.Test;
 
 import com.amazonaws.services.dynamodbv2.model.AttributeValue;
+import com.amazonaws.services.dynamodbv2.model.QueryResult;
 import com.landawn.abacus.annotation.JsonXmlConfig;
 import com.landawn.abacus.annotation.JsonXmlField;
 import com.landawn.abacus.util.EnumType;
+import com.landawn.abacus.util.Fraction;
 import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.N;
+
+import software.amazon.awssdk.services.dynamodb.model.QueryResponse;
 
 public class DynamoDBMetadataRegressionTest {
     @Test
@@ -158,6 +164,238 @@ public class DynamoDBMetadataRegressionTest {
                 }
             }
         }
+    }
+
+    @Test
+    public void legacyNestedNumbersAndMapKeysPreserveDistinctDecimals() {
+        final AttributeValue number = new AttributeValue().withN("9007199254740993.01");
+        final AttributeValue leaf = new AttributeValue().withM(Map.of("scalar", number, "wrapped", number));
+        final AttributeValue keys = new AttributeValue()
+                .withM(Map.of("9007199254740993.01", new AttributeValue("first"), "9007199254740993.02", new AttributeValue("second")));
+
+        assertExactNumbers(DynamoDBExecutor.toEntity(Map.of("single", leaf, "children", new AttributeValue().withL(leaf), "numbers",
+                new AttributeValue().withL(number), "keys", keys, "wrapped", number), ExactNumbers.class));
+    }
+
+    @Test
+    public void v2NestedNumbersAndMapKeysPreserveDistinctDecimals() {
+        final var number = software.amazon.awssdk.services.dynamodb.model.AttributeValue.fromN("9007199254740993.01");
+        final var leaf = software.amazon.awssdk.services.dynamodb.model.AttributeValue.fromM(Map.of("scalar", number, "wrapped", number));
+        final var keys = software.amazon.awssdk.services.dynamodb.model.AttributeValue
+                .fromM(Map.of("9007199254740993.01", software.amazon.awssdk.services.dynamodb.model.AttributeValue.fromS("first"), "9007199254740993.02",
+                        software.amazon.awssdk.services.dynamodb.model.AttributeValue.fromS("second")));
+
+        assertExactNumbers(com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toEntity(
+                Map.of("single", leaf, "children", software.amazon.awssdk.services.dynamodb.model.AttributeValue.fromL(List.of(leaf)), "numbers",
+                        software.amazon.awssdk.services.dynamodb.model.AttributeValue.fromL(List.of(number)), "keys", keys, "wrapped", number),
+                ExactNumbers.class));
+    }
+
+    private static void assertExactNumbers(final ExactNumbers actual) {
+        final BigDecimal first = new BigDecimal("9007199254740993.01");
+        final DecimalLeaf expected = new DecimalLeaf(first, Optional.of(first));
+        assertEquals(expected, actual.single());
+        assertEquals(List.of(expected), actual.children());
+        assertEquals(List.of(first), actual.numbers());
+        assertEquals(Optional.of(first), actual.wrapped().value());
+        // Both decimals would round to the same Double, losing an entire entry.
+        assertEquals(Map.of(Optional.of(first), "first", Optional.of(new BigDecimal("9007199254740993.02")), "second"), actual.keys());
+    }
+
+    public record DecimalLeaf(Number scalar, Optional<Number> wrapped) {
+    }
+
+    public record Ratios(List<Number> measurements, Map<String, Number> lookup, DecimalLeaf child) {
+    }
+
+    public record Scores(Set<Number> scores, Map<Number, String> labels) {
+    }
+
+    @Test
+    void distinctDecimalSpellingsInStoredKeysAndSetMembersRoundTrip() {
+        final BigDecimal scaled = new BigDecimal("1.00");
+        final Scores expected = new Scores(Set.of(1.0d, scaled), Map.of(1.0d, "double", scaled, "scaled"));
+        DynamoDBTypedMappingRegressionTest.forEachSdk(sdk -> assertEquals(expected, sdk.roundTrip(expected, Scores.class)));
+    }
+
+    public record Statistics(List<Number> values, Optional<Number> average, DecimalLeaf details) {
+    }
+
+    public record NativeStatistics(DecimalLeaf child, List<DecimalLeaf> children, List<Optional<Number>> readings, Map<String, Optional<Number>> indexed) {
+    }
+
+    public record NativeKeys(Map<Optional<Number>, byte[]> bytes, Map<Optional<Number>, ByteBuffer> buffers, NativeIndex child) {
+    }
+
+    public record NativeIndex(SequencedMap<Optional<Number>, Optional<Number>> entries) {
+    }
+
+    @Test
+    void nonFiniteWrapperTextBelongsToStringValuesAndNeverToNativeMapKeys() {
+        DynamoDBTypedMappingRegressionTest.forEachSdk(sdk -> {
+            final String key = "9007199254740993.12345678901234567890";
+            final Optional<Number> expected = Optional.of(new BigDecimal(key));
+            final NativeKeys item = sdk.read(Map.of("bytes", Map.of(key, ByteBuffer.wrap(new byte[] { 1, 2 })), "child", Map.of("entries", Map.of(key, "NaN"))),
+                    NativeKeys.class);
+            assertArrayEquals(new byte[] { 1, 2 }, item.bytes().get(expected));
+            assertEquals(Map.of(expected, Optional.of(Double.NaN)), item.child().entries());
+
+            for (final String invalid : List.of("NaN", "Infinity", "-Infinity")) {
+                for (final String property : List.of("bytes", "buffers")) {
+                    assertThrows(NumberFormatException.class,
+                            () -> sdk.read(Map.of(property, Map.of(invalid, ByteBuffer.wrap(new byte[] { 1, 2 }))), NativeKeys.class));
+                }
+                assertThrows(NumberFormatException.class, () -> sdk.read(Map.of("child", Map.of("entries", Map.of(invalid, "1"))), NativeKeys.class));
+            }
+        });
+    }
+
+    @Test
+    void nestedNativeStringsCanRepresentNonFiniteWrappersWithoutAcceptingNonFiniteNumbers() {
+        DynamoDBTypedMappingRegressionTest.forEachSdk(sdk -> {
+            for (final Double number : List.of(Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY)) {
+                final String text = number.toString();
+                final DecimalLeaf leaf = new DecimalLeaf(7, Optional.of(number));
+                final Map<String, Object> child = Map.of("scalar", 7, "wrapped", text);
+                final Map<String, Object> item = Map.of("child", child, "children", List.of(child), "readings", List.of(text, 3), "indexed",
+                        Map.of("key", text));
+                assertEquals(new NativeStatistics(leaf, List.of(leaf), List.of(Optional.of(number), Optional.of(3)), Map.of("key", Optional.of(number))),
+                        sdk.read(item, NativeStatistics.class));
+
+                assertThrows(IllegalArgumentException.class, () -> sdk.read(Map.of("child", Map.of("wrapped", number)), NativeStatistics.class));
+                assertThrows(IllegalArgumentException.class, () -> sdk.read(Map.of("readings", List.of(3, number)), NativeStatistics.class));
+                assertThrows(IllegalArgumentException.class, () -> sdk.read(Map.of("indexed", Map.of("key", number)), NativeStatistics.class));
+            }
+        });
+    }
+
+    @Test
+    void stringAndNumberSetsRemainDistinctUntilTypedConversionInBothSdkVersions() {
+        final var expected = List.of(Optional.of(Double.NaN), Optional.of(3));
+        final var legacyStrings = Map.of("readings", new AttributeValue().withSS("NaN", "3"));
+        final var legacyNumbers = Map.of("readings", new AttributeValue().withNS("NaN", "3"));
+        assertEquals(expected, DynamoDBExecutor.toEntity(legacyStrings, NativeStatistics.class).readings());
+        assertEquals(expected, DynamoDBExecutor.toList(new QueryResult().withItems(List.of(legacyStrings)), NativeStatistics.class).getFirst().readings());
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toEntity(legacyNumbers, NativeStatistics.class));
+        assertThrows(IllegalArgumentException.class,
+                () -> DynamoDBExecutor.toList(new QueryResult().withItems(List.of(legacyNumbers)), NativeStatistics.class));
+        assertEquals(List.of("NaN", "3"), DynamoDBExecutor.toMap(legacyNumbers).get("readings"));
+
+        final var strings = Map.of("readings", software.amazon.awssdk.services.dynamodb.model.AttributeValue.fromSs(List.of("NaN", "3")));
+        final var numbers = Map.of("readings", software.amazon.awssdk.services.dynamodb.model.AttributeValue.fromNs(List.of("NaN", "3")));
+        final QueryResponse stringPage = QueryResponse.builder().items(List.of(strings)).build();
+        final QueryResponse numberPage = QueryResponse.builder().items(List.of(numbers)).build();
+        assertEquals(expected, com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toEntity(strings, NativeStatistics.class).readings());
+        assertEquals(expected, com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toList(stringPage, NativeStatistics.class).getFirst().readings());
+        assertThrows(IllegalArgumentException.class, () -> com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toEntity(numbers, NativeStatistics.class));
+        assertThrows(IllegalArgumentException.class, () -> com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toList(numberPage, NativeStatistics.class));
+        assertEquals(List.of("NaN", "3"), com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toMap(numbers).get("readings"));
+    }
+
+    @Test
+    void typedNumericAttributesRejectSignedAndPaddedNonFiniteLiteralsInBothSdks() {
+        for (final String text : List.of("+Infinity", "-NaN", "+NaN", "NaN ", " Infinity", "\t-Infinity\n")) {
+            final var number = new AttributeValue().withN(text);
+            final var numbers = new AttributeValue().withNS("2", text);
+            assertThrows(NumberFormatException.class, () -> DynamoDBExecutor.toEntity(Map.of("single", number), FloatingPoint.class));
+            assertThrows(NumberFormatException.class, () -> DynamoDBExecutor.toEntity(Map.of("values", numbers), FloatingPoint.class));
+            assertThrows(NumberFormatException.class,
+                    () -> DynamoDBExecutor.toEntity(Map.of("values", new AttributeValue().withL(number)), FloatingPoint.class));
+            assertEquals(List.of("2", text), DynamoDBExecutor.toMap(Map.of("values", numbers)).get("values"));
+
+            final var v2Number = software.amazon.awssdk.services.dynamodb.model.AttributeValue.fromN(text);
+            final var v2Numbers = software.amazon.awssdk.services.dynamodb.model.AttributeValue.fromNs(List.of("2", text));
+            final var v2List = software.amazon.awssdk.services.dynamodb.model.AttributeValue.fromL(List.of(v2Number));
+            for (final var item : List.of(Map.of("single", v2Number), Map.of("values", v2Numbers), Map.of("values", v2List))) {
+                assertThrows(NumberFormatException.class, () -> com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toEntity(item, FloatingPoint.class));
+            }
+            assertEquals(List.of("2", text), com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toMap(Map.of("values", v2Numbers)).get("values"));
+        }
+    }
+
+    public record FloatingPoint(Double single, List<Double> values) {
+    }
+
+    @Test
+    void storedStringsCanRepresentNonfiniteNumbersWhileNativeNumbersRemainFinite() {
+        final Statistics expected = new Statistics(List.of(1, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY), Optional.of(Double.NaN),
+                new DecimalLeaf(Double.NEGATIVE_INFINITY, Optional.of(Double.POSITIVE_INFINITY)));
+        DynamoDBTypedMappingRegressionTest.forEachSdk(sdk -> {
+            assertEquals(expected, sdk.roundTrip(expected, Statistics.class));
+            assertThrows(IllegalArgumentException.class, () -> sdk.roundTrip(new DecimalLeaf(Double.NaN, Optional.empty()), DecimalLeaf.class));
+            assertThrows(IllegalArgumentException.class, () -> sdk.read(Map.of("average", Double.POSITIVE_INFINITY), Statistics.class));
+        });
+    }
+
+    @Test
+    void fractionsInJsonTextRoundTripAsNumbersInContainersAndNestedBeans() {
+        final Fraction ratio = Fraction.of(3, 4);
+        final Ratios expected = new Ratios(List.of(ratio), Map.of("part", ratio), new DecimalLeaf(ratio, Optional.of(ratio)));
+        DynamoDBTypedMappingRegressionTest.forEachSdk(sdk -> assertEquals(expected, sdk.roundTrip(expected, Ratios.class)));
+    }
+
+    @Test
+    public void jsonContainersPreserveExactNumberTokensInBothSdks() {
+        final String decimal = "9007199254740993.12345678901234567890";
+        final String leaf = "{\"scalar\":" + decimal + ",\"wrapped\":" + decimal + "}";
+        final Map<String, Object> data = Map.of("single", leaf, "children", "[" + leaf + "]", "numbers", "[" + decimal + "]", "keys",
+                "{\"9007199254740993.01\":\"first\",\"9007199254740993.02\":\"second\"}");
+        final BigDecimal exact = new BigDecimal(decimal);
+        final DecimalLeaf expected = new DecimalLeaf(exact, Optional.of(exact));
+
+        for (final ExactNumbers actual : List.of(DynamoDBExecutor.toEntity(DynamoDBExecutor.toItem(data), ExactNumbers.class),
+                com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toEntity(com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toItem(data),
+                        ExactNumbers.class))) {
+            assertEquals(expected, actual.single());
+            assertEquals(List.of(expected), actual.children());
+            assertEquals(List.of(exact), actual.numbers());
+            assertEquals(Map.of(Optional.of(new BigDecimal("9007199254740993.01")), "first", Optional.of(new BigDecimal("9007199254740993.02")), "second"),
+                    actual.keys());
+        }
+    }
+
+    public static class FormattedNumbers {
+        @JsonXmlField(numberFormat = "#,##0.####################")
+        public Number direct;
+        @JsonXmlField(numberFormat = "#,##0.####################")
+        public Optional<Number> wrapped;
+    }
+
+    public record Prices(FormattedNumbers amounts) {
+    }
+
+    @Test
+    public void formattedNumbersOnlyUseBigDecimalWhenInferenceWouldRound() {
+        for (final String value : List.of("9,007,199,254,740,993.01", "12345678901234567890123456789012345678", "1,200.50")) {
+            final String json = "{\"direct\":\"" + value + "\",\"wrapped\":\"" + value + "\"}";
+            final Number expected = value.equals("1,200.50") ? (Number) Double.valueOf(1200.5) : new BigDecimal(value.replace(",", ""));
+            final Prices prices = DynamoDBExecutor.toEntity(Map.of("amounts", new AttributeValue(json)), Prices.class);
+            assertEquals(expected, prices.amounts().direct);
+            assertEquals(Optional.of(expected), prices.amounts().wrapped);
+        }
+    }
+
+    public record Keyed(Map<Long, String> ids, Map<Number, String> amounts, Map<Optional<Number>, String> wrapped) {
+    }
+
+    @Test
+    public void nativeAndJsonMapsRejectConvertedKeysThatWouldOverwriteValues() {
+        final var legacy = new AttributeValue().withM(Map.of("1", new AttributeValue("first"), "01", new AttributeValue("second")));
+        final var v2 = software.amazon.awssdk.services.dynamodb.model.AttributeValue
+                .fromM(Map.of("1", software.amazon.awssdk.services.dynamodb.model.AttributeValue.fromS("first"), "01",
+                        software.amazon.awssdk.services.dynamodb.model.AttributeValue.fromS("second")));
+        final String json = "{\"1\":null,\"01\":\"second\"}";
+        for (final String name : List.of("ids", "amounts", "wrapped")) {
+            assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toEntity(Map.of(name, legacy), Keyed.class));
+            assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toEntity(Map.of(name, new AttributeValue(json)), Keyed.class));
+            assertThrows(IllegalArgumentException.class, () -> com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toEntity(Map.of(name, v2), Keyed.class));
+            assertThrows(IllegalArgumentException.class, () -> com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor
+                    .toEntity(Map.of(name, software.amazon.awssdk.services.dynamodb.model.AttributeValue.fromS(json)), Keyed.class));
+        }
+    }
+
+    public record ExactNumbers(DecimalLeaf single, List<DecimalLeaf> children, List<Number> numbers, Map<Optional<Number>, String> keys,
+            Holder<Optional<Number>> wrapped) {
     }
 
     private static void assertNumberWrappers(final NumberLeaf leaf, final String value) {

@@ -110,7 +110,8 @@ public class CqlReview20261120Test {
                 () -> PSC.update(c).set("x").where(Filters.eq("id", 1)).build(), //
                 () -> PSC.update("t", c).set("x").where(Filters.eq("id", 1)).build(), //
                 () -> PSC.update("t").set(c).where(Filters.eq("id", 1)).build(), //
-                () -> PSC.update(c).set("id").where(Filters.eq("id", 1)).onlyIf(Filters.eq("x", 2)).build(), //
+                // Use a writable column here so the key-assignment guard does not preempt the IF literal check.
+                () -> PSC.update(c).set("other").where(Filters.eq("id", 1)).onlyIf(Filters.eq("x", 2)).build(), //
                 () -> PSC.delete(c).from(c).where(Filters.eq("id", 1)).build(), //
                 () -> PSC.deleteFrom(c).where(Filters.eq("x", 1)).build(), //
                 () -> NSC.selectFrom(c).where(Filters.eq("id", 1)).build());
@@ -162,18 +163,16 @@ public class CqlReview20261120Test {
         assertEquals("SELECT a FROM t WHERE a = 1 LIMIT 1", select.where("a = 1").limit(1).build().query());
     }
 
-    // Neighbouring raw-expression comments keep their rendering: closed block comments and line comments, also in the text
-    // that abacus-query emits as written after 'C:\', and '/*' inside literals.
+    // A backslash does not escape a CQL quote. Comments after the literal are handled normally.
     @Test
-    public void test_rawExpressionClosedCommentsUnchanged() {
+    public void test_rawExpressionCommentsAfterQuotedPath() {
         final String path = "a = 'C:" + BS + "'";
 
         assertAll(() -> assertEquals("SELECT a FROM t WHERE " + path + " LIMIT 1", PSC.select("a").from("t").where(path).limit(1).build().query()),
-                () -> assertEquals("SELECT a FROM t WHERE " + path + " /* x */ AND b = 1 LIMIT 1",
+                () -> assertEquals("SELECT a FROM t WHERE " + path + " AND b = 1 LIMIT 1",
                         PSC.select("a").from("t").where(path + " /* x */ AND b = 1").limit(1).build().query()),
-                () -> assertEquals("SELECT a FROM t WHERE " + path + " -- x\n LIMIT 1",
-                        PSC.select("a").from("t").where(path + " -- x").limit(1).build().query()),
-                () -> assertEquals("UPDATE t SET a = ? WHERE id = ? IF " + path + " -- x\n",
+                () -> assertEquals("SELECT a FROM t WHERE " + path + " LIMIT 1", PSC.select("a").from("t").where(path + " -- x").limit(1).build().query()),
+                () -> assertEquals("UPDATE t SET a = ? WHERE id = ? IF " + path,
                         PSC.update("t").set("a").where(Filters.eq("id", 1)).onlyIf(path + " -- x").build().query()),
                 () -> assertEquals("SELECT a FROM t WHERE a = 1 AND z = ?", // the dropped comment leaves no extra space
                         PSC.select("a").from("t").where(Filters.and(Filters.expr("a = 1 /* x */"), Filters.eq("z", 1))).build().query()),

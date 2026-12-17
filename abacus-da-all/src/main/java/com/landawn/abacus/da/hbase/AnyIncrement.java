@@ -25,13 +25,16 @@ import java.util.NavigableMap;
 import java.util.UUID;
 
 import org.apache.hadoop.hbase.Cell;
+import org.apache.hadoop.hbase.CellUtil;
 import org.apache.hadoop.hbase.client.Durability;
 import org.apache.hadoop.hbase.client.Increment;
 import org.apache.hadoop.hbase.io.TimeRange;
 import org.apache.hadoop.hbase.security.access.Permission;
 import org.apache.hadoop.hbase.security.visibility.CellVisibility;
+import org.apache.hadoop.hbase.util.Bytes;
 
 import com.landawn.abacus.annotation.SuppressFBWarnings;
+import com.landawn.abacus.da.ValueWrappers;
 import com.landawn.abacus.da.cs;
 import com.landawn.abacus.util.N;
 
@@ -53,8 +56,8 @@ import com.landawn.abacus.util.N;
  * <p><strong>Value encoding:</strong> each amount is queued as an 8-byte big-endian long ({@code Bytes.toBytes(long)}), the
  * only cell form HBase can increment: the region server rejects the increment when a queued amount or the column's existing
  * value is not exactly eight bytes. {@link AnyPut}, {@link AnyAppend} and entity mapping write a number as its decimal text
- * instead ({@code AnyPut.addColumn("stats", "visits", 5)} stores the one-byte text {@code "5"}), so a column written that way
- * cannot be incremented. Entity mapping also reads a numeric property as text (the cell decoded as UTF-8): a counter cell
+ * instead ({@code AnyPut.addColumn("stats", "visits", 5)} stores the one-byte text {@code "5"}). To initialize a
+ * counter with a put, pass {@code Bytes.toBytes(5L)}. Entity mapping reads numeric properties as text, so a counter cell
  * read into a {@code long} or {@code Long} property normally fails with {@link NumberFormatException}, but eight bytes that
  * happen to be ASCII digits may be read as a wrong number (the counter {@code 0x3132333435363738L} reads as
  * {@code 12345678}); read it into a {@code byte[]} property, or take it from the {@code Result}, and decode it with
@@ -148,30 +151,29 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      * HBase {@link Increment} pre-populated with the given family map and timestamp.
      *
      * @param rowKey the row key as a byte array
-     * @param timestamp the increment's default timestamp; existing cells retain their own timestamps; a negative
-     *                  value is retained without validation, unlike {@link #setTimestamp(long)}
+     * @param timestamp the non-negative default timestamp for new cells. Existing cells keep their own timestamps.
      * @param familyMap a pre-populated map of column families to their cells, ordered by {@code Bytes.BYTES_COMPARATOR} (with a
      *                  naturally ordered map, every later {@code has} and {@code get} call throws {@link ClassCastException}, and
      *                  so does every {@code addColumn} and {@code add} call that passes HBase's own argument checks: a null
      *                  family, for example, is still an {@code IllegalArgumentException})
-     * @throws IllegalArgumentException if {@code rowKey} or {@code familyMap} is {@code null}, or {@code rowKey} is empty or longer than
+     * @throws IllegalArgumentException if the timestamp is negative, a family key is null, empty or longer than 127 bytes,
+     *         {@code rowKey} or {@code familyMap} is {@code null}, or {@code rowKey} is empty or longer than
      *         32,767 bytes
      */
     AnyIncrement(final byte[] rowKey, final long timestamp, final NavigableMap<byte[], List<Cell>> familyMap) throws IllegalArgumentException {
-        super(new Increment(checkRowLength(N.checkArgNotNull(rowKey, cs.rowKey)), timestamp, N.checkArgNotNull(familyMap, cs.familyMap)));
+        super(new Increment(checkRowLength(N.checkArgNotNull(rowKey, cs.rowKey)), checkTimestamp(timestamp), checkFamilyMap(familyMap)));
     }
 
     /**
-     * Package-private constructor: prefer {@link #of(Increment)}. Wraps a fresh copy of an
-     * existing HBase {@link Increment}, so subsequent modifications do not touch the original.
+     * Copies the native mutation using the same rules as {@link #of(Increment)}.
      *
      * @param incrementToCopy the existing {@link Increment} to copy
-     * @throws IllegalArgumentException if {@code incrementToCopy} is {@code null}
+     * @throws IllegalArgumentException if {@code incrementToCopy} or its durability is {@code null}
      * @throws NullPointerException if {@code incrementToCopy}'s family cell map is {@code null} (see {@code Mutation.setFamilyCellMap}) or
      *         contains a null cell list, or it carries an attribute with a {@code null} name
      */
     AnyIncrement(final Increment incrementToCopy) throws IllegalArgumentException, NullPointerException {
-        super(new Increment(N.checkArgNotNull(incrementToCopy, cs.incrementToCopy)));
+        super(copyMutation(incrementToCopy, cs.incrementToCopy, Increment::new));
     }
 
     private Increment increment() {
@@ -350,15 +352,15 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      * }</pre>
      *
      * @param rowKey the row key for the increment operation as a byte array
-     * @param timestamp the default timestamp for subsequently added columns; a negative value is retained without
-     *                  validation, unlike {@link #setTimestamp(long)}
+     * @param timestamp the non-negative default timestamp for new cells. Existing cells keep their own timestamps.
      * @param familyMap a pre-populated NavigableMap of column families to their Cell lists; retained by reference. Order it by
      *                  {@code Bytes.BYTES_COMPARATOR}, as HBase's own family maps are: with a naturally ordered map (a plain
      *                  {@code new TreeMap<>()}) every later {@code has} and {@code get} call throws {@link ClassCastException},
      *                  and so does every {@code addColumn} and {@code add} call that passes HBase's own argument checks (a null
      *                  family, for example, is still an {@code IllegalArgumentException})
      * @return a new AnyIncrement instance with the specified configuration
-     * @throws IllegalArgumentException if {@code rowKey} or {@code familyMap} is {@code null}, or {@code rowKey} is empty or longer than
+     * @throws IllegalArgumentException if the timestamp is negative, a family key is null, empty or longer than 127 bytes,
+     *         {@code rowKey} or {@code familyMap} is {@code null}, or {@code rowKey} is empty or longer than
      *         32,767 bytes
      * @see #of(Increment)
      */
@@ -368,18 +370,10 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
 
     /**
      * Creates a new AnyIncrement instance by copying an existing HBase Increment object.
-     * <p>
-     * Delegates to {@link Increment#Increment(Increment)}, which copies the row, timestamp,
-     * time range, and the family-to-cells map structure (the map and per-family
-     * {@code List<Cell>} are new collections, but the {@link Cell} instances themselves are
-     * shared with the source). Subsequent {@code addColumn} calls on the returned wrapper
-     * therefore do not mutate the source increment. Attributes (including the TTL, cluster ids,
-     * ACL, cell visibility and the return-results flag) and the priority are copied as well, but
-     * the {@link org.apache.hadoop.hbase.client.Durability Durability} is not: HBase's copy
-     * constructor leaves it at {@code Durability.USE_DEFAULT}, so re-apply
-     * {@link #setDurability(org.apache.hadoop.hbase.client.Durability) setDurability} on the copy
-     * when the source used a non-default level.
-     * </p>
+     * <p>Copies the timestamp, attributes, priority, {@link Durability}, time range and return-results flag.
+     * The copy has independent attribute and family maps and a new list of cells per family.
+     * The underlying row bytes, family keys, attribute values and {@link Cell} objects are shared.
+     * Treat those objects as immutable when using both mutations.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -399,7 +393,7 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      *
      * @param incrementToCopy the HBase Increment object to copy; must not be {@code null}
      * @return a new AnyIncrement instance backed by a fresh Increment copied from {@code incrementToCopy}
-     * @throws IllegalArgumentException if {@code incrementToCopy} is {@code null}
+     * @throws IllegalArgumentException if {@code incrementToCopy} or its durability is {@code null}
      * @throws NullPointerException if {@code incrementToCopy}'s family cell map is {@code null} (see {@code Mutation.setFamilyCellMap}) or
      *         contains a null cell list, or it carries an attribute with a {@code null} name
      * @see Increment
@@ -487,6 +481,20 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
         return super.setTTL(ttl);
     }
 
+    @Override
+    byte[] toQueuedValueBytes(final Object value) {
+        // Match exactly the boxed types that Java can widen to addColumn's long argument.
+        // A decimal rendering may even be the eight binary bytes of a different amount.
+        final Object held = ValueWrappers.unwrap(value);
+        if (held instanceof Long || held instanceof Integer || held instanceof Short || held instanceof Byte) {
+            return Bytes.toBytes(((Number) held).longValue());
+        }
+        if (held instanceof final Character ch) {
+            return Bytes.toBytes((long) ch);
+        }
+        return HBaseExecutor.toRawBytes(held);
+    }
+
     /**
      * Adds a pre-constructed {@link Cell} carrying the per-column increment amount. Useful when
      * an existing {@code Cell} (e.g. from an {@link org.apache.hadoop.hbase.CellScanner}) already
@@ -496,9 +504,8 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      * <p>The cell's row key must match this increment's row key; HBase's {@link Increment#add(Cell)}
      * throws an {@link IOException} otherwise.</p>
      *
-     * <p>The cell's value is the amount and must be an 8-byte long ({@code Bytes.toBytes(long)}). A value of another length
-     * is queued as-is, but {@link #getFamilyMapOfLongs()} and {@link #toString()} then throw
-     * {@link IllegalArgumentException}, and the region server rejects the increment.</p>
+     * <p>Use {@code Bytes.toBytes(long)} to encode the amount. A matching cell of any other value length
+     * is rejected before this mutation changes.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -517,14 +524,18 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      *
      * @param cell the {@link Cell} to add; must not be {@code null}
      * @return this AnyIncrement instance, to allow fluent method chaining
-     * @throws IllegalArgumentException if {@code cell} is {@code null}, or {@code cell} has a null or empty column family
+     * @throws IllegalArgumentException if {@code cell} is {@code null}, or a matching cell has a null or empty
+     *         column family or a value whose length differs from {@link Long#BYTES}
      * @throws IOException if the cell's row key does not match this mutation's row key
      * @see Cell
      * @see #addColumn(String, String, long)
      */
     public AnyIncrement add(final Cell cell) throws IllegalArgumentException, IOException {
         N.checkArgNotNull(cell, cs.cell);
-
+        // On a row mismatch let HBase report WrongRowIOException first, as for any other cell.
+        if (cell.getValueLength() != Long.BYTES && CellUtil.matchingRows(cell, getRow())) {
+            throw new IllegalArgumentException("An increment amount must be exactly eight bytes");
+        }
         increment().add(cell);
 
         return this;
@@ -553,17 +564,18 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      * AnyIncrement.of("user123").addColumn((byte[]) null, qualifierBytes, 1L); // throws IllegalArgumentException
      * }</pre>
      *
-     * @param family the column-family name as a byte array; must not be {@code null}
+     * @param family the column family name in bytes
      * @param qualifier the column-qualifier name as a byte array; may be {@code null} to denote an empty qualifier
      * @param amount the long delta to apply to the existing cell value (negative for decrement)
      * @return this AnyIncrement instance, to allow fluent method chaining
-     * @throws IllegalArgumentException if {@code family} is {@code null}, or the encoded family exceeds 127 bytes or the cell exceeds HBase's
-     *         maximum size; a family entry this call added is removed again first, so the failed call leaves no empty family behind
+     * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes,
+     *         the default timestamp is negative or the cell exceeds HBase's size limit
      * @see #addColumn(String, String, long)
      */
     public AnyIncrement addColumn(final byte[] family, final byte[] qualifier, final long amount) throws IllegalArgumentException {
-        // WHY the cleanup: see AnyMutation.cleanupAddedEmptyFamily (a failed Increment.addColumn leaves an empty family entry).
         final Increment increment = increment();
+        checkTimestamp(increment.getTimestamp());
+        checkFamily(family);
         final NavigableMap<byte[], List<Cell>> familyCellMap = increment.getFamilyCellMap();
         final int familyCount = familyCellMap.size();
 
@@ -606,14 +618,13 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      *             .get(Bytes.toBytes("stock")); // returns -1L
      * }</pre>
      *
-     * @param family the column-family name; converted to bytes via
-     *               {@link HBaseExecutor#toFamilyQualifierBytes(String)}
+     * @param family the column family name, encoded as UTF-8
      * @param qualifier the column-qualifier name; converted to bytes via
      *                  {@link HBaseExecutor#toFamilyQualifierBytes(String)}; may be {@code null} to denote an empty qualifier
      * @param amount the long delta to apply to the existing cell value (negative for decrement)
      * @return this AnyIncrement instance, to allow fluent method chaining
-     * @throws IllegalArgumentException if {@code family} is {@code null}, or the encoded family exceeds 127 bytes or the cell exceeds HBase's
-     *         maximum size; a family entry this call added is removed again first, so the failed call leaves no empty family behind
+     * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes,
+     *         the default timestamp is negative or the cell exceeds HBase's size limit
      * @see #addColumn(byte[], byte[], long)
      */
     public AnyIncrement addColumn(final String family, final String qualifier, final long amount) throws IllegalArgumentException {

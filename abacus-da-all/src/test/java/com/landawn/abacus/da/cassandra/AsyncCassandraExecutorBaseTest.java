@@ -85,7 +85,7 @@ class AsyncCassandraExecutorBaseTest {
     // ---- 2026-10-27 sliceG ----
 
     /**
-     * Like the sync list(Class, String, ...) (slice F, 2026-10-27), the async one delivers a mutable list: for a raw-row target the
+     * Like the sync list(Class, String, ...) (slice F, 2026-10-27), the async one delivers a mutable list. For Row.class the
      * executors' toList hook returns the driver's ResultSet.all(), which driver 3 (ArrayBackedResultSet.all) returns as the
      * immutable Collections.emptyList() when there is no row. A non-empty list is delivered as is.
      */

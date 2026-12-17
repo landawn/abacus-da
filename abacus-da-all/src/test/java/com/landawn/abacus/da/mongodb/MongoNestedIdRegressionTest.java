@@ -1,10 +1,12 @@
 package com.landawn.abacus.da.mongodb;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
 import java.lang.reflect.Proxy;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
@@ -18,9 +20,12 @@ import org.bson.Document;
 import org.bson.codecs.Codec;
 import org.bson.codecs.DecoderContext;
 import org.bson.codecs.EncoderContext;
+import org.bson.types.Binary;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.Test;
 
+import com.landawn.abacus.annotation.AccessFieldByMethod;
+import com.landawn.abacus.annotation.Entity;
 import com.landawn.abacus.da.TestBase;
 import com.mongodb.client.MongoIterable;
 
@@ -280,6 +285,164 @@ public class MongoNestedIdRegressionTest extends TestBase {
         for (final String field : List.of("itemId", "item_id")) {
             assertEquals(generatedId.toHexString(),
                     MongoDBBase.toEntity(new Document("_id", generatedId).append(field, "sku-1"), AliasedIdChild.class).getItemId());
+        }
+    }
+
+    @Test
+    public void topLevelIdIsWrittenOnceAfterTheOtherFieldsInEitherOrder() {
+        final ObjectId id = new ObjectId("507f1f77bcf86cd799439011");
+
+        for (final Document row : List.of(new Document("_id", id).append("name", "Ada"), new Document("name", "Ada").append("_id", id))) {
+            final Document original = new Document(row);
+            final TrackedEntity result = MongoDB.toEntity(row, TrackedEntity.class);
+
+            assertEquals(List.of("name", "id"), result.writes);
+            assertEquals(id.toHexString(), result.getId());
+            assertEquals("Ada", result.getName());
+            assertEquals(original, row);
+            assertEquals(List.copyOf(original.keySet()), List.copyOf(row.keySet()));
+        }
+    }
+
+    @Test
+    public void convertingOtherFieldsDoesNotExposeOrOverwriteTheReservedId() {
+        final Binary bytes = new Binary(new byte[] { 1, 2, 3 });
+        final Document row = new Document("_id", "mongo").append("payload", bytes).append("id", "stored");
+        final TrackedEntity result = MongoDB.toEntity(row, TrackedEntity.class);
+
+        // The stored property participates in ordinary mapping. Only the final write comes from _id.
+        assertEquals(List.of("payload", "id", "id"), result.writes);
+        assertEquals("mongo", result.getId());
+        assertArrayEquals(bytes.getData(), result.getPayload());
+        assertSame(bytes, row.get("payload"));
+        assertEquals("stored", row.get("id"));
+        assertEquals("mongo", row.get("_id"));
+    }
+
+    @Test
+    public void aNullReservedIdDoesNotClearAnInitializedProperty() {
+        final Document row = new Document("_id", null).append("name", "Lin");
+        final TrackedEntity result = MongoDB.toEntity(row, TrackedEntity.class);
+
+        assertEquals(List.of("name"), result.writes);
+        assertEquals("default", result.getId());
+        assertEquals(List.of("_id", "name"), List.copyOf(row.keySet()));
+    }
+
+    @AccessFieldByMethod
+    public static class TrackedEntity {
+        private final List<String> writes = new ArrayList<>();
+        private String id = "default";
+        private String name;
+        private byte[] payload;
+
+        public String getId() {
+            return id;
+        }
+
+        public void setId(final String id) {
+            writes.add("id");
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            writes.add("name");
+            this.name = name;
+        }
+
+        public byte[] getPayload() {
+            return payload;
+        }
+
+        public void setPayload(final byte[] payload) {
+            writes.add("payload");
+            this.payload = payload;
+        }
+    }
+
+    @Test
+    public void abstractBuilderPropertiesPreserveBindingsWithAndWithoutAnOuterId() {
+        final Document child = new Document("value", new Document("name", "Ada"));
+        final Document number = new Document("value", 17);
+        final Document source = new Document("child", child).append("number", number).append("nested", new Document("value", child));
+
+        for (final Document row : List.of(source, new Document(source).append("_id", null),
+                new Document("_id", "outer").append("child", child).append("number", number).append("nested", source.get("nested")))) {
+            final BuilderParent parent = MongoDB.toEntity(row, BuilderParent.class);
+            assertEquals("Ada", parent.child.getValue().getName());
+            assertEquals(Long.valueOf(17), parent.number.getValue());
+            assertEquals("Ada", parent.nested.getValue().getValue().getName());
+            assertSame(child, row.get("child"));
+        }
+    }
+
+    @Test
+    public void abstractBuildersReceiveEmbeddedIdsInListsAndSingleDocuments() {
+        final ObjectId id = new ObjectId("507f1f77bcf86cd799439011");
+        final Document stored = new Document("_id", id).append("value", 12);
+        for (final Object raw : List.of(stored, List.of(stored))) {
+            final BuilderParent parent = MongoDB.toEntity(new Document("numbers", raw), BuilderParent.class);
+            assertEquals(1, parent.numbers.size());
+            final BuilderBox<Long> number = parent.numbers.getFirst();
+            assertEquals(Long.valueOf(12), number.getValue());
+            assertEquals(id.toHexString(), number.getId());
+        }
+        assertEquals(id.toHexString(), MongoDBBase.convertBsonValue(stored, BuilderBox.class).getId());
+        assertSame(id, stored.get("_id"));
+        assertEquals(12, stored.get("value"));
+    }
+
+    public static class BuilderParent {
+        public BuilderBox<Child> child;
+        public BuilderBox<Long> number;
+        public BuilderBox<BuilderBox<Child>> nested;
+        public List<BuilderBox<Long>> numbers;
+    }
+
+    @Entity
+    public abstract static class BuilderBox<T> {
+        private final String id;
+        private final T value;
+
+        protected BuilderBox(final String id, final T value) {
+            this.id = id;
+            this.value = value;
+        }
+
+        public String getId() {
+            return id;
+        }
+
+        public T getValue() {
+            return value;
+        }
+
+        public static <T> Builder<T> builder() {
+            return new Builder<>();
+        }
+
+        public static class Builder<T> {
+            private String id;
+            private T value;
+
+            public Builder<T> id(final String id) {
+                this.id = id;
+                return this;
+            }
+
+            public Builder<T> value(final T value) {
+                this.value = value;
+                return this;
+            }
+
+            public BuilderBox<T> build() {
+                return new BuilderBox<>(id, value) {
+                };
+            }
         }
     }
 

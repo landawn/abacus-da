@@ -110,10 +110,8 @@ public class CassandraExecutorBaseReview20261103Test extends CassandraExecutorBa
                 () -> assertFalse(String.valueOf(e.getMessage()).contains("getClass"), String.valueOf(e.getMessage())), () -> assertNull(e.getCause()));
     }
 
-    // Pins the dotted-path helper's documented edge cases, each the same as the path setter it replaces: a null intermediate of a
-    // class without a no-argument constructor (a record) fails with IllegalArgumentException; a path through a collection is left
-    // to the path setter before anything is created; an existing intermediate that reads back stably is written in place. (A
-    // getter-only bean property is not a BeanInfo property, so a read-only intermediate never reaches the helper: no chain.)
+    // A missing record cannot be constructed through a no-argument constructor.
+    // A missing list receives its first populated element and a stable child is updated in place.
     @Test
     public void test_dottedPathHelperEdgeCasesMatchThePathSetter() {
         final BeanInfo pointInfo = ParserUtil.getBeanInfo(PointOwner.class);
@@ -128,8 +126,8 @@ public class CassandraExecutorBaseReview20261103Test extends CassandraExecutorBa
                 () -> assertThrows(IllegalArgumentException.class,
                         () -> CassandraExecutorBase.setDottedPathValue(new PointOwner(), pointInfo.getPropInfoChain("point.x"), 1, null)),
                 () -> assertThrows(IllegalArgumentException.class, () -> pointInfo.setPropValue(new PointOwner(), "point.x", 1, true)),
-                () -> assertFalse(CassandraExecutorBase.setDottedPathValue(bookOwner, bookInfo.getPropInfoChain("addresses.city"), "Paris", null)),
-                () -> assertNull(bookOwner.getAddresses()),
+                () -> assertTrue(CassandraExecutorBase.setDottedPathValue(bookOwner, bookInfo.getPropInfoChain("addresses.city"), "Paris", null)),
+                () -> assertEquals("Paris", bookOwner.getAddresses().getFirst().getCity()),
                 () -> assertTrue(CassandraExecutorBase.setDottedPathValue(homeOwner, homeInfo.getPropInfoChain("home.city"), "Paris", null)),
                 () -> assertSame(home, homeOwner.getHome()), () -> assertEquals("Paris", home.getCity()), () -> assertEquals(List.of(), getterOnlyChain()));
     }

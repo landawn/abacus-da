@@ -541,18 +541,20 @@ public class BigQueryExecutorReview20261103Test extends BigQueryExecutorTestSupp
     }
 
     /**
-     * Pins the documented behavior of a dotted path through a collection property: written into the first element, or into a
-     * new bean added to a missing or empty collection; a builder-based target fails the row with ClassCastException.
+     * A collection path updates the first element, creating one for missing or empty collections.
+     * Here the builder receives only a dotted column, so it starts with a new element.
      */
     @Test
     public void dottedPathThroughCollectionPropertyWritesTheFirstElement() {
         final List<Address> prefilled = readCity(PrefilledAddressList.class).getAddresses();
         final List<Address> empty = readCity(EmptyAddressList.class).getAddresses();
         final List<Address> missing = readCity(AddressList.class).getAddresses();
+        final List<Address> built = readCity(BuiltAddressList.class).getAddresses();
 
         assertAll(() -> assertEquals(2, prefilled.size()), () -> assertEquals("Paris", prefilled.get(0).getCity()),
                 () -> assertEquals("second", prefilled.get(1).getCity()), () -> assertEquals(1, empty.size()),
                 () -> assertEquals("Paris", empty.get(0).getCity()), () -> assertEquals(1, missing.size()),
-                () -> assertEquals("Paris", missing.get(0).getCity()), () -> assertThrows(ClassCastException.class, () -> readCity(BuiltAddressList.class)));
+                () -> assertEquals("Paris", missing.get(0).getCity()), () -> assertEquals(1, built.size()),
+                () -> assertEquals("Paris", built.getFirst().getCity()));
     }
 }

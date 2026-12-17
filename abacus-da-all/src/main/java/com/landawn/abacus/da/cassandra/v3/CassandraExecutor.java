@@ -14,7 +14,35 @@
 
 package com.landawn.abacus.da.cassandra.v3;
 
+import static com.landawn.abacus.da.ValueWrappers.isObjectWrapper;
+import static com.landawn.abacus.da.ValueWrappers.isObjectWrapperClass;
+import static com.landawn.abacus.da.ValueWrappers.wrapElement;
+import static com.landawn.abacus.da.cassandra.CassandraContainers.asDeclaredContainer;
+import static com.landawn.abacus.da.cassandra.CassandraContainers.checkMapSize;
+import static com.landawn.abacus.da.cassandra.CassandraContainers.containerElementType;
+import static com.landawn.abacus.da.cassandra.CassandraContainers.convertElements;
+import static com.landawn.abacus.da.cassandra.CassandraContainers.convertEntries;
+import static com.landawn.abacus.da.cassandra.CassandraContainers.hasElementType;
+import static com.landawn.abacus.da.cassandra.CassandraContainers.isCollectionTarget;
+import static com.landawn.abacus.da.cassandra.CassandraContainers.membersMatch;
+import static com.landawn.abacus.da.cassandra.CassandraContainers.readDeclaredJson;
+import static com.landawn.abacus.da.cassandra.CassandraContainers.readDeclaredText;
+import static com.landawn.abacus.da.cassandra.CassandraContainers.singleElementType;
+import static com.landawn.abacus.da.cassandra.CassandraValues.NOT_A_WRAPPER;
+import static com.landawn.abacus.da.cassandra.CassandraValues.blobText;
+import static com.landawn.abacus.da.cassandra.CassandraValues.convertBlob;
+import static com.landawn.abacus.da.cassandra.CassandraValues.isBlobTextClass;
+import static com.landawn.abacus.da.cassandra.CassandraValues.isBlobTextTarget;
+import static com.landawn.abacus.da.cassandra.CassandraValues.isBuiltinClass;
+import static com.landawn.abacus.da.cassandra.CassandraValues.isLossyEpochMillis;
+import static com.landawn.abacus.da.cassandra.CassandraValues.isLossyNumberConversion;
+import static com.landawn.abacus.da.cassandra.CassandraValues.isStructTextClass;
+import static com.landawn.abacus.da.cassandra.CassandraValues.isTextTarget;
+import static com.landawn.abacus.da.cassandra.CassandraValues.primitiveOptionalValue;
+import static com.landawn.abacus.da.cassandra.CassandraValues.unwrappedType;
+
 import java.lang.reflect.Method;
+import java.lang.reflect.ParameterizedType;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.net.InetAddress;
@@ -24,22 +52,24 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.RandomAccess;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.LongAccumulator;
-import java.util.concurrent.atomic.LongAdder;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.BiFunction;
 import java.util.function.IntFunction;
+import java.util.function.Predicate;
 
 import com.datastax.driver.core.BatchStatement;
 import com.datastax.driver.core.BoundStatement;
 import com.datastax.driver.core.Cluster;
 import com.datastax.driver.core.CodecRegistry;
+import com.datastax.driver.core.CodecUtils;
 import com.datastax.driver.core.ColumnDefinitions;
 import com.datastax.driver.core.ConsistencyLevel;
 import com.datastax.driver.core.DataType;
@@ -62,8 +92,13 @@ import com.datastax.driver.core.exceptions.NoHostAvailableException;
 import com.datastax.driver.core.policies.RetryPolicy;
 import com.datastax.driver.mapping.Mapper;
 import com.datastax.driver.mapping.MappingManager;
+import com.landawn.abacus.da.ContainerTypes;
+import com.landawn.abacus.da.NumberText;
+import com.landawn.abacus.da.RowContainers;
+import com.landawn.abacus.da.ValueWrappers;
 import com.landawn.abacus.da.cs;
 import com.landawn.abacus.da.cassandra.CassandraExecutorBase;
+import com.landawn.abacus.da.cassandra.CassandraValues;
 import com.landawn.abacus.da.cassandra.CqlBuilder;
 import com.landawn.abacus.da.cassandra.CqlMapper;
 import com.landawn.abacus.da.cassandra.ParsedCql;
@@ -72,8 +107,6 @@ import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
-import com.landawn.abacus.parser.ParserUtil;
-import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
 import com.landawn.abacus.pool.KeyedObjectPool;
 import com.landawn.abacus.pool.PoolFactory;
@@ -87,14 +120,9 @@ import com.landawn.abacus.util.Beans;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.IntFunctions;
-import com.landawn.abacus.util.MutableByte;
-import com.landawn.abacus.util.MutableInt;
-import com.landawn.abacus.util.MutableLong;
-import com.landawn.abacus.util.MutableShort;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.NamingPolicy;
 import com.landawn.abacus.util.RowDataset;
-import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.Strings;
 import com.landawn.abacus.util.u.Nullable;
 import com.landawn.abacus.util.u.Optional;
@@ -106,58 +134,13 @@ import lombok.Data;
 import lombok.experimental.Accessors;
 
 /**
- * Legacy Cassandra database executor for Cassandra Java Driver 3.x compatibility.
+ * Executes CQL through a driver 3.x {@link Session}. Use {@link #async()} for asynchronous execution.
  *
- * <p><strong>IMPORTANT:</strong> This is a legacy implementation designed for compatibility
- * with Cassandra Java Driver 3.x. For new applications, use the modern
- * {@link com.landawn.abacus.da.cassandra.CassandraExecutor} which supports
- * the latest Cassandra Java Driver 4.x with improved performance, better async support,
- * and enhanced features.</p>
+ * <p>Queries accept positional values ({@code ?}) or named parameters ({@code :id} or {@code #{id}}).
+ * {@link CassandraExecutorBase} describes bean mapping, generated statements and key selection.
+ * {@link #toList(ResultSet, Class)} describes row conversion.</p>
  *
- * <p>This executor provides comprehensive database operations for Cassandra using the
- * DataStax Java Driver 3.x API. It offers the same rich feature set as the modern
- * executor but uses the older driver architecture and API interfaces.</p>
- *
- * <h2>Key Features</h2>
- * <ul>
- * <li><strong>Driver 3.x Support:</strong> Compatible with com.datastax.driver.core.* packages</li>
- * <li><strong>Multiple Parameter Binding:</strong>
- *     <ul>
- *     <li>Positional parameters: {@code SELECT * FROM users WHERE id = ?}</li>
- *     <li>Named parameters: {@code SELECT * FROM users WHERE id = :userId}</li>
- *     <li>Entity parameter binding using reflection</li>
- *     <li>Map-based parameter binding</li>
- *     </ul>
- * </li>
- * <li><strong>Comprehensive Result Mapping:</strong>
- *     <ul>
- *     <li>Automatic POJO mapping with configurable naming policies</li>
- *     <li>Collection and Map result types</li>
- *     <li>Primitive value extraction</li>
- *     <li>Custom row mappers and type codecs</li>
- *     </ul>
- * </li>
- * <li><strong>Cassandra-Specific Features:</strong>
- *     <ul>
- *     <li>Prepared statement caching and pooling</li>
- *     <li>Batch operations with different batch types</li>
- *     <li>TTL and timestamp support</li>
- *     <li>Conditional operations (IF EXISTS, IF NOT EXISTS)</li>
- *     <li>Async operations exposed through {@link com.landawn.abacus.util.ContinuableFuture}
- *         (the underlying driver 3.x produces Guava {@code ListenableFuture})</li>
- *     </ul>
- * </li>
- * <li><strong>Performance Optimizations:</strong>
- *     <ul>
- *     <li>PreparedStatement caching (keyed by resolved CQL text up to {@code POOLABLE_LENGTH}); a fresh BoundStatement per call</li>
- *     <li>Type codec registration and caching</li>
- *     <li>Connection reuse through session management</li>
- *     <li>Configurable consistency levels and retry policies</li>
- *     </ul>
- * </li>
- * </ul>
- *
- * <h3>Boolean Conversion</h3>
+ * <h2>Boolean Conversion</h2>
  * <p>Column reads into {@code Boolean}/{@code boolean} targets and bind values for {@code boolean} columns follow the strict
  * rule described under <i>Boolean Conversion</i> in {@link CassandraExecutorBase}: only an {@code int}, {@code smallint} or
  * {@code tinyint} value {@code 1} (true), {@code 0} or {@code -1} (both false), and the text {@code 1}, {@code 0}, {@code -1},
@@ -168,7 +151,7 @@ import lombok.experimental.Accessors;
  * {@link IllegalArgumentException}; a bind value the rule rejects (a {@code Long 1L}, the text {@code "yes"}) is bound
  * unchanged and fails with the driver's {@code CodecNotFoundException}.</p>
  *
- * <h3>Date, Timestamp, Inet and Blob Conversion</h3>
+ * <h2>Date, Timestamp, Inet and Blob Conversion</h2>
  * <p>A {@code date} column (driver type {@link LocalDate}) read into a {@code java.time.LocalDateTime} target or bean property
  * (including a UDT field read into a bean property) is the start of that day, and one read into an {@code Instant},
  * {@code ZonedDateTime} or {@code OffsetDateTime} is the start of that day in the JVM default time zone (the instant a
@@ -246,7 +229,14 @@ import lombok.experimental.Accessors;
  * it; a {@code Type} that {@code TypeFactory.registerType} builds from to/from-string functions converts a value from its text only
  * and is rejected like a built-in one.</p>
  *
- * <h3>UDT and Tuple Values</h3>
+ * <h2>UDT and Tuple Values</h2>
+ * <p>UDT fields use the same internal names and {@code @Column} mapping as result columns. For a bean property
+ * such as {@code Address<Number>}, each UDT field is read using the property's complete generic binding.
+ * Different bindings of the same bean class may occur side by side in one row. A field map uses exact
+ * {@code String} equality even when its own key comparison ignores case or uses object identity.
+ * Two distinct keys with the same string name make the field map ambiguous and are rejected.
+ * Reading a UDT into a map also rejects a key comparison that merges distinct field names.</p>
+ *
  * <p>A UDT or tuple value, alone or as an element, key or value of a {@code list}, {@code set} or {@code map} column or UDT
  * field, is read as {@link #toEntity(Row, Class)} describes: into a map as the UDT's field map, into a bean, or into a
  * {@code String}, {@code CharSequence}, {@code StringBuilder} or {@code StringBuffer} target as its CQL text (a tuple, which has
@@ -270,7 +260,18 @@ import lombok.experimental.Accessors;
  * field mapped to {@code null}, or a {@link UDTValue}. See {@link #prepareStatement(String, Object...)} for a single
  * {@code Map} parameter.</p>
  *
- * <h3>Number Conversion</h3>
+ * <p>A collection of UDTs or {@code time} values can mix native driver values, values handled by
+ * registered codecs and ordinary field maps or dates. Each member retains its own encoding, including
+ * after an empty first group. A compatible explicit codec for the whole collection takes precedence.
+ * When several codecs share the same raw class, the executor checks their declared element, key
+ * and value types before selecting one. An empty collection has no members to disambiguate them.
+ * Binding a map as a list or set, or a list or set as a map, requires a compatible codec for the whole value.
+ * Native UDT values must match their declared schema. If two custom keys encode to the same bytes
+ * the write is rejected. Equal encoded set members are written once. A member codec must return
+ * non-null bytes for each list or set element, map key and map value, including nested collections.
+ * A codec may still encode a whole column or UDT field as null.</p>
+ *
+ * <h2>Number Conversion</h2>
  * <p>A bind value converted to its column's type must keep its number: a number with a fractional part (for example a
  * {@code Double}, {@code Float} or {@code BigDecimal} {@code 1.5}, or an abacus {@code Fraction} {@code 3/2}) bound to an integer
  * column ({@code tinyint}, {@code smallint}, {@code int}, {@code bigint}, {@code varint} or {@code counter}, and a {@code time}
@@ -287,58 +288,43 @@ import lombok.experimental.Accessors;
  * binding only: a column value read into a narrower target (a {@code double} column into an {@code int} property) is converted
  * as {@code N.convert} converts it.</p>
  *
- * <h3>Row Conversion with {@code N.convert}</h3>
+ * <h2>Row Conversion with {@code N.convert}</h2>
  * <p>Loading this class registers a converter with abacus-common for driver rows, so {@code N.convert(row, targetClass)} maps a
  * {@link Row} as {@link #toList(ResultSet, Class)} maps each row: to a bean, a {@code Map}, a collection, an object array, or (for
  * a one-column row) a single value. abacus-common looks converters up by class and superclass but not by interface, so the
  * converter is registered for {@code Row.class} and for the driver's row implementation class
  * ({@code com.datastax.driver.core.ArrayBackedRow}). A target the row already is an instance of (such as {@code Row} or
  * {@code Object}) returns the row itself.</p>
+ * <p>For a target declared as {@link Number}, including a wrapped or collection element type, numeric text is parsed by
+ * {@link NumberText#parseStored(String)}. A decimal that would lose significant digits as a {@code double} is read as a
+ * {@link BigDecimal}. Map keys, inverse keys of bidirectional maps and set members use {@link NumberText#parseStoredKey(String)} to preserve
+ * distinct decimal scales. For a UDT used in any of those positions, the rule also applies to its fields,
+ * including nested containers and beans. Declare a concrete numeric type when the representation matters.</p>
+ * <p>A property declared as {@code Iterable<T>} uses its declared element type for native and JSON
+ * collections, including inherited bindings. Scalar and array values follow the collection rules.</p>
+ * <p>When reading JSON objects and arrays from text, the declared type also governs nested numeric values
+ * and map keys. Distinct JSON keys that convert to the same key cause an {@link IllegalArgumentException}.
+ * A JSON bean's writable {@code ByteBuffer} properties decode from base64 into readable buffers.
+ * This includes inherited and generic properties and beans nested in collections. Registered
+ * {@code StringCodec} instances retain the JSON serializer's written-buffer convention. Use lists for
+ * multiple written buffers because a set compares only the bytes remaining after the position.
+ * Decoding fails if a set would merge distinct binary elements. A repeated scalar uses its decoded
+ * text for comparison. A repeated composite must have identical serialized text, including whitespace.</p>
  *
- * <h3>Migration Path</h3>
- * <p>Applications using this legacy executor should consider migrating to the modern
- * {@link com.landawn.abacus.da.cassandra.CassandraExecutor} for:</p>
- * <ul>
- * <li>Better performance and reduced memory usage</li>
- * <li>Improved async programming model (built on the 4.x driver's native {@code CompletionStage} API
- *     rather than Guava {@code ListenableFuture}; both executors expose {@code ContinuableFuture})</li>
- * <li>Enhanced query builder integration</li>
- * <li>Active development and bug fixes</li>
- * <li>Support for newer Cassandra features</li>
- * </ul>
+ * <h2>Lifecycle</h2>
+ * <p>An executor can be shared across threads. Closing it closes the supplied session and its cluster and releases
+ * the prepared statement cache. Other sessions on the same cluster also become unusable. Finish using all streams and
+ * asynchronous results before closing the executor. The asynchronous view shares its lifetime.</p>
  *
- * <h3>Basic Usage Examples</h3>
- *
- * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * // Initialize with Cluster and Session (Driver 3.x)
- * Cluster cluster = Cluster.builder()
- *     .addContactPoint("127.0.0.1")
- *     .build();
- * Session session = cluster.connect("mykeyspace");
- *
- * // Create executor with custom settings
- * StatementSettings settings = StatementSettings.builder()
- *     .consistency(ConsistencyLevel.QUORUM)
- *     .fetchSize(1000)
- *     .readTimeoutMillis(30000)
- *     .build();
- *
- * CassandraExecutor executor = new CassandraExecutor(session, settings);
- *
- * // Basic operations
- * List<User> users = executor.list(User.class, "SELECT * FROM users WHERE status = ?", "active");
- *
- * // Entity operations
- * User user = new User("john", "john@example.com", "active");
- * executor.insert(user);
- *
- * // Async operations (returned by AsyncCassandraExecutor)
- * ContinuableFuture<List<User>> futureUsers = executor.async().list(User.class,
- *     "SELECT * FROM users WHERE created_at > ?", yesterday);
+ * try (CassandraExecutor executor = new CassandraExecutor(session)) {
+ *     Optional<User> found = executor.findFirst(User.class,
+ *             "SELECT * FROM users WHERE id = :id", Map.of("id", userId));
+ *     executor.insert(user);
+ * }
  * }</pre>
  *
- * <h3>Advanced Features</h3>
+ * <h2>Advanced Features</h2>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -364,32 +350,11 @@ import lombok.experimental.Accessors;
  *     "SELECT name FROM users WHERE department = ?", "engineering");
  * }</pre>
  *
- * <h3>Thread Safety</h3>
- * <p>This class is thread-safe and designed for concurrent use. The underlying Cassandra
- * session and prepared statement pools are managed safely across multiple threads.
- * However, applications should properly manage the session and cluster lifecycle.</p>
- *
- * <h3>Resource Management</h3>
- * <p>Always properly close resources to avoid connection leaks. The executor's
- * {@link #close()} closes the underlying {@link com.datastax.driver.core.Session},
- * the associated {@link com.datastax.driver.core.Cluster}, and the internal statement
- * caches:</p>
- * <pre>{@code
- * CassandraExecutor executor = new CassandraExecutor(session);
- * try {
- *     // Perform database operations
- * } finally {
- *     executor.close();   // releases session + cluster + caches
- * }
- * }</pre>
- *
- * <p><b>Naming convention:</b> this executor uses the abacus "house" CRUD vocabulary shared by the
- * {@code Condition}/{@code SqlBuilder}-based executors (Cassandra, BigQuery): {@code get}/{@code gett},
- * {@code findFirst}, {@code list}, {@code query} (returns a {@code Dataset}), {@code stream},
- * {@code exists}, {@code count}, and {@code insert}/{@code update}/{@code delete} (plus the
- * {@code batchInsert}/{@code batchUpdate}/{@code batchDelete} helpers). Driver-native method names are
- * intentionally not exposed; contrast the driver-passthrough executors (HBase, DynamoDB, Cosmos, Neo4j),
- * which keep their underlying driver's vocabulary.</p>
+ * <p><b>Naming convention</b></p>
+ * <p>This executor follows the Abacus conventions for condition-based queries. Reads include
+ * {@code get}, {@code gett}, {@code findFirst}, {@code list}, {@code stream}, {@code exists} and
+ * {@code count}. A {@code query} returns a {@code Dataset}. Writes use {@code insert}, {@code update}
+ * and {@code delete}, with corresponding {@code batchInsert}, {@code batchUpdate} and {@code batchDelete} methods.</p>
  *
  * @deprecated Use {@link com.landawn.abacus.da.cassandra.CassandraExecutor}
  *             for new applications (requires Cassandra Java Driver 4.x).
@@ -401,7 +366,7 @@ import lombok.experimental.Accessors;
  * @see com.landawn.abacus.query.Filters
  */
 @Deprecated
-public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSet, Statement, PreparedStatement, BatchStatement.Type> {
+public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSet, Statement, PreparedStatement, BatchStatement.Type> implements AutoCloseable {
 
     static {
         final BiFunction<Row, Class<?>, Object> converter = CassandraExecutor::readRow;
@@ -433,48 +398,33 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         }
     }
 
-    /**
-     * Maximum CQL text length, in characters, that is eligible for the {@code PreparedStatement}
-     * cache. Longer statements are prepared on every call rather than retained, which bounds the
-     * cache's memory footprint.
-     */
-    static final int POOLABLE_LENGTH = 1024;
-
     private static final Logger logger = LoggerFactory.getLogger(CassandraExecutor.class);
 
-    private static final Map<String, Class<?>> namedDataType = new HashMap<>();
-
-    static {
-        namedDataType.put(DataType.Name.BOOLEAN.name(), Boolean.class);
-        namedDataType.put(DataType.Name.TINYINT.name(), Byte.class);
-        namedDataType.put(DataType.Name.SMALLINT.name(), Short.class);
-        namedDataType.put(DataType.Name.INT.name(), Integer.class);
-        namedDataType.put(DataType.Name.COUNTER.name(), Long.class);
-        namedDataType.put(DataType.Name.BIGINT.name(), Long.class);
-        namedDataType.put(DataType.Name.FLOAT.name(), Float.class);
-        namedDataType.put(DataType.Name.DOUBLE.name(), Double.class);
-        namedDataType.put(DataType.Name.VARINT.name(), BigInteger.class);
-        namedDataType.put(DataType.Name.DECIMAL.name(), BigDecimal.class);
-
-        namedDataType.put(DataType.Name.TIME.name(), Long.class);
-        namedDataType.put(DataType.Name.DATE.name(), LocalDate.class);
-        namedDataType.put(DataType.Name.TIMESTAMP.name(), Date.class);
-
-        namedDataType.put(DataType.Name.ASCII.name(), String.class);
-        namedDataType.put(DataType.Name.TEXT.name(), String.class);
-        namedDataType.put(DataType.Name.VARCHAR.name(), String.class);
-
-        namedDataType.put(DataType.Name.INET.name(), InetAddress.class);
-        namedDataType.put(DataType.Name.UUID.name(), UUID.class);
-        namedDataType.put(DataType.Name.TIMEUUID.name(), UUID.class);
-        namedDataType.put(DataType.Name.LIST.name(), List.class);
-        namedDataType.put(DataType.Name.SET.name(), Set.class);
-        namedDataType.put(DataType.Name.MAP.name(), Map.class);
-        namedDataType.put(DataType.Name.TUPLE.name(), TupleValue.class);
-        namedDataType.put(DataType.Name.DURATION.name(), Duration.class);
-        namedDataType.put(DataType.Name.UDT.name(), UDTValue.class);
-        namedDataType.put(DataType.Name.BLOB.name(), ByteBuffer.class);
-        namedDataType.put(DataType.Name.CUSTOM.name(), ByteBuffer.class);
+    private static Class<?> javaTypeOf(final DataType type) {
+        return switch (type.getName()) {
+            case BOOLEAN -> Boolean.class;
+            case TINYINT -> Byte.class;
+            case SMALLINT -> Short.class;
+            case INT -> Integer.class;
+            case COUNTER, BIGINT, TIME -> Long.class;
+            case FLOAT -> Float.class;
+            case DOUBLE -> Double.class;
+            case VARINT -> BigInteger.class;
+            case DECIMAL -> BigDecimal.class;
+            case DATE -> LocalDate.class;
+            case TIMESTAMP -> Date.class;
+            case ASCII, TEXT, VARCHAR -> String.class;
+            case INET -> InetAddress.class;
+            case UUID, TIMEUUID -> UUID.class;
+            case LIST -> List.class;
+            case SET -> Set.class;
+            case MAP -> Map.class;
+            case TUPLE -> TupleValue.class;
+            case DURATION -> Duration.class;
+            case UDT -> UDTValue.class;
+            case BLOB, CUSTOM -> ByteBuffer.class;
+            default -> null;
+        };
     }
 
     private final KeyedObjectPool<String, PoolableAdapter<PreparedStatement>> preparedStatementPool;
@@ -578,7 +528,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * statement execution settings, pre-configured CQL mappings, and property name
      * mapping policies for entity operations.</p>
      *
-     * <h4>StatementSettings Configuration:</h4>
+     * <h4>StatementSettings Configuration</h4>
      * <ul>
      * <li><strong>consistency:</strong> Default consistency level (ONE, QUORUM, ALL, etc.)</li>
      * <li><strong>serialConsistency:</strong> Serial consistency for conditional operations</li>
@@ -689,20 +639,16 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
     /**
      * Returns an asynchronous facade backed by this executor.
      *
-     * <p>The returned {@link AsyncCassandraExecutor} exposes the same Cassandra operations
-     * but executes statements through the driver's {@code executeAsync} API and returns
-     * {@link com.landawn.abacus.util.ContinuableFuture} results, allowing non-blocking
-     * composition of multiple Cassandra calls.</p>
-     *
-     * <p>The returned instance is owned by this executor; do not close it independently.
-     * Its lifetime is bound to this {@code CassandraExecutor}.</p>
+     * <p>The same view is returned on each call. It shares this executor's session, statement cache, settings and
+     * codec registry. Preparing and binding a statement can still block the caller. The driver executes it asynchronously,
+     * and the returned {@code ContinuableFuture} maps results when requested.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * AsyncCassandraExecutor async = executor.async(); // returns the same facade on every call (executor.async() == executor.async())
      *
      * ContinuableFuture<List<User>> future = async.list(User.class,
-     *     "SELECT * FROM users WHERE status = ?", "active"); // non-blocking; resolve with future.get()
+     *     "SELECT * FROM users WHERE status = ?", "active"); // resolve with future.get()
      * }</pre>
      *
      * @return the {@link AsyncCassandraExecutor} bound to this executor
@@ -755,7 +701,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * <p>The registered codec is a {@link StringCodec} that serializes objects of
      * {@code javaClazz} to JSON via {@code N.toJson(value)} and stores them in a CQL
      * {@code varchar} (text) column. On read, the JSON text is parsed back into
-     * {@code javaClazz} via {@code N.fromJson(...)}. This avoids defining a Cassandra
+     * {@code javaClazz} using its declared JSON types. This avoids defining a Cassandra
      * User Defined Type (UDT) for arbitrary application objects.</p>
      *
      * <p>An entity property of a bean type stored through such a codec must be annotated with {@code @Column}: without it the
@@ -862,19 +808,11 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * recursively converted to the matching property type. A {@code NULL} column stays {@code null} (it is not an empty
      * {@code Optional}-like value or a primitive default).</p>
      *
-     * <p>Each column is typed by the property it names. A column a getter answers (the property's name, also with a get/set/is/has
-     * prefix or in another case, or its {@code @Column} name) is typed by that getter's property. A column that names a property
-     * backed only by a public field, by its own name or {@code @Column} name, is typed by that property even when a getter-backed
-     * property answers the name only through a get/set/is/has-prefixed spelling (for example {@code haschildren} for
-     * {@code hasChildren}, or {@code active_flag} for {@code @Column("active_flag") public String isActive} beside
-     * {@code getActive()}), or only by ignoring case if the column names it exactly ({@code ID} for a {@code public String ID}
-     * beside {@code getId()}); such a column is typed, as {@link #toEntity(Row, Class)} resolves it, by a property named after it
-     * before one whose {@code @Column} name it is. Any other column is typed by the property the bean's {@code BeanInfo} resolves
-     * it to, as toEntity resolves it, whether or not that property has a getter: so a column named after the
-     * {@code @JsonXmlField} name or alias of a getter-backed property is typed by it ({@code nm} for
-     * {@code @JsonXmlField(aliases = "nm") private Long name} reads as a {@code Long}), although binding a bean as named
-     * parameters does not resolve such a name (see {@link #prepareStatement(String, Object...)}). A column matching no property
-     * keeps its raw driver value.</p>
+     * <p>For a bean target, each column uses the property type resolved by {@link #toEntity(Row, Class)}.
+     * A matching physical {@code @Column} name takes precedence over a different property's Java name.
+     * Quoted column names retain their case. Property names and aliases, including {@code @JsonXmlField}
+     * aliases, can resolve a column without a physical mapping. Unmatched columns keep their driver values.
+     * Named statement parameters follow their own property lookup rules.</p>
      *
      * <p>When {@code targetClass} is {@code null}, a {@link Map} class, or another non-bean class,
      * scalar values retain their driver types. Nested {@link Row} values become maps for a map
@@ -903,7 +841,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      *                    or another non-bean class or {@code null} for no scalar type hint
      * @return a {@link Dataset} containing all rows from the ResultSet, with values converted
      *         to match {@code targetClass} property types when applicable
-     * @throws IllegalArgumentException if {@code resultSet} is {@code null}
+     * @throws IllegalArgumentException if {@code resultSet} is {@code null} or a result column has an ambiguous property mapping
      * @throws RuntimeException if the driver fails to fetch a remaining result page, decoding a column value fails, or a column value
      *         cannot be converted to the type of the matching {@code targetClass} property
      */
@@ -917,107 +855,19 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         final boolean isEntity = !isMap && Beans.isBeanClass(targetClass);
         final ColumnDefinitions columnDefinitions = resultSet.getColumnDefinitions();
         final int columnCount = columnDefinitions.size();
-        // Only a sizing hint: a faulty ResultSet reporting a negative count must not fail the extraction.
-        final int initialRowCapacity = Math.max(0, resultSet.getAvailableWithoutFetching());
-
+        final int initialRowCapacity = initialRowCapacity(resultSet.getAvailableWithoutFetching(), columnCount);
         final List<String> columnNameList = new ArrayList<>(columnCount);
         final List<List<Object>> columnList = new ArrayList<>(columnCount);
-        final Class<?>[] columnClasses = new Class<?>[columnCount];
-        // The declared property type for parameterized containers, typed object arrays, and Optional/Nullable/Holder wrappers.
-        final Type<?>[] columnTypes = new Type<?>[columnCount];
-        final Map<String, String> columnToPropNameMap = isEntity ? QueryUtil.columnToPropNameMap(targetClass) : null;
-        BeanInfo entityInfo = null;
 
         for (int i = 0; i < columnCount; i++) {
             columnNameList.add(columnDefinitions.getName(i));
             columnList.add(new ArrayList<>(initialRowCapacity));
-            if (isEntity) {
-                final String columnName = columnNameList.get(i);
-                Method method = Beans.getPropGetter(targetClass, columnName);
-                String propName = null;
-
-                if (fieldOnlyPropInfoShadowedByGetterAlias(targetClass, columnName, method) != null) {
-                    // WHY: the getter lookup also accepts a get/set/is/has-prefixed spelling, so the column "haschildren" of a
-                    // field-only property hasChildren was typed by a getter-backed property children (and failed to convert or
-                    // was mis-typed), while toEntity, whose BeanInfo lookup ranks the exact name first, writes hasChildren.
-                    // Type the column by that field-only property, as toEntity resolves it (the branch below). Same rule as the
-                    // 4.x executor.
-                    method = null;
-                } else if (method == null) {
-                    propName = columnToPropNameMap.get(columnName);
-                    method = propName == null ? null : Beans.getPropGetter(targetClass, propName);
-
-                    if (fieldOnlyPropInfoShadowedByGetterAlias(targetClass, propName, method) != null) {
-                        // WHY: the same prefix/case-tolerant getter lookup on the @Column route took a field-only property over too:
-                        // the column "active_flag" of @Column("active_flag") public String isActive was typed by getActive() (an
-                        // Integer), while toEntity writes isActive. Resolve the column in the branch below, in toEntity's order (a
-                        // property named after the column first, then the field-only property its @Column name maps to). Same rule
-                        // as the 4.x executor.
-                        method = null;
-                    }
-                }
-
-                if (method != null) {
-                    final Class<?> getterClass = method.getReturnType();
-                    final java.lang.reflect.Type genericReturnType = method.getGenericReturnType();
-                    PropInfo resolvedPropInfo = null;
-
-                    if (genericReturnType instanceof java.lang.reflect.TypeVariable || genericReturnType instanceof java.lang.reflect.GenericArrayType) {
-                        // WHY: a property declared by a generic superclass (K getKey() in Base<K>, the bean extends Base<byte[]>) has an
-                        // erased getter (Object), which every value is an instance of, so its column kept the raw driver value (a blob
-                        // as a ByteBuffer for a byte[] key, an inet as an InetAddress for a String key) where toEntity converts it for the
-                        // property's resolved class (PropInfo.clazz). Use that class, and its declared type for a wrapper, instead.
-                        if (entityInfo == null) {
-                            entityInfo = ParserUtil.getBeanInfo(targetClass);
-                        }
-
-                        resolvedPropInfo = entityInfo.getPropInfo(Beans.getPropNameByMethod(method));
-                    }
-
-                    final Type<?> propType;
-
-                    if (resolvedPropInfo != null && resolvedPropInfo.clazz != getterClass && getterClass.isAssignableFrom(resolvedPropInfo.clazz)) {
-                        columnClasses[i] = resolvedPropInfo.clazz;
-                        propType = resolvedPropInfo.type;
-                    } else {
-                        columnClasses[i] = getterClass;
-                        propType = resolvedPropType(targetClass, method);
-                    }
-
-                    columnTypes[i] = propType != null
-                            && (!propType.parameterTypes().isEmpty() || propType.isObjectArray() || isObjectWrapperClass(columnClasses[i])) ? propType : null;
-                } else {
-                    // WHY: a property backed only by a public field has no getter, so its column kept the raw driver value (a blob as a
-                    // ByteBuffer for a byte[] field, an inet as an InetAddress for a String one) where toEntity converts it. Resolve the
-                    // column as toEntity does: the bean's own property names, then the @Column names; a column matching none stays raw.
-                    // Same rule as the 4.x executor.
-                    if (entityInfo == null) {
-                        entityInfo = ParserUtil.getBeanInfo(targetClass);
-                    }
-
-                    PropInfo propInfo = entityInfo.getPropInfo(columnName);
-
-                    if (propInfo == null && propName != null) {
-                        propInfo = entityInfo.getPropInfo(propName);
-                    }
-
-                    columnClasses[i] = propInfo == null ? null : propInfo.clazz;
-                    columnTypes[i] = propInfo != null
-                            && (!propInfo.type.parameterTypes().isEmpty() || propInfo.type.isObjectArray() || isObjectWrapperClass(propInfo.clazz))
-                                    ? propInfo.type
-                                    : null;
-                }
-            } else {
-                // null = no per-column conversion (raw driver values), per the documented contract for
-                // non-bean targets; nested Row values still flatten through readRow below. Object[].class
-                // here would force every scalar through N.convert(value, Object[].class) and wrap it.
-                columnClasses[i] = isMap ? Map.class : null;
-            }
         }
 
-        Object propValue = null;
-        // The declared type a UDT or tuple column value is converted to (toStructValue), resolved at its first such value.
-        final Type<?>[] structTypes = new Type<?>[columnCount];
+        final Class<?>[] columnClasses = isEntity ? new Class<?>[columnCount] : null;
+        final Type<?>[] columnTypes = isEntity ? datasetColumnTypes(targetClass, columnNameList, columnClasses) : null;
+        final Class<?> nestedRowClass = isMap ? Map.class : null;
+
         // WHY: the columns were resolved by index from the result set's definitions; a row with other definitions (another
         // column order, fewer or more columns) was read under them: its values under the wrong names, converted by another
         // column's CQL type, or failing with IndexOutOfBoundsException. Such a row is read by its own definitions, by column
@@ -1047,39 +897,25 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             for (int c = 0; c < columnCount; c++) {
                 // i: this row's index of the Dataset's column c (-1: the row lacks it).
                 final int i = indexes == null ? c : indexes[c];
-                propValue = i < 0 ? null : row.getObject(i);
+                final Object value = i < 0 ? null : row.getObject(i);
+                final Class<?> columnClass = isEntity ? columnClasses[c] : nestedRowClass;
+                final List<Object> column = columnList.get(c);
 
-                if (propValue instanceof Row && (columnClasses[c] == null || !columnClasses[c].isAssignableFrom(Row.class))) {
-                    columnList.get(c).add(readRow((Row) propValue, columnClasses[c]));
-                } else if (propValue == null || targetClass == null || isMap || columnClasses[c] == null) {
-                    columnList.get(c).add(propValue);
-                } else if ((propValue instanceof UDTValue || propValue instanceof TupleValue) && !columnClasses[c].isInstance(propValue)) {
-                    // WHY: a UDT or tuple value is converted by the rules toEntity applies (toStructValue): convertValue's
-                    // raw-class N.convert kept it whole in a List<Addr>, List<String> or Object[] property (toEntity: an Addr, its CQL
-                    // text, an Object[] of it) and as the bare value in a Map<String, Object>[] (toEntity: an array of its field map).
-                    if (structTypes[c] == null) {
-                        // Resolved once per column (at its first UDT or tuple value), not per row.
-                        structTypes[c] = columnTypes[c] != null ? columnTypes[c] : N.typeOf(columnClasses[c]);
-                    }
-
-                    columnList.get(c).add(toElementValue(structTypes[c], propValue, definitions.getType(i)));
-                } else if (columnTypes[c] != null && (propValue instanceof Collection || propValue instanceof Map
-                        || (columnClasses[c].isArray() && !columnClasses[c].getComponentType().isPrimitive() && !(propValue instanceof ByteBuffer))
-                        || isObjectWrapperClass(columnClasses[c]) || !columnClasses[c].isInstance(propValue))) {
-                    // Convert parameterized containers, typed arrays and Optional/Nullable/Holder wrappers with the declared element
-                    // types so Dataset columns match toEntity instead of retaining raw ByteBuffer/Date/InetAddress elements. WHY: a blob
-                    // for a parameterized collection property (List<byte[]>) fell to convertValue, which stored a List holding the raw
-                    // ByteBuffer (heap pollution), where toEntity stores the collection of the one blob converted to the element type
-                    // (the blob's byte[]). Same rule as the 4.x executor. WHY: so did any other single value for a parameterized
-                    // type: convertValue's raw-class N.convert put an int column's Integer into a List<String> property (and kept text
-                    // "[1, 2]" whole in a List<Integer>), where toEntity holds "3" ([1, 2]); toElementValue converts every value that is
-                    // not already of the property's class with the declared type, as toEntity does (a UDT or tuple value: the branch
-                    // above).
-                    columnList.get(c).add(toElementValue(columnTypes[c], propValue, definitions.getType(i)));
-                } else if (columnClasses[c].isAssignableFrom(propValue.getClass())) {
-                    columnList.get(c).add(propValue);
+                if (value instanceof final Row nested && (columnClass == null || !columnClass.isAssignableFrom(Row.class))) {
+                    column.add(readRow(nested, columnClass));
+                } else if (value == null || !isEntity || columnClass == null) {
+                    column.add(value);
                 } else {
-                    columnList.get(c).add(decodeValue(propValue, columnClasses[c], definitions, i));
+                    final Type<?> type = columnTypes[c];
+                    // UDTs, tuples and generic containers need the same declared type as the bean mapper.
+                    // A raw-class conversion would lose the element type and leave driver objects in the result.
+                    if (((value instanceof UDTValue || value instanceof TupleValue) && !columnClass.isInstance(value))
+                            || ((type.isObjectArray() || !type.parameterTypes().isEmpty() || isObjectWrapperClass(columnClass))
+                                    && (value instanceof Collection || value instanceof Map || !columnClass.isInstance(value)))) {
+                        column.add(toElementValue(type, value, definitions.getType(i)));
+                    } else {
+                        column.add(columnClass.isInstance(value) ? value : decodeValue(value, columnClass, definitions, i));
+                    }
                 }
             }
         }
@@ -1093,18 +929,20 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
     // reads a name as a CQL identifier, case-insensitive unless quoted) in actual, or -1.
     private static int[] columnIndexes(final ColumnDefinitions expected, final ColumnDefinitions actual) {
         final int[] indexes = new int[expected.size()];
-        final int actualCount = actual.size();
+        final int count = actual.size();
+        final Map<String, Integer> byName = HashMap.newHashMap(count);
+
+        // The driver's getIndexOf treats names as CQL syntax. Compare the stored identifiers exactly
+        // and keep the first duplicate without scanning the new page once per original column.
+        for (int i = 0; i < count; i++) {
+            final String name = actual.getName(i);
+            if (name != null) {
+                byName.putIfAbsent(name, i);
+            }
+        }
 
         for (int i = 0; i < indexes.length; i++) {
-            final String name = expected.getName(i);
-            indexes[i] = -1;
-
-            for (int j = 0; name != null && j < actualCount; j++) {
-                if (name.equals(actual.getName(j))) {
-                    indexes[i] = j;
-                    break;
-                }
-            }
+            indexes[i] = byName.getOrDefault(expected.getName(i), -1);
         }
 
         return indexes;
@@ -1116,9 +954,10 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      *
      * <p>Supported {@code targetClass} values are:</p>
      * <ul>
-     *   <li>{@link Row}, {@link Object}, or another supertype of {@code Row} — rows are returned unchanged (the list
-     *       {@link ResultSet#all()} returns is returned: a new list of the remaining rows, or the driver's immutable empty list when
-     *       none remains; every other target gets a new mutable list, empty or not)</li>
+     *   <li>{@link Row}, {@link Object}, or another supertype of {@code Row} — rows are returned unchanged.
+     *       Only {@code Row.class} receives the driver's {@link ResultSet#all()} list, which is immutable when empty.
+     *       All other targets get a new mutable list, even when empty, so a caller cannot insert non-rows into a driver's
+     *       row list through a {@code List<Object>} reference.</li>
      *   <li>An object array class (such as {@code Object[]} or {@code String[]}) — each row becomes an array of column values,
      *       each converted to the array's component type. A primitive array class such as {@code long[]} is a single-value
      *       type (see the last item): the one column's value is converted to it.
@@ -1136,6 +975,13 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      *       an empty value for {@code Optional}, {@code Nullable}, {@code OptionalInt} and similar types, and
      *       {@code null} for wrappers and other reference types.</li>
      * </ul>
+     *
+     * <p>Sequenced collections and maps preserve column order. Sets keep each value once.
+     * A bidirectional {@code ImmutableBiMap} rejects duplicate values. Immutable collections and
+     * copy-on-write collections are constructed after all columns have been read.</p>
+     * <p>In a map row, a nested {@link Row} uses the same map type, including immutable types.
+     * Ordinary map and UDT cells retain their driver values. A repeated column name keeps the last
+     * value in a standard map. A comparator that merges different names causes an {@link IllegalArgumentException}.</p>
      *
      * <p>Single-value conversion is applied independently to each row, including rows decoded by a custom codec.
      * An earlier value that already has the requested type does not change how later values or {@code NULL}s are mapped.</p>
@@ -1167,7 +1013,9 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * @param targetClass the per-row target type (see supported types above); must not be {@code null}
      * @return a list of converted rows
      * @throws IllegalArgumentException if {@code resultSet} or {@code targetClass} is {@code null}, if {@code targetClass} is a single-value
-     *         type but the result set does not have exactly one column, or if a map or collection {@code targetClass} rejects a column value
+     *         type but the result set does not have exactly one column, if a column has an ambiguous property mapping,
+     *         if distinct column names collide in a map,
+     *         or if a map or collection {@code targetClass} rejects a column value
      *         (a {@code NULL} column in a {@code ConcurrentHashMap} or an {@code ArrayBlockingQueue}, or values a {@code TreeSet} cannot
      *         compare, for example)
      * @throws RuntimeException if the driver fails to fetch a remaining result page, a column value cannot be converted
@@ -1177,14 +1025,17 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         N.checkArgNotNull(resultSet, cs.resultSet);
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        if (targetClass.isAssignableFrom(Row.class)) {
-            return (List<T>) resultSet.all();
+        if (targetClass == Row.class) {
+            // Equality proves that T is exactly Row. Widening a shared List<Row> to List<Object> would let
+            // callers store non-rows through the wider reference, so supertypes use the single-pass loop below.
+            @SuppressWarnings("unchecked")
+            final List<T> rows = (List<T>) resultSet.all();
+            return rows;
         }
 
-        final ColumnDefinitions columnDefinitions = resultSet.getColumnDefinitions();
-        final Function<? super Row, ? extends T> mapper = createRowMapper(targetClass, columnDefinitions);
-        // Only a sizing hint: a faulty ResultSet reporting a negative count must not fail the conversion.
-        final List<T> resultList = new ArrayList<>(Math.max(0, resultSet.getAvailableWithoutFetching()));
+        final Function<Row, T> mapper = targetClass.isAssignableFrom(Row.class) ? targetClass::cast
+                : createRowMapper(targetClass, resultSet.getColumnDefinitions());
+        final List<T> resultList = new ArrayList<>(initialRowCapacity(resultSet.getAvailableWithoutFetching(), 1));
 
         // Avoid an intermediate all-rows list, which retains every page while the mapped result grows.
         for (final Row row : resultSet) {
@@ -1203,20 +1054,27 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      *
      * <p>The method handles:</p>
      * <ul>
-     * <li><strong>Direct mapping:</strong> Column names matching property names exactly</li>
+     * <li><strong>Direct mapping.</strong> A Java property normally matches its own name. If {@code @Column}
+     *     moves the property to another column and assigns its former name to a second property, the column
+     *     now belongs to that second property. The same rule applies to positional binds by driver column name.
+     *     Explicit named markers keep their Java property names. Quoted CQL identifiers match the driver's
+     *     unquoted, case-sensitive internal names. For example, a property named {@code firstName} can read
+     *     {@code first_name} while a different property declares {@code @Column(name = "\"firstName\"")}.
+     *     Indistinguishable column declarations are rejected when a physical name is resolved.</li>
      * <li><strong>Name variants:</strong> a column name also matches a property case-insensitively or in its
      *     snake_case form (e.g., {@code first_name} to {@code firstName}), or by the property's declared {@code @Column}
      *     name (see {@link QueryUtil#columnToPropNameMap(Class)}); no executor naming policy is involved, since this
      *     method is static</li>
-     * <li><strong>Nested properties:</strong> Dot-notation property paths (e.g., {@code "address.city"})
-     *     when no direct property is found; the value is converted for the path's last property as a top-level column
-     *     value is, and a path that does not resolve, or whose last property is read-only, is ignored. A missing intermediate
-     *     bean is created through its no-args constructor and assigned first, and the value is then written into the instance its
-     *     owner holds (so a setter that stores a copy of the bean keeps the value; the created one when the getter returns a new
-     *     copy on every read). A path through a collection property is left whole to the dependency's path setter, which writes
-     *     into the first element of the collection, or into a new bean it adds when the collection is missing or empty; in a
-     *     builder-based target bean it reads the first property of the path from the builder and fails the row with
-     *     {@link ClassCastException}</li>
+     * <li><strong>Nested properties.</strong> When a column such as {@code "address.city"} has no direct
+     *     match, its value is converted for the final property of the path. Unknown and read-only destinations
+     *     are ignored, including computed record getters without constructor arguments. Missing intermediate
+     *     beans are created through no-argument constructors. A read-only intermediate must expose its stored
+     *     instance. Each path through a collection updates its current first element or adds one if the
+     *     collection is missing or empty. The element type may be fixed by a subclass such as
+     *     {@code Addresses extends ArrayList<Address>}. An update can reorder a set or priority queue.
+     *     Use a list when sibling columns must update the same member of a multi-element collection.
+     *     Builders apply columns in order. A complete column replaces earlier dotted updates to that property.
+     *     Subsequent dotted columns update the latest value, preserving the other collection members.</li>
      * <li><strong>Null values:</strong> a {@code NULL} column sets the property to the default value of its type:
      *     {@code null} for a wrapper or other reference type, the primitive default for a primitive property (for
      *     example, {@code 0} for an {@code int}), and an empty value for an {@code Optional}-like property</li>
@@ -1231,10 +1089,11 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      *     collection or map column read
      *     into a property declared as a parameterized collection or map (for example {@code List<byte[]>} or
      *     {@code Map<String, String>}) or as an object array has each element, key and value converted by the same rules for the
-     *     declared element type, nested containers included (a {@code list<timestamp>} into a {@code List<LocalDateTime>}, a
-     *     {@code set<inet>} into a {@code Set<String>}, a {@code list<time>} into a {@code List<LocalTime>}); the driver's
-     *     collection is set unchanged when every element already has its declared type, and otherwise a new one of the declared
-     *     kind holding the converted elements in the driver's order. A single (non-collection) column other than a text, blob, UDT
+     *     declared element type. This includes nested containers and arguments fixed or reordered by a subclass
+     *     such as {@code Labels extends LinkedHashMap<Long, String>}. For example, a {@code list<timestamp>} can be
+     *     read into a {@code List<LocalDateTime>} and a {@code set<inet>} into a {@code Set<String>}, and a {@code list<time>} into a {@code List<LocalTime>}.
+     *     The driver's collection is reused when its class and elements fit. Otherwise, the declared kind is populated
+     *     in the driver's iteration order. A single (non-collection) column other than a text, blob, UDT
      *     or tuple one read into such a collection or object-array property is its only element, converted by the same rules (a
      *     {@code time} into a {@code LocalTime[]}, a {@code timestamp} into a {@code List<LocalDateTime>}, an {@code int} into a
      *     {@code List<String>}); a text column is parsed as the container's text form. An element that cannot be converted fails
@@ -1289,7 +1148,8 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * @param row the Cassandra Row to convert
      * @param entityClass the target entity class with getter/setter methods (must not be {@code null})
      * @return an instance of the entity class populated with row data
-     * @throws IllegalArgumentException if {@code row} or {@code entityClass} is {@code null}, or {@code entityClass} is
+     * @throws IllegalArgumentException if {@code row} or {@code entityClass} is {@code null}, a requested column has an ambiguous
+     *         mapping, or {@code entityClass} is
      *         not a bean class (it has no property getter/setter methods or public fields, or it is a {@code Map} type, including an
      *         {@code @Entity}-annotated {@code Map} subclass; use {@link #toMap(Row, IntFunction)} for a map)
      * @throws RuntimeException if a column value cannot be converted to the requested Java type or a bean property cannot be read or written
@@ -1309,95 +1169,15 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         }
 
         final ColumnDefinitions columnDefinitions = row.getColumnDefinitions();
-        final int columnCount = columnDefinitions.size();
-
-        final Map<String, String> column2FieldNameMap = QueryUtil.columnToPropNameMap(entityClass);
-        final BeanInfo entityInfo = ParserUtil.getBeanInfo(entityClass);
-        final Object entity = entityInfo.createBeanResult();
-        final Map<PropInfo, Object> builderIntermediates = newBuilderIntermediates(entityInfo, entity);
-        PropInfo propInfo = null;
-        String propName = null;
-        Object propValue = null;
-        Class<?> parameterType = null;
-        String fieldName = null;
-
-        for (int i = 0; i < columnCount; i++) {
-            propName = columnDefinitions.getName(i);
-            propValue = row.getObject(i);
-
-            propInfo = entityInfo.getPropInfo(propName);
-
-            if (propInfo == null && (fieldName = column2FieldNameMap.get(propName)) != null) {
-                propName = fieldName;
-                propInfo = entityInfo.getPropInfo(propName);
-            }
-
-            if (propInfo == null) {
-                if (propName.indexOf(SK._PERIOD) > 0) { //NOSONAR
-                    final List<PropInfo> chain = entityInfo.getPropInfoChain(propName);
-                    final Object nestedValue = toNestedPropValue(chain, propValue, columnDefinitions, i);
-                    final PropInfo leaf = chain.isEmpty() ? null : chain.get(chain.size() - 1);
-                    if (leaf == null || isReadOnlyProperty(leaf) || !setDottedPathValue(entity, chain, nestedValue, builderIntermediates)) {
-                        entityInfo.setPropValue(entity, propName, nestedValue, true);
-                    }
-                }
-
-                continue;
-            }
-
-            if (isReadOnlyProperty(propInfo)) {
-                continue;
-            }
-
-            parameterType = propInfo.clazz;
-
-            if ((propValue == null || parameterType.isAssignableFrom(propValue.getClass())) || !(propValue instanceof Row)) {
-                // BLOB -> byte[], TIME -> date/time types, and the blob/inet/date/timestamp pairs of isMisconvertedDriverValue are
-                // converted here: PropInfo.setPropValue's own conversion turns a ByteBuffer into null (into "" for a String), reads a
-                // time's nanosecond count as epoch milliseconds, renders an InetAddress as "/address" and fails for those date/timestamp
-                // pairs. A collection or map has its elements converted for the property's declared element types.
-                propInfo.setPropValue(entity, toPropValue(propInfo, propValue, columnDefinitions, i));
-            } else {
-                propInfo.setPropValue(entity, readRow((Row) propValue, parameterType));
-            }
-        }
-
-        return entityInfo.finishBeanResult(entity);
+        return readEntity(row, entityClass, columnDefinitions.size(), columnDefinitions::getName,
+                (prop, currentRow, index) -> readProperty(prop, currentRow, columnDefinitions, index));
     }
 
-    /**
-     * Converts the value of a dotted (nested-path) column, which {@link BeanInfo#setPropValue(Object, String, Object, boolean)}
-     * stores, as a top-level column value is converted ({@link #toPropValue(PropInfo, Object, ColumnDefinitions, int)}), for the
-     * (element) type of the path's last property ({@code chain}, from {@link BeanInfo#getPropInfoChain(String)}). A path that does
-     * not resolve, or whose last property is read-only, keeps the value unchanged; the setter then ignores it, as before.
-     * @throws RuntimeException if {@code value} cannot be converted to the last property's class
-     */
-    private static Object toNestedPropValue(final List<PropInfo> chain, final Object value, final ColumnDefinitions columnDefinitions, final int index)
-            throws RuntimeException {
-        // WHY: BeanInfo.setPropValue(path) stores the value through the last property's PropInfo.setPropValue, whose N.convert
-        // conversion is the one the top-level path corrects, so a nested property got none of those conversions: an inet column
-        // became "/127.0.0.1", a date into a LocalDateTime threw DateTimeParseException, a time's nanosecond count was read as
-        // epoch milliseconds and a BLOB into a byte[] became null. The read-only check is the setter's own (it skips such a
-        // property without converting), so a value it ignores is not converted, and cannot fail, here either.
-        if (chain.isEmpty()) {
-            return value;
-        }
-
-        final PropInfo leaf = chain.get(chain.size() - 1);
-
-        return isReadOnlyProperty(leaf) ? value : toPropValue(leaf, value, columnDefinitions, index);
-    }
-
-    // A getter-only (computed) property, e.g. one inherited from an @Entity superclass (abacus-common 8.1.0), is in
-    // propInfoList, so generated INSERT/SELECT statements (and UDT serialization) include its column; but
-    // PropInfo.setPropValue throws UnsupportedOperationException for it, which failed the whole row on read. Its value is
-    // skipped on read, as the JSON parser does. Since abacus-common 8.2.1 a field-backed property can be read-only too
-    // (@AccessFieldByMethod without a setter), so the public isReadOnlyProperty flag is used rather than "no field".
-    // WHY no direction test: an explicit DESERIALIZE_ONLY cannot make the property writable; setPropValue still throws,
-    // which failed the whole row. A read-only property is skipped whatever its direction, as by the HBase, DynamoDB and
-    // MongoDB executors.
-    private static boolean isReadOnlyProperty(final PropInfo propInfo) {
-        return propInfo.isReadOnlyProperty;
+    // Resolve the target before decoding. An ignored column may have an expensive or failing custom codec.
+    private static Object readProperty(final PropInfo prop, final Row row, final ColumnDefinitions columnDefinitions, final int index) {
+        final Object value = row.getObject(index);
+        return value instanceof final Row nested && !prop.clazz.isInstance(nested) ? readRow(nested, prop.clazz)
+                : toPropValue(prop, value, columnDefinitions, index);
     }
 
     /**
@@ -1449,7 +1229,8 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * @param row the Cassandra Row to convert
      * @param supplier factory invoked with the expected column count to create the target map
      * @return a Map containing all column name-value pairs from the row
-     * @throws IllegalArgumentException if {@code row} or {@code supplier} is {@code null}, or the supplied map rejects a column entry
+     * @throws IllegalArgumentException if {@code row} or {@code supplier} is {@code null}, if the supplied map treats distinct
+     *         column names as equal, or if the supplied map rejects a column entry
      *         (a {@code NULL} column in a {@code ConcurrentHashMap} or {@code Hashtable}, for example), with the map's exception as the cause
      * @throws RuntimeException if reading the row metadata, creating a map with {@code supplier}, decoding a column value,
      *         or adding a column entry to the supplied map fails
@@ -1459,25 +1240,32 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             throws IllegalArgumentException, RuntimeException, NullPointerException {
         N.checkArgNotNull(row, cs.row);
         N.checkArgNotNull(supplier, cs.supplier);
+        return readMap(row, supplier, null, null);
+    }
 
-        final ColumnDefinitions columnDefinitions = row.getColumnDefinitions();
-        final int columnCount = columnDefinitions.size();
+    // Only class-based reads need to finish a mutable buffer. A custom supplier owns its map at every depth.
+    private static Map<String, Object> readMap(final Row row, final IntFunction<? extends Map<String, Object>> supplier, final Class<?> rowClass,
+            final String[] columnNames) {
+        final ColumnDefinitions columnDefinitions = columnNames == null ? row.getColumnDefinitions() : null;
+        final int columnCount = columnNames == null ? columnDefinitions.size() : columnNames.length;
         final Map<String, Object> map = supplier.apply(columnCount);
-
-        String propName = null;
-        Object propValue = null;
+        final boolean prefilled = map != null && !map.isEmpty();
 
         for (int i = 0; i < columnCount; i++) {
-            propName = columnDefinitions.getName(i);
-            propValue = row.getObject(i);
+            final String name = columnNames == null ? columnDefinitions.getName(i) : columnNames[i];
+            final Object value = row.getObject(i);
 
-            if (propValue instanceof Row) {
-                putRowValue(map, "Column", propName, toMap((Row) propValue, supplier));
+            if (value instanceof final Row nested) {
+                final Map<String, Object> nestedMap = readMap(nested, supplier, rowClass, null);
+                putRowValue(map, "Column", name, rowClass == null ? nestedMap : RowContainers.finish(nestedMap, rowClass));
             } else {
-                putRowValue(map, "Column", propName, propValue);
+                putRowValue(map, "Column", name, value);
             }
         }
 
+        if (map != null && (prefilled || map.size() < columnCount)) {
+            checkRowMapNames(map, columnCount, i -> columnNames == null ? columnDefinitions.getName(i) : columnNames[i]);
+        }
         return map;
     }
 
@@ -1494,7 +1282,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * abacus builds from text) receives that text as such; a {@code ByteBuffer} converted to {@code java.util.Optional}, an abacus
      * {@code Optional} or {@code Nullable}, or a {@code Holder} is that wrapper of the buffer itself, since a class declares no
      * element type (a value for a declared wrapper type, such as a bean property, is converted to its element type instead: see
-     * {@link #toWrapperValue(Class, Type, Object, DataType)}); a {@code ByteBuffer}
+     * {@link #toWrapperValue(Class, Type, Object, DataType, boolean)}); a {@code ByteBuffer}
      * converted to any other type that it is not an instance of is rejected with {@link IllegalArgumentException} ({@code N.convert}
      * converted the empty text before its position, into {@code null}, a primitive default or an empty value), except a collection
      * type or an array type whose element type the buffer is, which holds the buffer as its only element, and a type whose abacus
@@ -1502,7 +1290,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * that {@code TypeFactory.registerType} builds from to/from-string functions), which {@code N.convert} converts with that
      * {@code Type}; text (a {@code String}, {@code StringBuilder} or {@code StringBuffer}) converted to a {@code ByteBuffer} is
      * base64, decoded into a buffer positioned at 0 ({@code N.convert} leaves the buffer at its limit, with nothing remaining); an
-     * {@link InetAddress} converted to {@code String}, or to another text target (see {@link #isTextTarget(Class, Object)}: a
+     * {@link InetAddress} converted to {@code String}, or to another text target (see {@link CassandraValues#isTextTarget(Class, Object)}: a
      * {@code CharSequence} or {@code Comparable}, a {@code StringBuilder} or {@code StringBuffer}), is its
      * {@link InetAddress#getHostAddress() host address}; a CQL {@code timestamp} (a {@link Date} itself, as the driver decodes it)
      * converted to a text target is the instant's ISO-8601 text with its milliseconds ({@code 2020-01-02T03:04:05.678Z}, as the
@@ -1519,58 +1307,16 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * @throws IllegalArgumentException if {@code value} is a {@code ByteBuffer} and {@code targetClass} has no blob form (see above)
      * @throws RuntimeException if {@code value} cannot be converted to {@code targetClass}
      */
-    @SuppressWarnings("unchecked")
     private static <T> T convertValue(final Object value, final Class<T> targetClass) throws IllegalArgumentException, RuntimeException {
-        if (targetClass == byte[].class && value instanceof final ByteBuffer byteBuffer) {
-            return (T) remainingBytes(byteBuffer);
+        if (value instanceof final ByteBuffer buffer) {
+            return convertBlob(buffer, targetClass);
+        } else if (targetClass == Number.class && value instanceof final CharSequence text) {
+            return targetClass.cast(NumberText.parseStored(text.toString()));
         } else if (targetClass == ByteBuffer.class && value instanceof final byte[] bytes) {
-            return (T) ByteBuffer.wrap(bytes);
+            return targetClass.cast(ByteBuffer.wrap(bytes));
         } else if (targetClass == ByteBuffer.class && value instanceof final CharSequence chars && isBlobTextClass(value.getClass())) {
-            // WHY: N.convert(text, ByteBuffer.class) base64-decodes the text into a buffer positioned at its limit, so a text column
-            // read into a ByteBuffer target or property (the base64 text a ByteBuffer bound to a text column is stored as) came back
-            // with nothing remaining, and bound to a blob column it wrote an empty blob. Decode into a buffer positioned at 0, as
-            // toBindValue decodes text for a blob column; text that is not base64 fails with IllegalArgumentException as before.
-            // Same rule as the 4.x executor.
-            return (T) ByteBuffer.wrap(Strings.base64Decode(chars.toString()));
-        } else if (targetClass == String.class && value instanceof final ByteBuffer byteBuffer) {
-            // WHY: N.convert(ByteBuffer, String.class) base64-encodes only the bytes before the position, and a driver-decoded blob
-            // is positioned at 0, so a blob read into a String target or property became "". Encode the remaining bytes (the blob's
-            // content, as for a byte[] target above) through a duplicate, leaving the caller's buffer untouched; base64 is the text
-            // form a String bound to a blob column is decoded from (see toBindValue). Same rule as the 4.x executor.
-            return (T) Strings.base64Encode(remainingBytes(byteBuffer));
-        } else if (value instanceof final ByteBuffer byteBuffer && !targetClass.isInstance(byteBuffer) && !Collection.class.isAssignableFrom(targetClass)
-                && !(targetClass.isArray() && targetClass.getComponentType().isInstance(byteBuffer)) && isBuiltinType(targetClass)) {
-            // WHY (2026-10-27): N.convert converts any other target from the buffer's text, the base64 of the bytes BEFORE its position:
-            // "" for a blob the driver decodes (positioned at 0). That empty text became null for a number, date/time, UUID, Map or
-            // String[] target, the primitive default (0) for a primitive one and "" or Optional.of("") for a CharSequence or
-            // Optional-like one, so a blob read into such a target or bean property was silently lost, and a ByteBuffer bound to an int,
-            // bigint, timestamp, uuid, map, time ... column was bound as NULL (a null was written). A target that String satisfies
-            // (CharSequence, Serializable, ...) gets the base64 text, as a String target does above; a StringBuilder or StringBuffer
-            // gets it too, and an Optional-like wrapper holds the converted blob (both below). Any other target has no blob form and is
-            // rejected: a read fails, and toBindValue keeps the original buffer, which the driver rejects (CodecNotFoundException) as it does
-            // without conversion. A collection or array target that holds the buffer as its single element (N.convert wraps it) is
-            // unchanged, and so is a class whose abacus Type is a class of the application's own (registered with
-            // TypeFactory.registerType), which may build its value from the buffer itself; a Type that registerType builds from
-            // to/from-string functions converts from the empty text and is rejected. Same rule as the 4.x executor.
-            if (targetClass.isAssignableFrom(String.class)) {
-                return (T) Strings.base64Encode(remainingBytes(byteBuffer));
-            } else if (CharSequence.class.isAssignableFrom(targetClass) && N.typeOf(targetClass).isCharSequence()) {
-                // WHY: a StringBuilder or StringBuffer is a CharSequence too, but no String is one, so the rule above rejected it
-                // (earlier versions: an empty one). It gets the base64 text as that type, which abacus builds from text; a CharSequence class abacus
-                // does not build from text (a CharBuffer: N.convert fails, "Conversion returned java.lang.String") is rejected below.
-                // Same rule as the 4.x executor.
-                return N.convert(Strings.base64Encode(remainingBytes(byteBuffer)), targetClass);
-            } else if (isObjectWrapperClass(targetClass)) {
-                // WHY: a wrapper bound to a blob column binds its content (toBindValue), so a blob reads back into one; see
-                // toWrapperValue. A class declares no element type (a single-value Optional.class target), so the wrapper holds the
-                // buffer itself, as an Object target does. Same rule as the 4.x executor.
-                return (T) toWrapperValue(targetClass, null, byteBuffer, null);
-            }
-
-            throw new IllegalArgumentException(
-                    "Cannot convert a blob (ByteBuffer of " + byteBuffer.remaining() + " bytes) to " + ClassUtil.getCanonicalClassName(targetClass)
-                            + ": that type has no blob form (a blob reads, for example, as byte[], ByteBuffer or its base64 text, alone or in a"
-                            + " collection or an Optional, Nullable or Holder)");
+            // N.convert leaves a decoded buffer at its limit. The driver reads from the current position.
+            return targetClass.cast(ByteBuffer.wrap(Strings.base64Decode(chars.toString())));
         } else if (value instanceof final byte[] bytes && isBlobTextTarget(targetClass)) {
             // WHY: a byte[] read here is a blob a registered codec decoded (a custom type's codec, or the elements of a
             // collection codec); N.convert rendered it as its array text ("[65, 66]") for a String, Optional<String> or List<String>
@@ -1586,7 +1332,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             // StringBuffer one, still received "/127.0.0.1" (the blob rule above already covers exactly these targets).
             final String hostAddress = inetAddress.getHostAddress();
 
-            return targetClass.isAssignableFrom(String.class) ? (T) hostAddress : N.convert(hostAddress, targetClass);
+            return targetClass.isAssignableFrom(String.class) ? targetClass.cast(hostAddress) : N.convert(hostAddress, targetClass);
         } else if (isTimestampValue(value) && isTextTarget(targetClass, value)) {
             // WHY: N.convert formats a java.util.Date to the second ("2020-01-02T03:04:05Z"), so a timestamp column (which the
             // driver decodes as a Date) read into a String, CharSequence, StringBuilder or StringBuffer target or property, an
@@ -1596,7 +1342,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             // back. Only reads: a Date bound to a text column keeps N.convert's text (see toBindValue).
             final String text = java.time.Instant.ofEpochMilli(((Date) value).getTime()).toString();
 
-            return targetClass.isAssignableFrom(String.class) ? (T) text : N.convert(text, targetClass);
+            return targetClass.isAssignableFrom(String.class) ? targetClass.cast(text) : N.convert(text, targetClass);
         } else if (value instanceof final LocalDate localDate && isStartOfDayTarget(targetClass)) {
             // WHY: N.convert parses the driver LocalDate's date-only toString() as a date-time and throws DateTimeParseException, so a
             // date column could not be read into these targets, while a Date, Timestamp or Calendar target receives the start of that
@@ -1605,12 +1351,12 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             final java.time.LocalDate day = java.time.LocalDate.ofEpochDay(localDate.getDaysSinceEpoch());
 
             if (targetClass == java.time.LocalDateTime.class) {
-                return (T) day.atStartOfDay();
+                return targetClass.cast(day.atStartOfDay());
             }
 
             final java.time.ZonedDateTime startOfDay = day.atStartOfDay(java.time.ZoneId.systemDefault());
 
-            return (T) (targetClass == java.time.ZonedDateTime.class ? startOfDay
+            return targetClass.cast(targetClass == java.time.ZonedDateTime.class ? startOfDay
                     : targetClass == java.time.OffsetDateTime.class ? startOfDay.toOffsetDateTime() : startOfDay.toInstant());
         } else if (value instanceof final LocalDate localDate && isDateValueTarget(targetClass)) {
             // WHY: N.convert parses the driver LocalDate's toString(), which is not padded to four year digits ("1-01-01" for the
@@ -1621,7 +1367,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             // as the 4.x executor converts its date (for the years 1000-9999 the same values N.convert gave).
             final java.time.LocalDate day = java.time.LocalDate.ofEpochDay(localDate.getDaysSinceEpoch());
 
-            return targetClass == java.time.LocalDate.class ? (T) day : N.convert(day, targetClass);
+            return targetClass == java.time.LocalDate.class ? targetClass.cast(day) : N.convert(day, targetClass);
         } else if (targetClass == java.time.OffsetTime.class && value instanceof final Date date) {
             // WHY: N.convert(Date, OffsetTime.class) fails ("Conversion returned java.lang.String"), so a timestamp column could not be
             // read into an OffsetTime although a LocalTime target receives its time of day in the JVM default zone; use that zone's
@@ -1629,42 +1375,16 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             final java.time.Instant instant = value instanceof final java.sql.Timestamp timestamp ? timestamp.toInstant()
                     : java.time.Instant.ofEpochMilli(date.getTime());
 
-            return (T) java.time.OffsetTime.ofInstant(instant, java.time.ZoneId.systemDefault());
+            return targetClass.cast(java.time.OffsetTime.ofInstant(instant, java.time.ZoneId.systemDefault()));
         }
 
         return N.convert(value, targetClass);
-    }
-
-    // Whether a byte[] blob read into targetClass is read by convertValue's ByteBuffer blob rules (as the same blob decoded as a
-    // ByteBuffer is): a type a String is an instance of and a byte[] is not (String, CharSequence, Comparable, ...), or a
-    // CharSequence class abacus builds from text (a StringBuilder or StringBuffer). Such a target receives the base64 text of the
-    // bytes, except one the wrapped buffer is itself an instance of: a ByteBuffer is Comparable, so a Comparable target receives a
-    // ByteBuffer of the bytes, not text. Same rule as the 4.x executor.
-    private static boolean isBlobTextTarget(final Class<?> targetClass) {
-        return isTextTarget(targetClass, EMPTY_BYTES);
-    }
-
-    private static final byte[] EMPTY_BYTES = {};
-
-    // Whether value, a driver value that is not text (a blob's bytes, an inet's InetAddress, a timestamp's Date), is read into
-    // targetClass as its text: a type a String is an instance of and value is not (String, CharSequence, and Comparable unless value
-    // is one), or a CharSequence class abacus builds from text (a StringBuilder or StringBuffer). A target value already is (Object,
-    // Serializable for an InetAddress or Date, Comparable for a Date) keeps the value. Same rule as the 4.x executor.
-    private static boolean isTextTarget(final Class<?> targetClass, final Object value) {
-        return !targetClass.isInstance(value)
-                && (targetClass.isAssignableFrom(String.class) || (CharSequence.class.isAssignableFrom(targetClass) && N.typeOf(targetClass).isCharSequence()));
     }
 
     // Whether value is a CQL timestamp as the driver decodes it: a java.util.Date itself. A java.sql.Date, Time or Timestamp (a value
     // of the application's, or one a registered codec decoded) keeps the text N.convert gives its class.
     private static boolean isTimestampValue(final Object value) {
         return value != null && value.getClass() == Date.class;
-    }
-
-    // Whether cls is a text class a collection or map holding UDT or tuple values is read into as its CQL literal: String,
-    // CharSequence, or a CharSequence class abacus builds from text (a StringBuilder or StringBuffer). Same rule as the 4.x executor.
-    private static boolean isStructTextClass(final Class<?> cls) {
-        return cls == CharSequence.class || isBlobTextClass(cls);
     }
 
     // The java.time date-time targets a CQL date (the driver's LocalDate) is read into as the start of that day.
@@ -1686,10 +1406,10 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * of, such as {@code CharSequence} or {@code Serializable}, and a {@code StringBuilder} or {@code StringBuffer} receive its base64
      * text, a wrapper class such as {@code Optional} holds the buffer; a type without a blob form, such as a number, date/time,
      * {@code UUID} or {@code Map}, is rejected), a {@code byte[]} (a blob a registered codec decoded) for a text type (see
-     * {@link #isBlobTextTarget(Class)}; {@code N.convert} renders its array text, {@code "[65, 66]"}, where it is read as the same
+     * {@link CassandraValues#isBlobTextTarget(Class)}; {@code N.convert} renders its array text, {@code "[65, 66]"}, where it is read as the same
      * blob decoded as a {@code ByteBuffer} is: its base64 text, or a buffer of its bytes for a {@code Comparable} target),
      * base64 text for a {@code ByteBuffer} ({@code N.convert} leaves the decoded buffer at its limit), an {@code inet} value or a
-     * {@code timestamp} value (a {@code java.util.Date} itself) for a text type (see {@link #isTextTarget(Class, Object)};
+     * {@code timestamp} value (a {@code java.util.Date} itself) for a text type (see {@link CassandraValues#isTextTarget(Class, Object)};
      * {@code N.convert} renders {@code "/127.0.0.1"} and a timestamp without its milliseconds), a {@code date} value for a
      * {@code java.time} date-time, a
      * {@code java.time.LocalDate}, a {@code Date} or a {@code Calendar} (wrong only outside the years 1000-9999, but routed alike),
@@ -1700,73 +1420,11 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         // position (null, a primitive default or an empty value); convertValue gives its base64 text (as a String, StringBuilder or
         // StringBuffer), a wrapper holding the converted blob, or rejects it.
         return (value instanceof ByteBuffer && !targetClass.isInstance(value) && !Collection.class.isAssignableFrom(targetClass))
-                || (value instanceof byte[] && isBlobTextTarget(targetClass))
+                || (value instanceof byte[] && isBlobTextTarget(targetClass)) || (targetClass == Number.class && value instanceof CharSequence)
                 || (value instanceof CharSequence && targetClass == ByteBuffer.class && isBlobTextClass(value.getClass()))
                 || (value instanceof InetAddress && isTextTarget(targetClass, value)) || (isTimestampValue(value) && isTextTarget(targetClass, value))
                 || (value instanceof LocalDate && (isStartOfDayTarget(targetClass) || isDateValueTarget(targetClass)))
                 || (value instanceof Date && targetClass == java.time.OffsetTime.class);
-    }
-
-    private static final Object NOT_A_WRAPPER = new Object();
-
-    // The content of a value wrapper: java.util.Optional, OptionalInt, OptionalLong or OptionalDouble, abacus u.Optional, u.Nullable,
-    // u.OptionalBoolean/Char/Byte/Short/Int/Long/Float/Double or Holder; null when it is empty (a Nullable or Holder of null included).
-    // NOT_A_WRAPPER for any other value.
-    private static Object wrappedValue(final Object value) {
-        if (value instanceof final java.util.Optional<?> optional) {
-            return optional.orElse(null);
-        } else if (value instanceof final java.util.OptionalInt optional) {
-            return optional.isPresent() ? (Object) optional.getAsInt() : null;
-        } else if (value instanceof final java.util.OptionalLong optional) {
-            return optional.isPresent() ? (Object) optional.getAsLong() : null;
-        } else if (value instanceof final java.util.OptionalDouble optional) {
-            return optional.isPresent() ? (Object) optional.getAsDouble() : null;
-        } else if (value instanceof final Optional<?> optional) {
-            return optional.orElseNull();
-        } else if (value instanceof final Nullable<?> nullable) {
-            return nullable.orElseNull();
-        } else if (value instanceof final com.landawn.abacus.util.u.OptionalBoolean optional) {
-            return optional.isPresent() ? (Object) optional.get() : null;
-        } else if (value instanceof final com.landawn.abacus.util.u.OptionalChar optional) {
-            return optional.isPresent() ? (Object) optional.get() : null;
-        } else if (value instanceof final com.landawn.abacus.util.u.OptionalByte optional) {
-            return optional.isPresent() ? (Object) optional.get() : null;
-        } else if (value instanceof final com.landawn.abacus.util.u.OptionalShort optional) {
-            return optional.isPresent() ? (Object) optional.get() : null;
-        } else if (value instanceof final com.landawn.abacus.util.u.OptionalInt optional) {
-            return optional.isPresent() ? (Object) optional.get() : null;
-        } else if (value instanceof final com.landawn.abacus.util.u.OptionalLong optional) {
-            return optional.isPresent() ? (Object) optional.get() : null;
-        } else if (value instanceof final com.landawn.abacus.util.u.OptionalFloat optional) {
-            return optional.isPresent() ? (Object) optional.get() : null;
-        } else if (value instanceof final com.landawn.abacus.util.u.OptionalDouble optional) {
-            return optional.isPresent() ? (Object) optional.get() : null;
-        } else if (value instanceof final com.landawn.abacus.util.Holder<?> holder) {
-            return holder.value();
-        }
-
-        return NOT_A_WRAPPER;
-    }
-
-    // Whether cls is a value wrapper of an object: java.util.Optional, u.Optional, u.Nullable or Holder. A non-null column, field or
-    // element value read into one (a bean property, an element type, extractData's column type; a blob for a single-value target
-    // too) is converted to the wrapper's declared element type and wrapped (toWrapperValue). A primitive wrapper (OptionalInt,
-    // u.OptionalLong, ...) is not: it is converted by convertValue like any other class (and a blob has no primitive form).
-    private static boolean isObjectWrapperClass(final Class<?> cls) {
-        return cls == java.util.Optional.class || cls == Optional.class || cls == Nullable.class || cls == com.landawn.abacus.util.Holder.class;
-    }
-
-    // The declared type of the property that getter reads on beanClass (extractData, which uses it for a parameterized container,
-    // object-array or Optional-like property): the property's type as toEntity converts it (PropInfo.type) when that is of the
-    // getter's class, else the getter's generic return type.
-    // WHY: the getter's generic return type alone kept the type variable of a generic superclass (Optional<T> on a class
-    // extending Base<String>) and has no element type for a raw Optional getter of an Optional<String> field, so the Dataset held an
-    // Optional of the buffer where toEntity holds the Optional<String> of its base64 text. Same rule as the 4.x executor.
-    private static Type<?> resolvedPropType(final Class<?> beanClass, final Method getter) {
-        final PropInfo propInfo = ParserUtil.getBeanInfo(beanClass).getPropInfo(Beans.getPropNameByMethod(getter));
-
-        return propInfo != null && propInfo.clazz == getter.getReturnType() ? propInfo.type
-                : com.landawn.abacus.type.TypeFactory.getType(getter.getGenericReturnType());
     }
 
     /**
@@ -1776,75 +1434,18 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * @throws IllegalArgumentException if {@code value} is a blob and {@code elementType} has no blob form (an {@code Optional<Long>})
      * @throws RuntimeException if {@code value} cannot be converted to {@code elementType}
      */
-    private static Object toWrapperValue(final Class<?> wrapperClass, final Type<?> elementType, final Object value, final DataType cqlType)
+    private static Object toWrapperValue(final Class<?> wrapperClass, final Type<?> elementType, final Object value, final DataType cqlType, final boolean key)
             throws IllegalArgumentException, RuntimeException {
-        final Object element = elementType == null ? value : toElementValue(elementType, value, cqlType);
+        final Object element = elementType == null ? value : toElementValue(elementType, value, cqlType, key);
 
-        if (wrapperClass == java.util.Optional.class) {
-            return java.util.Optional.ofNullable(element);
-        } else if (wrapperClass == Optional.class) {
-            return Optional.ofNullable(element);
-        } else if (wrapperClass == Nullable.class) {
-            return Nullable.of(element);
-        }
-
-        return com.landawn.abacus.util.Holder.of(element);
-    }
-
-    // Whether a value of cls is text for a blob: a String, or a CharSequence class abacus builds from text (a StringBuilder or
-    // StringBuffer). A blob reads into such a target as its base64 text (convertValue), so a value of it binds back by decoding its
-    // text (toBindValue, UDT field writes); another CharSequence class (a CharBuffer) has no blob form either way.
-    private static boolean isBlobTextClass(final Class<?> cls) {
-        return cls == String.class || (CharSequence.class.isAssignableFrom(cls) && N.typeOf(cls).isCharSequence());
-    }
-
-    // Whether cls is a class abacus refuses to register a converter for (N.registerConverter): a primitive or an array of one, a class
-    // of a JDK module, or a class in a java.*, javax.* or com.landawn.abacus.* package (abacus-common's package-private
-    // CommonUtil.isBuiltinClass). A value of any other class may have a converter registered, which N.convert applies first.
-    private static boolean isBuiltinClass(final Class<?> cls) {
-        Class<?> c = cls;
-
-        while (c.isArray()) {
-            c = c.getComponentType();
-        }
-
-        if (c.isPrimitive()) {
-            return true;
-        }
-
-        final Module module = c.getModule();
-
-        if (module.isNamed() && module.getLayer() == ModuleLayer.boot() && (module.getName().startsWith("java.") || module.getName().startsWith("jdk."))) {
-            return true;
-        }
-
-        final String packageName = c.getPackageName();
-
-        return packageName.startsWith("java.") || packageName.startsWith("javax.") || packageName.startsWith("com.landawn.abacus.");
-    }
-
-    // Whether abacus converts a value to targetClass with one of its own Type implementations (package com.landawn.abacus.type), not
-    // with a Type class the application registered (TypeFactory.registerType), whose valueOf(Object) may accept the value as it is.
-    // The Type that registerType builds from to/from-string functions is an anonymous class of TypeFactory, which converts a value
-    // from its text only (AbstractType.valueOf(Object)), so it counts as an abacus one.
-    private static boolean isBuiltinType(final Class<?> targetClass) {
-        return N.typeOf(targetClass).getClass().getName().startsWith("com.landawn.abacus.type.");
-    }
-
-    // A copy of the buffer's remaining bytes (a blob's content); the buffer's position, limit and mark are unchanged.
-    private static byte[] remainingBytes(final ByteBuffer byteBuffer) {
-        final ByteBuffer duplicate = byteBuffer.duplicate();
-        final byte[] bytes = new byte[duplicate.remaining()];
-        duplicate.get(bytes);
-
-        return bytes;
+        return wrapElement(wrapperClass, element);
     }
 
     /**
      * Converts a bind value that the column's codec does not accept to the column's Java type {@code javaClazz}, as
      * {@link #prepareStatement(String, Object...)} binds it; a value wrapper is unwrapped first (see
      * {@link #toParameterValue(Object, Class, DataType, ColumnDefinitions, Map, int)}). For a {@code blob} (or custom-type) column,
-     * text (a {@code String}, {@code StringBuilder} or {@code StringBuffer}; see {@link #isBlobTextClass(Class)}) is base64-decoded
+     * text (a {@code String}, {@code StringBuilder} or {@code StringBuffer}; see {@link CassandraValues#isBlobTextClass(Class)}) is base64-decoded
      * into a buffer positioned at 0, a {@code byte[]} is wrapped, any other value of a JDK or abacus class for such a column is returned
      * unchanged (the driver rejects it), and a value of an application class is converted (a converter registered for its class with
      * {@code N.registerConverter} applies), but returned unchanged when the conversion yields a buffer with bytes before its position
@@ -1857,11 +1458,11 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * the driver reports it (a {@link CodecNotFoundException}); empty text converts to {@code null} for a {@code timestamp} or
      * {@code time} column (bound as {@code NULL}), as a {@code timestamp} UDT field sets it (see
      * {@link #setUdtField(UDTValue, int, DataType, Object, boolean)}). A conversion that would change a number is rejected instead of bound: a number with a
-     * fractional part (see {@link #isLossyNumberConversion(Object, Object)}) for an integer column ({@code tinyint},
+     * fractional part (see {@link CassandraValues#isLossyNumberConversion(Object, Object)}) for an integer column ({@code tinyint},
      * {@code smallint}, {@code int}, {@code bigint}, {@code varint} or {@code counter}, and a {@code time} column, whose Java type
      * here is a {@code Long} of nanoseconds), a finite number beyond the range of a {@code float} or {@code double} column, and a
      * number for a {@code timestamp} column (epoch milliseconds) that is not a whole number within the {@code long} range (see
-     * {@link #isLossyEpochMillis(Object, long)}), as a {@code timestamp} UDT field rejects it.
+     * {@link CassandraValues#isLossyEpochMillis(Object, long)}), as a {@code timestamp} UDT field rejects it.
      *
      * @throws IllegalArgumentException if the conversion would change a number as described above, or text bound to a {@code blob}
      *         column is not valid base64; the message names the parameter, the value or problem, and the column's CQL type
@@ -1949,90 +1550,6 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         return converted;
     }
 
-    /**
-     * Returns whether {@code source}, converted to a {@code Date} of {@code epochMilli} epoch milliseconds, is a number that is
-     * not that many milliseconds: one with a fractional part, a {@code NaN} or infinite one, or one beyond the {@code long} range
-     * (which {@code N.convert} saturates or, for a {@code BigInteger} or {@code BigDecimal}, wraps around). A non-number source is
-     * never lossy, nor is an integral {@code long}-ranged one ({@code Long}, {@code Integer}, {@code AtomicLong}, {@code MutableInt},
-     * ...), including {@code Long.MIN_VALUE} and {@code Long.MAX_VALUE}. Same rule as the 4.x executor.
-     */
-    private static boolean isLossyEpochMillis(final Object source, final long epochMilli) {
-        if (!(source instanceof final Number number)) {
-            return false;
-        } else if (isExactLongNumber(number)) {
-            // WHY: comparing through doubleValue() rounded Long.MAX_VALUE (and every long within 512 of it) to 2^63, which the
-            // saturation check below rejects, so a Long.MAX_VALUE sentinel timestamp failed (a column with IllegalArgumentException,
-            // a UDT field with CodecNotFoundException) although it is an exact epoch-milli value, which earlier versions bound.
-            return number.longValue() != epochMilli;
-        } else if (number instanceof final BigInteger integer) {
-            return integer.bitLength() > 63 || integer.longValue() != epochMilli;
-        } else if (number instanceof final BigDecimal decimal) {
-            try {
-                return decimal.longValueExact() != epochMilli;
-            } catch (final ArithmeticException e) {
-                return true; // a fractional part, or beyond the long range
-            }
-        }
-
-        // A Float, Double or another possibly fractional number (Fraction, MutableDouble, DoubleAdder, an unknown Number type).
-        final double d = number.doubleValue();
-
-        // 0x1p63 (2^63) is one past Long.MAX_VALUE but equals (double) Long.MAX_VALUE, so the saturated result would pass the
-        // final comparison; reject it (and anything at or above it) explicitly. Only a non-integral number type gets here, so a
-        // long rounded up to 2^63 (Long.MAX_VALUE) is no longer rejected by it.
-        return !Double.isFinite(d) || d != Math.rint(d) || d >= 0x1p63 || (double) epochMilli != d;
-    }
-
-    /**
-     * Returns whether {@code number} is of a JDK or abacus integral type no wider than {@code long} ({@code Long}, {@code Integer},
-     * {@code Short}, {@code Byte}, their atomic, adder/accumulator and abacus {@code Mutable*} forms), whose {@code longValue()} is
-     * its exact value. Any other {@code Number} type may be fractional (an abacus {@code Fraction}, a {@code MutableDouble}). Same
-     * list as the 4.x executor.
-     */
-    private static boolean isExactLongNumber(final Number number) {
-        return number instanceof Long || number instanceof Integer || number instanceof Short || number instanceof Byte || number instanceof AtomicInteger
-                || number instanceof AtomicLong || number instanceof LongAdder || number instanceof LongAccumulator || number instanceof MutableLong
-                || number instanceof MutableInt || number instanceof MutableShort || number instanceof MutableByte;
-    }
-
-    /**
-     * Returns whether converting the bind value {@code source} produced a different number {@code converted}: a number with a
-     * fractional part (a {@code Double}, {@code Float}, {@code BigDecimal}, or another {@link Number} such as an abacus
-     * {@code Fraction} or {@code MutableDouble}) converted to an integer type (which includes the {@code Long} nanoseconds of a
-     * {@code time} column), or a finite number converted to an infinite {@code Float} or {@code Double}. (A non-finite value, or a
-     * value out of the integer type's range, already makes {@code N.convert} throw {@link ArithmeticException}; rounding to the
-     * nearest {@code float}/{@code double} is not a change.)
-     */
-    private static boolean isLossyNumberConversion(final Object source, final Object converted) {
-        if (!(source instanceof final Number number)) {
-            return false;
-        }
-
-        // WHY: the first version tested only Double/Float/BigDecimal sources. N.convert truncates any Number through
-        // intValue()/longValue(), so a Fraction 3/2 or MutableDouble 1.5 was still bound as 1 (also as the nanoseconds of a time
-        // column); and it took every other Number for finite, so an infinite MutableDouble/MutableFloat/DoubleAdder bound to a float
-        // or double column (which stays Infinity) was rejected "without changing it: it would be bound as Infinity". Only BigDecimal
-        // and BigInteger values are finite whatever their double value (which overflows to Infinity for a huge value); any other
-        // number is as finite as its double value, and an integral one (Long, AtomicLong, MutableInt, ...) always has an integral
-        // double value. Same rule as the 4.x executor.
-        if (converted instanceof Float || converted instanceof Double) {
-            return Double.isInfinite(((Number) converted).doubleValue())
-                    && (number instanceof BigDecimal || number instanceof BigInteger || Double.isFinite(number.doubleValue()));
-        } else if (converted instanceof Byte || converted instanceof Short || converted instanceof Integer || converted instanceof Long
-                || converted instanceof BigInteger) {
-            if (number instanceof final BigDecimal decimal) {
-                return decimal.signum() != 0 && decimal.stripTrailingZeros().scale() > 0;
-            }
-
-            // A Float widens to double exactly; a huge BigInteger gives Infinity, which rint keeps.
-            final double d = number.doubleValue();
-
-            return d != Math.rint(d);
-        }
-
-        return false;
-    }
-
     // "parameter 'name' (index i)", or "parameter at index i" when no name is known, for bind error messages. A ParsedCql marker name
     // (":name" or "#{name}") is preferred; otherwise the prepared statement's variable name (the bound column) is used.
     private static String describeParameter(final ColumnDefinitions variables, final Map<Integer, String> namedParameters, final int index) {
@@ -2069,7 +1586,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * {@link #toElementValue(Type, Object, DataType)} (see {@link #toStructValue(Type, Object)}). Any non-null value for an
      * {@code Optional}, {@code Nullable} or {@code Holder} property that is not already an
      * instance of the property's class becomes that wrapper of the value converted to the declared element type (see
-     * {@link #toWrapperValue(Class, Type, Object, DataType)}); this check runs before the collection branch, so a {@code list} column
+     * {@link #toWrapperValue(Class, Type, Object, DataType, boolean)}); this check runs before the collection branch, so a {@code list} column
      * for a {@code Holder<List<Long>>} property becomes a {@code Holder} of the converted list. A {@code ByteBuffer} (a blob) for a
      * collection property becomes that collection of the single blob, converted to the declared element type (see
      * {@link #toElementValue(Type, Object, DataType)}), and so does any other single value except text, a UDT or a tuple value for a
@@ -2077,7 +1594,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * than {@code byte[]}: that is converted element by element as a driver collection is (an {@code int[]} into a
      * {@code List<Integer>} is {@code [1, 2]}) unless the property's element type is that array's type (an {@code int[]} into a
      * {@code List<int[]>} is its one element), while a {@code byte[]} is always the one element; any other collection
-     * or map is converted by {@link #toContainerPropValue(PropInfo, Object, DataType)}, and any other value by
+     * or map is converted by {@link #toContainerPropValue(PropInfo, Object, DataType, boolean)}, and any other value by
      * {@code timeOfDayValue} and then {@link #toPropValue(Class, Object)}.
      * @throws RuntimeException if {@code value}, or one of its elements, cannot be converted to the property's (element) type
      */
@@ -2093,7 +1610,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             return toElementValue(propInfo.type, value, columnDefinitions.getType(index));
         }
 
-        if (value instanceof ByteBuffer && propInfo.type.isCollection()) {
+        if (value instanceof ByteBuffer && isCollectionTarget(propInfo.type)) {
             return toElementValue(propInfo.type, value, null);
         }
 
@@ -2103,7 +1620,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             // PropInfo.setPropValue's raw N.convert or being misread by it (a time column's Long nanoseconds into Optional<LocalTime>
             // were read as epoch milliseconds, and extractData kept the raw Optional of the Long). Same rule as the 4.x executor.
             return propInfo.clazz.isInstance(value) ? value
-                    : toWrapperValue(propInfo.clazz, propInfo.type.elementType(), value, columnDefinitions.getType(index));
+                    : toWrapperValue(propInfo.clazz, propInfo.type.elementType(), value, columnDefinitions.getType(index), false);
         }
 
         if (isSingleElementOf(propInfo.type, value) || isArrayContainerOf(propInfo.type, value)) {
@@ -2114,229 +1631,13 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             return toElementValue(propInfo.type, value, columnDefinitions.getType(index));
         }
 
-        if (isTextForByteBuffers(propInfo, value)) {
-            // Text for a collection or array of ByteBuffers: parsed as the container's text form, its buffers decoded positioned at
-            // 0 (see toElementValue).
-            return toElementValue(propInfo.type, value, null);
+        final Object fromText = readDeclaredText(propInfo.type, value);
+        if (fromText != NOT_A_WRAPPER) {
+            return fromText;
         }
 
-        return value instanceof Collection || value instanceof Map ? toContainerPropValue(propInfo, value, columnDefinitions.getType(index))
+        return value instanceof Collection || value instanceof Map ? toContainerPropValue(propInfo, value, columnDefinitions.getType(index), false)
                 : toPropValue(propInfo.clazz, timeOfDayValue(value, propInfo.clazz, columnDefinitions, index));
-    }
-
-    // Whether value is text for a property declared as a collection, array or other container of ByteBuffers (not a ByteBuffer
-    // property itself, which toPropValue(Class, Object) converts).
-    private static boolean isTextForByteBuffers(final PropInfo propInfo, final Object value) {
-        return value instanceof CharSequence && !ByteBuffer.class.equals(propInfo.clazz) && !propInfo.clazz.isInstance(value)
-                && holdsByteBufferType(propInfo.type);
-    }
-
-    // Whether type is the ByteBuffer type, or a collection, map, array or Optional-like type holding it.
-    private static boolean holdsByteBufferType(final Type<?> type) {
-        return holdsByteBufferType(type, 0);
-    }
-
-    // The depth bound ends the walk of a type that holds itself (class Node extends ArrayList<Node>); real nesting is far shallower.
-    private static boolean holdsByteBufferType(final Type<?> type, final int depth) {
-        if (type == null || depth > 8) {
-            return false;
-        } else if (type.javaType() == ByteBuffer.class) {
-            return true;
-        }
-
-        final Type<?> elementType = type.elementType();
-
-        if (elementType != null && elementType != type && holdsByteBufferType(elementType, depth + 1)) {
-            return true;
-        }
-
-        for (final Type<?> parameterType : type.parameterTypes()) {
-            if (parameterType != elementType && parameterType != type && holdsByteBufferType(parameterType, depth + 1)) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /**
-     * Converts {@code text} to {@code type}, a collection, map, array or {@code Optional}-like type holding {@code ByteBuffer}s
-     * (see {@link #holdsByteBufferType(Type)}), as {@code N.convert} parses the container's text form, with every
-     * {@code ByteBuffer} (an element, a map key or value, at any depth) decoded from its base64 text into a buffer positioned at
-     * 0; a set holds its buffers in the order of the text (a {@code LinkedHashSet} for a {@code Set}). Returns
-     * {@link #NOT_A_WRAPPER} when the type has no name to derive the intermediate type from (the caller then converts as before).
-     * Same rule as the 4.x executor.
-     *
-     * @throws IllegalArgumentException if a text is not valid base64; the message names {@code type}
-     * @throws RuntimeException if {@code text} cannot be converted to the container: the exception {@code N.convert} throws for
-     *         it and {@code type}
-     */
-    private static Object byteBuffersFromText(final Type<?> type, final CharSequence text) throws IllegalArgumentException, RuntimeException {
-        // WHY: N.convert decodes each base64 text into a buffer positioned at its limit, with nothing remaining. Such buffers
-        // are all equal (they compare their remaining bytes), so a Set<ByteBuffer> or the keys of a Map<ByteBuffer, V> collapsed
-        // into one element, and a buffer cannot be repositioned once it is hashed in a set or map (its hash changes with its
-        // position). The text is therefore converted to the same container of TEXT first (a StringBuilder for every ByteBuffer:
-        // not a String, which N.convert takes for the collection's one element instead of parsing it), and the declared container
-        // is then built from it, each text decoded into a readable buffer before it is added.
-        // WHY: a Set is read as a List, and a map key as a String: N.convert hashes the elements of a set and the keys of a map
-        // it parses, and a StringBuilder hashes by identity, so their order changed from one read to the next.
-        final String shadowName = textShadowTypeName(type, 0);
-        final Type<?> shadowType;
-
-        try {
-            shadowType = shadowName == null ? null : com.landawn.abacus.type.TypeFactory.getType(shadowName);
-        } catch (final RuntimeException e) {
-            return NOT_A_WRAPPER;
-        }
-
-        if (shadowType == null) {
-            return NOT_A_WRAPPER;
-        }
-
-        final Object shadow;
-
-        try {
-            shadow = N.convert(text.toString(), shadowType);
-        } catch (final RuntimeException e) {
-            throw textConversionFailure(type, text, e);
-        }
-
-        try {
-            return fromTextShadow(type, shadow, 0);
-        } catch (final IllegalArgumentException e) {
-            // A text that is not valid base64.
-            throw new IllegalArgumentException("Cannot convert the text to " + type.name() + ": " + e.getMessage(), e);
-        }
-    }
-
-    // The exception for text that cannot be converted to type (see byteBuffersFromText), which failed with shadowFailure: the one
-    // N.convert of text to type itself throws, an IllegalArgumentException (text that is not valid base64) with a message naming
-    // type; shadowFailure if that conversion does not fail. Same rule as the 4.x executor.
-    // WHY: the failure of the conversion to the container of text named that intermediate type ("cannot be read as
-    // List<StringBuilder>"), and a JSON array for a Map<ByteBuffer, V> failed it at the end of the text (ParsingException), where
-    // the conversion to the declared type names it and rejects that text as base64 (IllegalArgumentException).
-    private static RuntimeException textConversionFailure(final Type<?> type, final CharSequence text, final RuntimeException shadowFailure) {
-        try {
-            N.convert(text.toString(), type);
-        } catch (final IllegalArgumentException e) {
-            return new IllegalArgumentException("Cannot convert the text to " + type.name() + ": " + e.getMessage(), e);
-        } catch (final RuntimeException e) {
-            return e;
-        }
-
-        return shadowFailure;
-    }
-
-    // The name of type with every ByteBuffer type in it replaced by StringBuilder, a map key's by String, and every set type by
-    // the list of its element ("Set<ByteBuffer>" -> "List<StringBuilder>", "Map<ByteBuffer, List<ByteBuffer>>" ->
-    // "Map<String, List<StringBuilder>>", "ByteBuffer[]" -> "StringBuilder[]"), or null when it cannot be derived from the type's
-    // own name. Same rule as the 4.x executor.
-    private static String textShadowTypeName(final Type<?> type, final int depth) {
-        if (type == null || depth > 8) {
-            return null;
-        } else if (type.javaType() == ByteBuffer.class) {
-            return "StringBuilder";
-        } else if (!holdsByteBufferType(type)) {
-            return type.name();
-        } else if (type.javaType().isArray()) {
-            final String elementName = textShadowTypeName(type.elementType(), depth + 1);
-
-            return elementName == null ? null : elementName + "[]";
-        } else if (Set.class.isAssignableFrom(type.javaType())) {
-            final String elementName = type.elementType() == null ? null : textShadowTypeName(type.elementType(), depth + 1);
-
-            return elementName == null ? null : "List<" + elementName + ">";
-        }
-
-        final String name = type.name();
-        final int parametersStart = name == null ? -1 : name.indexOf('<');
-        final List<Type<?>> parameterTypes = type.parameterTypes();
-
-        if (parametersStart <= 0 || parameterTypes.isEmpty()) {
-            return null;
-        }
-
-        final boolean map = Map.class.isAssignableFrom(type.javaType());
-        final StringBuilder sb = new StringBuilder(name.substring(0, parametersStart)).append('<');
-
-        for (int i = 0, size = parameterTypes.size(); i < size; i++) {
-            final String parameterName = map && i == 0 && parameterTypes.get(i).javaType() == ByteBuffer.class ? "String"
-                    : textShadowTypeName(parameterTypes.get(i), depth + 1);
-
-            if (parameterName == null) {
-                return null;
-            }
-
-            sb.append(i == 0 ? "" : ", ").append(parameterName);
-        }
-
-        return sb.append('>').toString();
-    }
-
-    // The value of type built from shadow, the same container holding text (a CharSequence) wherever type holds a ByteBuffer
-    // (see byteBuffersFromText): each such text decoded from base64 into a buffer positioned at 0, in a new collection, map or
-    // array of the shadow's own class (a set: of type's class, a LinkedHashSet for the Set interface, filled in the shadow
-    // list's order), or, where that cannot be created, in one converted to type's class. A part of type that holds no
-    // ByteBuffer is taken from shadow as it is. Same rule as the 4.x executor.
-    @SuppressWarnings({ "unchecked", "rawtypes" })
-    private static Object fromTextShadow(final Type<?> type, final Object shadow, final int depth) {
-        if (shadow == null || type == null || depth > 8) {
-            return shadow;
-        }
-
-        final Class<?> cls = type.javaType();
-
-        if (cls == ByteBuffer.class) {
-            return shadow instanceof final CharSequence chars ? ByteBuffer.wrap(Strings.base64Decode(chars.toString())) : shadow;
-        } else if (!holdsByteBufferType(type)) {
-            return shadow;
-        } else if (isObjectWrapperClass(cls)) {
-            final Object content = wrappedValue(shadow);
-
-            return content == null || content == NOT_A_WRAPPER ? shadow
-                    : toWrapperValue(cls, null, fromTextShadow(type.elementType(), content, depth + 1), null);
-        } else if (shadow instanceof final Object[] array && cls.isArray()) {
-            final Object[] result = N.newArray(cls.getComponentType(), array.length);
-
-            for (int i = 0; i < array.length; i++) {
-                result[i] = fromTextShadow(type.elementType(), array[i], depth + 1);
-            }
-
-            return result;
-        } else if (shadow instanceof final Collection<?> collection && type.elementType() != null) {
-            final boolean set = Set.class.isAssignableFrom(cls);
-            Collection<Object> result;
-
-            try {
-                result = set && cls.isAssignableFrom(java.util.LinkedHashSet.class) ? new java.util.LinkedHashSet<>()
-                        : N.newCollection((Class) (set ? cls : collection.getClass()), collection.size());
-            } catch (final RuntimeException e) {
-                result = set || collection instanceof Set ? new java.util.LinkedHashSet<>() : new ArrayList<>(collection.size());
-            }
-
-            for (final Object element : collection) {
-                result.add(fromTextShadow(type.elementType(), element, depth + 1));
-            }
-
-            return cls.isInstance(result) ? result : N.convert(result, type);
-        } else if (shadow instanceof final Map<?, ?> map && type.parameterTypes().size() == 2) {
-            Map<Object, Object> result;
-
-            try {
-                result = N.newMap((Class) map.getClass(), map.size());
-            } catch (final RuntimeException e) {
-                result = N.newLinkedHashMap(map.size());
-            }
-
-            for (final Map.Entry<?, ?> entry : map.entrySet()) {
-                result.put(fromTextShadow(type.parameterTypes().get(0), entry.getKey(), depth + 1),
-                        fromTextShadow(type.parameterTypes().get(1), entry.getValue(), depth + 1));
-            }
-
-            return cls.isInstance(result) ? result : N.convert(result, type);
-        }
-
-        return shadow;
     }
 
     // value, a driver-decoded collection or map of CQL type cqlType (null when unknown) about to be converted to text, with each
@@ -2358,35 +1659,16 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                 || (value instanceof Number && !(value instanceof Long && cqlType != null && cqlType.getName() == DataType.Name.TIME))) {
             return value;
         } else if (value instanceof final ByteBuffer byteBuffer) {
-            return Strings.base64Encode(remainingBytes(byteBuffer));
+            return blobText(byteBuffer);
         } else if (value instanceof final byte[] bytes) {
             return Strings.base64Encode(bytes);
         } else if (value instanceof final Collection<?> collection) {
             final DataType elementType = typeArgument(cqlType, 0);
-            final List<Object> converted = new ArrayList<>(collection.size());
-            boolean changed = false;
-
-            for (final Object element : collection) {
-                final Object textElement = textElements(element, elementType);
-                changed |= textElement != element;
-                converted.add(textElement);
-            }
-
-            return !changed ? value : value instanceof Set ? new java.util.LinkedHashSet<>(converted) : converted;
+            return convertElements(collection, value instanceof Set, element -> textElements(element, elementType));
         } else if (value instanceof final Map<?, ?> map) {
             final DataType keyType = typeArgument(cqlType, 0);
             final DataType entryValueType = typeArgument(cqlType, 1);
-            final Map<Object, Object> converted = N.newLinkedHashMap(map.size());
-            boolean changed = false;
-
-            for (final Map.Entry<?, ?> entry : map.entrySet()) {
-                final Object textKey = textElements(entry.getKey(), keyType);
-                final Object textValue = textElements(entry.getValue(), entryValueType);
-                changed |= textKey != entry.getKey() || textValue != entry.getValue();
-                converted.put(textKey, textValue);
-            }
-
-            return changed ? converted : value;
+            return convertEntries(map, key -> textElements(key, keyType), entryValue -> textElements(entryValue, entryValueType));
         } else if (value.getClass().isArray()) {
             // WHY: an array other than a blob's byte[] is the collection a registered codec decoded (an int[], double[] or
             // String[] for a list); as an element's text it was the text of the array, quoted ("[\"[1, 2]\"]" where the same
@@ -2424,22 +1706,24 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * value except text, a UDT or a tuple value for a parameterized collection or an object-array property, and except an array
      * other than {@code byte[]}, which is converted element by element unless the element type is that array's type, as for a
      * column), a collection or map is
-     * converted by {@link #toContainerPropValue(PropInfo, Object, DataType)}, and any other value by {@code timeOfDayValue} and then
+     * converted by {@link #toContainerPropValue(PropInfo, Object, DataType, boolean)}, and any other value by {@code timeOfDayValue} and then
      * {@link #toPropValue(Class, Object)}.
      * @throws RuntimeException if {@code value}, or one of its elements, cannot be converted to the property's (element) type
      */
-    private static Object toPropValue(final PropInfo propInfo, final Object value, final DataType cqlType) throws RuntimeException {
+    private static Object toPropValue(final PropInfo propInfo, final Object value, final DataType cqlType, final boolean key) throws RuntimeException {
         if (value == null) {
             return null;
+        } else if (key && Number.class.equals(propInfo.clazz) && value instanceof final CharSequence text) {
+            return NumberText.parseStoredKey(text.toString());
         }
 
         if ((value instanceof UDTValue || value instanceof TupleValue) && !propInfo.clazz.isInstance(value)) {
             // WHY: a nested UDT or tuple field gets the struct rules, as a column does (see the overload above).
-            return toElementValue(propInfo.type, value, cqlType);
+            return toElementValue(propInfo.type, value, cqlType, key);
         }
 
-        if (value instanceof ByteBuffer && propInfo.type.isCollection()) {
-            return toElementValue(propInfo.type, value, null);
+        if (value instanceof ByteBuffer && isCollectionTarget(propInfo.type)) {
+            return toElementValue(propInfo.type, value, null, key);
         }
 
         if (isObjectWrapperClass(propInfo.clazz)) {
@@ -2447,32 +1731,32 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             // converts to the wrapper's declared element type: a timestamp field into Optional<LocalDateTime> threw
             // DateTimeParseException inside PropInfo.setPropValue's raw N.convert, and a time field's Long nanoseconds into
             // Optional<LocalTime> were read as epoch milliseconds. Same rule as the 4.x executor.
-            return propInfo.clazz.isInstance(value) ? value : toWrapperValue(propInfo.clazz, propInfo.type.elementType(), value, cqlType);
+            return propInfo.clazz.isInstance(value) ? value : toWrapperValue(propInfo.clazz, propInfo.type.elementType(), value, cqlType, key);
         }
 
         if (isSingleElementOf(propInfo.type, value) || isArrayContainerOf(propInfo.type, value)) {
             // WHY: as for a column (see the overload above): a time field into a LocalTime[] property, a timestamp field into a
             // LocalDateTime[] one. An array (not byte[]) is converted as the collection of its elements (see isArrayContainerOf).
-            return toElementValue(propInfo.type, value, cqlType);
+            return toElementValue(propInfo.type, value, cqlType, key);
         }
 
-        if (isTextForByteBuffers(propInfo, value)) {
-            // As for a column (see the overload above).
-            return toElementValue(propInfo.type, value, null);
+        final Object fromText = readDeclaredText(propInfo.type, value, key);
+        if (fromText != NOT_A_WRAPPER) {
+            return fromText;
         }
 
-        return value instanceof Collection || value instanceof Map ? toContainerPropValue(propInfo, value, cqlType)
+        return value instanceof Collection || value instanceof Map ? toContainerPropValue(propInfo, value, cqlType, key)
                 : toPropValue(propInfo.clazz, timeOfDayValue(value, propInfo.clazz, cqlType));
     }
 
     /**
      * Converts a driver-decoded collection or map of CQL type {@code cqlType} (or {@code null} if unknown) for a property declared as
      * a parameterized collection or map, or as an object array: its elements (keys and values) are converted to the declared element
-     * types (see {@link #toContainerValue(Type, Object, DataType)}). The driver's container is returned when every element already
+     * types (see {@link #toContainerValue(Type, Object, DataType, boolean)}). The driver's container is returned when every element already
      * fits; otherwise the converted one, as the property's class.
      * @throws RuntimeException if an element cannot be converted to its declared type
      */
-    private static Object toContainerPropValue(final PropInfo propInfo, final Object value, final DataType cqlType) throws RuntimeException {
+    private static Object toContainerPropValue(final PropInfo propInfo, final Object value, final DataType cqlType, final boolean key) throws RuntimeException {
         // WHY: PropInfo.setPropValue stores a driver collection or map as is when the property's raw class accepts it (a List
         // property, an ArrayList), so a List<byte[]> or List<String> property of a list<blob> column held ByteBuffers, a
         // List<LocalDateTime> of a list<timestamp> held Dates, a Set<String> of a set<inet> held InetAddresses and a
@@ -2484,16 +1768,12 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             // A collection or map for a text property: its text by the rules of toElementValue (the CQL literal of one that holds
             // UDT or tuple values, else the text of its elements' texts: see textElements); a map for a collection or array of
             // text or of maps: that container of the one element, the map converted (see isMapAsOneElementOf).
-            return toElementValue(propInfo.type, value, cqlType);
+            return toElementValue(propInfo.type, value, cqlType, key);
         }
 
-        final Object converted = toContainerValue(propInfo.type, value, cqlType);
+        final Object converted = toContainerValue(propInfo.type, value, cqlType, key);
 
-        if (converted != value) {
-            return propInfo.clazz.isInstance(converted) ? converted : N.convert(converted, propInfo.type);
-        }
-
-        return value;
+        return converted == value && !(isCollectionTarget(propInfo.type) || propInfo.type.isMap()) ? value : asDeclaredContainer(propInfo.type, converted);
     }
 
     /**
@@ -2505,47 +1785,19 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * elements, in the driver's iteration order, which the caller converts to the declared container class if it is not one already.
      * @throws RuntimeException if an element cannot be converted to its declared type
      */
-    private static Object toContainerValue(final Type<?> type, final Object value, final DataType cqlType) throws RuntimeException {
-        if (value instanceof final Collection<?> collection && (type.isCollection() || type.isObjectArray())) {
-            final Type<?> elementType = type.elementType();
+    private static Object toContainerValue(final Type<?> type, final Object value, final DataType cqlType, final boolean key) throws RuntimeException {
+        if (value instanceof final Collection<?> collection && (isCollectionTarget(type) || type.isObjectArray())) {
+            final Type<?> elementType = containerElementType(type);
 
             if (elementType == null) {
                 return value;
             }
 
             final DataType elementCqlType = typeArgument(cqlType, 0);
-            List<Object> converted = null;
-            int index = 0;
-
-            for (final Object element : collection) {
-                final Object elementValue = toElementValue(elementType, element, elementCqlType);
-
-                if (converted != null) {
-                    converted.add(elementValue);
-                } else if (elementValue != element) {
-                    // The first element that changes: copy the elements before it, which fit as they are.
-                    converted = new ArrayList<>(collection.size());
-                    final Iterator<?> iter = collection.iterator();
-
-                    for (int i = 0; i < index; i++) {
-                        converted.add(iter.next());
-                    }
-
-                    converted.add(elementValue);
-                }
-
-                index++;
-            }
-
-            if (converted == null) {
-                return value;
-            }
-
-            return type.isSet() || (collection instanceof Set && type.javaType().isAssignableFrom(java.util.LinkedHashSet.class))
-                    ? new java.util.LinkedHashSet<>(converted)
-                    : converted;
+            final boolean asSet = type.isSet() || collection instanceof Set && type.javaType().isAssignableFrom(java.util.LinkedHashSet.class);
+            return convertElements(collection, asSet, element -> toElementValue(elementType, element, elementCqlType, key || asSet));
         } else if (value instanceof final Map<?, ?> map && type.isMap()) {
-            final List<Type<?>> parameterTypes = type.parameterTypes();
+            final List<Type<?>> parameterTypes = ContainerTypes.arguments(type);
 
             if (parameterTypes.size() != 2) {
                 return value;
@@ -2555,31 +1807,9 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             final Type<?> valueType = parameterTypes.get(1);
             final DataType keyCqlType = typeArgument(cqlType, 0);
             final DataType valueCqlType = typeArgument(cqlType, 1);
-            Map<Object, Object> converted = null;
-            int index = 0;
-
-            for (final Map.Entry<?, ?> entry : map.entrySet()) {
-                final Object key = toElementValue(keyType, entry.getKey(), keyCqlType);
-                final Object entryValue = toElementValue(valueType, entry.getValue(), valueCqlType);
-
-                if (converted != null) {
-                    converted.put(key, entryValue);
-                } else if (key != entry.getKey() || entryValue != entry.getValue()) {
-                    converted = N.newLinkedHashMap(map.size());
-                    final Iterator<? extends Map.Entry<?, ?>> iter = map.entrySet().iterator();
-
-                    for (int i = 0; i < index; i++) {
-                        final Map.Entry<?, ?> previous = iter.next();
-                        converted.put(previous.getKey(), previous.getValue());
-                    }
-
-                    converted.put(key, entryValue);
-                }
-
-                index++;
-            }
-
-            return converted == null ? value : converted;
+            final boolean inverseKey = key || RowContainers.isBiMap(type.javaType());
+            return convertEntries(map, mapKey -> toElementValue(keyType, mapKey, keyCqlType, true),
+                    entryValue -> toElementValue(valueType, entryValue, valueCqlType, inverseKey));
         }
 
         return value;
@@ -2599,10 +1829,10 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * {@code LocalDateTime} in the JVM default zone, an {@code inet} to its address text, a {@code time} to a {@code LocalTime}. Any
      * non-null value for an {@code Optional}, {@code Nullable} or {@code Holder} {@code type} that is not already an instance of it
      * becomes that wrapper of the value converted to the declared element type (see
-     * {@link #toWrapperValue(Class, Type, Object, DataType)}); this check runs before the collection branch, so a list for a
+     * {@link #toWrapperValue(Class, Type, Object, DataType, boolean)}); this check runs before the collection branch, so a list for a
      * {@code Holder<List<Long>>} becomes a {@code Holder} of the converted list. A nested collection or map, and an array other than
      * {@code byte[]} for a parameterized collection or an object-array {@code type}, is converted element by
-     * element ({@link #toContainerValue(Type, Object, DataType)}) and then to {@code type}'s container class (for example a
+     * element ({@link #toContainerValue(Type, Object, DataType, boolean)}) and then to {@code type}'s container class (for example a
      * {@code String[]}) if it is not one already; a single value other than text for a parameterized collection or an object-array
      * {@code type} becomes that container of the value converted to the element type, as above (a {@code time} for a
      * {@code LocalTime[]} is its time of day, a {@code timestamp} for a {@code List<LocalDateTime>} its date-time in the JVM default
@@ -2621,6 +1851,12 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * @throws RuntimeException if {@code value} cannot be converted to {@code type}
      */
     private static Object toElementValue(final Type<?> type, final Object value, final DataType cqlType) throws RuntimeException {
+        return toElementValue(type, value, cqlType, false);
+    }
+
+    // Keep the key context through wrappers and nested containers. Otherwise, two text keys
+    // such as [1.00] and [1.000] become equal before the destination map or set sees them.
+    private static Object toElementValue(final Type<?> type, final Object value, final DataType cqlType, final boolean key) throws RuntimeException {
         if (value == null) {
             return null;
         }
@@ -2628,7 +1864,9 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         final Class<?> cls = type.javaType();
 
         if (isObjectWrapperClass(cls)) {
-            return cls.isInstance(value) ? value : toWrapperValue(cls, type.elementType(), value, cqlType);
+            return cls.isInstance(value) ? value : toWrapperValue(cls, type.elementType(), value, cqlType, key);
+        } else if (key && cls == Number.class && value instanceof final CharSequence text) {
+            return NumberText.parseStoredKey(text.toString());
         }
 
         if (isMapAsOneElementOf(type, value)) {
@@ -2642,9 +1880,9 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             // of it, without the rules of a map property (a blob value as the frame bytes, a timestamp to the second); it is the
             // map as such a property holds it.
             final List<Object> single = new ArrayList<>(1);
-            single.add(toElementValue(type.elementType(), value, cqlType));
+            single.add(toElementValue(singleElementType(type), value, cqlType, key || type.isSet()));
 
-            return cls.isInstance(single) ? single : N.convert(single, type);
+            return asDeclaredContainer(type, single);
         }
 
         if (value instanceof Collection || value instanceof Map) {
@@ -2663,9 +1901,9 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             // A collection for a text type: the text of the collection of each element's text (see textElements), a blob's base64
             // text, an inet's address text, a timestamp's ISO-8601 text, a time's LocalTime text, ...
             final Object textForm = isStructTextClass(cls) ? textElements(value, cqlType) : value;
-            final Object converted = toContainerValue(type, textForm, cqlType);
+            final Object converted = toContainerValue(type, textForm, cqlType, key);
 
-            return cls.isInstance(converted) ? converted : N.convert(converted, type);
+            return asDeclaredContainer(type, converted);
         }
 
         if (cls.isInstance(value)) {
@@ -2674,27 +1912,27 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
 
         if (isArrayContainerOf(type, value)) {
             // An array is converted as the driver collection of its elements (see isArrayContainerOf).
-            final Object converted = toContainerValue(type, arrayElements(value), cqlType);
+            final Object converted = toContainerValue(type, arrayElements(value), cqlType, key);
 
-            return cls.isInstance(converted) ? converted : N.convert(converted, type);
+            return asDeclaredContainer(type, converted);
         }
 
         if (value instanceof UDTValue || value instanceof TupleValue) {
-            return toStructValue(type, value);
+            return toStructValue(type, value, key);
         }
 
-        if (value instanceof final ByteBuffer byteBuffer && type.isCollection()) {
+        if (value instanceof final ByteBuffer byteBuffer && isCollectionTarget(type)) {
             // WHY: N.convert converted a blob (ByteBuffer) for a parameterized collection type from the buffer's
             // empty text, so a List<byte[]>, List<String> or Set<String> property read from a blob column (top-level, dotted or a UDT
             // field) became null, and such an element of a list<blob> became [null]. As N.convert holds any other single value for a
             // collection type, the result is that collection of the one blob, converted to the element type by the top-level blob
             // rules (List<byte[]>: its bytes, List<String>: its base64 text, List<ByteBuffer>: the buffer, List<Long>: rejected).
             // Same rule as the 4.x executor.
-            final Type<?> elementType = type.elementType();
+            final Type<?> elementType = singleElementType(type);
             final List<Object> single = new ArrayList<>(1);
-            single.add(elementType == null ? byteBuffer : toElementValue(elementType, byteBuffer, null));
+            single.add(elementType == null ? byteBuffer : toElementValue(elementType, byteBuffer, null, key || type.isSet()));
 
-            return cls.isInstance(single) ? single : N.convert(single, type);
+            return asDeclaredContainer(type, single);
         }
 
         if (isSingleElementOf(type, value)) {
@@ -2705,21 +1943,14 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             // (time nanoseconds as nanos-of-day, a Date in the JVM default zone, a driver LocalDate by its epoch day, an inet as its
             // address text).
             final List<Object> single = new ArrayList<>(1);
-            single.add(toElementValue(type.elementType(), value, cqlType));
+            single.add(toElementValue(singleElementType(type), value, cqlType, key || type.isSet()));
 
-            return cls.isInstance(single) ? single : N.convert(single, type);
+            return asDeclaredContainer(type, single);
         }
 
-        if (value instanceof final CharSequence text && cls != ByteBuffer.class && !cls.isInstance(value) && holdsByteBufferType(type)) {
-            // WHY: text for a collection, map or array of ByteBuffers (a List<ByteBuffer>, Set<ByteBuffer> or ByteBuffer[] property
-            // of a text column) is parsed by N.convert as the container's text form, whose elements it decodes from base64 into
-            // buffers positioned at their limit, with nothing remaining; a ByteBuffer target itself gets a buffer positioned at 0
-            // (convertValue), and so do these (see byteBuffersFromText). Same rule as the 4.x executor.
-            final Object fromText = byteBuffersFromText(type, text);
-
-            if (fromText != NOT_A_WRAPPER) {
-                return fromText;
-            }
+        final Object fromText = readDeclaredText(type, value, key);
+        if (fromText != NOT_A_WRAPPER) {
+            return fromText;
         }
 
         // A time element's Long nanoseconds become a time of day only for a date/time or text element type, as for a top-level
@@ -2801,7 +2032,6 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
     // registry that decoded it; the default registry when it holds only tuples or the registry accessor is unavailable). Without
     // the CQL type it is written as the driver's list, set and map codecs write one ("[a,b]", "{a,b}", "{k:v}"), each UDT or tuple
     // value as its own CQL text and any other element as the codec formats it that the registry selects for that element.
-    @SuppressWarnings("unchecked")
     private static String structLiteral(final Object value, final DataType cqlType) {
         final UDTValue udtValue = UdtCodecRegistryAccess.GET_CODEC_REGISTRY == null ? null : firstUdtValue(value);
         CodecRegistry registry = udtValue == null ? null : ClassUtil.invokeMethod(udtValue, UdtCodecRegistryAccess.GET_CODEC_REGISTRY);
@@ -2811,7 +2041,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         }
 
         if (cqlType != null) {
-            return ((TypeCodec<Object>) registry.codecFor(cqlType)).format(value);
+            return registry.codecFor(cqlType).format(value);
         }
 
         final StringBuilder sb = new StringBuilder();
@@ -2825,7 +2055,6 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
     // blobs), so a list of lists of UDTs whose first inner list is empty ([[], [{a:2}]]) failed with ClassCastException. Nothing
     // is inferred for a collection now: its syntax depends on its kind only, a UDT or tuple value carries its own type, and a
     // scalar's class selects its codec. Same rule as the 4.x executor.
-    @SuppressWarnings("unchecked")
     private static void appendCqlLiteral(final StringBuilder sb, final Object value, final CodecRegistry registry) {
         if (value == null) {
             sb.append("NULL");
@@ -2864,7 +2093,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
 
             sb.append(value instanceof Set ? '}' : ']');
         } else {
-            sb.append(((TypeCodec<Object>) registry.codecFor(value)).format(value));
+            sb.append(registry.codecFor(value).format(value));
         }
     }
 
@@ -2898,6 +2127,12 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * @throws RuntimeException if a field value cannot be converted to its declared type
      */
     private static Object toStructValue(final Type<?> type, final Object value) throws RuntimeException {
+        return toStructValue(type, value, false);
+    }
+
+    // A frozen UDT can itself be a map key or a set member. Every field then contributes
+    // to its identity, including values nested inside a bean, a map or a singleton container.
+    private static Object toStructValue(final Type<?> type, final Object value, final boolean key) throws RuntimeException {
         // WHY: extractData converted a UDT or tuple value by the raw class (N.convert) or kept it whole (toElementValue), while
         // toEntity converted it by PropInfo.setPropValue's N.convert of the declared type, which parses its CQL text: the Dataset held
         // the bare UDTValue in a List<Addr>, List<String>, Object[] or Map<String, Object>[] property where toEntity held a List of
@@ -2905,16 +2140,16 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         // values rather than its text.
         final Class<?> cls = type.javaType();
 
-        if (((type.isCollection() && !type.parameterTypes().isEmpty()) || type.isObjectArray()) && type.elementType() != null) {
+        if (hasElementType(type)) {
             final List<Object> single = new ArrayList<>(1);
-            single.add(toElementValue(type.elementType(), value, null));
+            single.add(toElementValue(singleElementType(type), value, null, key || type.isSet()));
 
-            return cls.isInstance(single) ? single : N.convert(single, type);
+            return asDeclaredContainer(type, single);
         }
 
         if (value instanceof final UDTValue udtValue) {
             if (Map.class.isAssignableFrom(cls)) {
-                final List<Type<?>> parameterTypes = type.parameterTypes();
+                final List<Type<?>> parameterTypes = ContainerTypes.arguments(type);
                 final Type<?> keyType = parameterTypes.size() == 2 ? parameterTypes.get(0) : null;
                 final Type<?> valueType = parameterTypes.size() == 2 ? parameterTypes.get(1) : null;
                 final UserType userType = udtValue.getType();
@@ -2922,19 +2157,19 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                 int idx = 0;
 
                 final boolean untypedValues = valueType == null || valueType.javaType() == Object.class;
+                final boolean inverseKey = key || RowContainers.isBiMap(cls);
 
                 // Positional, as the UDTCodec map branch reads a UDT (see there).
                 for (final UserType.Field field : userType) {
                     final Object fieldValue = mapFieldValue(udtValue, udtValue.getObject(idx++), field.getType(), valueType, untypedValues);
-                    map.put(keyType == null ? field.getName() : toElementValue(keyType, field.getName(), null),
-                            valueType == null ? fieldValue : toElementValue(valueType, fieldValue, field.getType()));
+                    map.put(keyType == null ? field.getName() : toElementValue(keyType, field.getName(), null, true),
+                            valueType == null ? fieldValue : toElementValue(valueType, fieldValue, field.getType(), inverseKey));
                 }
 
-                return cls.isInstance(map) ? map : N.convert(map, type);
+                checkMapSize(map, userType.size());
+                return asDeclaredContainer(type, map);
             } else if (isStructBeanClass(cls)) {
-                final UserType valueType = udtValue.getType();
-
-                return structBeanBinding(valueType, cls).read(udtValue, valueType);
+                return readUdtBean(udtValue, udtValue.getType(), type.reflectType(), key);
             }
         } else if (Map.class.isAssignableFrom(cls) || isStructBeanClass(cls)) {
             throw new com.landawn.abacus.exception.ParsingException("Cannot convert the tuple value " + value + " to " + ClassUtil.getCanonicalClassName(cls)
@@ -2946,14 +2181,6 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         }
 
         return N.convert(value, type);
-    }
-
-    // Whether a UDT is read into cls as a bean (toStructValue). WHY: Beans.isBeanClass is also true for value types that merely
-    // have getters and setters (GregorianCalendar, ByteBuffer), whose abacus Type is no bean type: a UDT read into a GregorianCalendar
-    // property was a "bean" Calendar of the current time (earlier versions failed the conversion). Same rule as isBeanParameter and
-    // the 4.x executor.
-    private static boolean isStructBeanClass(final Class<?> cls) {
-        return Beans.isBeanClass(cls) && N.typeOf(cls).isBean();
     }
 
     // A UDT field value for a map value of a field map (toStructValue): for an untyped (Object) value, a nested UDT, also one inside a
@@ -3006,7 +2233,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                     // WHY: such a field's time keys/elements/values (a map<time, frozen<udt>>) are still LocalTimes in that
                     // text conversion, as in a collection field holding only times (below), not their Long nanoseconds.
                     return holdsDriverStructValues(value, cqlType) ? cqlLiteral(owner, value, cqlType) : timeOfDayElements(value, cqlType);
-                } else if (holdsCqlType(cqlType, true)) {
+                } else if (holdsUdtOrTime(cqlType)) {
                     // WHY: a list<time> (set, map) field's Long nanoseconds reached the String conversion as numbers
                     // ("[3723000000000]"); they are its LocalTimes' text, as a time field's (below) and the 4.x executor's.
                     return untypedStructValue(value, cqlType);
@@ -3021,29 +2248,31 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             return value;
         }
 
-        final boolean elementContainer = ((type.isCollection() && !type.parameterTypes().isEmpty()) || type.isObjectArray()) && type.elementType() != null;
+        final boolean elementContainer = hasElementType(type);
 
         if (value instanceof final Collection<?> collection && cqlType.isCollection() && elementContainer) {
             final DataType elementCqlType = typeArgument(cqlType, 0);
+            final Type<?> elementType = containerElementType(type);
             final List<Object> converted = new ArrayList<>(collection.size());
             boolean changed = false;
 
             for (final Object element : collection) {
-                final Object textElement = textFieldValue(owner, element, elementCqlType, type.elementType());
+                final Object textElement = textFieldValue(owner, element, elementCqlType, elementType);
                 changed |= textElement != element;
                 converted.add(textElement);
             }
 
             return !changed ? value : value instanceof Set ? new java.util.LinkedHashSet<>(converted) : converted;
-        } else if (value instanceof final Map<?, ?> map && cqlType.isCollection() && type.isMap() && type.parameterTypes().size() == 2) {
+        } else if (value instanceof final Map<?, ?> map && cqlType.isCollection() && type.isMap()) {
+            final List<Type<?>> parameters = ContainerTypes.arguments(type);
             final DataType keyCqlType = typeArgument(cqlType, 0);
             final DataType entryValueCqlType = typeArgument(cqlType, 1);
             final Map<Object, Object> converted = N.newLinkedHashMap(map.size());
             boolean changed = false;
 
             for (final Map.Entry<?, ?> entry : map.entrySet()) {
-                final Object textKey = textFieldValue(owner, entry.getKey(), keyCqlType, type.parameterTypes().get(0));
-                final Object textValue = textFieldValue(owner, entry.getValue(), entryValueCqlType, type.parameterTypes().get(1));
+                final Object textKey = textFieldValue(owner, entry.getKey(), keyCqlType, parameters.get(0));
+                final Object textValue = textFieldValue(owner, entry.getValue(), entryValueCqlType, parameters.get(1));
                 changed |= textKey != entry.getKey() || textValue != entry.getValue();
                 converted.put(textKey, textValue);
             }
@@ -3051,22 +2280,10 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             return changed ? converted : value;
         } else if (value instanceof Long && cqlType.getName() == DataType.Name.TIME && elementContainer) {
             // A time field for a collection or array of text is its one element (see isSingleElementOf).
-            return textFieldValue(owner, value, cqlType, type.elementType());
+            return textFieldValue(owner, value, cqlType, singleElementType(type));
         }
 
         return value;
-    }
-
-    // type with its Optional-like wrappers (java.util.Optional, u.Optional, u.Nullable, Holder) removed: the declared type of the
-    // content they hold, or the wrapper type itself where it declares none (a raw Optional). Same rule as the 4.x executor.
-    private static Type<?> unwrappedType(final Type<?> type) {
-        Type<?> result = type;
-
-        while (isObjectWrapperClass(result.javaType()) && result.elementType() != null && result.elementType() != result) {
-            result = result.elementType();
-        }
-
-        return result;
     }
 
     // An untyped (Object) value of a UDT field map with no raw UDTValue anywhere in it: a UDT is its field map (whose own untyped
@@ -3083,7 +2300,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         } else if (value instanceof final Long nanosOfDay && cqlType != null && cqlType.getName() == DataType.Name.TIME) {
             // An element of a list<time> (set, map) field: its LocalTime, as a time field's (mapFieldValue) and the 4.x executor's.
             return LocalTime.ofNanoOfDay(nanosOfDay);
-        } else if (!(value instanceof Collection || value instanceof Map) || cqlType == null || !holdsCqlType(cqlType, true)) {
+        } else if (!(value instanceof Collection || value instanceof Map) || cqlType == null || !holdsUdtOrTime(cqlType)) {
             return value;
         } else if (value instanceof final Collection<?> collection) {
             final DataType elementType = typeArgument(cqlType, 0);
@@ -3108,17 +2325,16 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         return converted;
     }
 
-    // Whether cqlType is a UDT (or, with orTime, a time) or a collection holding one at any depth. A tuple is not walked: its values
-    // stay as decoded.
-    private static boolean holdsCqlType(final DataType cqlType, final boolean orTime) {
-        if (cqlType instanceof UserType || (orTime && cqlType.getName() == DataType.Name.TIME)) {
+    // A tuple is opaque. Its fields stay in the form decoded by the driver's tuple codec.
+    private static boolean holdsUdtOrTime(final DataType cqlType) {
+        if (cqlType instanceof UserType || cqlType.getName() == DataType.Name.TIME) {
             return true;
         } else if (!cqlType.isCollection()) {
             return false;
         }
 
         for (final DataType typeArgument : cqlType.getTypeArguments()) {
-            if (holdsCqlType(typeArgument, orTime)) {
+            if (holdsUdtOrTime(typeArgument)) {
                 return true;
             }
         }
@@ -3126,10 +2342,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         return false;
     }
 
-    // value, a driver-decoded collection or map of CQL type cqlType, with each Long of a time position (an element, key or value
-    // at any collection depth) its LocalTime: a copy (an ArrayList, a LinkedHashSet for a set, a LinkedHashMap, in the driver's
-    // order) when the type holds a time outside a UDT or tuple, else value itself. A UDT or tuple position, whatever a codec decoded
-    // it into (a bean, a map), is left as is.
+    // Decode only time positions. Other values, including UDT and tuple values, keep their codec's representation.
     private static Object timeOfDayElements(final Object value, final DataType cqlType) {
         if (value instanceof final Long nanosOfDay && cqlType != null && cqlType.getName() == DataType.Name.TIME) {
             return LocalTime.ofNanoOfDay(nanosOfDay);
@@ -3137,23 +2350,11 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             return value;
         } else if (value instanceof final Collection<?> collection) {
             final DataType elementType = typeArgument(cqlType, 0);
-            final List<Object> converted = new ArrayList<>(collection.size());
-
-            for (final Object element : collection) {
-                converted.add(timeOfDayElements(element, elementType));
-            }
-
-            return value instanceof Set ? new java.util.LinkedHashSet<>(converted) : converted;
+            return convertElements(collection, value instanceof Set, element -> timeOfDayElements(element, elementType));
         } else if (value instanceof final Map<?, ?> map) {
             final DataType keyType = typeArgument(cqlType, 0);
             final DataType entryValueType = typeArgument(cqlType, 1);
-            final Map<Object, Object> converted = N.newLinkedHashMap(map.size());
-
-            for (final Map.Entry<?, ?> entry : map.entrySet()) {
-                converted.put(timeOfDayElements(entry.getKey(), keyType), timeOfDayElements(entry.getValue(), entryValueType));
-            }
-
-            return converted;
+            return convertEntries(map, key -> timeOfDayElements(key, keyType), element -> timeOfDayElements(element, entryValueType));
         }
 
         return value;
@@ -3235,170 +2436,42 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
     // UDT's own registry holds for cqlType.
     // WHY: the default registry's codec was used, which, for a field whose elements a codec registered in the UDT's registry
     // decoded, is not the codec that decoded them; the UDT's registry is the one udtValue.getObject read the field with.
-    @SuppressWarnings("unchecked")
     private static String cqlLiteral(final UDTValue udtValue, final Object value, final DataType cqlType) {
-        final CodecRegistry registry = UdtCodecRegistryAccess.GET_CODEC_REGISTRY == null ? null
-                : ClassUtil.invokeMethod(udtValue, UdtCodecRegistryAccess.GET_CODEC_REGISTRY);
+        final CodecRegistry registry = udtRegistry(udtValue);
 
-        return ((TypeCodec<Object>) (registry == null ? CodecRegistry.DEFAULT_INSTANCE : registry).codecFor(cqlType)).format(value);
+        return (registry == null ? CodecRegistry.DEFAULT_INSTANCE : registry).codecFor(cqlType).format(value);
     }
 
     private static final Type<?> STRUCT_FIELD_MAP_TYPE = com.landawn.abacus.type.TypeFactory.getType("Map<String, Object>");
 
-    // UdtBeanBinding per (bean class, UDT field names) for toStructValue, which reads a UDT into a bean as a UDTCodec does; the
-    // binding resolves the field-to-property mapping once. A lookup is by bean class, then by the user type's field-name list (in
-    // field order), in an immutable HashMap that a miss replaces (copy on write). Bounded: cleared when it holds more than
-    // STRUCT_BEAN_BINDING_POOL_LIMIT bindings.
-    // WHY: this cache held a UDTCodec keyed by (and holding) the driver's UserType, which holds its CodecRegistry (a custom
-    // registry with the user's codecs, and through them anything they reference), so the static cache kept a closed Cluster's
-    // registry reachable (up to the limit; a schema refresh also brings new, equal UserType instances). Reading a UDT into a bean
-    // needs only its field names: the value itself carries its type (the field types) and registry. Same rule as the 4.x executor.
-    private static final Map<Class<?>, Map<List<String>, UdtBeanBinding>> structBeanBindingPool = new java.util.concurrent.ConcurrentHashMap<>();
-    private static final int STRUCT_BEAN_BINDING_POOL_LIMIT = 1024;
-    private static int structBeanBindingCount; // guarded by structBeanBindingPool
-
-    // The last user type looked up per bean class, weakly held (so it keeps no UserType or registry reachable), and its binding:
-    // the driver hands every value of a column the same UserType instance, so a lookup for the next row is an identity check
-    // that allocates nothing, where building the field-name key allocates per UDT value. An immutable slot that a miss replaces.
-    private record StructBeanSlot(java.lang.ref.WeakReference<UserType> userType, UdtBeanBinding binding) {
-    }
-
-    private static final Map<Class<?>, StructBeanSlot> structBeanBindingSlots = new java.util.concurrent.ConcurrentHashMap<>();
-
-    private static UdtBeanBinding structBeanBinding(final UserType userType, final Class<?> beanClass) {
-        final StructBeanSlot slot = structBeanBindingSlots.get(beanClass);
-
-        // A cleared reference (null) never matches: userType is a non-null driver type.
-        if (slot != null && userType != null && slot.userType().get() == userType) {
-            return slot.binding();
-        }
-
-        final UdtBeanBinding binding = structBeanBinding(udtFieldNames(userType), beanClass);
-        structBeanBindingSlots.put(beanClass, new StructBeanSlot(new java.lang.ref.WeakReference<>(userType), binding));
-
-        return binding;
-    }
-
-    private static UdtBeanBinding structBeanBinding(final List<String> fieldNames, final Class<?> beanClass) {
-        final Map<List<String>, UdtBeanBinding> byFields = structBeanBindingPool.get(beanClass);
-        final UdtBeanBinding binding = byFields == null ? null : byFields.get(fieldNames);
-
-        if (binding != null) {
-            return binding;
-        }
-
-        synchronized (structBeanBindingPool) {
-            if (structBeanBindingCount >= STRUCT_BEAN_BINDING_POOL_LIMIT) {
-                structBeanBindingPool.clear();
-                structBeanBindingSlots.clear();
-                structBeanBindingCount = 0;
-            }
-
-            final Map<List<String>, UdtBeanBinding> current = structBeanBindingPool.get(beanClass);
-            UdtBeanBinding result = current == null ? null : current.get(fieldNames);
-
-            if (result == null) {
-                result = new UdtBeanBinding(beanClass, fieldNames);
-                final Map<List<String>, UdtBeanBinding> copy = current == null ? new HashMap<>() : new HashMap<>(current);
-                copy.put(fieldNames, result);
-                structBeanBindingPool.put(beanClass, copy);
-                structBeanBindingCount++;
-            }
-
-            return result;
-        }
-    }
-
-    // The field names of userType by POSITION (decode reads getObject(idx), encode writes position idx), as a new immutable list:
-    // from the positional field iteration, since driver 3's getFieldNames() is not documented to preserve field order (it only
-    // returns the names "as a collection").
+    // Driver 3's getFieldNames() does not guarantee positional order. Iterate the fields instead.
     private static List<String> udtFieldNames(final UserType userType) {
-        final String[] fieldNames = new String[userType.size()];
-        int idx = 0;
+        final List<String> names = new ArrayList<>(userType.size());
 
         for (final UserType.Field field : userType) {
-            fieldNames[idx++] = field.getName();
+            names.add(field.getName());
         }
 
-        return List.of(fieldNames);
+        return names;
     }
 
-    /**
-     * The binding of a UDT's fields (by name, in field order) to the properties of a bean class, and the reading of a UDT value
-     * into such a bean, as {@link UDTCodec} reads one. Session-independent: it holds no driver type or codec registry (the field
-     * types come from the user type passed to each read).
-     */
-    private static final class UdtBeanBinding {
-        private final Class<?> beanClass;
-        private final List<String> fieldNames;
+    private static Object readUdtBean(final UDTValue value, final UserType type, final java.lang.reflect.Type beanType, final boolean key) {
+        final UdtBeanBinding binding = udtBeanBinding(beanType, type, CassandraExecutor::udtFieldNames);
+        final Object target = binding.beanInfo().createBeanResult();
+        final Iterator<UserType.Field> fields = type.iterator();
 
-        // The property bound to each field (null where none), resolved against one BeanInfo instance. Published through an
-        // immutable record (a benign race only repeats the identical resolution); redone if ParserUtil hands out a different
-        // (refreshed) BeanInfo.
-        private volatile UdtBeanFields beanFields;
+        // Advance metadata alongside values. Positional reads preserve quoted field names, and one
+        // pass avoids looking up each field from the beginning for UDTs with many time properties.
+        for (int idx = 0; idx < binding.size(); idx++) {
+            final DataType fieldType = fields.next().getType();
+            final PropInfo property = binding.property(idx);
 
-        private record UdtBeanFields(BeanInfo beanInfo, PropInfo[] propInfos) {
-        }
-
-        UdtBeanBinding(final Class<?> beanClass, final List<String> fieldNames) {
-            this.beanClass = beanClass;
-            this.fieldNames = fieldNames;
-        }
-
-        PropInfo[] propInfos(final BeanInfo beanInfo) {
-            UdtBeanFields result = beanFields;
-
-            if (result == null || result.beanInfo() != beanInfo) {
-                final Map<String, String> columnToPropNameMap = QueryUtil.columnToPropNameMap(beanClass);
-                final PropInfo[] propInfos = new PropInfo[fieldNames.size()];
-                PropInfo propInfo = null;
-                String fieldName = null;
-
-                for (int i = 0; i < propInfos.length; i++) {
-                    fieldName = fieldNames.get(i);
-                    propInfo = beanInfo.getPropInfo(fieldName);
-
-                    if (propInfo == null) {
-                        final String propName = columnToPropNameMap.get(fieldName);
-                        propInfo = propName == null ? null : beanInfo.getPropInfo(propName);
-                    }
-
-                    propInfos[i] = propInfo;
-                }
-
-                result = new UdtBeanFields(beanInfo, propInfos);
-                beanFields = result;
+            if (property != null && !property.isSkippedOnWrite()) {
+                property.setPropValue(target, toPropValue(property, value.getObject(idx), fieldType, key));
             }
-
-            return result.propInfos();
         }
 
-        /**
-         * Reads {@code udtValue} of {@code userType} (a user type with this binding's field names) into a new bean, each field
-         * converted with the CQL type {@code userType} gives it.
-         * @throws RuntimeException if reading a UDT field, creating the bean, or assigning a property fails
-         */
-        Object read(final UDTValue udtValue, final UserType userType) throws RuntimeException {
-            final BeanInfo beanInfo = ParserUtil.getBeanInfo(beanClass);
-            final PropInfo[] propInfos = propInfos(beanInfo);
-            final Object targetBean = beanInfo.createBeanResult();
-            final Iterator<UserType.Field> fields = userType.iterator();
-            PropInfo propInfo = null;
-
-            // Advance metadata alongside values. Looking each field up from the beginning made decoding UDTs with many time or
-            // collection properties quadratic in their field count. Read by position: driver 3 resolves a String field name as a
-            // CQL identifier and lower-cases it unless quoted, so a case-sensitive field such as "firstName" is not found by it.
-            for (int idx = 0; idx < propInfos.length; idx++) {
-                final DataType fieldType = fields.next().getType();
-                propInfo = propInfos[idx];
-
-                if (propInfo != null && !isReadOnlyProperty(propInfo)) {
-                    propInfo.setPropValue(targetBean, toPropValue(propInfo, udtValue.getObject(idx), fieldType));
-                }
-            }
-
-            return beanInfo.finishBeanResult(targetBean);
-        }
+        return binding.beanInfo().finishBeanResult(target);
     }
 
     // Whether value is a single driver value that toElementValue converts as the one element of type, a parameterized collection or
@@ -3410,18 +2483,18 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
     // buffer], List<String> [its base64 text] (see convertValue);
     // and so does an array of the element type when that is an array type (see isArrayElementOf).
     private static boolean isSingleElementOf(final Type<?> type, final Object value) {
-        return value != null && ((type.isCollection() && !type.parameterTypes().isEmpty()) || type.isObjectArray()) && type.elementType() != null
-                && !(value instanceof Collection) && !(value instanceof Map) && !(value instanceof CharSequence) && !(value instanceof ByteBuffer)
-                && !(value instanceof UDTValue) && !(value instanceof TupleValue) && !isArrayContainerOf(type, value) && !type.javaType().isInstance(value);
+        return value != null && hasElementType(type) && !(value instanceof Collection) && !(value instanceof Map) && !(value instanceof CharSequence)
+                && !(value instanceof ByteBuffer) && !(value instanceof UDTValue) && !(value instanceof TupleValue) && !isArrayContainerOf(type, value)
+                && !type.javaType().isInstance(value);
     }
 
     // Whether value is an array that already is an element of type, whose element type is an array type: an int[] for a List<int[]>,
     // a String[] for a List<String[]> is the one element ([[1, 2]]), not split into its elements ([[1], [2]]). An element type that
     // merely accepts an array (List<Object> for a String[]) does not count: that array is still converted as a container ([a, b]).
     private static boolean isArrayElementOf(final Type<?> type, final Object value) {
-        final Class<?> elementClass = type.elementType() == null ? null : type.elementType().javaType();
+        final Type<?> element = containerElementType(type);
 
-        return elementClass != null && elementClass.isArray() && elementClass.isInstance(value);
+        return element != null && element.javaType().isArray() && element.javaType().isInstance(value);
     }
 
     // Whether value is an array (a driver value a registered array codec decoded, such as an int[] or String[] for a list<int> or
@@ -3434,8 +2507,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
     // (toContainerValue): [1, 2], [a, b], the times of day. An array of an array element type (an int[] for a List<int[]>) is the one
     // element instead (isArrayElementOf, isSingleElementOf).
     private static boolean isArrayContainerOf(final Type<?> type, final Object value) {
-        return isNonByteArray(value) && ((type.isCollection() && !type.parameterTypes().isEmpty()) || type.isObjectArray()) && type.elementType() != null
-                && !type.javaType().isInstance(value) && !isArrayElementOf(type, value);
+        return isNonByteArray(value) && hasElementType(type) && !type.javaType().isInstance(value) && !isArrayElementOf(type, value);
     }
 
     private static boolean isNonByteArray(final Object value) {
@@ -3449,12 +2521,11 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
     // target (the map as its one element), now with the map's own rules: its text as a text target holds it (a blob value's base64
     // text, a time's text; see textElements), or the map as a map property of that type holds it. Same rule as the 4.x executor.
     private static boolean isMapAsOneElementOf(final Type<?> type, final Object value) {
-        if (!(value instanceof Map) || type == null || !((type.isCollection() && !type.parameterTypes().isEmpty()) || type.isObjectArray())
-                || type.elementType() == null) {
+        if (!(value instanceof Map) || !hasElementType(type)) {
             return false;
         }
 
-        final Type<?> elementType = unwrappedType(type.elementType());
+        final Type<?> elementType = unwrappedType(containerElementType(type));
 
         return isStructTextClass(elementType.javaType()) || elementType.isMap();
     }
@@ -3495,9 +2566,20 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * or the map converted; any other value is converted by {@link #convertValue(Object, Class)}.
      * @throws RuntimeException if {@code value} cannot be converted to {@code targetClass}
      */
-    @SuppressWarnings("unchecked")
     private static <T> T decodeValue(final Object value, final Class<T> targetClass, final ColumnDefinitions columnDefinitions, final int index)
             throws RuntimeException {
+        final Object fromJson = readDeclaredText(targetClass, value);
+        if (fromJson != NOT_A_WRAPPER) {
+            return targetClass.cast(fromJson);
+        }
+
+        if (value != null && !(value instanceof CharSequence)
+                && (Collection.class.isAssignableFrom(targetClass) || value instanceof Map && Map.class.isAssignableFrom(targetClass))
+                && !ContainerTypes.boundArguments(targetClass).isEmpty()) {
+            // A single column can have fixed generic arguments even when requested by class alone.
+            return targetClass.cast(toElementValue(N.typeOf(targetClass), value, columnDefinitions == null ? null : columnDefinitions.getType(index)));
+        }
+
         if ((value instanceof UDTValue || value instanceof TupleValue) && !targetClass.isInstance(value)
                 && (isStructTextClass(targetClass) || Map.class.isAssignableFrom(targetClass) || isStructBeanClass(targetClass)
                         || (targetClass.isArray() && !targetClass.getComponentType().isPrimitive()))) {
@@ -3507,16 +2589,16 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             // unrelated ParsingException. A property of that class holds the UDT's field map or the bean (toStructValue), and so
             // does this target; a tuple is rejected for a map or bean there, as everywhere. So does an object array of them
             // (queryForSingleValue(Map[].class)): the array of the one value so converted. Same rule as the 4.x executor.
-            return (T) toElementValue(N.typeOf(targetClass), value, columnDefinitions.getType(index));
+            return targetClass.cast(toElementValue(N.typeOf(targetClass), value, columnDefinitions.getType(index)));
         } else if (value instanceof Map && targetClass.isArray() && isMapAsOneElementOf(N.typeOf(targetClass), value)) {
             // A map read into String[] or Map[] (a single-value row class): the map as the one element, as for a property of that type.
-            return (T) toElementValue(N.typeOf(targetClass), value, columnDefinitions.getType(index));
+            return targetClass.cast(toElementValue(N.typeOf(targetClass), value, columnDefinitions.getType(index)));
         } else if ((value instanceof Collection || value instanceof Map) && isStructTextClass(targetClass)) {
             // WHY: a collection of UDT or tuple values read into a single-value String.class row or a String[] row reached
             // N.convert, which cannot read the driver objects and fails (ParsingException), where a bare UDT or tuple column gives
             // its CQL text. Every collection or map for a text class takes the rules of toElementValue (also for the text of its
             // other elements: see textElements). Same rule as the 4.x executor.
-            return (T) toElementValue(N.typeOf(targetClass), value, columnDefinitions.getType(index));
+            return targetClass.cast(toElementValue(N.typeOf(targetClass), value, columnDefinitions.getType(index)));
         }
 
         return convertValue(timeOfDayValue(value, targetClass, columnDefinitions, index), targetClass);
@@ -3596,38 +2678,6 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         return N.convert(dateTime, targetClass);
     }
 
-    // N.newCollection and IntFunctions.ofMap return a mutable stand-in for a row class they cannot create as such (an
-    // ArrayList for ImmutableList, a HashSet for ImmutableSet, a HashMap for ImmutableMap, a TreeMap for ImmutableSortedMap).
-    // WHY (2026-10-27): handing the stand-in back as the row put HashMaps into a List<ImmutableMap> (toList/list/stream), which
-    // failed with ClassCastException only where the caller read a row, and a UDTCodec for such a class decoded to an ArrayList
-    // or HashMap (N.newCollection/N.newMap there). N.convert copies such a stand-in into the requested
-    // immutable type, keeping the column values as they are; a stand-in that it cannot turn into the row class (an EnumMap row
-    // class, whose keys must be enums, or an AbstractQueue) now fails with IllegalArgumentException instead of being returned as
-    // a row of another class (a HashMap or LinkedList). Same rule as the BigQuery executor.
-    private static Object toRowClass(final Object row, final Class<?> rowClass) {
-        return rowClass.isInstance(row) ? row : N.convert(row, rowClass);
-    }
-
-    // IntFunctions.ofMap(rowClass), resolved when the first map is created and then reused. The unsynchronized field is a benign
-    // race: threads sharing a mapper at worst resolve the same factory twice.
-    private static IntFunction<Map<String, Object>> lazyMapSupplier(final Class<? extends Map<String, Object>> rowClass) {
-        return new IntFunction<>() {
-            private IntFunction<? extends Map<String, Object>> supplier;
-
-            @Override
-            public Map<String, Object> apply(final int size) {
-                IntFunction<? extends Map<String, Object>> result = supplier;
-
-                if (result == null) {
-                    result = IntFunctions.ofMap(rowClass);
-                    supplier = result;
-                }
-
-                return result.apply(size);
-            }
-        };
-    }
-
     private static Object readNestedRow(final Row row, final Class<?> componentType) {
         if (componentType != Object.class && componentType.isInstance(row)) {
             return row;
@@ -3669,77 +2719,65 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * @throws RuntimeException if a column value cannot be converted to the requested Java type or a bean property
      *         cannot be written
      */
-    @SuppressWarnings({ "rawtypes", "null" })
     private static <T> T readRow(final Row row, final Class<T> rowClass) throws IllegalArgumentException, RuntimeException {
         if (row == null) {
             return rowClass == null ? null : N.defaultValueOf(rowClass);
         }
 
-        // WHY: a raw-row class (Row.class, Object.class or another supertype of Row) is the row itself, as toList documents and
-        // returns (resultSet.all()). Earlier versions read such a class as a single-value type: a one-column row gave its column value (for
-        // Row.class, that value converted to Row), not the row toList gives, and a wider row failed with IllegalArgumentException.
-        // Same rule as the 4.x executor.
+        // The same raw-row rule as toList applies before checking the number of columns. Otherwise a one-column
+        // row would yield its value and a wider row would fail the single-column check.
         if (rowClass != null && rowClass.isAssignableFrom(Row.class)) {
-            return (T) row;
+            return rowClass.cast(row);
         }
 
         final Type<?> rowType = rowClass == null ? null : N.typeOf(rowClass);
         final ColumnDefinitions columnDefinitions = row.getColumnDefinitions();
         final int columnCount = columnDefinitions.size();
-        Object res = null;
-        Object value = null;
 
         if (rowType == null || rowType.isObjectArray()) {
             final Class<?> componentType = rowClass == null ? Object.class : rowClass.getComponentType();
-            final Object[] a = N.newArray(componentType, columnCount);
-
-            for (int i = 0; i < columnCount; i++) {
-                value = row.getObject(i);
-
-                if (value instanceof Row) {
-                    a[i] = readNestedRow((Row) value, componentType);
-                } else {
-                    a[i] = toArrayElement(value, componentType, columnDefinitions, i);
-                }
-            }
-
-            res = a;
+            return readArrayRow(row, rowClass, componentType, columnCount, columnDefinitions);
         } else if (rowType.isCollection()) {
             final Collection<Object> c = newRowCollection(rowClass, columnCount);
 
             for (int i = 0; i < columnCount; i++) {
-                value = row.getObject(i);
+                final Object value = row.getObject(i);
 
-                if (value instanceof Row) {
-                    // WHY: a nested row's list is a column value too: a sorted row collection (TreeSet, PriorityQueue, ...) rejects
-                    // the non-comparable list, which was a bare ClassCastException not naming the column.
-                    addRowValue(c, "Column", columnDefinitions.getName(i), readRow((Row) value, List.class));
-                } else {
-                    addRowValue(c, "Column", columnDefinitions.getName(i), value);
-                }
+                // Pass nested rows through addRowValue so a sorted collection rejecting their list names the column.
+                addRowValue(c, "Column", columnDefinitions.getName(i), value instanceof final Row nested ? readRow(nested, List.class) : value);
             }
 
-            res = toRowClass(c, rowClass);
+            return RowContainers.finish(c, rowClass);
         } else if (rowType.isMap()) {
-            res = toRowClass(toMap(row, IntFunctions.ofMap((Class<Map>) rowClass)), rowClass);
+            return RowContainers.finish(readMap(row, RowContainers.mapFactory(rowClass), rowClass, null), rowClass);
         } else if (rowType.isBean()) {
-            res = toEntity(row, rowClass);
+            return toEntity(row, rowClass);
         } else if (columnCount == 1) {
-            value = row.getObject(0);
-
-            // A NULL column goes through convertValue like createRowMapper's: a primitive class token yields its default.
-            if (value != null && rowClass.isAssignableFrom(value.getClass())) {
-                res = value;
-            } else {
-                res = decodeValue(value, rowClass, columnDefinitions, 0);
-            }
-
+            final Object value = row.getObject(0);
+            // Class.cast rejects boxed values for primitive tokens. Let decodeValue handle them and NULL defaults.
+            return rowClass.isInstance(value) ? rowClass.cast(value) : decodeValue(value, rowClass, columnDefinitions, 0);
         } else {
             throw new IllegalArgumentException("Column count must be 1 to map a row to the single-value type: " + ClassUtil.getCanonicalClassName(rowClass)
                     + ", but the row has " + columnCount + " columns");
         }
+    }
 
-        return (T) res;
+    private static <T> T readArrayRow(final Row row, final Class<T> rowClass, final Class<?> componentType, final int columnCount,
+            final ColumnDefinitions columnDefinitions) {
+        final Object[] values = N.newArray(componentType, columnCount);
+        for (int i = 0; i < columnCount; i++) {
+            final Object value = row.getObject(i);
+            values[i] = value instanceof final Row nested ? readNestedRow(nested, componentType) : toArrayElement(value, componentType, columnDefinitions, i);
+        }
+
+        if (rowClass == null) {
+            // An untyped nested row requests Object[]. Only this internal case lacks a Class<T> to check.
+            @SuppressWarnings("unchecked")
+            final T untyped = (T) values;
+            return untyped;
+        }
+
+        return rowClass.cast(values);
     }
 
     /**
@@ -3756,22 +2794,19 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * @return a function that maps {@link Row} to {@code T}
      * @throws IllegalArgumentException if {@code rowClass} is a single-value type but the result set has a column count other than one
      */
-    @SuppressWarnings("rawtypes")
     private static <T> Function<Row, T> createRowMapper(final Class<T> rowClass, final ColumnDefinitions columnDefinitions) throws IllegalArgumentException {
         // WHY: a raw-row class is the row itself, as for readRow (see there).
         if (rowClass != null && rowClass.isAssignableFrom(Row.class)) {
-            return row -> (T) row;
+            return rowClass::cast;
         }
 
         final Type<?> rowType = rowClass == null ? null : N.typeOf(rowClass);
         final int columnCount = columnDefinitions.size();
 
-        Function<Row, T> mapper = null;
-
         if (rowType == null || rowType.isObjectArray()) {
             final Class<?> componentType = rowClass == null ? Object.class : rowClass.getComponentType();
 
-            mapper = row -> {
+            return row -> {
                 // WHY: the column count (and each column's type, for toArrayElement) comes from the first row's definitions; a row
                 // with other definitions (another column order, fewer or more columns) was read under them: converted by another
                 // column's type, failing with IndexOutOfBoundsException or truncated. Such a row is read by its own definitions.
@@ -3779,20 +2814,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                     return readRow(row, rowClass);
                 }
 
-                final Object[] a = N.newArray(componentType, columnCount);
-                Object value = null;
-
-                for (int i = 0; i < columnCount; i++) {
-                    value = row.getObject(i);
-
-                    if (value instanceof Row) {
-                        a[i] = readNestedRow((Row) value, componentType);
-                    } else {
-                        a[i] = toArrayElement(value, componentType, columnDefinitions, i);
-                    }
-                }
-
-                return (T) a;
+                return readArrayRow(row, rowClass, componentType, columnCount, columnDefinitions);
             };
 
         } else if (rowType.isCollection()) {
@@ -3802,7 +2824,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                 columnNames[i] = columnDefinitions.getName(i);
             }
 
-            mapper = row -> {
+            return row -> {
                 // WHY: as for an array row: a row with other definitions than the first row's is read by its own (readRow), not
                 // positionally under the first row's column count and names.
                 if (row.getColumnDefinitions() != columnDefinitions) {
@@ -3810,129 +2832,41 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                 }
 
                 final Collection<Object> c = newRowCollection(rowClass, columnCount);
-                Object value = null;
 
                 for (int i = 0; i < columnCount; i++) {
-                    value = row.getObject(i);
+                    final Object value = row.getObject(i);
 
                     // A nested row's list goes through addRowValue too (see readRow).
-                    addRowValue(c, "Column", columnNames[i], value instanceof Row ? readRow((Row) value, List.class) : value);
+                    addRowValue(c, "Column", columnNames[i], value instanceof final Row nested ? readRow(nested, List.class) : value);
                 }
 
-                return (T) toRowClass(c, rowClass);
+                return RowContainers.finish(c, rowClass);
             };
         } else if (rowType.isMap()) {
-            // WHY: the factory is resolved at the first row, not here: IntFunctions.ofMap throws for a Map class it cannot create
-            // (SequencedMap, an abstract AbstractMap subclass, ImmutableBiMap), and this mapper is built before the rows are
-            // looked at, so toList/list of such a class failed for an EMPTY result too, which has no row to create a map for
-            // (earlier versions resolved the factory per row and returned an empty list). Same rule as the 4.x executor.
-            final IntFunction<Map<String, Object>> mapSupplier = lazyMapSupplier((Class) rowClass);
+            final IntFunction<Map<String, Object>> mapSupplier = lazyMapSupplier(rowClass);
             final String[] columnNames = new String[columnCount];
 
             for (int i = 0; i < columnCount; i++) {
                 columnNames[i] = columnDefinitions.getName(i);
             }
 
-            mapper = row -> {
+            return row -> {
                 N.checkArgNotNull(row, cs.row);
 
-                // WHY: this fast path resolves the column names once, from the first row's definitions (earlier versions called toMap per row,
-                // which reads each row by its own definitions). Read positionally under them, a row with other definitions (another
-                // column order, fewer columns) would be mislabelled ({name=2, id=Grace}) or fail with IndexOutOfBoundsException, so
-                // such a row is read by its own definitions (toMap), as the bean branch does (toEntity).
-                if (row.getColumnDefinitions() != columnDefinitions) {
-                    return (T) toRowClass(toMap(row, mapSupplier), rowClass);
-                }
-
-                final Map<String, Object> map = mapSupplier.apply(columnCount);
-                Object propValue = null;
-
-                for (int i = 0; i < columnCount; i++) {
-                    propValue = row.getObject(i);
-
-                    if (propValue instanceof Row) {
-                        putRowValue(map, "Column", columnNames[i], toMap((Row) propValue, mapSupplier));
-                    } else {
-                        putRowValue(map, "Column", columnNames[i], propValue);
-                    }
-                }
-
-                return (T) toRowClass(map, rowClass);
+                // A later page may reorder or change its columns. Only reuse the cached names for matching metadata.
+                final String[] names = row.getColumnDefinitions() == columnDefinitions ? columnNames : null;
+                return RowContainers.finish(readMap(row, mapSupplier, rowClass, names), rowClass);
             };
         } else if (rowType.isBean()) {
-            // The property (or dotted property chain) of each column is resolved once, here, from the definitions of the first
-            // row this mapper is created for (as toEntity resolves it per row: the property named after the column, then the one
-            // whose @Column name it is), so the rows of one result set are not resolved again per row.
-            final BeanInfo entityInfo = ParserUtil.getBeanInfo(rowClass);
-            final Map<String, String> column2FieldNameMap = QueryUtil.columnToPropNameMap(rowClass);
-            final PropInfo[] propInfos = new PropInfo[columnCount];
-            @SuppressWarnings("unchecked")
-            final List<PropInfo>[] dottedChains = new List[columnCount];
-            final String[] dottedNames = new String[columnCount];
-
-            for (int i = 0; i < columnCount; i++) {
-                String propName = columnDefinitions.getName(i);
-                PropInfo propInfo = entityInfo.getPropInfo(propName);
-                String fieldName = null;
-
-                if (propInfo == null && (fieldName = column2FieldNameMap.get(propName)) != null) {
-                    propName = fieldName;
-                    propInfo = entityInfo.getPropInfo(propName);
-                }
-
-                if (propInfo != null) {
-                    propInfos[i] = isReadOnlyProperty(propInfo) ? null : propInfo;
-                } else if (propName != null && propName.indexOf(SK._PERIOD) > 0) { //NOSONAR
-                    dottedChains[i] = entityInfo.getPropInfoChain(propName);
-                    dottedNames[i] = propName;
-                }
-            }
-
-            mapper = row -> {
+            final java.util.function.Function<Row, T> readEntity = entityMapper(rowClass, columnCount, columnDefinitions::getName,
+                    (prop, row, index) -> readProperty(prop, row, columnDefinitions, index));
+            return row -> {
                 N.checkArgNotNull(row, cs.row);
-
-                // WHY: the precomputed properties are positional under the first row's definitions; a row with other definitions
-                // (another column order, fewer or more columns, a reused mapper) read under them would set a column's value on
-                // another column's property ({id=Grace}) or fail with IndexOutOfBoundsException, so such a row is read by its own
-                // definitions (toEntity), as the map and array branches do.
-                if (row.getColumnDefinitions() != columnDefinitions) {
-                    return toEntity(row, rowClass);
-                }
-
-                final Object entity = entityInfo.createBeanResult();
-                final Map<PropInfo, Object> builderIntermediates = newBuilderIntermediates(entityInfo, entity);
-                PropInfo propInfo = null;
-                Object propValue = null;
-                Class<?> parameterType = null;
-
-                for (int i = 0; i < columnCount; i++) {
-                    propInfo = propInfos[i];
-
-                    if (propInfo != null) {
-                        propValue = row.getObject(i);
-                        parameterType = propInfo.clazz;
-
-                        if ((propValue == null || parameterType.isAssignableFrom(propValue.getClass())) || !(propValue instanceof Row)) {
-                            propInfo.setPropValue(entity, toPropValue(propInfo, propValue, columnDefinitions, i));
-                        } else {
-                            propInfo.setPropValue(entity, readRow((Row) propValue, parameterType));
-                        }
-                    } else if (dottedChains[i] != null) {
-                        propValue = row.getObject(i);
-                        final List<PropInfo> chain = dottedChains[i];
-                        final Object nestedValue = toNestedPropValue(chain, propValue, columnDefinitions, i);
-                        final PropInfo leaf = chain.isEmpty() ? null : chain.get(chain.size() - 1);
-
-                        if (leaf == null || isReadOnlyProperty(leaf) || !setDottedPathValue(entity, chain, nestedValue, builderIntermediates)) {
-                            entityInfo.setPropValue(entity, dottedNames[i], nestedValue, true);
-                        }
-                    }
-                }
-
-                return entityInfo.finishBeanResult(entity);
+                // A later page may have reordered, added or dropped columns. Resolve those rows by name.
+                return row.getColumnDefinitions() == columnDefinitions ? readEntity.apply(row) : toEntity(row, rowClass);
             };
         } else if (columnCount == 1) {
-            mapper = row -> {
+            return row -> {
                 // WHY: as for the other row kinds: a row with other definitions than the first row's is read by its own (readRow),
                 // not converted by the first row's column type (a bigint read as a time's nanoseconds) nor read from the first of
                 // several columns.
@@ -3943,14 +2877,12 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                 final Object value = row.getObject(0);
                 // Codec results may vary by row. In particular, NULL still needs the target's default after an
                 // assignable Optional-like value; caching the first value's assignability bypassed that conversion.
-                return rowClass.isInstance(value) ? (T) value : decodeValue(value, rowClass, columnDefinitions, 0);
+                return rowClass.isInstance(value) ? rowClass.cast(value) : decodeValue(value, rowClass, columnDefinitions, 0);
             };
         } else {
             throw new IllegalArgumentException("Column count must be 1 to map a row to the single-value type: " + ClassUtil.getCanonicalClassName(rowClass)
                     + ", but the row has " + columnCount + " columns");
         }
-
-        return mapper;
     }
 
     /**
@@ -4058,7 +2990,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
 
         // Mapped outside the positional-SP scope (see withoutPositionalSpParameters): a codec, converter or setter calling this
         // executor binds its own parameters as usual. Same rule as the 4.x executor.
-        return row == null ? (Nullable<V>) Nullable.empty() : Nullable.of(withoutPositionalSpParameters(() -> readFirstColumn(row, valueClass)));
+        return row == null ? Nullable.empty() : Nullable.of(withoutPositionalSpParameters(() -> readFirstColumn(row, valueClass)));
     }
 
     /**
@@ -4118,7 +3050,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         final Row row = resultSet.one();
 
         // Mapped outside the positional-SP scope (see queryForSingleValue).
-        return row == null ? (Optional<V>) Optional.empty() : Optional.of(withoutPositionalSpParameters(() -> readFirstColumn(row, valueClass)));
+        return row == null ? Optional.empty() : Optional.of(withoutPositionalSpParameters(() -> readFirstColumn(row, valueClass)));
     }
 
     /**
@@ -4193,7 +3125,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         final Row row = resultSet.one();
 
         // Mapped outside the positional-SP scope (see queryForSingleValue).
-        return row == null ? (Optional<T>) Optional.empty() : Optional.of(withoutPositionalSpParameters(() -> readRow(row, targetClass)));
+        return row == null ? Optional.empty() : Optional.of(withoutPositionalSpParameters(() -> readRow(row, targetClass)));
     }
 
     /**
@@ -4276,9 +3208,8 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
     /**
      * Creates a stream of results from a statement with custom row mapping.
      *
-     * <p>This method returns a Stream that lazily fetches and maps rows using
-     * the provided row mapper function. The statement can be pre-configured with
-     * specific settings like consistency level and fetch size.</p>
+     * <p>Executes the supplied statement immediately. The returned stream consumes and maps rows lazily.
+     * The mapper receives each row's own column definitions. Close the stream before closing the executor.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4530,13 +3461,9 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * {@code Cluster} that were supplied at construction time, so do not share those
      * resources with other components if you intend to call this method.</p>
      *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * CassandraExecutor executor = new CassandraExecutor(session);
-     * try {
-     *     // Perform database operations
-     * } finally {
-     *     executor.close();   // Closes the session, cluster, and prepared-statement pool
+     * try (CassandraExecutor executor = new CassandraExecutor(session)) {
+     *     executor.insert(user);
      * }
      * }</pre>
      *
@@ -4544,6 +3471,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      *         including the prepared-statement pool, are still closed, and the first failure is thrown with any later
      *         one added to it as a suppressed exception
      */
+    @Override
     public void close() throws RuntimeException {
         // WHY (2026-10-27): nested finally blocks let a cluster (or pool) close failure replace a session close failure, which was
         // lost. Every resource is still closed after an earlier failure; the first failure is thrown, the later ones suppressed.
@@ -4614,8 +3542,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
     @Override
     protected BatchStatement prepareBatchInsertStatement(final Collection<?> entities, final BatchStatement.Type type)
             throws IllegalArgumentException, RuntimeException, IllegalStateException {
-        N.checkArgument(N.notEmpty(entities), "'entities' can't be null or empty.");
-        N.checkElementNotNull(entities);
+        checkBatchRows(entities, "entities");
 
         final List<SP> statements = new ArrayList<>(entities.size());
 
@@ -4652,8 +3579,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
     protected BatchStatement prepareBatchInsertStatement(final Class<?> targetClass, final Collection<? extends Map<String, Object>> propsList,
             final BatchStatement.Type type) throws IllegalArgumentException, RuntimeException, IllegalStateException {
         N.checkArgNotNull(targetClass, cs.targetClass);
-        N.checkArgument(N.notEmpty(propsList), "'propsList' can't be null or empty.");
-        N.checkElementNotNull(propsList);
+        checkBatchRows(propsList, "propsList");
 
         final List<SP> statements = new ArrayList<>(propsList.size());
 
@@ -4690,8 +3616,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
     @Override
     protected BatchStatement prepareBatchUpdateStatement(final Collection<?> entities, final Collection<String> propNamesToUpdate,
             final BatchStatement.Type type) throws IllegalArgumentException, RuntimeException, IllegalStateException {
-        N.checkArgument(N.notEmpty(entities), "'entities' can't be null or empty.");
-        N.checkElementNotNull(entities);
+        checkBatchRows(entities, "entities");
         N.checkArgument(N.notEmpty(propNamesToUpdate), "'propNamesToUpdate' can't be null or empty");
 
         final List<SP> statements = new ArrayList<>(entities.size());
@@ -4734,8 +3659,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
     protected BatchStatement prepareBatchUpdateStatement(final Class<?> targetClass, final Collection<? extends Map<String, Object>> propsList,
             final BatchStatement.Type type) throws IllegalArgumentException, RuntimeException, IllegalStateException {
         N.checkArgNotNull(targetClass, cs.targetClass);
-        N.checkArgument(N.notEmpty(propsList), "'propsList' can't be null or empty.");
-        N.checkElementNotNull(propsList);
+        checkBatchRows(propsList, "propsList");
 
         final List<SP> statements = new ArrayList<>(propsList.size());
 
@@ -4751,7 +3675,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
     // with one list or map column to write, e.g. a String[] for a list<text> column) had that value unpacked as the parameter
     // container instead of bound to its column ("Too many parameters"); and every statement was parsed and its prepared statement
     // looked up again. SP parameters already correspond 1-to-1 to the generated markers: they are bound positionally
-    // (bindPositionalSpStatement), and the parsed CQL, PreparedStatement and variable definitions are reused across consecutive
+    // (bindValues), and the parsed CQL, PreparedStatement and variable definitions are reused across consecutive
     // statements of the same template. Same rule as the 4.x executor.
     private BatchStatement buildPositionalSpBatch(final List<SP> statements, final BatchStatement.Type type) {
         final BatchStatement stmt = prepareBatchStatement(type);
@@ -4759,7 +3683,10 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         PreparedStatement lastPreStmt = null;
         ColumnDefinitions lastColDefs = null;
 
-        for (final SP cp : statements) {
+        // The private ArrayList holds generated statements so that a bad row fails before any driver calls.
+        // Release each one as it is consumed, while the driver's bound batch is still growing.
+        for (int i = 0, size = statements.size(); i < size; i++) {
+            final SP cp = statements.set(i, null);
             final String query = cp.query();
 
             // Reuse the parsed CQL, PreparedStatement, and ColumnDefinitions across consecutive identical generated templates.
@@ -4770,47 +3697,57 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                 lastQuery = query;
             }
 
-            stmt.add(bindPositionalSpStatement(lastPreStmt, lastColDefs, query, cp.parameters().toArray()));
+            stmt.add(bindValues(lastPreStmt, lastColDefs, query, null, cp.parameters().toArray(), true));
         }
 
         return stmt;
     }
 
-    // Binds the positional values of one generated SP (values: a fresh array from cp.parameters().toArray(), converted in place),
-    // with bindStatement's count checks and per-value conversion (toParameterValue) but none of its single-argument Map,
-    // Collection, array or bean unpacking, which does not apply to SP parameters (see buildPositionalSpBatch).
-    private BoundStatement bindPositionalSpStatement(final PreparedStatement preStmt, final ColumnDefinitions columnDefinitions, final String query,
-            final Object[] values) {
+    // Generated SP values are already positional. All paths use the same conversion and count checks
+    // after resolving any map, bean or collection supplied as a parameter bundle.
+    private BoundStatement bindValues(final PreparedStatement preStmt, final ColumnDefinitions columnDefinitions, final String query,
+            final Map<Integer, String> namedParameters, final Object[] supplied, final boolean owned) {
         final int parameterCount = columnDefinitions.size();
 
         if (parameterCount == 0) {
-            if (values.length == 0) {
+            if (supplied.length == 0) {
                 return bind(preStmt);
             }
 
-            throw new IllegalArgumentException("Too many parameters for parameterless query: expected 0 but got " + values.length + " for query: " + query);
+            throw new IllegalArgumentException("Too many parameters for parameterless query: expected 0 but got " + supplied.length + " for query: " + query);
         }
 
-        if (values.length != parameterCount) {
-            throw new IllegalArgumentException((values.length < parameterCount ? "Not enough" : "Too many") + " parameters for parameterized query: expected "
-                    + parameterCount + " but got " + values.length + " for query: " + query);
+        if (supplied.length != parameterCount) {
+            throw new IllegalArgumentException((supplied.length < parameterCount ? "Not enough" : "Too many") + " parameters for parameterized query: expected "
+                    + parameterCount + " but got " + supplied.length + " for query: " + query);
         }
+
+        Object[] values = supplied;
 
         for (int i = 0; i < parameterCount; i++) {
-            final DataType colType = columnDefinitions.getType(i);
-            final Class<?> javaClazz = namedDataType.get(colType.getName().name());
+            final Object original = supplied[i];
 
-            if (values[i] == null) {
-                // Keep explicit nulls as null.
+            if (original == null) {
                 continue;
             }
 
-            values[i] = toStructBindValue(colType, values[i], columnDefinitions, null, i);
+            final DataType colType = columnDefinitions.getType(i);
+            final Class<?> javaClass = javaTypeOf(colType);
+            Object value = toStructBindValue(colType, original, columnDefinitions, namedParameters, i);
 
-            if (javaClazz == null || javaClazz.isAssignableFrom(values[i].getClass()) || acceptsBindValue(colType, values[i])) {
-                // Accepted directly without conversion.
-            } else {
-                values[i] = toParameterValue(values[i], javaClazz, colType, columnDefinitions, null, i);
+            if (value != null && javaClass != null && !javaClass.isInstance(value) && !(value instanceof ExplicitParameter)
+                    && !acceptsBindValue(colType, value)) {
+                value = toParameterValue(value, javaClass, colType, columnDefinitions, namedParameters, i);
+            }
+
+            if (value != original) {
+                if (!owned && values == supplied) {
+                    // The caller can supply a typed array (Integer[] for a bigint column). Clone would
+                    // preserve its component type, so the first Long conversion would fail on assignment.
+                    values = java.util.Arrays.copyOf(supplied, parameterCount, Object[].class);
+                }
+
+                values[i] = value;
             }
         }
 
@@ -4844,8 +3781,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
     protected BatchStatement prepareBatchUpdateStatement(final String query, final Collection<?> parametersList, final BatchStatement.Type type)
             throws IllegalArgumentException, RuntimeException, IllegalStateException {
         N.checkArgNotNull(query, cs.query);
-        N.checkArgument(N.notEmpty(parametersList), "'parametersList' can't be null or empty.");
-        N.checkElementNotNull(parametersList);
+        checkBatchRows(parametersList, "parametersList");
 
         // The query is the same for every element: it is parsed and its prepared statement looked up once (earlier versions did both again
         // per element through prepareStatement(query, params)); each element is still bound by bindStatement, with
@@ -4942,7 +3878,12 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * Map naming neither the marker nor a field is a named-parameter container missing its parameter). A single
      * {@link Collection} of one element for a single marker is unwrapped to that element only
      * when the column's codec does not accept the whole Collection (so a {@code List.of(List.of(1, 2))} for a {@code list<int>}
-     * column binds {@code [1, 2]}, and a {@code List.of(1, 2)} binds the list itself). Parameters generated by {@code SP}
+     * column binds {@code [1, 2]}, and a {@code List.of(1, 2)} binds the list itself). For a parameterized collection codec,
+     * the check includes the declared element or map entry types. For nested lists and sets, the first populated group
+     * distinguishes a column value from a positional wrapper, even when earlier groups are empty. If all groups are empty,
+     * a codec accepting the outer collection takes priority over one accepting only its element. An extra positional
+     * collection around values requiring conversion to UDTs, {@code time} or another collection kind is unpacked first.
+     * Parameters generated by {@code SP}
      * (a condition such as {@code Filters.eq("tags", ...)} in {@code delete}/{@code update}/{@code find}) are positional column
      * values and are never unpacked as a container. A single empty map, collection, or array supplies no values, so it is
      * accepted for a query without bind markers.</p>
@@ -4953,11 +3894,11 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * driver then fails with a {@link CodecNotFoundException}. An array, or a collection of another kind (a {@code Set} for a
      * {@code list} column), bound to a {@code list} or {@code set} column is given, like any other value, to the codec the
      * registry selects for the column type and the value (whichever other codecs are registered for the same CQL type), and is
-     * converted into the column's collection only when no registered codec accepts it. A value already of the column's
-     * Java class ({@code List}, {@code Set} or {@code Map} for a collection column) is bound unchanged, its elements included, so
-     * one whose elements do not fit the column ({@code List.of(1L, 2L)} for a {@code list<int>} column) fails in the driver with
-     * a {@code CodecNotFoundException}, except a UDT's field map: a {@code Map} for a UDT column, and each {@code Map} among the
-     * elements, keys and values for the UDTs of a {@code list}, {@code set} or {@code map} column, that no codec accepts and
+     * converted into the column's collection only when no registered codec accepts it. This also applies to nested
+     * lists and sets, including collections used as map keys. Apart from these conversions and those for UDTs and
+     * {@code time}, collection elements are bound as supplied. For example, {@code List.of(1L, 2L)} for a {@code list<int>}
+     * column fails in the driver with a {@code CodecNotFoundException}. A {@code Map} for a UDT column and each {@code Map} among the
+     * elements, keys and values for the UDTs of a {@code list}, {@code set} or {@code map} column that no codec accepts and
      * that has an entry named after at least one of the UDT's fields is written as that UDT, each field from the entry named
      * exactly after it (case-sensitively) and {@code null} without one, its other entries being ignored (the form a UDT column
      * read into a {@code Map<String, Object>} property has, so such an entity is written back; a {@code Map} for a nested UDT
@@ -4972,7 +3913,14 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * ({@code inn.street}). The field maps (or times of day) for a {@code list} column (or field) are written as a list of as many
      * values, also when given in a {@code Set}; for a {@code set} the values they write are a set (equal ones are one element), and
      * two {@code map} keys written as the same value are rejected with an {@code IllegalArgumentException} naming the parameter, as
-     * one entry would be lost. A conversion that would change a number is
+     * one entry would be lost. The same rules apply when a registered member codec transforms the value.
+     * A compatible registered codec for the entire collection handles its own validation. Otherwise the
+     * driver's built-in scalar codecs retain priority for each member. For example, a {@code Number} codec for
+     * {@code bigint} may handle an {@code Integer} in a list without changing its native {@code Long} siblings.
+     * An unsupported member rejected by a codec's {@code accepts(Object)} check fails the write.
+     * A native tuple must match the declared component types. A shorter prefix is allowed and its missing components are written
+     * as nulls, including when comparing keys or set members. A codec registered for a tuple value can supply
+     * its own representation. A conversion that would change a number is
      * rejected (see
      * <i>Number Conversion</i> in the class documentation): a number with a fractional part (such as a {@code Double},
      * {@code Float}, {@code BigDecimal} or {@code Fraction}) for an integer column, a finite number beyond the range of a
@@ -4981,9 +3929,8 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * {@code StringBuffer} bound to a {@code blob} column is decoded as base64, and any other value of a JDK or abacus class for it except a
      * {@code byte[]} is bound unchanged (a value of an application class is converted, so a converter registered for its class with
      * {@code N.registerConverter} applies, unless the conversion yields a buffer with bytes before its position and none after it,
-     * which has no content to bind); an empty
-     * {@code Optional}-like value for it is bound as {@code null}. A present {@code Optional}-like value for any column is bound as its
-     * content would be, so a codec registered for the content's class applies and a wrapped number is checked like a bare one. An
+     * which has no content to bind). Empty wrappers bind {@code NULL}. At each nesting level a registered codec takes
+     * precedence. Cyclic wrappers without a matching codec are rejected. An
      * {@link InetAddress} bound to a {@code text} column is
      * its host address (for example {@code "127.0.0.1"}). A date/time value bound to a {@code time} column
      * (a {@link LocalTime}, {@code OffsetTime}, {@code LocalDateTime}, {@code OffsetDateTime}, {@code ZonedDateTime},
@@ -5013,6 +3960,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      *         keys of a {@code map} are written as the same value
      * @throws ArithmeticException if a value is out of the range of its integer column, or is {@code NaN} or infinite for an integer
      *         or {@code decimal} column
+     * @throws NullPointerException if a collection member codec returns null bytes
      * @throws RuntimeException if the driver fails to prepare the resolved CQL or the session is closed, a bean
      *         property getter fails, or the driver rejects a bound value
      */
@@ -5034,8 +3982,6 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             final ColumnDefinitions columnDefinitions, final Object... parameters) throws IllegalArgumentException, RuntimeException {
         final int parameterCount = columnDefinitions.size();
         final boolean positionalSp = isPositionalSpParameters();
-        DataType colType = null;
-        Class<?> javaClazz = null;
 
         if (parameterCount == 0) {
             // A single empty Map/Collection/array supplies zero parameters (e.g. execute(query, emptyMap)): it must not be
@@ -5052,59 +3998,35 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
 
         final Map<Integer, String> namedParameters = parseCql.namedParameters();
 
-        if (positionalSp) {
-            // SP.parameters() already holds positional column values: never treat a single Collection, Map, array, or bean
-            // parameter as a multi-parameter container.
-            if (parameterCount == 1 && parameters.length == 1) {
-                colType = columnDefinitions.getType(0);
-                javaClazz = namedDataType.get(colType.getName().name());
+        if (positionalSp || parameters.length != 1) {
+            return bindValues(preStmt, columnDefinitions, query, namedParameters, parameters, false);
+        }
 
-                if (parameters[0] != null) {
-                    // A UDT's field map (also among the elements of a collection for a column holding UDTs): see toStructBindValue.
-                    final Object structValue = toStructBindValue(colType, parameters[0], columnDefinitions, namedParameters, 0);
+        final Object single = parameters[0];
 
-                    if (structValue != parameters[0]) {
-                        // WHY: not bound at once: the converted value still takes the conversion every positional SP value
-                        // takes (a Set of field maps for a list column becomes the list, as among two or more SP parameters).
-                        // Same rule as the 4.x executor.
-                        return bindPositionalSpStatement(preStmt, columnDefinitions, query, new Object[] { structValue });
-                    }
-                }
-
-                if (parameters[0] == null || javaClazz == null || javaClazz.isAssignableFrom(parameters[0].getClass())
-                        || acceptsBindValue(colType, parameters[0])) {
-                    return bind(preStmt, parameters);
-                }
-            }
-        } else if (parameterCount == 1 && parameters.length == 1) {
-            if (parameters[0] == null) {
+        if (parameterCount == 1) {
+            if (single == null) {
                 return bind(preStmt, parameters);
             }
 
             // A Map keyed by the name of the query's single marker (":name"/"#{name}", or a positional "?" marker's column name
             // when the column codec does not accept the outer Map directly as the column value) is the named-parameter container,
             // not the column value itself.
-            if (parameters[0] instanceof final Map<?, ?> m) {
+            if (single instanceof final Map<?, ?> m) {
                 if (N.notEmpty(namedParameters)) {
                     if (!containsKeySafely(m, namedParameters.get(0))) {
-                        colType = columnDefinitions.getType(0);
-                        javaClazz = namedDataType.get(colType.getName().name());
+                        final DataType colType = columnDefinitions.getType(0);
+                        final Class<?> javaClass = javaTypeOf(colType);
 
-                        // A Map without the marker's name is no named-parameter container: bound whole if the column's codec or
-                        // a codec registered for it accepts it (WHY: as for a positional marker below). Same rule as the 4.x
-                        // executor.
-                        if (javaClazz == null || javaClazz.isAssignableFrom(m.getClass()) || acceptsBindValue(colType, m)) {
-                            // The column value; Map keys and values for the UDTs of a map column are written as those UDTs.
-                            return bind(preStmt, toStructBindValue(colType, m, columnDefinitions, namedParameters, 0));
-                        } else if (isUdtFieldMap(colType, m)) {
-                            // A UDT's field map for the marker's UDT column (see the positional marker below).
+                        // A map without the marker name may be the column value, including a UDT field map.
+                        if (javaClass == null || javaClass.isInstance(m) || acceptsBindValue(colType, m) || isUdtFieldMap(colType, m)) {
                             return bind(preStmt, toStructBindValue(colType, m, columnDefinitions, namedParameters, 0));
                         }
                     }
                 } else {
-                    colType = columnDefinitions.getType(0);
-                    javaClazz = namedDataType.get(colType.getName().name());
-                    final TypeCodec<Object> defaultCodec = codecRegistry == null ? null : codecRegistry.codecFor(colType);
+                    final DataType colType = columnDefinitions.getType(0);
+                    final Class<?> javaClass = javaTypeOf(colType);
+                    final TypeCodec<Object> defaultCodec = defaultBindingCodec(colType);
 
                     // WHY: only the column's default codec was asked, so with a codec registered for the whole Map of a map
                     // column (a map<text, timestamp> column "ts" and a registered TypeCodec<Instant>) Map.of("ts", instant) was read
@@ -5114,222 +4036,95 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                     // column of another type a Map keyed by its name stays the named-parameter container even when a codec
                     // registered for that type accepts any Map: named maps keep their container behavior. Same rule as the 4.x
                     // executor.
-                    if ((defaultCodec != null && codecAccepts(defaultCodec, m)) || (javaClazz == Map.class && acceptsScalarCodec(colType, m))) {
+                    if ((defaultCodec != null && codecAccepts(defaultCodec, m) && compatibleParameter(defaultCodec, colType, m))
+                            || javaClass == Map.class && acceptsScalarCodec(colType, m)) {
                         return bind(preStmt, toStructBindValue(colType, m, columnDefinitions, namedParameters, 0));
                     }
 
                     final String col0Name = columnDefinitions.getName(0);
                     final boolean isMapParamContainer = col0Name != null && containsKeySafely(m, col0Name)
-                            && (defaultCodec != null || javaClazz != Map.class || m.get(col0Name) instanceof Map);
+                            && (defaultCodec != null || javaClass != Map.class || m.get(col0Name) instanceof Map);
 
-                    // A Map that is no named-parameter container is the column value if its class or a registered codec says
-                    // so (WHY: a Map without the column's name for a text column with a registered Map codec failed with
-                    // "Missing required parameter"). Same rule as the 4.x executor.
-                    if (!isMapParamContainer && (javaClazz == null || javaClazz.isAssignableFrom(m.getClass()) || acceptsBindValue(colType, m))) {
-                        // The column value; Map keys and values for the UDTs of a map column are written as those UDTs.
-                        return bind(preStmt, toStructBindValue(colType, m, columnDefinitions, namedParameters, 0));
-                    } else if (!isMapParamContainer && isUdtFieldMap(colType, m)) {
-                        // WHY: a UDT column read into a Map property is the UDT's field map, but the Map given back for the column's
-                        // single marker was taken for a named-parameter container and failed with "Missing required parameter". A
-                        // Map that is not keyed by the column's name and has an entry named after a field of the column's UDT is that
-                        // UDT's field map: it is written as the UDT, as among two or more parameters (see toStructBindValue). A Map
-                        // naming no field is no UDT value anywhere; here it stays a named-parameter container (and so fails as
-                        // before, with "Missing required parameter"). Same rule as the 4.x executor.
+                    // A map with no marker name can be the column value. Only recognize a UDT field map
+                    // when a key actually names a field, so typos still report the missing parameter.
+                    if (!isMapParamContainer && (javaClass == null || javaClass.isInstance(m) || acceptsBindValue(colType, m) || isUdtFieldMap(colType, m))) {
                         return bind(preStmt, toStructBindValue(colType, m, columnDefinitions, namedParameters, 0));
                     }
                 }
             } else {
-                colType = columnDefinitions.getType(0);
-                javaClazz = namedDataType.get(colType.getName().name());
+                final DataType colType = columnDefinitions.getType(0);
+                final Class<?> javaClass = javaTypeOf(colType);
 
                 // A list, set or map column's Java type (List, Set, Map) does not decide here: it says nothing about the elements,
                 // and a single Collection is either the column value or a one-value positional container, which the column's codec
                 // decides below (List.of(List.of(1, 2)) for a list<int> column is the container of [1, 2], List.of(1, 2) the value).
-                if (javaClazz != null && javaClazz != List.class && javaClazz != Set.class && javaClazz != Map.class
-                        && javaClazz.isAssignableFrom(parameters[0].getClass())) {
+                if (javaClass != null && javaClass != List.class && javaClass != Set.class && javaClass != Map.class && javaClass.isInstance(single)) {
                     return bind(preStmt, parameters);
-                } else if (parameters[0] instanceof final Collection<?> c) {
-                    final TypeCodec<Object> defaultCodec = codecRegistry == null ? null : codecRegistry.codecFor(colType);
+                } else if (single instanceof final Collection<?> c) {
+                    // Only a singleton can be both the column and a bundle of one parameter.
+                    if (c.size() != 1 && sequenceType(colType)) {
+                        return bind(preStmt, toStructBindValue(colType, c, columnDefinitions, namedParameters, 0));
+                    }
 
-                    if (defaultCodec != null && codecAccepts(defaultCodec, c)) {
+                    final TypeCodec<Object> defaultCodec = defaultBindingCodec(colType);
+
+                    if (defaultCodec != null && codecAccepts(defaultCodec, c) && compatibleParameter(defaultCodec, colType, c)) {
                         return bind(preStmt, toStructBindValue(colType, c, columnDefinitions, namedParameters, 0));
                     } else if (c.size() == 1) {
                         final Object tmp = c.iterator().next();
+                        // A late registration can make the nested collection a scalar in its own
+                        // right. The default codec above may have been cached before registration.
+                        if (tmp instanceof Collection && colType.isCollection() && mayHaveCodecs(codecRegistry) && acceptsScalarCodec(colType, c)) {
+                            return bind(preStmt, toStructBindValue(colType, c, columnDefinitions, namedParameters, 0));
+                        }
 
                         // Likewise the one element is the column value by its class only for a scalar column; for a list, set or
                         // map column the codec decides (a List<Long> element is no list<int> value), as for the whole Collection.
                         if (tmp == null
-                                || (javaClazz != null && javaClazz != List.class && javaClazz != Set.class && javaClazz != Map.class
-                                        && javaClazz.isAssignableFrom(tmp.getClass()))
-                                || (defaultCodec != null ? (codecAccepts(defaultCodec, tmp) || acceptsScalarCodec(colType, tmp))
-                                        : (javaClazz == null || javaClazz.isAssignableFrom(tmp.getClass())))) {
-                            return bind(preStmt, tmp);
+                                || (javaClass != null && javaClass != List.class && javaClass != Set.class && javaClass != Map.class
+                                        && javaClass.isInstance(tmp))
+                                || (defaultCodec != null
+                                        ? (codecAccepts(defaultCodec, tmp) && compatibleParameter(defaultCodec, colType, tmp)
+                                                || acceptsScalarCodec(colType, tmp))
+                                        : (javaClass == null || javaClass.isInstance(tmp)))
+                                || tmp instanceof Collection && sequenceType(colType) && collectionShape(colType, tmp).fits(false)) {
+                            return bind(preStmt, tmp == null ? null : toStructBindValue(colType, tmp, columnDefinitions, namedParameters, 0));
                         }
                     }
 
-                    if (javaClazz == null || javaClazz.isAssignableFrom(c.getClass())) {
-                        // The column value; its Map elements for a column holding UDTs are written as those UDTs.
+                    if (javaClass == null || javaClass == List.class || javaClass == Set.class || javaClass.isInstance(c)) {
+                        // A Set for a list (or the reverse) is one column value,
+                        // even if its size happens to equal the marker count.
                         return bind(preStmt, toStructBindValue(colType, c, columnDefinitions, namedParameters, 0));
                     }
-                } else if (javaClazz == null || acceptsParameter(colType, parameters[0])) {
+                } else if (javaClass == null || acceptsParameter(colType, single)) {
                     return bind(preStmt, parameters);
                 }
             }
         }
 
-        Object[] values = parameters;
-
-        if (!positionalSp && parameters.length == 1 && parameters[0] != null && (parameters[0] instanceof Map || isBeanParameter(parameters[0]))) {
-            values = new Object[parameterCount];
-            final Object parameter_0 = parameters[0];
-            final boolean isCassandraNamedParameters = N.isEmpty(namedParameters);
-            String parameterName = null;
-            if (parameter_0 instanceof Map) {
-                @SuppressWarnings("unchecked")
-                final Map<String, Object> m = (Map<String, Object>) parameter_0;
-
-                for (int i = 0; i < parameterCount; i++) {
-                    parameterName = isCassandraNamedParameters ? columnDefinitions.getName(i) : namedParameters.get(i);
-
-                    if (parameterName == null) {
-                        throw new IllegalArgumentException("Parameter name at index " + i + " is null");
-                    }
-
-                    // WHY: the safe lookups: a Map that cannot hold String keys (a TreeMap of Integer keys, given for the single
-                    // marker of a UDT column, whose field map it is not) failed with a bare ClassCastException from its own lookup;
-                    // it holds no parameter of that name. Same rule as the 4.x executor.
-                    values[i] = getSafely(m, parameterName);
-
-                    if ((values[i] == null) && !containsKeySafely(m, parameterName)) {
-                        throw new IllegalArgumentException("Missing required parameter: '" + parameterName + "'");
-                    }
-                }
-            } else {
-                //noinspection UnnecessaryLocalVariable
-                final Object entity = parameter_0;
-                final Class<?> clazz = entity.getClass();
-                Map<String, String> columnToPropNameMap = null;
-                BeanInfo beanInfo = null;
-                Method propGetMethod = null;
-                String propName = null;
-
-                for (int i = 0; i < parameterCount; i++) {
-                    parameterName = isCassandraNamedParameters ? columnDefinitions.getName(i) : namedParameters.get(i);
-
-                    if (parameterName == null) {
-                        throw new IllegalArgumentException("Parameter name at index " + i + " is null");
-                    }
-
-                    propGetMethod = Beans.getPropGetter(clazz, parameterName);
-                    propName = null;
-
-                    if (fieldOnlyPropInfoShadowedByGetterAlias(clazz, parameterName, propGetMethod) != null) {
-                        // WHY: the getter lookup also accepts a get/set/is/has-prefixed spelling, so the marker ":isActive" bound the
-                        // getter-backed property active (getActive()) instead of the field-only property isActive. Read the field-only
-                        // property the bean's BeanInfo resolves the name to (the branch below). Same rule as the 4.x executor.
-                        propGetMethod = null;
-                    } else if (propGetMethod == null) {
-                        if (columnToPropNameMap == null) {
-                            columnToPropNameMap = QueryUtil.columnToPropNameMap(clazz);
-                        }
-
-                        propName = columnToPropNameMap.get(parameterName);
-                        propGetMethod = propName == null ? null : Beans.getPropGetter(clazz, propName);
-
-                        if (fieldOnlyPropInfoShadowedByGetterAlias(clazz, propName, propGetMethod) != null) {
-                            // WHY: the same lookup on the @Column route took a field-only property over too: ":active_flag" (or a "?"
-                            // of the column active_flag) of @Column("active_flag") public String isActive bound getActive(). Resolve
-                            // the name in the branch below, in toEntity's order (a property named after it first, then the field-only
-                            // property its @Column name maps to). Same rule as the 4.x executor.
-                            propGetMethod = null;
-                        }
-                    }
-
-                    if (propGetMethod != null) {
-                        values[i] = ClassUtil.invokeMethod(entity, propGetMethod);
-                    } else {
-                        // WHY: a property backed only by a public field has no getter, so a bean of such properties (which abacus,
-                        // insert/update and toEntity read through its BeanInfo) failed with "Missing required parameter". Resolve
-                        // the name as toEntity resolves a column: the bean's own property names, then the @Column names. Same rule
-                        // as the 4.x executor.
-                        // WHY: only to a property WITHOUT a getter of its own (withoutOwnGetter): PropInfo.getPropValue reads the field,
-                        // so a getter-backed property
-                        // reached through a BeanInfo alias (an @JsonXmlField alias) bound the raw field and bypassed its getter; such a
-                        // name stays unresolved, as before the fallback existed.
-                        if (beanInfo == null) {
-                            beanInfo = ParserUtil.getBeanInfo(clazz);
-                        }
-
-                        PropInfo propInfo = withoutOwnGetter(clazz, beanInfo.getPropInfo(parameterName));
-
-                        if (propInfo == null && propName != null) {
-                            propInfo = withoutOwnGetter(clazz, beanInfo.getPropInfo(propName));
-                        }
-
-                        if (propInfo == null) {
-                            throw new IllegalArgumentException("Missing required parameter: '" + parameterName + "'");
-                        }
-
-                        values[i] = propInfo.getPropValue(entity);
-                    }
-                }
-            }
-        } else if (!positionalSp && (parameters.length == 1) && (parameters[0] != null)) {
-            if (parameters[0] instanceof Object[]) {
-                values = (Object[]) parameters[0];
-            } else if (parameters[0] instanceof final Collection<?> c) {
-                values = c.toArray(new Object[0]);
-            }
+        if (single instanceof Map || single != null && isStructBeanClass(single.getClass())) {
+            final Object[] values = namedParameterValues(single, parameterCount, N.notEmpty(namedParameters),
+                    N.isEmpty(namedParameters) ? columnDefinitions::getName : namedParameters::get);
+            return bindValues(preStmt, columnDefinitions, query, namedParameters, values, true);
+        } else if (single instanceof final Collection<?> collection) {
+            return bindValues(preStmt, columnDefinitions, query, namedParameters, collection.toArray(), true);
         }
 
-        if (values.length != parameterCount) {
-            throw new IllegalArgumentException((values.length < parameterCount ? "Not enough" : "Too many") + " parameters for parameterized query: expected "
-                    + parameterCount + " but got " + values.length + " for query: " + query);
-        }
-
-        // Defensive copy: 'values' may alias the caller's own array (the varargs array itself, or an
-        // Object[] passed as the single parameter); the conversion loop below must not mutate caller data.
-        // WHY: an Object[] copy, not clone(): the caller's array may be a typed one (an Integer[] or String[] passed as the
-        // varargs array or as the single parameter), and storing a converted value (a Long for a bigint column, a Date for a
-        // timestamp one, a List for a list column) into a clone of it failed with ArrayStoreException. Same rule as the 4.x executor.
-        if (values == parameters || (!positionalSp && parameters.length == 1 && parameters[0] == values)) {
-            values = java.util.Arrays.copyOf(values, values.length, Object[].class);
-        }
-
-        for (int i = 0; i < parameterCount; i++) {
-            colType = columnDefinitions.getType(i);
-            javaClazz = namedDataType.get(colType.getName().name());
-
-            if (values[i] == null) {
-                // Keep explicit nulls as null. The driver will bind or reject them according to the column type.
-                continue;
-            }
-
-            // A UDT's field map (also among the elements of a collection for a column holding UDTs) is written as that UDT.
-            values[i] = toStructBindValue(colType, values[i], columnDefinitions, namedParameters, i);
-
-            if (javaClazz == null || javaClazz.isAssignableFrom(values[i].getClass()) || acceptsBindValue(colType, values[i])) {
-                // continue;
-            } else {
-                // A value the conversion rejects is kept (the driver reports it); a lossy number conversion or invalid base64 text
-                // for a blob column throws IllegalArgumentException naming the parameter.
-                values[i] = toParameterValue(values[i], javaClazz, colType, columnDefinitions, namedParameters, i);
-            }
-        }
-
-        return bind(preStmt, values);
+        final Object[] values = single instanceof final Object[] array ? array : parameters;
+        return bindValues(preStmt, columnDefinitions, query, namedParameters, values, false);
     }
 
     /**
      * Converts a non-null bind value that neither the column's codec nor a registered codec accepts (see
-     * {@link #acceptsBindValue(DataType, Object)}), as {@link #prepareStatement(String, Object...)} binds it. A present value wrapper
-     * (see {@link #wrappedValue(Object)}; a nested one included) binds as its content would: content of the column's Java type, or
-     * content the column's codec or a registered codec accepts, is bound as is, content that is or holds a UDT's field map for a
-     * column holding a UDT is bound as that UDT (see {@link #toStructBindValue}) and then offered and converted like any other
-     * content, and other content is converted by these same rules;
-     * content that conversion keeps unchanged (it has no form for the column) leaves the wrapper itself unchanged, so the driver
-     * reports it. An empty wrapper is {@code null} for a {@code blob} (or custom-type) column and is converted as a whole for any
-     * other column ({@code N.convert} gives {@code null} for a scalar column). A date/time value for a {@code time} column is its time
+     * {@link #acceptsBindValue(DataType, Object)}), as {@link #prepareStatement(String, Object...)} binds it.
+     * {@link ValueWrappers} unwraps nested object wrappers until a codec accepts one or the content is reached.
+     * {@link CassandraValues#primitiveOptionalValue(Object)} extracts a primitive optional's boxed value.
+     * Empty wrappers bind {@code NULL} and cyclic wrapper chains are rejected.
+     * The content follows the usual binding rules, including {@link #toStructBindValue} for UDT field maps.
+     * If conversion leaves unsupported content unchanged, the original wrapper is passed to the driver to report the error.
+     *
+     * A date/time value for a {@code time} column is its time
      * of day in nanoseconds (see {@link #toTimeOfDay(Object)}), and so is the ISO text of a time of day (see
      * {@link #timeOfDayOfText(Object)}); any other value is converted by {@link #toBindValue}.
      *
@@ -5340,35 +4135,34 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      */
     private Object toParameterValue(final Object value, final Class<?> javaClazz, final DataType colType, final ColumnDefinitions variables,
             final Map<Integer, String> namedParameters, final int index) throws IllegalArgumentException, ArithmeticException, RuntimeException {
-        final Object content = wrappedValue(value);
+        // Look up codecs for intermediate wrappers before peeling them. Only the final scalar or primitive
+        // optional takes the normal conversion path, regardless of the number of surrounding object wrappers.
+        final Object content;
+        if (isObjectWrapper(value)) {
+            try {
+                content = ValueWrappers.unwrap(value, nested -> isObjectWrapper(nested) && acceptsBindValue(colType, nested));
+            } catch (final ValueWrappers.CyclicWrapperException cycle) {
+                throw new IllegalArgumentException(cycle.getMessage() + " for " + describeParameter(variables, namedParameters, index), cycle);
+            }
+
+            if (isObjectWrapper(content)) {
+                return content;
+            }
+        } else {
+            content = primitiveOptionalValue(value);
+        }
 
         if (content == null) {
-            // WHY: the blob rule binds a JDK or abacus value unchanged, which made an EMPTY Optional-like value
-            // (Optional.empty(), Nullable.of(null), Holder.of(null), OptionalInt.empty(), ...) fail with CodecNotFoundException,
-            // where N.convert had bound NULL, as it still does for an int or text column (an entity insert with an empty
-            // Optional<ByteBuffer> or Nullable<byte[]> property, which reads back as empty).
-            if (javaClazz == ByteBuffer.class) {
-                return null;
-            }
+            return null;
         } else if (content != NOT_A_WRAPPER) {
-            // WHY: codec acceptance was checked only on the wrapper, and its content was converted by abacus rules
-            // alone (N.convert for most columns, the blob rules for a blob column). So an Optional<Payload> was rejected for a blob or
-            // custom-type column (CodecNotFoundException) even though a registered TypeCodec<Payload> accepts the Payload bound bare,
-            // and for any other column it was silently stored in abacus's form (JSON or toString() text for a text column) instead
-            // of the codec's; a wrapped number also skipped the lossy-number check (Optional.of(1.5) was bound to an int column as
-            // 1), and a wrapped date/time value for a time column the time-of-day rule. Offer the content to the codecs first and
-            // convert it by the same rules as a bare value. Same rule as the 4.x executor.
-            // WHY: the content's UDT field maps are written as UDTs first, and the result is then offered and converted like any other
-            // content, so a Set of field maps in a wrapper for a list column still becomes the list (it was returned as the Set).
-            // Same rule as the 4.x executor.
+            // Convert field maps before checking the column's Java type, including maps nested inside a collection.
             final Object structContent = toStructBindValue(colType, content, variables, namedParameters, index);
 
-            if (javaClazz.isAssignableFrom(structContent.getClass()) || acceptsBindValue(colType, structContent)) {
+            if (javaClazz.isInstance(structContent) || structContent instanceof ExplicitParameter || acceptsBindValue(colType, structContent)) {
                 return structContent;
             }
 
             final Object bound = toParameterValue(structContent, javaClazz, colType, variables, namedParameters, index);
-
             return bound == content ? value : bound;
         }
 
@@ -5395,18 +4189,11 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
     }
 
     /**
-     * Returns the non-null bind value {@code value} of a column of CQL type {@code colType} in the form the driver encodes when it
-     * is, or holds, a UDT's field map (the form a UDT column read into a {@code Map} property has, see
-     * {@link #toStructValue(Type, Object)}): a {@code Map} for a UDT column that neither the column's codec nor a registered
-     * codec accepts (see {@link #acceptsBindValue(DataType, Object)}), and a {@code Collection} or {@code Map} for a
-     * {@code list}, {@code set} or {@code map} column holding a UDT that no codec accepts as it is, or that has both a
-     * {@code Map} and another value where the column has a UDT, is converted by
-     * {@link #toDriverStructValue(Object, DataType, CodecRegistry, boolean, boolean)} with its column rule: a {@code Map} is written as
-     * the UDT only if it is the UDT's field map, that is, has an entry named exactly (case-sensitively) after at least one of
-     * the UDT's fields; its other entries are ignored, and a field without an entry is {@code null} (the date/time values for
-     * the {@code time} elements, keys and values of such a collection are written as their time of day). Any other value is
-     * returned unchanged, including a {@code Map} that names no field of the UDT (an empty one too) and a {@code List} for a UDT
-     * column, which the driver then rejects. A {@code Map} for a nested UDT field (at any depth) must name a field of its UDT too.
+     * Converts field maps to UDT values and date/time elements to nanoseconds for {@code time}
+     * positions in collections and maps, including nested ones. Registered codecs take precedence
+     * for the supplied container or its members. A field map must name at least one field of the UDT. Missing fields
+     * become null and unknown entries are ignored. The driver rejects a top-level map that names no
+     * field, while nested maps are checked here.
      *
      * @throws CodecNotFoundException if the value of a UDT field has no codec, or a {@code Map} for a nested UDT field names no
      *         field of it; the message names the parameter and the field (by its path, {@code inn.street})
@@ -5417,13 +4204,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      */
     private Object toStructBindValue(final DataType colType, final Object value, final ColumnDefinitions variables, final Map<Integer, String> namedParameters,
             final int index) throws RuntimeException {
-        // WHY: a UDT column read into a Map<String, Object> property is the UDT's field map (and a list<frozen<udt>> column
-        // read into a List<Map<String, Object>> a list of them), and a UDT FIELD given such a Map is written field by field, but a
-        // column was not: no codec accepts the Map, it has no conversion to a UDTValue, and it was bound unchanged, so the driver
-        // failed with CodecNotFoundException (a List of Maps is of a list column's own Java class and was not even offered a
-        // conversion). An entity read that way could not be written back. A codec registered for the column type and the value
-        // still comes first (acceptsBindValue here, and per Map element in toDriverStructValue). Same rule as the 4.x executor.
-        if (!(value instanceof Map || value instanceof Collection) || !holdsCqlType(colType, false)) {
+        if (colType == null || !(value instanceof Map || value instanceof Collection)) {
             return value;
         }
 
@@ -5431,18 +4212,24 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             if (!(value instanceof Map) || acceptsBindValue(colType, value)) {
                 return value;
             }
+        } else if (!colType.isCollection()) {
+            return value;
         } else {
-            // WHY: the registry infers a collection's codec from its FIRST element, so a list of a driver UDTValue followed by a
-            // field map was accepted and then failed when encoded: a value holding both is converted without asking.
-            final int kinds = udtValueKinds(value, colType);
-
-            if (kinds != (UDT_AS_MAP | UDT_AS_OTHER) && acceptsBindValue(colType, value)) {
+            final boolean otherKind = value instanceof Collection && (colType.getName() == DataType.Name.LIST && !(value instanceof List)
+                    || colType.getName() == DataType.Name.SET && !(value instanceof Set));
+            if ((!otherKind && !hasStructuredMember(colType) && !hasRegisteredCodec(RegisteredCodecs.of(codecRegistry), colType, true))
+                    || containerCodec(codecRegistry, colType, value, false) != null) {
                 return value;
             }
         }
 
         try {
-            return toDriverStructValue(value, colType, codecRegistry, true, true);
+            final Object converted = toDriverStructValue(value, colType, codecRegistry, true, true);
+            if (colType.isCollection() && mayHaveCodecs(codecRegistry)
+                    && containerCodec(codecRegistry, colType, converted, true) instanceof final ElementWiseCodec codec) {
+                return new ExplicitParameter(converted, codec, describeParameter(variables, namedParameters, index));
+            }
+            return converted;
         } catch (final UdtFieldCodecNotFoundException e) {
             // WHY: the driver's exception for a value of the wrong type for its field ("[int <-> java.lang.Long]") named neither the
             // parameter nor the field. Same exception type, CQL type and Java type, with the original as the cause.
@@ -5456,44 +4243,357 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         }
     }
 
-    private static final int UDT_AS_MAP = 1;
-    private static final int UDT_AS_OTHER = 2;
+    // A nested collection can need a kind change even when every scalar
+    // is native. Flat scalar groups need no scan with the stock registry.
+    private static boolean hasStructuredMember(final DataType type) {
+        return needsConversion(typeArgument(type, 0)) || type.getName() == DataType.Name.MAP && needsConversion(typeArgument(type, 1));
+    }
 
-    // What value, a bind value of the list, set or map type cqlType, holds where the type has a UDT (at any collection depth):
-    // UDT_AS_MAP for a Map, UDT_AS_OTHER for any other non-null value (a driver UDTValue, a bean of a registered codec), or both.
-    private static int udtValueKinds(final Object value, final DataType cqlType) {
-        if (value == null || cqlType == null) {
-            return 0;
-        } else if (cqlType instanceof UserType) {
-            return value instanceof Map ? UDT_AS_MAP : UDT_AS_OTHER;
-        } else if (!cqlType.isCollection() || !holdsCqlType(cqlType, false)) {
-            return 0;
+    private static boolean needsConversion(final DataType member) {
+        return member != null && (member.isCollection() || member instanceof UserType || member instanceof TupleType || member.getName() == DataType.Name.TIME);
+    }
+
+    private static boolean mayHaveCodecs(final CodecRegistry registry) {
+        final List<?> registered = RegisteredCodecs.of(registry);
+        return registry != null && (registered == null || !registered.isEmpty());
+    }
+
+    private static boolean inferredContainer(final TypeCodec<?> codec, final List<?> registered) {
+        // The native collection codecs always derive from one of these bases.
+        // A user-supplied List or Map codec owns its data, even when its public
+        // Java type is an interface and registry introspection is unavailable.
+        return (codec instanceof TypeCodec.AbstractCollectionCodec<?, ?> || codec instanceof TypeCodec.AbstractMapCodec<?, ?>)
+                && (registered == null || !registered.contains(codec));
+    }
+
+    // Built-ins always win for native scalars (a Long for time, for example).
+    // Only a registration for a compound type can replace its default codec.
+    private static boolean hasRegisteredCodec(final List<?> registered, final DataType type, final boolean includeScalars) {
+        if (registered == null) {
+            return true;
         }
-
-        int kinds = 0;
-
-        if (value instanceof final Collection<?> collection) {
-            final DataType elementType = typeArgument(cqlType, 0);
-
-            for (final Object element : collection) {
-                if ((kinds |= udtValueKinds(element, elementType)) == (UDT_AS_MAP | UDT_AS_OTHER)) {
-                    break;
+        if (registered.isEmpty()
+                || !includeScalars && !type.isCollection() && !(type instanceof UserType || type instanceof TupleType || type instanceof DataType.CustomType)) {
+            return false;
+        }
+        for (int i = 0, size = registered.size(); i < size; i++) {
+            if (!(registered.get(i) instanceof final TypeCodec<?> codec) || codec.accepts(type)) {
+                return true;
+            }
+        }
+        if (type.isCollection()) {
+            for (final DataType member : type.getTypeArguments()) {
+                if (hasRegisteredCodec(registered, member, includeScalars)) {
+                    return true;
                 }
             }
-        } else if (value instanceof final Map<?, ?> map && cqlType.getName() == DataType.Name.MAP) {
-            final DataType keyType = typeArgument(cqlType, 0);
-            final DataType entryValueType = typeArgument(cqlType, 1);
+        }
+        return false;
+    }
 
-            for (final Map.Entry<?, ?> entry : map.entrySet()) {
-                kinds |= udtValueKinds(entry.getKey(), keyType) | udtValueKinds(entry.getValue(), entryValueType);
+    // Driver 3 derives a collection's Java type from a single entry. A leading empty
+    // collection can even select a registered UDT codec for a value never seen in the
+    // input. Validate the sampled Java type independently at each position.
+    private static TypeCodec<Object> containerCodec(final CodecRegistry registry, final DataType type, final Object value, final boolean converted) {
+        if (registry == null) {
+            return null;
+        }
+        final List<?> registered = RegisteredCodecs.of(registry);
+        final boolean noRegistrations = registered != null && registered.isEmpty();
+        if (noRegistrations && !hasStructuredMember(type)) {
+            return udtFieldCodecOrNull(registry, type, value);
+        }
 
-                if (kinds == (UDT_AS_MAP | UDT_AS_OTHER)) {
-                    break;
+        // Reuse the driver's cached native codec when only scalar conversions
+        // (or unrelated registrations) exist. A by-type lookup can predate a
+        // registration for a UDT or group, so use bind's by-value lookup there.
+        TypeCodec<Object> codec = hasRegisteredCodec(registered, type, false) ? null : registry.codecFor(type);
+        if (codec == null || !codecAccepts(codec, value)) {
+            if (noRegistrations) {
+                return null;
+            }
+            if (codec != null && codec.getJavaType().getRawType().isInstance(value)) {
+                // The cached native codec rejected a member. With only scalar
+                // registrations, any replacement needs its serialized bytes checked.
+                return converted ? new ElementWiseCodec(registry, type) : null;
+            }
+            codec = udtFieldCodecOrNull(registry, type, value);
+            if (codec == null) {
+                // A member codec can accept two compatible UDTs. Driver 3 infers
+                // the group using only the codec's primary UDT, then rejects it
+                // for the second UDT. Resolve the converted members individually.
+                return converted && matchesContainerKind(type, value) ? new ElementWiseCodec(registry, type) : null;
+            }
+            if (!inferredContainer(codec, registered)) {
+                // TypeCodec.accepts(Object) may test only the raw class. A codec
+                // for List<Address> could claim a native List<UDTValue>.
+                if (!membersMatch(codec.getJavaType().getType(), value)) {
+                    return converted ? new ElementWiseCodec(registry, type) : null;
                 }
+                return codec;
+            }
+        } else if (converted && noRegistrations) {
+            return codec;
+        }
+
+        // Without access to registrations we cannot distinguish a custom scalar
+        // such as Optional<Long> from a group by its Java type arguments alone.
+        if (registered != null && memberCheck(registered, type, codec.getJavaType().getType(), false).test(value)) {
+            return codec;
+        }
+
+        // First translate field maps and dates without a codec to their driver
+        // values. If one codec still cannot represent every element, retain each
+        // member's own registered encoding, including the negotiated protocol.
+        return converted ? new ElementWiseCodec(registry, type) : null;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static TypeCodec<Object> registeredCodec(final List<?> registered, final DataType type, final Object value) {
+        // Driver 3 appends to a copy-on-write list. A captured size avoids both
+        // following a concurrent registration and allocating an iterator per leaf.
+        for (int i = 0, size = registered == null ? 0 : registered.size(); i < size; i++) {
+            if (registered.get(i) instanceof final TypeCodec<?> codec && codec.accepts(type) && codecAccepts(codec, value)
+                    && (!type.isCollection() || membersMatch(codec.getJavaType().getType(), value))) {
+                return (TypeCodec<Object>) codec;
+            }
+        }
+        return null;
+    }
+
+    // A predicate describes a position in the CQL type, not an element in the
+    // input. Resolve generic arguments and registered codecs once per position.
+    private static Predicate<Object> memberCheck(final List<?> registered, final DataType type, final java.lang.reflect.Type sampled, final boolean indexed) {
+        if (type.getName() == DataType.Name.TIME && sampled == Long.class) {
+            return value -> value instanceof Long;
+        }
+        boolean custom = false;
+        for (int i = 0, size = registered.size(); i < size; i++) {
+            if (registered.get(i) instanceof final TypeCodec<?> codec && codec.accepts(type)) {
+                if (sampled.equals(codec.getJavaType().getType())) {
+                    // A member codec can return null bytes even for a non-null Java value. Use
+                    // the write path that checks the encoded bytes before packing each slot.
+                    return value -> false;
+                }
+                custom = true;
             }
         }
 
-        return kinds;
+        if (type instanceof UserType && sampled == UDTValue.class) {
+            // A codec with a broader Java type (even Object) can accept only
+            // some UDTValue instances. Sampling a native first value misses it.
+            final boolean checkRegistration = custom;
+            return value -> {
+                if (value instanceof final UDTValue udt) {
+                    checkUdtType(type, udt);
+                    return !checkRegistration || registeredCodec(registered, type, udt) == null;
+                }
+                return false;
+            };
+        }
+
+        if (type instanceof final TupleType expected && sampled == TupleValue.class) {
+            final boolean checkRegistration = custom;
+            // A shorter tuple is legal. Its missing components encode as null,
+            // which can merge distinct Java keys or set members on the wire.
+            return value -> value instanceof final TupleValue tuple && (!checkRegistration || registeredCodec(registered, type, value) == null)
+                    && (!checkTupleType(expected, tuple) || !indexed);
+        }
+        if (!type.isCollection() && sampled instanceof final Class<?> scalar) {
+            if (custom && type instanceof DataType.CustomType) {
+                return value -> scalar.isInstance(value) && registeredCodec(registered, type, value) == null;
+            }
+            return scalar::isInstance;
+        }
+        if (!type.isCollection() || !(sampled instanceof final ParameterizedType parameterized)) {
+            return value -> false;
+        }
+        final Class<?> raw = (Class<?>) parameterized.getRawType();
+        final boolean checkWhole = custom;
+        final java.lang.reflect.Type[] arguments = parameterized.getActualTypeArguments();
+        if (type.getName() == DataType.Name.MAP) {
+            final Predicate<Object> keys = memberCheck(registered, typeArgument(type, 0), arguments[0], true);
+            final Predicate<Object> items = memberCheck(registered, typeArgument(type, 1), arguments[1], indexed);
+            return value -> {
+                if (!(value instanceof final Map<?, ?> entries) || checkWhole && registeredCodec(registered, type, value) != null) {
+                    return false;
+                }
+                for (final Map.Entry<?, ?> entry : entries.entrySet()) {
+                    if (entry.getKey() != null && !keys.test(entry.getKey()) || entry.getValue() != null && !items.test(entry.getValue())) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+        }
+
+        final Predicate<Object> elements = memberCheck(registered, typeArgument(type, 0), arguments[0], indexed || type.getName() == DataType.Name.SET);
+        return value -> {
+            if (!raw.isInstance(value) || checkWhole && registeredCodec(registered, type, value) != null) {
+                return false;
+            }
+            // Many tiny nested lists can otherwise allocate one iterator per
+            // member. Keep the snapshot iterator for copy-on-write lists.
+            if (value instanceof final List<?> list && list instanceof RandomAccess && !(list instanceof CopyOnWriteArrayList<?>)) {
+                for (int i = 0, count = list.size(); i < count; i++) {
+                    final Object element = list.get(i);
+                    if (element != null && !elements.test(element)) {
+                        return false;
+                    }
+                }
+            } else {
+                for (final Object element : (Collection<?>) value) {
+                    if (element != null && !elements.test(element)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+    }
+
+    private static void checkUdtType(final DataType type, final UDTValue value) {
+        // All schemas share UDTValue.class. A codec for a different UDT with the
+        // same field names can otherwise silently rebind the wrong record.
+        if (type != value.getType() && !type.equals(value.getType())) {
+            throw new InvalidTypeException("Expected a value of " + type + " but got " + value.getType());
+        }
+    }
+
+    // TupleCodec copies component bytes by index. It checks the schema of
+    // the element used for inference only, so a later float could become an int.
+    // Return true when the driver will append implicit nulls.
+    private static boolean checkTupleType(final TupleType expected, final TupleValue tuple) {
+        final TupleType actual = tuple.getType();
+        if (expected == actual) {
+            return false;
+        }
+        if (!expected.contains(actual)) {
+            throw new InvalidTypeException("Expected a value of " + expected + " but got " + actual);
+        }
+        return actual.getComponentTypes().size() < expected.getComponentTypes().size();
+    }
+
+    private record ExplicitParameter(Object value, TypeCodec<Object> codec, String description) {
+    }
+
+    private static boolean matchesContainerKind(final DataType type, final Object value) {
+        return value instanceof Collection && sequenceType(type) || value instanceof Map && type.getName() == DataType.Name.MAP;
+    }
+
+    /**
+     * A write-only codec supplied directly to a parameter or UDT field setter.
+     * Packing the affected levels lets us check custom encodings for nulls and
+     * duplicate keys without a second serialization or an intermediate decode.
+     */
+    private static final class ElementWiseCodec extends TypeCodec<Object> {
+        private final CodecRegistry registry;
+        private final List<?> registered;
+
+        ElementWiseCodec(final CodecRegistry registry, final DataType type) {
+            super(type, Object.class);
+            this.registry = registry;
+            registered = RegisteredCodecs.of(registry);
+        }
+
+        @Override
+        public ByteBuffer serialize(final Object value, final ProtocolVersion version) {
+            final DataType type = getCqlType();
+            // A registry can hold List<A> and List<B> codecs. Its by-value
+            // lookup stops at the first raw List match. Use a later compatible
+            // registration before falling back to individual member codecs.
+            final TypeCodec<Object> whole = registeredCodec(registered, type, value);
+            if (whole != null) {
+                return whole.serialize(value, version);
+            }
+            if (!matchesContainerKind(type, value)) {
+                // A list cannot supply the key/value pairs of a map. Packing
+                // its elements anyway would produce a malformed map frame.
+                throw new CodecNotFoundException("No codec accepts " + value.getClass().getName() + " for " + type, type,
+                        com.google.common.reflect.TypeToken.of(value.getClass()));
+            }
+
+            final DataType member = typeArgument(type, 0);
+            if (value instanceof final Map<?, ?> entries) {
+                final DataType item = typeArgument(type, 1);
+                final ByteBuffer[] buffers = new ByteBuffer[2 * entries.size()];
+                final Set<ByteBuffer> keys = HashSet.newHashSet(entries.size());
+                int i = 0;
+                for (final Map.Entry<?, ?> entry : entries.entrySet()) {
+                    // A custom key can encode the same bytes as a native key while
+                    // comparing unequal in Java. Cassandra would discard one entry.
+                    final ByteBuffer key = encode(member, entry.getKey(), version);
+                    if (!keys.add(key)) {
+                        // UDTValue.toString() uses the default codec, which might
+                        // only format a registered domain class. Report the index.
+                        throw new UdtFieldValueException("map entry " + i / 2 + " duplicates an encoded key of " + type, null);
+                    }
+                    buffers[i++] = key;
+                    buffers[i++] = encode(item, entry.getValue(), version);
+                }
+                return CodecUtils.pack(buffers, entries.size(), version);
+            }
+
+            final Collection<?> elements = (Collection<?>) value;
+            if (type.getName() == DataType.Name.SET) {
+                // Match ordinary Set conversion after applying each custom codec.
+                final Set<ByteBuffer> distinct = java.util.LinkedHashSet.newLinkedHashSet(elements.size());
+                for (final Object element : elements) {
+                    distinct.add(encode(member, element, version));
+                }
+                return CodecUtils.pack(distinct.toArray(ByteBuffer[]::new), distinct.size(), version);
+            }
+            final ByteBuffer[] buffers = new ByteBuffer[elements.size()];
+            int i = 0;
+            for (final Object element : elements) {
+                buffers[i++] = encode(member, element, version);
+            }
+            return CodecUtils.pack(buffers, elements.size(), version);
+        }
+
+        private ByteBuffer encode(final DataType type, final Object value, final ProtocolVersion version) {
+            if (value == null) {
+                throw new NullPointerException("Collection elements cannot be null");
+            }
+
+            TypeCodec<Object> codec = null;
+            if (type.isCollection()) {
+                codec = containerCodec(registry, type, value, true);
+            } else if (registered != null) {
+                // Driver 3 selects built-in scalar codecs first. Compound types
+                // and application classes can have value-specific registrations.
+                final Class<?> nativeType = javaTypeOf(type);
+                if (nativeType != null && nativeType.isInstance(value)
+                        && !(type instanceof UserType || type instanceof TupleType || type instanceof DataType.CustomType)) {
+                    codec = registry.codecFor(type);
+                } else {
+                    codec = registeredCodec(registered, type, value);
+                }
+            }
+
+            final ByteBuffer bytes = (codec == null ? registry.codecFor(type, value) : codec).serialize(value, version);
+            if (bytes == null) {
+                // The driver's collection codec checks the Java value but
+                // packs a null codec result as a forbidden null member.
+                throw new NullPointerException("Collection elements cannot be null after codec conversion");
+            }
+            return bytes;
+        }
+
+        @Override
+        public Object deserialize(final ByteBuffer bytes, final ProtocolVersion version) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Object parse(final String text) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public String format(final Object value) {
+            throw new UnsupportedOperationException();
+        }
     }
 
     // Whether map is a field map of the UDT type colType: a Map with an entry named exactly (case-sensitively) after at least one
@@ -5502,24 +4602,15 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
     // cannot hold String keys are none. Same rule as the 4.x executor.
     private static boolean isUdtFieldMap(final DataType colType, final Map<?, ?> map) {
         if (colType instanceof final UserType userType && !map.isEmpty()) {
+            final Map<?, ?> fields = exactUdtFields(map);
             for (final UserType.Field field : userType) {
-                if (containsKeySafely(map, field.getName())) {
+                if (fields.containsKey(field.getName())) {
                     return true;
                 }
             }
         }
 
         return false;
-    }
-
-    // map.get(name), with a map that cannot hold String keys (a TreeMap of Integer keys, whose lookup compares the name with its
-    // keys and throws ClassCastException) read as having no such entry (see containsKeySafely).
-    private static Object getSafely(final Map<?, ?> map, final String name) {
-        try {
-            return map.get(name);
-        } catch (final ClassCastException | NullPointerException e) {
-            return null;
-        }
     }
 
     // The CodecNotFoundException for a value that cannot be written as a UDT value: a field value of a type no codec writes for
@@ -5633,11 +4724,8 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
     // none (it builds one only for a driver UDTValue, TupleValue or a collection of matching elements), so its answer depends on
     // the registered codecs alone, which are asked here in its order. False when that cannot be decided (any other value, a null
     // registry, registered codecs that cannot be read, or one whose accepts check fails): the caller asks the registry, as before.
-    // WHY: the driver 3 registry builds and throws a CodecNotFoundException for every miss, and since a UDTCodec<Map> decodes a
-    // nested UDT as its field map and a time as a LocalTime, writing such a value back missed once per nested UDT, per time and per
-    // collection element: encoding a decoded UDT with a nested UDT, a time and two lists of ten took about 258 microseconds, against
-    // 6 for the same value holding driver values. No result is cached (a codec may be registered at any time, and a codec's accepts
-    // may look at the value), so no lookup depends on an earlier one.
+    // Avoid building a lookup exception for every nested field map and LocalTime. Results cannot be cached
+    // because a codec may inspect the value or may have been registered since the previous lookup.
     private static boolean hasNoCodec(final CodecRegistry registry, final DataType cqlType, final Object value) {
         if (registry == null || value == null || cqlType == null) {
             return false;
@@ -5679,15 +4767,16 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             return false;
         }
 
-        final List<TypeCodec<?>> registered = RegisteredCodecs.of(registry);
+        final List<?> registered = RegisteredCodecs.of(registry);
 
         if (registered == null) {
             return false;
         }
 
         try {
-            for (final TypeCodec<?> codec : registered) {
-                if (codec.accepts(cqlType) && codec.accepts(value)) {
+            for (final Object entry : registered) {
+                // A different driver version may store wrappers. In that case rely on the registry itself.
+                if (!(entry instanceof final TypeCodec<?> codec) || codec.accepts(cqlType) && codec.accepts(value)) {
                     return false;
                 }
             }
@@ -5722,14 +4811,13 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         }
 
         // The registered codecs of registry, or null when they cannot be read. The live list: read, never changed.
-        @SuppressWarnings("unchecked")
-        static List<TypeCodec<?>> of(final CodecRegistry registry) {
+        static List<?> of(final CodecRegistry registry) {
             if (CODECS == null || registry == null) {
                 return null;
             }
 
             try {
-                return (List<TypeCodec<?>>) CODECS.get(registry);
+                return (List<?>) CODECS.get(registry);
             } catch (final IllegalAccessException | RuntimeException e) {
                 return null;
             }
@@ -5786,30 +4874,16 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         return null;
     }
 
-    /**
-     * Returns whether a single parameter is a bean whose properties supply named values, rather than one positional value.
-     */
-    private static boolean isBeanParameter(final Object parameter) {
-        final Class<?> cls = parameter.getClass();
-
-        // Beans.isBeanClass is also true for value types that merely have getters and setters, e.g. GregorianCalendar
-        // (Calendar.getInstance()) or ByteBuffer; abacus's Type for those is not a bean type, and they must be bound
-        // (converted) as a value, like they are among two or more positional parameters.
-        return Beans.isBeanClass(cls) && N.typeOf(cls).isBean();
-    }
-
-    /**
-     * Returns whether {@code map} contains the String key {@code name}, treating a map that cannot hold String keys as
-     * not containing it.
-     */
-    private static boolean containsKeySafely(final Map<?, ?> map, final String name) {
+    private TypeCodec<Object> defaultBindingCodec(final DataType type) {
         try {
-            return map.containsKey(name);
-        } catch (final ClassCastException | NullPointerException e) {
-            // Map.containsKey may throw for a key of an inappropriate type: a sorted map with non-String keys (for example
-            // a TreeMap<Integer, String> bound as the value of a map<int, text> column) compares the String name against
-            // its own keys. Such a map cannot be a name -> value container, so it is the column value itself.
-            return false;
+            return codecRegistry == null ? null : codecRegistry.codecFor(type);
+        } catch (final CodecNotFoundException missing) {
+            // A collection can lack a default codec when a member codec supports
+            // several UDTs. Still try the value-specific binding paths below.
+            if (!type.isCollection() || missing.getCause() != null || missing.getJavaType() != null) {
+                throw missing;
+            }
+            return null;
         }
     }
 
@@ -5823,7 +4897,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      *         other than because no value-specific codec is registered
      */
     private boolean acceptsParameter(final DataType colType, final Object value) throws RuntimeException {
-        final TypeCodec<Object> defaultCodec = codecRegistry == null ? null : codecRegistry.codecFor(colType);
+        final TypeCodec<Object> defaultCodec = defaultBindingCodec(colType);
 
         if (defaultCodec != null && codecAccepts(defaultCodec, value)) {
             return true;
@@ -5853,7 +4927,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         // Map or List bound to a text column with a registered TypeCodec<Map> for varchar was converted to abacus's JSON text
         // instead, although a codec registered for the value takes precedence over that conversion (see prepareStatement). Same
         // rule as the 4.x executor.
-        final TypeCodec<Object> defaultCodec = codecRegistry == null ? null : codecRegistry.codecFor(colType);
+        final TypeCodec<Object> defaultCodec = defaultBindingCodec(colType);
 
         if (defaultCodec != null && codecAccepts(defaultCodec, value)) {
             return true;
@@ -5865,15 +4939,8 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         // accepts(Object) looks at more than that shape (a text codec accepting a List only if every element is a String) was
         // skipped for ["a", "b"] after a miss for ["a", 1], and a codec registered after a miss was not used. A value is
         // accepted or converted the same way whatever was bound before. Same rule as the 4.x executor.
-        // WHY: no exception for a list or set column either. An array or a Collection of another kind bound to one (a String[] or
-        // int[] property, a Set for a list column, a List for a set column) used to be offered only to the column's codec
-        // (codecFor(colType): the first codec registered for that CQL type, or the driver's own) and converted when that codec
-        // rejected it, to save the failed lookup. So with two codecs registered for list<int>, the int[] codec the driver itself
-        // selects for an int[] was bypassed and abacus's ArrayList was bound instead. The registry gives no way to detect a miss
-        // without the lookup (its registered codecs are not exposed, and it does not cache a miss), so the common miss pays for
-        // it: measured per value, about 2 to 4 microseconds for an array or a Set bound to a list column or a List to a set
-        // column (the registry builds a CodecNotFoundException), against about 0.1 for a value a codec accepts. Same rule as the
-        // 4.x executor.
+        // Even for a list or set, a later registration can accept the original array or collection.
+        // Converting it after only a by-type lookup would bypass that codec.
         return acceptsScalarCodec(colType, value);
     }
 
@@ -5894,6 +4961,91 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         }
     }
 
+    private static boolean sequenceType(final DataType type) {
+        return type.getName() == DataType.Name.LIST || type.getName() == DataType.Name.SET;
+    }
+
+    private enum CollectionShape {
+        MATCH, MISMATCH, EMPTY, SHALLOW_EMPTY;
+
+        boolean fits(final boolean acceptedByCodec) {
+            // Empty groups have no evidence of their element type. Prefer an
+            // accepted shape. Otherwise require every declared collection level.
+            return this == MATCH || this == EMPTY || (this == SHALLOW_EMPTY && acceptedByCodec);
+        }
+    }
+
+    // An empty first group can make the inferred codec accept both a positional
+    // bundle and its only argument. Look for the first populated branch before
+    // deciding whether to remove that layer. Stop at a map or a registered leaf.
+    private CollectionShape collectionShape(final DataType type, final Object value) {
+        if (value == null) {
+            return CollectionShape.MISMATCH; // retain the invalid shape for the driver's diagnostic
+        }
+        if (sequenceType(type) && value instanceof final Collection<?> group) {
+            final DataType member = typeArgument(type, 0);
+            CollectionShape empty = sequenceType(member) ? CollectionShape.SHALLOW_EMPTY : CollectionShape.EMPTY;
+            if (group.isEmpty()) {
+                return empty; // Avoid an iterator allocation for every empty sibling.
+            }
+
+            for (final Object element : group) {
+                final CollectionShape shape = collectionShape(member, element);
+                if (shape == CollectionShape.MATCH) {
+                    return shape;
+                } else if (shape == CollectionShape.MISMATCH) {
+                    return acceptsRegistration(codecRegistry, type, group) ? CollectionShape.MATCH : shape;
+                } else if (shape == CollectionShape.EMPTY) {
+                    empty = shape;
+                }
+            }
+            return empty;
+        }
+        if (!sequenceType(type) && !(value instanceof Collection)) {
+            // A codec for the entire argument can use fewer Java levels than
+            // the column. Keep the outer list only if its leaf can be bound.
+            final Class<?> nativeType = javaTypeOf(type);
+            if (nativeType == null || nativeType.isInstance(value) || type instanceof UserType && value instanceof Map
+                    || type.getName() == DataType.Name.TIME && toTimeOfDay(value) != null) {
+                return CollectionShape.MATCH;
+            }
+        }
+        // An application codec may use a scalar to represent a whole group
+        // or a Collection to represent one UDT. Honor that choice.
+        return acceptsRegistration(codecRegistry, type, value) ? CollectionShape.MATCH : CollectionShape.MISMATCH;
+    }
+
+    // When a single marker takes a list or map, its argument may be the value
+    // or a parameter bundle. A raw List match for a generic codec must not turn
+    // List.of(theActualList) into the column value. If no registration fits,
+    // test the first member as the driver would without that whole-group codec.
+    private boolean compatibleParameter(final TypeCodec<?> codec, final DataType type, final Object value) {
+        if (!type.isCollection() || !(codec.getJavaType().getType() instanceof final ParameterizedType declared)) {
+            return true;
+        }
+        final List<?> registered = RegisteredCodecs.of(codecRegistry);
+        if (inferredContainer(codec, registered)) {
+            return !sequenceType(type) || !sequenceType(typeArgument(type, 0)) || collectionShape(type, value).fits(true);
+        }
+        if (membersMatch(declared, value) || registeredCodec(registered, type, value) != null) {
+            return true;
+        }
+
+        if (type.getName() == DataType.Name.MAP && value instanceof final Map<?, ?> map && !map.isEmpty()) {
+            final Map.Entry<?, ?> first = map.entrySet().iterator().next();
+            return first.getKey() != null && first.getValue() != null && acceptsScalarCodec(typeArgument(type, 0), first.getKey())
+                    && acceptsScalarCodec(typeArgument(type, 1), first.getValue());
+        } else if (value instanceof final Collection<?> group && !group.isEmpty()
+                && (type.getName() == DataType.Name.LIST && value instanceof List || type.getName() == DataType.Name.SET && value instanceof Set)) {
+            final Object first = group.iterator().next();
+            final DataType member = typeArgument(type, 0);
+            // Falling back from a generic registration recreates the driver's
+            // first-member inference. It has the same empty-child ambiguity.
+            return first != null && acceptsScalarCodec(member, first) && (!sequenceType(member) || collectionShape(type, value).fits(true));
+        }
+        return false;
+    }
+
     private boolean acceptsScalarCodec(final DataType colType, final Object value) {
         if (codecRegistry == null) {
             return false;
@@ -5906,7 +5058,8 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                 return false;
             }
 
-            return codecRegistry.codecFor(colType, value) != null;
+            final TypeCodec<?> selected = codecRegistry.codecFor(colType, value);
+            return selected != null && compatibleParameter(selected, colType, value);
         } catch (final CodecNotFoundException e) {
             return false;
         } catch (final IllegalArgumentException | ClassCastException | NullPointerException e) {
@@ -6020,7 +5173,29 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             throws IllegalArgumentException, CodecNotFoundException, InvalidTypeException {
         N.checkArgNotNull(preStmt, cs.preStmt);
 
-        final BoundStatement stmt = preStmt.bind(parameters);
+        // The driver's varargs bind has no per-parameter codec argument. Leave
+        // only slots requiring individual encoding blank, then supply their codec to set.
+        Object[] ordinary = parameters;
+        for (int i = 0; i < parameters.length; i++) {
+            if (parameters[i] instanceof ExplicitParameter) {
+                if (ordinary == parameters) {
+                    ordinary = parameters.clone();
+                }
+                ordinary[i] = null;
+            }
+        }
+        final BoundStatement stmt = preStmt.bind(ordinary);
+        if (ordinary != parameters) {
+            for (int i = 0; i < parameters.length; i++) {
+                if (parameters[i] instanceof final ExplicitParameter explicit) {
+                    try {
+                        stmt.set(i, explicit.value(), explicit.codec());
+                    } catch (final UdtFieldValueException e) {
+                        throw e.withPrefix("Cannot bind " + explicit.description() + ": ");
+                    }
+                }
+            }
+        }
 
         configStatement(stmt);
 
@@ -6126,10 +5301,9 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      */
     @Override
     protected <T> Function<Row, T> createRowMapper(final Class<T> rowClass) {
-        // WHY: a raw-row class is the row itself, as toList documents and returns (resultSet.all()); earlier versions' findFirst/list/stream
-        // mappers read it as a single-value type (a one-column row's value, IllegalArgumentException for a wider row). See readRow.
+        // Keep the raw-row rule in findFirst/list/stream consistent with toList and readRow.
         if (rowClass != null && rowClass.isAssignableFrom(Row.class)) {
-            return row -> (T) row;
+            return rowClass::cast;
         }
 
         return new Function<>() {
@@ -6163,18 +5337,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * @return a {@link Function} that maps {@link Row} to {@code T}
      */
     protected <T> Function<Row, T> createRowMapper(final BiFunction<ColumnDefinitions, Row, T> rowMapper) {
-        // WHY: the definitions of the first row were cached and passed with every later row, so a row with other columns
-        // (the class-based mappers read such a row by its own definitions) was described to the mapper by the wrong ones. The
-        // row's own definitions are a field read, so nothing is gained by caching them. Same rule as the 4.x executor.
-        return new Function<>() {
-            /**
-             * @throws RuntimeException if reading the row metadata or invoking the supplied row mapper fails
-             */
-            @Override
-            public T apply(final Row row) throws RuntimeException {
-                return rowMapper.apply(row.getColumnDefinitions(), row);
-            }
-        };
+        return row -> rowMapper.apply(row.getColumnDefinitions(), row);
     }
 
     /**
@@ -6250,6 +5413,8 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             }
 
             throw UdtFieldCodecNotFoundException.ofField(field.getName(), udt, e);
+        } catch (final ValueWrappers.CyclicWrapperException cycle) {
+            throw UdtFieldValueException.ofField(field.getName(), udt, new UdtFieldValueException(cycle.getMessage(), cycle));
         } catch (final UdtFieldValueException e) {
             throw UdtFieldValueException.ofField(field.getName(), udt, e);
         }
@@ -6269,7 +5434,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * {@code timestamp} column is converted. Empty text sets the field to {@code null}, as it binds {@code NULL} to a
      * {@code timestamp} column. A value the conversion rejects (other text that is not a date, whitespace-only text included) and a
      * number that is not a whole number
-     * of milliseconds within the {@code long} range (see {@link #isLossyEpochMillis(Object, long)}; a {@code timestamp} column
+     * of milliseconds within the {@code long} range (see {@link CassandraValues#isLossyEpochMillis(Object, long)}; a {@code timestamp} column
      * rejects the same numbers) fail with the driver's original {@link CodecNotFoundException}.
      *
      * @param namePath whether a {@code CodecNotFoundException} for the value of a field of a nested UDT is reported with the field's
@@ -6278,18 +5443,14 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      *         same value (two field maps writing equal UDTs); below this field the message names the field by its path
      * @throws RuntimeException if no codec supports the field value, the value cannot be encoded, or the field index is invalid
      */
-    @SuppressWarnings("unchecked")
     private static void setUdtField(final UDTValue udtValue, final int index, final DataType fieldType, final Object value, final boolean namePath)
             throws IllegalArgumentException, RuntimeException {
         if (value == null) {
             udtValue.setToNull(index);
-        } else if ((value instanceof Collection && (fieldType.getName() == DataType.Name.LIST || fieldType.getName() == DataType.Name.SET))
-                || (value instanceof Map && fieldType.getName() == DataType.Name.MAP)) {
+        } else if (matchesContainerKind(fieldType, value)) {
             setUdtContainerField(udtValue, index, fieldType, value, namePath);
-        } else if (value instanceof final UDTValue nestedUdt && fieldType.getName() == DataType.Name.UDT) {
-            udtValue.setUDTValue(index, nestedUdt);
-        } else if (value instanceof final TupleValue tuple && fieldType.getName() == DataType.Name.TUPLE) {
-            udtValue.setTupleValue(index, tuple);
+        } else if (value instanceof UDTValue && fieldType instanceof UserType || value instanceof TupleValue && fieldType instanceof TupleType) {
+            setNativeField(udtValue, index, fieldType, value);
         } else if (UdtCodecRegistryAccess.GET_CODEC_REGISTRY != null) {
             // Class-based lookup is invariant in driver 3: it misses a Date codec that accepts a Time/Timestamp value, and a
             // UDTCodec<Map> / UDTCodec<List> / container codec registered for an interface when the runtime value is HashMap / ArrayList.
@@ -6302,15 +5463,10 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             final CodecRegistry registry = ClassUtil.invokeMethod(udtValue, UdtCodecRegistryAccess.GET_CODEC_REGISTRY);
 
             if (hasNoCodec(registry, fieldType, value)) {
-                // WHY: a nested UDT's field map and a time of day other than a Long (the forms a UDTCodec<Map> now decodes a nested
-                // UDT and a time in) have no codec unless one is registered for them, and the registry's lookup of such a value built
-                // a CodecNotFoundException for the miss (about 10 microseconds a value, where the driver value is written in under
-                // one). The fallback taken after that miss (setUdtFieldFallback), without asking the registry when it certainly has
-                // no codec for the value.
-                // WHY: by the field type, not the value: hasNoCodec also holds for a Map given for a time field (no codec takes it
-                // either), which is no UDT value; it takes the regular path below (and fails with CodecNotFoundException there).
+                // Take the field-specific fallback directly. A map supplied for a time field also lacks
+                // a codec, but still needs the driver's ordinary error below.
                 if (value instanceof Map && fieldType instanceof UserType) {
-                    udtValue.setUDTValue(index, (UDTValue) toDriverStructValue(value, fieldType, null, false, namePath));
+                    setNativeField(udtValue, index, fieldType, toDriverStructValue(value, fieldType, null, false, namePath));
                     return;
                 }
 
@@ -6335,10 +5491,17 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                 return;
             }
 
-            udtValue.set(index, value, fieldCodec);
+            if (fieldType.isCollection() && (value instanceof Map || value instanceof Collection) && !membersMatch(fieldCodec.getJavaType().getType(), value)) {
+                // A sequence supplied for a map field (or vice versa) reached
+                // the direct lookup. Its first raw match may have the wrong
+                // type arguments. Check later whole-value registrations too.
+                udtValue.set(index, value, new ElementWiseCodec(registry, fieldType));
+            } else {
+                udtValue.set(index, value, fieldCodec);
+            }
         } else {
             try {
-                udtValue.set(index, value, (Class<Object>) value.getClass());
+                setByRuntimeClass(udtValue, index, value, value.getClass());
             } catch (final CodecNotFoundException e) {
                 // The exact-class lookup cannot be separated from serialization, so the fallbacks for the field's own type apply
                 // only when the exception names this value's class (a registered codec whose serializer throws
@@ -6352,29 +5515,58 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         }
     }
 
+    // A map converted to a UDT must follow the same rule as a native value.
+    // The driver's native setters look up by Java class. This can skip a codec
+    // for one specific value, or apply that codec to a sibling it rejects.
+    private static void setNativeField(final UDTValue target, final int index, final DataType type, final Object value) {
+        if (value instanceof final UDTValue udt) {
+            checkUdtType(type, udt);
+        }
+
+        final CodecRegistry registry = udtRegistry(target);
+        if (registry != null && hasRegisteredCodec(RegisteredCodecs.of(registry), type, false)) {
+            final TypeCodec<Object> codec = udtFieldCodecOrNull(registry, type, value);
+            if (codec != null) {
+                target.set(index, value, codec);
+                return;
+            }
+        }
+
+        if (value instanceof final UDTValue udt) {
+            target.setUDTValue(index, udt);
+        } else {
+            final TupleValue tuple = (TupleValue) value;
+            checkTupleType((TupleType) type, tuple);
+            target.setTupleValue(index, tuple);
+        }
+    }
+
+    private static CodecRegistry udtRegistry(final UDTValue value) {
+        return UdtCodecRegistryAccess.GET_CODEC_REGISTRY == null ? null : ClassUtil.invokeMethod(value, UdtCodecRegistryAccess.GET_CODEC_REGISTRY);
+    }
+
     /**
      * Sets a {@code list}, {@code set} or {@code map} UDT field from a {@code Collection} (for a {@code list} or {@code set} field)
      * or a {@code Map} (for a {@code map} field), with the codec the UDT's registry selects for the field type and the value, as the
      * driver selects one for a bind value: first for {@code value} as given (so a codec registered for it wins, a {@code Set} codec
      * for a {@code list} field included), then for its driver form, in which the UDT field maps and date/time values among its
      * elements are written as UDTs and {@code time} nanoseconds (see {@link #toDriverStructValue}) and a collection of the other
-     * kind is copied into the field's kind in its iteration order. Without a codec for it (a first element that is {@code null},
-     * or the registry accessor is unavailable) the driver form is written with the field's own codec.
+     * kind is copied into the field's kind in its iteration order. If no single codec fits a collection with
+     * application codecs, resolve each member by value. Only the stock registry or an unavailable registry
+     * accessor permits a fallback to the field's own codec.
      *
      * @throws IllegalArgumentException if two keys of a map are written as the same value (see {@link #toDriverStructValue}), or
      *         a nested field rejects its value
      * @throws RuntimeException if the value cannot be encoded or the field index is invalid
      */
-    @SuppressWarnings("unchecked")
     private static void setUdtContainerField(final UDTValue udtValue, final int index, final DataType fieldType, final Object value, final boolean namePath)
             throws RuntimeException {
         // WHY: the field was always written with setList/setSet/setMap, whose codec is the FIRST one registered for the field's CQL
         // type. With another codec registered for that type (an int[] codec for list<int>, a mapped codec), every ordinary List,
         // Set or Map value failed with ClassCastException, although the same value binds to a column (the driver selects the codec
         // by value there) and the 4.x executor selects by value; and a codec registered for the value as given was bypassed.
-        final CodecRegistry registry = UdtCodecRegistryAccess.GET_CODEC_REGISTRY == null ? null
-                : ClassUtil.invokeMethod(udtValue, UdtCodecRegistryAccess.GET_CODEC_REGISTRY);
-        TypeCodec<Object> fieldCodec = registry == null ? null : udtFieldCodecOrNull(registry, fieldType, value);
+        final CodecRegistry registry = udtRegistry(udtValue);
+        TypeCodec<Object> fieldCodec = containerCodec(registry, fieldType, value, false);
 
         if (fieldCodec != null) {
             udtValue.set(index, value, fieldCodec);
@@ -6385,22 +5577,16 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         // set<..> field have no codec of their own; they are copied into the field's kind, in iteration order.
         // WHY: the UDT and time elements in the forms a UDTCodec<Map> reads them (field maps, LocalTimes) are written back as
         // driver values (toDriverStructValue).
-        Object driverValue = toDriverStructValue(value, fieldType, udtCodecRegistry(udtValue, fieldType), false, namePath);
+        final Object driverValue = toDriverStructValue(value, fieldType, registry, false, namePath);
 
-        if (fieldType.getName() == DataType.Name.LIST && !(driverValue instanceof List)) {
-            driverValue = new ArrayList<>((Collection<?>) driverValue);
-        } else if (fieldType.getName() == DataType.Name.SET && !(driverValue instanceof Set)) {
-            driverValue = new java.util.LinkedHashSet<>((Collection<?>) driverValue);
-        }
-
-        if (registry != null && driverValue != value && (fieldCodec = udtFieldCodecOrNull(registry, fieldType, driverValue)) != null) {
+        if ((fieldCodec = containerCodec(registry, fieldType, driverValue, true)) != null) {
             udtValue.set(index, driverValue, fieldCodec);
         } else if (fieldType.getName() == DataType.Name.LIST) {
-            udtValue.setList(index, (List<Object>) driverValue);
+            udtValue.setList(index, (List<?>) driverValue);
         } else if (fieldType.getName() == DataType.Name.SET) {
-            udtValue.setSet(index, (Set<Object>) driverValue);
+            udtValue.setSet(index, (Set<?>) driverValue);
         } else {
-            udtValue.setMap(index, (Map<Object, Object>) driverValue);
+            udtValue.setMap(index, (Map<?, ?>) driverValue);
         }
     }
 
@@ -6432,7 +5618,16 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      */
     private static boolean setUdtFieldFallback(final UDTValue udtValue, final int index, final DataType fieldType, final Object value,
             final CodecNotFoundException e, final DataType missType, final boolean namePath) throws IllegalArgumentException {
-        final Object unwrapped = wrappedValue(value);
+        final Object unwrapped;
+        if (isObjectWrapper(value)) {
+            unwrapped = ValueWrappers.unwrap(value, nested -> isObjectWrapper(nested) && writeWrappedField(udtValue, index, fieldType, nested));
+
+            if (isObjectWrapper(unwrapped)) {
+                return true; // An intermediate wrapper was accepted and written by its own codec.
+            }
+        } else {
+            unwrapped = primitiveOptionalValue(value);
+        }
 
         if (unwrapped != NOT_A_WRAPPER) {
             setUdtField(udtValue, index, fieldType, unwrapped, namePath);
@@ -6441,7 +5636,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             // WHY: a nested UDT's field map, the form a UDTCodec<Map> reads it in (mapFieldValue), is written back as
             // that UDT, field by field by name, as a UDTCodec<Map> writes one (no codec accepts the Map itself); a Map that names
             // none of its fields is rejected there (CodecNotFoundException).
-            udtValue.setUDTValue(index, (UDTValue) toDriverStructValue(value, fieldType, null, false, namePath));
+            setNativeField(udtValue, index, fieldType, toDriverStructValue(value, fieldType, null, false, namePath));
             return true;
         } else if (missType == null) {
             return false;
@@ -6480,7 +5675,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         } else if (DataType.timestamp().equals(missType)) {
             // WHY: driver 3 has no java.time codecs, so a LocalDateTime, ZonedDateTime, OffsetDateTime or Instant in a
             // TIMESTAMP field failed with CodecNotFoundException although the same value bound to a timestamp column is
-            // converted to the driver's Date (TIMESTAMP maps to Date in namedDataType). Reject ByteBuffer and a number that
+            // converted to the driver's Date (TIMESTAMP maps to Date). Reject ByteBuffer and a number that
             // is not a whole number of milliseconds within the long range (fractional, NaN, infinite or overflowing, which
             // N.convert saturates or wraps: see isLossyEpochMillis; toBindValue rejects the same numbers for a timestamp
             // column) with the driver's original CodecNotFoundException.
@@ -6511,6 +5706,36 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         return true;
     }
 
+    // Capture the runtime class for driver 3's set(int, T, Class<T>) overload without widening the codec lookup.
+    private static <T> void setByRuntimeClass(final UDTValue udtValue, final int index, final Object value, final Class<T> runtimeClass) {
+        udtValue.set(index, runtimeClass.cast(value), runtimeClass);
+    }
+
+    private static boolean writeWrappedField(final UDTValue udtValue, final int index, final DataType fieldType, final Object value) {
+        if (UdtCodecRegistryAccess.GET_CODEC_REGISTRY == null) {
+            // The exact-class setter is the only available lookup when the registry accessor is unavailable.
+            try {
+                setByRuntimeClass(udtValue, index, value, value.getClass());
+                return true;
+            } catch (final CodecNotFoundException e) {
+                if (e.getJavaType() == null || e.getJavaType().getRawType() != value.getClass() || !fieldType.equals(e.getCqlType())) {
+                    throw e;
+                }
+
+                return false;
+            }
+        }
+
+        final CodecRegistry registry = ClassUtil.invokeMethod(udtValue, UdtCodecRegistryAccess.GET_CODEC_REGISTRY);
+        final TypeCodec<Object> codec = udtFieldCodecOrNull(registry, fieldType, value);
+        if (codec == null) {
+            return false;
+        }
+
+        udtValue.set(index, value, codec);
+        return true;
+    }
+
     // registry.codecFor(fieldType, value), with a Collection or Map value no codec accepts reported as a CodecNotFoundException.
     // WHY: the 4.x registry infers a codec for such a value from its first element and fails with ClassCastException or
     // IllegalArgumentException (Optional.of(List.of(1)) for a text field), which skipped setUdtField's CodecNotFoundException
@@ -6529,20 +5754,14 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         }
     }
 
-    // The codec registry of udtValue, for toDriverStructValue: null when fieldType holds no UDT or time (nothing to look up) or the
-    // registry accessor is unavailable.
-    private static CodecRegistry udtCodecRegistry(final UDTValue udtValue, final DataType fieldType) {
-        return UdtCodecRegistryAccess.GET_CODEC_REGISTRY == null || !holdsCqlType(fieldType, true) ? null
-                : ClassUtil.invokeMethod(udtValue, UdtCodecRegistryAccess.GET_CODEC_REGISTRY);
-    }
-
     /**
      * Returns the driver form of {@code value}, a UDT field value (or an element, key or value of one) of CQL type {@code cqlType}:
      * the forms a {@code UDTCodec<Map>} reads a UDT in (see {@link #mapFieldValue}) written back. A {@code Map} for a UDT that names
      * at least one of its fields is that UDT, each field set from the entry named exactly after it ({@code null} without one), as a
      * {@code UDTCodec<Map>} writes one (one that names none is rejected, see the overload below);
      * a date/time value other than a {@code Long} for a {@code time} is its {@code Long} nanoseconds (see {@link #toTimeOfDay});
-     * a collection or map whose CQL type holds a UDT or time is a copy with its elements, keys and values so converted, or
+     * native tuple prefixes are padded with nulls when no registered codec can change their representation.
+     * A collection or map whose CQL type holds structured members or times is a copy with its members so converted, or
      * {@code value} itself when none changed: an {@code ArrayList} for a {@code list} type, keeping every element (also of a
      * {@code Set} given for it), a {@code LinkedHashSet} for a {@code set} type (elements written as equal values are one element,
      * as in any set), and a {@code LinkedHashMap} for a {@code map} type, in the value's iteration order. A value a codec of
@@ -6572,7 +5791,23 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             final boolean namePath) throws RuntimeException {
         if (value == null || cqlType == null) {
             return value;
+        } else if (cqlType instanceof final TupleType expected && value instanceof final TupleValue tuple) {
+            if (expected == tuple.getType() || acceptsRegistration(registry, expected, tuple) || !checkTupleType(expected, tuple) || mayHaveCodecs(registry)) {
+                // With application codecs, preserve the original Java value for
+                // selection and compare its encoded bytes in ElementWiseCodec.
+                return value;
+            }
+            // Materialize the implicit null suffix before comparing native keys.
+            final TupleValue padded = expected.newValue();
+            for (int i = 0, size = tuple.getType().getComponentTypes().size(); i < size; i++) {
+                padded.setBytesUnsafe(i, tuple.getBytesUnsafe(i));
+            }
+            return padded;
         } else if (cqlType instanceof final UserType userType) {
+            if (value instanceof final UDTValue nativeValue) {
+                checkUdtType(userType, nativeValue);
+                return value;
+            }
             if (!(value instanceof final Map<?, ?> map) || acceptsAsIs(registry, cqlType, value)) {
                 return value;
             }
@@ -6582,7 +5817,8 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             // is left as it is, and the driver rejects it; at any other depth (a nested UDT field, a UDT element, key or value of a
             // collection field) it is rejected here. A UDT read into a Map names every field (a null one too), so it is written back.
             // Same rule as the 4.x executor.
-            if (!isUdtFieldMap(userType, map)) {
+            final Map<?, ?> fields = stableLookup(exactUdtFields(map));
+            if (!isUdtFieldMap(userType, fields)) {
                 if (columnValue) {
                     return value;
                 }
@@ -6594,8 +5830,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             int idx = 0;
 
             for (final UserType.Field field : userType) {
-                // getSafely: a Map that cannot hold String keys (a TreeMap of Integer keys) has no entry for any field.
-                setUdtFieldNamed(userType, nested, idx++, field, getSafely(map, field.getName()), namePath);
+                setUdtFieldNamed(userType, nested, idx++, field, fields.get(field.getName()), namePath);
             }
 
             return nested;
@@ -6607,30 +5842,29 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             final LocalTime timeOfDay = toTimeOfDay(value);
 
             return timeOfDay == null ? value : (Object) timeOfDay.toNanoOfDay();
-        } else if (!cqlType.isCollection() || !holdsCqlType(cqlType, true)) {
+        } else if (!cqlType.isCollection()) {
             return value;
-        } else if (value instanceof final Collection<?> collection) {
+        } else if (acceptsRegistration(registry, cqlType, value)) {
+            // A nested collection may have a codec of its own, even when a
+            // sibling group relies on ordinary UDT field map conversion.
+            return value;
+        } else if (value instanceof final Collection<?> collection && cqlType.getName() != DataType.Name.MAP) {
             final DataType elementType = typeArgument(cqlType, 0);
-            final List<Object> converted = new ArrayList<>(collection.size());
-            boolean changed = false;
-
-            for (final Object element : collection) {
-                final Object driverElement = toDriverStructValue(element, elementType, registry, columnValue, namePath);
-                changed |= driverElement != element;
-                converted.add(driverElement);
+            final boolean set = cqlType.getName() == DataType.Name.SET;
+            // Preserve equal converted elements for a list, even if the caller supplied a Set.
+            final Collection<?> converted = needsConversion(elementType)
+                    ? convertElements(collection, set, element -> toDriverStructValue(element, elementType, registry, columnValue, namePath))
+                    : collection;
+            // Even with no element changes, a nested collection still needs the
+            // declared kind. A codec for the original container has priority above.
+            if (set && !(converted instanceof Set)) {
+                return new java.util.LinkedHashSet<>(converted);
             }
-
-            // WHY: by the kind of the CQL type, not of the value: a Set of field maps (or of times of day) given for a LIST was
-            // rebuilt as a LinkedHashSet of driver values, so two maps writing equal UDTs (differing only in entries that name no
-            // field, or one mapping a field to null where the other omits it), or a LocalTime and a LocalDateTime of the same time,
-            // became one element and the list silently lost the other. A list keeps every element; only a set merges equal ones (set
-            // semantics). Same rule as the 4.x executor.
-            return !changed ? value : cqlType.getName() == DataType.Name.SET ? new java.util.LinkedHashSet<>(converted) : converted;
-        } else if (value instanceof final Map<?, ?> map) {
+            return !set && !(converted instanceof List) ? new ArrayList<>(converted) : converted;
+        } else if (value instanceof final Map<?, ?> map && cqlType.getName() == DataType.Name.MAP && hasStructuredMember(cqlType)) {
             final DataType keyType = typeArgument(cqlType, 0);
             final DataType entryValueType = typeArgument(cqlType, 1);
             final Map<Object, Object> converted = N.newLinkedHashMap(map.size());
-            Map<Object, Object> sourceKeys = null; // the given key of each converted key that differs from it
             boolean changed = false;
 
             for (final Map.Entry<?, ?> entry : map.entrySet()) {
@@ -6638,15 +5872,14 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                 final Object driverValue = toDriverStructValue(entry.getValue(), entryValueType, registry, columnValue, namePath);
                 changed |= driverKey != entry.getKey() || driverValue != entry.getValue();
 
-                // WHY: two keys written as the same key (two field maps writing equal UDTs, two times of day of the same nanosecond)
-                // kept only the last entry, silently. Same rule as the 4.x executor.
-                if (converted.containsKey(driverKey)) {
-                    throw duplicateMapKey(cqlType, sourceKeys == null ? driverKey : sourceKeys.getOrDefault(driverKey, driverKey), entry.getKey(), driverKey);
-                } else if (driverKey != entry.getKey()) {
-                    (sourceKeys == null ? sourceKeys = new HashMap<>() : sourceKeys).put(driverKey, entry.getKey());
-                }
-
+                // Track collisions by size. A UDT key's toString() can itself
+                // fail when the registry's default codec formats only Maps.
+                final int index = converted.size();
                 converted.put(driverKey, driverValue);
+                if (converted.size() == index) {
+                    throw new UdtFieldValueException(
+                            "two map keys are both written as the key of entry " + index + " of " + cqlType + ", so one of their entries would be lost", null);
+                }
             }
 
             return changed ? converted : value;
@@ -6655,10 +5888,15 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         return value;
     }
 
-    // The rejection of a map whose keys first and second are both written as the key driverKey of the CQL map type mapType.
-    private static UdtFieldValueException duplicateMapKey(final DataType mapType, final Object first, final Object second, final Object driverKey) {
-        return new UdtFieldValueException("the map keys " + first + " and " + second + " are both written as the key " + driverKey + " of " + mapType
-                + ", so one of their entries would be lost", null);
+    // Consult registrations without inferring a built-in codec from just the first member.
+    private static boolean acceptsRegistration(final CodecRegistry registry, final DataType type, final Object value) {
+        final List<?> registered = RegisteredCodecs.of(registry);
+        if (registry == null || registered != null) {
+            return registeredCodec(registered, type, value) != null;
+        }
+        // When the registrations are inaccessible, defer to the public lookup.
+        final TypeCodec<?> codec = udtFieldCodecOrNull(registry, type, value);
+        return codec != null && !inferredContainer(codec, null) && membersMatch(codec.getJavaType().getType(), value);
     }
 
     // Whether a codec of registry (null: none known) accepts value as a cqlType value as it is.
@@ -6668,12 +5906,10 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         }
 
         try {
-            if (hasNoCodec(registry, cqlType, value)) {
-                // A field map or time of day no codec is registered for (the common case): no lookup, which builds an exception.
-                return false;
-            }
-
-            return registry.codecFor(cqlType, value) != null;
+            // Only field maps and non-Long time values reach this lookup.
+            // Neither has a built-in codec. Check each registration just once.
+            final List<?> registered = RegisteredCodecs.of(registry);
+            return registered == null ? registry.codecFor(cqlType, value) != null : registeredCodec(registered, cqlType, value) != null;
         } catch (final CodecNotFoundException | IllegalArgumentException | ClassCastException | NullPointerException e) {
             return false;
         }
@@ -6695,8 +5931,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
 
     // Driver 3 provides no public UDT registry getter. Its protected accessor is resolved (once, when this holder class is first
     // used) for the by-value codec lookup of setUdtField and setUdtContainerField (every field value but a null and a driver
-    // UDTValue or TupleValue), for udtCodecRegistry (a list, set or map field holding a UDT or time, whose Map and date/time elements
-    // toDriverStructValue offers to the registry before converting them) and for the formatting of a collection holding UDT values
+    // UDTValue or TupleValue), for the formatting of a collection holding UDT values
     // (cqlLiteral, structLiteral). Cache the Method, not a registry:
     // UserType can be rebound.
     private static final class UdtCodecRegistryAccess {
@@ -6731,7 +5966,9 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      *
      * <p>Collection values are mapped positionally in UDT field order. A collection may omit
      * trailing fields, which remain {@code null}; a collection with more elements than UDT fields
-     * is rejected.</p>
+     * is rejected.
+     * Sequenced maps and collections preserve field order. A bidirectional {@code ImmutableBiMap}
+     * requires distinct, non-null field values.</p>
      *
      * <p>An entity property whose bean type is mapped to a UDT by such a codec must be annotated with {@code @Column}: without
      * it the property is a sub-entity, which the statements the executor generates for an entity ({@code insert},
@@ -6826,16 +6063,22 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
          * a {@code UDTCodec<Map>} registered for the nested UDT encodes a {@code HashMap}), and a {@code List}, {@code Set} or
          * {@code Map} value, also for a {@code list}, {@code set} or {@code map} field, whichever other codecs are registered for
          * the field's CQL type (a codec registered for the value as given comes first, a {@code Set} codec for a {@code list}
-         * field included). A driver {@link UDTValue} or
-         * {@link TupleValue} for a UDT or tuple field is written as is, and a collection of the other kind that no codec accepts
-         * for a {@code list} or {@code set} field as that field's kind (a {@code Set} copied into
+         * field included). This selection also applies to a driver {@link UDTValue} or {@link TupleValue}, including
+         * a UDT created from a field map. Native UDTs must match the field's schema. The native tuple codec accepts
+         * the declared tuple type or a prefix with missing trailing components written as nulls.
+         * A collection of the other kind that no codec accepts for a {@code list} or {@code set} field
+         * is written as that field's kind (a {@code Set} copied into
          * a list, a {@code List} into a set, in iteration order). A {@code Map} that no codec accepts for a nested UDT field is
          * written as that UDT, each field from the entry named after it, as a {@code UDTCodec<Map>} writes one; a
          * {@code list}, {@code set} or {@code map} field holding UDTs or times has such maps, and date/time values no codec
          * accepts, among its elements, keys and values written likewise: a {@code list} field keeps every element (also of a
          * {@code Set} given for it, whose maps or times may be written as equal values), a {@code set} field merges equal ones,
          * and two {@code map} keys written as the same value are rejected with an {@link IllegalArgumentException} (one entry would
-         * be lost). When no codec accepts a {@code java.util.Optional},
+         * be lost). A registered codec that accepts all the supplied members and their declared types controls the
+         * entire collection. Otherwise, a mixture of registered and native values uses the codec of each member.
+         * A member codec that returns null bytes fails the write, even for a nested collection.
+         * A whole field can still be null.
+         * When no codec accepts a {@code java.util.Optional},
          * {@code OptionalInt}/{@code Long}/{@code Double},
          * an abacus {@code Optional}, {@code OptionalXxx} or {@code Nullable}, or a {@code Holder} value, its content is
          * written instead by these same rules ({@code null} for an empty one).
@@ -6874,7 +6117,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
          * that conversion supports the value, even if a registered codec threw the exception from its serializer.
          * Other serializer failures propagate unchanged.</p>
          *
-         * <p>For BLOB fields, Driver 3 exposes codec lookup and field serialization through the same setter. A
+         * <p>Without registry access the same limitation applies to BLOB fields. A
          * {@link CodecNotFoundException} identifying the exact runtime Java type and a supported
          * {@code blob} mapping triggers the fallback even if a registered
          * codec throws that exact exception from its serializer; other serializer failures propagate unchanged.</p>
@@ -6903,28 +6146,6 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
          */
         public static <T> UDTCodec<T> create(final UserType userType, final Class<T> javaClazz) throws IllegalArgumentException {
             return new UDTCodec<>(userType, javaClazz) {
-                // The UDT definition and Java class are fixed for this codec, so for a bean the property bound to each field
-                // (UdtBeanBinding, shared with toStructValue; indexed by field position, see udtFieldNames) is resolved once
-                // instead of for every encoded or decoded value. It is published through an immutable object (a benign race
-                // only repeats the identical resolution); the resolution is redone if ParserUtil hands out a different
-                // (refreshed) BeanInfo.
-                private volatile UdtBeanBinding beanBinding;
-
-                private UdtBeanBinding beanBinding() {
-                    UdtBeanBinding result = beanBinding;
-
-                    if (result == null) {
-                        result = new UdtBeanBinding(javaClazz, udtFieldNames(userType));
-                        beanBinding = result;
-                    }
-
-                    return result;
-                }
-
-                private PropInfo[] fieldPropInfos(final BeanInfo beanInfo) {
-                    return beanBinding().propInfos(beanInfo);
-                }
-
                 /**
                  * @throws IllegalArgumentException if the UDT value is non-null and the configured Java type is neither a collection, map, nor bean,
                  *         or a map or collection type rejects a field value (a {@code NULL} field in a {@code ConcurrentHashMap} or an
@@ -6940,7 +6161,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                     final int size = userType.size();
 
                     if (Collection.class.isAssignableFrom(javaClazz)) {
-                        final Collection<Object> coll = N.newCollection((Class<Collection<Object>>) javaClazz, size);
+                        final Collection<Object> coll = RowContainers.newSizedCollection(javaClazz, size);
                         int idx = 0;
 
                         // Positional, with each field's name for a rejected value (see the map branch below).
@@ -6948,10 +6169,9 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                             addRowValue(coll, "Field", field.getName(), udtValue.getObject(idx++));
                         }
 
-                        // An immutable collection class gets a converted copy of the filled stand-in (see toRowClass).
-                        return (T) toRowClass(coll, javaClazz);
+                        return RowContainers.finish(coll, javaClazz);
                     } else if (Map.class.isAssignableFrom(javaClazz)) {
-                        final Map<String, Object> map = N.newMap((Class<Map<String, Object>>) javaClazz, size);
+                        final Map<String, Object> map = newUdtMap(javaClazz, size);
                         // Read fields by position (as serialize() writes them): driver 3 resolves a String field name as a CQL
                         // identifier and lower-cases it unless quoted, so a case-sensitive field such as "firstName" is not
                         // found by its internal name. Each key is the name of the field at that position (positional
@@ -6966,11 +6186,10 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                             putRowValue(map, "Field", field.getName(), mapFieldValue(udtValue, udtValue.getObject(idx++), field.getType(), null, true));
                         }
 
-                        // An immutable map class gets a converted copy of the filled stand-in (see toRowClass).
-                        return (T) toRowClass(map, javaClazz);
-                    } else if (Beans.isBeanClass(javaClazz)) {
-                        // Positional, with this codec's field types (see UdtBeanBinding.read).
-                        return (T) beanBinding().read(udtValue, userType);
+                        checkMapSize(map, size);
+                        return RowContainers.finish(map, javaClazz);
+                    } else if (isStructBeanClass(javaClazz)) {
+                        return javaClazz.cast(readUdtBean(udtValue, userType, javaClazz, false));
                     } else {
                         throw new IllegalArgumentException(
                                 "Invalid Java class type: " + ClassUtil.getCanonicalClassName(javaClazz) + ". Expected: Collection, Map, or Bean class");
@@ -7000,7 +6219,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                     // such a codec now rejects every non-null value with IllegalArgumentException. For a Collection, Map or bean codec the value
                     // is a T, so the dispatch is unchanged (a Map subclass bean still takes the Map branch first).
                     if (Collection.class.isAssignableFrom(javaClazz)) {
-                        final Collection<Object> coll = (Collection<Object>) value;
+                        final Collection<?> coll = (Collection<?>) value;
 
                         if (coll.size() > userType.size()) {
                             throw new IllegalArgumentException(
@@ -7014,33 +6233,29 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                             setUdtFieldNamed(userType, udtValue, idx++, fields.next(), val, false);
                         }
                     } else if (Map.class.isAssignableFrom(javaClazz)) {
-                        final Map<String, Object> map = (Map<String, Object>) value;
+                        final Map<?, ?> map = (Map<?, ?>) value;
 
                         // WHY: a Map that names none of the UDT's fields (an empty one, a field name in another case, a typo) was
                         // written as a UDT of NULL fields, silently replacing the stored one; it is rejected, as at every depth of a
                         // UDT value (see toDriverStructValue). A UDT this codec reads names every field, so it is written back. Same
                         // rule as the 4.x executor.
-                        if (!isUdtFieldMap(userType, map)) {
+                        final Map<?, ?> fields = stableLookup(exactUdtFields(map));
+                        if (!isUdtFieldMap(userType, fields)) {
                             throw UdtFieldCodecNotFoundException.noFieldMap(userType, map);
                         }
 
                         int idx = 0;
 
                         for (final UserType.Field field : userType) {
-                            setUdtFieldNamed(userType, udtValue, idx++, field, getSafely(map, field.getName()), false);
+                            setUdtFieldNamed(userType, udtValue, idx++, field, fields.get(field.getName()), false);
                         }
-                    } else if (Beans.isBeanClass(javaClazz)) {
-                        final BeanInfo beanInfo = ParserUtil.getBeanInfo(javaClazz);
-                        //noinspection UnnecessaryLocalVariable
-                        final Object bean = value;
-                        final PropInfo[] propInfos = fieldPropInfos(beanInfo);
-                        PropInfo propInfo = null;
+                    } else if (isStructBeanClass(javaClazz)) {
+                        final UdtBeanBinding binding = udtBeanBinding(javaClazz, userType, CassandraExecutor::udtFieldNames);
                         int idx = 0;
 
                         for (final UserType.Field field : userType) {
-                            propInfo = propInfos[idx];
-
-                            setUdtFieldNamed(userType, udtValue, idx++, field, propInfo == null ? null : propInfo.getPropValue(bean), false);
+                            final PropInfo property = binding.property(idx);
+                            setUdtFieldNamed(userType, udtValue, idx++, field, property == null ? null : property.getPropValue(value), false);
                         }
                     } else {
                         throw new IllegalArgumentException(
@@ -7072,22 +6287,32 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
          * @param javaClazz the Java class to map to (a {@link Collection}, {@link Map}, or bean class)
          * @return a new UDT codec instance
          * @throws IllegalArgumentException if {@code cluster}, {@code keySpace}, {@code userTypeName}, or
-         *         {@code javaClazz} is {@code null}, or the keyspace is found but the named user type is not (the
-         *         lookup then yields a {@code null} user type), or {@code javaClazz} is a primitive type, which the
-         *         driver codec contract does not support
-         * @throws NullPointerException if the keyspace cannot be found in the metadata
+         *         {@code javaClazz} is {@code null}, or {@code javaClazz} is a primitive type
+         * @throws NoSuchElementException if the keyspace or named user type cannot be found
          * @throws RuntimeException if reading {@code cluster}'s metadata initializes the cluster and that fails (for example,
          *         a {@link NoHostAvailableException} when no host can be reached), or the cluster was closed or failed to
          *         initialize earlier (an {@link IllegalStateException})
          */
         public static <T> UDTCodec<T> create(final Cluster cluster, final String keySpace, final String userTypeName, final Class<T> javaClazz)
-                throws IllegalArgumentException, NullPointerException {
+                throws IllegalArgumentException, NoSuchElementException {
             N.checkArgNotNull(cluster, cs.cluster);
             N.checkArgNotNull(keySpace, cs.keySpace);
             N.checkArgNotNull(userTypeName, cs.userTypeName);
             N.checkArgNotNull(javaClazz, cs.javaClazz);
 
-            return create(cluster.getMetadata().getKeyspace(keySpace).getUserType(userTypeName), javaClazz);
+            final var keyspace = cluster.getMetadata().getKeyspace(keySpace);
+
+            if (keyspace == null) {
+                throw new NoSuchElementException("Unknown keyspace: " + keySpace);
+            }
+
+            final UserType type = keyspace.getUserType(userTypeName);
+
+            if (type == null) {
+                throw new NoSuchElementException("Unknown user-defined type: " + keySpace + "." + userTypeName);
+            }
+
+            return create(type, javaClazz);
         }
 
         /**
@@ -7271,8 +6496,19 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * Type codec (Driver 3.x) that stores arbitrary Java objects as JSON strings in
      * Cassandra {@code varchar} columns.
      *
-     * <p>On encode, the value is converted to JSON via {@code N.toJson(value)}; on
-     * decode, the column text is parsed back into {@code T} via {@code N.fromJson(...)}.
+     * <p>Values are encoded with {@link N#toJson(Object)}. Declared {@link Number} positions retain significant decimal
+     * digits, including typed elements and bean properties. Untyped containers and {@code Object} properties use
+     * ordinary numeric inference and may round to {@code Double}. Stored fractions such as {@code 2/3} and the
+     * floating-point spellings {@code NaN}, {@code Infinity} and {@code -Infinity} also round-trip as numbers.
+     * Decoding uses the declared map key type and
+     * {@link N#fromJson(String, Class)} for ordinary values.
+     * For {@link ByteBuffer} values the JSON codec writes bytes from zero up to the current position,
+     * exclusive. Decoded buffers are positioned at the end of the written bytes. Call {@link ByteBuffer#flip()}
+     * before reading them. Flip a duplicate when the buffer is a set member or a map key to keep its hash stable.
+     * If different binary values would merge as equal set elements or map keys, decoding fails with an
+     * {@link IllegalArgumentException}. Only identical decoded scalars or identical serialized composites
+     * count as repeated binary set members. Alternate encodings of the same bytes can therefore fail.
+     * A list preserves all values. Native CQL blobs use the buffer's remaining bytes.
      * The driver-facing string methods delegate CQL quoting and escaping to the underlying
      * {@code varchar} codec. A {@code null} reference is represented by the unquoted
      * {@code NULL} literal in string form and by a {@code null} buffer in binary form.</p>
@@ -7328,6 +6564,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
          * @param bytes the binary {@code varchar} payload, or {@code null}
          * @param protocolVersion the native protocol version negotiated with the cluster
          * @return the deserialized object, or {@code null} for a {@code null} payload
+         * @throws IllegalArgumentException if converted map keys collide or distinct binary set values become equal
          * @throws ParsingException if the decoded JSON syntax or structure cannot be read as {@code T}
          * @throws UncheckedIOException if a JSON value reader or converter reports an I/O failure while materializing {@code T}
          */
@@ -7346,12 +6583,13 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
          * @param value the CQL text literal to parse
          * @return the parsed object, or {@code null} for empty/{@code "NULL"} input
          * @throws InvalidTypeException if {@code value} is not a valid quoted CQL text literal
+         * @throws IllegalArgumentException if converted map keys collide or distinct binary set values become equal
          * @throws ParsingException if the decoded JSON syntax or structure cannot be read as {@code T}
          * @throws UncheckedIOException if a JSON value reader or converter reports an I/O failure while materializing {@code T}
          */
         @Override
         public T parse(final String value) throws InvalidTypeException, ParsingException, UncheckedIOException {
-            return Strings.isEmpty(value) || NULL_STR.equals(value) ? null : deserialize(stringTypeCodec.parse(value));
+            return Strings.isEmpty(value) || NULL_STR.equalsIgnoreCase(value) ? null : deserialize(stringTypeCodec.parse(value));
         }
 
         /**
@@ -7384,16 +6622,21 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         }
 
         /**
-         * Decodes a JSON string back into a Java object. Equivalent to
-         * {@code N.fromJson(value, javaClazz)}.
+         * Decodes a JSON string using the configured class and its property types.
          *
          * @param value the JSON string to deserialize
          * @return the deserialized object, or {@code null} for a {@code null} payload
+         * @throws IllegalArgumentException if converted map keys collide or distinct binary set values become equal
          * @throws ParsingException if the decoded JSON syntax or structure cannot be read as {@code T}
          * @throws UncheckedIOException if a JSON value reader or converter reports an I/O failure while materializing {@code T}
          */
         protected T deserialize(final String value) throws ParsingException, UncheckedIOException {
-            return value == null ? null : N.fromJson(value, javaClazz);
+            if (value == null) {
+                return null;
+            }
+
+            final Object fromJson = readDeclaredJson(javaClazz, value);
+            return fromJson == NOT_A_WRAPPER ? N.fromJson(value, javaClazz) : javaClazz.cast(fromJson);
         }
     }
 

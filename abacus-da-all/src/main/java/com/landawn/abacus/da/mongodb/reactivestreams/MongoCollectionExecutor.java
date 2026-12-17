@@ -14,19 +14,13 @@
 
 package com.landawn.abacus.da.mongodb.reactivestreams;
 
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Date;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
-import java.util.TimeZone;
 
-import org.bson.BsonDocument;
-import org.bson.BsonValue;
 import org.bson.Document;
 import org.bson.codecs.configuration.CodecConfigurationException;
 import org.bson.conversions.Bson;
@@ -37,14 +31,14 @@ import org.bson.types.Symbol;
 
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.da.cs;
+import com.landawn.abacus.da.mongodb.MongoCollectionSupport;
+import com.landawn.abacus.da.mongodb.MongoCollectionSupport.DocumentColumns;
+import com.landawn.abacus.da.mongodb.MongoCollectionSupport.ProjectedColumn;
 import com.landawn.abacus.da.mongodb.MongoDBBase;
-import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.RowDataset;
 import com.landawn.abacus.util.function.Function;
-import com.mongodb.BasicDBObject;
 import com.mongodb.MongoException;
 import com.mongodb.bulk.BulkWriteResult;
 import com.mongodb.client.model.BulkWriteOptions;
@@ -191,6 +185,16 @@ import reactor.core.publisher.Mono;
  * {@code Nullable}-vs-{@code Optional}) distinction those blocking siblings exist for does not
  * apply here — {@code get} and {@link #queryForSingleValue(String, Bson, Class)} cover both.</p>
  *
+ * <p>For named Dataset projections of bean rows, ordinary columns use the converted Java properties.
+ * An exact Java property name takes priority over a declared {@code @Column} name, and an exact
+ * column name takes priority over a case variant. The {@code _id} column uses the mapped identifier
+ * when available. Dotted columns retain the nested BSON values after the document has been successfully
+ * mapped to the bean. An invalid value can therefore fail the mapping even for a dotted column.</p>
+ *
+ * <p>For {@code queryForSingleValue}, a projected array read as a {@code SequencedSet} keeps the first
+ * occurrence of each value. A projected document read as a {@code SequencedMap} preserves field order.
+ * An {@code ImmutableBiMap} requires distinct values.</p>
+ *
  * <h3 id="single-value-rows">Single-Value Dataset Row Types:</h3>
  * <p>Besides a bean, a {@code Map} or a {@link Document} class, the Dataset {@code query} overloads accept as {@code rowType} a
  * single-value class: a class that passes the row-type check because {@code Beans.isBeanClass} accepts it for its getters (a
@@ -234,41 +238,6 @@ import reactor.core.publisher.Mono;
  * @see <a href="https://www.reactive-streams.org/">Reactive Streams Specification</a>
  */
 public final class MongoCollectionExecutor {
-
-    /**
-     * The prefix shared by all MongoDB operator keys ({@code "$"}).
-     */
-    static final String _$ = "$";
-
-    /**
-     * The MongoDB {@code $set} update operator key.
-     */
-    static final String _$SET = "$set";
-
-    /**
-     * The MongoDB {@code $expr} query operator key.
-     */
-    static final String _$EXPR = "$expr";
-
-    /**
-     * The MongoDB {@code $literal} aggregation operator key.
-     */
-    static final String _$LITERAL = "$literal";
-
-    /**
-     * The MongoDB {@code $group} aggregation stage key.
-     */
-    static final String _$GROUP = "$group";
-
-    /**
-     * The MongoDB {@code $sum} aggregation accumulator key.
-     */
-    static final String _$SUM = "$sum";
-
-    /**
-     * The field name ({@code "count"}) holding the per-group document count in group-by aggregations.
-     */
-    static final String _COUNT = MongoDBBase.GROUP_COUNT_FIELD;
 
     private final MongoCollection<Document> coll;
 
@@ -357,7 +326,7 @@ public final class MongoCollectionExecutor {
      * @see ObjectId
      */
     public Mono<Boolean> exists(final String objectId) throws IllegalArgumentException, CodecConfigurationException, IllegalStateException {
-        return exists(createObjectId(objectId));
+        return exists(MongoCollectionSupport.createObjectId(objectId));
     }
 
     /**
@@ -457,7 +426,7 @@ public final class MongoCollectionExecutor {
      * Long zero = executor.count().block();                      // 0L when the collection has no documents
      *
      * // Edge: cold — calling count() issues no query until something subscribes.
-     * Mono<Long> notRunYet = executor.count();                   // no countDocuments() call yet
+     * Mono<Long> notRunYet = executor.count();                   // no database I/O until subscription
      * }</pre>
      *
      * <p>After subscription, the returned publisher signals a {@link MongoException} if the MongoDB read command fails.</p>
@@ -492,7 +461,7 @@ public final class MongoCollectionExecutor {
      * // Edge: a filter that matches nothing -> emits 0L (never completes empty).
      * Long none = executor.count(Filters.eq("status", "no-such")).block(); // 0L
      *
-     * // Edge: cold — no countDocuments() call is issued until subscription.
+     * // The driver issues the count command on subscription.
      * Mono<Long> notRunYet = executor.count(activeFilter);       // nothing sent to the server yet
      * }</pre>
      *
@@ -685,7 +654,7 @@ public final class MongoCollectionExecutor {
      * @see com.landawn.abacus.da.mongodb.MongoCollectionExecutor#get(String)
      */
     public Mono<Document> get(final String objectId) throws IllegalArgumentException {
-        return get(createObjectId(objectId));
+        return get(MongoCollectionSupport.createObjectId(objectId));
     }
 
     /**
@@ -751,7 +720,7 @@ public final class MongoCollectionExecutor {
      * @see ObjectId
      */
     public <T> Mono<T> get(final String objectId, final Class<T> rowType) throws IllegalArgumentException {
-        return get(createObjectId(objectId), rowType);
+        return get(MongoCollectionSupport.createObjectId(objectId), rowType);
     }
 
     /**
@@ -822,7 +791,7 @@ public final class MongoCollectionExecutor {
      * @see com.mongodb.client.model.Projections
      */
     public <T> Mono<T> get(final String objectId, final Collection<String> selectPropNames, final Class<T> rowType) throws IllegalArgumentException {
-        return get(createObjectId(objectId), selectPropNames, rowType);
+        return get(MongoCollectionSupport.createObjectId(objectId), selectPropNames, rowType);
     }
 
     /**
@@ -884,7 +853,7 @@ public final class MongoCollectionExecutor {
      *
      * // Edge: no document matches -> Mono completes EMPTY (no onNext).
      * executor.findFirst(Filters.eq("status", "no-such"))
-     *         .subscribe(d -> {}, e -> {}, () -> System.out.println("none")); // prints "none"
+     *         .hasElement().subscribe(System.out::println); // false
      *
      * // Negative: a null filter is rejected with IllegalArgumentException, thrown synchronously
      * // at the call site (before any Mono is returned).
@@ -997,7 +966,7 @@ public final class MongoCollectionExecutor {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Collection<String> fields = Arrays.asList("name", "score");
-     * Bson sort = Sorts.descending("score");
+     * Bson sort = Sorts.descending("score", "_id");
      * Mono<User> topUser = executor.findFirst(fields, filter, sort, User.class);
      * }</pre>
      *
@@ -1009,7 +978,7 @@ public final class MongoCollectionExecutor {
      *        in it is not rejected when this method is called: the driver signals an {@link IllegalArgumentException} on subscription,
      *        when it encodes the projection
      * @param filter the query filter to match documents against (must not be null)
-     * @param sort the sort criteria to determine document order (null for natural order)
+     * @param sort the sort criteria to determine document order (null for unspecified order)
      * @param rowType the Class representing the target type for conversion
      * @return a Mono that emits the first matching document converted to type T, or empty if no match
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
@@ -1053,7 +1022,7 @@ public final class MongoCollectionExecutor {
      * @param <T> the type to convert the document to
      * @param projection the Bson projection specification for fields to include/exclude (null for all fields)
      * @param filter the query filter to match documents against (must not be null)
-     * @param sort the sort criteria to determine document order (null for natural order)
+     * @param sort the sort criteria to determine document order (null for unspecified order)
      * @param rowType the Class representing the target type for conversion
      * @return a Mono that emits the first matching document converted to type T, or empty if no match
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
@@ -1092,7 +1061,7 @@ public final class MongoCollectionExecutor {
      *
      * // Edge: no document matches -> Flux completes EMPTY.
      * executor.list(Filters.eq("status", "no-such"))
-     *         .subscribe(d -> {}, e -> {}, () -> System.out.println("empty")); // prints "empty"
+     *         .hasElements().subscribe(System.out::println); // false
      *
      * // Negative: a null filter is rejected with IllegalArgumentException, thrown synchronously
      * // at the call site (before any Flux is returned).
@@ -1218,7 +1187,7 @@ public final class MongoCollectionExecutor {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Collection<String> fields = Arrays.asList("id", "name", "score");
+     * Collection<String> fields = Arrays.asList("name", "score");
      * Flux<User> topScorers = executor.list(fields, filter, 0, 10, User.class);
      * }</pre>
      *
@@ -1255,7 +1224,7 @@ public final class MongoCollectionExecutor {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Collection<String> fields = Arrays.asList("name", "score");
-     * Bson sort = Sorts.descending("score");
+     * Bson sort = Sorts.descending("score", "_id");
      * Flux<User> leaderboard = executor.list(fields, filter, sort, User.class);
      * }</pre>
      *
@@ -1267,7 +1236,7 @@ public final class MongoCollectionExecutor {
      *        in it is not rejected when this method is called: the driver signals an {@link IllegalArgumentException} on subscription,
      *        when it encodes the projection
      * @param filter the query filter to match documents against (must not be null)
-     * @param sort the sort criteria to determine document order (null for natural order)
+     * @param sort the sort criteria to determine document order (null for unspecified order)
      * @param rowType the Class representing the target type for conversion
      * @return a Flux that emits sorted matching documents with projected fields, converted to type T
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
@@ -1295,7 +1264,7 @@ public final class MongoCollectionExecutor {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Collection<String> fields = Arrays.asList("name", "department", "salary");
-     * Bson sort = Sorts.orderBy(Sorts.ascending("department"), Sorts.descending("salary"));
+     * Bson sort = Sorts.orderBy(Sorts.ascending("department"), Sorts.descending("salary", "_id"));
      * Flux<Employee> topEarners = executor.list(fields, filter, sort, 0, 5, Employee.class);
      * }</pre>
      *
@@ -1307,7 +1276,7 @@ public final class MongoCollectionExecutor {
      *        in it is not rejected when this method is called: when {@code count} is positive, the driver signals an
      *        {@link IllegalArgumentException} on subscription, when it encodes the projection (a {@code count} of 0 sends no projection)
      * @param filter the query filter to match documents against (must not be null)
-     * @param sort the sort criteria to determine document order (null for natural order)
+     * @param sort the sort criteria to determine document order (null for unspecified order)
      * @param offset the number of documents to skip before returning results
      * @param count the maximum number of documents to return
      * @param rowType an entity class with getter/setter methods, Map.class, or basic single value type
@@ -1357,7 +1326,7 @@ public final class MongoCollectionExecutor {
      * @param <T> the type to convert documents to
      * @param projection the Bson projection specification for fields to include/exclude (null for all fields)
      * @param filter the query filter to match documents against (must not be null)
-     * @param sort the sort criteria to determine document order (null for natural order)
+     * @param sort the sort criteria to determine document order (null for unspecified order)
      * @param rowType the Class representing the target type for conversion
      * @return a Flux that emits all matching sorted documents with projection, converted to type T
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
@@ -1389,7 +1358,7 @@ public final class MongoCollectionExecutor {
      * @param <T> the type to convert documents to
      * @param projection the Bson projection specification for fields to include/exclude (null for all fields)
      * @param filter the query filter to match documents against (must not be null)
-     * @param sort the sort criteria to determine document order (null for natural order)
+     * @param sort the sort criteria to determine document order (null for unspecified order)
      * @param offset the number of documents to skip before returning results
      * @param count the maximum number of documents to return
      * @param rowType an entity class with getter/setter methods, Map.class, or basic single value type
@@ -1439,10 +1408,8 @@ public final class MongoCollectionExecutor {
      *                          .block();                          // false when no doc / no field
      *
      * // Edge: no document matches the filter -> Mono completes EMPTY (onComplete, no onNext).
-     * executor.queryForBoolean("isActive", Filters.eq("userId", "missing")).subscribe(
-     *     v -> handleValue(v),                     // never called: no value emitted
-     *     err -> handleError(err),                 // never called: no error
-     *     () -> System.out.println("no value"));   // prints "no value"
+     * executor.queryForBoolean("isActive", Filters.eq("userId", "missing"))
+     *         .hasElement().subscribe(System.out::println); // false
      *
      * // Edge: matching document but the "isActive" field is absent/null -> also completes EMPTY
      * // (the Boolean.class wrapper means there is NO bogus 'false' default).
@@ -1496,7 +1463,7 @@ public final class MongoCollectionExecutor {
      *
      * // Edge: no match or missing/null field -> Mono completes EMPTY (no onNext).
      * executor.queryForChar("grade", Filters.eq("studentId", "nope"))
-     *         .subscribe(g2 -> {}, e -> {}, () -> System.out.println("absent")); // prints "absent"
+     *         .hasElement().subscribe(System.out::println); // false
      *
      * // Negative: a null propName throws IllegalArgumentException synchronously (at call time,
      * // before any Mono is returned), because propName is validated eagerly.
@@ -1544,7 +1511,7 @@ public final class MongoCollectionExecutor {
      *
      * // Edge: no match or missing/null field -> Mono completes EMPTY.
      * executor.queryForByte("statusCode", Filters.eq("recordId", "x"))
-     *         .subscribe(b -> {}, e -> {}, () -> System.out.println("absent")); // prints "absent"
+     *         .hasElement().subscribe(System.out::println); // false
      *
      * // Negative: an empty propName throws IllegalArgumentException synchronously (at call time,
      * // before any Mono is returned), because propName is validated eagerly.
@@ -1595,7 +1562,7 @@ public final class MongoCollectionExecutor {
      *
      * // Edge: no match or missing/null field -> Mono completes EMPTY.
      * executor.queryForShort("quantity", Filters.eq("productId", "x"))
-     *         .subscribe(v -> {}, e -> {}, () -> System.out.println("absent")); // prints "absent"
+     *         .hasElement().subscribe(System.out::println); // false
      *
      * // Negative: a null propName throws IllegalArgumentException synchronously (at call time,
      * // before any Mono is returned), because propName is validated eagerly.
@@ -1646,7 +1613,7 @@ public final class MongoCollectionExecutor {
      *
      * // Edge: no match or missing/null field -> Mono completes EMPTY (no fabricated 0).
      * executor.queryForInt("age", Filters.eq("userId", "missing"))
-     *         .subscribe(v -> {}, e -> {}, () -> System.out.println("absent")); // prints "absent"
+     *         .hasElement().subscribe(System.out::println); // false
      *
      * // Negative: an empty propName throws IllegalArgumentException synchronously (at call time,
      * // before any Mono is returned), because propName is validated eagerly.
@@ -1697,7 +1664,7 @@ public final class MongoCollectionExecutor {
      *
      * // Edge: no match or missing/null field -> Mono completes EMPTY (no fabricated 0L).
      * executor.queryForLong("timestamp", Filters.eq("eventId", "nope"))
-     *         .subscribe(v -> {}, e -> {}, () -> System.out.println("absent")); // prints "absent"
+     *         .hasElement().subscribe(System.out::println); // false
      *
      * // Negative: a null propName throws IllegalArgumentException synchronously (at call time,
      * // before any Mono is returned), because propName is validated eagerly.
@@ -1748,7 +1715,7 @@ public final class MongoCollectionExecutor {
      *
      * // Edge: no match or missing/null field -> Mono completes EMPTY (no fabricated 0.0f).
      * executor.queryForFloat("rating", Filters.eq("productId", "x"))
-     *         .subscribe(v -> {}, e -> {}, () -> System.out.println("absent")); // prints "absent"
+     *         .hasElement().subscribe(System.out::println); // false
      *
      * // Negative: an empty propName throws IllegalArgumentException synchronously (at call time,
      * // before any Mono is returned), because propName is validated eagerly.
@@ -1797,7 +1764,7 @@ public final class MongoCollectionExecutor {
      *
      * // Edge: no match or missing/null field -> Mono completes EMPTY (no fabricated 0.0d).
      * executor.queryForDouble("price", Filters.eq("itemId", "x"))
-     *         .subscribe(v -> {}, e -> {}, () -> System.out.println("absent")); // prints "absent"
+     *         .hasElement().subscribe(System.out::println); // false
      *
      * // Negative: a null propName throws IllegalArgumentException synchronously (at call time,
      * // before any Mono is returned), because propName is validated eagerly.
@@ -1830,9 +1797,9 @@ public final class MongoCollectionExecutor {
      *
      * <p><b>Empty vs. present semantics:</b> the returned {@code Mono} completes <i>empty</i> when no
      * document matches the filter, or when a matching document's named field is absent or BSON null.
-     * Otherwise it emits the converted {@code String} value and then completes. Subscribers that need
-     * to distinguish "no document matched" from "document matched but value is null" should use the
-     * blocking sync API or supply a default via {@code defaultIfEmpty(...)}.</p>
+     * Otherwise it emits the converted {@code String} value and then completes. To distinguish
+     * a missing document from a missing or null value, use {@link #findFirst(Bson)} and inspect
+     * the returned document. {@code defaultIfEmpty(...)} supplies one fallback for all three cases.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1846,7 +1813,7 @@ public final class MongoCollectionExecutor {
      *
      * // Edge: no match or missing/null field -> Mono completes EMPTY (no onNext).
      * executor.queryForString("username", Filters.eq("userId", "missing"))
-     *         .subscribe(v -> {}, e -> {}, () -> System.out.println("absent")); // prints "absent"
+     *         .hasElement().subscribe(System.out::println); // false
      *
      * // Negative: an empty propName throws IllegalArgumentException synchronously (at call time,
      * // before any Mono is returned), because propName is validated eagerly.
@@ -1893,7 +1860,7 @@ public final class MongoCollectionExecutor {
      *
      * // Edge: no match or missing/null field -> Mono completes EMPTY (no onNext).
      * executor.queryForDate("createdAt", Filters.eq("recordId", "x"))
-     *         .subscribe(v -> {}, e -> {}, () -> System.out.println("absent")); // prints "absent"
+     *         .hasElement().subscribe(System.out::println); // false
      *
      * // Negative: a null propName throws IllegalArgumentException synchronously (at call time,
      * // before any Mono is returned), because propName is validated eagerly.
@@ -1941,7 +1908,7 @@ public final class MongoCollectionExecutor {
      *
      * // Edge: no match or missing/null field -> Mono completes EMPTY (no onNext).
      * executor.queryForDate("lastModified", Filters.eq("docId", "x"), Timestamp.class)
-     *         .subscribe(v -> {}, e -> {}, () -> System.out.println("absent")); // prints "absent"
+     *         .hasElement().subscribe(System.out::println); // false
      *
      * // Negative: null valueType -> IllegalArgumentException is thrown synchronously at the call site
      * // (before any Mono is returned), because valueType is validated eagerly.
@@ -1995,16 +1962,10 @@ public final class MongoCollectionExecutor {
      * <p><b>Empty vs. present semantics:</b> the returned {@code Mono} completes <i>empty</i> when no
      * document matches the filter, or when a matching document's named field is absent or BSON null (or
      * holds a value that converts to {@code null}, such as empty text requested as a number or date).
-     * Otherwise it emits the converted value and then completes. Subscribers cannot distinguish "no
-     * document matched" from "document matched but value is null" purely from the reactive signal —
-     * use the blocking sync API ({@link com.landawn.abacus.da.mongodb.MongoCollectionExecutor}) when
-     * that distinction is required. Exception: for a <i>primitive</i> {@code valueType} (for example
-     * {@code int.class}), a matched document whose field is absent or BSON null is converted to the
-     * primitive default (for example {@code 0}), which is emitted instead of completing empty; use the
-     * wrapper type (for example {@code Integer.class}) to get the empty-{@code Mono} behavior. Likewise a holder
-     * {@code valueType} whose default value is not {@code null} (such as {@code Optional.class}, {@code OptionalInt.class},
-     * {@code Nullable.class} or {@code Holder.class}) emits its empty holder, such as {@code Optional.empty()}, for such a
-     * matched document.</p>
+     * Otherwise it emits the converted value and then completes. Use {@link #findFirst(Bson)}
+     * to inspect whether a document matched. For a nonempty matching document with a missing or null field,
+     * a primitive target such as {@code int.class} emits its default value. A holder target such as
+     * {@code Optional.class} or {@code Nullable.class} emits an empty holder.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2020,7 +1981,7 @@ public final class MongoCollectionExecutor {
      * // Edge: no match, or matched document whose "balance" field is absent/null
      * // -> Mono completes EMPTY (no onNext); there is no separate "matched but null" signal.
      * executor.queryForSingleValue("balance", Filters.eq("accountId", "x"), BigDecimal.class)
-     *         .subscribe(b -> {}, e -> {}, () -> System.out.println("absent")); // prints "absent"
+     *         .hasElement().subscribe(System.out::println); // false
      *
      * // Negative: an empty propName or a null valueType throws IllegalArgumentException synchronously
      * // (at call time, before any Mono is returned), because both are validated eagerly.
@@ -2050,27 +2011,11 @@ public final class MongoCollectionExecutor {
         N.checkArgNotNull(filter, cs.filter);
         N.checkArgNotNull(valueType, cs.valueType);
 
-        final List<String> path = propName.indexOf('.') >= 0 ? splitPath(propName) : null;
+        final List<String> path = propName.indexOf('.') >= 0 ? MongoDBBase.splitPath(propName) : null;
 
         return query(Collections.singletonList(propName), filter, null, 0, 1).next()
                 .mapNotNull(doc -> N.isEmpty(doc) ? null
                         : MongoDB.convertBsonValue(path == null ? doc.get(propName) : doc.getEmbedded(path, Object.class), valueType));
-    }
-
-    // Preserves empty segments (unlike String.split("\\."), which strips trailing empty strings so "." yields []
-    // and "address." yields ["address"]), matching MongoDB's empty-field-name path semantics and avoiding regex overhead.
-    // Same result as MongoDBBase.splitPath, which is package-private to com.landawn.abacus.da.mongodb and so not reachable here.
-    private static List<String> splitPath(final String path) {
-        final List<String> segments = new ArrayList<>(4);
-        int start = 0;
-
-        for (int dot = path.indexOf('.'); dot >= 0; dot = path.indexOf('.', start)) {
-            segments.add(path.substring(start, dot));
-            start = dot + 1;
-        }
-
-        segments.add(path.substring(start));
-        return segments;
     }
 
     /**
@@ -2082,9 +2027,8 @@ public final class MongoCollectionExecutor {
      * when no documents match, the {@code Mono} emits an empty {@code Dataset} rather than
      * completing empty.</p>
      *
-     * <p><b>Note:</b> all matching documents are materialised into memory before the {@code
-     * Dataset} is emitted, so this is not suitable for very large result sets — use
-     * {@link #list(Bson)} (streaming {@code Flux}) instead in that case.</p>
+     * <p>The result retains all returned cells in memory. For incremental processing of large
+     * result sets, use the {@code Flux} returned by {@link #list(Bson)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2120,9 +2064,9 @@ public final class MongoCollectionExecutor {
     /**
      * Executes a query and returns results as a typed {@link Dataset}.
      *
-     * <p>Materialises every matching document into memory, then emits a single {@code Dataset}
-     * whose row schema is derived from {@code rowType}. Even when no documents match, an empty
-     * {@code Dataset} is emitted (the {@code Mono} does not complete empty).</p>
+     * <p>Emits one {@code Dataset} whose schema depends on {@code rowType}. Plain {@code Document}
+     * and {@code Map} results accumulate columns as documents arrive. Other targets can require
+     * buffering the returned documents for conversion. A query with no matches emits an empty Dataset.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2227,7 +2171,7 @@ public final class MongoCollectionExecutor {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Collection<String> fields = Arrays.asList("id", "name", "email");
+     * Collection<String> fields = Arrays.asList("name", "email");
      * Mono<Dataset> userData = executor.query(fields, filter, 0, 50, User.class);
      * }</pre>
      *
@@ -2265,7 +2209,7 @@ public final class MongoCollectionExecutor {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Collection<String> fields = Arrays.asList("name", "score");
-     * Bson sort = Sorts.descending("score");
+     * Bson sort = Sorts.descending("score", "_id");
      * Mono<Dataset> leaderboard = executor.query(fields, filter, sort, Player.class);
      * }</pre>
      *
@@ -2275,7 +2219,7 @@ public final class MongoCollectionExecutor {
      * @param selectPropNames the collection of field names to include in the projection (null/empty selects all fields); each name is a
      *        Dataset column, so a null or duplicated name makes the publisher signal an {@link IllegalArgumentException} on subscription
      * @param filter the query filter to match documents against (must not be null)
-     * @param sort the sort criteria to determine document order (null for natural order)
+     * @param sort the sort criteria to determine document order (null for unspecified order)
      * @param rowType the non-null Dataset row type: a bean class, a Map or {@link Document} class, or a single-value class (see
      *        {@linkplain MongoCollectionExecutor##single-value-rows Single-Value Dataset Row Types}), which needs exactly one selected
      *        field: the Dataset then has that one column, each cell the field's value converted to {@code rowType} ({@code null} when it
@@ -2297,9 +2241,9 @@ public final class MongoCollectionExecutor {
      * <p>Performs a query with complete control over projection, filtering, sorting,
      * and pagination, returning results in a Dataset structure for advanced data processing. A dotted field
      * name such as {@code "address.city"} becomes a column holding the nested value, read from the returned
-     * document rather than converted through {@code rowType} (except in the single-field case below); a dotted path that
-     * traverses a non-null value that is not a {@link Document} (such as an array) fails with a {@link ClassCastException}
-     * signalled through the publisher.</p>
+     * document after any required bean conversion succeeds (except in the single-value case below).
+     * Traversing a non-null value other than a {@link Document} (such as an array) signals a
+     * {@link ClassCastException} through the publisher.</p>
      *
      * <p>Exception: when exactly one field is selected and {@code rowType} is a single-value class accepted as a row type,
      * that is a BSON value class (such as {@link org.bson.types.Binary}, {@link org.bson.types.Code} or {@link org.bson.BsonString})
@@ -2315,8 +2259,8 @@ public final class MongoCollectionExecutor {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Collection<String> fields = Arrays.asList("id", "name", "salary");
-     * Bson sort = Sorts.descending("salary");
+     * Collection<String> fields = Arrays.asList("name", "salary");
+     * Bson sort = Sorts.descending("salary", "_id");
      * Mono<Dataset> topEarners = executor.query(fields, filter, sort, 0, 10, Employee.class);
      * }</pre>
      *
@@ -2326,7 +2270,7 @@ public final class MongoCollectionExecutor {
      * @param selectPropNames the collection of field names to include in the projection (null/empty selects all fields); each name is a
      *        Dataset column, so a null or duplicated name makes the publisher signal an {@link IllegalArgumentException} on subscription
      * @param filter the query filter to match documents against (must not be null)
-     * @param sort the sort criteria to determine document order (null for natural order)
+     * @param sort the sort criteria to determine document order (null for unspecified order)
      * @param offset the number of documents to skip before returning results
      * @param count the maximum number of documents to return
      * @param rowType the non-null Dataset row type: a bean class, a Map or {@link Document} class, or a single-value class (see
@@ -2347,7 +2291,7 @@ public final class MongoCollectionExecutor {
         MongoDB.checkResultClass(rowType);
 
         if (N.isEmpty(selectPropNames)) {
-            return query(selectPropNames, filter, sort, offset, count).collectList().map(rowList -> MongoDB.extractData(rowList, rowType));
+            return readDataset(query(selectPropNames, filter, sort, offset, count), null, rowType);
         }
 
         // Snapshot the names now: the projection is built from them when this method is called, but the Dataset columns are
@@ -2360,95 +2304,36 @@ public final class MongoCollectionExecutor {
         // building or subscribing the find publisher (extractData would reject it too, but only after every row was fetched).
         // WHY a supplier: Mono.error(Throwable) hands one instance, built at assembly, to every subscriber, so an operator that
         // adds a suppressed exception or rewrites the stack trace of one subscriber's error changed every other subscriber's.
-        if (N.newHashSet(propNames).size() != propNames.size()) {
+        if (N.containsDuplicates(propNames)) {
             return Mono.error(() -> new IllegalArgumentException("Duplicated column names found in: " + propNames));
         }
 
-        if (!rowType.isAssignableFrom(Document.class) && isSingleValueType(rowType) && propNames.size() == 1 && propNames.get(0) != null) {
-            // BSON value classes that have a getter (Binary, Code, Symbol, BsonString, BsonInt32, BsonBinary, BsonDateTime, ...) pass
-            // checkResultClass via Beans.isBeanClass (others, e.g. BsonValue itself, BsonNumber, BsonArray, BsonObjectId, BsonNull, BsonTimestamp,
-            // BsonMinKey, BsonMaxKey and BsonUndefined, are rejected there), but represent a single scalar value rather than a bean of accessors: extract the named (possibly dotted) field
-            // directly so a missing field becomes a null cell instead of converting _id, and a dotted field converts the leaf. So do
-            // the other classes that pass checkResultClass that way but have no bean Type (GregorianCalendar, MutableBoolean, Holder,
-            // Triple, ...).
-            final String propName = propNames.get(0);
-            final List<String> path = propName.indexOf('.') >= 0 ? splitPath(propName) : null;
-
-            return query(propNames, filter, sort, offset, count).collectList()
-                    .map(rowList -> extractSingleValueColumnData(propNames, propName, path, rowList, rowType));
-        }
-
-        if (!hasDottedName(propNames)) {
-            return query(propNames, filter, sort, offset, count).collectList().map(rowList -> MongoDB.extractData(propNames, rowList, rowType));
-        } else {
-            return query(propNames, filter, sort, offset, count).collectList().map(rowList -> extractDataWithDottedColumns(propNames, rowList, rowType));
-        }
+        return readDataset(query(propNames, filter, sort, offset, count), propNames, rowType);
     }
 
-    private static boolean hasDottedName(final Collection<String> propNames) {
-        for (final String propName : propNames) {
-            if (propName != null && propName.indexOf('.') >= 0) {
-                return true;
-            }
+    private static Mono<Dataset> readDataset(final Flux<Document> rows, final List<String> propNames, final Class<?> rowType) {
+        if (rowType == Document.class || rowType == Map.class) {
+            return rows.collect(() -> new DocumentColumns(propNames), DocumentColumns::accept).map(DocumentColumns::toDataset);
         }
 
-        return false;
-    }
-
-    private static Dataset extractSingleValueColumnData(final List<String> propNames, final String propName, final List<String> path,
-            final List<Document> rowList, final Class<?> rowType) {
-        // Built as the one column directly (no per-row one-entry map read back by N.newDataset).
-        final List<Object> column = new ArrayList<>(rowList.size());
-
-        for (final Document doc : rowList) {
-            if (doc == null) {
-                column.add(null);
-            } else {
-                final Object raw = path == null ? doc.get(propName) : doc.getEmbedded(path, Object.class);
-                column.add(raw == null ? null : MongoDB.convertBsonValue(raw, rowType));
-            }
+        if (N.isEmpty(propNames)) {
+            return rows.collectList().map(list -> MongoDB.extractData(list, rowType));
         }
 
-        final List<List<Object>> columnList = new ArrayList<>(1);
-        columnList.add(column);
+        if (propNames.size() == 1 && propNames.get(0) != null && !rowType.isAssignableFrom(Document.class) && isSingleValueType(rowType)) {
+            final String name = propNames.get(0);
+            final var mapper = MongoCollectionSupport.scalarMapper(name, rowType);
 
-        return RowDataset.fromOwnedColumns(new ArrayList<>(propNames), columnList);
-    }
-
-    // A dotted name such as "address.city" is a valid projection, but MongoDB returns it nested ({address: {city: ...}})
-    // while Dataset columns are read by flat map key or bean property name, so its column came back all null.
-    // Resolve dotted columns from the returned documents instead (a path through a non-Document throws ClassCastException,
-    // as in list/findFirst/queryForSingleValue).
-    private static Dataset extractDataWithDottedColumns(final Collection<String> selectPropNames, final List<Document> rowList, final Class<?> rowType)
-            throws IllegalArgumentException, ClassCastException, RuntimeException {
-        final Dataset dataset = MongoDB.extractData(selectPropNames, rowList, rowType);
-
-        if (rowList.isEmpty()) {
-            return dataset;
+            // One mutable column per subscription. Retaining entire Documents here also kept their implicit _id
+            // and unselected nested values alive until the last row arrived.
+            return rows.collect(() -> new ProjectedColumn<>(mapper), ProjectedColumn::accept).map(column -> column.toDataset(name));
         }
 
-        // Overwrite only the dotted columns in place (one Dataset row per document, in order). Rebuilding the result with
-        // Dataset.columns(...) copied every column, so the whole result set was held in memory twice.
-        final List<String> columnNames = dataset.columnNames();
-        final int rowCount = rowList.size();
-
-        for (int columnIndex = 0, columnCount = columnNames.size(); columnIndex < columnCount; columnIndex++) {
-            final String columnName = columnNames.get(columnIndex);
-
-            if (columnName.indexOf('.') >= 0) {
-                final List<String> path = splitPath(columnName);
-
-                for (int rowIndex = 0; rowIndex < rowCount; rowIndex++) {
-                    final Document row = rowList.get(rowIndex);
-
-                    if (row != null) {
-                        dataset.set(rowIndex, columnIndex, row.getEmbedded(path, Object.class));
-                    }
-                }
-            }
+        if (MongoCollectionSupport.hasDottedName(propNames)) {
+            return rows.collectList().map(list -> MongoCollectionSupport.extractDottedColumns(propNames, list, rowType));
         }
 
-        return dataset;
+        return rows.collectList().map(list -> MongoDBBase.extractData(propNames, list, rowType));
     }
 
     /**
@@ -2468,7 +2353,7 @@ public final class MongoCollectionExecutor {
      *
      * @param projection the Bson projection specification for fields to include/exclude (null for all fields)
      * @param filter the query filter to match documents against (must not be null)
-     * @param sort the sort criteria to determine document order (null for natural order)
+     * @param sort the sort criteria to determine document order (null for unspecified order)
      * @param rowType the non-null Dataset row type: a bean class, a Map or {@link Document} class, or a single-value class (see
      *        {@linkplain MongoCollectionExecutor##single-value-rows Single-Value Dataset Row Types}), which needs a projection that leaves
      *        one field, so it must exclude {@code _id} unless {@code _id} is that field (for example
@@ -2503,7 +2388,7 @@ public final class MongoCollectionExecutor {
      *
      * @param projection the Bson projection specification for fields to include/exclude (null for all fields)
      * @param filter the query filter to match documents against (must not be null)
-     * @param sort the sort criteria to determine document order (null for natural order)
+     * @param sort the sort criteria to determine document order (null for unspecified order)
      * @param offset the number of documents to skip before returning results
      * @param count the maximum number of documents to return
      * @param rowType the non-null Dataset row type: a bean class, a Map or {@link Document} class, or a single-value class (see
@@ -2527,16 +2412,15 @@ public final class MongoCollectionExecutor {
         N.checkArgNotNegative(count, cs.count);
         MongoDB.checkResultClass(rowType);
 
-        return executeQuery(projection, filter, sort, offset, count).collectList().map(rowList -> MongoDB.extractData(rowList, rowType));
+        return readDataset(executeQuery(projection, filter, sort, offset, count), null, rowType);
     }
 
-    @SuppressWarnings("unchecked")
     private static <T> Function<Document, T> toEntity(final Class<T> rowType) {
         // Same short-circuit as list/findFirst (and the sync executor's toEntity): without it, readRow's scalar
         // fallback rejects a multi-field document requested as Object/Bson (and converts the sole value of a
         // single-field one) in typed aggregate/mapReduce/findOneAndXxx.
         if (rowType != null && rowType.isAssignableFrom(Document.class)) {
-            return doc -> (T) doc;
+            return rowType::cast;
         }
 
         final boolean singleValue = rowType != null && isSingleValueType(rowType);
@@ -2545,129 +2429,15 @@ public final class MongoCollectionExecutor {
     }
 
     private static <T> Function<Document, T> toEntity(final Class<T> rowType, final Collection<String> selectPropNames) {
-        if (hasSingleUniquePropName(selectPropNames) && isSingleValueType(rowType)) {
-            return singleFieldScalarMapper(selectPropNames.iterator().next(), rowType);
+        if (!rowType.isAssignableFrom(Document.class) && isSingleValueType(rowType) && MongoCollectionSupport.hasSingleUniquePropName(selectPropNames)) {
+            return MongoCollectionSupport.scalarMapper(selectPropNames.iterator().next(), rowType);
         }
 
         return toEntity(rowType);
     }
 
-    // A repeated name (["a", "a"]) counts as one: the projection holds that field once, so every returned document has the
-    // same single value field as for ["a"] and is read as that one value.
-    private static boolean hasSingleUniquePropName(final Collection<String> selectPropNames) {
-        if (N.isEmpty(selectPropNames)) {
-            return false;
-        }
-
-        if (selectPropNames.size() == 1) {
-            return true;
-        }
-
-        final Iterator<String> it = selectPropNames.iterator();
-        final String first = it.next();
-
-        while (it.hasNext()) {
-            if (!Objects.equals(first, it.next())) {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private static <T> Function<Document, T> singleFieldScalarMapper(final String propName, final Class<T> rowType) {
-        if (propName == null) {
-            // Defer null-propName validation to row mapping so publisher creation stays non-throwing when a null element
-            // is passed in selectPropNames (the driver fails projection encoding on subscription, or this fails on a mock row).
-            return doc -> {
-                if (doc == null) {
-                    return null;
-                }
-
-                N.checkArgNotNull(propName, cs.propName);
-                return null;
-            };
-        }
-
-        if (propName.indexOf('.') < 0) {
-            return doc -> {
-                if (doc == null) {
-                    return null;
-                }
-
-                final Object value = doc.get(propName);
-                return value == null ? null : MongoDB.convertBsonValue(value, rowType);
-            };
-        }
-
-        // The same mapper processes every result row, so parse a dotted path only once.
-        final List<String> path = splitPath(propName);
-
-        return doc -> {
-            if (doc == null) {
-                return null;
-            }
-
-            final Object value = doc.getEmbedded(path, Object.class);
-            return value == null ? null : MongoDB.convertBsonValue(value, rowType);
-        };
-    }
-
     private static boolean isSingleValueType(final Class<?> rowType) {
-        // Binary, Code, Symbol and most scalar BsonValues report a bean Type (they have getters), but readRow reads them as a single
-        // value. Classified as beans here, one selected field missing from a document had the document's _id converted (the
-        // Flux failed), and a dotted field or dotted group key converted its parent document (Code{code=null}).
-        // WHY TimeZone (and every subclass) too: MongoDBBase reads it as one value, the stored zone id, although its Type is a
-        // bean (getID/setID). Routed as a bean, a document lacking the one selected field had its _id read as the zone (a
-        // String _id naming a zone gave that zone, any other _id failed the Flux), and a dotted field or group key converted its
-        // parent document; the Dataset column of a dotted field held the unconverted String.
-        if (isBsonValueClass(rowType) || TimeZone.class.isAssignableFrom(rowType)) {
-            return true;
-        }
-
-        final Type<?> targetType = N.typeOf(rowType);
-
-        return targetType.isObjectArray() == false && targetType.isCollection() == false && targetType.isMap() == false && targetType.isBean() == false;
-    }
-
-    /**
-     * Whether a single-value grouping/distinct pipeline for {@code rowType} must drop the {@code null} group key server-side.
-     *
-     * <p>readRow converts an {@code {_id: null}} row to {@code N.defaultValueOf(rowType)}. A {@code null} result is discarded
-     * by the publisher (Reactive Streams forbids {@code null} elements), but a primitive default ({@code 0}, {@code false}) or a
-     * non-null empty holder ({@code Optional.empty()}, {@code OptionalInt.empty()}, {@code Nullable.empty()}, ...) would be
-     * emitted as if it were a group, so those row types get the {@link #nonNullGroupKeyMatch(String)} stage. Shared by
-     * {@link MongoCollectionMapper#distinct(String)} and mirrors the blocking {@code MongoCollectionExecutor} rule.</p>
-     *
-     * @param rowType the single-value row type
-     * @return {@code true} if the null-key group must be excluded
-     */
-    static boolean excludesNullGroupKey(final Class<?> rowType) {
-        return rowType.isPrimitive() || N.defaultValueOf(rowType) != null;
-    }
-
-    /**
-     * Builds the {@code $match} stage that drops only the group whose key at {@code keyPath} is {@code null}, missing or
-     * undefined: {@code {$match: {$expr: {$ne: [{$ifNull: ["$<keyPath>", null]}, null]}}}}.
-     *
-     * <p>The query form {@code {<keyPath>: {$ne: null}}} is not used because query equality to {@code null} also matches an
-     * array that contains a {@code null} element, so it would silently drop real array keys such as {@code [null]} or
-     * {@code [1, null]}. The aggregation {@code $ne} compares the key as a whole value, and {@code $ifNull} folds a missing
-     * or undefined key into {@code null} (aggregation {@code $ne} alone treats a missing field as different from {@code null}).
-     * Shared by {@link MongoCollectionMapper#distinct(String)}; mirrors the blocking {@code MongoCollectionExecutor} stage.</p>
-     *
-     * @param keyPath the path of the group key in the {@code $group} output, such as {@code "_id"} or {@code "_id.a.b"}
-     * @return the {@code $match} stage
-     */
-    static Document nonNullGroupKeyMatch(final String keyPath) {
-        return new Document("$match",
-                new Document("$expr", new Document("$ne", Arrays.asList(new Document("$ifNull", Arrays.asList("$" + keyPath, null)), null))));
-    }
-
-    // Mirrors MongoDBBase.isBsonValueClass (package-private in another package): the BSON value types readRow reads as a single value.
-    private static boolean isBsonValueClass(final Class<?> cls) {
-        return Binary.class.isAssignableFrom(cls) || Code.class.isAssignableFrom(cls) || Symbol.class.isAssignableFrom(cls)
-                || (BsonValue.class.isAssignableFrom(cls) && !(Map.class.isAssignableFrom(cls) || Collection.class.isAssignableFrom(cls)));
+        return MongoCollectionSupport.isSingleValueType(rowType);
     }
 
     /**
@@ -2714,7 +2484,7 @@ public final class MongoCollectionExecutor {
         if (count == 0) {
             // The MongoDB driver treats limit(0) as "no limit" (return all matching documents).
             // A request for zero documents must yield zero documents, so use an always-false filter.
-            return Flux.from(coll.find(new Document(_$EXPR, false)));
+            return Flux.from(coll.find(new Document("$expr", false)));
         }
 
         FindPublisher<Document> findIterable = coll.find(filter);
@@ -2976,9 +2746,9 @@ public final class MongoCollectionExecutor {
         N.checkArgNotNull(obj, cs.obj);
 
         if (options == null) {
-            return Mono.from(coll.insertOne(toDocument(obj)));
+            return Mono.from(coll.insertOne(MongoCollectionSupport.writeDocument(obj)));
         } else {
-            return Mono.from(coll.insertOne(toDocument(obj), options));
+            return Mono.from(coll.insertOne(MongoCollectionSupport.writeDocument(obj), options));
         }
     }
 
@@ -3069,66 +2839,13 @@ public final class MongoCollectionExecutor {
             throws IllegalArgumentException, RuntimeException, CodecConfigurationException, IllegalStateException {
         N.checkArgNotEmpty(objList, cs.objList);
 
-        final List<Document> docs = toDocument(objList);
+        final List<Document> docs = MongoCollectionSupport.insertDocuments(objList);
 
         if (options == null) {
             return Mono.from(coll.insertMany(docs));
         } else {
             return Mono.from(coll.insertMany(docs, options));
         }
-    }
-
-    /**
-     * Converts the supplied value or batch to Documents, retaining existing Document instances.
-     *
-     * @param obj the source document, bean, map, or name/value array
-     * @return the converted document
-     * @throws IllegalArgumentException if {@code obj} is null or cannot be converted from a Map, bean, or array of String name/value pairs
-     * @throws RuntimeException if a bean property getter cannot be accessed or throws while constructing a document
-     */
-    private static Document toDocument(final Object obj) throws IllegalArgumentException, RuntimeException {
-        return obj instanceof Document ? (Document) obj : MongoDBBase.toDocument(obj);
-    }
-
-    /**
-     * Converts the supplied value or batch to Documents, retaining existing Document instances.
-     *
-     * @param objList the batch of documents or updates
-     * @return the converted documents
-     * @throws NullPointerException if {@code objList} is null (callers validate it first)
-     * @throws IllegalArgumentException if an element of {@code objList} is null or cannot be converted to a document
-     * @throws RuntimeException if a bean property getter cannot be accessed or throws while constructing a document
-     */
-    @SuppressWarnings("unchecked")
-    private static List<Document> toDocument(final Collection<?> objList) throws NullPointerException, IllegalArgumentException, RuntimeException {
-        boolean allDocuments = true;
-        int index = 0;
-
-        for (final Object obj : objList) {
-            if (obj == null) {
-                throw new IllegalArgumentException("'" + cs.objList + "' element at index " + index + " cannot be null");
-            }
-
-            if (!(obj instanceof Document)) {
-                allDocuments = false;
-            }
-
-            index++;
-        }
-
-        if (allDocuments) {
-            return objList instanceof List ? (List<Document>) objList : new ArrayList<>((Collection<Document>) objList);
-        }
-
-        final List<Document> docs = new ArrayList<>(objList.size());
-
-        for (final Object entity : objList) {
-            // Preserve caller-supplied Documents even in a heterogeneous batch. The driver may
-            // populate their generated _id values, just as it does for an all-Document batch.
-            docs.add(toDocument(entity));
-        }
-
-        return docs;
     }
 
     /**
@@ -3177,7 +2894,7 @@ public final class MongoCollectionExecutor {
      */
     public Mono<UpdateResult> updateOne(final String objectId, final Object update)
             throws IllegalArgumentException, RuntimeException, CodecConfigurationException, IllegalStateException {
-        return updateOne(createObjectId(objectId), update);
+        return updateOne(MongoCollectionSupport.createObjectId(objectId), update);
     }
 
     /**
@@ -3295,9 +3012,9 @@ public final class MongoCollectionExecutor {
         N.checkArgNotNull(filter, cs.filter);
 
         if (options == null) {
-            return Mono.from(coll.updateOne(filter, toBson(update)));
+            return Mono.from(coll.updateOne(filter, MongoCollectionSupport.updateDocument(update)));
         } else {
-            return Mono.from(coll.updateOne(filter, toBson(update), options));
+            return Mono.from(coll.updateOne(filter, MongoCollectionSupport.updateDocument(update), options));
         }
     }
 
@@ -3398,225 +3115,13 @@ public final class MongoCollectionExecutor {
             throws IllegalArgumentException, RuntimeException, CodecConfigurationException, IllegalStateException {
         N.checkArgNotNull(filter, cs.filter);
 
-        final List<Bson> updateToUse = toBson(objList);
+        final List<Bson> updateToUse = MongoCollectionSupport.updatePipeline(objList);
 
         if (options == null) {
             return Mono.from(coll.updateOne(filter, updateToUse));
         } else {
             return Mono.from(coll.updateOne(filter, updateToUse, options));
         }
-    }
-
-    /**
-     * Validates and parses a hexadecimal MongoDB object identifier.
-     *
-     * @param objectId the hexadecimal object identifier
-     * @return the parsed object identifier
-     * @throws IllegalArgumentException if {@code objectId} is null, empty, or not a 24-character hexadecimal ObjectId
-     */
-    private static ObjectId createObjectId(final String objectId) throws IllegalArgumentException {
-        N.checkArgNotEmpty(objectId, cs.objectId);
-
-        return new ObjectId(objectId);
-    }
-
-    /**
-     * Normalizes the supplied update or batch into BSON update documents.
-     *
-     * @param update the update to normalize
-     * @return the normalized BSON update
-     * @throws IllegalArgumentException if {@code update} is null, cannot be converted from a Map, bean, or name/value array, or produces a
-     *         Document, BasicDBObject, or BsonDocument with null field names, mixed operator and ordinary fields, or no fields after removing {@code _id}
-     * @throws RuntimeException if a bean property getter cannot be accessed or throws while constructing a document
-     */
-    private static Bson toBson(final Object update) throws IllegalArgumentException, RuntimeException {
-        return toBson(update, false);
-    }
-
-    private static final String EMPTY_UPDATE_MESSAGE = "The update payload is empty (no non-null updatable properties besides the immutable _id). This executor requires at least one updatable field";
-
-    /**
-     * Normalizes the supplied update into a BSON update document, as {@link #toBson(Object)} does, optionally as a stage of
-     * an aggregation-update pipeline.
-     *
-     * @param update the update to normalize
-     * @param pipelineStage whether the result is a pipeline stage: then the values of a converted non-{@code Bson},
-     *        non-operator {@code update} (an entity, a {@code Map} or a name/value array) are each wrapped in
-     *        {@code {$literal: value}}
-     * @return the normalized BSON update
-     * @throws IllegalArgumentException if {@code update} is null, or if a non-Bson {@code update} cannot be converted from a Map, bean, or array of
-     *         String name/value pairs, or if the resulting document has a null field name, mixes operator and ordinary field names, or has no fields left
-     *         after removing {@code _id}
-     * @throws RuntimeException if a bean property getter cannot be accessed or throws while constructing a document
-     */
-    private static Bson toBson(final Object update, final boolean pipelineStage) throws IllegalArgumentException, RuntimeException {
-        N.checkArgNotNull(update, cs.update);
-
-        // Note: the second argument (isForUpdate) on MongoDBBase.toDocument is a dead flag, AND
-        // MongoCollectionExecutor cannot see the protected (Object, boolean) overload from this
-        // package — passing it silently resolved to the public Object... varargs and treated
-        // (update, true) as a name/value pair, casting update to String -> ClassCastException
-        // for Map/entity updates. Call the public single-arg overload directly.
-        final Bson bson = update instanceof Bson ? (Bson) update : MongoDBBase.toDocument(update);
-
-        final Bson bsonToUse;
-
-        // _id is stripped below: it is immutable server-side, and {$set: {_id: ...}} fails for every matched document
-        // whose _id differs — breaking the common "fetch entity, modify a field, update by filter" pattern. Fast-fail
-        // empty or _id-only non-operator documents before copying them.
-        if (bson instanceof final Document doc) {
-            if (isOperatorUpdate(doc.keySet())) {
-                return doc;
-            }
-
-            final int size = doc.size();
-
-            if (size == 0 || (size == 1 && doc.containsKey(MongoDBBase._ID))) {
-                throw new IllegalArgumentException(EMPTY_UPDATE_MESSAGE);
-            }
-
-            // A caller-supplied Document must not be mutated: strip _id from a copy.
-            final Document docToUse = doc == update ? new Document(doc) : doc;
-            docToUse.remove(MongoDBBase._ID);
-
-            if (pipelineStage && !(update instanceof Bson)) {
-                // In a pipeline, {$set: {f: v}} evaluates v as an aggregation expression: an entity's String "$other" became
-                // the value of field "other", "$missing" removed the field, and "$x" inside an array or a nested map was
-                // resolved too (proven live). The values of a converted entity/Map are data, so each one is written as a
-                // literal, as the classic {$set: ...} update stores them. Caller-built Bson stages stay expressions.
-                for (final Map.Entry<String, Object> entry : docToUse.entrySet()) {
-                    entry.setValue(new Document(_$LITERAL, entry.getValue()));
-                }
-            }
-
-            bsonToUse = docToUse;
-        } else if (bson instanceof final BasicDBObject dbObject) { //NOSONAR
-            if (isOperatorUpdate(dbObject.keySet())) {
-                return dbObject;
-            }
-
-            final int size = dbObject.size();
-
-            if (size == 0 || (size == 1 && dbObject.containsKey(MongoDBBase._ID))) {
-                throw new IllegalArgumentException(EMPTY_UPDATE_MESSAGE);
-            }
-
-            // Always caller-supplied (toDocument never returns BasicDBObject): strip _id from a copy.
-            final BasicDBObject dbObjectToUse = new BasicDBObject(dbObject);
-            dbObjectToUse.remove(MongoDBBase._ID);
-            bsonToUse = dbObjectToUse;
-        } else if (bson instanceof final BsonDocument bsonDocument) {
-            if (isOperatorUpdate(bsonDocument.keySet())) {
-                return bsonDocument;
-            }
-
-            final boolean hasId = bsonDocument.containsKey(MongoDBBase._ID);
-            final int remaining = bsonDocument.size() - (hasId ? 1 : 0);
-
-            if (remaining == 0) {
-                throw new IllegalArgumentException(EMPTY_UPDATE_MESSAGE);
-            }
-
-            // Copy non-_id entries into a mutable BsonDocument sized for 0.75 load factor: subclasses such as RawBsonDocument are immutable.
-            final BsonDocument bsonDocumentToUse = new BsonDocument(Math.max(4, (int) (remaining / 0.75f) + 1));
-
-            for (final Map.Entry<String, BsonValue> entry : bsonDocument.entrySet()) {
-                if (!MongoDBBase._ID.equals(entry.getKey())) {
-                    bsonDocumentToUse.put(entry.getKey(), entry.getValue());
-                }
-            }
-
-            bsonToUse = bsonDocumentToUse;
-        } else {
-            // Other driver-built Bson values (e.g. Updates.set(...)/Updates.combine(...)) are already complete update expressions.
-            return bson;
-        }
-
-        return new Document(_$SET, bsonToUse);
-    }
-
-    /**
-     * Rejects a {@code null} element of a collection argument, naming the argument and the element's position.
-     *
-     * @param elements the collection argument (not {@code null})
-     * @param argName the name of the collection argument
-     * @throws IllegalArgumentException if {@code elements} contains {@code null}
-     */
-    private static void checkNoNullElement(final Collection<?> elements, final String argName) throws IllegalArgumentException {
-        int index = 0;
-
-        for (final Object element : elements) {
-            if (element == null) {
-                throw new IllegalArgumentException("'" + argName + "' element at index " + index + " cannot be null");
-            }
-
-            index++;
-        }
-    }
-
-    /**
-     * Determines whether the top-level keys form an operator update and rejects MongoDB's invalid
-     * mixed form (for example, {@code {$set: {...}, status: "active"}}).
-     *
-     * @param keys the top-level field names of the update document
-     * @return {@code true} if {@code keys} is non-empty and all keys start with {@code "$"}, {@code false} otherwise
-     * @throws IllegalArgumentException if {@code keys} contains a null field name or mixes operator keys with ordinary field names
-     */
-    private static boolean isOperatorUpdate(final Collection<String> keys) throws IllegalArgumentException {
-        final Iterator<String> it = keys.iterator();
-
-        if (!it.hasNext()) {
-            return false;
-        }
-
-        final String firstKey = it.next();
-
-        if (firstKey == null) {
-            throw new IllegalArgumentException("An update document cannot contain a null field name");
-        }
-
-        final boolean operatorUpdate = firstKey.startsWith(_$);
-
-        while (it.hasNext()) {
-            final String key = it.next();
-
-            if (key == null) {
-                throw new IllegalArgumentException("An update document cannot contain a null field name");
-            } else if (key.startsWith(_$) != operatorUpdate) {
-                throw new IllegalArgumentException("An update document cannot mix operator keys (for example, $set) with ordinary field names: " + keys);
-            }
-        }
-
-        return operatorUpdate;
-    }
-
-    /**
-     * Normalizes the supplied update or batch into BSON update documents.
-     *
-     * <p>The values of a converted entity, non-{@code Bson} map or name/value array are written literally
-     * ({@code {$set: {f: {$literal: v}}}}); a caller-built {@code Bson} element keeps its values as aggregation
-     * expressions.</p>
-     *
-     * @param objList the batch of documents or updates
-     * @return the normalized BSON updates
-     * @throws IllegalArgumentException if {@code objList} is null or empty, contains null, or contains an element rejected by {@link #toBson(Object)}
-     * @throws RuntimeException if a bean property getter cannot be accessed or throws while constructing a document
-     */
-    private static List<Bson> toBson(final Collection<?> objList) throws IllegalArgumentException, RuntimeException {
-        N.checkArgNotEmpty(objList, cs.objList);
-
-        checkNoNullElement(objList, cs.objList);
-
-        // Document is itself a Bson, but a plain Document is not a complete update-pipeline stage.
-        // Normalize every element so {field: value} becomes {$set: {field: value}}, while driver-built
-        // Bson stages and operator Documents continue to pass through unchanged.
-        final List<Bson> docs = new ArrayList<>(objList.size());
-
-        for (final Object update : objList) {
-            docs.add(toBson(update, true));
-        }
-
-        return docs;
     }
 
     /**
@@ -3713,9 +3218,9 @@ public final class MongoCollectionExecutor {
         N.checkArgNotNull(filter, cs.filter);
 
         if (options == null) {
-            return Mono.from(coll.updateMany(filter, toBson(update)));
+            return Mono.from(coll.updateMany(filter, MongoCollectionSupport.updateDocument(update)));
         } else {
-            return Mono.from(coll.updateMany(filter, toBson(update), options));
+            return Mono.from(coll.updateMany(filter, MongoCollectionSupport.updateDocument(update), options));
         }
     }
 
@@ -3804,7 +3309,7 @@ public final class MongoCollectionExecutor {
             throws IllegalArgumentException, RuntimeException, CodecConfigurationException, IllegalStateException {
         N.checkArgNotNull(filter, cs.filter);
 
-        final List<Bson> updateToUse = toBson(objList);
+        final List<Bson> updateToUse = MongoCollectionSupport.updatePipeline(objList);
 
         if (options == null) {
             return Mono.from(coll.updateMany(filter, updateToUse));
@@ -3861,7 +3366,7 @@ public final class MongoCollectionExecutor {
      */
     public Mono<UpdateResult> replaceOne(final String objectId, final Object replacement)
             throws IllegalArgumentException, RuntimeException, CodecConfigurationException, IllegalStateException {
-        return replaceOne(createObjectId(objectId), replacement);
+        return replaceOne(MongoCollectionSupport.createObjectId(objectId), replacement);
     }
 
     /**
@@ -3986,9 +3491,9 @@ public final class MongoCollectionExecutor {
         N.checkArgNotNull(replacement, cs.replacement);
 
         if (options == null) {
-            return Mono.from(coll.replaceOne(filter, toDocument(replacement)));
+            return Mono.from(coll.replaceOne(filter, MongoCollectionSupport.writeDocument(replacement)));
         } else {
-            return Mono.from(coll.replaceOne(filter, toDocument(replacement), options));
+            return Mono.from(coll.replaceOne(filter, MongoCollectionSupport.writeDocument(replacement), options));
         }
     }
 
@@ -4018,7 +3523,7 @@ public final class MongoCollectionExecutor {
      * @see #deleteOne(ObjectId)
      */
     public Mono<DeleteResult> deleteOne(final String objectId) throws IllegalArgumentException, CodecConfigurationException, IllegalStateException {
-        return deleteOne(createObjectId(objectId));
+        return deleteOne(MongoCollectionSupport.createObjectId(objectId));
     }
 
     /**
@@ -4241,8 +3746,8 @@ public final class MongoCollectionExecutor {
      * Mono<BulkWriteResult> result = executor.bulkInsert(documents);                 // cold; runs on subscription
      * result.subscribe(r -> System.out.println("inserted " + r.getInsertedCount())); // "inserted 2"
      *
-     * // Typical: block for the result directly.
-     * BulkWriteResult r = executor.bulkInsert(documents).block();   // r.getInsertedCount() == 2
+     * // In a blocking caller, use result.block() in place of subscribe().
+     * // A second subscription repeats the insert with the same generated identifiers.
      *
      * // Edge/Negative: a null collection is rejected synchronously (at call time).
      * executor.bulkInsert(null);                                 // throws IllegalArgumentException
@@ -4312,19 +3817,8 @@ public final class MongoCollectionExecutor {
     public Mono<BulkWriteResult> bulkInsert(final Collection<?> entities, final BulkWriteOptions options)
             throws IllegalArgumentException, RuntimeException, CodecConfigurationException, IllegalStateException {
         N.checkArgNotEmpty(entities, cs.entities);
-        checkNoNullElement(entities, cs.entities);
 
-        final List<InsertOneModel<Document>> list = new ArrayList<>(entities.size());
-
-        for (final Object entity : entities) {
-            if (entity instanceof final Document doc) {
-                list.add(new InsertOneModel<>(doc));
-            } else {
-                list.add(new InsertOneModel<>(MongoDBBase.toDocument(entity)));
-            }
-        }
-
-        return executeBulkWrite(list, options);
+        return executeBulkWrite(MongoCollectionSupport.insertModels(entities), options);
     }
 
     /**
@@ -4341,7 +3835,7 @@ public final class MongoCollectionExecutor {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Typical: mix insert/update/delete in one round-trip.
+     * // Submit insert, update and delete models together.
      * List<WriteModel<Document>> operations = Arrays.asList(
      *     new InsertOneModel<>(new Document("type", "insert")),
      *     new UpdateOneModel<>(filter, update),
@@ -4350,8 +3844,7 @@ public final class MongoCollectionExecutor {
      * Mono<BulkWriteResult> result = executor.bulkWrite(operations);                               // cold; runs on subscription
      * result.subscribe(r -> System.out.println(r.getInsertedCount() + "/" + r.getDeletedCount())); // e.g. "1/1"
      *
-     * // Typical: block for the aggregate result.
-     * BulkWriteResult r = executor.bulkWrite(operations).block();
+     * // Choose a single subscription. Calling block() as well would repeat the writes.
      *
      * // Edge/Negative: a null list is rejected synchronously (at call time).
      * executor.bulkWrite(null);                                  // throws IllegalArgumentException
@@ -4413,7 +3906,7 @@ public final class MongoCollectionExecutor {
     public Mono<BulkWriteResult> bulkWrite(final List<? extends WriteModel<? extends Document>> requests, final BulkWriteOptions options)
             throws IllegalArgumentException, UnsupportedOperationException, CodecConfigurationException, IllegalStateException {
         N.checkArgNotEmpty(requests, cs.requests);
-        checkNoNullElement(requests, cs.requests);
+        MongoCollectionSupport.checkNoNullElement(requests, cs.requests);
 
         return executeBulkWrite(requests, options);
     }
@@ -4451,7 +3944,7 @@ public final class MongoCollectionExecutor {
      *
      * // Edge: no document matches (and no upsert) -> Mono completes EMPTY (no onNext).
      * executor.findOneAndUpdate(Filters.eq("_id", "missing"), update)
-     *         .subscribe(d -> {}, e -> {}, () -> System.out.println("no match")); // prints "no match"
+     *         .hasElement().subscribe(System.out::println); // false
      *
      * // Edge: only the FIRST matching document is updated and returned.
      * }</pre>
@@ -4568,9 +4061,9 @@ public final class MongoCollectionExecutor {
         N.checkArgNotNull(filter, cs.filter);
 
         if (options == null) {
-            return Mono.from(coll.findOneAndUpdate(filter, toBson(update)));
+            return Mono.from(coll.findOneAndUpdate(filter, MongoCollectionSupport.updateDocument(update)));
         } else {
-            return Mono.from(coll.findOneAndUpdate(filter, toBson(update), options));
+            return Mono.from(coll.findOneAndUpdate(filter, MongoCollectionSupport.updateDocument(update), options));
         }
     }
 
@@ -4652,7 +4145,7 @@ public final class MongoCollectionExecutor {
      *
      * // Edge: no match (and no upsert) -> Mono completes EMPTY (no onNext).
      * executor.findOneAndUpdate(Filters.eq("_id", "missing"), updates)
-     *         .subscribe(d -> {}, e -> {}, () -> System.out.println("no match")); // prints "no match"
+     *         .hasElement().subscribe(System.out::println); // false
      *
      * // Edge/Negative: an empty pipeline is rejected synchronously (at call time).
      * executor.findOneAndUpdate(filter, Collections.emptyList()); // throws IllegalArgumentException
@@ -4774,7 +4267,7 @@ public final class MongoCollectionExecutor {
             throws IllegalArgumentException, RuntimeException, CodecConfigurationException, IllegalStateException {
         N.checkArgNotNull(filter, cs.filter);
 
-        final List<Bson> updateToUse = toBson(objList);
+        final List<Bson> updateToUse = MongoCollectionSupport.updatePipeline(objList);
 
         if (options == null) {
             return Mono.from(coll.findOneAndUpdate(filter, updateToUse));
@@ -4861,7 +4354,7 @@ public final class MongoCollectionExecutor {
      *
      * // Edge: no document matches (and no upsert) -> Mono completes EMPTY (no onNext).
      * executor.findOneAndReplace(Filters.eq("_id", "missing"), replacement)
-     *         .subscribe(d -> {}, e -> {}, () -> System.out.println("no match")); // prints "no match"
+     *         .hasElement().subscribe(System.out::println); // false
      *
      * // Edge: omitting _id retains the original value; supplying a different _id fails.
      * }</pre>
@@ -4979,9 +4472,9 @@ public final class MongoCollectionExecutor {
         N.checkArgNotNull(replacement, cs.replacement);
 
         if (options == null) {
-            return Mono.from(coll.findOneAndReplace(filter, toDocument(replacement)));
+            return Mono.from(coll.findOneAndReplace(filter, MongoCollectionSupport.writeDocument(replacement)));
         } else {
-            return Mono.from(coll.findOneAndReplace(filter, toDocument(replacement), options));
+            return Mono.from(coll.findOneAndReplace(filter, MongoCollectionSupport.writeDocument(replacement), options));
         }
     }
 
@@ -5058,7 +4551,7 @@ public final class MongoCollectionExecutor {
      *
      * // Edge: no document matches -> nothing is deleted and the Mono completes EMPTY (no onNext).
      * executor.findOneAndDelete(Filters.eq("status", "no-such"))
-     *         .subscribe(d -> {}, e -> {}, () -> System.out.println("no match")); // prints "no match"
+     *         .hasElement().subscribe(System.out::println); // false
      *
      * // Edge: only ONE document is removed even if several match.
      * }</pre>
@@ -5313,7 +4806,7 @@ public final class MongoCollectionExecutor {
      *
      * // Edge: a pipeline that matches nothing -> Flux completes EMPTY.
      * executor.aggregate(Arrays.asList(Aggregates.match(Filters.eq("status", "no-such"))))
-     *         .subscribe(d -> {}, e -> {}, () -> System.out.println("empty")); // prints "empty"
+     *         .hasElements().subscribe(System.out::println); // false
      *
      * // Edge: cold — no aggregation runs until subscription; re-subscribing re-runs the pipeline.
      * }</pre>
@@ -5461,7 +4954,7 @@ public final class MongoCollectionExecutor {
         N.checkArgNotEmpty(fieldName, cs.fieldName);
         N.checkArgNotNull(rowType, cs.rowType);
 
-        return aggregate(groupByPipeline(fieldName, false, rowType), rowType);
+        return aggregate(MongoCollectionSupport.groupByPipeline(fieldName, false, rowType), rowType);
     }
 
     /**
@@ -5538,7 +5031,7 @@ public final class MongoCollectionExecutor {
         N.checkArgNotEmpty(fieldNames, cs.fieldNames);
         N.checkArgNotNull(rowType, cs.rowType);
 
-        return aggregateGroups(groupByPipeline(fieldNames, false, rowType), fieldNames, false, rowType);
+        return aggregateGroups(MongoCollectionSupport.groupByPipeline(fieldNames, false, rowType), fieldNames, false, rowType);
     }
 
     /**
@@ -5606,7 +5099,7 @@ public final class MongoCollectionExecutor {
         N.checkArgNotEmpty(fieldName, cs.fieldName);
         N.checkArgNotNull(rowType, cs.rowType);
 
-        return aggregateGroups(groupByPipeline(fieldName, true, rowType), Collections.singletonList(fieldName), true, rowType);
+        return aggregateGroups(MongoCollectionSupport.groupByPipeline(fieldName, true, rowType), Collections.singletonList(fieldName), true, rowType);
     }
 
     /**
@@ -5677,13 +5170,13 @@ public final class MongoCollectionExecutor {
         N.checkArgNotEmpty(fieldNames, cs.fieldNames);
         N.checkArgNotNull(rowType, cs.rowType);
 
-        return aggregateGroups(groupByPipeline(fieldNames, true, rowType), fieldNames, true, rowType);
+        return aggregateGroups(MongoCollectionSupport.groupByPipeline(fieldNames, true, rowType), fieldNames, true, rowType);
     }
 
     /**
      * Runs a grouping pipeline built by {@code groupByPipeline} and converts its rows to {@code rowType}, as
      * {@link #aggregate(List, Class)} does, except that rows a single-value {@code rowType} cannot hold are rejected (see
-     * {@link #singleValueGroupRowError(Collection, boolean, Class)}).
+     * {@link MongoCollectionSupport#singleValueGroupRowError(Collection, boolean, Class)}).
      *
      * @param <T> the row type
      * @param pipeline the grouping pipeline
@@ -5693,7 +5186,7 @@ public final class MongoCollectionExecutor {
      * @return the cold publisher of converted rows; a rejected row is signalled as {@link IllegalArgumentException}
      */
     private <T> Flux<T> aggregateGroups(final List<Document> pipeline, final Collection<String> fieldNames, final boolean count, final Class<T> rowType) {
-        final String error = singleValueGroupRowError(fieldNames, count, rowType);
+        final String error = MongoCollectionSupport.singleValueGroupRowError(fieldNames, count, rowType);
 
         if (error == null) {
             return aggregate(pipeline, rowType);
@@ -5703,176 +5196,6 @@ public final class MongoCollectionExecutor {
             throw new IllegalArgumentException(
                     "Cannot convert document holding " + error + " to single-value type " + ClassUtil.getCanonicalClassName(rowType) + ": " + row);
         });
-    }
-
-    /**
-     * Returns why a grouping row cannot be converted to the single-value {@code rowType}, or {@code null} when the rows
-     * convert normally (including every non-single-value {@code rowType}).
-     *
-     * <p>WHY: the key of a group field inside {@code _id} (such as {@code "_id.part"}, or {@code "_id"} itself) is projected
-     * back under {@code _id}, and the single-value conversion converts a row's sole non-{@code _id} field. So a single-value
-     * {@code rowType} received the count of {@code groupByAndCount("_id.part")} (and of {@code (["_id.part", "_id.q"])}) as
-     * if it were the group key, and {@code groupBy(["_id.part", "x"])} silently dropped the {@code _id} key and emitted only
-     * {@code x} (proven live), where the same calls without {@code _id} paths fail as documented. Only these
-     * {@code _id} cases are reported here: without an {@code _id} field the row keeps two or more non-{@code _id} fields
-     * and the conversion already rejects it with its own message.</p>
-     *
-     * @param fieldNames the validated group fields
-     * @param count whether the rows carry the group count
-     * @param rowType the requested row type
-     * @return the description of the values a row holds, or {@code null}
-     */
-    private static String singleValueGroupRowError(final Collection<String> fieldNames, final boolean count, final Class<?> rowType) {
-        if (rowType.isAssignableFrom(Document.class) || !isSingleValueType(rowType)) {
-            return null;
-        }
-
-        boolean idField = false;
-        boolean oneTopLevelField = true;
-        String topLevelField = null;
-
-        for (final String fieldName : fieldNames) {
-            final int dot = fieldName.indexOf('.');
-            final String first = dot < 0 ? fieldName : fieldName.substring(0, dot);
-
-            idField |= MongoDBBase._ID.equals(first);
-
-            if (topLevelField == null) {
-                topLevelField = first;
-            } else if (!topLevelField.equals(first)) {
-                oneTopLevelField = false;
-            }
-        }
-
-        if (!idField) {
-            return null;
-        } else if (count) {
-            return "the group key and the count";
-        } else {
-            // Fields under one top-level field (here _id) arrive as that single nested document, converted as a whole.
-            return oneTopLevelField ? null : "multiple group key fields";
-        }
-    }
-
-    private static List<Document> groupByPipeline(final String fieldName, final boolean count, final Class<?> rowType) {
-        MongoDBBase.checkGroupFieldPath(fieldName);
-
-        if (count) {
-            MongoDBBase.checkGroupFieldNotCountColumn(fieldName, rowType);
-        }
-
-        final Document group = new Document(MongoDBBase._ID, _$ + fieldName);
-
-        if (count) {
-            group.append(_COUNT, new Document(_$SUM, 1));
-        }
-
-        // A scalar rowType reads the key straight from the {_id: key} rows (readRow uses an _id-only row's id).
-        // Re-projecting it as {fieldName: "$_id"} would nest a dotted fieldName ("a.b" -> {a: {b: key}}), and the
-        // scalar conversion would then receive the embedded document instead of the key.
-        if (Document.class.equals(rowType) || (!count && !rowType.isAssignableFrom(Document.class) && isSingleValueType(rowType))) {
-            final Document groupStage = new Document(_$GROUP, group);
-
-            if (excludesNullGroupKey(rowType)) {
-                // Remove the null group before readRow can convert its key to a primitive default or an empty Optional/Nullable.
-                return List.of(groupStage, nonNullGroupKeyMatch(MongoDBBase._ID));
-            }
-
-            return List.of(groupStage);
-        }
-
-        final Document project = new Document(MongoDBBase._ID, 0).append(fieldName, "$" + MongoDBBase._ID);
-
-        if (count) {
-            project.append(_COUNT, 1);
-        }
-
-        return List.of(new Document(_$GROUP, group), new Document("$project", MongoDBBase.rebuildEmbeddedIdProjection(project)));
-    }
-
-    /**
-     * Builds the grouping pipeline and its optional count projection.
-     *
-     * @param fieldNames the fields to group by.
-     *        Dotted paths produce nested key fields; paths must have nonempty segments that do not start with {@code '$'}, and no path may be an ancestor of another.
-     * @param count whether to include the group count
-     * @param rowType the requested result type
-     * @return the aggregation stages
-     * @throws IllegalArgumentException if {@code fieldNames} is null or empty,
-     *         contains a null path, an empty or {@code '$'}-prefixed path segment, or overlapping paths, or if {@code count} is set, {@code rowType} is not
-     *         {@link Document}, and {@code fieldNames} contains {@code "count"} or a path starting with {@code "count."}
-     */
-    private static List<Document> groupByPipeline(final Collection<String> fieldNames, final boolean count, final Class<?> rowType)
-            throws IllegalArgumentException {
-        N.checkArgNotEmpty(fieldNames, cs.fieldNames);
-
-        final Document groupFields = new Document();
-
-        for (final String fieldName : fieldNames) {
-            // Validate path syntax (null/empty/$-segment/overlap) before count-column collision, matching single-field groupByPipeline.
-            MongoDBBase.appendGroupField(groupFields, fieldName);
-
-            if (count) {
-                MongoDBBase.checkGroupFieldNotCountColumn(fieldName, rowType);
-            }
-        }
-
-        final Document group = new Document(MongoDBBase._ID, groupFields);
-
-        if (count) {
-            group.append(_COUNT, new Document(_$SUM, 1));
-        }
-
-        if (Document.class.equals(rowType)) {
-            return List.of(new Document(_$GROUP, group));
-        }
-
-        String firstFieldName = null;
-        boolean singleField = false;
-
-        if (!count && !rowType.isAssignableFrom(Document.class) && isSingleValueType(rowType)) {
-            firstFieldName = fieldNames.iterator().next();
-            singleField = true;
-
-            for (final String fieldName : fieldNames) {
-                if (!firstFieldName.equals(fieldName)) {
-                    singleField = false;
-                    break;
-                }
-            }
-
-            if (singleField && firstFieldName.indexOf('.') >= 0) {
-                // Projecting a dotted output name would nest the key again and hide it from scalar readRow conversion.
-                final Document groupStage = new Document(_$GROUP, group);
-                final Document projectStage = new Document("$project", new Document(MongoDBBase._ID, "$" + MongoDBBase._ID + "." + firstFieldName));
-
-                if (excludesNullGroupKey(rowType)) {
-                    return List.of(groupStage, nonNullGroupKeyMatch(MongoDBBase._ID + "." + firstFieldName), projectStage);
-                }
-
-                return List.of(groupStage, projectStage);
-            }
-        }
-
-        final Document project = new Document(MongoDBBase._ID, 0);
-
-        for (final String fieldName : fieldNames) {
-            project.append(fieldName, "$" + MongoDBBase._ID + "." + fieldName);
-        }
-
-        if (count) {
-            project.append(_COUNT, 1);
-        }
-
-        final Document groupStage = new Document(_$GROUP, group);
-        final Document projectStage = new Document("$project", MongoDBBase.rebuildEmbeddedIdProjection(project));
-
-        if (!count && singleField && excludesNullGroupKey(rowType)) {
-            // Match the nested key, not the always-non-null composite _id document.
-            return List.of(groupStage, nonNullGroupKeyMatch(MongoDBBase._ID + "." + firstFieldName), projectStage);
-        }
-
-        return List.of(groupStage, projectStage);
     }
 
     /**

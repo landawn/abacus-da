@@ -1,0 +1,185 @@
+package com.landawn.abacus.da;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.SequencedCollection;
+import java.util.SequencedMap;
+import java.util.SequencedSet;
+import java.util.SortedMap;
+import java.util.SortedSet;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CopyOnWriteArraySet;
+
+import org.junit.jupiter.api.Test;
+
+import com.landawn.abacus.util.ImmutableBiMap;
+import com.landawn.abacus.util.ImmutableCollection;
+import com.landawn.abacus.util.ImmutableMap;
+import com.landawn.abacus.util.ImmutableNavigableMap;
+import com.landawn.abacus.util.ImmutableNavigableSet;
+import com.landawn.abacus.util.ImmutableSet;
+import com.landawn.abacus.util.ImmutableSortedMap;
+import com.landawn.abacus.util.ImmutableSortedSet;
+
+class RowContainersTest {
+    @Test
+    void rejectedValuesShowScalarTextWithoutWalkingObjectGraphs() {
+        assertEquals("null", RowContainers.describeRejected(null));
+        for (final Object value : List.of("field", true, 'a', (byte) 5, (short) 3, 1, 2L, 1.25f, 9.5d, BigInteger.TEN, new BigDecimal("1.20"))) {
+            assertEquals(value.toString(), RowContainers.describeRejected(value));
+        }
+
+        final List<Object> loop = new ArrayList<>();
+        loop.add(List.of(loop));
+        assertEquals(ArrayList.class.getName(), RowContainers.describeRejected(loop));
+        assertEquals("java.lang.Object[]", RowContainers.describeRejected(loop.toArray()));
+    }
+
+    @Test
+    void sequencedRowsPreserveColumnOrderAndSetSemantics() {
+        final var factory = RowContainers.<String, Integer> mapFactory(SequencedMap.class);
+        final var buffer = factory.apply(2);
+        buffer.put("z", 1);
+        buffer.put("a", 2);
+        final SequencedMap<?, ?> map = RowContainers.finish(buffer, SequencedMap.class);
+        assertEquals("z", map.firstEntry().getKey());
+        assertEquals("a", map.lastEntry().getKey());
+        assertTrue(factory.apply(1).isEmpty());
+
+        final List<String> values = List.of("z", "z", "a");
+        final Collection<Object> list = RowContainers.newCollection(SequencedCollection.class, values.size());
+        list.addAll(values);
+        assertSame(list, RowContainers.finish(list, SequencedCollection.class));
+        assertEquals(values, List.copyOf(list));
+
+        final Collection<Object> set = RowContainers.newCollection(SequencedSet.class, values.size());
+        set.addAll(values);
+        final SequencedSet<?> orderedSet = RowContainers.finish(set, SequencedSet.class);
+        assertEquals(List.of("a", "z"), List.copyOf(orderedSet.reversed()));
+    }
+
+    @Test
+    void copyOnWriteRowsAreBuiltOnceAndCanBeModifiedIndependently() {
+        for (final Class<?> type : List.of(CopyOnWriteArrayList.class, CopyOnWriteArraySet.class)) {
+            final Collection<Object> buffer = RowContainers.newCollection(type, 3);
+            assertFalse(type.isInstance(buffer));
+            buffer.addAll(List.of(3, 1, 3));
+            final Object row = RowContainers.finish(buffer, type);
+            assertInstanceOf(type, row);
+            assertSame(row, RowContainers.finish(row, type));
+            buffer.clear();
+            assertEquals(type == CopyOnWriteArrayList.class ? List.of(3, 1, 3) : List.of(3, 1), List.copyOf((Collection<?>) row));
+        }
+    }
+
+    @Test
+    void immutableResultsHoldTheDecodedValuesAndRejectMutation() {
+        final Collection<Object> values = RowContainers.newCollection(ImmutableCollection.class, 2);
+        values.addAll(List.of("second", "first"));
+        final Collection<?> immutable = RowContainers.finish(values, ImmutableCollection.class);
+        assertEquals(List.of("second", "first"), List.copyOf(immutable));
+        assertThrows(UnsupportedOperationException.class, immutable::clear);
+
+        final Map<String, Integer> bimap = RowContainers.<String, Integer> mapFactory(ImmutableBiMap.class).apply(2);
+        bimap.put("a", 1);
+        assertThrows(IllegalArgumentException.class, () -> bimap.put("b", 1));
+        bimap.put("b", 2);
+        final Map<?, ?> result = RowContainers.finish(bimap, ImmutableBiMap.class);
+        assertEquals(Map.of("a", 1, "b", 2), result);
+        assertThrows(UnsupportedOperationException.class, result::clear);
+
+        final var standard = RowContainers.mapFactory(ImmutableMap.class).apply(1);
+        standard.put("a", 1);
+        final Map<?, ?> map = RowContainers.finish(standard, ImmutableMap.class);
+        assertNotSame(standard, map);
+        assertEquals(Map.of("a", 1), map);
+    }
+
+    @Test
+    void immutableMapsRetainTheBufferOrderAndComparator() {
+        final Map<String, Integer> ordered = new LinkedHashMap<>();
+        ordered.put("z", 1);
+        ordered.put("b", 2);
+        ordered.put("a", 3);
+        final Map<?, ?> map = RowContainers.finish(ordered, ImmutableMap.class);
+        assertEquals(List.of("z", "b", "a"), List.copyOf(map.keySet()));
+        assertThrows(UnsupportedOperationException.class, map::clear);
+
+        final var comparator = Comparator.comparingInt(String::length);
+        for (final Class<?> type : List.of(ImmutableSortedMap.class, ImmutableNavigableMap.class)) {
+            final var sorted = new TreeMap<String, Integer>(comparator);
+            sorted.put("abc", 1);
+            sorted.put("z", 2);
+            sorted.put("be", 3);
+            final var result = (SortedMap<?, ?>) RowContainers.finish(sorted, type);
+            assertSame(comparator, result.comparator());
+            assertEquals(List.of("z", "be", "abc"), List.copyOf(result.keySet()));
+            assertThrows(UnsupportedOperationException.class, result::clear);
+        }
+    }
+
+    @Test
+    void immutableSetsUseTheFilledOrderAndComparator() {
+        final var ordered = new LinkedHashSet<>(List.of("z", "b", "a"));
+        final var set = RowContainers.finish(ordered, ImmutableSet.class);
+        assertEquals(List.of("z", "b", "a"), List.copyOf((Collection<?>) set));
+
+        final var comparator = Comparator.comparingInt(String::length);
+        for (final Class<?> type : List.of(ImmutableSortedSet.class, ImmutableNavigableSet.class)) {
+            final var sorted = new TreeSet<>(comparator);
+            sorted.addAll(List.of("abc", "z", "be"));
+            final var result = (SortedSet<?>) RowContainers.finish(sorted, type);
+            assertSame(comparator, result.comparator());
+            assertEquals(List.of("z", "be", "abc"), List.copyOf(result));
+            assertThrows(UnsupportedOperationException.class, result::clear);
+        }
+    }
+
+    @Test
+    void boundedQueuesHaveSpaceForTheWholeRowIncludingEmptyProjections() {
+        for (final int size : List.of(0, 1, 21)) {
+            final Collection<Object> result = RowContainers.newCollection(ArrayBlockingQueue.class, size);
+            final var queue = assertInstanceOf(ArrayBlockingQueue.class, result);
+            assertEquals(Math.max(1, size), queue.remainingCapacity());
+        }
+    }
+
+    @Test
+    void customSizeConstructorsAreUsedOnlyForSizeAwareCodecs() {
+        final CapacityList plain = assertInstanceOf(CapacityList.class, RowContainers.newCollection(CapacityList.class, 11));
+        final CapacityList sized = assertInstanceOf(CapacityList.class, RowContainers.newSizedCollection(CapacityList.class, 11));
+        assertEquals(-1, plain.argument);
+        assertEquals(11, sized.argument);
+    }
+
+    public static class CapacityList extends ArrayList<Object> {
+        private static final long serialVersionUID = 1L;
+        private final int argument;
+
+        public CapacityList() {
+            argument = -1;
+        }
+
+        public CapacityList(final int argument) {
+            this.argument = argument;
+        }
+    }
+}

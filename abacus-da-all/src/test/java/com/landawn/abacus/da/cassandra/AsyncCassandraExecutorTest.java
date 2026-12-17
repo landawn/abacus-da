@@ -23,6 +23,12 @@ import java.util.Iterator;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -37,6 +43,7 @@ import com.datastax.oss.driver.api.core.cql.Row;
 import com.datastax.oss.driver.api.core.cql.Statement;
 import com.landawn.abacus.da.TestBase;
 import com.landawn.abacus.util.ContinuableFuture;
+import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.u.Nullable;
 import com.landawn.abacus.util.u.Optional;
 import com.landawn.abacus.util.function.Function;
@@ -579,11 +586,8 @@ public class AsyncCassandraExecutorTest extends TestBase {
         final BiFunction<ColumnDefinitions, Row, String> rowMapper = (cd, r) -> "X";
         when(mockExecutor.createRowMapper(eq(rowMapper))).thenReturn(r -> "X");
 
-        ContinuableFuture<Stream<String>> future = async.stream("SELECT * FROM t WHERE id = ?", rowMapper, 1);
-        Stream<String> stream = future.get();
-        Iterator<String> it = stream.iterator();
-        assertTrue(it.hasNext());
-        assertEquals("X", it.next());
+        final ContinuableFuture<Stream<String>> future = async.stream("SELECT * FROM t WHERE id = ?", rowMapper, 1);
+        assertEquals(Collections.singletonList("X"), future.get().toList());
     }
 
     @Test
@@ -803,6 +807,51 @@ public class AsyncCassandraExecutorTest extends TestBase {
 
         assertNotNull(future);
         verify(mockSession).executeAsync(mockStatement);
+    }
+
+    @Test
+    public void recursiveRetrievalDoesNotAdvanceTheSameCursorTwice() {
+        final AtomicReference<Throwables.Function<String, String, Exception>> mapping = new AtomicReference<>();
+        final AtomicInteger calls = new AtomicInteger();
+        mapping.set(AsyncCassandraExecutorBase.memoize(input -> calls.incrementAndGet() == 1 ? mapping.get().apply(input) : "next row"));
+
+        final IllegalStateException failure = assertThrows(IllegalStateException.class, () -> mapping.get().apply("first row"));
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> mapping.get().apply("again")));
+        assertEquals(1, calls.get());
+    }
+
+    @Test
+    public void concurrentRetrievalReplaysOneResultWithoutHoldingTheMapperMonitor() throws Exception {
+        final AtomicReference<Throwables.Function<String, String, Exception>> mapping = new AtomicReference<>();
+        final CountDownLatch started = new CountDownLatch(1);
+        final AtomicReference<Thread> waiter = new AtomicReference<>();
+        final AtomicInteger calls = new AtomicInteger();
+        mapping.set(AsyncCassandraExecutorBase.memoize(input -> {
+            calls.incrementAndGet();
+            started.countDown();
+            // A latch signalled just before apply() lets the first mapping complete before
+            // the second call enters it. Keep the result pending until that call is parked.
+            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (waiter.get() == null || waiter.get().getState() != Thread.State.WAITING) {
+                assertTrue(System.nanoTime() - deadline < 0, "The concurrent retrieval did not wait for the first result");
+                Thread.sleep(1);
+            }
+            assertTrue(!Thread.holdsLock(mapping.get()), "A page fetch or bean setter must be able to block without holding the monitor");
+            return input;
+        }));
+
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            final Future<String> first = pool.submit(() -> mapping.get().apply("first"));
+            assertTrue(started.await(10, TimeUnit.SECONDS));
+            final Future<String> second = pool.submit(() -> {
+                waiter.set(Thread.currentThread());
+                return mapping.get().apply("second");
+            });
+
+            assertEquals("first", first.get(10, TimeUnit.SECONDS));
+            assertEquals("first", second.get(10, TimeUnit.SECONDS));
+            assertEquals(1, calls.get());
+        }
     }
 
     @Test

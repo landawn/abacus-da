@@ -3,6 +3,7 @@ package com.landawn.abacus.da.cassandra;
 import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.PSC;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.Collections;
 import java.util.List;
@@ -14,9 +15,26 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import com.landawn.abacus.annotation.Column;
+import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.query.Filters;
 
 class CqlBuilderBoundaryTest {
+    public static class Keyed {
+        @Id
+        public long id;
+        public String name;
+    }
+
+    @Test
+    void diagnosticsIdentifyTheInvalidExpressionOrColumn() {
+        final var blank = assertThrows(IllegalArgumentException.class, () -> PSC.update("t").set("  "));
+        assertTrue(blank.getMessage().contains("SET expression"), blank::getMessage);
+        final var duplicate = assertThrows(IllegalArgumentException.class, () -> PSC.insert("firstName", "first_name").into("t").build());
+        assertTrue(duplicate.getMessage().contains("Duplicate CQL column"), duplicate::getMessage);
+        final var key = assertThrows(IllegalArgumentException.class, () -> PSC.delete("id").from(Keyed.class).build());
+        assertTrue(key.getMessage().contains("Cannot modify a primary-key column"), key::getMessage);
+    }
 
     @ParameterizedTest
     @NullSource
@@ -47,6 +65,28 @@ class CqlBuilderBoundaryTest {
         assertThrows(IllegalArgumentException.class, () -> builder.set((Class<?>) null, Set.of()));
         assertThrows(IllegalArgumentException.class, () -> builder.set(String.class, Set.of()));
         assertEquals("UPDATE items SET value = ?", builder.set(Value.class, Set.of()).build().query());
+    }
+
+    @Test
+    void mapEntitiesWithoutExclusionsTrackAssignmentsOnlyAfterSuccessfulRendering() {
+        final CqlBuilder builder = PSC.update("items");
+        assertThrows(IllegalArgumentException.class, () -> builder.set(Map.of(), Set.of()));
+        builder.set(Map.of("firstName", "Ada"), Set.of());
+        assertThrows(IllegalArgumentException.class, () -> builder.set("first_name"));
+        final var statement = builder.where(Filters.eq("id", 1)).build();
+        assertEquals("UPDATE items SET first_name = ? WHERE id = ?", statement.query());
+        assertEquals(List.of("Ada", 1), statement.parameters());
+    }
+
+    public record MappedCost(String displayName, @Column(name = "cost$$") String cost) {
+    }
+
+    @Test
+    void anUnclosedDollarQuoteInAMappedColumnRollsBackTheWholeSetList() {
+        final CqlBuilder builder = PSC.update(MappedCost.class);
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> builder.set(List.of("displayName", "cost")));
+        assertTrue(failure.getMessage().contains("dollar-quoted string"), failure.getMessage());
+        assertEquals("UPDATE mapped_cost SET display_name = ?", builder.set("displayName").build().query());
     }
 
     @Test

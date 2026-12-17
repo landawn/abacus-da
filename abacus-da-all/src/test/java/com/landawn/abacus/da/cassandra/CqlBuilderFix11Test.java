@@ -102,14 +102,11 @@ public class CqlBuilderFix11Test {
                         PLC.select("a").from("t").where("first_name = $$it's$$ AND last_name = 1").build().query()));
     }
 
-    /**
-     * The documented remaining trigger: from a quote preceded by a backslash ({@code 'C:\'}) on, the expression is emitted
-     * as written. A {@code $$} string before it does not move that point.
-     */
+    /** A trailing backslash is data in CQL. The next identifier still uses the naming policy. */
     @Test
-    public void testBackslashQuoteRemainsTheOnlyAsWrittenTrigger() {
-        assertAll(() -> assertEquals("SELECT a FROM t WHERE first_name = 'C:\\' AND lastName = 1 LIMIT 1", where("firstName = 'C:\\' AND lastName = 1")),
-                () -> assertEquals("SELECT a FROM t WHERE first_name = $$it's$$ AND last_name = 'C:\\' AND middleName = 1 LIMIT 1",
+    public void testBackslashQuoteKeepsNamingPolicyForLaterIdentifiers() {
+        assertAll(() -> assertEquals("SELECT a FROM t WHERE first_name = 'C:\\' AND last_name = 1 LIMIT 1", where("firstName = 'C:\\' AND lastName = 1")),
+                () -> assertEquals("SELECT a FROM t WHERE first_name = $$it's$$ AND last_name = 'C:\\' AND middle_name = 1 LIMIT 1",
                         where("firstName = $$it's$$ AND lastName = 'C:\\' AND middleName = 1")));
     }
 

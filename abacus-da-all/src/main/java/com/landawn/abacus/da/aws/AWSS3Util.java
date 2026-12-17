@@ -15,18 +15,11 @@
 package com.landawn.abacus.da.aws;
 
 /**
- * Placeholder utility class for Amazon S3 (Simple Storage Service) operations.
- *
- * <p>This class is reserved for a future implementation of AWS S3 helper methods.
- * It currently exposes no public API; the type exists only to anchor the package
- * namespace and prevent accidental subclassing or instantiation.</p>
+ * Reserved for Amazon Simple Storage Service (S3) helpers.
  *
  * @see AWSRDSUtil
  */
 final class AWSS3Util { //NOSONAR
-
-    // Utility class - prevent instantiation
     private AWSS3Util() {
-        // utility class - prevent instantiation
     }
 }

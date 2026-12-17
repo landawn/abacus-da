@@ -60,7 +60,7 @@ import software.amazon.awssdk.services.dynamodb.model.UpdateItemResponse;
  * <ul>
  * <li>a dotted attribute through a read-only property whose getter returns {@code null} is ignored, without its value being
  * decoded, as the same property named directly is (it failed the whole item with {@link UnsupportedOperationException}), also
- * on a path through a collection property, as far as the beans the path setter walks already exist;</li>
+ * on a path through a collection property, including newly created first elements;</li>
  * <li>a sync or async mapper of a concrete entity class that no item can be read into still writes, updates and deletes,
  * while each of its read methods throws {@link IllegalArgumentException} naming the class before a request is sent (the
  * async one on the calling thread); a mapper of any class an item can be read into reads as before.</li>
@@ -122,10 +122,9 @@ public class DynamoDBV2Fix20261214Test {
     }
 
     @Test
-    public void deeperPathThroughANullReadOnlyPropertyKeepsTheCreatedIntermediate() {
-        final NullHolder child = DynamoDBExecutor.toEntity(item("child.info.a", s("A")), Outer.class).getChild();
-        assertNotNull(child);
-        assertNull(child.getId());
+    public void aSkippedDottedValueDoesNotCreateAnEmptyChild() {
+        assertNull(DynamoDBExecutor.toEntity(item("child.info.a", s("A")), Outer.class).getChild());
+        assertNull(DynamoDBExecutor.toEntity(item("child.info.n", s("invalid")), Outer.class).getChild());
 
         final NullHolder same = DynamoDBExecutor.toEntity(item("child.id", s("x"), "child.info.a", s("A")), Outer.class).getChild();
         assertEquals("x", same.getId());
@@ -150,12 +149,11 @@ public class DynamoDBV2Fix20261214Test {
     }
 
     @Test
-    public void pathThroughACollectionDropsTheValueBehindABeanCreatedOnTheWay() {
+    public void aSkippedDottedValueDoesNotCreateAnEmptyCollectionOwner() {
         final CollHolder read = DynamoDBExecutor.toEntity(item("id", s("x"), "m2.roBox.items.a", s("A")), CollHolder.class);
 
         assertEquals("x", read.getId());
-        assertNotNull(read.getM2());
-        assertNull(read.getM2().getS());
+        assertNull(read.getM2());
     }
 
     @Test
@@ -174,12 +172,20 @@ public class DynamoDBV2Fix20261214Test {
         assertEquals("x", read.getId());
         assertEquals("A", read.getBox().getItems().get(0).getA());
         assertEquals(7, read.getBox().getItems().get(0).getN());
-        assertThrows(ClassCastException.class, () -> DynamoDBExecutor.toEntity(item("id", s("x"), "items.a", s("A")), BuiltBox.class));
+        final BuiltBox direct = DynamoDBExecutor.toEntity(item("id", s("x"), "items.a", s("A"), "items.n", n("7")), BuiltBox.class);
+        assertEquals(1, direct.getItems().size());
+        assertEquals("A", direct.getItems().getFirst().getA());
+        assertEquals(7, direct.getItems().getFirst().getN());
     }
 
     @Test
-    public void readOnlyPropertyOfAnElementThePathSetterCreatesStillFailsTheItem() {
-        assertThrows(UnsupportedOperationException.class, () -> DynamoDBExecutor.toEntity(item("mids.roBox.items.a", s("A")), CollHolder.class));
+    public void firstElementWithANullReadOnlyPropertySkipsTheColumnBeforeDecoding() {
+        final CollHolder read = DynamoDBExecutor.toEntity(item("id", s("x"), "mids.roBox.items.n", s("invalid")), CollHolder.class);
+        assertEquals("x", read.getId());
+        assertNull(read.getMids());
+
+        final CollHolder withSibling = DynamoDBExecutor.toEntity(item("mids.s", s("first"), "mids.roBox.items.a", s("A")), CollHolder.class);
+        assertEquals("first", withSibling.getMids().getFirst().getS());
     }
 
     // ---- the mappers of a class no item can be read into write, and refuse reads ----

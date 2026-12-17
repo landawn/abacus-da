@@ -7,7 +7,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 import org.junit.jupiter.api.AfterAll;
@@ -34,12 +36,15 @@ import com.azure.cosmos.models.SqlParameter;
 import com.azure.cosmos.models.SqlQuerySpec;
 import com.azure.cosmos.models.ThroughputProperties;
 import com.azure.cosmos.util.CosmosPagedIterable;
+import com.landawn.abacus.annotation.Column;
+import com.landawn.abacus.annotation.Table;
 import com.landawn.abacus.da.TestBase;
 import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.util.NamingPolicy;
 
 /**
- * Cosmos emulator round trips at https://localhost:8081. Each run owns a separate database. Query features unsupported by the emulator are reported as skipped; SQL rewriting is covered by CosmosQueryParameterTest.
+ * Cosmos emulator round trips at https://localhost:8081. Each run owns a separate database.
+ * The tests use the SDK directly to distinguish emulator limitations from adapter failures.
  *
  * <p>Run with {@code mvn -pl abacus-da-all -Pintegration-tests -Dit.test=CosmosContainerExecutorIT verify -Dgpg.skip=true}.</p>
  */
@@ -63,16 +68,7 @@ public class CosmosContainerExecutorIT extends TestBase {
     private static String previousCertificateValidationSetting;
     private static boolean databaseCreated;
 
-    /**
-     * Whether the connected endpoint can actually execute the SQL <i>Query</i> operation, determined once by
-     * {@link #setUpClass()} with a probe query; query-based tests are skipped when the probe fails.
-     *
-     * <p>Earlier versions skipped every query test on localhost because the vNext emulator answered {@code 400} to them.
-     * Those queries wrote {@code c.value}, and {@code VALUE} is a reserved word in the Cosmos DB grammar, so {@code c.value}
-     * is a syntax error on any endpoint. The queries now use the bracket accessor {@code c["value"]} and the probe decides.</p>
-     */
     private static boolean querySupported;
-    private static String queryUnsupportedReason;
 
     @BeforeAll
     public static void setUpClass() {
@@ -97,31 +93,7 @@ public class CosmosContainerExecutorIT extends TestBase {
 
             executor = new CosmosContainerExecutor(container);
 
-            // Probe the SQL Query operation once, so query tests skip cleanly on an endpoint that cannot run them while
-            // still asserting real behavior everywhere else. The probe filters on the reserved word "value" through the
-            // bracket accessor, as the executor renders it; c.value would be a syntax error (HTTP 400) on any endpoint.
-            try {
-                final TestItem probe = itemIn("query-probe-" + UUID.randomUUID(), "query-probe-" + UUID.randomUUID());
-                executor.createItem(probe);
-                // toList() forces the lazy CosmosPagedIterable to actually execute the query (stream().count()
-                // can short-circuit without enumerating), surfacing a 400 for the Query operation. The probe item must
-                // also come back: an endpoint that accepts the query but filters nothing would fail the gated tests
-                // instead of skipping them.
-                final List<TestItem> probeResult = executor.queryItems("SELECT * FROM c WHERE c[\"value\"] = '" + probe.value + "'", TestItem.class)
-                        .stream()
-                        .toList();
-
-                if (probeResult.stream().noneMatch(item -> probe.id.equals(item.id))) {
-                    throw new IllegalStateException("query probe did not return the probe item (" + probeResult.size() + " rows)");
-                }
-
-                querySupported = true;
-            } catch (final Exception e) {
-                querySupported = false;
-                queryUnsupportedReason = queryProbeFailureReason(e);
-                System.err.println(
-                        "[CosmosContainerExecutorIT] SQL query API unavailable on this endpoint; query-based tests will be skipped: " + queryUnsupportedReason);
-            }
+            querySupported = probeQuerySupport();
         } catch (final Exception e) {
             throw new IllegalStateException("Cosmos integration setup failed at " + ENDPOINT, e);
         }
@@ -148,20 +120,33 @@ public class CosmosContainerExecutorIT extends TestBase {
         }
     }
 
-    private static String queryProbeFailureReason(final Exception e) {
-        if (e instanceof CosmosException) {
-            return "SQL query probe failed with HTTP status " + ((CosmosException) e).getStatusCode();
-        }
+    private static boolean probeQuerySupport() {
+        // Probe the SDK independently so a failure in the executor cannot silently disable all SQL tests.
+        final TestItem probe = itemIn(newPartition(), "query-probe-" + UUID.randomUUID());
+        container.createItem(probe, pk(probe), new CosmosItemRequestOptions());
 
-        final String message = e.getMessage();
-        return e.getClass().getSimpleName() + (message == null ? "" : ": " + message);
+        // VALUE is reserved in Cosmos SQL. Dot notation would give a false negative on any endpoint.
+        final String sql = "SELECT * FROM c WHERE c[\"value\"] = '" + probe.value + "'";
+
+        try {
+            final List<TestItem> rows = container.queryItems(sql, new CosmosQueryRequestOptions(), TestItem.class).stream().toList();
+            assertTrue(rows.stream().anyMatch(item -> probe.id.equals(item.id)), "SQL probe did not find the seeded item");
+            return true;
+        } catch (final CosmosException e) {
+            if (isGenericBadRequest(e)) {
+                return false;
+            }
+
+            throw e;
+        }
     }
 
-    /**
-     * Skips a test when the connected endpoint cannot execute SQL queries.
-     */
+    private static boolean isGenericBadRequest(final CosmosException e) {
+        return e.getStatusCode() == 400 && e.getSubStatusCode() == 0;
+    }
+
     private static void assumeQuerySupported() {
-        Assumptions.assumeTrue(querySupported, "SQL query API not supported by this Cosmos endpoint (" + queryUnsupportedReason + ")");
+        Assumptions.assumeTrue(querySupported, "The emulator rejected the SDK query probe (HTTP 400, substatus 0)");
     }
 
     // ----------------------------------------------------------------------------------------------------
@@ -324,15 +309,32 @@ public class CosmosContainerExecutorIT extends TestBase {
     @Test
     public void testDeleteAllItemsByPartitionKey() {
         final String partition = newPartition();
-        executor.createItem(itemIn(partition, "delete-all-1"));
+        final TestItem first = itemIn(partition, "delete-all-1");
+        executor.createItem(first);
         executor.createItem(itemIn(partition, "delete-all-2"));
+        assertEquals(first.id, container.readItem(first.id, pk(first), TestItem.class).getItem().id);
 
         try {
             final CosmosItemResponse<Object> response = executor.deleteAllItemsByPartitionKey(new PartitionKey(partition), new CosmosItemRequestOptions());
             assertTrue(response.getStatusCode() >= 200 && response.getStatusCode() < 300);
         } catch (final CosmosException e) {
-            // The "delete all by partition key" feature is not enabled on every emulator build; skip rather than fail.
-            Assumptions.assumeTrue(false, "deleteAllItemsByPartitionKey not supported by this emulator (status " + e.getStatusCode() + ")");
+            if (!isGenericBadRequest(e)) {
+                throw e;
+            }
+
+            // A 400 alone could also mean we sent the wrong key. Require the same refusal from the SDK
+            // on the known partition, with fresh request options independent of the adapter call.
+            try {
+                container.deleteAllItemsByPartitionKey(pk(first), new CosmosItemRequestOptions());
+            } catch (final CosmosException direct) {
+                if (isGenericBadRequest(direct)) {
+                    Assumptions.abort("The emulator rejected deleteAllItemsByPartitionKey via both the adapter and SDK (HTTP 400, substatus 0)");
+                }
+
+                e.addSuppressed(direct);
+            }
+
+            throw e;
         }
     }
 
@@ -589,6 +591,34 @@ public class CosmosContainerExecutorIT extends TestBase {
     }
 
     @Test
+    public void testGenericOwnerUsesTheStoredFieldInConditionsAndArraySubqueries() {
+        assumeQuerySupported();
+        final String partition = newPartition();
+        final String match = UUID.randomUUID().toString();
+        final String other = UUID.randomUUID().toString();
+
+        // Store both spellings with opposite values. A query on the Java name would still find one row, but the wrong one.
+        for (final String id : List.of(match, other)) {
+            final Map<String, String> address = Map.of("streetName", id, "street", id.equals(match) ? other : match);
+            final Map<String, Object> owner = Map.of("main", address, "entries", List.of(address));
+            final Map<String, Object> document = new HashMap<>(Map.of("id", id, "name", partition, "owner", owner));
+            container.createItem(document, new PartitionKey(partition), new CosmosItemRequestOptions());
+        }
+
+        final List<String> byMember = executor.streamItems(List.of("id"), Filters.eq("owner.main.street", match), Directory.class).map(row -> row.id).toList();
+        assertEquals(List.of(match), byMember);
+
+        final var failure = assertThrows(IllegalArgumentException.class,
+                () -> executor.streamItems(Filters.eq("owner.entries.street", match), Directory.class));
+        final String subquery = "SELECT VALUE 1 FROM t IN c.owner.entries WHERE t.streetName = ?";
+        assertTrue(failure.getMessage().contains(subquery), failure::getMessage);
+        final List<String> byElement = executor.streamItems(List.of("id"), Filters.exists(Filters.subQuery(subquery, List.of(match))), Directory.class)
+                .map(row -> row.id)
+                .toList();
+        assertEquals(List.of(match), byElement);
+    }
+
+    @Test
     public void testStreamItemsWithConditionAndOptions() {
         assumeQuerySupported();
         final String value = "cond-opts-" + UUID.randomUUID();
@@ -743,7 +773,7 @@ public class CosmosContainerExecutorIT extends TestBase {
     // query probe fails), these only reference indexed paths: "id" and the partition key
     // "name", and project either via SELECT * or an explicit "id"-only list. That keeps them inside the
     // emulator's query engine's supported surface, so they run for real here AND on full Azure Cosmos DB.
-    // They are gated only by assumeCosmosAvailable().
+    // A connection or fixture failure still fails setup.
     // ----------------------------------------------------------------------------------------------------
 
     @Test
@@ -814,7 +844,7 @@ public class CosmosContainerExecutorIT extends TestBase {
     }
 
     // ----------------------------------------------------------------------------------------------------
-    // rewritePositionalParameters (pure logic - no Cosmos connection required)
+    // Parameterized expressions on the Cosmos emulator
     // ----------------------------------------------------------------------------------------------------
 
     // ---- 2026-10-04 coverageDC ----
@@ -889,6 +919,22 @@ public class CosmosContainerExecutorIT extends TestBase {
     // ----------------------------------------------------------------------------------------------------
     // Test data class
     // ----------------------------------------------------------------------------------------------------
+
+    @Table(name = CONTAINER_ID)
+    public static class Directory {
+        public String id;
+        public Owner<Address> owner;
+    }
+
+    public static class Owner<T> {
+        public T main;
+        public List<T> entries;
+    }
+
+    public static class Address {
+        @Column(name = "streetName")
+        public String street;
+    }
 
     public static class TestItem {
         public String id;

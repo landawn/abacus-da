@@ -17,9 +17,6 @@ package com.landawn.abacus.da.aws.dynamodb;
 
 import java.lang.reflect.Modifier;
 import java.nio.ByteBuffer;
-import java.text.DecimalFormat;
-import java.text.DecimalFormatSymbols;
-import java.text.ParsePosition;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.EnumMap;
@@ -28,15 +25,23 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Queue;
+import java.util.RandomAccess;
 import java.util.Set;
-import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.BiFunction;
+import java.util.function.IntFunction;
 import java.util.function.Supplier;
 
-import com.landawn.abacus.annotation.JsonXmlConfig;
 import com.landawn.abacus.annotation.JsonXmlField;
+import com.landawn.abacus.da.ContainerTypes;
+import com.landawn.abacus.da.DottedPaths;
+import com.landawn.abacus.da.NumberText;
+import com.landawn.abacus.da.RowContainers;
+import com.landawn.abacus.da.TypedJson;
+import com.landawn.abacus.da.ValueWrappers;
+import com.landawn.abacus.da.cs;
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.parser.JsonDeserConfig;
 import com.landawn.abacus.parser.ParserUtil;
@@ -48,29 +53,30 @@ import com.landawn.abacus.util.Beans;
 import com.landawn.abacus.util.BiMap;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.Clazz;
+import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.Fn;
 import com.landawn.abacus.util.Fraction;
 import com.landawn.abacus.util.Holder;
-import com.landawn.abacus.util.Immutable;
-import com.landawn.abacus.util.ImmutableBiMap;
-import com.landawn.abacus.util.ImmutableCollection;
+import com.landawn.abacus.util.InternalUtil;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.NamingPolicy;
+import com.landawn.abacus.util.ObjIterator;
+import com.landawn.abacus.util.RowDataset;
 import com.landawn.abacus.util.SK;
-import com.landawn.abacus.util.Strings;
 import com.landawn.abacus.util.function.Function;
+import com.landawn.abacus.util.stream.Stream;
 
 /**
- * Abstract parent class of the AWS SDK v1 {@link DynamoDBExecutor} and AWS SDK v2
- * {@code com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor}.
+ * Shared mapping rules for the AWS SDK v1 executor and both AWS SDK v2 executors.
  *
- * <p>This class owns the SDK-neutral half of the two executors. The concrete executors add their SDK-specific
- * clients, requests, and {@code AttributeValue} model and share the conversion rules declared here:</p>
+ * <p>Each executor supplies its own client, requests and {@code AttributeValue} decoders. They share
+ * the following conversions.</p>
  *
  * <ul>
  * <li>item to bean mapping ({@link #toEntity(Map, Type, Function, MappingContext)})</li>
+ * <li>row mapping and incremental column construction for paginated results</li>
  * <li>JSON property reads with field/class date and number formats, including formatted numeric wrappers</li>
- * <li>native container conversion that preserves binary leaves</li>
+ * <li>native container conversion that preserves binary leaves and honors generic arguments fixed or reordered by a subclass</li>
  * <li>binary value handling and scalar conversion used by the {@code toValue} methods of the subclasses</li>
  * </ul>
  *
@@ -91,26 +97,13 @@ import com.landawn.abacus.util.function.Function;
  * and {@code {"flag":-1}} as {@code false}, and {@code {"flag":1.0}} or {@code {"flag":2}} throw
  * {@link IllegalArgumentException}.</p>
  *
- * <p>The format caches are static because the inspected {@code BeanInfo}/{@code PropInfo} metadata is
- * SDK-independent; the two executors share them.</p>
+ * <p>Both SDKs use {@link TypedJson} for JSON property formats and declared container types.</p>
  */
 public abstract class DynamoDBExecutorBase {
 
-    @SuppressWarnings({ "rawtypes", "unchecked" })
-    protected static final Class<Map<String, Object>> PROP_MAP_TYPE = (Class) Clazz.PROPS_MAP;
-
-    // Annotation patterns are shared, but exact and floating-point parsing require different formatter settings.
-    protected static final Map<String, ThreadLocal<DecimalFormat>> exactNumberFormatPool = new ConcurrentHashMap<>();
-    protected static final Map<String, ThreadLocal<DecimalFormat>> numberFormatPool = new ConcurrentHashMap<>();
-    protected static final Map<Type<?>, Boolean> formattedJsonTypePool = new ConcurrentHashMap<>();
-    // PropInfo equality ignores resolved generic types; BeanInfo equality also ignores type arguments.
-    // Scope property flags by the complete owning bean type, which also distinguishes inherited class formats.
-    protected static final Map<java.lang.reflect.Type, Map<PropInfo, Boolean>> jsonScalarFormatPool = new ConcurrentHashMap<>();
-    protected static final Map<java.lang.reflect.Type, Map<PropInfo, Boolean>> jsonDateFormatPool = new ConcurrentHashMap<>();
-    private static final JsonDeserConfig STRING_MAP_VALUE_DESER_CONFIG = JsonDeserConfig.create().setMapValueType(String.class);
-    private static final JsonDeserConfig STRING_ELEMENT_DESER_CONFIG = JsonDeserConfig.create().setElementType(String.class);
-    private static final String[] OPTIONAL_DATE_FORMAT_ANNOTATIONS = { "com.alibaba.fastjson2.annotation.JSONField",
-            "com.fasterxml.jackson.annotation.JsonFormat" };
+    // Default rows use LinkedHashMap, but callers receive the Map interface. Class tokens are invariant.
+    @SuppressWarnings("unchecked")
+    protected static final Class<Map<String, Object>> PROP_MAP_TYPE = (Class<Map<String, Object>>) (Class<?>) Clazz.PROPS_MAP;
 
     /**
      * Constructor for SDK-specific subclasses.
@@ -123,34 +116,68 @@ public abstract class DynamoDBExecutorBase {
         ITEM, MAPPED_BEAN, JSON
     }
 
+    // BeanInfo prefers Java property names and folds case. An item contains the case-sensitive names
+    // written by encodeAttributes, so two properties with swapped @Column names must be swapped back.
+    // Cache only deviations from BeanInfo and retain names, not the types of a particular generic bean.
+    private static final ClassValue<Map<String, String>> ATTRIBUTE_OVERRIDES = new ClassValue<>() {
+        @Override
+        protected Map<String, String> computeValue(final Class<?> type) {
+            final BeanInfo bean = ParserUtil.getBeanInfo(type);
+            if (bean.propInfoList.stream().noneMatch(p -> p.columnName.isPresent())) {
+                return Map.of();
+            }
+
+            final Map<String, String> overrides = new HashMap<>();
+            final NamingPolicy[] policies = NamingPolicy.values();
+            for (final PropInfo property : bean.propInfoList) {
+                if (property.columnName.isPresent()) {
+                    final String column = property.columnName.get();
+                    if (bean.getPropInfo(column) != property) {
+                        overrides.put(column, property.name);
+                    }
+                } else {
+                    // Reads have no naming-policy argument. For example, USER_ID can name userId
+                    // even when a different property explicitly maps to the distinct name user_id.
+                    for (final NamingPolicy policy : policies) {
+                        if (policy != NamingPolicy.CAMEL_CASE && policy != NamingPolicy.NO_CHANGE) {
+                            final String column = policy.convert(property.name);
+                            final PropInfo match = bean.getPropInfo(column);
+                            if (match != null && match.columnName.isPresent() && !column.equals(match.columnName.get())) {
+                                overrides.putIfAbsent(column, property.name);
+                            }
+                        }
+                    }
+                }
+            }
+            return Map.copyOf(overrides);
+        }
+    };
+
     /**
      * Maps attributes or already-decoded native values to a bean using its complete generic type.
      * The decoder supplies raw property values; a {@code null} item returns {@code null}.
+     *
+     * <p>Item and direct bean reads prefer an exact {@code @Column} attribute over a property of that name.
+     * A naming-policy spelling of an unaliased property also takes precedence over a non-exact column match.
+     * JSON reads prefer exact Java property names, then exact column names, then folded matches.</p>
      *
      * <p>JSON reads apply property formats, skip every SERIALIZE_ONLY property, and ignore unmatched dotted
      * names. Item and direct bean mapping assign SERIALIZE_ONLY properties that have a write path (a writable field or
      * a setter), skip read-only properties ({@code PropInfo.isReadOnlyProperty}, including getter-only properties of an
      * {@code @AccessFieldByMethod} bean), and resolve dotted paths, converting their values as for the last property of the
-     * path named directly. A missing intermediate bean is created through its no-args constructor and assigned first, and the
-     * value is then written into the instance its owner holds; an existing one is assigned into in place. A read-only
-     * intermediate property whose getter returns {@code null} cannot be assigned one, so such an attribute is ignored without
-     * its value being decoded, as the property named directly is. An intermediate whose
-     * accessors copy it (a getter returning a copy, a setter storing one) is written and then set on its owner again, so the
-     * value is kept. A dotted attribute that matches no property chain, or whose path ends at a read-only property, is skipped
-     * before its value is decoded, as an unmatched or read-only plain attribute is, so a value that cannot be decoded there does
-     * not fail the item (it did before the path was resolved first). In a mutable target bean, a dotted attribute after a plain
-     * attribute for the same property writes into the bean the plain attribute set, and a plain attribute after dotted ones
-     * replaces that bean. In a builder-based target bean, whose builder has no getters, the first intermediate of a path is the
-     * one created for the first dotted attribute of the item through that property, and every later dotted attribute through
-     * it is written into that same instance, which is then set on the builder again. A plain attribute for that property is
-     * therefore kept only when no dotted attribute through it follows in map iteration order: a later dotted attribute replaces
-     * it with that intermediate, which still holds the values of the earlier dotted attributes. From its first collection
-     * property on, a path is written by the dependency's path setter, which writes into the first element of the collection,
-     * or into a new bean it adds when the collection is missing or empty; the properties before the collection are resolved
-     * as above. A read-only property that returns {@code null} on that part of the path drops the attribute too, except in a
-     * bean the path setter creates (a new element, or a bean it creates for a {@code null} property after the collection),
-     * where it still fails the item with {@link UnsupportedOperationException}. In a builder-based target bean, a path whose
-     * first property is the collection reads it from the builder and fails the item with {@link ClassCastException}. A path
+     * path named directly. A missing intermediate bean is built with its no-argument constructor. Its owner receives
+     * the populated child only after the value has been written, so setters can validate or copy it. A null getter-only
+     * intermediate leaves the path unset without decoding the value. Existing children are updated in place, or
+     * assigned back to their owner if a getter returns a defensive copy. Both mutable beans and builders follow
+     * map iteration order. A plain attribute replaces the whole property, including earlier dotted updates.
+     * Subsequent dotted attributes update that replacement, creating a new child if the value was {@code null}.
+     * For example, assigning {@code address} and then {@code address.zip} preserves the city from {@code address}.
+     * A path through a collection updates its current first element, creating one if the collection is missing or empty.
+     * The element type can be fixed by a collection subclass. An update can reorder a set or priority queue.
+     * Use a list when sibling attributes must update the same member of a multi-element collection.
+     * A builder retains the other elements of a collection supplied by a plain attribute.
+     * List elements and newly created elements are also populated
+     * before insertion. Updates restore set membership and the order of standard priority queues. A path
      * through a nested record or another bean without a no-args constructor fails the item ({@link IllegalArgumentException}
      * when the intermediate value is missing, {@link ClassCastException} when an earlier attribute already set it); such a
      * nested bean is read from an {@code M} attribute instead. A read-only property is skipped in every context,
@@ -180,11 +207,16 @@ public abstract class DynamoDBExecutorBase {
      * @param context the conversion rules used by the enclosing value
      * @return the finished bean, or {@code null} for a {@code null} item
      * @throws IllegalArgumentException if {@code item} is non-null and {@code targetType} is a {@link Map} type (an entity-annotated
-     *         {@code Map} subclass included)
+     *         {@code Map} subclass included), or a field name is null or is not a string
      * @throws RuntimeException if decoding, conversion, bean construction, or property assignment fails
      */
     protected static <T, V> T toEntity(final Map<String, V> item, final Type<T> targetType, final Function<? super V, ?> valueDecoder,
             final MappingContext context) {
+        return readBean(item, targetType, valueDecoder, context);
+    }
+
+    // A decoded M value also enters here through Object. Validate its keys during the existing pass.
+    private static <T, V> T readBean(final Map<?, V> item, final Type<T> targetType, final Function<? super V, ?> valueDecoder, final MappingContext context) {
         if (item == null) {
             return null;
         }
@@ -204,19 +236,18 @@ public abstract class DynamoDBExecutorBase {
         final boolean usesBuilderIntermediates = needsBuilderIntermediates(entityInfo, entity);
         Map<PropInfo, Object> builderIntermediates = null;
         final boolean jsonRead = context == MappingContext.JSON;
+        final Map<String, String> overrides = jsonRead ? Map.of() : ATTRIBUTE_OVERRIDES.get(targetType.javaType());
         PropInfo propInfo = null;
-        String propName = null;
-        V propValue = null;
         String fieldName = null;
 
-        // A JSON bean must see duplicate names in source order, including aliases for the same property.
-        final Iterable<Map.Entry<String, V>> entries = item instanceof final JsonObject json ? (List<Map.Entry<String, V>>) (List<?>) json.entries
-                : item.entrySet();
-        for (final Map.Entry<String, V> entry : entries) {
-            propName = entry.getKey();
-            propValue = entry.getValue();
+        for (final Map.Entry<?, V> entry : item.entrySet()) {
+            if (!(entry.getKey() instanceof final String name)) {
+                throw new IllegalArgumentException("DynamoDB attribute names must be non-null strings");
+            }
 
-            propInfo = entityInfo.getPropInfo(propName);
+            String propName = overrides.isEmpty() ? name : overrides.getOrDefault(name, name);
+            final V propValue = entry.getValue();
+            propInfo = jsonRead ? DottedPaths.property(entityInfo, propName) : entityInfo.getPropInfo(propName);
 
             if (propInfo == null && (fieldName = column2FieldNameMap.get(propName)) != null) {
                 propName = fieldName;
@@ -227,17 +258,18 @@ public abstract class DynamoDBExecutorBase {
                 if (!jsonRead && propName.indexOf(SK._PERIOD) > 0) { //NOSONAR
                     // Resolve the path before decoding propValue so unmatched or read-only dotted attributes skip nested
                     // container decoding and match top-level unmatched/read-only behavior.
-                    final List<PropInfo> chain = entityInfo.getPropInfoChain(propName);
-                    final PropInfo leafPropInfo = writableLeafOfPath(chain, entityInfo.isImmutable);
-                    if (leafPropInfo != null) {
+                    final List<PropInfo> chain = DottedPaths.resolve(entityInfo, propName);
+                    if (DottedPaths.isWritable(entityInfo, chain)) {
                         if (usesBuilderIntermediates && builderIntermediates == null) {
                             builderIntermediates = new HashMap<>();
                         }
+
+                        final PropInfo leaf = chain.getLast();
                         final V rawValue = propValue;
-                        // Decoded only when it is written: a path through a read-only property whose getter returns null drops
-                        // the value, so a value that cannot be decoded must not fail the item there either.
-                        final Supplier<Object> value = () -> readPropertyValue(leafPropInfo, valueDecoder.apply(rawValue), context);
-                        if (!setDottedPathValue(entity, chain, value, builderIntermediates)) {
+                        // A read-only null intermediate has no destination. Avoid decoding even malformed data there.
+                        final Supplier<Object> value = () -> readPropertyValue(leaf, valueDecoder.apply(rawValue), context);
+
+                        if (!DottedPaths.setLazy(entity, chain, value, builderIntermediates)) {
                             entityInfo.setPropValue(entity, propName, value.get(), true);
                         }
                     }
@@ -266,14 +298,7 @@ public abstract class DynamoDBExecutorBase {
             // Direct Map-to-bean conversion used PropInfo's full Type, unlike the outer item mapper.
             // Erasing it here silently puts Strings in Optional<Long>/Pair<Long, Long> and loses enum codes.
             // Traverse native structures without a per-property JSON round trip, preserving binary leaves.
-            if (jsonRead && rawValue instanceof final JsonValue json) {
-                final Object value = json.value();
-                final boolean scalar = !(value instanceof Map || value instanceof Collection);
-                propInfo.setPropValue(entity,
-                        scalar && (value instanceof String || hasJsonScalarFormat(entityInfo, propInfo))
-                                ? readNestedPropValue(entityInfo, propInfo, json.text())
-                                : json.read(propType));
-            } else if (jsonRead && rawValue instanceof String) {
+            if (jsonRead && rawValue instanceof String) {
                 // readPropValue honors field/class date and number formats, enum codes, and explicit
                 // property types. Raw-class conversion would lose these when bypassing the JSON codec.
                 propInfo.setPropValue(entity, readNestedPropValue(entityInfo, propInfo, (String) rawValue));
@@ -285,6 +310,10 @@ public abstract class DynamoDBExecutorBase {
                 // A JSON bean reads its other native values with the rules of its nested values, so a value of another shape is
                 // converted or rejected as the JSON reader did, instead of being stored as the wrong element type.
                 propInfo.setPropValue(entity, convertContainerElement(rawValue, propType, context));
+            } else if (!jsonRead && usesBuilderIntermediates) {
+                // A dotted attribute later in the item must update the last complete value given to the builder.
+                final Object value = readPropertyValue(propInfo, rawValue, context);
+                builderIntermediates = DottedPaths.setDirect(entityInfo, entity, propInfo, value, builderIntermediates);
             } else {
                 propInfo.setPropValue(entity, readPropertyValue(propInfo, rawValue, context));
             }
@@ -298,7 +327,7 @@ public abstract class DynamoDBExecutorBase {
      * value in JSON context), for a property named directly or by a dotted path.
      */
     private static Object readPropertyValue(final PropInfo propInfo, final Object rawValue, final MappingContext context) {
-        final Type<?> propType = propInfo.jsonXmlType;
+        final Type<?> propType = nativeType(propInfo.jsonXmlType);
         // Use propType.javaType() (the class of jsonXmlType) rather than propInfo.clazz (the class of propInfo.type) so one type
         // drives parameterized JSON text, assignability, enum codes, and scalar conversion. Both already honour
         // @JsonXmlField(type = ...); they differ only when the property also carries a different @Type (scope ALL or
@@ -340,224 +369,8 @@ public abstract class DynamoDBExecutorBase {
     }
 
     /**
-     * Returns the last property of a dotted path, or {@code null} when the dependency's path setter ignores the path: no
-     * property chain matches it, or the chain ends at a read-only property; and when the value could not be kept: the chain
-     * ends at a property its immutable bean is not built from, or starts at such a property of the immutable target bean.
-     *
-     * @param chain the properties of the path, outermost first; empty when no property chain matches
-     * @param immutableTarget whether the target bean is immutable, so that it is filled through its constructor arguments or
-     *        its builder, which have none of the bean's getters
-     */
-    private static PropInfo writableLeafOfPath(final List<PropInfo> chain, final boolean immutableTarget) {
-        if (chain.isEmpty()) {
-            return null;
-        }
-
-        // WHY: a record's helper getter or a computed getter of an immutable bean (no constructor slot, or no builder setter)
-        // is not read-only to abacus-common, so a path through or to one was decoded and converted, and the value then silently
-        // dropped: the first property of the path reads as null from the constructor arguments or the builder and its setter
-        // stores nothing. As for the same attribute named directly, a value that cannot be converted must not fail the item
-        // for a value that is never kept. A getter-only first property of a MUTABLE target is different: the path is written
-        // into the instance its getter returns (and dropped by setDottedPathValue when it returns none), so only the immutable
-        // target is tested.
-        if (immutableTarget && chain.get(0).isSkippedOnWrite()) {
-            return null;
-        }
-
-        final PropInfo leaf = chain.get(chain.size() - 1);
-        return leaf.isSkippedOnWrite() ? null : leaf;
-    }
-
-    /**
-     * Writes the value {@code value} supplies (decoded only then) to the last property of the writable dotted path
-     * {@code chain} on {@code entity}, creating and assigning each missing intermediate bean as the dependency's path setter
-     * does (no-argument constructor, then the property's setter). From the first collection property of the path on, the rest
-     * of the path is written by the path setter into the bean that holds the collection (it writes into the first element, or
-     * into a new bean it adds to the collection); when that collection is the first property of the path, {@code false} is
-     * returned without creating anything and the caller leaves the whole path to the path setter. Before the path setter is
-     * used, the values it would walk are read: if it would reach a read-only property whose getter returns {@code null}, the
-     * value is dropped instead, as below (a read-only property of a bean the path setter creates is not seen and still fails).
-     * <p>
-     * The path setter writes the rest of the path into the instance it created, or into whatever the getter returns, so the
-     * value was silently lost when an accessor copies: a setter that stores a copy of its argument (PropInfo calls the setter of
-     * an {@code @AccessFieldByMethod} bean, for example) kept an empty intermediate, and a getter that returns a copy on every
-     * read gave a detached instance to every column after the first one through it. Here an intermediate whose getter returns
-     * the same instance twice is written in place; any other is written and then set on its owner again, innermost first, so
-     * the owner stores it through its setter (a copying setter stores a copy that holds the value). A getter's copy replaces the
-     * stored instance this way, so it must copy every property. A read-only intermediate whose getter copies cannot be set
-     * again, and the value is lost there as before. A read-only intermediate whose getter returns {@code null} cannot be
-     * assigned at all, so the value is dropped there (nothing is created for that property).
-     * <p>
-     * For an immutable bean built through its builder, {@code entity} is the builder, which has none of the bean's getters, so
-     * the first intermediate of each path is the one created for an earlier dotted column of the same row, kept in
-     * {@code builderIntermediates} (see {@link #needsBuilderIntermediates(BeanInfo, Object)}) and set on the builder after each
-     * write. A plain column for that property does not replace the kept intermediate: it is kept only when no dotted column
-     * through the property follows it in iteration order, since the next one sets the kept intermediate (holding the values of
-     * the earlier dotted columns) on the builder again.
-     *
-     * @return {@code true} if the value was written, or dropped at a read-only intermediate whose getter returns {@code null};
-     *         {@code false} if the whole path is left to the path setter (its first property is a collection)
-     * @throws RuntimeException if reading or writing a property, or creating an intermediate bean, fails (as in the path setter)
-     */
-    private static boolean setDottedPathValue(final Object entity, final List<PropInfo> chain, final Supplier<?> value,
-            final Map<PropInfo, Object> builderIntermediates) {
-        final int last = chain.size() - 1;
-        // The first collection property of the path (last when there is none). From it on, the path is left to the path setter,
-        // which picks the element bean (the first one, or a new one it adds) and keeps a Set consistent while the element changes.
-        int end = last;
-
-        for (int i = 0; i < last; i++) {
-            if (chain.get(i).type.isCollection()) {
-                end = i;
-                break;
-            }
-        }
-
-        if (end == 0) {
-            // WHY: the path setter fails the item with UnsupportedOperationException at a read-only property that returns null
-            // (it cannot assign the bean or collection it creates there), where the same property named directly is skipped:
-            // drop the value there too, before it is decoded. A builder has none of the bean's getters to walk (the path setter
-            // reads the first property from it and fails with ClassCastException, as documented).
-            return builderIntermediates == null && reachesNullReadOnlyProperty(entity, chain, 0, last);
-        }
-
-        // path[i] holds path[i + 1] through chain.get(i); setAgain[i] marks an intermediate that is not known to be the
-        // instance its owner stores, which must be set on its owner again once the value is written into it. A lazy boolean[]
-        // avoids both allocation in the common non-copying case and 64-bit shift wrap-around (1L << i) on deep paths.
-        final Object[] path = new Object[end + 1];
-        boolean[] setAgain = null;
-        path[0] = entity;
-
-        for (int i = 0; i < end; i++) {
-            final PropInfo propInfo = chain.get(i);
-            final Object owner = path[i];
-            Object intermediate;
-
-            if (i == 0 && builderIntermediates != null) {
-                // WHY: the bean's getter invoked on a builder failed the whole row with ClassCastException ("Cannot cast
-                // Bean$Builder to Bean"), as did the path setter.
-                intermediate = builderIntermediates.get(propInfo);
-
-                if (intermediate == null) {
-                    intermediate = N.newInstance(propInfo.clazz);
-                    builderIntermediates.put(propInfo, intermediate);
-                }
-
-                if (setAgain == null) {
-                    setAgain = new boolean[end];
-                }
-                setAgain[i] = true;
-            } else {
-                intermediate = propInfo.getPropValue(owner);
-
-                if (intermediate == null) {
-                    if (propInfo.isReadOnlyProperty) {
-                        // WHY: a read-only property (a getter-only computed property of an @Entity bean) that returns null has no
-                        // instance to write into and cannot be assigned one: setPropValue throws UnsupportedOperationException,
-                        // which failed the whole item, while the same property named directly (an M attribute) is skipped. The
-                        // value is dropped instead, before it is decoded. An intermediate created above for a shallower property
-                        // of the same path stays assigned (empty) to its mutable owner, as when that property is read from an M
-                        // attribute holding the read-only one; a builder's first intermediate is still set on the builder only
-                        // by a write.
-                        return true;
-                    }
-
-                    final Object created = N.newInstance(propInfo.clazz);
-                    propInfo.setPropValue(owner, created);
-                    intermediate = propInfo.getPropValue(owner);
-
-                    // A stable read (the same instance twice) is the stored instance, a copy when the setter copies; otherwise the
-                    // getter copies (or returns nothing), and the created instance is written and then set again.
-                    if (intermediate != created && (intermediate == null || propInfo.getPropValue(owner) != intermediate)) {
-                        intermediate = created;
-                        if (setAgain == null) {
-                            setAgain = new boolean[end];
-                        }
-                        setAgain[i] = true;
-                    }
-                } else if (propInfo.getPropValue(owner) != intermediate) {
-                    // A copying getter: the copy read first is written and then set again.
-                    if (setAgain == null) {
-                        setAgain = new boolean[end];
-                    }
-                    setAgain[i] = true;
-                }
-            }
-
-            path[i + 1] = intermediate;
-        }
-
-        if (end == last) {
-            chain.get(last).setPropValue(path[last], value.get());
-        } else {
-            // WHY: the rest of the path, from the collection property on, is written by the path setter into the bean that holds
-            // the collection, not from the entity: walking again from the entity through the getters of the beans created or
-            // read above gave a getter that returns a copy a detached instance, and lost the value. The same read-only check
-            // as above applies to the part the path setter walks.
-            if (reachesNullReadOnlyProperty(path[end], chain, end, last)) {
-                return true;
-            }
-
-            final StringBuilder rest = new StringBuilder(chain.get(end).name);
-
-            for (int i = end + 1; i <= last; i++) {
-                rest.append(SK._PERIOD).append(chain.get(i).name);
-            }
-
-            // The owner's bean info is the one getPropInfoChain resolved the rest of the chain through (the property's full type).
-            ParserUtil.getBeanInfo(chain.get(end - 1).type.reflectType()).setPropValue(path[end], rest.toString(), value.get(), true);
-        }
-
-        if (setAgain != null) {
-            for (int i = end - 1; i >= 0; i--) {
-                if (setAgain[i] && !chain.get(i).isReadOnlyProperty) {
-                    chain.get(i).setPropValue(path[i], path[i + 1]);
-                }
-            }
-        }
-
-        return true;
-    }
-
-    /**
-     * Returns whether the dependency's path setter, writing the path {@code chain} from property {@code from} on into
-     * {@code owner}, would reach a read-only property whose getter returns {@code null}, where it fails with
-     * {@link UnsupportedOperationException}. Only existing values are read (nothing is created or changed): a collection is
-     * followed into its first element, the one the path setter writes into, and the walk stops where the path setter would
-     * create a bean (a {@code null} writable property, an empty collection or a {@code null} first element), whose properties
-     * are not known before it exists.
-     *
-     * @param owner the bean that holds {@code chain.get(from)}
-     * @param chain the properties of the path, outermost first
-     * @param from the index of the first property to read from {@code owner}
-     * @param last the index of the last property of the path, which is not read
-     */
-    private static boolean reachesNullReadOnlyProperty(Object owner, final List<PropInfo> chain, final int from, final int last) {
-        for (int i = from; i < last; i++) {
-            final PropInfo propInfo = chain.get(i);
-            final Object propValue = propInfo.getPropValue(owner);
-
-            if (propValue == null) {
-                return propInfo.isReadOnlyProperty;
-            }
-
-            if (propInfo.type.isCollection()) {
-                final Iterator<?> iter = ((Collection<?>) propValue).iterator();
-
-                if (!iter.hasNext() || (owner = iter.next()) == null) {
-                    return false;
-                }
-            } else {
-                owner = propValue;
-            }
-        }
-
-        return false;
-    }
-
-    /**
      * Returns whether {@code entity}, the result of {@link BeanInfo#createBeanResult()}, is the builder of an immutable bean
-     * that requires a per-row map of first intermediates when {@link #setDottedPathValue(Object, List, Supplier, Map)} writes
+     * that requires a per-row map of first intermediates when {@link DottedPaths#setLazy(Object, List, Supplier, Map)} writes
      * dotted paths (as opposed to a mutable bean or the constructor arguments {@code Object[]} of a record).
      */
     private static boolean needsBuilderIntermediates(final BeanInfo entityInfo, final Object entity) {
@@ -565,209 +378,22 @@ public abstract class DynamoDBExecutorBase {
     }
 
     /**
-     * Reads {@link JsonXmlField} from {@code property.field} only, the same place PropInfo reads dateFormat, numberFormat and
-     * hasFormat from, so the annotation always agrees with the formats PropInfo applies. {@code @JsonXmlField} is
-     * {@code @Target(FIELD)}, so this returns exactly what {@code property.getAnnotation} would (abacus-common merges the field,
-     * getter and setter annotations into one map when it builds the PropInfo, and that lookup is no slower); the choice is about
-     * the source, not speed, and does not change which annotation is found.
-     */
-    private static JsonXmlField fieldJsonXmlAnnotation(final PropInfo property) {
-        return property.field == null ? null : property.field.getAnnotation(JsonXmlField.class);
-    }
-
-    /**
-     * Reads scalar text for a bean in JSON context, applying property formats and the effective property type.
-     * Unformatted {@code Number} values and supported wrapper chains ending in {@code Number} use JSON numeric
-     * inference instead of the abstract number type's String factory.
+     * Reads a nested property with the scalar and wrapper rules shared by the JSON adapters.
      */
     protected static Object readNestedPropValue(final BeanInfo beanInfo, final PropInfo propInfo, final String value) {
-        if (value == null) {
-            return propInfo.readPropValue(null);
-        }
-
-        if (needsFormattedJsonRead(propInfo.jsonXmlType) && !hasJsonScalarFormat(beanInfo, propInfo)) {
-            return readJsonText(value, propInfo.jsonXmlType);
-        }
-
-        if (Number.class.equals(propInfo.jsonXmlType.javaType())) {
-            if (!hasJsonScalarFormat(beanInfo, propInfo)) {
-                // Number is abstract and its Type has no String factory. Use the JSON parser's numeric
-                // inference, as before, unless PropInfo has an explicit format to apply or reject.
-                return readNumberText(value);
-            }
-        } else if (isNumericWrapper(propInfo.jsonXmlType)) {
-            final JsonXmlField fieldConfig = fieldJsonXmlAnnotation(propInfo);
-
-            if (hasJsonDateFormat(beanInfo, propInfo)) {
-                // Honor every date-format annotation recognized by PropInfo before specializing numeric wrappers.
-                // This also preserves its rejection of unsupported wrapper types and overrides that trim to empty.
-                return propInfo.readPropValue(value);
-            }
-
-            // PropInfo applies class-level formats only to number types, not generic wrappers. Mirror that rule
-            // and its pattern trimming so native containers read the same values as serialized JSON containers.
-            final String numberFormat = fieldConfig == null ? null : Strings.trim(fieldConfig.numberFormat());
-
-            if (Strings.isNotEmpty(numberFormat)) {
-                return parseFormattedNumber(value, numberFormat, propInfo.jsonXmlType);
-            } else if (needsNumberInference(propInfo.jsonXmlType)) {
-                return readJsonScalar(value, propInfo.jsonXmlType);
-            }
-        }
-
-        return propInfo.readPropValue(value);
+        return isStoredNonFiniteWrapper(value, propInfo.jsonXmlType) ? readJsonText(value, propInfo.jsonXmlType)
+                : TypedJson.readProperty(beanInfo, propInfo, value);
     }
 
-    /** Caches schema inspection; changing generic cycles are resolved while reading the finite JSON value. */
+    /** Checks whether JSON conversion needs the original token text. */
     protected static boolean needsFormattedJsonRead(final Type<?> type) {
-        return formattedJsonTypePool.computeIfAbsent(type, key -> needsFormattedJsonRead(key, new HashMap<>()));
+        return TypedJson.requiresTypedRead(type);
     }
 
-    protected static boolean needsFormattedJsonRead(final Type<?> type, final Map<Class<?>, Type<?>> visiting) {
-        if (type.isCollection() || type.isMap() || type.isObjectArray() || isGenericWrapper(type)) {
-            final Type<?> elementType = type.isObjectArray() ? type.elementType()
-                    : type.isParameterizedType() ? type.parameterTypes().get(type.isMap() ? 1 : 0) : N.typeOf(Object.class);
-            return needsFormattedJsonRead(elementType, visiting);
-        } else if (!type.isBean()) {
-            return false;
-        }
-
-        final BeanInfo beanInfo = ParserUtil.getBeanInfo(type.reflectType());
-        // Check the current instantiation first; its resolved properties may already contain a numeric wrapper.
-        for (final PropInfo property : beanInfo.propInfoList) {
-            final JsonXmlField config = fieldJsonXmlAnnotation(property);
-            if (property.jsonXmlExpose != JsonXmlField.Direction.SERIALIZE_ONLY && isNumericWrapper(property.jsonXmlType) && config != null
-                    && Strings.isNotEmpty(Strings.trim(config.numberFormat()))) {
-                return true;
-            }
-        }
-
-        final Type<?> previous = visiting.putIfAbsent(type.javaType(), type);
-        if (previous != null) {
-            // A repeated class with different type arguments may gain a formatted wrapper several recurrences later.
-            // Keep that fallback unless a finite scan of declarations and type arguments proves no field number
-            // format is reachable. Eagerly expanding resolved types can be infinite (e.g. Node<List<T>>).
-            return !previous.equals(type) && hasReachableJsonNumberFormat(type, new java.util.HashSet<>());
-        }
-
-        try {
-            for (final PropInfo property : beanInfo.propInfoList) {
-                if (property.jsonXmlExpose != JsonXmlField.Direction.SERIALIZE_ONLY && needsFormattedJsonRead(property.jsonXmlType, visiting)) {
-                    return true;
-                }
-            }
-
-            return false;
-        } finally {
-            visiting.remove(type.javaType());
-        }
-    }
-
-    /**
-     * Conservatively finds field number formats that a changing generic cycle could make relevant. Inspect raw bean
-     * declarations only once to keep the graph finite, but always inspect type arguments: a formatted bean may be
-     * introduced by a recursive declaration or become a property only after several rotations. Any field format
-     * keeps the fallback, even when its current raw property type is not a numeric wrapper.
-     */
-    protected static boolean hasReachableJsonNumberFormat(final Type<?> type, final Set<Class<?>> visited) {
-        if (type.isObjectArray()) {
-            return hasReachableJsonNumberFormat(type.elementType(), visited);
-        }
-
-        for (final Type<?> argument : type.parameterTypes()) {
-            if (hasReachableJsonNumberFormat(argument, visited)) {
-                return true;
-            }
-        }
-
-        // Non-static member beans can also read type variables declared by their parameterized owner.
-        java.lang.reflect.Type owner = type.reflectType() instanceof final java.lang.reflect.ParameterizedType parameterized ? parameterized.getOwnerType()
-                : null;
-        while (owner instanceof final java.lang.reflect.ParameterizedType parameterizedOwner) {
-            for (final java.lang.reflect.Type argument : parameterizedOwner.getActualTypeArguments()) {
-                if (hasReachableJsonNumberFormat(Type.of(argument), visited)) {
-                    return true;
-                }
-            }
-            owner = parameterizedOwner.getOwnerType();
-        }
-
-        if (!type.isBean() || !visited.add(type.javaType())) {
-            return false;
-        }
-
-        for (final PropInfo property : ParserUtil.getBeanInfo(type.javaType()).propInfoList) {
-            if (property.jsonXmlExpose == JsonXmlField.Direction.SERIALIZE_ONLY) {
-                continue;
-            }
-            final JsonXmlField config = fieldJsonXmlAnnotation(property);
-            if (config != null && Strings.isNotEmpty(Strings.trim(config.numberFormat())) || hasReachableJsonNumberFormat(property.jsonXmlType, visited)) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /**
-     * Reads JSON containers through the same property conversion as native L/M values when their schema
-     * contains formatted numeric wrappers. Keep each child's JSON text until its declared type is known:
-     * an untyped intermediate Double would lose precision/scale even in unrelated BigDecimal properties.
-     */
-    @SuppressWarnings({ "unchecked" })
+    /** Reads a JSON attribute without losing its numeric precision or its generic element types. */
     protected static Object readJsonText(final String value, final Type<?> targetType) {
-        final String text = value.strip();
-        if (text.isEmpty() || text.charAt(0) != '[' && text.charAt(0) != '{' || !needsFormattedJsonRead(targetType)) {
-            return targetType.valueOf(value);
-        }
-
-        final Object decoded;
-        if (text.charAt(0) == '{') {
-            final JsonObject values = N.fromJson(text, JsonObject.class);
-            final JsonObject fragments = N.fromJson(text, STRING_MAP_VALUE_DESER_CONFIG, JsonObject.class);
-            final int entryCount = values.entries.size();
-            final JsonObject result = new JsonObject(entryCount);
-            for (int i = 0; i < entryCount; i++) {
-                final Map.Entry<String, Object> entry = values.entries.get(i);
-                result.put(entry.getKey(), new JsonValue((String) fragments.entries.get(i).getValue(), entry.getValue()));
-            }
-            decoded = result;
-        } else {
-            final List<?> values = N.fromJson(text, List.class);
-            final List<String> fragments = N.fromJson(text, STRING_ELEMENT_DESER_CONFIG, List.class);
-            final int elementCount = values.size();
-            final List<Object> result = new ArrayList<>(elementCount);
-            for (int i = 0; i < elementCount; i++) {
-                result.add(new JsonValue(fragments.get(i), values.get(i)));
-            }
-            decoded = result;
-        }
-
-        return convertContainerElement(decoded, targetType, MappingContext.JSON);
-    }
-
-    /** Maps keep their usual last-value-wins behavior; beans additionally need every name in source order. */
-    protected static final class JsonObject extends LinkedHashMap<String, Object> {
-        private static final long serialVersionUID = 1L;
-        private final List<Map.Entry<String, Object>> entries;
-
-        /**
-         * Creates an empty JSON object that records every entry in source order.
-         */
-        public JsonObject() {
-            this.entries = new ArrayList<>();
-        }
-
-        JsonObject(final int expectedSize) {
-            super(Math.max(4, (int) (expectedSize / 0.75f) + 1));
-            this.entries = new ArrayList<>(expectedSize);
-        }
-
-        @Override
-        public Object put(final String key, final Object value) {
-            entries.add(new java.util.AbstractMap.SimpleImmutableEntry<>(key, value));
-            return super.put(key, value);
-        }
+        // The S writer uses the Abacus codec, whose map keys and set members can differ by scale.
+        return TypedJson.readStored(value, targetType);
     }
 
     /**
@@ -835,169 +461,24 @@ public abstract class DynamoDBExecutorBase {
             throw new IllegalArgumentException("The length of property name/value array must be even: " + propNameAndValues.length);
         }
 
+        final Map<String, Object> props = LinkedHashMap.newLinkedHashMap(propNameAndValues.length / 2);
+
         for (int i = 0, len = propNameAndValues.length; i < len; i += 2) {
-            if (!(propNameAndValues[i] instanceof String)) {
+            if (!(propNameAndValues[i] instanceof final String name)) {
                 throw new IllegalArgumentException("Parameters must be property name-value pairs whose names are Strings, but found "
                         + (propNameAndValues[i] == null ? "null" : propNameAndValues[i].getClass().getName()) + " at index " + i);
             }
 
             // The names become DynamoDB attribute names (toItem/toUpdateItem of an Object[]), which DynamoDB rejects when empty;
             // asItem/asUpdateItem reject an empty name locally too.
-            if (((String) propNameAndValues[i]).isEmpty()) {
+            if (name.isEmpty()) {
                 throw new IllegalArgumentException("Property name must not be empty, but found an empty name at index " + i);
             }
-        }
 
-        final Map<String, Object> props = new LinkedHashMap<>(propNameAndValues.length); // capacity = 2x pair count, so no rehash below the default load factor
-
-        for (int i = 0, len = propNameAndValues.length; i < len; i += 2) {
-            props.put((String) propNameAndValues[i], propNameAndValues[i + 1]);
+            props.put(name, propNameAndValues[i + 1]);
         }
 
         return props;
-    }
-
-    /** A child token retains both its JSON kind and its exact text until the target type is available. */
-    protected record JsonValue(String text, Object value) {
-        String source() {
-            return value instanceof String ? N.toJson(value) : value == null ? "null" : text;
-        }
-
-        Object read(final Type<?> type) {
-            if (value != null && needsFormattedJsonRead(type)) {
-                return readJsonText(source(), type);
-            }
-
-            // A scalar root uses Type.valueOf; an array slot retains JSON token semantics (e.g.
-            // numeric Date/Character values mean epoch milliseconds/code points, not text).
-            final List<?> result = N.fromJson("[" + source() + "]", JsonDeserConfig.create().setElementType(type), List.class);
-            return result.get(0);
-        }
-    }
-
-    /** Scalar formats consume token text; unformatted numeric tokens retain JSON's typed conversion. */
-    protected static boolean hasJsonScalarFormat(final BeanInfo beanInfo, final PropInfo property) {
-        return jsonScalarFormatPool.computeIfAbsent(beanInfo.javaType, key -> new ConcurrentHashMap<>())
-                .computeIfAbsent(property, key -> findJsonScalarFormat(beanInfo, key));
-    }
-
-    protected static boolean findJsonScalarFormat(final BeanInfo beanInfo, final PropInfo property) {
-        final JsonXmlField field = fieldJsonXmlAnnotation(property);
-        final JsonXmlConfig bean = beanInfo.getAnnotation(JsonXmlConfig.class);
-        final String numberFormat = field != null && Strings.isNotEmpty(field.numberFormat()) ? field.numberFormat()
-                : bean != null && property.type.isNumber() ? bean.numberFormat() : null;
-        return Strings.isNotEmpty(Strings.trim(numberFormat)) || hasJsonDateFormat(beanInfo, property);
-    }
-
-    protected static boolean hasJsonDateFormat(final BeanInfo beanInfo, final PropInfo property) {
-        return jsonDateFormatPool.computeIfAbsent(beanInfo.javaType, key -> new ConcurrentHashMap<>())
-                .computeIfAbsent(property, key -> findJsonDateFormat(beanInfo, key));
-    }
-
-    /**
-     * Mirrors PropInfo: select the first nonempty annotation before trimming, so overrides that trim to empty
-     * suppress lower-priority formats. Use trim rather than isBlank: control characters and Unicode spaces differ.
-     */
-    protected static boolean findJsonDateFormat(final BeanInfo beanInfo, final PropInfo property) {
-        final JsonXmlField field = fieldJsonXmlAnnotation(property);
-        if (field != null && Strings.isNotEmpty(field.dateFormat())) {
-            return Strings.isNotEmpty(Strings.trim(field.dateFormat()));
-        }
-
-        // PropInfo also recognizes these optional annotation APIs. Inspect their pattern without
-        // making either JSON library a required runtime dependency of the DynamoDB executors.
-        if (property.field != null) {
-            final java.lang.annotation.Annotation[] annotations = property.field.getAnnotations();
-            for (final String name : OPTIONAL_DATE_FORMAT_ANNOTATIONS) {
-                for (final java.lang.annotation.Annotation annotation : annotations) {
-                    if (!annotation.annotationType().getName().equals(name)) {
-                        continue;
-                    }
-                    final String method = name.endsWith(".JSONField") ? "format" : "pattern";
-                    try {
-                        final String pattern = (String) annotation.annotationType().getMethod(method).invoke(annotation);
-                        if (!pattern.isEmpty()) {
-                            return Strings.isNotEmpty(Strings.trim(pattern));
-                        }
-                    } catch (final ReflectiveOperationException e) {
-                        throw new IllegalStateException("Cannot read property format: " + property.field, e);
-                    }
-                }
-            }
-        }
-
-        final JsonXmlConfig bean = beanInfo.getAnnotation(JsonXmlConfig.class);
-        final Class<?> cls = property.clazz;
-        return bean != null && Strings.isNotEmpty(Strings.trim(bean.dateFormat()))
-                && (cls == java.util.Date.class || cls == java.util.Calendar.class || cls == java.sql.Date.class || cls == java.sql.Time.class
-                        || cls == java.sql.Timestamp.class || cls == java.time.LocalDate.class || cls == java.time.LocalTime.class
-                        || cls == java.time.LocalDateTime.class || cls == java.time.ZonedDateTime.class || cls.getName().equals("org.joda.time.DateTime")
-                        || cls.getName().equals("org.joda.time.MutableDateTime"));
-    }
-
-    /** Returns whether a supported generic wrapper chain ends in a {@link Number} subtype. */
-    protected static boolean isNumericWrapper(Type<?> type) {
-        if (!isGenericWrapper(type)) {
-            return false;
-        }
-
-        do {
-            type = type.parameterTypes().get(0);
-        } while (isGenericWrapper(type));
-
-        return Number.class.isAssignableFrom(type.javaType());
-    }
-
-    /**
-     * Parses formatted text without invoking the wrapper chain's string codec. Exact parsing is required before
-     * conversion to integral targets; floating-point and abstract Number targets retain DecimalFormat's default types.
-     */
-    protected static Object parseFormattedNumber(final String value, final String numberFormat, final Type<?> targetType) {
-        Type<?> elementType = targetType;
-        while (isGenericWrapper(elementType)) {
-            elementType = elementType.parameterTypes().get(0);
-        }
-
-        final Class<?> numberClass = elementType.javaType();
-        final boolean parseBigDecimal = numberClass == java.math.BigDecimal.class || numberClass == java.math.BigInteger.class || numberClass == int.class
-                || numberClass == Integer.class || numberClass == long.class || numberClass == Long.class || numberClass == short.class
-                || numberClass == Short.class || numberClass == byte.class || numberClass == Byte.class;
-        final Map<String, ThreadLocal<DecimalFormat>> formatPool = parseBigDecimal ? exactNumberFormatPool : numberFormatPool;
-        final DecimalFormat decimalFormat = formatPool.computeIfAbsent(numberFormat, pattern -> {
-            final DecimalFormat prototype = new DecimalFormat(pattern, DecimalFormatSymbols.getInstance(java.util.Locale.ROOT));
-            prototype.setParseBigDecimal(parseBigDecimal);
-            return ThreadLocal.withInitial(() -> (DecimalFormat) prototype.clone());
-        }).get();
-
-        final ParsePosition position = new ParsePosition(0);
-        final Number number = decimalFormat.parse(value, position);
-
-        if (number == null || position.getIndex() != value.length()) {
-            throw new ParsingException(
-                    "Failed to parse complete number value: " + value + " with format: " + numberFormat + " at index: " + position.getIndex());
-        }
-
-        return readFormattedNumber(number, targetType);
-    }
-
-    /** Reconstructs a numeric wrapper after converting only its innermost numeric value. */
-    protected static Object readFormattedNumber(final Number number, final Type<?> targetType) {
-        if (!isGenericWrapper(targetType)) {
-            return targetType.javaType().isInstance(number) ? number : convertValue(number, targetType.javaType());
-        }
-
-        final Object converted = readFormattedNumber(number, targetType.parameterTypes().get(0));
-        final Class<?> wrapperClass = targetType.javaType();
-
-        if (wrapperClass == java.util.Optional.class) {
-            return java.util.Optional.ofNullable(converted);
-        } else if (wrapperClass == com.landawn.abacus.util.u.Optional.class) {
-            return com.landawn.abacus.util.u.Optional.ofNullable(converted);
-        } else if (wrapperClass == com.landawn.abacus.util.u.Nullable.class) {
-            return com.landawn.abacus.util.u.Nullable.of(converted);
-        } else {
-            return Holder.of(converted);
-        }
     }
 
     /**
@@ -1042,10 +523,10 @@ public abstract class DynamoDBExecutorBase {
     protected static boolean isItemShapeMismatch(final Object value, final Type<?> type) {
         if (type.isObjectArray()) {
             return true;
-        } else if (type.isArray() || !type.isParameterizedType() || isGenericWrapper(type) || type.isBean()) {
-            return false;
         } else if (type.isCollection() || type.isMap()) {
             return isElementConversionNeeded(type);
+        } else if (type.isArray() || !type.isParameterizedType() || isGenericWrapper(type) || type.isBean()) {
+            return false;
         }
 
         return !type.javaType().isInstance(value) && !acceptsBinaryValue(value, type);
@@ -1078,21 +559,15 @@ public abstract class DynamoDBExecutorBase {
      * Returns whether the type is a parameterized JDK or Abacus {@code Optional}, Abacus {@code Nullable}, or {@link Holder}.
      */
     protected static boolean isGenericWrapper(final Type<?> type) {
-        final Class<?> cls = type.javaType();
-        return type.isParameterizedType() && (cls == java.util.Optional.class || cls == com.landawn.abacus.util.u.Optional.class
-                || cls == com.landawn.abacus.util.u.Nullable.class || cls == Holder.class);
+        return TypedJson.isGenericWrapper(type);
     }
 
     /**
      * Returns whether the type is exactly {@link Number}, possibly enclosed in supported generic wrappers.
      * Concrete number subclasses retain their own type codecs.
      */
-    protected static boolean needsNumberInference(Type<?> type) {
-        while (isGenericWrapper(type)) {
-            type = type.parameterTypes().get(0);
-        }
-
-        return type.javaType() == Number.class;
+    protected static boolean needsNumberInference(final Type<?> type) {
+        return TypedJson.needsNumberInference(type);
     }
 
     /**
@@ -1101,48 +576,48 @@ public abstract class DynamoDBExecutorBase {
      * {@code Fraction} ({@code "3/4"}) reads as that {@code Fraction}, inside the wrappers for a wrapper chain.
      */
     protected static Object readJsonScalar(final String value, final Type<?> targetType) {
-        if (targetType.javaType() == Number.class) {
-            return readNumberText(value);
-        }
-
-        final Fraction fraction = fractionOfText(value);
-
-        if (fraction != null) {
-            // The JSON reader rejects this text for the innermost Number, as for a bare Number (see readNumberText).
-            return readFormattedNumber(fraction, targetType);
-        }
-
-        // Wrapper Type.valueOf delegates to its element's String factory, which Number lacks. A JSON
-        // array slot uses the parser's scalar inference recursively, including Optional<Optional<Number>>.
-        final List<?> result = N.fromJson(N.toJson(List.of(value)), JsonDeserConfig.create().setElementType(targetType), List.class);
-        return result.get(0);
+        return TypedJson.read(value, targetType);
     }
 
     /**
      * Returns the ByteBuffer or byte array held, at any nesting depth, by present JDK or Abacus {@code Optional}, Abacus
      * {@code Nullable}, or {@link Holder} wrappers, or {@code null} if {@code value} is not such a wrapper or holds no binary value.
+     *
+     * @throws IllegalArgumentException if the wrappers form a cycle
      */
     protected static Object wrappedBinary(final Object value) {
-        Object content = value;
-        boolean wrapped = false;
+        final Object content = ValueWrappers.unwrap(value);
+        return content != value && (content instanceof ByteBuffer || content instanceof byte[]) ? content : null;
+    }
 
-        while (content != null) {
-            if (content instanceof final java.util.Optional<?> optional) {
-                content = optional.orElse(null);
-            } else if (content instanceof final com.landawn.abacus.util.u.Optional<?> optional) {
-                content = optional.orElseNull();
-            } else if (content instanceof final com.landawn.abacus.util.u.Nullable<?> nullable) {
-                content = nullable.orElseNull();
-            } else if (content instanceof final Holder<?> holder) {
-                content = holder.value();
-            } else {
-                break;
-            }
-
-            wrapped = true;
+    /**
+     * Returns a decoded SDK value as its requested type. A null class token retains the untyped SDK representation.
+     *
+     * @param <T> requested type
+     * @param value decoded attribute
+     * @param targetClass requested class, or null for an untyped read
+     * @return the value, converted only when needed
+     */
+    protected static <T> T attributeValue(final Object value, final Class<T> targetClass) {
+        if (targetClass == null) {
+            // A null token requests the untyped representation. No runtime class is available for T.
+            @SuppressWarnings("unchecked")
+            final T raw = (T) value;
+            return raw;
         }
 
-        return wrapped && (content instanceof ByteBuffer || content instanceof byte[]) ? content : null;
+        if (value == null) {
+            return N.defaultValueOf(targetClass);
+        }
+
+        return targetClass.isInstance(value) ? targetClass.cast(value) : castDecoded(convertValue(value, targetClass), targetClass);
+    }
+
+    private static <T> T castDecoded(final Object value, final Class<T> targetClass) {
+        // int.class has type Class<Integer> but rejects an Integer in Class.cast. Never wrap an array token.
+        @SuppressWarnings("unchecked")
+        final Class<T> expected = targetClass.isPrimitive() ? (Class<T>) ClassUtil.wrap(targetClass) : targetClass;
+        return expected.cast(value);
     }
 
     /**
@@ -1157,8 +632,34 @@ public abstract class DynamoDBExecutorBase {
      *         populated
      */
     protected static Object convertValue(final Object value, final Class<?> targetClass) throws RuntimeException {
+        // A raw collection component of an array row receives the S attribute as one
+        // member. Only a declared element binding can call for typed JSON decoding.
+        if (value instanceof String && Collection.class.isAssignableFrom(targetClass) && ContainerTypes.boundArguments(targetClass).isEmpty()) {
+            final Collection<Object> result = RowContainers.newSizedCollection(targetClass, 1);
+            result.add(value);
+            return RowContainers.finish(result, targetClass);
+        }
         if (value instanceof String && needsFormattedJsonRead(N.typeOf(targetClass))) {
             return readJsonText((String) value, N.typeOf(targetClass));
+        }
+
+        // A column in a typed array row may itself be a list. Convert its elements with the same
+        // binary rules as bean properties, so read-mode SDK buffers never pass through a text codec.
+        if (value instanceof Collection<?>
+                && (targetClass.isArray() && !targetClass.getComponentType().isPrimitive() || RowContainers.needsCollectionFactory(targetClass))) {
+            return convertNativeContainer(value, N.typeOf(targetClass), MappingContext.ITEM);
+        }
+
+        // An array row can request a collection or map as its component class. Such a class may already
+        // fix the element type (Amounts extends ArrayList<Number>) without any type arguments at the call site.
+        if (value != null && !(value instanceof String) && (Collection.class.isAssignableFrom(targetClass) || Map.class.isAssignableFrom(targetClass))
+                && !ContainerTypes.boundArguments(targetClass).isEmpty()) {
+            final Type<?> target = N.typeOf(targetClass);
+            if (isElementConversionNeeded(target)) {
+                return value instanceof Collection && target.isCollection() || value instanceof Map && target.isMap()
+                        ? convertNativeContainer(value, target, MappingContext.ITEM)
+                        : convertMismatchedValue(value, target, MappingContext.ITEM);
+            }
         }
 
         // SDK v2 hands out a byte[] for a B attribute. abacus-common's ByteBufferType uses a write-mode convention
@@ -1171,12 +672,9 @@ public abstract class DynamoDBExecutorBase {
 
         // N.convert(ByteBuffer, byte[].class) returns null (abacus-common has no ByteBuffer -> byte[] conversion),
         // which would silently drop a native B attribute read into a byte[] property or byte[] target. Copy the
-        // remaining bytes from a duplicate so the attribute's buffer position is left untouched.
+        // remaining bytes without changing the attribute's position.
         if (value instanceof ByteBuffer && targetClass == byte[].class) {
-            final ByteBuffer buf = ((ByteBuffer) value).duplicate();
-            final byte[] bytes = new byte[buf.remaining()];
-            buf.get(bytes);
-            return bytes;
+            return readableBytesOfBuffer(value, targetClass);
         }
 
         if (value instanceof String && targetClass == ByteBuffer.class) {
@@ -1238,9 +736,8 @@ public abstract class DynamoDBExecutorBase {
             return value;
         }
 
-        final ByteBuffer readable = buffer.duplicate();
-        final byte[] bytes = new byte[readable.remaining()];
-        readable.get(bytes);
+        final byte[] bytes = new byte[buffer.remaining()];
+        buffer.get(buffer.position(), bytes);
         return bytes;
     }
 
@@ -1264,68 +761,7 @@ public abstract class DynamoDBExecutorBase {
             return N.fromJson(N.toJson(value), Number.class);
         }
 
-        final Number number = readNumberText(text);
-
-        if (number instanceof final Double inferred) {
-            try {
-                final java.math.BigDecimal exact = new java.math.BigDecimal(text.strip());
-
-                if (Double.isInfinite(inferred) || java.math.BigDecimal.valueOf(inferred).compareTo(exact) != 0) {
-                    return exact;
-                }
-            } catch (final NumberFormatException e) {
-                // JSON number syntax the BigDecimal parser does not accept: keep the inferred value.
-            }
-        }
-
-        return number;
-    }
-
-    /**
-     * Reads text for a {@code Number} slot with the JSON reader's numeric inference, except that the text of an abacus
-     * {@link Fraction} ({@code "3/4"}) reads as that {@code Fraction}.
-     */
-    private static Number readNumberText(final String text) {
-        // toAttributeValue stores a number whose text is not a decimal literal (an abacus Fraction, "3/4") as S, since DynamoDB
-        // rejects it as N. A Number property, element or value then read that text with N.fromJson, which rejects it too
-        // ("3/4 is not a valid Number."), so the stored item could not be read back at all. Only text in the exact form a
-        // Fraction is written in changes; it failed before, and every other text keeps the JSON reader's result or failure.
-        final Fraction fraction = fractionOfText(text);
-
-        return fraction != null ? fraction : N.fromJson(text, Number.class);
-    }
-
-    /**
-     * Returns the abacus {@link Fraction} written as {@code text} in the only form its type writes ({@code Fraction.toString()}:
-     * an optional {@code -}, ASCII digits, {@code /}, ASCII digits, and nothing else), or {@code null} for any other text,
-     * including a zero denominator or a term outside the {@code int} range.
-     */
-    private static Fraction fractionOfText(final String text) {
-        final int len = text.length();
-        int i = len > 0 && text.charAt(0) == '-' ? 1 : 0;
-        final int numeratorStart = i;
-
-        while (i < len && isAsciiDigit(text.charAt(i))) {
-            i++;
-        }
-
-        // At least one numerator digit, then '/', then at least one denominator digit.
-        if (i == numeratorStart || i >= len - 1 || text.charAt(i) != '/') {
-            return null;
-        }
-
-        for (int j = i + 1; j < len; j++) {
-            if (!isAsciiDigit(text.charAt(j))) {
-                return null;
-            }
-        }
-
-        try {
-            return Fraction.of(text);
-        } catch (final ArithmeticException | NumberFormatException e) {
-            // "1/0", or a term beyond the int range: not a Fraction's text, so keep the existing failure.
-            return null;
-        }
+        return (Number) TypedJson.read(text, N.typeOf(Number.class));
     }
 
     /**
@@ -1335,6 +771,43 @@ public abstract class DynamoDBExecutorBase {
         final String trimmed = text.strip();
 
         return trimmed.length() >= 2 && trimmed.charAt(0) == '[' && trimmed.charAt(trimmed.length() - 1) == ']';
+    }
+
+    /** Checks the rendered value so mutable and atomic numeric types follow the same rule as Float and Double. */
+    protected static boolean isNonFiniteNumberText(final String text) {
+        return NumberText.isNonFiniteLiteral(text);
+    }
+
+    /**
+     * Checks an N attribute before the SDK decoder erases the distinction between S and N.
+     * Reject signed and whitespace-padded non-finite literals accepted by Java's floating-point
+     * parsers, including inside native lists, maps and number sets. Keep S and SS text unchanged.
+     *
+     * @param text the SDK's decimal text
+     * @return the original text, without narrowing or allocating a number
+     * @throws NumberFormatException for a non-finite literal
+     */
+    protected static String nativeNumber(final String text) {
+        final String literal = text == null ? "" : text.trim();
+        if (isNonFiniteNumberText(literal) || "+Infinity".equals(literal) || "+NaN".equals(literal) || "-NaN".equals(literal)) {
+            throw new NumberFormatException("DynamoDB numbers must be finite: " + text);
+        }
+        return text;
+    }
+
+    /** Copies an NS attribute for a typed read, checking each element in the same pass. */
+    protected static List<String> nativeNumberSet(final List<String> numbers) {
+        final List<String> result = new ArrayList<>(numbers.size());
+        for (final String text : numbers) {
+            result.add(nativeNumber(text));
+        }
+        return result;
+    }
+
+    // Typed reads have already excluded N and NS at every SDK level. An S or SS spelling
+    // can be the text written by a Number wrapper, including inside another native container.
+    private static boolean isStoredNonFiniteWrapper(final String text, final Type<?> type) {
+        return isNonFiniteNumberText(text) && isGenericWrapper(type) && needsNumberInference(type);
     }
 
     /**
@@ -1348,52 +821,7 @@ public abstract class DynamoDBExecutorBase {
      * @return {@code true} if {@code text} is a decimal number literal, {@code false} otherwise or for {@code null}
      */
     protected static boolean isDecimalNumberText(final String text) {
-        final int len = text == null ? 0 : text.length();
-        int i = 0;
-
-        if (i < len && (text.charAt(i) == '+' || text.charAt(i) == '-')) {
-            i++;
-        }
-
-        int digits = 0;
-
-        for (; i < len && isAsciiDigit(text.charAt(i)); i++) {
-            digits++;
-        }
-
-        if (i < len && text.charAt(i) == '.') {
-            for (i++; i < len && isAsciiDigit(text.charAt(i)); i++) {
-                digits++;
-            }
-        }
-
-        if (digits == 0) {
-            return false;
-        }
-
-        if (i < len && (text.charAt(i) == 'e' || text.charAt(i) == 'E')) {
-            i++;
-
-            if (i < len && (text.charAt(i) == '+' || text.charAt(i) == '-')) {
-                i++;
-            }
-
-            final int exponentStart = i;
-
-            while (i < len && isAsciiDigit(text.charAt(i))) {
-                i++;
-            }
-
-            if (i == exponentStart) {
-                return false;
-            }
-        }
-
-        return i == len;
-    }
-
-    private static boolean isAsciiDigit(final char ch) {
-        return ch >= '0' && ch <= '9';
+        return NumberText.isDecimalLiteral(text);
     }
 
     /**
@@ -1416,10 +844,360 @@ public abstract class DynamoDBExecutorBase {
     }
 
     /**
+     * Reads one item with the same conversion rules as a page of results. A missing item yields the
+     * requested type's default, including an empty wrapper or a primitive zero.
+     *
+     * @param <V> the SDK's attribute-value type
+     * @param <T> the requested result type
+     * @param item a returned item, or {@code null} when missing
+     * @param rowClass the row type, or {@code null} for an {@code Object[]} row
+     * @param decoder decodes an untyped attribute
+     * @param typedDecoder decodes a scalar, array component or bean property (as Object before property conversion)
+     * @return the converted item or its default value
+     */
+    protected static <V, T> T readItem(final Map<String, V> item, final Class<T> rowClass, final Function<V, ?> decoder,
+            final BiFunction<V, Class<?>, Object> typedDecoder) {
+        if (item == null) {
+            return rowClass == null ? null : N.defaultValueOf(rowClass);
+        }
+
+        // A null row token requests Object[] by contract, without a runtime class for T.
+        @SuppressWarnings("unchecked")
+        final Class<T> resultType = rowClass == null ? (Class<T>) Object[].class : rowClass;
+        return rowMapper(resultType, decoder, typedDecoder).apply(item);
+    }
+
+    /**
+     * Resolves the row type once for a complete result, including every page of a query or scan.
+     * Both SDKs supply their own raw and typed attribute decoders. Map and collection rows contain the raw
+     * decoded values in the item's encounter order for sequenced targets. A bidirectional map requires
+     * distinct, non-null values. Immutable results are finished after all attributes have been accepted.
+     *
+     * @param <V> the SDK's attribute-value type
+     * @param <T> the requested result type
+     * @param rowClass the required row type
+     * @param decoder decodes an untyped attribute
+     * @param typedDecoder decodes a scalar, array component or bean property (as Object before property conversion)
+     * @return a mapper reusable across pages
+     */
+    protected static <V, T> Function<Map<String, V>, T> rowMapper(final Class<T> rowClass, final Function<V, ?> decoder,
+            final BiFunction<V, Class<?>, Object> typedDecoder) {
+        N.checkArgNotNull(rowClass, cs.rowClass);
+        final Type<T> rowType = N.typeOf(rowClass);
+
+        if (rowType.isObjectArray()) {
+            final Class<?> componentType = rowClass.getComponentType();
+            return row -> {
+                final Object[] values = N.newArray(componentType, row.size());
+                int index = 0;
+
+                for (final V value : row.values()) {
+                    values[index++] = typedDecoder.apply(value, componentType);
+                }
+
+                return rowClass.cast(values);
+            };
+        } else if (rowType.isCollection()) {
+            final var collectionClass = rowClass.asSubclass(Collection.class);
+            return row -> rowClass.cast(readCollectionRow(row, collectionClass, decoder));
+        } else if (rowType.isMap()) {
+            // Delay factory resolution until a row exists. An abstract map class without a factory still
+            // accepts an empty result. Parallel readers may resolve the same stateless factory concurrently.
+            return new Function<>() {
+                private volatile IntFunction<? extends Map<String, Object>> factory;
+
+                @Override
+                public T apply(final Map<String, V> row) {
+                    IntFunction<? extends Map<String, Object>> supplier = factory;
+
+                    if (supplier == null) {
+                        supplier = RowContainers.mapFactory(rowClass);
+                        factory = supplier;
+                    }
+
+                    if (row == null) {
+                        return null;
+                    }
+
+                    final Map<String, Object> values = fillMapRow(row, supplier.apply(row.size()), decoder);
+                    return RowContainers.finish(values, rowClass);
+                }
+            };
+        } else if (rowType.isBean()) {
+            // Bean properties are converted from the SDK's native representation, but even
+            // nested numbers must be checked before their attribute kinds are discarded.
+            final Function<V, Object> propertyDecoder = value -> typedDecoder.apply(value, Object.class);
+            return row -> toEntity(row, rowType, propertyDecoder, MappingContext.ITEM);
+        } else {
+            return row -> {
+                if (row.size() != 1) {
+                    throw new IllegalArgumentException("Column count must be 1 to map a row to the single-value type: "
+                            + ClassUtil.getCanonicalClassName(rowClass) + ", but the row has " + row.size() + " columns");
+                }
+
+                return castDecoded(typedDecoder.apply(row.values().iterator().next(), rowClass), rowClass);
+            };
+        }
+    }
+
+    /**
+     * Converts a page directly into the result. A response without an items member adds no rows.
+     *
+     * @param <A> the source item type
+     * @param <T> the result row type
+     * @param items the items from one page, possibly {@code null}
+     * @param rowMapper converts one item
+     * @param output the list to append to
+     */
+    protected static <A, T> void addRows(final List<A> items, final Function<A, T> rowMapper, final ArrayList<T> output) {
+        if (items != null) {
+            if (items instanceof RandomAccess) {
+                output.ensureCapacity(output.size() + items.size());
+            }
+
+            for (final A item : items) {
+                output.add(rowMapper.apply(item));
+            }
+        }
+    }
+
+    /**
+     * Creates a destination for a batch without forcing a lazy source to load all its pages.
+     * The AWS SDK's iteration-only lists do not support size, isEmpty or listIterator.
+     *
+     * @param <T> the element type of the encoded batch
+     * @param entities the input collection
+     * @return a mutable empty buffer
+     */
+    protected static <T> ArrayList<T> batchBuffer(final Collection<?> entities) {
+        return entities instanceof RandomAccess ? new ArrayList<>(entities.size()) : new ArrayList<>();
+    }
+
+    /**
+     * A lazy cursor for Query and Scan. Filtering can leave an empty page with a continuation key.
+     * Retain only the current item iterator and next key. Even an empty page is traversed just once.
+     *
+     * @param <R> the SDK's query or scan response
+     * @param <V> the SDK's attribute-value type
+     */
+    protected abstract static class PageIterator<R, V> extends ObjIterator<Map<String, V>> {
+        private final Function<R, Map<String, V>> keyOf;
+        private final Function<R, List<Map<String, V>>> itemsOf;
+        private Map<String, V> startKey;
+        private Iterator<Map<String, V>> pending;
+        private boolean more = true;
+
+        /**
+         * Creates a cursor using the SDK accessors for this response type.
+         *
+         * @param keyOf extracts the continuation key, possibly null or empty
+         * @param itemsOf extracts one page of items, possibly null or empty
+         */
+        protected PageIterator(final Function<R, Map<String, V>> keyOf, final Function<R, List<Map<String, V>>> itemsOf) {
+            this.keyOf = keyOf;
+            this.itemsOf = itemsOf;
+        }
+
+        /**
+         * A null continuation requests the original starting point, including any caller-supplied key.
+         *
+         * @param continuation the previous page's key, or {@code null} for the first request
+         * @return the response, or {@code null} to end iteration
+         */
+        protected abstract R fetchPage(Map<String, V> continuation);
+
+        @Override
+        public final boolean hasNext() {
+            while (pending == null || !pending.hasNext()) {
+                pending = null;
+                if (!more) {
+                    return false;
+                }
+
+                // Advance only after a successful fetch. Retrying hasNext() must retry the same request.
+                final R response = fetchPage(startKey);
+                final Map<String, V> next = response == null ? null : keyOf.apply(response);
+                final List<Map<String, V>> items = response == null ? null : itemsOf.apply(response);
+
+                pending = items == null ? null : items.iterator();
+                startKey = next;
+                more = N.notEmpty(next);
+            }
+
+            return true;
+        }
+
+        @Override
+        public final Map<String, V> next() {
+            if (!hasNext()) {
+                throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
+            }
+
+            return pending.next();
+        }
+
+        /**
+         * Maps attributes lazily and only for the rows a terminal operation consumes.
+         *
+         * @param <T> the result row type
+         * @param mapper decodes a single item
+         * @return a lazy stream of the remaining rows
+         */
+        public final <T> Stream<T> rows(final Function<Map<String, V>, T> mapper) {
+            return Stream.of(this).map(mapper);
+        }
+    }
+
+    // A paginated List may only offer a single forward iterator. Do not ask for a size on
+    // sequential inputs, or probe hasNext after reaching the requested count (it may load another page).
+    private static int windowCapacity(final List<?> items, final int offset, final int count) {
+        if (items == null || count == 0) {
+            return 0;
+        }
+
+        return items instanceof RandomAccess ? Math.min(count, Math.max(0, items.size() - offset)) : Math.min(count, 10);
+    }
+
+    private static <A> Iterator<A> windowStart(final List<A> items, final int offset) {
+        if (offset > 0 && items instanceof RandomAccess) {
+            return items.listIterator(offset);
+        }
+
+        final Iterator<A> iter = items.iterator();
+        for (int i = 0; i < offset && iter.hasNext(); i++) {
+            iter.next();
+        }
+        return iter;
+    }
+
+    /**
+     * Maps just the requested window. The caller validates offset and count before resolving the row mapper.
+     * Skipped items are never decoded and a zero count leaves a one-pass source untouched.
+     *
+     * @param <A> the source item type
+     * @param <T> the result row type
+     * @param items the items from one page, possibly {@code null}
+     * @param offset the number of leading rows to skip
+     * @param count the maximum number of rows to return
+     * @param mapper converts one item
+     * @return a mutable list of converted rows in page order
+     */
+    protected static <A, T> List<T> mapRows(final List<A> items, final int offset, final int count, final Function<A, T> mapper) {
+        final int capacity = windowCapacity(items, offset, count);
+        final List<T> result = new ArrayList<>(capacity);
+        if (capacity == 0) {
+            return result;
+        }
+
+        final Iterator<A> iter = windowStart(items, offset);
+        for (int i = 0; i < count && iter.hasNext(); i++) {
+            result.add(mapper.apply(iter.next()));
+        }
+
+        return result;
+    }
+
+    /**
+     * Builds columns in first-appearance order as pages arrive. Only the decoded cells survive the page,
+     * including when a later page introduces an attribute absent from all earlier rows.
+     *
+     * @param <V> the SDK's attribute-value type
+     */
+    protected static final class ItemColumns<V> {
+        private final Map<String, List<Object>> columns = new LinkedHashMap<>();
+        private final Function<V, ?> decoder;
+        private int rowCount;
+
+        /**
+         * Creates a column builder that decodes each attribute with the supplied SDK decoder.
+         *
+         * @param decoder converts a single attribute into a dataset value
+         */
+        public ItemColumns(final Function<V, ?> decoder) {
+            this.decoder = decoder;
+        }
+
+        /**
+         * Appends one response page. A count-only response can omit its items.
+         *
+         * @param items the items in one response, possibly {@code null}
+         */
+        public void addPage(final List<Map<String, V>> items) {
+            addRows(items, 0, Integer.MAX_VALUE);
+        }
+
+        /**
+         * Appends up to {@code count} rows starting at the zero-based {@code offset}.
+         *
+         * @param items the items in one response, possibly {@code null}
+         * @param offset the number of leading rows to skip
+         * @param count the maximum number of rows to append
+         * @throws IllegalArgumentException if either bound is negative
+         */
+        public void addRows(final List<Map<String, V>> items, final int offset, final int count) {
+            N.checkArgument(offset >= 0 && count >= 0, "'offset' and 'count' can't be negative: %s, %s", offset, count);
+            final int capacity = windowCapacity(items, offset, count);
+            if (capacity == 0) {
+                return;
+            }
+
+            final int end = Math.addExact(rowCount, capacity);
+            final Iterator<Map<String, V>> iter = windowStart(items, offset);
+
+            for (int i = 0; i < count && iter.hasNext(); i++, rowCount = Math.incrementExact(rowCount)) {
+                for (final Map.Entry<String, V> entry : iter.next().entrySet()) {
+                    final String name = entry.getKey();
+                    List<Object> column = columns.get(name);
+
+                    if (column == null) {
+                        column = new ArrayList<>(Math.max(end, Math.incrementExact(rowCount)));
+                        columns.put(name, column);
+                    }
+
+                    // Defer filling missing cells until the column reappears. Sparse rows then cost one lookup
+                    // per present attribute, even when they introduce new columns or contain no attributes.
+                    pad(column);
+                    column.add(decoder.apply(entry.getValue()));
+                }
+            }
+        }
+
+        private void pad(final List<Object> column) {
+            while (column.size() < rowCount) {
+                column.add(null);
+            }
+        }
+
+        /**
+         * Transfers all columns to a dataset and resets the builder. A columnless result is empty.
+         *
+         * @return the dataset in first-seen column order, with nulls for missing attributes
+         */
+        public Dataset finish() {
+            if (columns.isEmpty()) {
+                rowCount = 0;
+                return N.newEmptyDataset();
+            }
+
+            for (final List<Object> column : columns.values()) {
+                pad(column);
+            }
+
+            // Transfer ownership without a second copy of every cell. Detach the lists before returning.
+            final List<String> names = new ArrayList<>(columns.keySet());
+            final List<List<Object>> values = new ArrayList<>(columns.values());
+            columns.clear();
+            rowCount = 0;
+
+            return RowDataset.fromOwnedColumns(names, values);
+        }
+    }
+
+    /**
      * Decodes an item's attribute values into a collection row in the item's iteration order.
      * Bounded array queues have capacity for the entire row (at least one for an empty row), and
-     * copy-on-write lists are constructed in bulk. Other collection types retain their factory and
-     * element-acceptance rules; immutable factory stand-ins are finalized before they are returned.
+     * copy-on-write collections are constructed in bulk. Other collection types retain their factory and
+     * element-acceptance rules. Immutable factory stand-ins are finalized before they are returned.
      *
      * @param <V> the SDK's attribute-value type
      * @param row the non-null item to decode
@@ -1430,14 +1208,11 @@ public abstract class DynamoDBExecutorBase {
      *         {@code ArrayBlockingQueue}, {@code ArrayDeque} or {@code ConcurrentLinkedQueue} row, for example), naming the attribute
      * @throws RuntimeException if conversion or construction of the collection fails
      */
+    // Class literals such as ArrayList.class cannot satisfy Class<? extends Collection<?>>.
     @SuppressWarnings("rawtypes")
     protected static <V> Collection<?> readCollectionRow(final Map<String, V> row, final Class<? extends Collection> rowClass,
             final Function<? super V, ?> valueDecoder) {
-        // A no-argument factory cannot create ArrayBlockingQueue, and adding to a CopyOnWriteArrayList
-        // once per attribute copies every preceding value. Decode once into a suitable construction buffer.
-        final boolean copyOnWrite = rowClass == CopyOnWriteArrayList.class;
-        final Collection<Object> values = copyOnWrite ? new ArrayList<>(row.size())
-                : rowClass == ArrayBlockingQueue.class ? new ArrayBlockingQueue<>(Math.max(1, row.size())) : N.newCollection(rowClass);
+        final Collection<Object> values = RowContainers.newCollection(rowClass, row.size());
 
         for (final Map.Entry<String, V> entry : row.entrySet()) {
             final Object value = valueDecoder.apply(entry.getValue());
@@ -1453,13 +1228,15 @@ public abstract class DynamoDBExecutorBase {
             }
         }
 
-        return copyOnWrite ? new CopyOnWriteArrayList<>(values) : rowClass.isInstance(values) ? values : N.convert(values, rowClass);
+        return RowContainers.finish(values, rowClass);
     }
 
     /**
      * Decodes an item's attribute values into {@code row}, in the item's iteration order, and returns {@code row}. An attribute
      * that the row map rejects, such as a {@code NULL} attribute for a {@link ConcurrentHashMap} or {@code Hashtable} row, is
      * reported as an {@link IllegalArgumentException} naming the attribute, as for the maps nested in an item.
+     * Distinct names must remain distinct under the destination's key comparison. A supplied
+     * map may have existing entries, but none may share a key with the item.
      *
      * @param <V> the SDK's attribute-value type
      * @param item the non-null item to decode
@@ -1467,17 +1244,22 @@ public abstract class DynamoDBExecutorBase {
      * @param valueDecoder converts an attribute to its native Java value
      * @return {@code row}
      * @throws NullPointerException if {@code row} is {@code null} and {@code item} is not empty
-     * @throws IllegalArgumentException if {@code row} rejects an attribute name or decoded value
+     * @throws IllegalArgumentException if {@code row} rejects an attribute name or decoded value or merges two names
      * @throws RuntimeException if an attribute cannot be decoded
      */
     protected static <V> Map<String, Object> fillMapRow(final Map<String, V> item, final Map<String, Object> row, final Function<? super V, ?> valueDecoder) {
+        final int initialSize = row == null ? 0 : row.size();
         for (final Map.Entry<String, V> entry : item.entrySet()) {
             final Object value = valueDecoder.apply(entry.getValue());
 
             try {
+                if (initialSize != 0 && row.containsKey(entry.getKey())) {
+                    throw new IllegalArgumentException("Row map already contains attribute '" + entry.getKey() + "'");
+                }
                 row.put(entry.getKey(), value);
-            } catch (final NullPointerException | ClassCastException e) {
-                if (row == null) {
+            } catch (final NullPointerException | ClassCastException | IllegalArgumentException e) {
+                // BiMap rejects null and duplicate values with IllegalArgumentException. Leave custom map errors intact.
+                if (row == null || e instanceof IllegalArgumentException && !(row instanceof BiMap<?, ?>)) {
                     throw e;
                 }
 
@@ -1488,142 +1270,123 @@ public abstract class DynamoDBExecutorBase {
             }
         }
 
+        // A custom comparator can make separate DynamoDB names equal. A null previous value
+        // makes put's return value ambiguous. Check the number of entries added so an unrelated
+        // existing entry cannot mask a collision or an eviction by a size-limited map.
+        if (row != null && row.size() - initialSize < item.size()) {
+            throw new IllegalArgumentException("Distinct attribute names collide in row map " + ClassUtil.getCanonicalClassName(row.getClass()));
+        }
         return row;
+    }
+
+    // Normalize at the current depth: a subclass can bind its element to Iterable<T> even
+    // when the declared outer type has no parameters. A native list still needs typed elements.
+    private static Type<?> nativeType(final Type<?> type) {
+        return type.javaType() == Iterable.class ? ContainerTypes.iterableAsList(type) : type;
     }
 
     /**
      * Converts a native map or collection to its declared map, collection, or object-array type while preserving
-     * binary leaves. Unconstrained item containers retain their existing raw conversion; exact CopyOnWriteArrayList
-     * targets always use bulk construction. Arrays pass their context to each element.
+     * binary leaves. Unconstrained item containers retain their existing raw conversion where the ordinary factory
+     * supports them. Copy-on-write lists and sets use bulk construction. Arrays pass their context to each element.
      *
-     * <p>Direct bean containers use full-Type {@code N.convert} after their nested values are converted; this
-     * preserves its size-aware factories, immutable stand-ins, map-key collision checks, and rejected-entry errors.
+     * <p>Direct bean containers with ordinary generic arguments use full-Type {@code N.convert} after their nested values
+     * are converted. This preserves its size-aware factories, immutable stand-ins, map-key collision checks, and rejected-entry errors.
+     * When a subclass fixes or reorders its arguments, the resolved key and element types drive conversion at each level.
      * Their {@code Number} map keys use JSON numeric inference first, with the same collision check.
      * Item containers use JSON rules except for immediate binary elements/values, which retain native factories.
-     * JSON containers use no-argument constructors, JSON key parsing, and their existing last-value-wins behavior.
+     * JSON containers use no-argument constructors and JSON key parsing. Repeated JSON names keep their last
+     * value. Distinct names that become the same typed key, including keys a sorted map's comparator
+     * considers equal, are rejected to prevent silent overwrites.
      * In item and JSON containers, a null key or value that the target map rejects is reported as an
      * {@link IllegalArgumentException}, as in direct bean containers. Exact EnumMap construction requires a resolved
      * concrete enum key type.</p>
      *
      * <p>Immutable targets are populated through mutable stand-ins and finalized with {@code N.convert},
-     * including nested containers. CopyOnWriteArrayList targets accumulate in an ordinary list and are constructed
-     * once; ArrayBlockingQueue targets do too, sized to their elements in every context, including untyped item queues. Other
+     * including nested containers. Copy-on-write targets accumulate in an ordinary list and are constructed
+     * once. ArrayBlockingQueue targets are sized to their elements in every context, including untyped item queues. Other
      * empty queues use their no-argument constructors, which accept no elements where a capacity of zero is rejected. Scalar
      * containers are traversed directly too, avoiding repeated JSON serialization inside each bean.</p>
      *
      * @throws ParsingException if an {@code EnumMap} must be constructed and its resolved key type is not a concrete enum
-     * @throws IllegalArgumentException if converted map keys collide in a direct bean container, or a target map rejects a converted
-     *         entry
+     * @throws IllegalArgumentException if converted map keys collide or a target map rejects a converted entry
      * @throws RuntimeException if a key or element cannot be converted, or the requested container
      *         cannot be constructed or populated
      */
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     protected static Object convertNativeContainer(final Object value, final Type<?> targetType, final MappingContext context) throws RuntimeException {
         final Class<?> targetClass = targetType.javaType();
-        final boolean copyOnWrite = targetClass == CopyOnWriteArrayList.class;
-        final boolean boundedQueue = targetClass == ArrayBlockingQueue.class;
+        final boolean specialFactory = RowContainers.needsCollectionFactory(targetClass) || RowContainers.needsMapFactory(targetClass);
 
-        if (value instanceof final Collection<?> values && values.isEmpty() && !boundedQueue && Queue.class.isAssignableFrom(targetClass)) {
+        if (value instanceof final Collection<?> values && values.isEmpty() && !specialFactory && Queue.class.isAssignableFrom(targetClass)) {
             // Size-aware factories request capacity zero for an empty input, which PriorityQueue and the linked blocking
             // queues and deques reject; their no-argument constructors accept it.
-            return N.newCollection((Class<Collection>) targetClass);
-        } else if (context == MappingContext.ITEM && !copyOnWrite && !boundedQueue && !targetType.isObjectArray()
-                && (!targetType.isParameterizedType() || !isElementConversionNeeded(targetType))) {
+            return N.newCollection(targetClass.asSubclass(Collection.class));
+        } else if (context == MappingContext.ITEM && !specialFactory && !targetType.isObjectArray() && !isElementConversionNeeded(targetType)) {
             return convertValue(value, targetType.javaType());
         }
 
-        final Type<?> elementType = targetType.isObjectArray() ? targetType.elementType()
-                : targetType.isParameterizedType() ? targetType.parameterTypes().get(targetType.isMap() ? 1 : 0) : N.typeOf(Object.class);
+        final Type<?> elementType = ContainerTypes.element(targetType);
         final MappingContext elementContext = context == MappingContext.ITEM && !targetType.isObjectArray() && elementType.javaType() != byte[].class
                 && elementType.javaType() != ByteBuffer.class ? MappingContext.JSON : context;
-        final boolean jsonContainer = elementContext == MappingContext.JSON;
-        final boolean immutable = Immutable.class.isAssignableFrom(targetClass);
 
-        if (targetType.isMap()) {
-            final Type<?> keyType = targetType.isParameterizedType() ? targetType.parameterTypes().get(0) : N.typeOf(Object.class);
+        // N.convert traverses even a correctly typed instance again, interpreting the first argument of
+        // Reversed<V, K> as a key or trying to instantiate SequencedMap inside a list. Decode these just once.
+        if (context == MappingContext.MAPPED_BEAN && needsExplicitContainer(targetType)) {
+            return TypedJson.convertContainer(value, targetType, false, (element, type) -> convertContainerElement(element, type, context));
+        }
 
+        if (context == MappingContext.MAPPED_BEAN && targetType.isMap()) {
+            final Type<?> keyType = ContainerTypes.arguments(targetType).getFirst();
             if (targetClass == EnumMap.class && !keyType.javaType().isEnum()) {
                 throw new ParsingException("EnumMap requires a declared enum key type; resolved key type: " + keyType.name());
             }
 
-            // Keep the original keys until the dependency constructs a direct-bean map. Converting them
-            // into an intermediate Map first would hide collisions such as "1" and "01" becoming 1L.
-            if (context == MappingContext.MAPPED_BEAN) {
-                // Number has no String factory, so the dependency rejects every Number key text. Infer those keys as
-                // JSON does, and keep its collision check for keys inferred to the same value.
-                final boolean inferNumberKeys = needsNumberInference(keyType);
-                final Map<Object, Object> convertedValues = N.newLinkedHashMap(((Map<?, ?>) value).size());
-
-                for (final Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
-                    final Object key = inferNumberKeys && entry.getKey() instanceof String ? readJsonScalar((String) entry.getKey(), keyType) : entry.getKey();
-
-                    if (inferNumberKeys && convertedValues.containsKey(key)) {
-                        throw new IllegalArgumentException("Converted map keys collide for " + targetType.name());
-                    }
-
-                    convertedValues.put(key, convertContainerElement(entry.getValue(), elementType, context));
-                }
-
-                return N.convert(convertedValues, targetType);
-            }
-
-            final Map<Object, Object> result = targetClass == EnumMap.class ? new EnumMap((Class<Enum>) keyType.javaType())
-                    : targetClass == ImmutableBiMap.class ? new BiMap<>()
-                            : jsonContainer && !immutable ? N.newInstance((Class<Map>) targetClass) : N.newMap((Class<Map>) targetClass);
-
-            final boolean inferNumberKeys = jsonContainer && needsNumberInference(keyType);
+            // Number has no String factory, so the dependency rejects every Number key text. Infer those keys as
+            // JSON does, and keep its collision check for keys inferred to the same value.
+            final boolean inferNumberKeys = needsNumberInference(keyType);
+            final Map<Object, Object> convertedValues = N.newLinkedHashMap(((Map<?, ?>) value).size());
 
             for (final Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
-                final Object key = jsonContainer && entry.getKey() instanceof String
-                        ? inferNumberKeys ? readJsonScalar((String) entry.getKey(), keyType) : keyType.valueOf((String) entry.getKey())
-                        : convertContainerElement(entry.getKey(), keyType, elementContext);
-                final Object convertedValue = convertContainerElement(entry.getValue(), elementType, elementContext);
+                final Object key = inferNumberKeys && entry.getKey() instanceof String ? readJsonScalar((String) entry.getKey(), keyType) : entry.getKey();
 
-                try {
-                    result.put(key, convertedValue);
-                } catch (final NullPointerException | ClassCastException e) {
-                    // e.g. a NULL attribute for a ConcurrentHashMap/Hashtable value: report the rejected entry as the
-                    // dependency's direct-bean conversion does, instead of a bare JDK exception.
-                    throw new IllegalArgumentException("Converted map entry (" + key + ", " + convertedValue + ") is not accepted by " + targetType.name(), e);
+                if (inferNumberKeys && convertedValues.containsKey(key)) {
+                    throw new IllegalArgumentException("Converted map keys collide for " + targetType.name());
                 }
+
+                convertedValues.put(key, convertContainerElement(entry.getValue(), elementType, context));
             }
 
-            // Finalize both factory-provided and explicit immutable stand-ins at every nesting level;
-            // a declared ImmutableMap/List must never expose its mutable construction buffer.
-            return N.convert(result, targetClass);
+            return N.convert(convertedValues, targetType);
         }
 
-        final Collection<?> values = (Collection<?>) value;
-
-        if (targetType.isObjectArray()) {
-            final Object[] result = N.newArray(targetClass.getComponentType(), values.size());
-            int index = 0;
-
+        if (context == MappingContext.MAPPED_BEAN && !targetType.isObjectArray()) {
+            final Collection<?> values = (Collection<?>) value;
+            final List<Object> converted = new ArrayList<>(values.size());
             for (final Object element : values) {
-                result[index++] = convertContainerElement(element, elementType, context);
+                converted.add(convertContainerElement(element, elementType, context));
             }
-
-            return result;
+            return N.convert(converted, targetType);
         }
 
-        // Build an exact CopyOnWriteArrayList once, as the JSON reader does; individual adds copy the
-        // growing backing array and turn decoding a long list into quadratic work and allocation.
-        final Collection<Object> result = copyOnWrite || boundedQueue || context == MappingContext.MAPPED_BEAN || targetClass == ImmutableCollection.class
-                ? new ArrayList<>(values.size())
-                : jsonContainer && !immutable ? N.newInstance((Class<Collection>) targetClass) : N.newCollection((Class<Collection>) targetClass);
+        return TypedJson.convertContainer(value, targetType, elementContext == MappingContext.JSON,
+                (element, type) -> convertContainerElement(element, type, elementContext));
+    }
 
-        for (final Object element : values) {
-            result.add(convertContainerElement(element, elementType, elementContext));
+    // Only descend through arguments present in the declaration. A resolved argument can lead back to the
+    // same class (Nodes extends ArrayList<Nodes>) and must be followed only while consuming actual data.
+    private static boolean needsExplicitContainer(Type<?> type) {
+        while (type.isCollection() || type.isMap() || type.isObjectArray() || isGenericWrapper(type)) {
+            if (type.isObjectArray() || isGenericWrapper(type)) {
+                type = type.elementType();
+            } else {
+                if (RowContainers.needsMapFactory(type.javaType()) || RowContainers.needsCollectionFactory(type.javaType())
+                        || ContainerTypes.hasAdjustedArguments(type)) {
+                    return true;
+                }
+                type = ContainerTypes.element(type);
+            }
         }
-
-        if (boundedQueue) {
-            // This queue has no no-argument constructor, and the size-aware native factory requests capacity zero for an
-            // empty input, which it rejects. Size it to the elements in every context.
-            return new ArrayBlockingQueue<>(Math.max(1, values.size()), false, result);
-        }
-
-        return copyOnWrite ? new CopyOnWriteArrayList<>(result)
-                : context == MappingContext.MAPPED_BEAN ? N.convert(result, targetType) : N.convert(result, targetClass);
+        return false;
     }
 
     /**
@@ -1640,11 +1403,10 @@ public abstract class DynamoDBExecutorBase {
      * otherwise receive a Holder of the null value for their content type, so a Holder of another wrapper holds that
      * wrapper empty; all other null values remain null. Bean property defaults are applied separately by the property setter.</p>
      */
-    protected static Object convertContainerElement(final Object value, final Type<?> targetType, final MappingContext context) {
-        if (value instanceof final JsonValue json) {
-            return json.read(targetType);
-        } else if (value instanceof String && needsFormattedJsonRead(targetType)) {
-            return readJsonText((String) value, targetType);
+    protected static Object convertContainerElement(final Object value, final Type<?> declaredType, final MappingContext context) {
+        final Type<?> targetType = nativeType(declaredType);
+        if (value instanceof final String text && (needsFormattedJsonRead(targetType) || isStoredNonFiniteWrapper(text, targetType))) {
+            return readJsonText(text, targetType);
         }
 
         if (value == null) {
@@ -1666,22 +1428,11 @@ public abstract class DynamoDBExecutorBase {
             // Decode the wrapped value with its complete type before wrapping. Serializing a native B
             // value first loses buffer slices or turns bytes into JSON arrays that a buffer cannot read.
             final Object converted = convertContainerElement(value, targetType.parameterTypes().get(0), MappingContext.JSON);
-            final Class<?> wrapperClass = targetType.javaType();
-
-            if (wrapperClass == java.util.Optional.class) {
-                return java.util.Optional.ofNullable(converted);
-            } else if (wrapperClass == com.landawn.abacus.util.u.Optional.class) {
-                return com.landawn.abacus.util.u.Optional.ofNullable(converted);
-            } else if (wrapperClass == com.landawn.abacus.util.u.Nullable.class) {
-                return com.landawn.abacus.util.u.Nullable.of(converted);
-            } else {
-                return Holder.of(converted);
-            }
+            return ValueWrappers.wrapElement(targetType.javaType(), converted);
         }
 
-        if (value instanceof Map && targetType.isBean()) {
-            return toEntity((Map<String, Object>) value, targetType, Fn.identity(),
-                    context == MappingContext.JSON ? MappingContext.JSON : MappingContext.MAPPED_BEAN);
+        if (value instanceof final Map<?, ?> map && targetType.isBean()) {
+            return readBean(map, targetType, Fn.identity(), context == MappingContext.JSON ? MappingContext.JSON : MappingContext.MAPPED_BEAN);
         }
 
         if ((value instanceof Collection && (targetType.isCollection() || targetType.isObjectArray())) || (value instanceof Map && targetType.isMap())) {
@@ -1729,8 +1480,7 @@ public abstract class DynamoDBExecutorBase {
      *         {@code NumberFormatException}, {@code ParsingException}, or {@code DateTimeParseException}
      */
     protected static Object convertMismatchedValue(final Object value, final Type<?> targetType, final MappingContext context) {
-        final Type<?> elementType = targetType.isObjectArray() ? targetType.elementType()
-                : targetType.isCollection() && targetType.isParameterizedType() ? targetType.parameterTypes().get(0) : null;
+        final Type<?> elementType = targetType.isObjectArray() || targetType.isCollection() ? ContainerTypes.element(targetType) : null;
 
         if (value instanceof ByteBuffer || value instanceof byte[]) {
             if (elementType != null && acceptsWholeBinary(elementType)) {
@@ -1744,6 +1494,7 @@ public abstract class DynamoDBExecutorBase {
         }
 
         if (elementType != null) {
+            TypedJson.checkSingletonTarget(targetType);
             return convertNativeContainer(singletonList(value), targetType, context);
         } else if (needsNumberInference(targetType)) {
             return readJsonScalar(N.toJson(value), targetType);
@@ -1782,20 +1533,21 @@ public abstract class DynamoDBExecutorBase {
      * Returns the bytes of a byte array, or the remaining bytes of a ByteBuffer without consuming it, as a list.
      */
     protected static List<Byte> byteValues(final Object binary) {
-        final byte[] bytes;
-
         if (binary instanceof final byte[] array) {
-            bytes = array;
-        } else {
-            final ByteBuffer buffer = ((ByteBuffer) binary).duplicate();
-            bytes = new byte[buffer.remaining()];
-            buffer.get(bytes);
+            final List<Byte> result = new ArrayList<>(array.length);
+
+            for (final byte b : array) {
+                result.add(b);
+            }
+
+            return result;
         }
 
-        final List<Byte> result = new ArrayList<>(bytes.length);
+        final ByteBuffer buffer = (ByteBuffer) binary;
+        final List<Byte> result = new ArrayList<>(buffer.remaining());
 
-        for (final byte b : bytes) {
-            result.add(b);
+        for (int i = buffer.position(), end = buffer.limit(); i < end; i++) {
+            result.add(buffer.get(i));
         }
 
         return result;
@@ -1813,6 +1565,59 @@ public abstract class DynamoDBExecutorBase {
     }
 
     /**
+     * Encodes a bean, a String-keyed map or alternating name/value pairs for a put or update. The SDK-specific
+     * encoder returns a non-null attribute even for an explicit null. Null bean properties are omitted.
+     *
+     * @throws IllegalArgumentException if an attribute name is empty or two source names resolve to the same attribute
+     */
+    protected static <V> Map<String, V> encodeAttributes(final Object entity, final NamingPolicy namingPolicy, final Function<Object, V> encoder) {
+        N.checkArgNotNull(entity, cs.entity);
+        N.checkArgNotNull(namingPolicy, cs.namingPolicy);
+
+        // Collapse repeated literal names before converting values, as documented by asProps. Distinct names
+        // that a naming policy or @Column turns into the same attribute must never silently overwrite each other.
+        final Object source = entity instanceof final Object[] pairs ? asProps(pairs) : entity;
+        if (source instanceof final Map<?, ?> map) {
+            // Even an @Entity-annotated Map represents its entries, not the bean properties of the Map itself.
+            final boolean keepNames = namingPolicy == NamingPolicy.CAMEL_CASE || namingPolicy == NamingPolicy.NO_CHANGE;
+            final Map<String, V> attributes = N.newLinkedHashMap(map.size());
+
+            for (final Map.Entry<?, ?> entry : map.entrySet()) {
+                final String name = N.checkArgNotEmpty((String) entry.getKey(), cs.attrName);
+                final String attribute = keepNames ? name : N.checkArgNotEmpty(namingPolicy.convert(name), cs.attrName);
+                putAttribute(attributes, attribute, encoder.apply(entry.getValue()));
+            }
+
+            return attributes;
+        }
+
+        final Class<?> cls = source.getClass();
+        if (!Beans.isBeanClass(cls)) {
+            throw new IllegalArgumentException("Unsupported type: " + ClassUtil.getCanonicalClassName(cls)
+                    + ". Only entity classes with getter/setter methods, Map<String, Object>, or Object[] name-value pairs are supported");
+        }
+
+        final BeanInfo beanInfo = ParserUtil.getBeanInfo(cls);
+        validAttributes.get(namingPolicy).get(cls);
+        final Map<String, V> attributes = N.newLinkedHashMap(beanInfo.propInfoList.size());
+
+        for (final PropInfo property : beanInfo.propInfoList) {
+            final Object value = property.getPropValue(source);
+            if (value != null) {
+                attributes.put(getAttrName(property, namingPolicy), encoder.apply(value));
+            }
+        }
+
+        return attributes;
+    }
+
+    private static <V> void putAttribute(final Map<String, V> attributes, final String name, final V value) {
+        if (attributes.put(name, value) != null) {
+            throw new IllegalArgumentException("Multiple names map to DynamoDB attribute '" + name + "'");
+        }
+    }
+
+    /**
      * Resolves the DynamoDB attribute name for a bean property.
      *
      * <p>Returns the {@code @Column} name when present; otherwise applies the naming policy to the
@@ -1820,7 +1625,8 @@ public abstract class DynamoDBExecutorBase {
      *
      * @param propInfo the bean property metadata
      * @param namingPolicy the naming policy to apply when no {@code @Column} name is present
-     * @return the attribute name to use for the property, never {@code null}
+     * @return the nonempty attribute name to use for the property
+     * @throws IllegalArgumentException if the naming policy produces an empty attribute name
      */
     protected static String getAttrName(final PropInfo propInfo, final NamingPolicy namingPolicy) {
         if (propInfo.columnName.isPresent()) {
@@ -1830,13 +1636,268 @@ public abstract class DynamoDBExecutorBase {
         } else {
             // Called for every property of every written entity; NamingPolicy.convert is pure but uncached (~100 ns and
             // an allocation per call). Keys are bean property names, so each cache is bounded by the bean metadata.
-            return attrNamePool.get(namingPolicy).computeIfAbsent(propInfo.name, namingPolicy::convert);
+            return N.checkArgNotEmpty(attrNamePool.get(namingPolicy).computeIfAbsent(propInfo.name, namingPolicy::convert), cs.attrName);
         }
     }
 
     /**
-     * Rejects an entity class in which a property other than an ID property maps to one of the mapper's primary-key attribute
-     * names (an {@code @Column} name equal to the key attribute, or a property name the naming policy turns into it).
+     * Resolves the table for a cached mapper. A map is always written from its entries, so it cannot
+     * supply bean key properties even when the class has an entity annotation.
+     *
+     * @param entityClass the declared entity class
+     * @param executorName the executor to name in the error for a missing table
+     * @return the annotated table name
+     * @throws IllegalArgumentException if the class is not an entity or has no table
+     */
+    protected static String entityTable(final Class<?> entityClass, final String executorName) {
+        checkEntityClass(entityClass);
+        final BeanInfo info = ParserUtil.getBeanInfo(entityClass);
+
+        if (info.tableName.isEmpty()) {
+            throw new IllegalArgumentException("Entity class " + ClassUtil.getCanonicalClassName(entityClass)
+                    + " must be annotated with @Table (com.landawn.abacus.annotation, javax.persistence, or jakarta.persistence). Alternatively, use "
+                    + executorName + ".mapper(Class<T> targetEntityClass, String tableName, NamingPolicy namingPolicy)");
+        }
+
+        return info.tableName.get();
+    }
+
+    /**
+     * Validates the tables in a batch request. Table names are the keys of the map, so this method
+     * cannot supply a default table name.
+     *
+     * @param tableName the mapper's table name
+     * @param requestItems items grouped by table, possibly {@code null}
+     * @throws IllegalArgumentException if any requested table is different
+     */
+    protected static void checkBatchTables(final String tableName, final Map<String, ?> requestItems) {
+        if (requestItems != null) {
+            for (final String name : requestItems.keySet()) {
+                checkTableName(tableName, name);
+            }
+        }
+    }
+
+    /**
+     * Validates that a request targets the mapper's table.
+     *
+     * @param tableName the mapper's table name
+     * @param requestedName the explicit name from the request
+     * @throws IllegalArgumentException if the names differ
+     */
+    protected static void checkTableName(final String tableName, final String requestedName) {
+        if (!tableName.equals(requestedName)) {
+            throw new IllegalArgumentException("Table name mismatch: request has '" + requestedName + "' but mapper expects '" + tableName + "'");
+        }
+    }
+
+    private static void checkEntityClass(final Class<?> entityClass) {
+        N.checkArgNotNull(entityClass, cs.targetEntityClass);
+        N.checkArgument(Beans.isBeanClass(entityClass) && !Map.class.isAssignableFrom(entityClass), "{} is not an entity class with getter/setter method",
+                ClassUtil.getCanonicalClassName(entityClass));
+    }
+
+    /**
+     * Metadata and write rules shared by all DynamoDB mappers. The SDK supplies its attribute encoders.
+     *
+     * @param <T> the declared entity type
+     */
+    protected static final class EntityMapping<T> {
+        private final Class<T> entityClass;
+        private final BeanInfo entityInfo;
+        private final NamingPolicy policy;
+        private final List<PropInfo> keys;
+        private final List<String> names;
+        private final Set<Class<?>> checkedSubclasses;
+        private volatile boolean readable;
+
+        /**
+         * Resolves key properties and checks the declared class for ambiguous attribute names.
+         *
+         * @param targetEntityClass a bean class with one or two key properties
+         * @param namingPolicy the naming policy, defaulting to {@link NamingPolicy#CAMEL_CASE}
+         * @param checkedSubclasses a thread-safe set of previously validated subclasses, initially empty
+         * @throws IllegalArgumentException for an invalid entity, key definition or attribute name
+         */
+        public EntityMapping(final Class<T> targetEntityClass, final NamingPolicy namingPolicy, final Set<Class<?>> checkedSubclasses) {
+            checkEntityClass(targetEntityClass);
+
+            final List<String> ids = QueryUtil.idPropNames(targetEntityClass);
+
+            if (ids.isEmpty() || ids.size() > 2) {
+                throw new IllegalArgumentException("A DynamoDB primary key requires one partition-key property and may have one sort-key property, but found "
+                        + ids.size() + " ID properties " + ids + " in class: " + ClassUtil.getCanonicalClassName(targetEntityClass));
+            }
+
+            this.checkedSubclasses = checkedSubclasses;
+            entityClass = targetEntityClass;
+            entityInfo = ParserUtil.getBeanInfo(targetEntityClass);
+            policy = namingPolicy == null ? NamingPolicy.CAMEL_CASE : namingPolicy;
+
+            final PropInfo first = entityInfo.getPropInfo(ids.get(0));
+            final String name = getAttrName(first, policy);
+
+            if (ids.size() == 1) {
+                keys = List.of(first);
+                names = List.of(name);
+            } else {
+                final PropInfo second = entityInfo.getPropInfo(ids.get(1));
+                final String secondName = getAttrName(second, policy);
+
+                if (name.equals(secondName)) {
+                    throw new IllegalArgumentException("ID properties " + ids + " in " + ClassUtil.getCanonicalClassName(targetEntityClass)
+                            + " both map to DynamoDB key attribute '" + name + "'");
+                }
+
+                keys = List.of(first, second);
+                names = List.of(name, secondName);
+            }
+
+            checkNoKeyAttributeAlias(entityInfo, keys, names, policy);
+        }
+
+        /**
+         * Checks construction only on the first read. Write-only entities can still be put, updated or deleted.
+         *
+         * @return the entity class to pass to a read operation
+         * @throws IllegalArgumentException if instances cannot be constructed
+         */
+        public Class<T> readTargetClass() {
+            if (!readable) {
+                checkReadableEntityClass(entityInfo);
+                readable = true;
+            }
+
+            return entityClass;
+        }
+
+        /**
+         * Validates and encodes an entity key in declaration order.
+         *
+         * @param <V> the SDK's attribute-value type
+         * @param entity the source entity
+         * @param encoder validates and converts a key name and value
+         * @return the primary key attributes
+         */
+        public <V> Map<String, V> key(final T entity, final BiFunction<String, Object, V> encoder) {
+            N.checkArgNotNull(entity, cs.entity);
+            final Map<String, V> key = N.newHashMap(names.size());
+
+            for (int i = 0; i < names.size(); i++) {
+                key.put(names.get(i), keyValue(entity, i, encoder));
+            }
+
+            return key;
+        }
+
+        private <V> V keyValue(final T entity, final int index, final BiFunction<String, Object, V> encoder) {
+            return encoder.apply(names.get(index), keys.get(index).getPropValue(entity));
+        }
+
+        /**
+         * Encodes a put without allocating a separate key map or reading a key getter twice.
+         *
+         * @param <V> the SDK's attribute-value type
+         * @param entity the source entity
+         * @param keyEncoder validates and converts a key name and value
+         * @param encoder converts non-key values
+         * @return all key attributes and non-null properties
+         */
+        public <V> Map<String, V> item(final T entity, final BiFunction<String, Object, V> keyEncoder, final Function<Object, V> encoder) {
+            N.checkArgNotNull(entity, cs.entity);
+            final V first = keyValue(entity, 0, keyEncoder);
+            final V second = keys.size() == 2 ? keyValue(entity, 1, keyEncoder) : null;
+            final Map<String, V> attributes = attributes(entity, first, second, encoder, Fn.identity(), false);
+
+            // A subclass may omit or rename the ID property, or implement Map. The table's key is always authoritative.
+            if (entity.getClass() != entityClass) {
+                attributes.put(names.get(0), first);
+                if (keys.size() == 2) {
+                    attributes.put(names.get(1), second);
+                }
+            }
+
+            return attributes;
+        }
+
+        /**
+         * Excludes key attributes from updates, reusing validated values for any subclass aliases.
+         *
+         * @param <V> the SDK's attribute-value type
+         * @param <U> the SDK's attribute-update type
+         * @param entity the source entity
+         * @param key the already validated key attributes
+         * @param encoder converts non-key values
+         * @param keyUpdate adapts a renamed key property to an update
+         * @return updates for non-null, non-key attributes
+         */
+        public <V, U> Map<String, U> updates(final T entity, final Map<String, V> key, final Function<Object, U> encoder, final Function<V, U> keyUpdate) {
+            N.checkArgNotNull(entity, cs.entity);
+            return attributes(entity, key.get(names.get(0)), keys.size() == 2 ? key.get(names.get(1)) : null, encoder, keyUpdate, true);
+        }
+
+        private <V, R> Map<String, R> attributes(final T entity, final V first, final V second, final Function<Object, R> encoder,
+                final Function<V, R> encodeKey, final boolean update) {
+            final Class<?> type = entity.getClass();
+            final boolean subclass = type != entityClass;
+
+            if (subclass && (entity instanceof Map || !Beans.isBeanClass(type))) {
+                final Map<String, R> attributes = encodeAttributes(entity, policy, encoder);
+                if (update) {
+                    for (final String name : names) {
+                        attributes.remove(name);
+                    }
+                }
+                return attributes;
+            }
+
+            final BeanInfo info = subclass ? ParserUtil.getBeanInfo(type) : entityInfo;
+
+            if (subclass && !checkedSubclasses.contains(type)) {
+                checkNoKeyAttributeAlias(info, keys, names, policy);
+                checkedSubclasses.add(type);
+            }
+
+            final Map<String, R> attributes = N.newLinkedHashMap(info.propInfoList.size());
+            final PropInfo primary = keys.get(0);
+            final PropInfo secondary = keys.size() == 2 ? keys.get(1) : null;
+
+            for (final PropInfo property : info.propInfoList) {
+                // Subclasses have their own metadata objects. Match those keys by property name to reuse the
+                // validated value even when a getter changes on its second call or a subclass renames the column.
+                final boolean isFirst = property == primary || (subclass && property.name.equals(primary.name));
+                if (isFirst || property == secondary || (subclass && secondary != null && property.name.equals(secondary.name))) {
+                    final String name = subclass ? getAttrName(property, policy) : names.get(isFirst ? 0 : 1);
+                    if (!update || (subclass && !names.contains(name))) {
+                        attributes.put(name, encodeKey.apply(isFirst ? first : second));
+                    }
+                } else {
+                    final Object value = property.getPropValue(entity);
+                    if (value != null) {
+                        attributes.put(getAttrName(property, policy), encoder.apply(value));
+                    }
+                }
+            }
+
+            return attributes;
+        }
+    }
+
+    /**
+     * Returns the mapper's batch results or a new mutable list when the response omits that table.
+     *
+     * @param <T> the result row type
+     * @param response the converted batch response, possibly {@code null}
+     * @param tableName the table selected by the mapper
+     * @return the rows for that table
+     */
+    protected static <T> List<T> tableRows(final Map<String, List<T>> response, final String tableName) {
+        final List<T> rows = response == null ? null : response.get(tableName);
+        return rows == null ? new ArrayList<>() : rows;
+    }
+
+    /**
+     * Checks for duplicate attribute names, including aliases of the mapper's primary keys on a subclass.
      *
      * <p>Such a mapping is ambiguous: an item has one attribute per name, so a put would write that property's value over the
      * validated key value, bypassing the key checks, while an update would have to drop the property. The mapper therefore
@@ -1847,21 +1908,29 @@ public abstract class DynamoDBExecutorBase {
      *        the ID property
      * @param keyAttrNames the DynamoDB key attribute names of {@code keyPropInfos}, in the same order
      * @param namingPolicy the mapper's naming policy
-     * @throws IllegalArgumentException if a non-ID property of {@code beanInfo} maps to a key attribute name
+     * @throws IllegalArgumentException if two properties map to one attribute, a non-ID property aliases a key, or a name is empty
      */
     protected static void checkNoKeyAttributeAlias(final BeanInfo beanInfo, final List<PropInfo> keyPropInfos, final List<String> keyAttrNames,
             final NamingPolicy namingPolicy) throws IllegalArgumentException {
+        // Validate the schema once per mapper and runtime subclass. Checking only non-null values during a write
+        // would let the same mapper store two different properties in one column on successive requests.
+        final Map<String, String> properties = HashMap.newHashMap(beanInfo.propInfoList.size());
         for (final PropInfo propInfo : beanInfo.propInfoList) {
-            if (propInfo.name.equals(keyPropInfos.get(0).name) || (keyPropInfos.size() == 2 && propInfo.name.equals(keyPropInfos.get(1).name))) {
-                continue;
-            }
-
-            final int keyIndex = keyAttrNames.indexOf(getAttrName(propInfo, namingPolicy));
+            final String attribute = getAttrName(propInfo, namingPolicy);
+            final boolean key = !keyPropInfos.isEmpty()
+                    && (propInfo.name.equals(keyPropInfos.get(0).name) || (keyPropInfos.size() == 2 && propInfo.name.equals(keyPropInfos.get(1).name)));
+            final int keyIndex = key ? -1 : keyAttrNames.indexOf(attribute);
 
             if (keyIndex >= 0) {
                 throw new IllegalArgumentException("Property '" + propInfo.name + "' of " + ClassUtil.getCanonicalClassName(beanInfo.clazz)
                         + " maps to DynamoDB key attribute '" + keyAttrNames.get(keyIndex) + "' of ID property '" + keyPropInfos.get(keyIndex).name
                         + "'; a put would write its value over the key. Give it another @Column name");
+            }
+
+            final String previous = properties.put(attribute, propInfo.name);
+            if (previous != null) {
+                throw new IllegalArgumentException("Properties '" + previous + "' and '" + propInfo.name + "' of "
+                        + ClassUtil.getCanonicalClassName(beanInfo.clazz) + " both map to DynamoDB attribute '" + attribute + "'");
             }
         }
     }
@@ -1906,25 +1975,36 @@ public abstract class DynamoDBExecutorBase {
     }
 
     private static final Map<NamingPolicy, Map<String, String>> attrNamePool = new EnumMap<>(NamingPolicy.class);
+    private static final Map<NamingPolicy, ClassValue<Boolean>> validAttributes = new EnumMap<>(NamingPolicy.class);
 
     static {
         for (final NamingPolicy namingPolicy : NamingPolicy.values()) {
             attrNamePool.put(namingPolicy, new ConcurrentHashMap<>());
+            // Two properties can share one attribute even when one of them is null today.
+            // Validate each static writer's full schema once per class and naming policy.
+            validAttributes.put(namingPolicy, new ClassValue<>() {
+                @Override
+                protected Boolean computeValue(final Class<?> type) {
+                    checkNoKeyAttributeAlias(ParserUtil.getBeanInfo(type), List.of(), List.of(), namingPolicy);
+                    return Boolean.TRUE;
+                }
+            });
         }
     }
 
     /**
-     * Returns whether a parameterized item container constrains its values or its native String map keys.
+     * Returns whether an item container constrains its values or its native String map keys.
      * Unconstrained Object slots retain their decoded values, including binary values, as-is.
      */
     protected static boolean isElementConversionNeeded(final Type<?> propType) {
+        final List<Type<?>> arguments = ContainerTypes.arguments(propType);
         if (propType.isMap()) {
-            final Class<?> keyClass = propType.parameterTypes().get(0).javaType();
-            final Class<?> valueClass = propType.parameterTypes().get(1).javaType();
+            final Class<?> keyClass = arguments.getFirst().javaType();
+            final Class<?> valueClass = arguments.getLast().javaType();
 
             return valueClass != Object.class || (keyClass != String.class && keyClass != Object.class);
         }
 
-        return propType.parameterTypes().get(0).javaType() != Object.class;
+        return arguments.getFirst().javaType() != Object.class;
     }
 }

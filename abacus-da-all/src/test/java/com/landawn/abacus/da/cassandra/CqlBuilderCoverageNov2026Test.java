@@ -29,7 +29,6 @@ import static org.mockito.Mockito.when;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
-import java.io.File;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.math.BigDecimal;
@@ -520,13 +519,13 @@ class CqlBuilderCoverageNov2026Test {
     }
 
     @Test
-    void nativeMarkerAfterOperatorWithEmptyKeyOrValueIsRejected() {
+    void nativeMarkerAfterOperatorWithBareValueColonBindsOnlyKey() {
         // The key marker after '-' is bound even when the glued value is only a closing brace.
         ParsedCqlAssert.of("UPDATE t SET m = {-:k::} WHERE id = :id", "UPDATE t SET m = {-?::} WHERE id = ?", "k", "id");
     }
 
     @Test
-    void embeddedLiteralMarkerBindsFieldValueAndRejectsEmptyNames() {
+    void embeddedLiteralMarkerBindsFieldValueAndLeavesBareColonIntact() {
         ParsedCqlAssert.of("UPDATE t SET m = {a::v} WHERE id = :id", "UPDATE t SET m = {a:?} WHERE id = ?", "v", "id");
         ParsedCqlAssert.of("UPDATE t SET m = {'a''b'::v} WHERE id = :id", "UPDATE t SET m = {'a''b':?} WHERE id = ?", "v", "id");
         ParsedCqlAssert.of("UPDATE t SET m = {a::} WHERE id = :id", "UPDATE t SET m = {a::} WHERE id = ?", "id");
@@ -574,7 +573,7 @@ class CqlBuilderCoverageNov2026Test {
         ParsedCqlAssert.of("SELECT \"a\"\"b\" // c\nFROM t WHERE id = :id", "SELECT \"a\"\"b\" FROM t WHERE id = ?", "id");
         ParsedCqlAssert.of("UPDATE t SET note = $$v$$ // c\nWHERE id = :id", "UPDATE t SET note = $$v$$ WHERE id = ?", "id");
         // An unterminated dollar quote keeps the rest of the statement opaque, including the // and the marker.
-        ParsedCqlAssert.of("UPDATE t SET note = $$v // c\nWHERE id = :id", "UPDATE t SET note = $$v // c WHERE id = :id");
+        ParsedCqlAssert.of("UPDATE t SET note = $$v // c\nWHERE id = :id", "UPDATE t SET note = $$v // c\nWHERE id = :id");
         ParsedCqlAssert.of("SELECT a / b FROM t WHERE id = :id // eof comment", "SELECT a / b FROM t WHERE id = ?", "id");
         ParsedCqlAssert.of("SELECT * FROM t -- tbl\n // here\nWHERE id = :id /* block */", "SELECT * FROM t WHERE id = ?", "id");
         ParsedCqlAssert.of("SELECT * FROM t /* b */ WHERE id = :id // done", "SELECT * FROM t WHERE id = ?", "id");
@@ -610,11 +609,8 @@ class CqlBuilderCoverageNov2026Test {
     // CqlMapper: IO paths and XML content checks
     // ------------------------------------------------------------------
 
-    @TempDir
-    Path directory;
-
     @Test
-    void saveToCreatesMissingParentDirectoriesAndPlainFileNames() throws Exception {
+    void saveToCreatesMissingParentDirectoriesAndPlainFileNames(@TempDir final Path directory) throws Exception {
         final CqlMapper mapper = new CqlMapper();
         mapper.add("find", "SELECT * FROM items");
 
@@ -623,13 +619,13 @@ class CqlBuilderCoverageNov2026Test {
         assertTrue(Files.exists(nested));
         assertEquals("SELECT * FROM items", CqlMapper.loadFrom(nested.toFile()).get("find").originalCql());
 
-        final File plain = new File("cql_coverage_nov2026_tmp.xml");
+        // Reserve a unique file in the working directory, then pass only its name to exercise the null-parent branch.
+        final Path plain = Files.createTempFile(Path.of("."), "cql-coverage-", ".xml").getFileName();
         try {
-            mapper.saveTo(plain);
-            assertTrue(plain.exists());
+            mapper.saveTo(plain.toFile());
+            assertEquals("SELECT * FROM items", CqlMapper.loadFrom(plain.toFile()).get("find").originalCql());
         } finally {
-            //noinspection ResultOfMethodCallIgnored
-            plain.delete();
+            Files.delete(plain);
         }
     }
 
@@ -684,7 +680,7 @@ class CqlBuilderCoverageNov2026Test {
 
     /** A wrong root element is reported as RuntimeException; loadFrom also logs per the configured logger level. */
     @Test
-    void wrongRootElementIsRejectedAndLoadingLogsPerLevel() throws Exception {
+    void wrongRootElementIsRejectedAndLoadingLogsPerLevel(@TempDir final Path directory) throws Exception {
         final Path file = directory.resolve("mapper.xml");
         Files.writeString(file, "<cqlMapper><cql id='find'>SELECT * FROM items</cql></cqlMapper>");
 

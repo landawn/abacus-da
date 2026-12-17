@@ -19,6 +19,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Set;
 
@@ -98,6 +99,22 @@ public class CqlMapperTest extends TestBase {
         m.add("findById", parsed, attrs);
         assertEquals(parsed, m.get("findById"));
         assertEquals("QUORUM", m.getAttributes("findById").get("consistency"));
+    }
+
+    @Test
+    public void metadataNamesMustBeUniqueByValueEvenInAnIdentityMap() {
+        final CqlMapper mapper = new CqlMapper();
+        final Map<String, String> attrs = new IdentityHashMap<>();
+        attrs.put("timeout", "1000");
+        attrs.put(new String("timeout"), "5000");
+
+        assertThrows(IllegalArgumentException.class, () -> mapper.add("find", "SELECT * FROM t", attrs));
+        assertTrue(mapper.isEmpty());
+        attrs.remove("timeout");
+        attrs.put("id", "other");
+        mapper.add("find", ParsedCql.parse("SELECT * FROM t"), attrs);
+        attrs.clear();
+        assertEquals(Map.of("timeout", "5000"), mapper.getAttributes("find"));
     }
 
     // Factories and insert operations

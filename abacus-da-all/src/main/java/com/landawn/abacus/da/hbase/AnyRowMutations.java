@@ -30,23 +30,17 @@ import com.landawn.abacus.da.cs;
 import com.landawn.abacus.util.N;
 
 /**
- * Wrapper around HBase's {@link RowMutations} for grouping multiple {@link Put} and {@link Delete}
- * operations targeting the same single row.
+ * Groups HBase mutations for one row in a {@link RowMutations} batch. The submission method determines
+ * which mutation types the client can encode, as described below.
  *
  * <h2>Atomicity Guarantees</h2>
  * <p>When the wrapped {@link RowMutations} is submitted via an HBase API such as
- * {@code Table.mutateRow(RowMutations)}, the server applies every contained {@link Put} and
- * {@link Delete} <strong>atomically as a single row-level operation</strong>: either all the
- * mutations take effect together, or none of them do, and no other client can observe a partial
- * state. The atomicity scope is the row identified by the shared row key, and is enforced by
- * HBase only because every mutation in this batch shares that row key — HBase rejects any
- * mutation whose row key differs from the one this {@code AnyRowMutations} was created with.</p>
+ * {@code Table.mutateRow(RowMutations)}, the server applies the batch <strong>atomically</strong>.
+ * All mutations take effect together or none do. Other clients cannot observe a partially applied
+ * batch. HBase rejects additions with a row key different from this batch's key.</p>
  *
- * <p>Unlike {@link AnyPut}, {@link AnyDelete}, {@link AnyAppend}, and {@link AnyIncrement},
- * {@code AnyRowMutations} is a thin adapter that wraps {@link RowMutations} directly rather than a
- * single {@link Mutation}. It implements {@link Row} for row-key access and ordering interop; to
- * submit through {@code Table.mutateRow(RowMutations)}-style APIs, pass the wrapped
- * {@link RowMutations} obtained from {@link #val()}.</p>
+ * <p>This wrapper implements {@link Row} for row-key access and comparison. Pass the underlying
+ * {@link RowMutations} from {@link #val()} to {@code Table.mutateRow(RowMutations)}.</p>
  *
  * <p>Any {@link Mutation} subtype accepted by {@link RowMutations} may be added here, but which
  * subtypes the client can encode depends on how the batch is submitted:</p>

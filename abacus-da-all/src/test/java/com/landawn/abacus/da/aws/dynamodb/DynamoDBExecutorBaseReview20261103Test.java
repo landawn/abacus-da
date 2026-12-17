@@ -30,7 +30,7 @@ import software.amazon.awssdk.services.dynamodb.model.QueryResponse;
 
 /**
  * Tests for the 2026-11-03 review of {@link DynamoDBExecutorBase}: the shared collection-row reader's report of a {@code NULL}
- * attribute that a null-rejecting row collection refuses (both SDK executors), and the documented failure of a dotted path
+ * attribute that a null-rejecting row collection refuses (both SDK executors), and assignment of a dotted path
  * through a collection property of a builder-based target bean.
  */
 public class DynamoDBExecutorBaseReview20261103Test {
@@ -151,19 +151,37 @@ public class DynamoDBExecutorBaseReview20261103Test {
     public record RecordBook(List<Address> addresses) {
     }
 
-    // Pins the corrected toEntity Javadoc (passes on the earlier code): a dotted path through a collection property is left to the
-    // dependency's path setter, which reads that property from the builder of a builder-based target and so fails the item
-    // with ClassCastException; a record target (whose values are its constructor arguments) gets a one-element list holding the
-    // new nested bean.
     @Test
-    public void testDottedPath_ThroughCollection_BuilderTargetFailsRecordTargetWorks() {
+    public void completeBuilderCollectionsKeepTheRemainingElementsAfterADottedUpdate() {
+        final Map<String, AttributeValue> item = new LinkedHashMap<>();
+        item.put("addresses", new AttributeValue().withL(new AttributeValue().withM(Map.of("city", new AttributeValue("Rome"))),
+                new AttributeValue().withM(Map.of("city", new AttributeValue("Oslo")))));
+        item.put("addresses.city", new AttributeValue("Paris"));
+
+        final Map<String, software.amazon.awssdk.services.dynamodb.model.AttributeValue> v2 = new LinkedHashMap<>();
+        final var first = software.amazon.awssdk.services.dynamodb.model.AttributeValue.fromS("Rome");
+        final var second = software.amazon.awssdk.services.dynamodb.model.AttributeValue.fromS("Oslo");
+        v2.put("addresses",
+                software.amazon.awssdk.services.dynamodb.model.AttributeValue
+                        .fromL(List.of(software.amazon.awssdk.services.dynamodb.model.AttributeValue.fromM(Map.of("city", first)),
+                                software.amazon.awssdk.services.dynamodb.model.AttributeValue.fromM(Map.of("city", second)))));
+        v2.put("addresses.city", software.amazon.awssdk.services.dynamodb.model.AttributeValue.fromS("Paris"));
+
+        for (final BuiltBook book : List.of(DynamoDBExecutor.toEntity(item, BuiltBook.class),
+                com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toEntity(v2, BuiltBook.class))) {
+            assertEquals(List.of("Paris", "Oslo"), book.getAddresses().stream().map(Address::getCity).toList());
+        }
+    }
+
+    // A builder exposes no getter. Reuse its first element across siblings and assign the collection through the builder.
+    @Test
+    public void testDottedPath_ThroughCollection_BuilderAndRecordReceiveOneElement() {
         final Map<String, AttributeValue> item = Map.of("addresses.city", new AttributeValue("Paris"));
         final Map<String, software.amazon.awssdk.services.dynamodb.model.AttributeValue> v2Item = Map.of("addresses.city",
                 software.amazon.awssdk.services.dynamodb.model.AttributeValue.fromS("Paris"));
 
-        assertAll(() -> assertThrows(ClassCastException.class, () -> DynamoDBExecutor.toEntity(item, BuiltBook.class)),
-                () -> assertThrows(ClassCastException.class, () -> com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toEntity(v2Item, BuiltBook.class)),
-                () -> {
+        assertAll(() -> assertEquals("Paris", DynamoDBExecutor.toEntity(item, BuiltBook.class).getAddresses().getFirst().getCity()), () -> assertEquals("Paris",
+                com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toEntity(v2Item, BuiltBook.class).getAddresses().getFirst().getCity()), () -> {
                     final List<Address> addresses = DynamoDBExecutor.toEntity(item, RecordBook.class).addresses();
                     assertEquals(1, addresses.size());
                     assertEquals("Paris", addresses.get(0).getCity());
@@ -236,11 +254,7 @@ public class DynamoDBExecutorBaseReview20261103Test {
         }
     }
 
-    // Pins the exact toEntity Javadoc wording: the path setter writes a dotted attribute through a collection into its FIRST
-    // element (an L attribute read earlier keeps one element, now overwritten; no element is appended). In a builder-based
-    // target only a path whose first property is the collection fails (see the test above): when the collection is further
-    // down the path ("shelf.tags.name", whose first property is a plain nested bean), the first intermediate is created for
-    // the builder as on any other path, and the path setter writes the rest into it.
+    // A path through an existing collection changes the first element. A builder also supports a collection nested in a child.
     @Test
     public void testDottedPath_ThroughCollection_WritesFirstElement_BuilderWritesBehindItsFirstProperty() {
         final Map<String, AttributeValue> v1Item = new LinkedHashMap<>();

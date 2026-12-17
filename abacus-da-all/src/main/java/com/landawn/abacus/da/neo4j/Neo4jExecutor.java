@@ -17,30 +17,19 @@ package com.landawn.abacus.da.neo4j;
 import java.io.Serializable;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
-import java.util.ArrayList;
 import java.util.Collection;
-import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
-import org.neo4j.ogm.annotation.EndNode;
-import org.neo4j.ogm.annotation.Relationship;
-import org.neo4j.ogm.annotation.StartNode;
 import org.neo4j.ogm.context.MappingContext;
-import org.neo4j.ogm.cypher.BooleanOperator;
 import org.neo4j.ogm.cypher.Filter;
 import org.neo4j.ogm.cypher.Filters;
-import org.neo4j.ogm.cypher.function.FilterFunction;
 import org.neo4j.ogm.cypher.query.Pagination;
 import org.neo4j.ogm.cypher.query.SortOrder;
-import org.neo4j.ogm.metadata.AnnotationInfo;
-import org.neo4j.ogm.metadata.ClassInfo;
-import org.neo4j.ogm.metadata.FieldInfo;
+import org.neo4j.ogm.exception.core.MissingOperatorException;
 import org.neo4j.ogm.metadata.MetaData;
-import org.neo4j.ogm.metadata.ObjectAnnotations;
 import org.neo4j.ogm.model.Result;
 import org.neo4j.ogm.session.Neo4jSession;
 import org.neo4j.ogm.session.Session;
@@ -145,65 +134,105 @@ import com.landawn.abacus.util.stream.Stream;
  * check).
  * {@link #save(Object, int)} accepts any {@code depth} for both kinds of class.</p>
  *
- * <h2>Filter Arguments</h2>
- * <p>Neo4j-OGM resolves the {@link Filter}s it is given in place, against the class it loads or counts: it records
- * that class as a filter's owner type unless one is set, replaces the property name by the mapped name (an
- * {@code @Property} name, for example), and sets the converter and relationship details. It also re-indexes a single
- * {@code Filter} to {@code 0}, because it wraps it in a new {@link Filters} object. So that this never reaches the
- * caller's objects, the {@code loadAll} overloads that take a {@code Filter} or {@code Filters} and
- * {@link #count(Class, Iterable)} hand Neo4j-OGM copies: a single {@code Filter} as one copy, the filters of a
- * {@code Filters} object or any other iterable as copies in a new {@code Filters} object, each indexed by its position.
- * The caller's {@code Filter} and {@code Filters} objects are therefore neither resolved nor re-indexed: a filter can
- * be reused for another class, and a {@code Filters} object still sends each of its filters under a parameter of its
- * own after one of them was passed to a single-{@code Filter} overload. Each copy is resolved exactly as its original
- * would be, except for its operator: the {@link org.neo4j.ogm.cypher.BooleanOperator} of a standalone copy (a single
- * {@code Filter}) or of the leading copy (the first filter of a {@code Filters} object or iterable) is reset to
- * {@code NONE}, since nothing precedes it. A filter still carrying {@code OR} from an earlier {@code .or(...)} chain is
- * therefore accepted with {@code AND} semantics when it is used on its own or as the leading filter. Without the reset,
- * Neo4j-OGM would ignore the operator of a leading filter on a property of the class itself (no nested property name and
- * no nested path), of a leading filter with a nested path, and of a leading nested filter on a node entity whose filters
- * are all nested to the same entity, but it would reject a leftover {@code OR} with an
- * {@link UnsupportedOperationException} when nested filters (a nested property name or a nested path) are combined with
- * other filters (one with neither, or one nested to another entity), and for a relationship entity it would write a
- * leftover {@code AND} or {@code OR} of a leading filter with a nested property name and no nested path verbatim, as
- * invalid Cypher ({@code WHERE ( OR ...}); filters with a nested path are built into a separate node query, which ignores
- * the leading operator. For a relationship-entity class, an {@code AND} is also reset to {@code NONE} on the
- * first copy that filters on the start node and on the first copy that filters on the end node (filters with a nested
- * property name and no nested path, grouped as Neo4j-OGM groups them: the name is matched to a relationship field of the
- * class ignoring case, and the field's resolved direction decides the group &mdash; an {@code @EndNode} field is in the
- * end-node group, otherwise an {@code @StartNode} field or a field whose {@code @Relationship} direction is
- * {@code OUTGOING} is in the start-node group, and any other field is in the end-node group): Neo4j-OGM moves those filters
- * into a start-node and an end-node group and writes each
- * group's first operator verbatim, so an ordinary chain such as {@code [years > 1, AND owner.name = 'bob']} became the
- * invalid {@code WHERE ( AND n.name = ... ) AND r0.years > ...}. Every condition stays conjunctive (Neo4j-OGM itself joins
- * the end-node group to the start-node group with {@code AND}). An {@code OR} there is left as it is: Neo4j-OGM rejects it
- * with an {@link UnsupportedOperationException} when nested filters are combined with a filter without a nested path or
- * with filters nested to another label; otherwise it writes the {@code OR} verbatim, which for a relationship entity
- * whose start and end nodes share a label is invalid Cypher when it lands first in a group (for example
- * {@code [since > 1, AND to.name, OR from.name]} renders {@code WHERE ( OR n.name = ... AND m.name = ... )}). The caller's
- * filter keeps its operator, and an argument passed as it is (see below) is sent with its operator unchanged.</p>
- * <p><b>Known Neo4j-OGM limitation</b> (5.0.7 through 5.0.11, not corrected here): for a relationship-entity class, the
- * direction of the relationship in the generated {@code MATCH} follows the first filter with a nested property name or
- * nested path. When that filter has a nested property name and is in the end-node group described above (on the
- * {@code @EndNode} field or on any other field that does not resolve to {@code OUTGOING}), Neo4j-OGM writes
- * {@code MATCH (n)<-[r0:TYPE]-(m:End)} (the start node gets its label only when a start-node filter is also given:
- * {@code MATCH (n:Start)<-[r0:TYPE]-(m:End)}), the reverse of the stored {@code (start)-[:TYPE]->(end)}, so
- * {@code count} and {@code loadAll} find only relationships that run the other way (typically none). Put a start-node
- * filter before such end-node filters, or use a Cypher query when filtering on the end node by nested property names
- * only. A nested path that starts at the end node is matched in the right direction on its own (Neo4j-OGM binds the end
- * node to {@code n}: {@code ... WITH n MATCH (n)<-[r0:TYPE]-(m)}), but placed before start-node filters it gives a
- * reversed {@code MATCH} (followed by a start-node nested path) or a contradictory one (followed by a start-node nested
- * property name, {@code n} then carries both node labels); put the start-node filters first there too.</p>
- * <p>An argument is passed to Neo4j-OGM as it is, and so still modified in place, when one of its filters cannot be
- * copied faithfully: an instance of a {@code Filter} subclass, a filter whose nested path holds an instance of a
- * {@code Filter.NestedPathSegment} subclass, or a {@code null} element (Neo4j-OGM then throws a
- * {@code NullPointerException}). Every argument is passed as it is (with a warning logged once) if the Neo4j-OGM
- * {@code Filter} and {@code Filter.NestedPathSegment} classes on the classpath do not declare exactly the fields of
- * Neo4j-OGM 5.0.7 through 5.0.11, or if the filter's private comparison function, which a copy reads reflectively and shares, cannot
- * be accessed. A filter passed as it is keeps the resolution of the first class it is used with, and a {@code Filters}
- * object it belongs to can then send two of its filters under one parameter name, the last value winning.
- * For {@link #count(Class, Iterable)}, an iterable other than a {@link Collection} or {@link Filters} is first
- * materialized once, so falling back to the original filter objects also works with a single-use iterable.</p>
+ * <h2 id="filter-arguments">Filter arguments</h2>
+ * <p>{@code loadAll} and {@link #count(Class, Iterable)} normally send independent copies of
+ * {@link Filter} and {@link Filters} arguments. Neo4j-OGM resolves property names, converters,
+ * relationship directions and nested paths in place. The copies let a caller reuse the original
+ * filters with another class. Each copy has its own parameter index, even for a plain list containing
+ * two comparisons on the same property. The built-in point-distance functions use fixed keys
+ * such as {@code lat} and {@code ogmPoint}. Repeating the same function in one query adds a prefix
+ * ({@code d1_}, {@code d2_}, ...) to each subsequent set of keys. This prefix applies only to
+ * parameters. It leaves stored property names and custom sessions' node identifiers intact. A native point comparison
+ * requires a nonempty property name. The first or only filter ignores any operator left over
+ * from a previous chain. A single-use iterable passed to {@code count} is consumed once.</p>
+ *
+ * <p>Use Java property names or stored {@code @Property} names with the corresponding
+ * Java values. An exact Java field name takes precedence over an exact stored name, followed by
+ * OGM's case-insensitive Java field lookup. Supply the exact name when more than one field
+ * matches ignoring case. An explicit filter converter takes precedence over the mapped converter.
+ * A comparison on a converted collection or array passes the entire property to the converter.
+ * With {@code IN}, supply a sequence of complete property values. It remains a sequence
+ * even when there is only one candidate. With
+ * {@link org.neo4j.ogm.cypher.function.ContainsAnyComparison ContainsAnyComparison}, a collection
+ * or array converter must produce a collection or array on the graph side. A converter that
+ * encodes the entire collection as a string is suitable for equality or {@code IN}.</p>
+ * <p>A custom {@link org.neo4j.ogm.cypher.function.FilterFunction FilterFunction} chooses
+ * which arguments to pass to its value transformer. For a converted collection or array,
+ * an argument assignable to the declared property type goes to the converter as one value.
+ * Other arguments use OGM's usual transformation. To compare several candidates, pass each
+ * complete property value to the transformer separately.</p>
+ * <p>A custom session can apply {@link Filter#ignoreCase()} to a copied comparison using
+ * {@code EQUALS}, {@code CONTAINING}, {@code STARTING_WITH} or {@code ENDING_WITH}.
+ * The copy keeps its mapped property name and converter. The caller's filter stays unchanged.</p>
+ * <p>Use literal stored names, including Unicode characters, percent signs and backticks.
+ * A backslash followed by {@code b}, {@code f}, {@code n}, {@code r}, {@code t}, {@code u},
+ * a backtick or another backslash has inconsistent meanings across OGM comparisons. Mapped filters
+ * reject those sequences with {@link UnsupportedOperationException}. Use explicit Cypher for
+ * such names. Other backslashes remain literal.</p>
+ *
+ * <h3>Nested comparisons</h3>
+ * <p>Specify a direct nested property or a path. Providing both is invalid.
+ * Supply each relationship field name and target type. The final type determines the
+ * stored property name and the value converter. For example, if a pet's {@code title}
+ * maps to {@code pet_title}, filtering an owner's pets by {@code title} compares
+ * {@code pet_title} even when the owner has its own {@code title} field.</p>
+ * <p>When a path ends on a relationship entity, its type must match the last field's
+ * relationship type. If the path continues through a relationship entity, follow an
+ * outgoing relationship to its {@code @EndNode}, or an incoming relationship to its
+ * {@code @StartNode}. OGM uses a single directed edge for the two steps. Use explicit
+ * Cypher to return to the source or to traverse an undirected edge through its entity.</p>
+ * <p>When matching nodes, the direct form and a path of one step to the same field
+ * use the same predicate group. Field lookup ignores case. If any operator is {@code OR},
+ * all predicates must belong to one group. OGM conjoins separate {@code MATCH} clauses.
+ * Distinct longer paths with the same terminal field and label can also share a
+ * single alias in OGM. This can also happen when the label of a node matches a
+ * relationship type in another path. The executor rejects combinations that would share
+ * an alias with {@link UnsupportedOperationException}. Use explicit Cypher to bind separate aliases.</p>
+ *
+ * <h3>Relationship entities</h3>
+ * <p>The active OGM session supplies the mappings. A custom {@link Session} can use the factory's
+ * metadata. When a custom session's factory cannot classify the target, the session receives
+ * ordinary filter copies without mapping adjustments. The executor looks up the first relationship
+ * field on the filter's explicit owner, or on the target class when the owner is absent.
+ * Field names are matched ignoring case.
+ * {@code @EndNode} takes precedence over {@code @StartNode}, which takes precedence over
+ * {@code @Relationship} direction. An outgoing field belongs to the start node. Other fields
+ * belong to the end node.</p>
+ * <p>OGM emits the start-node predicates before the end-node predicates and uses the first nested
+ * filter to choose the match direction. When only the end node is filtered, a one-step path binds
+ * that node before matching the incoming relationship. Direct predicates and explicit paths on
+ * each endpoint form separate groups in OGM. The first filter of each group may omit its operator.
+ * Subsequent filters in that group require {@code AND} or {@code OR}.</p>
+ * <p>For direct endpoints and one-step paths, {@code AND} binds more tightly than {@code OR}.
+ * The executor can reorder whole alternatives while keeping each conjunction together.
+ * For example, {@code to.name = 'a' OR from.name = 'b' AND to.name = 'c'} can be rendered as
+ * {@code (from.name = 'b' AND to.name = 'c') OR to.name = 'a'} when both nodes have the same label.
+ * OGM combines the endpoint expression with predicates on the relationship itself using {@code AND}.
+ * Mixing these groups in an expression containing {@code OR} requires explicit Cypher.</p>
+ * <p>Use explicit Cypher when a filter combination cannot be represented with these rules.
+ * Unsupported combinations raise {@link UnsupportedOperationException} before dispatch.</p>
+ * <ul>
+ *   <li>A nested field that matches multiple relationship fields ignoring case. OGM resolves
+ *       these names again without regard to case, so even exact spelling is ambiguous.</li>
+ *   <li>Two or more alternatives that each test both endpoints, such as
+ *       {@code (from.name = 'a' AND to.name = 'b') OR (from.name = 'c' AND to.name = 'd')}.</li>
+ *   <li>A disjunction involving a path of more than one step, or a disjunction between
+ *       a relationship property and an endpoint.</li>
+ *   <li>A disjunction across labels that Neo4j-OGM rejects, such as a start-node criterion
+ *       joined by {@code OR} to an end-node criterion of a different type.</li>
+ *   <li>Different labels for the same endpoint when OGM needs to bind a path or the
+ *       executor needs to reorder alternatives. With direct conjunctions OGM uses
+ *       the label of the first filter for each endpoint.</li>
+ *   <li>Distinct paths from one endpoint that OGM groups under the same terminal alias.</li>
+ * </ul>
+ *
+ * <h3>Copying limits</h3>
+ * <p>The executor passes the original filters to OGM when it encounters a {@link Filter} subclass,
+ * a {@link Filter.NestedPathSegment} subclass or a null element. It also uses this fallback and logs
+ * a warning if the OGM field layout differs from versions 5.0.7 through 5.0.11 or the private
+ * comparison function is inaccessible. In this case OGM may modify the original arguments. Multiple
+ * unindexed filters on the same property can share a parameter, leaving only the last value.
+ * Use explicit Cypher for custom filters that depend on the copying or mapping rules above.</p>
  *
  * <h2>Null Arguments</h2>
  * <p>A {@code null} argument that Neo4j-OGM can never accept is rejected up front with an
@@ -1610,13 +1639,12 @@ public final class Neo4jExecutor {
      *
      * @param <T> the mapped entity type
      * @param targetClass the OGM-mapped entity class to load
-     * @param filter the filter criteria to apply; must not be {@code null}. A copy of it is sent, so
-     *               it is not modified, unless it cannot be copied faithfully (see "Filter Arguments" in the class documentation).
-     *               The copy's {@code BooleanOperator} is reset to {@code NONE}, so an {@code AND}/{@code OR} left from an earlier chain is ignored
+     * @param filter a single criterion. A copied filter ignores a leading {@code AND} or {@code OR}
+     *               from an earlier chain. See <a href="#filter-arguments">filter arguments</a> for copying limits.
      * @return collection of entities matching the filter criteria, may be empty
-     * @throws IllegalArgumentException if {@code targetClass} or {@code filter} is {@code null}
-     * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
-     *         load query
+     * @throws IllegalArgumentException if {@code targetClass} or {@code filter} is null, or if the filter is invalid
+     * @throws UnsupportedOperationException if OGM cannot represent the filter name or path unambiguously
+     * @throws RuntimeException if OGM cannot map the request or the database query fails
      * @see #loadAll(Class, Filter, int)
      * @see org.neo4j.ogm.cypher.Filter
      */
@@ -1624,9 +1652,7 @@ public final class Neo4jExecutor {
         N.checkArgNotNull(targetClass, cs.targetClass);
         N.checkArgNotNull(filter, cs.filter);
 
-        final Filter filterCopy = FilterCopier.copyOrSelf(filter);
-
-        return withSession(session -> session.loadAll(targetClass, filterCopy));
+        return withSession(session -> session.loadAll(targetClass, copyFilter(session, targetClass, filter)));
     }
 
     /**
@@ -1649,19 +1675,16 @@ public final class Neo4jExecutor {
      *
      * @param <T> the mapped entity type
      * @param targetClass the OGM-mapped entity class to load
-     * @param filter the filter criteria to apply; must not be {@code null}. A copy of it is sent, so
-     *               it is not modified, unless it cannot be copied faithfully (see "Filter Arguments" in the class documentation).
-     *               The copy's {@code BooleanOperator} is reset to {@code NONE}, so an {@code AND}/{@code OR} left from an earlier chain is ignored
-     * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
-     *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
-     *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
+     * @param filter a single criterion. A copied filter ignores a leading {@code AND} or {@code OR}
+     *               from an earlier chain. See <a href="#filter-arguments">filter arguments</a> for copying limits.
+     * @param depth number of hops to load. For nodes, zero loads the node alone and a negative value
+     *              loads all reachable levels. Relationship entities require a positive depth.
      * @return collection of filtered entities with relationships, may be empty
-     * @throws IllegalArgumentException if {@code targetClass} or {@code filter} is {@code null}; also thrown by Neo4j-OGM if {@code depth} is
-     *         negative for a relationship-entity class
-     * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} for a
-     *         relationship-entity class
-     * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
-     *         load query
+     * @throws IllegalArgumentException if {@code targetClass} or {@code filter} is null, if a relationship entity has a negative depth,
+     *         or if the filter is invalid
+     * @throws UnsupportedOperationException if OGM cannot represent the filter name or path unambiguously
+     * @throws org.neo4j.ogm.exception.core.InvalidDepthException if a relationship entity is loaded with depth zero
+     * @throws RuntimeException if OGM cannot map the request or the database query fails
      * @see #loadAll(Class, Filter)
      * @see org.neo4j.ogm.cypher.Filter
      */
@@ -1669,9 +1692,7 @@ public final class Neo4jExecutor {
         N.checkArgNotNull(targetClass, cs.targetClass);
         N.checkArgNotNull(filter, cs.filter);
 
-        final Filter filterCopy = FilterCopier.copyOrSelf(filter);
-
-        return withSession(session -> session.loadAll(targetClass, filterCopy, depth));
+        return withSession(session -> session.loadAll(targetClass, copyFilter(session, targetClass, filter), depth));
     }
 
     /**
@@ -1697,14 +1718,13 @@ public final class Neo4jExecutor {
      *
      * @param <T> the mapped entity type
      * @param targetClass the OGM-mapped entity class to load
-     * @param filter the filter criteria to apply; must not be {@code null}. A copy of it is sent, so
-     *               it is not modified, unless it cannot be copied faithfully (see "Filter Arguments" in the class documentation).
-     *               The copy's {@code BooleanOperator} is reset to {@code NONE}, so an {@code AND}/{@code OR} left from an earlier chain is ignored
-     * @param sortOrder the sort order specification for results; may be {@code null} for no ordering
+     * @param filter a single criterion. A copied filter ignores a leading {@code AND} or {@code OR}
+     *               from an earlier chain. See <a href="#filter-arguments">filter arguments</a> for copying limits.
+     * @param sortOrder result order, or {@code null} to omit sorting
      * @return collection of filtered, sorted entities, may be empty
-     * @throws IllegalArgumentException if {@code targetClass} or {@code filter} is {@code null}
-     * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
-     *         load query
+     * @throws IllegalArgumentException if {@code targetClass} or {@code filter} is null, or if the filter is invalid
+     * @throws UnsupportedOperationException if OGM cannot represent the filter name or path unambiguously
+     * @throws RuntimeException if OGM cannot map the request or the database query fails
      * @see #loadAll(Class, Filter, SortOrder, int)
      * @see org.neo4j.ogm.cypher.Filter
      * @see org.neo4j.ogm.cypher.query.SortOrder
@@ -1714,9 +1734,7 @@ public final class Neo4jExecutor {
         N.checkArgNotNull(targetClass, cs.targetClass);
         N.checkArgNotNull(filter, cs.filter);
 
-        final Filter filterCopy = FilterCopier.copyOrSelf(filter);
-
-        return withSession(session -> session.loadAll(targetClass, filterCopy, sortOrder));
+        return withSession(session -> session.loadAll(targetClass, copyFilter(session, targetClass, filter), sortOrder));
     }
 
     /**
@@ -1740,20 +1758,17 @@ public final class Neo4jExecutor {
      *
      * @param <T> the mapped entity type
      * @param targetClass the OGM-mapped entity class to load
-     * @param filter the filter criteria to apply; must not be {@code null}. A copy of it is sent, so
-     *               it is not modified, unless it cannot be copied faithfully (see "Filter Arguments" in the class documentation).
-     *               The copy's {@code BooleanOperator} is reset to {@code NONE}, so an {@code AND}/{@code OR} left from an earlier chain is ignored
-     * @param sortOrder the sort order specification for results; may be {@code null} for no ordering
-     * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
-     *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
-     *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
+     * @param filter a single criterion. A copied filter ignores a leading {@code AND} or {@code OR}
+     *               from an earlier chain. See <a href="#filter-arguments">filter arguments</a> for copying limits.
+     * @param sortOrder result order, or {@code null} to omit sorting
+     * @param depth number of hops to load. For nodes, zero loads the node alone and a negative value
+     *              loads all reachable levels. Relationship entities require a positive depth.
      * @return collection of filtered, sorted entities with relationships, may be empty
-     * @throws IllegalArgumentException if {@code targetClass} or {@code filter} is {@code null}; also thrown by Neo4j-OGM if {@code depth} is
-     *         negative for a relationship-entity class
-     * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} for a
-     *         relationship-entity class
-     * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
-     *         load query
+     * @throws IllegalArgumentException if {@code targetClass} or {@code filter} is null, if a relationship entity has a negative depth,
+     *         or if the filter is invalid
+     * @throws UnsupportedOperationException if OGM cannot represent the filter name or path unambiguously
+     * @throws org.neo4j.ogm.exception.core.InvalidDepthException if a relationship entity is loaded with depth zero
+     * @throws RuntimeException if OGM cannot map the request or the database query fails
      * @see #loadAll(Class, Filter, SortOrder)
      * @see org.neo4j.ogm.cypher.Filter
      * @see org.neo4j.ogm.cypher.query.SortOrder
@@ -1763,9 +1778,7 @@ public final class Neo4jExecutor {
         N.checkArgNotNull(targetClass, cs.targetClass);
         N.checkArgNotNull(filter, cs.filter);
 
-        final Filter filterCopy = FilterCopier.copyOrSelf(filter);
-
-        return withSession(session -> session.loadAll(targetClass, filterCopy, sortOrder, depth));
+        return withSession(session -> session.loadAll(targetClass, copyFilter(session, targetClass, filter), sortOrder, depth));
     }
 
     /**
@@ -1789,15 +1802,13 @@ public final class Neo4jExecutor {
      *
      * @param <T> the mapped entity type
      * @param targetClass the OGM-mapped entity class to load
-     * @param filter the filter criteria to apply; must not be {@code null}. A copy of it is sent, so
-     *               it is not modified, unless it cannot be copied faithfully (see "Filter Arguments" in the class documentation).
-     *               The copy's {@code BooleanOperator} is reset to {@code NONE}, so an {@code AND}/{@code OR} left from an earlier chain is ignored
-     * @param pagination pagination settings (page number and size, or an explicit offset); may be
-     *                   {@code null} for no pagination
+     * @param filter a single criterion. A copied filter ignores a leading {@code AND} or {@code OR}
+     *               from an earlier chain. See <a href="#filter-arguments">filter arguments</a> for copying limits.
+     * @param pagination page or offset and size, or {@code null} to omit pagination
      * @return paginated collection of filtered entities, may be empty
-     * @throws IllegalArgumentException if {@code targetClass} or {@code filter} is {@code null}
-     * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
-     *         load query
+     * @throws IllegalArgumentException if {@code targetClass} or {@code filter} is null, or if the filter is invalid
+     * @throws UnsupportedOperationException if OGM cannot represent the filter name or path unambiguously
+     * @throws RuntimeException if OGM cannot map the request or the database query fails
      * @see #loadAll(Class, Filter, Pagination, int)
      * @see org.neo4j.ogm.cypher.Filter
      * @see org.neo4j.ogm.cypher.query.Pagination
@@ -1807,9 +1818,7 @@ public final class Neo4jExecutor {
         N.checkArgNotNull(targetClass, cs.targetClass);
         N.checkArgNotNull(filter, cs.filter);
 
-        final Filter filterCopy = FilterCopier.copyOrSelf(filter);
-
-        return withSession(session -> session.loadAll(targetClass, filterCopy, pagination));
+        return withSession(session -> session.loadAll(targetClass, copyFilter(session, targetClass, filter), pagination));
     }
 
     /**
@@ -1832,21 +1841,17 @@ public final class Neo4jExecutor {
      *
      * @param <T> the mapped entity type
      * @param targetClass the OGM-mapped entity class to load
-     * @param filter the filter criteria to apply; must not be {@code null}. A copy of it is sent, so
-     *               it is not modified, unless it cannot be copied faithfully (see "Filter Arguments" in the class documentation).
-     *               The copy's {@code BooleanOperator} is reset to {@code NONE}, so an {@code AND}/{@code OR} left from an earlier chain is ignored
-     * @param pagination pagination settings (page number and size, or an explicit offset); may be
-     *                   {@code null} for no pagination
-     * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
-     *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
-     *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
+     * @param filter a single criterion. A copied filter ignores a leading {@code AND} or {@code OR}
+     *               from an earlier chain. See <a href="#filter-arguments">filter arguments</a> for copying limits.
+     * @param pagination page or offset and size, or {@code null} to omit pagination
+     * @param depth number of hops to load. For nodes, zero loads the node alone and a negative value
+     *              loads all reachable levels. Relationship entities require a positive depth.
      * @return paginated collection of filtered entities with relationships, may be empty
-     * @throws IllegalArgumentException if {@code targetClass} or {@code filter} is {@code null}; also thrown by Neo4j-OGM if {@code depth} is
-     *         negative for a relationship-entity class
-     * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} for a
-     *         relationship-entity class
-     * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
-     *         load query
+     * @throws IllegalArgumentException if {@code targetClass} or {@code filter} is null, if a relationship entity has a negative depth,
+     *         or if the filter is invalid
+     * @throws UnsupportedOperationException if OGM cannot represent the filter name or path unambiguously
+     * @throws org.neo4j.ogm.exception.core.InvalidDepthException if a relationship entity is loaded with depth zero
+     * @throws RuntimeException if OGM cannot map the request or the database query fails
      * @see #loadAll(Class, Filter, Pagination)
      * @see org.neo4j.ogm.cypher.Filter
      * @see org.neo4j.ogm.cypher.query.Pagination
@@ -1856,9 +1861,7 @@ public final class Neo4jExecutor {
         N.checkArgNotNull(targetClass, cs.targetClass);
         N.checkArgNotNull(filter, cs.filter);
 
-        final Filter filterCopy = FilterCopier.copyOrSelf(filter);
-
-        return withSession(session -> session.loadAll(targetClass, filterCopy, pagination, depth));
+        return withSession(session -> session.loadAll(targetClass, copyFilter(session, targetClass, filter), pagination, depth));
     }
 
     /**
@@ -1884,16 +1887,14 @@ public final class Neo4jExecutor {
      *
      * @param <T> the mapped entity type
      * @param targetClass the OGM-mapped entity class to load
-     * @param filter the filter criteria to apply; must not be {@code null}. A copy of it is sent, so
-     *               it is not modified, unless it cannot be copied faithfully (see "Filter Arguments" in the class documentation).
-     *               The copy's {@code BooleanOperator} is reset to {@code NONE}, so an {@code AND}/{@code OR} left from an earlier chain is ignored
-     * @param sortOrder the sort order specification for results; may be {@code null} for no ordering
-     * @param pagination pagination settings (page number and size, or an explicit offset); may be
-     *                   {@code null} for no pagination
+     * @param filter a single criterion. A copied filter ignores a leading {@code AND} or {@code OR}
+     *               from an earlier chain. See <a href="#filter-arguments">filter arguments</a> for copying limits.
+     * @param sortOrder result order, or {@code null} to omit sorting
+     * @param pagination page or offset and size, or {@code null} to omit pagination
      * @return paginated collection of filtered, sorted entities, may be empty
-     * @throws IllegalArgumentException if {@code targetClass} or {@code filter} is {@code null}
-     * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
-     *         load query
+     * @throws IllegalArgumentException if {@code targetClass} or {@code filter} is null, or if the filter is invalid
+     * @throws UnsupportedOperationException if OGM cannot represent the filter name or path unambiguously
+     * @throws RuntimeException if OGM cannot map the request or the database query fails
      * @see #loadAll(Class, Filter, SortOrder, Pagination, int)
      * @see org.neo4j.ogm.cypher.Filter
      * @see org.neo4j.ogm.cypher.query.SortOrder
@@ -1904,9 +1905,7 @@ public final class Neo4jExecutor {
         N.checkArgNotNull(targetClass, cs.targetClass);
         N.checkArgNotNull(filter, cs.filter);
 
-        final Filter filterCopy = FilterCopier.copyOrSelf(filter);
-
-        return withSession(session -> session.loadAll(targetClass, filterCopy, sortOrder, pagination));
+        return withSession(session -> session.loadAll(targetClass, copyFilter(session, targetClass, filter), sortOrder, pagination));
     }
 
     /**
@@ -1931,22 +1930,18 @@ public final class Neo4jExecutor {
      *
      * @param <T> the mapped entity type
      * @param targetClass the OGM-mapped entity class to load
-     * @param filter the filter criteria to apply; must not be {@code null}. A copy of it is sent, so
-     *               it is not modified, unless it cannot be copied faithfully (see "Filter Arguments" in the class documentation).
-     *               The copy's {@code BooleanOperator} is reset to {@code NONE}, so an {@code AND}/{@code OR} left from an earlier chain is ignored
-     * @param sortOrder the sort order specification for results; may be {@code null} for no ordering
-     * @param pagination pagination settings (page number and size, or an explicit offset); may be
-     *                   {@code null} for no pagination
-     * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
-     *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
-     *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
+     * @param filter a single criterion. A copied filter ignores a leading {@code AND} or {@code OR}
+     *               from an earlier chain. See <a href="#filter-arguments">filter arguments</a> for copying limits.
+     * @param sortOrder result order, or {@code null} to omit sorting
+     * @param pagination page or offset and size, or {@code null} to omit pagination
+     * @param depth number of hops to load. For nodes, zero loads the node alone and a negative value
+     *              loads all reachable levels. Relationship entities require a positive depth.
      * @return paginated collection of filtered, sorted entities with relationships, may be empty
-     * @throws IllegalArgumentException if {@code targetClass} or {@code filter} is {@code null}; also thrown by Neo4j-OGM if {@code depth} is
-     *         negative for a relationship-entity class
-     * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} for a
-     *         relationship-entity class
-     * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
-     *         load query
+     * @throws IllegalArgumentException if {@code targetClass} or {@code filter} is null, if a relationship entity has a negative depth,
+     *         or if the filter is invalid
+     * @throws UnsupportedOperationException if OGM cannot represent the filter name or path unambiguously
+     * @throws org.neo4j.ogm.exception.core.InvalidDepthException if a relationship entity is loaded with depth zero
+     * @throws RuntimeException if OGM cannot map the request or the database query fails
      * @see #loadAll(Class, Filter, SortOrder, Pagination)
      * @see org.neo4j.ogm.cypher.Filter
      * @see org.neo4j.ogm.cypher.query.SortOrder
@@ -1957,9 +1952,7 @@ public final class Neo4jExecutor {
         N.checkArgNotNull(targetClass, cs.targetClass);
         N.checkArgNotNull(filter, cs.filter);
 
-        final Filter filterCopy = FilterCopier.copyOrSelf(filter);
-
-        return withSession(session -> session.loadAll(targetClass, filterCopy, sortOrder, pagination, depth));
+        return withSession(session -> session.loadAll(targetClass, copyFilter(session, targetClass, filter), sortOrder, pagination, depth));
     }
 
     /**
@@ -1987,23 +1980,13 @@ public final class Neo4jExecutor {
      *
      * @param <T> the mapped entity type
      * @param targetClass the OGM-mapped entity class to load
-     * @param filters the multiple filter criteria to apply; may be {@code null}
-     *                or empty, in which case every entity of {@code targetClass} is loaded. Copies of its filters are
-     *                sent, so they are not modified, unless one of them cannot be copied faithfully (see "Filter Arguments" in the class
-     *                documentation). The leading copy's {@code BooleanOperator} is reset to {@code NONE}; the others keep theirs,
-     *                except that for a relationship-entity class an {@code AND} on the first start-node and the first end-node
-     *                filter is reset to {@code NONE} as well (see "Filter Arguments", which also describes Neo4j-OGM's
-     *                reversed direction when the first nested filter is on the end node)
+     * @param filters criteria to combine. A null or empty set applies no filter.
+     *                See <a href="#filter-arguments">filter arguments</a> for copying, ordering and supported combinations.
      * @return collection of entities matching the combined filter expression, possibly empty
-     * @throws IllegalArgumentException if {@code targetClass} is {@code null}
-     * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
-     *         load query. Neo4j-OGM also throws, before querying, a {@code MissingOperatorException} for a filter after the first
-     *         without a {@link org.neo4j.ogm.cypher.BooleanOperator} (for a relationship-entity class only for one that is not the first
-     *         of its group: Neo4j-OGM keeps relationship-property filters, start-node filters, end-node filters, nested paths from the
-     *         start node and nested paths from the end node in separate groups, which it joins with {@code AND}), and an
-     *         {@code UnsupportedOperationException} for an {@code OR} on a filter that is not nested or on the first filter nested to an
-     *         entity when nested filters (a nested property name or a nested path) are combined with filters that are not nested or are
-     *         nested to another entity (see "Filter Arguments" in the class documentation)
+     * @throws IllegalArgumentException if {@code targetClass} is null, or if a filter is invalid
+     * @throws MissingOperatorException if a later filter in a group has no operator
+     * @throws UnsupportedOperationException if OGM cannot represent a name, path or combination of filters unambiguously
+     * @throws RuntimeException if OGM cannot map the request or the database query fails
      * @see #loadAll(Class, Filters, int)
      * @see #loadAll(Class, Filter)
      * @see org.neo4j.ogm.cypher.Filters
@@ -2011,9 +1994,7 @@ public final class Neo4jExecutor {
     public <T> Collection<T> loadAll(final Class<T> targetClass, final Filters filters) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        final Filters filtersCopy = FilterCopier.copiesOf(filters, relationshipEntityInfoOrNull(targetClass));
-
-        return withSession(session -> session.loadAll(targetClass, filtersCopy));
+        return withSession(session -> session.loadAll(targetClass, copyFilters(session, targetClass, filters)));
     }
 
     /**
@@ -2038,38 +2019,24 @@ public final class Neo4jExecutor {
      *
      * @param <T> the mapped entity type
      * @param targetClass the OGM-mapped entity class to load
-     * @param filters the multiple filter criteria to apply; may be {@code null}
-     *                or empty, in which case every entity of {@code targetClass} is loaded. Copies of its filters are
-     *                sent, so they are not modified, unless one of them cannot be copied faithfully (see "Filter Arguments" in the class
-     *                documentation). The leading copy's {@code BooleanOperator} is reset to {@code NONE}; the others keep theirs,
-     *                except that for a relationship-entity class an {@code AND} on the first start-node and the first end-node
-     *                filter is reset to {@code NONE} as well (see "Filter Arguments", which also describes Neo4j-OGM's
-     *                reversed direction when the first nested filter is on the end node)
-     * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
-     *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
-     *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
+     * @param filters criteria to combine. A null or empty set applies no filter.
+     *                See <a href="#filter-arguments">filter arguments</a> for copying, ordering and supported combinations.
+     * @param depth number of hops to load. For nodes, zero loads the node alone and a negative value
+     *              loads all reachable levels. Relationship entities require a positive depth.
      * @return collection of filtered entities with relationships, may be empty
-     * @throws IllegalArgumentException if {@code targetClass} is {@code null}; also thrown by Neo4j-OGM if {@code depth} is negative for a
-     *         relationship-entity class
-     * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} for a
-     *         relationship-entity class
-     * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
-     *         load query. Neo4j-OGM also throws, before querying, a {@code MissingOperatorException} for a filter after the first
-     *         without a {@link org.neo4j.ogm.cypher.BooleanOperator} (for a relationship-entity class only for one that is not the first
-     *         of its group: Neo4j-OGM keeps relationship-property filters, start-node filters, end-node filters, nested paths from the
-     *         start node and nested paths from the end node in separate groups, which it joins with {@code AND}), and an
-     *         {@code UnsupportedOperationException} for an {@code OR} on a filter that is not nested or on the first filter nested to an
-     *         entity when nested filters (a nested property name or a nested path) are combined with filters that are not nested or are
-     *         nested to another entity (see "Filter Arguments" in the class documentation)
+     * @throws IllegalArgumentException if {@code targetClass} is null, if a relationship entity has a negative depth,
+     *         or if a filter is invalid
+     * @throws org.neo4j.ogm.exception.core.InvalidDepthException if a relationship entity is loaded with depth zero
+     * @throws MissingOperatorException if a later filter in a group has no operator
+     * @throws UnsupportedOperationException if OGM cannot represent a name, path or combination of filters unambiguously
+     * @throws RuntimeException if OGM cannot map the request or the database query fails
      * @see #loadAll(Class, Filters)
      * @see org.neo4j.ogm.cypher.Filters
      */
     public <T> Collection<T> loadAll(final Class<T> targetClass, final Filters filters, final int depth) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        final Filters filtersCopy = FilterCopier.copiesOf(filters, relationshipEntityInfoOrNull(targetClass));
-
-        return withSession(session -> session.loadAll(targetClass, filtersCopy, depth));
+        return withSession(session -> session.loadAll(targetClass, copyFilters(session, targetClass, filters), depth));
     }
 
     /**
@@ -2097,24 +2064,14 @@ public final class Neo4jExecutor {
      *
      * @param <T> the mapped entity type
      * @param targetClass the OGM-mapped entity class to load
-     * @param filters the multiple filter criteria to apply; may be {@code null}
-     *                or empty, in which case every entity of {@code targetClass} is loaded. Copies of its filters are
-     *                sent, so they are not modified, unless one of them cannot be copied faithfully (see "Filter Arguments" in the class
-     *                documentation). The leading copy's {@code BooleanOperator} is reset to {@code NONE}; the others keep theirs,
-     *                except that for a relationship-entity class an {@code AND} on the first start-node and the first end-node
-     *                filter is reset to {@code NONE} as well (see "Filter Arguments", which also describes Neo4j-OGM's
-     *                reversed direction when the first nested filter is on the end node)
-     * @param sortOrder the sort order specification for results; may be {@code null} for no ordering
+     * @param filters criteria to combine. A null or empty set applies no filter.
+     *                See <a href="#filter-arguments">filter arguments</a> for copying, ordering and supported combinations.
+     * @param sortOrder result order, or {@code null} to omit sorting
      * @return collection of filtered, sorted entities, may be empty
-     * @throws IllegalArgumentException if {@code targetClass} is {@code null}
-     * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
-     *         load query. Neo4j-OGM also throws, before querying, a {@code MissingOperatorException} for a filter after the first
-     *         without a {@link org.neo4j.ogm.cypher.BooleanOperator} (for a relationship-entity class only for one that is not the first
-     *         of its group: Neo4j-OGM keeps relationship-property filters, start-node filters, end-node filters, nested paths from the
-     *         start node and nested paths from the end node in separate groups, which it joins with {@code AND}), and an
-     *         {@code UnsupportedOperationException} for an {@code OR} on a filter that is not nested or on the first filter nested to an
-     *         entity when nested filters (a nested property name or a nested path) are combined with filters that are not nested or are
-     *         nested to another entity (see "Filter Arguments" in the class documentation)
+     * @throws IllegalArgumentException if {@code targetClass} is null, or if a filter is invalid
+     * @throws MissingOperatorException if a later filter in a group has no operator
+     * @throws UnsupportedOperationException if OGM cannot represent a name, path or combination of filters unambiguously
+     * @throws RuntimeException if OGM cannot map the request or the database query fails
      * @see #loadAll(Class, Filters, SortOrder, int)
      * @see org.neo4j.ogm.cypher.Filters
      * @see org.neo4j.ogm.cypher.query.SortOrder
@@ -2123,9 +2080,7 @@ public final class Neo4jExecutor {
             throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        final Filters filtersCopy = FilterCopier.copiesOf(filters, relationshipEntityInfoOrNull(targetClass));
-
-        return withSession(session -> session.loadAll(targetClass, filtersCopy, sortOrder));
+        return withSession(session -> session.loadAll(targetClass, copyFilters(session, targetClass, filters), sortOrder));
     }
 
     /**
@@ -2151,30 +2106,18 @@ public final class Neo4jExecutor {
      *
      * @param <T> the mapped entity type
      * @param targetClass the OGM-mapped entity class to load
-     * @param filters the multiple filter criteria to apply; may be {@code null}
-     *                or empty, in which case every entity of {@code targetClass} is loaded. Copies of its filters are
-     *                sent, so they are not modified, unless one of them cannot be copied faithfully (see "Filter Arguments" in the class
-     *                documentation). The leading copy's {@code BooleanOperator} is reset to {@code NONE}; the others keep theirs,
-     *                except that for a relationship-entity class an {@code AND} on the first start-node and the first end-node
-     *                filter is reset to {@code NONE} as well (see "Filter Arguments", which also describes Neo4j-OGM's
-     *                reversed direction when the first nested filter is on the end node)
-     * @param sortOrder the sort order specification for results; may be {@code null} for no ordering
-     * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
-     *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
-     *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
+     * @param filters criteria to combine. A null or empty set applies no filter.
+     *                See <a href="#filter-arguments">filter arguments</a> for copying, ordering and supported combinations.
+     * @param sortOrder result order, or {@code null} to omit sorting
+     * @param depth number of hops to load. For nodes, zero loads the node alone and a negative value
+     *              loads all reachable levels. Relationship entities require a positive depth.
      * @return collection of filtered, sorted entities with relationships, may be empty
-     * @throws IllegalArgumentException if {@code targetClass} is {@code null}; also thrown by Neo4j-OGM if {@code depth} is negative for a
-     *         relationship-entity class
-     * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} for a
-     *         relationship-entity class
-     * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
-     *         load query. Neo4j-OGM also throws, before querying, a {@code MissingOperatorException} for a filter after the first
-     *         without a {@link org.neo4j.ogm.cypher.BooleanOperator} (for a relationship-entity class only for one that is not the first
-     *         of its group: Neo4j-OGM keeps relationship-property filters, start-node filters, end-node filters, nested paths from the
-     *         start node and nested paths from the end node in separate groups, which it joins with {@code AND}), and an
-     *         {@code UnsupportedOperationException} for an {@code OR} on a filter that is not nested or on the first filter nested to an
-     *         entity when nested filters (a nested property name or a nested path) are combined with filters that are not nested or are
-     *         nested to another entity (see "Filter Arguments" in the class documentation)
+     * @throws IllegalArgumentException if {@code targetClass} is null, if a relationship entity has a negative depth,
+     *         or if a filter is invalid
+     * @throws org.neo4j.ogm.exception.core.InvalidDepthException if a relationship entity is loaded with depth zero
+     * @throws MissingOperatorException if a later filter in a group has no operator
+     * @throws UnsupportedOperationException if OGM cannot represent a name, path or combination of filters unambiguously
+     * @throws RuntimeException if OGM cannot map the request or the database query fails
      * @see #loadAll(Class, Filters, SortOrder)
      * @see org.neo4j.ogm.cypher.Filters
      * @see org.neo4j.ogm.cypher.query.SortOrder
@@ -2183,9 +2126,7 @@ public final class Neo4jExecutor {
             throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        final Filters filtersCopy = FilterCopier.copiesOf(filters, relationshipEntityInfoOrNull(targetClass));
-
-        return withSession(session -> session.loadAll(targetClass, filtersCopy, sortOrder, depth));
+        return withSession(session -> session.loadAll(targetClass, copyFilters(session, targetClass, filters), sortOrder, depth));
     }
 
     /**
@@ -2210,25 +2151,14 @@ public final class Neo4jExecutor {
      *
      * @param <T> the mapped entity type
      * @param targetClass the OGM-mapped entity class to load
-     * @param filters the multiple filter criteria to apply; may be {@code null}
-     *                or empty, in which case every entity of {@code targetClass} is loaded. Copies of its filters are
-     *                sent, so they are not modified, unless one of them cannot be copied faithfully (see "Filter Arguments" in the class
-     *                documentation). The leading copy's {@code BooleanOperator} is reset to {@code NONE}; the others keep theirs,
-     *                except that for a relationship-entity class an {@code AND} on the first start-node and the first end-node
-     *                filter is reset to {@code NONE} as well (see "Filter Arguments", which also describes Neo4j-OGM's
-     *                reversed direction when the first nested filter is on the end node)
-     * @param pagination pagination settings (page number and size, or an explicit offset); may be
-     *                   {@code null} for no pagination
+     * @param filters criteria to combine. A null or empty set applies no filter.
+     *                See <a href="#filter-arguments">filter arguments</a> for copying, ordering and supported combinations.
+     * @param pagination page or offset and size, or {@code null} to omit pagination
      * @return paginated collection of filtered entities, may be empty
-     * @throws IllegalArgumentException if {@code targetClass} is {@code null}
-     * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
-     *         load query. Neo4j-OGM also throws, before querying, a {@code MissingOperatorException} for a filter after the first
-     *         without a {@link org.neo4j.ogm.cypher.BooleanOperator} (for a relationship-entity class only for one that is not the first
-     *         of its group: Neo4j-OGM keeps relationship-property filters, start-node filters, end-node filters, nested paths from the
-     *         start node and nested paths from the end node in separate groups, which it joins with {@code AND}), and an
-     *         {@code UnsupportedOperationException} for an {@code OR} on a filter that is not nested or on the first filter nested to an
-     *         entity when nested filters (a nested property name or a nested path) are combined with filters that are not nested or are
-     *         nested to another entity (see "Filter Arguments" in the class documentation)
+     * @throws IllegalArgumentException if {@code targetClass} is null, or if a filter is invalid
+     * @throws MissingOperatorException if a later filter in a group has no operator
+     * @throws UnsupportedOperationException if OGM cannot represent a name, path or combination of filters unambiguously
+     * @throws RuntimeException if OGM cannot map the request or the database query fails
      * @see #loadAll(Class, Filters, Pagination, int)
      * @see org.neo4j.ogm.cypher.Filters
      * @see org.neo4j.ogm.cypher.query.Pagination
@@ -2237,9 +2167,7 @@ public final class Neo4jExecutor {
             throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        final Filters filtersCopy = FilterCopier.copiesOf(filters, relationshipEntityInfoOrNull(targetClass));
-
-        return withSession(session -> session.loadAll(targetClass, filtersCopy, pagination));
+        return withSession(session -> session.loadAll(targetClass, copyFilters(session, targetClass, filters), pagination));
     }
 
     /**
@@ -2263,31 +2191,18 @@ public final class Neo4jExecutor {
      *
      * @param <T> the mapped entity type
      * @param targetClass the OGM-mapped entity class to load
-     * @param filters the multiple filter criteria to apply; may be {@code null}
-     *                or empty, in which case every entity of {@code targetClass} is loaded. Copies of its filters are
-     *                sent, so they are not modified, unless one of them cannot be copied faithfully (see "Filter Arguments" in the class
-     *                documentation). The leading copy's {@code BooleanOperator} is reset to {@code NONE}; the others keep theirs,
-     *                except that for a relationship-entity class an {@code AND} on the first start-node and the first end-node
-     *                filter is reset to {@code NONE} as well (see "Filter Arguments", which also describes Neo4j-OGM's
-     *                reversed direction when the first nested filter is on the end node)
-     * @param pagination pagination settings (page number and size, or an explicit offset); may be
-     *                   {@code null} for no pagination
-     * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
-     *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
-     *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
+     * @param filters criteria to combine. A null or empty set applies no filter.
+     *                See <a href="#filter-arguments">filter arguments</a> for copying, ordering and supported combinations.
+     * @param pagination page or offset and size, or {@code null} to omit pagination
+     * @param depth number of hops to load. For nodes, zero loads the node alone and a negative value
+     *              loads all reachable levels. Relationship entities require a positive depth.
      * @return paginated collection of filtered entities with relationships, may be empty
-     * @throws IllegalArgumentException if {@code targetClass} is {@code null}; also thrown by Neo4j-OGM if {@code depth} is negative for a
-     *         relationship-entity class
-     * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} for a
-     *         relationship-entity class
-     * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
-     *         load query. Neo4j-OGM also throws, before querying, a {@code MissingOperatorException} for a filter after the first
-     *         without a {@link org.neo4j.ogm.cypher.BooleanOperator} (for a relationship-entity class only for one that is not the first
-     *         of its group: Neo4j-OGM keeps relationship-property filters, start-node filters, end-node filters, nested paths from the
-     *         start node and nested paths from the end node in separate groups, which it joins with {@code AND}), and an
-     *         {@code UnsupportedOperationException} for an {@code OR} on a filter that is not nested or on the first filter nested to an
-     *         entity when nested filters (a nested property name or a nested path) are combined with filters that are not nested or are
-     *         nested to another entity (see "Filter Arguments" in the class documentation)
+     * @throws IllegalArgumentException if {@code targetClass} is null, if a relationship entity has a negative depth,
+     *         or if a filter is invalid
+     * @throws org.neo4j.ogm.exception.core.InvalidDepthException if a relationship entity is loaded with depth zero
+     * @throws MissingOperatorException if a later filter in a group has no operator
+     * @throws UnsupportedOperationException if OGM cannot represent a name, path or combination of filters unambiguously
+     * @throws RuntimeException if OGM cannot map the request or the database query fails
      * @see #loadAll(Class, Filters, Pagination)
      * @see org.neo4j.ogm.cypher.Filters
      * @see org.neo4j.ogm.cypher.query.Pagination
@@ -2296,9 +2211,7 @@ public final class Neo4jExecutor {
             throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        final Filters filtersCopy = FilterCopier.copiesOf(filters, relationshipEntityInfoOrNull(targetClass));
-
-        return withSession(session -> session.loadAll(targetClass, filtersCopy, pagination, depth));
+        return withSession(session -> session.loadAll(targetClass, copyFilters(session, targetClass, filters), pagination, depth));
     }
 
     /**
@@ -2325,26 +2238,15 @@ public final class Neo4jExecutor {
      *
      * @param <T> the mapped entity type
      * @param targetClass the OGM-mapped entity class to load
-     * @param filters the multiple filter criteria to apply; may be {@code null}
-     *                or empty, in which case every entity of {@code targetClass} is loaded. Copies of its filters are
-     *                sent, so they are not modified, unless one of them cannot be copied faithfully (see "Filter Arguments" in the class
-     *                documentation). The leading copy's {@code BooleanOperator} is reset to {@code NONE}; the others keep theirs,
-     *                except that for a relationship-entity class an {@code AND} on the first start-node and the first end-node
-     *                filter is reset to {@code NONE} as well (see "Filter Arguments", which also describes Neo4j-OGM's
-     *                reversed direction when the first nested filter is on the end node)
-     * @param sortOrder the sort order specification for results; may be {@code null} for no ordering
-     * @param pagination pagination settings (page number and size, or an explicit offset); may be
-     *                   {@code null} for no pagination
+     * @param filters criteria to combine. A null or empty set applies no filter.
+     *                See <a href="#filter-arguments">filter arguments</a> for copying, ordering and supported combinations.
+     * @param sortOrder result order, or {@code null} to omit sorting
+     * @param pagination page or offset and size, or {@code null} to omit pagination
      * @return paginated collection of filtered, sorted entities, may be empty
-     * @throws IllegalArgumentException if {@code targetClass} is {@code null}
-     * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
-     *         load query. Neo4j-OGM also throws, before querying, a {@code MissingOperatorException} for a filter after the first
-     *         without a {@link org.neo4j.ogm.cypher.BooleanOperator} (for a relationship-entity class only for one that is not the first
-     *         of its group: Neo4j-OGM keeps relationship-property filters, start-node filters, end-node filters, nested paths from the
-     *         start node and nested paths from the end node in separate groups, which it joins with {@code AND}), and an
-     *         {@code UnsupportedOperationException} for an {@code OR} on a filter that is not nested or on the first filter nested to an
-     *         entity when nested filters (a nested property name or a nested path) are combined with filters that are not nested or are
-     *         nested to another entity (see "Filter Arguments" in the class documentation)
+     * @throws IllegalArgumentException if {@code targetClass} is null, or if a filter is invalid
+     * @throws MissingOperatorException if a later filter in a group has no operator
+     * @throws UnsupportedOperationException if OGM cannot represent a name, path or combination of filters unambiguously
+     * @throws RuntimeException if OGM cannot map the request or the database query fails
      * @see #loadAll(Class, Filters, SortOrder, Pagination, int)
      * @see org.neo4j.ogm.cypher.Filters
      * @see org.neo4j.ogm.cypher.query.SortOrder
@@ -2354,9 +2256,7 @@ public final class Neo4jExecutor {
             throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        final Filters filtersCopy = FilterCopier.copiesOf(filters, relationshipEntityInfoOrNull(targetClass));
-
-        return withSession(session -> session.loadAll(targetClass, filtersCopy, sortOrder, pagination));
+        return withSession(session -> session.loadAll(targetClass, copyFilters(session, targetClass, filters), sortOrder, pagination));
     }
 
     /**
@@ -2383,32 +2283,19 @@ public final class Neo4jExecutor {
      *
      * @param <T> the mapped entity type
      * @param targetClass the OGM-mapped entity class to load
-     * @param filters the multiple filter criteria to apply; may be {@code null}
-     *                or empty, in which case every entity of {@code targetClass} is loaded. Copies of its filters are
-     *                sent, so they are not modified, unless one of them cannot be copied faithfully (see "Filter Arguments" in the class
-     *                documentation). The leading copy's {@code BooleanOperator} is reset to {@code NONE}; the others keep theirs,
-     *                except that for a relationship-entity class an {@code AND} on the first start-node and the first end-node
-     *                filter is reset to {@code NONE} as well (see "Filter Arguments", which also describes Neo4j-OGM's
-     *                reversed direction when the first nested filter is on the end node)
-     * @param sortOrder the sort order specification for results; may be {@code null} for no ordering
-     * @param pagination pagination settings (page number and size, or an explicit offset); may be
-     *                   {@code null} for no pagination
-     * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
-     *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
-     *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
+     * @param filters criteria to combine. A null or empty set applies no filter.
+     *                See <a href="#filter-arguments">filter arguments</a> for copying, ordering and supported combinations.
+     * @param sortOrder result order, or {@code null} to omit sorting
+     * @param pagination page or offset and size, or {@code null} to omit pagination
+     * @param depth number of hops to load. For nodes, zero loads the node alone and a negative value
+     *              loads all reachable levels. Relationship entities require a positive depth.
      * @return paginated collection of filtered, sorted entities with relationships, may be empty
-     * @throws IllegalArgumentException if {@code targetClass} is {@code null}; also thrown by Neo4j-OGM if {@code depth} is negative for a
-     *         relationship-entity class
-     * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} for a
-     *         relationship-entity class
-     * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
-     *         load query. Neo4j-OGM also throws, before querying, a {@code MissingOperatorException} for a filter after the first
-     *         without a {@link org.neo4j.ogm.cypher.BooleanOperator} (for a relationship-entity class only for one that is not the first
-     *         of its group: Neo4j-OGM keeps relationship-property filters, start-node filters, end-node filters, nested paths from the
-     *         start node and nested paths from the end node in separate groups, which it joins with {@code AND}), and an
-     *         {@code UnsupportedOperationException} for an {@code OR} on a filter that is not nested or on the first filter nested to an
-     *         entity when nested filters (a nested property name or a nested path) are combined with filters that are not nested or are
-     *         nested to another entity (see "Filter Arguments" in the class documentation)
+     * @throws IllegalArgumentException if {@code targetClass} is null, if a relationship entity has a negative depth,
+     *         or if a filter is invalid
+     * @throws org.neo4j.ogm.exception.core.InvalidDepthException if a relationship entity is loaded with depth zero
+     * @throws MissingOperatorException if a later filter in a group has no operator
+     * @throws UnsupportedOperationException if OGM cannot represent a name, path or combination of filters unambiguously
+     * @throws RuntimeException if OGM cannot map the request or the database query fails
      * @see #loadAll(Class, Filters, SortOrder, Pagination)
      * @see org.neo4j.ogm.cypher.Filters
      * @see org.neo4j.ogm.cypher.query.SortOrder
@@ -2418,9 +2305,7 @@ public final class Neo4jExecutor {
             throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        final Filters filtersCopy = FilterCopier.copiesOf(filters, relationshipEntityInfoOrNull(targetClass));
-
-        return withSession(session -> session.loadAll(targetClass, filtersCopy, sortOrder, pagination, depth));
+        return withSession(session -> session.loadAll(targetClass, copyFilters(session, targetClass, filters), sortOrder, pagination, depth));
     }
 
     /**
@@ -2850,31 +2735,14 @@ public final class Neo4jExecutor {
     }
 
     /**
-     * Counts the number of mapped entities of the specified type that match the given filter
-     * expression.
-     * <p>
-     * This method counts node or relationship entities without loading them into memory.
-     * Useful for pagination calculations and data analytics.
-     * <p>
-     * Neo4j-OGM names each filter's Cypher parameter after the filter's property and its index
-     * ({@code <property>_<index>}), and only {@link Filters#add(Filter)} assigns that index: a filter never added to a
-     * {@code Filters} object has the index {@code 0}. Neo4j-OGM also resolves the filters it is given in place (owner
-     * type, property name, converter and relationship details; for a relationship-entity count it also shortens a
-     * filter's nested path). The filters of a non-empty iterable &mdash; a {@code Filters} object (as in the second
-     * example below) or any other iterable, such as a plain {@code List} &mdash; are therefore sent as copies in a new
-     * {@code Filters} object, each copy indexed by its position: two filters on the same property get distinct
-     * parameters ({@code age > $age_0 AND age < $age_1}), and the caller's {@code Filter} and {@code Filters} objects are
-     * not modified (neither re-indexed nor resolved). Empty iterables remain empty. Original filter objects are passed on
-     * when an iterable contains a {@code null} element (Neo4j-OGM then throws a {@code NullPointerException}), an instance of a
-     * {@code Filter} subclass, or a filter whose nested path holds an instance of a {@code Filter.NestedPathSegment}
-     * subclass: Neo4j-OGM then resolves its filters in place, and two filters of a plain list on the same property share
-     * one parameter, the last value wins and the count is silently wrong. All filter objects are passed on without copying (with a
-     * warning logged once) if the Neo4j-OGM {@code Filter} and {@code Filter.NestedPathSegment} classes on the classpath
-     * do not declare exactly the fields of Neo4j-OGM 5.0.7 through 5.0.11, or if the filter's private comparison function, which the
-     * copy reads reflectively, cannot be accessed (see "Filter Arguments" in the class documentation).
-     * An iterable other than a {@link Collection} or {@link Filters} is consumed once into a list before copying:
-     * if a filter cannot be copied, that list preserves every original filter, including those already inspected.
+     * Counts matching nodes or relationships without loading the entities.
      *
+     * <p>Each copied filter gets its own Cypher parameter index. For example, a list of
+     * lower and upper age bounds uses {@code age_0} and {@code age_1}. An iterable other
+     * than a {@link Collection} or {@link Filters} is materialized once so a single-use
+     * iterator also works when a filter cannot be copied. See
+     * <a href="#filter-arguments">filter arguments</a> for nested properties, Boolean
+     * operators and cases in which OGM receives the original filters.</p>
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Count with single filter
@@ -2902,29 +2770,13 @@ public final class Neo4jExecutor {
      * }</pre>
      *
      * @param targetClass the OGM-mapped class whose entities are counted
-     * @param filters OGM {@link Filter}s whose {@link org.neo4j.ogm.cypher.BooleanOperator}s define
-     *                how each filter is joined to the preceding one; pass an empty iterable to
-     *                count all entities of {@code targetClass}. The filters of a {@link Filters} object or of
-     *                any other iterable are copied as described above, the leading copy's
-     *                {@code BooleanOperator} being reset to {@code NONE} (for a relationship-entity class, also an
-     *                {@code AND} on the first start-node and the first end-node filter; see "Filter Arguments" in the
-     *                class documentation, which also describes Neo4j-OGM's reversed direction when the first nested
-     *                filter is on the end node). Unlike the
-     *                {@link Filters} overloads of {@code loadAll}, a {@code null} iterable is <i>not</i>
-     *                accepted here
-     * @return the number of entities of {@code targetClass} that satisfy the supplied filter
-     *         expression
-     * @throws IllegalArgumentException if {@code targetClass} or {@code filters} is {@code null}
-     * @throws RuntimeException if {@code targetClass} is not a mapped entity class (Neo4j-OGM rejects it with a plain
-     *         {@code RuntimeException}, whereas {@link #count(Class)} returns {@code 0} for it), if OGM cannot map the filters, the
-     *         database cannot be reached, or Neo4j rejects the count query. Neo4j-OGM also throws, before querying, a
-     *         {@code MissingOperatorException} for a filter after the first without a {@link org.neo4j.ogm.cypher.BooleanOperator}
-     *         (for a relationship-entity class only for one that is not the first of its group: Neo4j-OGM keeps relationship-property
-     *         filters, start-node filters, end-node filters, nested paths from the start node and nested paths from the end node in
-     *         separate groups, which it joins with {@code AND}), and an {@code UnsupportedOperationException} for an {@code OR} on a
-     *         filter that is not nested or on the first filter nested to an entity when nested filters (a nested property name or a
-     *         nested path) are combined with filters that are not nested or are nested to another entity (see "Filter Arguments" in
-     *         the class documentation)
+     * @param filters criteria to combine. Pass an empty iterable to count all entities of this type.
+     * @return the number of mapped entities that match the filters
+     * @throws IllegalArgumentException if {@code targetClass} or {@code filters} is null, or a filter is invalid
+     * @throws MissingOperatorException if a later filter in a group has no operator
+     * @throws UnsupportedOperationException if OGM cannot represent a name, path or combination of filters unambiguously
+     * @throws RuntimeException if the type is unmapped, the filters cannot be resolved, or the query fails.
+     *         For an unmapped type, the unfiltered {@link #count(Class)} returns zero.
      * @see #count(Class)
      * @see org.neo4j.ogm.cypher.Filter
      */
@@ -2932,26 +2784,26 @@ public final class Neo4jExecutor {
         N.checkArgNotNull(targetClass, cs.targetClass);
         N.checkArgNotNull(filters, cs.filters);
 
-        // WHY: OGM resolves the filters it is given in place, and only Filters.add indexes them (the filters of a plain list
-        // share one parameter name); copies indexed by position avoid both without touching the caller's objects (FilterCopier)
-        final Iterable<Filter> indexedFilters = FilterCopier.indexedCopiesOf(filters, relationshipEntityInfoOrNull(targetClass));
-
-        return withSession(session -> session.count(targetClass, indexedFilters));
+        return withSession(session -> session.count(targetClass, Neo4jFilters.indexedCopiesOf(filters, targetClass, filterMetadata(session))));
     }
 
-    /**
-     * Returns the metadata of {@code targetClass} if the session factory maps it as a relationship entity, otherwise
-     * {@code null} (also when the metadata is unavailable or cannot classify it; Neo4j-OGM then reports any problem itself).
-     */
-    private ClassInfo relationshipEntityInfoOrNull(final Class<?> targetClass) {
-        try {
-            final MetaData metaData = sessionFactory.metaData();
-            final ClassInfo classInfo = metaData == null ? null : metaData.classInfo(targetClass.getName());
+    private MetaData filterMetadata(final Session session) {
+        // Resolve fields against the same mapping that will render the Cypher. A pooled session can
+        // still have usable metadata when a custom factory exposes a different view or no view at all.
+        if (session instanceof final Neo4jSession neo4j) {
+            return neo4j.metaData();
+        }
 
-            return classInfo != null && metaData.isRelationshipEntity(targetClass.getName()) ? classInfo : null;
+        try {
+            return sessionFactory.metaData();
         } catch (final RuntimeException e) {
+            // A custom Session need not expose OGM metadata. It can still process the copied filters.
             return null;
         }
+    }
+
+    private Filters copyFilters(final Session session, final Class<?> targetClass, final Filters filters) {
+        return filters == null || filters.isEmpty() ? filters : Neo4jFilters.copiesOf(filters, targetClass, filterMetadata(session));
     }
 
     /**
@@ -3030,6 +2882,10 @@ public final class Neo4jExecutor {
      */
     public Long getGraphId(final Object possibleEntity) throws RuntimeException {
         return withSession(session -> session.resolveGraphIdFor(possibleEntity));
+    }
+
+    private Filter copyFilter(final Session session, final Class<?> targetClass, final Filter filter) {
+        return Neo4jFilters.copyOf(filter, targetClass, filterMetadata(session));
     }
 
     private Session getSession() {
@@ -3392,312 +3248,6 @@ public final class Neo4jExecutor {
             logger.warn("Neo4j-OGM's MappingContext.primaryIdToNativeId is not an instance Map; sessions are not pooled");
 
             return null;
-        }
-    }
-
-    /**
-     * Copies the filter arguments of {@link #count(Class, Iterable)} and of the {@code Filter}/{@code Filters} overloads of
-     * {@code loadAll} before they are handed to Neo4j-OGM.
-     */
-    private static final class FilterCopier {
-        // WHY: Neo4j-OGM mutates the filters it is given: it resolves them in place against the loaded/counted class (owner
-        // type, @Property name, converter, relationship details; for a relationship entity it also rewrites the first boolean
-        // operator and the nested path), and a single Filter passed to loadAll is re-indexed to 0 by Filters.add. A caller's
-        // filter then keeps the first class's resolution, and a Filters object it belongs to sends two filters under one
-        // <property>_<index> parameter (the last value wins: silently wrong results). Only Filters.add assigns the index, so
-        // the filters of a plain list all keep index 0 and collide the same way, and new Filters(filters) would re-index -
-        // and so mutate - the caller's filters. Faithful copies are handed to OGM instead. Filter (5.0.7-5.0.11) offers no copy API
-        // and no getter for its comparison function, so the function is read reflectively, and only when Filter and
-        // NestedPathSegment declare exactly the fields of 5.0.7-5.0.11 (unchanged across them): a copy made under another layout could silently drop state
-        // that a different OGM version renders. Sharing the function is faithful for every FilterFunction, OGM's or a custom
-        // one: the 5.0.x interface hands it the rendering filter's parameter namer and value transformer on each call.
-        private static final Set<String> FILTER_FIELDS = Set.of("index", "propertyName", "booleanOperator", "negated", "ownerEntityType",
-                "nestedEntityTypeLabel", "nestedPropertyName", "nestedPropertyType", "relationshipType", "relationshipDirection", "propertyConverter",
-                "nestedRelationshipEntity", "function", "nestedPath");
-
-        private static final Set<String> SEGMENT_FIELDS = Set.of("propertyName", "propertyType", "relationshipType", "relationshipDirection",
-                "nestedEntityTypeLabel", "nestedRelationshipEntity");
-
-        /** {@code Filter.function}, or {@code null} when filters cannot be copied faithfully (filters are then passed on as they are). */
-        private static final Field FUNCTION_FIELD = functionField();
-
-        private FilterCopier() {
-        }
-
-        /**
-         * Returns a new {@code Filters} object of copies of the filters of {@code filters} (a {@link Filters} object or any
-         * other iterable), indexed by position, or the original filter objects when the input is empty or a filter cannot
-         * be copied faithfully. General iterables are first snapshotted; collections and {@code Filters} retain their identity
-         * on this fallback path.
-         *
-         * @param relationshipEntity the metadata of the counted/loaded class if it is a relationship entity, otherwise
-         *        {@code null} (see {@link #resetFirstNodeFilterOperators(Filters, ClassInfo)})
-         */
-        static Iterable<Filter> indexedCopiesOf(final Iterable<Filter> filters, final ClassInfo relationshipEntity) {
-            final Iterable<Filter> replayable;
-
-            if (filters instanceof Collection<?> || filters instanceof Filters) {
-                replayable = filters;
-            } else {
-                // Copying may stop at an unsupported filter. Preserve a single-use iterable before that
-                // inspection so the fallback cannot silently drop the prefix or reuse an exhausted iterator.
-                final List<Filter> snapshot = new ArrayList<>();
-                filters.forEach(snapshot::add);
-                replayable = snapshot;
-            }
-
-            final Filters copies = copiesOrNull(replayable, relationshipEntity);
-
-            return copies == null ? replayable : copies;
-        }
-
-        /**
-         * {@link #indexedCopiesOf(Iterable, ClassInfo)} for the {@code Filters} argument of {@code loadAll}, which may be {@code null}
-         * (returned as it is).
-         */
-        static Filters copiesOf(final Filters filters, final ClassInfo relationshipEntity) {
-            if (filters == null) {
-                return null;
-            }
-
-            final Filters copies = copiesOrNull(filters, relationshipEntity);
-
-            return copies == null ? filters : copies;
-        }
-
-        /**
-         * Returns a copy of {@code filter}, or {@code filter} itself when it cannot be copied faithfully (Neo4j-OGM then
-         * resolves and re-indexes it in place, as it always has).
-         */
-        static Filter copyOrSelf(final Filter filter) {
-            final Filter copy = FUNCTION_FIELD == null ? null : copyOf(filter, false);
-
-            return copy == null ? filter : copy;
-        }
-
-        private static Filters copiesOrNull(final Iterable<Filter> filters, final ClassInfo relationshipEntity) {
-            if (FUNCTION_FIELD == null || (filters instanceof final Collection<?> c && c.isEmpty()) || (filters instanceof final Filters f && f.isEmpty())) {
-                return null;
-            }
-
-            final Filters copies = new Filters();
-
-            for (final Filter filter : filters) {
-                final Filter copy = copyOf(filter, !copies.isEmpty());
-
-                // All or nothing: adding an uncopyable original to the new Filters object would re-index it.
-                if (copy == null) {
-                    return null;
-                }
-
-                copies.add(copy);
-            }
-
-            if (copies.isEmpty()) {
-                return null;
-            }
-
-            if (relationshipEntity != null) {
-                resetFirstNodeFilterOperators(copies, relationshipEntity);
-            }
-
-            return copies;
-        }
-
-        /**
-         * Resets an {@code AND} to {@code NONE} on the first copy that filters on the start node, and on the first copy that
-         * filters on the end node, of the relationship entity {@code relationshipEntity} (copies with a nested property name
-         * but no nested path).
-         *
-         * <p>WHY: Neo4j-OGM (5.0.7-5.0.11, {@code FilteredQueryBuilder.constructRelationshipQuery}) moves such filters into a
-         * start-node and an end-node group and writes each group's first operator verbatim:
-         * {@code ( AND n.name = ... ) AND r0.years > ...} for an ordinary {@code [years > 1, AND owner.name = 'bob']} chain, which
-         * Neo4j rejects. With {@code NONE} the start-node group needs no operator, and Neo4j-OGM itself writes the
-         * {@code AND} before an end-node group whose first operator is {@code NONE}, so the Cypher is valid and every condition
-         * stays conjunctive. Only {@code AND} is reset: an {@code OR} there is rejected by Neo4j-OGM with an
-         * {@link UnsupportedOperationException} or written verbatim.</p>
-         *
-         * <p>The groups are determined as Neo4j-OGM determines them ({@code SessionDelegate.updateRelationship}): the nested
-         * property name is resolved case-insensitively ({@code ClassInfo.relationshipFieldByName}), and a filter whose field
-         * resolves to the {@code OUTGOING} direction (see {@link #isOutgoing(FieldInfo)}: an {@code @StartNode} field or an
-         * {@code OUTGOING} {@code @Relationship} field without {@code @EndNode}) is in the start-node group, any other in the
-         * end-node group. Resetting a filter that is not first in its group would make Neo4j-OGM throw a
-         * {@code MissingOperatorException}, so nothing is reset when a node filter names an owner type other than the
-         * relationship entity, or a name that resolves to no field (Neo4j-OGM then fails or groups the filters itself).</p>
-         */
-        private static void resetFirstNodeFilterOperators(final Filters copies, final ClassInfo relationshipEntity) {
-            final List<Filter> nodeFilters = new ArrayList<>(4);
-            final List<Boolean> startNodeGroups = new ArrayList<>(4);
-
-            for (final Filter copy : copies) {
-                if (!isNodeFilter(copy)) {
-                    continue;
-                }
-
-                if (copy.getOwnerEntityType() != null && !relationshipEntity.name().equals(copy.getOwnerEntityType().getName())) {
-                    return;
-                }
-
-                final FieldInfo field = relationshipEntity.relationshipFieldByName(copy.getNestedPropertyName());
-
-                if (field == null) {
-                    return;
-                }
-
-                nodeFilters.add(copy);
-                startNodeGroups.add(isOutgoing(field));
-            }
-
-            boolean startNodeGroupSeen = false;
-            boolean endNodeGroupSeen = false;
-
-            for (int i = 0, size = nodeFilters.size(); i < size; i++) {
-                final boolean first;
-
-                if (startNodeGroups.get(i)) {
-                    first = !startNodeGroupSeen;
-                    startNodeGroupSeen = true;
-                } else {
-                    first = !endNodeGroupSeen;
-                    endNodeGroupSeen = true;
-                }
-
-                if (first && nodeFilters.get(i).getBooleanOperator() == BooleanOperator.AND) {
-                    nodeFilters.get(i).setBooleanOperator(BooleanOperator.NONE);
-                }
-            }
-        }
-
-        /**
-         * Returns {@code true} if Neo4j-OGM 5.0.x resolves a nested filter on {@code field} to {@code OUTGOING}, the start-node
-         * group of {@code FilteredQueryBuilder}: as in {@code SessionDelegate.updateRelationship}, {@code @EndNode} wins over
-         * {@code @StartNode}, which wins over the {@code @Relationship} direction ({@code UNDIRECTED} by default).
-         */
-        private static boolean isOutgoing(final FieldInfo field) {
-            final ObjectAnnotations annotations = field.getAnnotations();
-
-            if (annotations == null || annotations.get(EndNode.class) != null) {
-                return false;
-            }
-
-            if (annotations.get(StartNode.class) != null) {
-                return true;
-            }
-
-            final AnnotationInfo relationship = annotations.get(Relationship.class);
-
-            return relationship != null
-                    && Relationship.Direction.OUTGOING.name().equals(relationship.get(Relationship.DIRECTION, Relationship.Direction.UNDIRECTED.name()));
-        }
-
-        /** Returns {@code true} for a filter on a property of a nested entity that has no deep nested path. */
-        private static boolean isNodeFilter(final Filter filter) {
-            return filter.isNested() && !filter.isDeepNested();
-        }
-
-        /**
-         * Copies every field of {@code filter} except its index (and its {@code BooleanOperator} when the copy is a
-         * standalone or leading filter, where a leftover {@code AND}/{@code OR} from an earlier {@code Filters} chain
-         * would make Neo4j-OGM emit invalid Cypher on nested relationship-entity filters or reject conjunctive nested
-         * node filters as {@code OR}), or returns {@code null} for a {@code null} filter (Neo4j-OGM's
-         * {@code NullPointerException} is kept) and for a {@code Filter} or {@code NestedPathSegment} subclass, whose
-         * additional state or overridden rendering a plain copy would lose.
-         */
-        private static Filter copyOf(final Filter filter, final boolean keepBooleanOperator) {
-            if (filter == null || filter.getClass() != Filter.class) {
-                return null;
-            }
-
-            final List<Filter.NestedPathSegment> nestedPath = filter.getNestedPath();
-            Filter.NestedPathSegment[] nestedPathCopy = null;
-
-            if (nestedPath != null) {
-                nestedPathCopy = new Filter.NestedPathSegment[nestedPath.size()];
-
-                for (int i = 0; i < nestedPathCopy.length; i++) {
-                    final Filter.NestedPathSegment segment = nestedPath.get(i);
-
-                    if (segment == null || segment.getClass() != Filter.NestedPathSegment.class) {
-                        return null;
-                    }
-
-                    // WHY: OGM resolves the segments in place (relationship type/direction, entity label), so they are copied too
-                    final Filter.NestedPathSegment segmentCopy = new Filter.NestedPathSegment(segment.getPropertyName(), segment.getPropertyType());
-                    segmentCopy.setRelationshipType(segment.getRelationshipType());
-                    segmentCopy.setRelationshipDirection(segment.getRelationshipDirection());
-                    segmentCopy.setNestedEntityTypeLabel(segment.getNestedEntityTypeLabel());
-                    segmentCopy.setNestedRelationshipEntity(segment.isNestedRelationshipEntity());
-                    nestedPathCopy[i] = segmentCopy;
-                }
-            }
-
-            final FilterFunction<?> function;
-
-            try {
-                function = (FilterFunction<?>) FUNCTION_FIELD.get(filter);
-            } catch (final IllegalAccessException e) {
-                return null;
-            }
-
-            // WHY: the function is shared, not copied: OGM's functions are immutable (ignoreCase() replaces the filter's
-            // function) and are handed the rendering filter's own parameter namer, so the copy renders with its own index
-            final Filter copy = new Filter(filter.getPropertyName(), function);
-
-            if (keepBooleanOperator) {
-                copy.setBooleanOperator(filter.getBooleanOperator());
-            }
-
-            copy.setNegated(filter.isNegated());
-            copy.setOwnerEntityType(filter.getOwnerEntityType());
-            copy.setNestedEntityTypeLabel(filter.getNestedEntityTypeLabel());
-            copy.setNestedPropertyName(filter.getNestedPropertyName());
-            copy.setNestedPropertyType(filter.getNestedPropertyType());
-            copy.setRelationshipType(filter.getRelationshipType());
-            copy.setRelationshipDirection(filter.getRelationshipDirection());
-            copy.setPropertyConverter(filter.getPropertyConverter());
-            copy.setNestedRelationshipEntity(filter.isNestedRelationshipEntity());
-
-            if (nestedPathCopy != null) {
-                copy.setNestedPath(nestedPathCopy);
-            }
-
-            return copy;
-        }
-
-        private static Field functionField() {
-            try {
-                if (!FILTER_FIELDS.equals(instanceFieldNames(Filter.class)) || !SEGMENT_FIELDS.equals(instanceFieldNames(Filter.NestedPathSegment.class))) {
-                    logger.warn("Neo4j-OGM's Filter or Filter.NestedPathSegment class does not have the fields of Neo4j-OGM 5.0.7-5.0.11;"
-                            + " loadAll and count pass their filter arguments to Neo4j-OGM as they are, which resolves and re-indexes them in"
-                            + " place, and filters on the same property in a plain iterable share one Cypher parameter");
-
-                    return null;
-                }
-
-                final Field field = Filter.class.getDeclaredField("function");
-                field.setAccessible(true);
-
-                return field;
-            } catch (final NoSuchFieldException | RuntimeException e) {
-                logger.warn("Cannot read the comparison function of a Neo4j-OGM Filter; loadAll and count pass their filter arguments to"
-                        + " Neo4j-OGM as they are, which resolves and re-indexes them in place, and filters on the same property in a plain"
-                        + " iterable share one Cypher parameter", e);
-
-                return null;
-            }
-        }
-
-        private static Set<String> instanceFieldNames(final Class<?> cls) {
-            final Field[] declaredFields = cls.getDeclaredFields();
-            final Set<String> names = N.newHashSet(declaredFields.length);
-
-            for (final Field field : declaredFields) {
-                if (!Modifier.isStatic(field.getModifiers()) && !field.isSynthetic()) {
-                    names.add(field.getName());
-                }
-            }
-
-            return names;
         }
     }
 

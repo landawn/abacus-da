@@ -1,5 +1,6 @@
 package com.landawn.abacus.da.cassandra;
 
+import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.PSC;
 import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.SCCB;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -14,9 +15,43 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.condition.SqlExpression;
 
 class CqlBuilderCommentTest {
+    @ParameterizedTest
+    @ValueSource(strings = { "$$it's$$", "$$a /* b$$", "$$a -- b$$", "$$a // b$$" })
+    void dollarStringsInsideSubscriptsDoNotConsumeLaterIdentifiers(final String key) {
+        final String clause = "mapKey[" + key + "] = 'v' AND lastName = 1";
+        final String expected = "map_key[" + key + "] = 'v' AND last_name = 1";
+        assertEquals("SELECT id FROM t WHERE " + expected, PSC.select("id").from("t").where(clause).build().query());
+        assertEquals("DELETE FROM t WHERE id = 1 IF " + expected, PSC.deleteFrom("t").where("id = 1").onlyIf(clause).build().query());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "[[1, 2]]", "[['x]'], [$$a  b$$]]", "[1 -- ] in a comment\n]", "[['C:\\']]", "['C:\\']", "['C:\\', 'path']" })
+    void listContentsDoNotHideLaterPredicates(final String literal) {
+        final String expression = "firstName = " + literal + " AND lastName = 1";
+        assertEquals("SELECT id FROM t WHERE first_name = " + literal + " AND last_name = 1 LIMIT 2",
+                PSC.select("id").from("t").where(expression).limit(2).build().query());
+    }
+
+    @Test
+    void sqlOnlyHashCommentsCannotRemoveAPredicateFromCql() {
+        // In CQL a bare # is invalid. Dropping it as a SQL comment can turn an invalid DELETE into a wider one.
+        assertEquals("DELETE FROM t WHERE tenant_id = 1 # AND user_id = 2 IF EXISTS",
+                PSC.deleteFrom("t").where("tenantId = 1 # AND userId = 2").ifExists().build().query());
+        assertEquals("SELECT id FROM t WHERE first_name = #{firstName} AND last_name = '#'",
+                PSC.select("id").from("t").where("firstName = #{firstName} AND lastName = '#'").build().query());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "'C:\\'", "['a]']", "'a\\''b'", "\"A\\\"", "[']', 'C:\\', $$a  b$$]" })
+    void cqlQuotesDoNotDisableNamingForSubsequentTokens(final String literal) {
+        final String expression = "firstName = " + literal + " AND lastName = 1";
+        assertEquals("SELECT id FROM t WHERE first_name = " + literal + " AND last_name = 1 LIMIT 2",
+                PSC.select("id").from("t").where(expression).limit(2).build().query());
+    }
 
     @ParameterizedTest
     @ValueSource(strings = { "x = 1 -- // remains a line comment\n", "x = 1 -- // remains a line comment\r\n", "x = 1 /* // and ' */ " })
@@ -51,6 +86,34 @@ class CqlBuilderCommentTest {
         literal.append("$$");
         final String query = SCCB.select("id").from("items").where("v = " + literal).limit(1).build().query();
         assertEquals("SELECT id FROM items WHERE v = " + literal + " LIMIT 1", query);
+
+        // No pair of private-use delimiter characters is left. A map value still needs shielding from SQL tokenization.
+        final String raw = "{k:$$Hello  World$$} AND v = " + literal + " AND note = $$it's$$";
+        assertEquals("SELECT id FROM items WHERE m = " + raw + " AND first_name = 1",
+                PSC.select("id").from("items").where("m = " + raw + " AND firstName = 1").build().query());
+    }
+
+    @Test
+    void dollarStringRestorationCannotOverwriteMatchingUserLiterals() {
+        final String values = "'\uE000', '\uE000\uE000', $$One  Two$$, '\uE000\uE001', $$Three  Four$$, $$it's$$";
+        assertEquals("SELECT id FROM items WHERE name IN (" + values + ") AND first_name = 1",
+                PSC.select("id").from("items").where("name IN (" + values + ") AND firstName = 1").build().query());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "\"open(\" DESC", "col ASC /* tail */", "floor(ts, 1h)/*gap*/DESC", "col DESC // trailing",
+            "floor(ts, 1h, $$value(with parens$$) DESC" })
+    void groupByDirectionsAreStillUnsupportedBesideQuotesAndComments(final String expression) {
+        final CqlBuilder select = PSC.select("id").from("items");
+        final var error = assertThrows(IllegalArgumentException.class, () -> select.append(Filters.groupBy(Filters.expr(expression))));
+        assertTrue(error.getMessage().contains("GROUP BY with a sort direction"), error::getMessage);
+        assertEquals("SELECT id FROM items GROUP BY id", select.groupBy("id").build().query());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "\"foo DESC, bar\"", "floor(ts, 1h, $$) DESC, value($$)" })
+    void aCommaAndDirectionInsideQuotesDoNotSplitGroupByItems(final String column) {
+        assertEquals("SELECT id FROM items GROUP BY " + column, PSC.select("id").from("items").append(Filters.groupBy(Filters.expr(column))).build().query());
     }
 
     @ParameterizedTest

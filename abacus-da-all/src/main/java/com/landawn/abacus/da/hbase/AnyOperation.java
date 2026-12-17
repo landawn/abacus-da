@@ -21,6 +21,8 @@ import java.util.Map;
 import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.client.Operation;
 
+import com.landawn.abacus.da.ValueWrappers;
+import com.landawn.abacus.da.cs;
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.util.N;
 
@@ -71,35 +73,36 @@ abstract class AnyOperation<AO extends AnyOperation<AO>> {
         this.op = op;
     }
 
-    // Returns the rowLength bytes that start rowOffset bytes past the position of a bare ByteBuffer row key, or null when
-    // rowKey is no ByteBuffer or the slice is invalid (rowLength not in [1, MAX_ROW_LENGTH], or the range not within the
-    // remaining bytes). The buffer's position is not moved.
-    // WHY: the sliced Append/Delete/Increment/Put row-key constructors converted a ByteBuffer row key with toRowKeyBytes,
-    // which copies ALL remaining bytes, and the HBase sliced constructor then copied the slice out of that copy: an 8-byte
-    // key in a 1 MB buffer allocated 1 MB per call. On null the caller converts with toRowKeyBytes and slices that copy, so
-    // an invalid slice fails with the exception type, message and precedence of the HBase sliced constructor (Mutation.checkRow,
-    // then Bytes.copy).
-    static byte[] slicedByteBufferRowOrNull(final Object rowKey, final int rowOffset, final int rowLength) {
-        if (!(rowKey instanceof final ByteBuffer buf) || rowLength <= 0 || rowLength > HConstants.MAX_ROW_LENGTH) {
-            return null; // NOSONAR
+    // HBase represents the family length in a signed byte. Its client may accept a null
+    // family locally, then fail to serialize it or send an empty family in a batch.
+    static byte[] checkFamily(final byte[] family) {
+        if (family == null || family.length == 0) {
+            throw new IllegalArgumentException("Column family must not be null or empty");
         }
+        if (family.length > Byte.MAX_VALUE) {
+            throw new IllegalArgumentException("Family > " + Byte.MAX_VALUE);
+        }
+        return family;
+    }
 
-        final int remaining = buf.remaining();
+    static <M extends Map<byte[], ?>> M checkFamilyMap(final M families) {
+        N.checkArgNotNull(families, cs.familyMap);
+        for (final byte[] family : families.keySet()) {
+            checkFamily(family);
+        }
+        return families;
+    }
 
-        if (rowOffset < 0 || rowOffset > remaining - rowLength) {
+    // A short key can be a slice of a much larger buffer, including one held in a value wrapper.
+    // For invalid slices, let the original HBase constructor decide exception type, message and precedence.
+    static byte[] slicedByteBufferRowOrNull(final Object rowKey, final int rowOffset, final int rowLength) {
+        if (rowLength <= 0 || rowLength > HConstants.MAX_ROW_LENGTH || !(ValueWrappers.unwrap(rowKey) instanceof final ByteBuffer buffer) || rowOffset < 0
+                || rowOffset > buffer.remaining() - rowLength) {
             return null; // NOSONAR
         }
 
         final byte[] slice = new byte[rowLength];
-
-        if (buf.hasArray()) {
-            System.arraycopy(buf.array(), buf.arrayOffset() + buf.position() + rowOffset, slice, 0, rowLength);
-        } else {
-            final ByteBuffer dup = buf.duplicate();
-            dup.position(dup.position() + rowOffset);
-            dup.get(slice);
-        }
-
+        buffer.get(buffer.position() + rowOffset, slice);
         return slice;
     }
 

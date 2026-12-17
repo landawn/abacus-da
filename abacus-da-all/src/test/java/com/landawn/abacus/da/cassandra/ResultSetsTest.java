@@ -1,7 +1,9 @@
 package com.landawn.abacus.da.cassandra;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -14,9 +16,46 @@ import java.util.concurrent.CompletableFuture;
 import org.junit.jupiter.api.Test;
 
 import com.datastax.oss.driver.api.core.cql.AsyncResultSet;
+import com.datastax.oss.driver.api.core.cql.ExecutionInfo;
 import com.datastax.oss.driver.api.core.cql.Row;
+import com.landawn.abacus.exception.UncheckedInterruptedException;
 
 class ResultSetsTest {
+
+    @Test
+    void resumingAfterAnInterruptUsesThePageAlreadyRequested() {
+        final AsyncResultSet first = mock(AsyncResultSet.class);
+        final AsyncResultSet second = mock(AsyncResultSet.class);
+        final ExecutionInfo firstInfo = mock(ExecutionInfo.class);
+        final ExecutionInfo secondInfo = mock(ExecutionInfo.class);
+        final Row row = mock(Row.class);
+        final CompletableFuture<AsyncResultSet> pending = new CompletableFuture<>();
+        when(first.currentPage()).thenReturn(List.of());
+        when(first.getExecutionInfo()).thenReturn(firstInfo);
+        when(first.hasMorePages()).thenReturn(true);
+        when(first.fetchNextPage()).thenReturn(pending);
+        when(second.currentPage()).thenReturn(List.of(row));
+        when(second.getExecutionInfo()).thenReturn(secondInfo);
+
+        final var result = ResultSets.wrap(first);
+        Thread.currentThread().interrupt();
+
+        try {
+            assertThrows(UncheckedInterruptedException.class, result::one);
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+
+        assertSame(firstInfo, result.getExecutionInfo());
+        final List<ExecutionInfo> beforeResume = result.getExecutionInfos();
+        pending.complete(second);
+        assertEquals(List.of(row), result.all());
+        assertSame(secondInfo, result.getExecutionInfo());
+        assertEquals(List.of(firstInfo, secondInfo), result.getExecutionInfos());
+        assertEquals(List.of(firstInfo), beforeResume);
+        verify(first).fetchNextPage();
+    }
 
     @Test
     void appliedStatusTracksTheCurrentPageWithoutFetchingAhead() {

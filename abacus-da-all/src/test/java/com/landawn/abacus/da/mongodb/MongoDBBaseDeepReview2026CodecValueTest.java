@@ -384,9 +384,9 @@ class MongoDBBaseDeepReview2026CodecValueTest {
                 () -> assertTrue((Object) MongoDBBase.stream(cursor, com.landawn.abacus.util.ImmutableMap.class)
                         .first()
                         .orElseThrow() instanceof com.landawn.abacus.util.ImmutableMap),
-                // Unchanged: a mutable row type keeps the factory's map, and a type no factory can create still fails fast.
                 () -> assertEquals(LinkedHashMap.class, MongoDBBase.readRow(doc, LinkedHashMap.class).getClass()),
-                () -> assertThrows(IllegalArgumentException.class, () -> MongoDBBase.readRow(doc, com.landawn.abacus.util.ImmutableBiMap.class)));
+                () -> assertEquals(expected, MongoDBBase.readRow(doc, com.landawn.abacus.util.ImmutableBiMap.class)),
+                () -> assertEquals(List.of(1, "x"), List.copyOf(MongoDBBase.readRow(doc, com.landawn.abacus.util.ImmutableCollection.class))));
     }
 
     @Test

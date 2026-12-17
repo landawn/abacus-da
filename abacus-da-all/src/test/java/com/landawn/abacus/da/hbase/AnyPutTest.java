@@ -611,7 +611,7 @@ public class AnyPutTest extends TestBase {
     }
 
     @Test
-    public void testOf_copyExistingPut_copiesAttributesAndPriorityButNotDurability() {
+    public void testOf_copyExistingPut_preservesAttributesPriorityAndDurability() {
         Put orig = new Put(Bytes.toBytes("k"));
         orig.setAttribute("trace", Bytes.toBytes("t1"));
         orig.setTTL(1234L);
@@ -623,8 +623,10 @@ public class AnyPutTest extends TestBase {
         assertArrayEquals(Bytes.toBytes("t1"), copy.getAttribute("trace"));
         assertEquals(1234L, copy.getTTL());
         assertEquals(7, copy.getPriority());
-        // Documented: HBase's Put(Put) copy constructor resets durability to USE_DEFAULT.
-        assertEquals(Durability.USE_DEFAULT, copy.getDurability());
+        assertEquals(Durability.SKIP_WAL, copy.getDurability());
+        copy.setDurability(Durability.SYNC_WAL);
+        assertEquals(Durability.SYNC_WAL, copy.getDurability());
+        assertEquals(Durability.SKIP_WAL, orig.getDurability());
 
         // The copied attribute map is independent of the source.
         copy.setAttribute("trace", (byte[]) null);
@@ -824,34 +826,33 @@ public class AnyPutTest extends TestBase {
 
     // ---- 2026-10-20 sliceF ----
 
-    /**
-     * Pins the addColumn {@code @param family} doc for a single put: a null family is not validated here, and the put
-     * fails with NullPointerException while HBase builds the request (ProtobufUtil.toMutation(PUT, put)).
-     */
     @Test
-    public void testAddColumn_nullFamily_singlePutFailsWhenRequestIsBuilt_sliceF() throws Exception {
-        final AnyPut stringOverload = AnyPut.of("row").addColumn((String) null, "q", "v");
-        final AnyPut bytesOverload = AnyPut.of("row").addColumn((byte[]) null, Bytes.toBytes("q"), Bytes.toBytes("v"));
-        assertEquals(1, stringOverload.size());
-        assertEquals(1, bytesOverload.size());
+    public void invalidFamiliesAreRejectedBeforeAddingCellsOrReadingBuffers() throws Exception {
+        final AnyPut put = AnyPut.of("row").addColumn("cf", "q", "v");
+        final ByteBuffer qualifier = ByteBuffer.wrap(Bytes.toBytes("q"));
+        final ByteBuffer value = ByteBuffer.wrap(Bytes.toBytes("v"));
+        for (final String name : new String[] { null, "", "é".repeat(64) }) {
+            final byte[] family = name == null ? null : Bytes.toBytes(name);
+            assertThrows(IllegalArgumentException.class, () -> put.addColumn(name, "q", "x"));
+            assertThrows(IllegalArgumentException.class, () -> put.addColumn(name, "q", 5L, "x"));
+            assertThrows(IllegalArgumentException.class, () -> put.addColumn(family, Bytes.toBytes("q"), Bytes.toBytes("x")));
+            assertThrows(IllegalArgumentException.class, () -> put.addColumn(family, Bytes.toBytes("q"), 5L, Bytes.toBytes("x")));
+            assertThrows(IllegalArgumentException.class, () -> put.addColumn(family, qualifier, 5L, value));
+        }
 
-        assertThrows(NullPointerException.class, () -> ProtobufUtil.toMutation(MutationType.PUT, stringOverload.val()));
-        assertThrows(NullPointerException.class, () -> ProtobufUtil.toMutation(MutationType.PUT, bytesOverload.val()));
-
-        // a real family builds: one column with one cell
-        final MutationProto proto = ProtobufUtil.toMutation(MutationType.PUT, AnyPut.of("row").addColumn("cf", "q", "v").val());
+        assertEquals(0, qualifier.position());
+        assertEquals(0, value.position());
+        assertEquals(1, put.size());
+        final MutationProto proto = ProtobufUtil.toMutation(MutationType.PUT, put.val());
         assertEquals(1, proto.getColumnValueCount());
         assertArrayEquals(Bytes.toBytes("cf"), proto.getColumnValue(0).getFamily().toByteArray());
     }
 
-    /**
-     * Pins the addColumn {@code @param family} doc for a batch put: the request proto carries no column data (the cells travel
-     * in the RPC cell block, see RequestConverter.buildNoDataRegionAction), and the client's default KeyValueCodec encodes the
-     * null family as an empty one, so the server receives a cell with a zero-length family.
-     */
     @Test
-    public void testAddColumn_nullFamily_batchCellBlockCarriesAnEmptyFamily_sliceF() throws Exception {
-        final Put put = AnyPut.of("row").addColumn((byte[]) null, Bytes.toBytes("q"), Bytes.toBytes("v")).val();
+    public void aFailedFamilyAddLeavesOnlyValidCellsInABatch() throws Exception {
+        final AnyPut builder = AnyPut.of("row");
+        assertThrows(IllegalArgumentException.class, () -> builder.addColumn((String) null, "q", "v"));
+        final Put put = builder.addColumn("cf", "q", "v").val();
 
         final MutationProto proto = ProtobufUtil.toMutationNoData(MutationType.PUT, put);
         assertEquals(1, proto.getAssociatedCellCount());
@@ -869,8 +870,8 @@ public class AnyPutTest extends TestBase {
         final Codec.Decoder decoder = codec.getDecoder(new ByteArrayInputStream(out.toByteArray()));
         assertTrue(decoder.advance());
         final Cell decoded = decoder.current();
-        assertEquals(0, decoded.getFamilyLength());
-        assertArrayEquals(new byte[0], CellUtil.cloneFamily(decoded));
+        assertEquals(2, decoded.getFamilyLength());
+        assertArrayEquals(Bytes.toBytes("cf"), CellUtil.cloneFamily(decoded));
         assertArrayEquals(Bytes.toBytes("q"), CellUtil.cloneQualifier(decoded));
         assertArrayEquals(Bytes.toBytes("v"), CellUtil.cloneValue(decoded));
         assertArrayEquals(Bytes.toBytes("row"), CellUtil.cloneRow(decoded));

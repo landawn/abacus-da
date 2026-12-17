@@ -206,30 +206,29 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      * HBase {@link Append} pre-populated with the given family map and timestamp.
      *
      * @param rowKey the row key as a byte array
-     * @param timestamp the append's default timestamp; existing cells retain their own timestamps; a negative
-     *                  value is retained without validation, unlike {@link #setTimestamp(long)}
+     * @param timestamp the non-negative default timestamp for new cells. Existing cells keep their own timestamps.
      * @param familyMap a pre-populated map of column families to their cells, ordered by {@code Bytes.BYTES_COMPARATOR} (with a
      *                  naturally ordered map, every later {@code has} and {@code get} call throws {@link ClassCastException}, and
      *                  so does every {@code addColumn} and {@code add} call that passes HBase's own argument checks: a null
      *                  family, for example, is still an {@code IllegalArgumentException})
-     * @throws IllegalArgumentException if {@code rowKey} or {@code familyMap} is {@code null}, or {@code rowKey} is empty or longer than
+     * @throws IllegalArgumentException if the timestamp is negative, a family key is null, empty or longer than 127 bytes,
+     *         {@code rowKey} or {@code familyMap} is {@code null}, or {@code rowKey} is empty or longer than
      *         32,767 bytes
      */
     AnyAppend(final byte[] rowKey, final long timestamp, final NavigableMap<byte[], List<Cell>> familyMap) throws IllegalArgumentException {
-        super(new Append(checkRowLength(N.checkArgNotNull(rowKey, cs.rowKey)), timestamp, N.checkArgNotNull(familyMap, cs.familyMap)));
+        super(new Append(checkRowLength(N.checkArgNotNull(rowKey, cs.rowKey)), checkTimestamp(timestamp), checkFamilyMap(familyMap)));
     }
 
     /**
-     * Package-private constructor: prefer {@link #of(Append)}. Wraps a fresh copy of an existing
-     * HBase {@link Append}, so subsequent modifications do not touch the original.
+     * Copies the native mutation using the same rules as {@link #of(Append)}.
      *
      * @param appendToCopy the existing {@link Append} to copy
-     * @throws IllegalArgumentException if {@code appendToCopy} is {@code null}
+     * @throws IllegalArgumentException if {@code appendToCopy} or its durability is {@code null}
      * @throws NullPointerException if {@code appendToCopy}'s family cell map is {@code null} (see {@code Mutation.setFamilyCellMap}) or
      *         contains a null cell list, or it carries an attribute with a {@code null} name
      */
     AnyAppend(final Append appendToCopy) throws IllegalArgumentException, NullPointerException {
-        super(new Append(N.checkArgNotNull(appendToCopy, cs.appendToCopy)));
+        super(copyMutation(appendToCopy, cs.appendToCopy, Append::new));
     }
 
     private Append append() {
@@ -378,15 +377,15 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      * }</pre>
      *
      * @param rowKey the row key as a byte array; must not be {@code null} or empty
-     * @param timestamp the default timestamp for subsequently added columns (milliseconds since epoch); a negative
-     *                  value is retained without validation, unlike {@link #setTimestamp(long)}
+     * @param timestamp the non-negative default timestamp for new cells. Existing cells keep their own timestamps.
      * @param familyMap a map of column family names to lists of cells to append; retained by reference. Order it by
      *                  {@code Bytes.BYTES_COMPARATOR}, as HBase's own family maps are: with a naturally ordered map (a plain
      *                  {@code new TreeMap<>()}) every later {@code has} and {@code get} call throws {@link ClassCastException},
      *                  and so does every {@code addColumn} and {@code add} call that passes HBase's own argument checks (a null
      *                  family, for example, is still an {@code IllegalArgumentException})
      * @return a new AnyAppend instance configured with the specified data
-     * @throws IllegalArgumentException if {@code rowKey} or {@code familyMap} is {@code null}, or {@code rowKey} is empty or longer than
+     * @throws IllegalArgumentException if the timestamp is negative, a family key is null, empty or longer than 127 bytes,
+     *         {@code rowKey} or {@code familyMap} is {@code null}, or {@code rowKey} is empty or longer than
      *         32,767 bytes
      * @see #of(Object)
      * @see org.apache.hadoop.hbase.Cell
@@ -398,16 +397,10 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
     /**
      * Creates a new AnyAppend instance by copying an existing HBase Append operation.
      *
-     * <p>Delegates to {@link Append#Append(Append)}, which copies the row, timestamp, time
-     * range, and the family-to-cells map structure (the map and per-family {@code List<Cell>}
-     * are new collections, but the {@link Cell} instances themselves are shared with the source).
-     * Subsequent {@code addColumn} calls on the returned wrapper therefore do not mutate the
-     * source append. Attributes (including the TTL, cluster ids, ACL, cell visibility and the
-     * return-results flag) and the priority are copied as well, but the
-     * {@link org.apache.hadoop.hbase.client.Durability Durability} is not: HBase's copy
-     * constructor leaves it at {@code Durability.USE_DEFAULT}, so re-apply
-     * {@link #setDurability(org.apache.hadoop.hbase.client.Durability) setDurability} on the copy
-     * when the source used a non-default level.</p>
+     * <p>Copies the timestamp, attributes, priority, {@link Durability}, time range and return-results flag.
+     * The copy has independent attribute and family maps and a new list of cells per family.
+     * The underlying row bytes, family keys, attribute values and {@link Cell} objects are shared.
+     * Treat those objects as immutable when using both mutations.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -424,7 +417,7 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      *
      * @param appendToCopy the existing HBase {@link Append} to copy; must not be {@code null}
      * @return a new AnyAppend instance backed by a fresh Append copied from {@code appendToCopy}
-     * @throws IllegalArgumentException if {@code appendToCopy} is {@code null}
+     * @throws IllegalArgumentException if {@code appendToCopy} or its durability is {@code null}
      * @throws NullPointerException if {@code appendToCopy}'s family cell map is {@code null} (see {@code Mutation.setFamilyCellMap}) or
      *         contains a null cell list, or it carries an attribute with a {@code null} name
      * @see org.apache.hadoop.hbase.client.Append
@@ -666,17 +659,19 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      * append.addColumn(new byte[0], qualifierBytes, valueBytes);      // throws IllegalArgumentException (empty family)
      * }</pre>
      *
-     * @param family the column-family name as a byte array; must not be null or empty
+     * @param family the column family name in bytes
      * @param qualifier the column-qualifier name as a byte array; may be {@code null} to denote an
      *                  empty qualifier
      * @param value the byte array to append to the existing cell value; may be {@code null}
      * @return this AnyAppend instance, to allow fluent method chaining
-     * @throws IllegalArgumentException if {@code family} is null or empty (validated by the underlying {@link Append}), or the encoded family
-     *         exceeds 127 bytes or the cell exceeds HBase's maximum size
+     * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes,
+     *         the default timestamp is negative or the cell exceeds HBase's size limit
      * @see #addColumn(String, String, Object)
      */
     public AnyAppend addColumn(final byte[] family, final byte[] qualifier, final byte[] value) throws IllegalArgumentException {
-        append().addColumn(family, qualifier, value);
+        final Append target = append();
+        checkTimestamp(target.getTimestamp());
+        target.addColumn(checkFamily(family), qualifier, value);
 
         return this;
     }
@@ -706,7 +701,7 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      * append.addColumn("data", "blob", Optional.of(new byte[0]));    // queues an empty fragment: no bytes are appended
      * }</pre>
      *
-     * @param family the column-family name; converted via {@link HBaseExecutor#toFamilyQualifierBytes(String)}
+     * @param family the column family name, encoded as UTF-8
      * @param qualifier the column-qualifier name; converted via {@link HBaseExecutor#toFamilyQualifierBytes(String)}
      * @param value the value whose encoded bytes will be appended; converted via
      *              {@link HBaseExecutor#toRawBytes(Object)}; {@code null}, or a value with no string form
@@ -718,8 +713,8 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      *              and a wrapped empty array or buffer queues an empty fragment, which appends no bytes.
      *              {@link #has(String, String, Object)} looks for a value in the same raw form
      * @return this AnyAppend instance, to allow fluent method chaining
-     * @throws IllegalArgumentException if {@code family} is null or empty (validated by the underlying {@link Append}), or the encoded family
-     *         exceeds 127 bytes or the cell exceeds HBase's maximum size
+     * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes,
+     *         the default timestamp is negative or the cell exceeds HBase's size limit
      * @throws RuntimeException if converting {@code value} to bytes invokes a failing string conversion
      * @see #addColumn(byte[], byte[], byte[])
      * @see AnyIncrement

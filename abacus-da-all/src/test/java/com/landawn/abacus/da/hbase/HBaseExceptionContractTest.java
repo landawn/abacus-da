@@ -263,10 +263,11 @@ public class HBaseExceptionContractTest extends TestBase {
     }
 
     @Test
-    void delegatedNullFamilyAndBufferValuesRemainAccepted() {
-        assertDoesNotThrow(() -> AnyGet.of("row").addFamily((byte[]) null));
-        assertDoesNotThrow(() -> AnyScan.create().addColumn((byte[]) null, null));
-        assertDoesNotThrow(() -> AnyPut.of("row").addColumn(null, (ByteBuffer) null, 0, null));
+    void invalidFamiliesAreRejectedAndNullQualifierOrValueIsAccepted() {
+        assertThrows(IllegalArgumentException.class, () -> AnyGet.of("row").addFamily((byte[]) null));
+        assertThrows(IllegalArgumentException.class, () -> AnyScan.create().addColumn((byte[]) null, null));
+        assertThrows(IllegalArgumentException.class, () -> AnyPut.of("row").addColumn(null, (ByteBuffer) null, 0, null));
+        assertDoesNotThrow(() -> AnyPut.of("row").addColumn(Bytes.toBytes("cf"), (ByteBuffer) null, 0, null));
         assertDoesNotThrow(() -> HBaseExecutor.toEntity(Result.EMPTY_RESULT, String.class));
     }
 

@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CopyOnWriteArraySet;
 
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.CellComparator;
@@ -69,6 +70,17 @@ class HBaseVersionedCollectionAllocationTest {
                 () -> HBaseExecutor.toEntity(large, VersionedRow.class));
     }
 
+    @Test
+    void copyOnWriteVersionSetAllocationGrowsLinearly() {
+        final Result small = versionedResult(256);
+        final Result large = versionedResult(1024);
+
+        assertEquals(256, HBaseExecutor.toEntity(small, VersionSet.class).history().size());
+        assertEquals(1024, HBaseExecutor.toEntity(large, VersionSet.class).history().size());
+        AllocationAssertions.assertLinearAllocation("HBase copy-on-write versioned set", () -> HBaseExecutor.toEntity(small, VersionSet.class),
+                () -> HBaseExecutor.toEntity(large, VersionSet.class));
+    }
+
     private static Result versionedResult(final int size) {
         final List<Cell> cells = new ArrayList<>(size);
         final byte[] row = Bytes.toBytes("row");
@@ -126,6 +138,10 @@ class HBaseVersionedCollectionAllocationTest {
 
     @ColumnFamily("cf")
     public record VersionedRecord(CopyOnWriteArrayList<HBaseColumn<Integer>> history) {
+    }
+
+    @ColumnFamily("cf")
+    public record VersionSet(CopyOnWriteArraySet<HBaseColumn<Integer>> history) {
     }
 
     @ColumnFamily("cf")

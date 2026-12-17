@@ -1,6 +1,7 @@
 package com.landawn.abacus.da.cassandra;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -13,6 +14,12 @@ import com.landawn.abacus.pool.KeyedObjectPool;
 import com.landawn.abacus.pool.PoolableAdapter;
 
 class ParsedCqlLineCoverageTest extends MockitoTestBase {
+    @Test
+    void adjacentMarkersStillUseDifferentStyles() {
+        for (final String marker : java.util.List.of(":y#{z}", ":\"y\"#{z}", "?#{z}")) {
+            assertThrows(IllegalArgumentException.class, () -> ParsedCql.parse("SELECT * FROM t WHERE v=" + marker));
+        }
+    }
 
     @Test
     void doubledQuotesBackslashesAndApparentMarkersStayInsideTheLiteral() {
@@ -26,13 +33,12 @@ class ParsedCqlLineCoverageTest extends MockitoTestBase {
     }
 
     @Test
-    void literalMarkerScanIgnoresDoubledAndEscapedQuotesBeforeARealEntry() throws Exception {
-        final var marker = ParsedCql.class.getDeclaredMethod("indexOfGluedLiteralEntryMarker", String.class, int.class);
-        marker.setAccessible(true);
-        for (final String literal : java.util.List.of("'a''{:fake}b'", "\"a\"\"{:fake}b\"", "'a\\'{:fake}b'")) {
-            final String token = literal + "{:real}";
-            assertEquals(token.indexOf(":real"), marker.invoke(null, token, 0));
-            assertEquals(-1, marker.invoke(null, literal, 0));
+    void literalMarkerScanIgnoresDoubledQuotesAndBackslashesBeforeARealEntry() {
+        for (final String literal : java.util.List.of("'a''{:fake}b'", "\"a\"\"{:fake}b\"", "'a\\''{:fake}b'")) {
+            final ParsedCql parsed = ParsedCql.parse("UPDATE t SET v=" + literal + ", tags={:real} WHERE k=:k");
+            assertEquals("UPDATE t SET v=" + literal + ", tags={?} WHERE k=?", parsed.parameterizedCql());
+            assertEquals(2, parsed.parameterCount());
+            assertEquals(java.util.Map.of(0, "real", 1, "k"), parsed.namedParameters());
         }
     }
 

@@ -1072,11 +1072,9 @@ class CassandraV3DeepReview2026BindBlobRowConversionTest {
 
     // ---- 2026-10-27 r2K ----
 
-    // Branch coverage of the final blob-bind rules (second-pass review). The tests above cover the java.util.Optional, OptionalInt,
-    // u.Optional, u.Nullable, u.OptionalInt and Holder branches of wrappedValue; here every other wrapper kind (empty: NULL; present
-    // without a blob form: the wrapper itself), nested and converter-backed content, invalid base64 content (IllegalArgumentException),
-    // and the built-in-class gate for JDK/abacus values and arrays whose text is valid base64 ("1234": an EMPTY blob in earlier versions), next to
-    // a third-party enum whose name is valid base64, which is converted and then kept by the position guard.
+    // Exercise the remaining primitive optionals, nested and converter-backed values, and invalid
+    // Base64. A JDK or Abacus value whose text happens to be valid Base64 (for example, "1234")
+    // must not turn into an empty blob. The driver enum must also reach the driver unchanged.
     @Test
     void r2K_everyValueWrapperAndBuiltInClassFollowsTheBlobBindRules() {
         example.cassandra.BlobFixtures.register();

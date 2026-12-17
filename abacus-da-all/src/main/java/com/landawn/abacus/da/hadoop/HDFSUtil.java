@@ -15,17 +15,11 @@
 package com.landawn.abacus.da.hadoop;
 
 /**
- * Package-private placeholder utility class for Hadoop Distributed File System (HDFS) operations.
- *
- * <p>This class is reserved for a future implementation of HDFS helper methods.
- * It currently exposes no API and is not visible outside this package.</p>
+ * Reserved for Hadoop Distributed File System (HDFS) operations.
  *
  * @see HadoopUtil
  */
 final class HDFSUtil {
-
-    // Utility class - prevent instantiation
     private HDFSUtil() {
-        // utility class - prevent instantiation
     }
 }

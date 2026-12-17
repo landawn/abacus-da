@@ -188,6 +188,34 @@ public class DynamoDBExecutorBaseReview20261102Test {
     }
 
     @Test
+    public void bothClientsUseTheLatestCompleteBuilderValueForSubsequentDottedAttributes() {
+        final Map<String, AttributeValue> item = new LinkedHashMap<>();
+        item.put("address.city", s("old"));
+        item.put("address", new AttributeValue().withM(Map.of("city", s("Paris"))));
+        item.put("address.zip", s("75001"));
+
+        final Map<String, software.amazon.awssdk.services.dynamodb.model.AttributeValue> v2 = new LinkedHashMap<>();
+        v2.put("address.city", software.amazon.awssdk.services.dynamodb.model.AttributeValue.fromS("old"));
+        v2.put("address", software.amazon.awssdk.services.dynamodb.model.AttributeValue
+                .fromM(Map.of("city", software.amazon.awssdk.services.dynamodb.model.AttributeValue.fromS("Paris"))));
+        v2.put("address.zip", software.amazon.awssdk.services.dynamodb.model.AttributeValue.fromS("75001"));
+
+        for (final BuiltPerson person : List.of(DynamoDBExecutor.toEntity(item, BuiltPerson.class),
+                com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toEntity(v2, BuiltPerson.class))) {
+            assertEquals("Paris", person.getAddress().getCity());
+            assertEquals("75001", person.getAddress().getZip());
+        }
+
+        item.put("address", new AttributeValue().withNULL(true));
+        v2.put("address", software.amazon.awssdk.services.dynamodb.model.AttributeValue.fromNul(true));
+        for (final BuiltPerson person : List.of(DynamoDBExecutor.toEntity(item, BuiltPerson.class),
+                com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toEntity(v2, BuiltPerson.class))) {
+            assertNull(person.getAddress().getCity());
+            assertEquals("75001", person.getAddress().getZip());
+        }
+    }
+
+    @Test
     public void testDottedPath_BuilderTarget_WritesIntoOneNestedBean() {
         // Before this fix (and in earlier versions): ClassCastException "Cannot cast BuiltPerson$Builder to BuiltPerson", from the bean's
         // getter invoked on the builder.

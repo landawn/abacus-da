@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import org.junit.jupiter.api.Test;
@@ -395,7 +396,7 @@ class CassandraRowMappingTest {
         dataset.addRow(new Object[] { 3L, "Linus" });
         dataset.set(0, 1, "Ada L.");
         dataset.removeRow(1);
-        dataset.addColumn("upper", "name", (final String name) -> name.toUpperCase());
+        dataset.addColumn("upper", "name", (final String name) -> name.toUpperCase(Locale.ROOT));
 
         org.junit.jupiter.api.Assertions.assertAll(() -> assertEquals(2, dataset.size()), () -> assertEquals(List.of(1L, 3L), dataset.getColumn("id")),
                 () -> assertEquals(List.of("Ada L.", "Linus"), dataset.getColumn("name")),

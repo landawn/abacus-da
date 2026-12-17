@@ -61,16 +61,18 @@ public class CassandraNullValidationTest extends TestBase {
     }
 
     @Test
-    void codecsRejectMissingJavaClassAndRetainNullableValuesAndDeferredUdtState() {
+    void codecsRejectMissingTypesButRetainNullableValues() {
         assertThrows(IllegalArgumentException.class, () -> new CassandraExecutor.StringCodec<>(null));
 
         final CassandraExecutor.StringCodec<String> codec = new CassandraExecutor.StringCodec<>(String.class);
         assertEquals("NULL", codec.format(null));
         assertNull(codec.encode(null, null));
 
-        final CassandraExecutor.UDTCodec<?> udtCodec = CassandraExecutor.UDTCodec.create((UserDefinedType) null, List.class);
-        assertEquals("NULL", udtCodec.format(null));
-        assertThrows(NullPointerException.class, udtCodec::newUDTValue);
+        assertNull(codec.parse("nUlL"));
+        final IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                () -> CassandraExecutor.UDTCodec.create((UserDefinedType) null, List.class));
+        assertTrue(error.getMessage().contains("userType"));
+        assertEquals("NULL", CassandraExecutor.UDTCodec.create(mock(UserDefinedType.class), List.class).format(null));
     }
 
     @Test

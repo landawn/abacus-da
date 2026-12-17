@@ -38,16 +38,17 @@ public class AnyIncrementTest extends TestBase {
     // Construction and configuration
 
     @Test
-    public void testOf_familyMapConstructorRetainsNegativeTimestampAndExistingCells() {
+    public void testOf_familyMapConstructorValidatesTimestampAndPreservesExistingCells() {
         final byte[] row = Bytes.toBytes("row");
         final byte[] family = Bytes.toBytes("cf");
         final Cell cell = new KeyValue(row, family, Bytes.toBytes("q"), 42L, Bytes.toBytes(1L));
         final NavigableMap<byte[], List<Cell>> familyMap = new TreeMap<>(Bytes.BYTES_COMPARATOR);
         familyMap.put(family, List.of(cell));
 
-        final AnyIncrement increment = AnyIncrement.of(row, -1L, familyMap);
+        assertThrows(IllegalArgumentException.class, () -> AnyIncrement.of(row, -1L, familyMap));
+        final AnyIncrement increment = AnyIncrement.of(row, 0L, familyMap);
 
-        assertEquals(-1L, increment.getTimestamp());
+        assertEquals(0L, increment.getTimestamp());
         assertSame(familyMap, increment.val().getFamilyCellMap());
         assertSame(cell, increment.val().getFamilyCellMap().get(family).get(0));
         assertEquals(42L, cell.getTimestamp());
@@ -134,13 +135,8 @@ public class AnyIncrementTest extends TestBase {
         assertTrue(copy.hasFamilies());
     }
 
-    /**
-     * {@code of(Increment)} copies the attributes (TTL, return-results flag, custom attributes),
-     * the priority and the time range, but HBase's copy constructor does not carry over the
-     * durability level: the copy starts at {@code USE_DEFAULT} while the source keeps its own setting.
-     */
     @Test
-    public void testOf_copyExistingIncrement_copiesAttributesButResetsDurability() throws IOException {
+    public void testOf_copyExistingIncrement_preservesAttributesPriorityAndDurability() throws IOException {
         Increment orig = new Increment(Bytes.toBytes("k"));
         orig.setDurability(Durability.SKIP_WAL);
         orig.setTTL(5L);
@@ -157,7 +153,9 @@ public class AnyIncrementTest extends TestBase {
         assertFalse(copy.isReturnResults());
         assertEquals(7, copy.getPriority());
         assertArrayEquals(Bytes.toBytes("t"), copy.getAttribute("trace"));
-        assertEquals(Durability.USE_DEFAULT, copy.getDurability());
+        assertEquals(Durability.SKIP_WAL, copy.getDurability());
+        copy.setDurability(Durability.SYNC_WAL);
+        assertEquals(Durability.SYNC_WAL, copy.getDurability());
         assertEquals(Durability.SKIP_WAL, orig.getDurability());
     }
 

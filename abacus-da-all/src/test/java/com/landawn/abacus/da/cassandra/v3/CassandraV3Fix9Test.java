@@ -196,6 +196,10 @@ public class CassandraV3Fix9Test {
         }
 
         try (Fixture fixture = new Fixture(new CodecRegistry(), new String[] { "nums" }, DataType.list(DataType.cint()))) {
+            // A null inner element cannot establish an extra positional layer.
+            // Keep that invalid shape for the driver, as in the 4.x executor.
+            final List<Object> nested = List.of(Arrays.asList((Object) null));
+            assertEquals(nested, fixture.bind("UPDATE t SET nums = ?", nested)[0]);
             assertEquals(Arrays.asList(null, 1), fixture.bind("UPDATE t SET nums = ?", Arrays.asList(null, 1))[0]);
             assertNull(fixture.bind("UPDATE t SET nums = ?", Arrays.asList((Object) null))[0]);
             assertEquals(List.of(1, 2), fixture.bind("UPDATE t SET nums = ?", List.of(List.of(1, 2)))[0]);
@@ -210,9 +214,12 @@ public class CassandraV3Fix9Test {
      */
     @Test
     public void testSingleMarkerMapRuleWithRegisteredCodecs() {
-        try (Fixture fixture = new Fixture(instantRegistry(), new String[] { "ts" }, DataType.map(DataType.text(), DataType.timestamp()))) {
-            assertEquals(Map.of("ts", Instant.EPOCH), fixture.bind("UPDATE t SET ts = ? WHERE id = 1", Map.of("ts", Instant.EPOCH))[0]);
-            assertEquals(Map.of("x", Instant.EPOCH), fixture.bind("UPDATE t SET ts = ? WHERE id = 1", Map.of("x", Instant.EPOCH))[0]);
+        final var timestamps = TypeCodec.map(TypeCodec.varchar(), new InstantCodec());
+        try (var fixture = new CassandraBindingTestSupport.Fixture(instantRegistry(), new String[] { "ts" }, timestamps.getCqlType())) {
+            for (final var value : List.of(Map.of("ts", Instant.EPOCH), Map.of("x", Instant.EPOCH))) {
+                fixture.bind("UPDATE t SET ts = ? WHERE id = 1", value);
+                assertEquals(value, timestamps.deserialize(fixture.encoded[0], ProtocolVersion.V4));
+            }
         }
 
         try (Fixture fixture = new Fixture(new CodecRegistry(), new String[] { "ts" }, DataType.map(DataType.text(), DataType.timestamp()))) {

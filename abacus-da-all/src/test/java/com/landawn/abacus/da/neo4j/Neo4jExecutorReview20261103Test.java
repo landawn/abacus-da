@@ -141,6 +141,12 @@ public class Neo4jExecutorReview20261103Test {
         return statements.get(0);
     }
 
+    private static boolean mergesOnUuid(final String cypher, final String labels) {
+        // OGM 5.0.7 renders uuid bare. Later versions quote both the property and its row reference.
+        final String prefix = "UNWIND $rows as row MERGE (n:" + labels + "{";
+        return cypher.startsWith(prefix + "`uuid`: row.props.`uuid`})") || cypher.startsWith(prefix + "uuid: row.props.uuid})");
+    }
+
     @Test
     public void testCrossCallSaveOfPrimaryIndexEntityWithAddedLabelMergesOnAllLabels() {
         answerLoadsWith(node(42L, Map.of("uuid", "u-1", "name", "old"), KEYED_LABEL));
@@ -154,7 +160,7 @@ public class Neo4jExecutorReview20261103Test {
         final String cypher = onlySavedStatement().getStatement();
         // The MERGE pattern requires the new label too, which the stored node (graph ID 42) lacks: in Neo4j the pattern does
         // not match it, so a second node with uuid "u-1" is created (or a uniqueness constraint on uuid rejects the save).
-        assertAll(() -> assertTrue(cypher.startsWith("UNWIND $rows as row MERGE (n:`" + KEYED_LABEL + "`:`Vip`{`uuid`: row.props.`uuid`})"), cypher),
+        assertAll(() -> assertTrue(mergesOnUuid(cypher, "`" + KEYED_LABEL + "`:`Vip`"), cypher),
                 () -> assertFalse(cypher.contains("ID(n)=row.nodeId"), cypher));
     }
 
@@ -271,7 +277,7 @@ public class Neo4jExecutorReview20261103Test {
                 () -> assertTrue(sameSession.getStatement().contains("MATCH (n) WHERE ID(n)=row.nodeId"), sameSession.getStatement()),
                 () -> assertEquals(42L, firstRow(sameSession).get("nodeId")),
                 // a later executor call starts from an empty cache, so the node is created again
-                () -> assertTrue(acrossCalls.contains("MERGE (n:`" + KEYED_LABEL + "`{`uuid`: row.props.`uuid`})"), acrossCalls));
+                () -> assertTrue(mergesOnUuid(acrossCalls, "`" + KEYED_LABEL + "`"), acrossCalls));
     }
 
     @Test

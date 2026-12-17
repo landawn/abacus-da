@@ -38,6 +38,7 @@ import org.apache.hadoop.hbase.security.access.Permission;
 import org.apache.hadoop.hbase.security.visibility.Authorizations;
 
 import com.landawn.abacus.annotation.SuppressFBWarnings;
+import com.landawn.abacus.da.ValueWrappers;
 import com.landawn.abacus.da.cs;
 import com.landawn.abacus.util.N;
 
@@ -186,7 +187,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
     private static Get createSlicedGet(final Object rowKey, final int rowOffset, final int rowLength) {
         // Slice ByteBuffer directly without materializing all remaining bytes first, while preserving
         // Get(byte[], int, int) exception precedence (Mutation.checkRow -> Bytes.copy).
-        if (rowKey instanceof final ByteBuffer buf) {
+        if (ValueWrappers.unwrap(rowKey) instanceof final ByteBuffer buf) {
             if (rowLength == 0) {
                 throw new IllegalArgumentException("Row length is 0");
             }
@@ -203,13 +204,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
                         "Slice [" + rowOffset + ", " + ((long) rowOffset + rowLength) + ") out of bounds for length " + remaining);
             }
 
-            if (buf.hasArray()) {
-                System.arraycopy(buf.array(), buf.arrayOffset() + buf.position() + rowOffset, slice, 0, rowLength);
-            } else {
-                final ByteBuffer dup = buf.duplicate();
-                dup.position(dup.position() + rowOffset);
-                dup.get(slice);
-            }
+            buf.get(buf.position() + rowOffset, slice);
 
             return new Get(slice);
         }
@@ -264,7 +259,8 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      *
      * <p>This method constructs an exact row key from an offset/length slice of the converted
      * byte array. It is useful for composite or fixed-width key layouts; it does not perform
-     * prefix matching.</p>
+     * prefix matching. For a {@link ByteBuffer}, including one held in a value wrapper, the offset is relative
+     * to the current position. Only the selected bytes are copied and the position remains unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -477,18 +473,14 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * boolean has = get.hasFamilies();    // true
      * }</pre>
      *
-     * @param family the column family name to retrieve; encoded via
-     *               {@link HBaseExecutor#toFamilyQualifierBytes(String)} (a {@code null} family is
-     *               tolerated and forwarded to the underlying {@link Get} as a {@code null} array, but
-     *               HBase cannot serialize a {@code null} family: executing the get then fails with a
-     *               {@code NullPointerException} while the request is built)
+     * @param family the column family name, encoded as UTF-8
      * @return this AnyGet instance for method chaining
+     * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes
      * @see #addColumn(String, String)
      * @see #addFamily(byte[])
      */
-    public AnyGet addFamily(final String family) {
-        get().addFamily(toFamilyQualifierBytes(family));
-        return this;
+    public AnyGet addFamily(final String family) throws IllegalArgumentException {
+        return addFamily(toFamilyQualifierBytes(family));
     }
 
     /**
@@ -507,15 +499,14 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * int families = get.numFamilies();             // 1
      * }</pre>
      *
-     * @param family the column family name as a byte array; forwarded to the underlying {@link Get}
-     *               (a {@code null} array is tolerated here, but HBase cannot serialize it: executing
-     *               the get then fails with a {@code NullPointerException} while the request is built)
+     * @param family the column family name in bytes
      * @return this AnyGet instance for method chaining
+     * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes
      * @see #addFamily(String)
      * @see #addColumn(byte[], byte[])
      */
-    public AnyGet addFamily(final byte[] family) {
-        get().addFamily(family);
+    public AnyGet addFamily(final byte[] family) throws IllegalArgumentException {
+        get().addFamily(checkFamily(family));
         return this;
     }
 
@@ -536,21 +527,17 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * int families = get.numFamilies();   // 2 — two distinct families ("info", "stats")
      * }</pre>
      *
-     * @param family the column family name; encoded via
-     *               {@link HBaseExecutor#toFamilyQualifierBytes(String)} (a {@code null} family is
-     *               tolerated and forwarded to the underlying {@link Get} as a {@code null} array, but
-     *               HBase cannot serialize a {@code null} family: executing the get then fails with a
-     *               {@code NullPointerException} while the request is built)
+     * @param family the column family name, encoded as UTF-8
      * @param qualifier the column qualifier within the family; encoded via
      *                  {@link HBaseExecutor#toFamilyQualifierBytes(String)} (a {@code null}
      *                  qualifier is tolerated and stored by HBase as the empty qualifier)
      * @return this AnyGet instance for method chaining
+     * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes
      * @see #addFamily(String)
      * @see #addColumn(byte[], byte[])
      */
-    public AnyGet addColumn(final String family, final String qualifier) {
-        get().addColumn(toFamilyQualifierBytes(family), toFamilyQualifierBytes(qualifier));
-        return this;
+    public AnyGet addColumn(final String family, final String qualifier) throws IllegalArgumentException {
+        return addColumn(toFamilyQualifierBytes(family), toFamilyQualifierBytes(qualifier));
     }
 
     /**
@@ -569,17 +556,16 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * int families = get.numFamilies();                             // 1
      * }</pre>
      *
-     * @param family the column family name as a byte array; forwarded to the underlying {@link Get}
-     *               (a {@code null} array is tolerated here, but HBase cannot serialize it: executing
-     *               the get then fails with a {@code NullPointerException} while the request is built)
+     * @param family the column family name in bytes
      * @param qualifier the column qualifier as a byte array (a {@code null} array is tolerated and
      *                  stored by HBase as the empty qualifier)
      * @return this AnyGet instance for method chaining
+     * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes
      * @see #addColumn(String, String)
      * @see #addFamily(byte[])
      */
-    public AnyGet addColumn(final byte[] family, final byte[] qualifier) {
-        get().addColumn(family, qualifier);
+    public AnyGet addColumn(final byte[] family, final byte[] qualifier) throws IllegalArgumentException {
+        get().addColumn(checkFamily(family), qualifier);
         return this;
     }
 

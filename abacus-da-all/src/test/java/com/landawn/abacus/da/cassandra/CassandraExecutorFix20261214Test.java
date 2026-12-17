@@ -978,6 +978,10 @@ public class CassandraExecutorFix20261214Test {
             assertEquals(List.of(expected), bound.getObject(1));
             assertEquals(Map.of("k", expected), bound.getObject(2));
 
+            // A native first value can hide a later element that still needs conversion from the codec lookup.
+            final UdtValue mixed = (UdtValue) fixture.bind(mapOf("lv", List.of(expected, new float[] { 1.0f, 2.0f, 3.5f })), 1);
+            assertEquals(List.of(expected, expected), mixed.getObject(1));
+
             final IllegalArgumentException lossy = assertThrows(IllegalArgumentException.class, () -> fixture.bind(mapOf("v", List.of(1.0d, 2.0d, 1e300)), 1));
             assertNames(lossy, "v");
         }
@@ -1007,7 +1011,7 @@ public class CassandraExecutorFix20261214Test {
     /**
      * A {@code Set} of driver UDT values given for a {@code list} field of a UDT (or a {@code List} for a {@code set} field) is
      * copied into the field's kind; it failed with {@code CodecNotFoundException} unless an element was a field map. Two map keys
-     * written as the same UDT are named by their CQL text, not the driver value's identity.
+     * written as the same UDT are rejected with the parameter and the index of the duplicate entry.
      */
     @Test
     @SuppressWarnings({ "rawtypes", "unchecked" })
@@ -1022,12 +1026,13 @@ public class CassandraExecutorFix20261214Test {
         }
 
         final Map<Object, Object> keys = new LinkedHashMap<>();
+        keys.put(ADDR.newValue().setString(0, "other"), 0);
         keys.put(ADDR.newValue().setString(0, "s"), 1);
         keys.put(mapOf("street", "s"), 2);
 
         try (Fixture fixture = Fixture.of(DataTypes.mapOf(ADDR, DataTypes.INT, true))) {
             final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> fixture.bind(keys, 1));
-            assertTrue(e.getMessage().contains("keys {street:'s',zip:NULL} and {street=s}"), e.getMessage());
+            assertTrue(e.getMessage().contains("parameter 'c'") && e.getMessage().contains("key of entry 2"), e.getMessage());
         }
     }
 
@@ -1061,11 +1066,10 @@ public class CassandraExecutorFix20261214Test {
     /**
      * A vector element out of the range of its integer element type fails with {@code ArithmeticException}, as for an integer
      * column, now naming the parameter (and, in a UDT, the field by its path), as a lossy element's
-     * {@code IllegalArgumentException} does; the conversion's own exception named neither. Two colliding vector map keys of which
-     * one is an array name the array by its elements, not by its identity.
+     * {@code IllegalArgumentException} does. For colliding vector keys, report the entry index without printing the input array.
      */
     @Test
-    public void testAnOutOfRangeVectorElementNamesTheParameterAndAnArrayKeyIsNamedByItsElements() {
+    public void vectorErrorsIdentifyTheParameterAndTheDuplicateKeyIndex() {
         try (Fixture fixture = Fixture.of(DataTypes.vectorOf(DataTypes.INT, 2))) {
             final ArithmeticException e = assertThrows(ArithmeticException.class, () -> fixture.bind(List.of(Long.MAX_VALUE, 1L), 1));
             assertTrue(e.getMessage().contains("parameter 'c'") && e.getMessage().contains("vector<int, 2>"), e.getMessage());
@@ -1091,7 +1095,8 @@ public class CassandraExecutorFix20261214Test {
             keys.put(List.of(1.0f, 2.0f), 1);
             keys.put(new Float[] { 1.0f, 2.0f }, 2);
             final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> fixture.bind(keys, 1));
-            assertTrue(e.getMessage().contains("[1.0, 2.0] and [1.0, 2.0]") && !e.getMessage().contains("[Ljava"), e.getMessage());
+            assertTrue(e.getMessage().contains("key of entry 1") && e.getMessage().contains("vector<float, 2>"), e.getMessage());
+            assertFalse(e.getMessage().contains("[1.0, 2.0]") || e.getMessage().contains("[Ljava"), e.getMessage());
         }
     }
 

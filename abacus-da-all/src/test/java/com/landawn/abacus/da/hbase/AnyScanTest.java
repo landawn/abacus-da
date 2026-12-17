@@ -722,37 +722,36 @@ public class AnyScanTest extends TestBase {
         return org.apache.hadoop.hbase.shaded.protobuf.ProtobufUtil.toScan(scan.val());
     }
 
-    /**
-     * Pins the null-family docs of addFamily/addColumn/setColumnFamilyTimeRange: the null is accepted and stored here,
-     * but HBase cannot serialize it, so building the request fails with NullPointerException.
-     */
     @Test
-    public void testNullFamily_acceptedHereButFailsWhenScanRequestIsBuilt_sliceF() {
-        assertEquals(1, AnyScan.create().addFamily((String) null).numFamilies());
+    public void invalidFamiliesAreRejectedBeforeChangingTheQuery() {
+        final AnyScan query = AnyScan.create();
+        for (final String name : new String[] { null, "", "f".repeat(128), "é".repeat(64) }) {
+            final byte[] family = name == null ? null : Bytes.toBytes(name);
+            assertThrows(IllegalArgumentException.class, () -> query.addFamily(name));
+            assertThrows(IllegalArgumentException.class, () -> query.addFamily(family));
+            assertThrows(IllegalArgumentException.class, () -> query.addColumn(name, "q"));
+            assertThrows(IllegalArgumentException.class, () -> query.addColumn(family, Bytes.toBytes("q")));
+            assertThrows(IllegalArgumentException.class, () -> query.setColumnFamilyTimeRange(name, 1L, 2L));
+            assertThrows(IllegalArgumentException.class, () -> query.setColumnFamilyTimeRange(family, 1L, 2L));
+        }
 
-        assertThrows(NullPointerException.class, () -> toProto(AnyScan.create().addFamily((String) null)));
-        assertThrows(NullPointerException.class, () -> toProto(AnyScan.create().addFamily((byte[]) null)));
-        assertThrows(NullPointerException.class, () -> toProto(AnyScan.create().addColumn((String) null, "q")));
-        assertThrows(NullPointerException.class, () -> toProto(AnyScan.create().addColumn((byte[]) null, Bytes.toBytes("q"))));
-        assertThrows(NullPointerException.class, () -> toProto(AnyScan.create().setColumnFamilyTimeRange((String) null, 1L, 2L)));
-        assertThrows(NullPointerException.class, () -> toProto(AnyScan.create().setColumnFamilyTimeRange((byte[]) null, 1L, 2L)));
+        assertEquals(0, query.numFamilies());
+        assertTrue(query.getColumnFamilyTimeRange().isEmpty());
     }
 
-    /** Pins the "an empty or null family is accepted here" doc: the empty family is serialized as an empty family name. */
     @Test
-    public void testEmptyFamily_isSerializedWhenScanRequestIsBuilt_sliceF() throws Exception {
-        final org.apache.hadoop.hbase.shaded.protobuf.generated.ClientProtos.Scan wholeFamily = toProto(AnyScan.create().addFamily(""));
-        assertEquals(1, wholeFamily.getColumnCount());
-        assertTrue(wholeFamily.getColumn(0).getFamily().isEmpty());
+    public void maximumFamilyLengthAndEmptyQualifierCanBeSerialized() throws Exception {
+        final String name = "é".repeat(63) + "x";
+        final var wholeFamily = toProto(AnyScan.create().addFamily(name));
+        assertEquals(127, wholeFamily.getColumn(0).getFamily().size());
         assertEquals(0, wholeFamily.getColumn(0).getQualifierCount());
 
-        final org.apache.hadoop.hbase.shaded.protobuf.generated.ClientProtos.Scan oneColumn = toProto(
-                AnyScan.create().addColumn(new byte[0], Bytes.toBytes("q")).setColumnFamilyTimeRange("", 1L, 2L));
-        assertEquals(1, oneColumn.getColumnCount());
-        assertTrue(oneColumn.getColumn(0).getFamily().isEmpty());
-        assertArrayEquals(Bytes.toBytes("q"), oneColumn.getColumn(0).getQualifier(0).toByteArray());
-        assertEquals(1, oneColumn.getCfTimeRangeCount());
-        assertTrue(oneColumn.getCfTimeRange(0).getColumnFamily().isEmpty());
+        final var column = toProto(AnyScan.create().addColumn(Bytes.toBytes(name), null).setColumnFamilyTimeRange(name, 1L, 2L));
+        assertEquals(1, column.getColumnCount());
+        assertEquals(127, column.getColumn(0).getFamily().size());
+        assertTrue(column.getColumn(0).getQualifier(0).isEmpty());
+        assertEquals(1, column.getCfTimeRangeCount());
+        assertEquals(127, column.getCfTimeRange(0).getColumnFamily().size());
     }
 
     /** Pins the setScanMetricsEnabled doc: disabling also turns off per-region metrics enabled on the wrapped Scan. */
@@ -868,28 +867,80 @@ public class AnyScanTest extends TestBase {
                 () -> assertArrayEquals(Bytes.toBytes("a"), AnyScan.create().withStartRow(java.util.Optional.of("a")).getStartRow()));
     }
 
-    // ---- 2026-10-24 r2 sliceN ----
-
-    /**
-     * Pins the documented prefix-scan caveat: the computed bounds are a forward scan's ({@code [prefix, next-prefix)}) and are
-     * not swapped by {@code setReversed(true)}, called before or after. A reversed scan reads from its start row (upper bound)
-     * down to its stop row (lower bound, exclusive), and here the stop row sorts above the start row, so no row qualifies.
-     */
     @Test
-    public void testPrefixScanBounds_areNotSwappedForAReversedScan_r2sliceN() {
-        final AnyScan reversedAfter = AnyScan.create().setStartStopRowForPrefixScan("user_").setReversed(true);
-        final AnyScan reversedBefore = AnyScan.create().setReversed(true).setStartStopRowForPrefixScan("user_");
+    public void reversedPrefixScansPreserveTheRangeInEitherCallOrder() throws java.io.IOException {
+        final byte[] lower = Bytes.toBytes("user_");
+        final byte[] upper = Bytes.toBytes("user`");
 
-        org.junit.jupiter.api.Assertions.assertAll( //
-                () -> assertTrue(reversedAfter.isReversed()), //
-                () -> assertTrue(reversedBefore.isReversed()), //
-                () -> assertArrayEquals(Bytes.toBytes("user_"), reversedAfter.getStartRow()),
-                () -> assertArrayEquals(Bytes.toBytes("user`"), reversedAfter.getStopRow()),
-                () -> assertArrayEquals(Bytes.toBytes("user_"), reversedBefore.getStartRow()),
-                () -> assertArrayEquals(Bytes.toBytes("user`"), reversedBefore.getStopRow()), () -> assertTrue(reversedAfter.includeStartRow()), //
-                () -> assertFalse(reversedAfter.includeStopRow()),
-                // the reversed range (stop, start] is empty: the stop row sorts above the start row
-                () -> assertTrue(Bytes.compareTo(reversedAfter.getStopRow(), reversedAfter.getStartRow()) > 0));
+        for (final AnyScan scan : new AnyScan[] { AnyScan.create().setStartStopRowForPrefixScan(lower).setReversed(true),
+                AnyScan.create().setReversed(true).setStartStopRowForPrefixScan(lower) }) {
+            final var request = toProto(scan);
+            assertTrue(request.getReversed());
+            assertArrayEquals(upper, request.getStartRow().toByteArray());
+            assertFalse(request.getIncludeStartRow());
+            assertArrayEquals(lower, request.getStopRow().toByteArray());
+            assertTrue(request.getIncludeStopRow());
+            assertFalse(request.hasFilter());
+
+            final byte[] successor = scan.getStartRow();
+            assertSame(scan, scan.setReversed(true));
+            assertSame(successor, scan.getStartRow());
+            scan.setReversed(false);
+            assertSame(lower, scan.getStartRow());
+            assertTrue(scan.includeStartRow());
+            assertSame(successor, scan.getStopRow());
+            assertFalse(scan.includeStopRow());
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    @Test
+    public void reversedPrefixScansHandleOverflowAndEmptyPrefixes() {
+        final byte[] prefix = { 'a', (byte) 0xff };
+        final AnyScan scan = AnyScan.create().setReversed(true).setRowPrefixFilter(prefix);
+        assertArrayEquals(Bytes.toBytes("b"), scan.getStartRow());
+        assertFalse(scan.includeStartRow());
+        assertSame(prefix, scan.getStopRow());
+        assertTrue(scan.includeStopRow());
+
+        final byte[] lastPrefix = { (byte) 0xff, (byte) 0xff };
+        scan.setStartStopRowForPrefixScan(lastPrefix);
+        assertUnboundedStart_sliceN(scan, true);
+        assertSame(lastPrefix, scan.getStopRow());
+        assertTrue(scan.includeStopRow());
+        scan.setReversed(false);
+        assertSame(lastPrefix, scan.getStartRow());
+        assertUnboundedStop_sliceN(scan, false);
+
+        for (final Object empty : new Object[] { null, "", java.util.Optional.empty() }) {
+            scan.setReversed(true).setStartStopRowForPrefixScan(prefix).setStartStopRowForPrefixScan(empty);
+            assertUnboundedStart_sliceN(scan, true);
+            assertUnboundedStop_sliceN(scan.setReversed(false), false);
+        }
+    }
+
+    @Test
+    public void reversingPreservesExplicitAndExternallyModifiedBounds() {
+        final AnyScan explicit = AnyScan.create().setStartStopRowForPrefixScan("a").withStartRow("z").setReversed(true);
+        assertArrayEquals(Bytes.toBytes("z"), explicit.getStartRow());
+        assertArrayEquals(Bytes.toBytes("b"), explicit.getStopRow());
+
+        final AnyScan external = AnyScan.create().setStartStopRowForPrefixScan("a");
+        external.val().withStopRow(Bytes.toBytes("0"));
+        external.setReversed(true);
+        assertArrayEquals(Bytes.toBytes("a"), external.getStartRow());
+        assertArrayEquals(Bytes.toBytes("0"), external.getStopRow());
+
+        final AnyScan flags = AnyScan.create().setStartStopRowForPrefixScan("a");
+        flags.val().withStartRow(flags.getStartRow(), false);
+        flags.setReversed(true);
+        assertArrayEquals(Bytes.toBytes("a"), flags.getStartRow());
+        assertFalse(flags.includeStartRow());
+        assertFalse(flags.includeStopRow());
+
+        final AnyScan unchanged = AnyScan.create().setStartStopRowForPrefixScan("a");
+        assertThrows(IllegalArgumentException.class, () -> unchanged.withStopRow(new byte[32768]));
+        assertArrayEquals(Bytes.toBytes("b"), unchanged.setReversed(true).getStartRow());
     }
 
     // ---- 2026-10-27 sliceN ----

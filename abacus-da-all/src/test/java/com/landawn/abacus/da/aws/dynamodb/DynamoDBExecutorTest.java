@@ -1744,7 +1744,7 @@ public class DynamoDBExecutorTest extends DynamoDBExecutorTestSupport {
      * creatable row class (TreeMap, LinkedList, TreeSet, and the HashMap/ArrayList of the Map/List interfaces) is still returned as
      * the factory builds it. A row class that the stand-in cannot be converted to (EnumMap, whose keys must be enums, or
      * AbstractQueue) now fails with IllegalArgumentException where the earlier code returned HashMap/LinkedList rows typed as that class;
-     * ImmutableBiMap and ImmutableCollection still fail as before, and an empty result converts nothing.
+     * ImmutableBiMap and ImmutableCollection wrap populated buffers, and an empty result converts nothing.
      */
     @Test
     @SuppressWarnings({ "rawtypes", "unchecked" })
@@ -1805,9 +1805,9 @@ public class DynamoDBExecutorTest extends DynamoDBExecutorTestSupport {
                 () -> assertEquals(ArrayList.class, DynamoDBExecutor.toList(queryResult, List.class).get(0).getClass()),
                 () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toList(queryResult, java.util.EnumMap.class)),
                 () -> assertThrows(IllegalArgumentException.class, () -> executor.getItem(table, key, java.util.AbstractQueue.class)),
-                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toList(queryResult, com.landawn.abacus.util.ImmutableBiMap.class)),
-                () -> assertThrows(IllegalArgumentException.class,
-                        () -> DynamoDBExecutor.toList(queryResult, com.landawn.abacus.util.ImmutableCollection.class)),
+                () -> assertEquals(expectedMap, DynamoDBExecutor.toList(queryResult, com.landawn.abacus.util.ImmutableBiMap.class).getFirst()),
+                () -> assertEquals(List.of("a", "2"),
+                        new ArrayList<>(DynamoDBExecutor.toList(queryResult, com.landawn.abacus.util.ImmutableCollection.class).getFirst())),
                 () -> assertTrue(DynamoDBExecutor.toList(new QueryResult().withItems(new ArrayList<>()), java.util.EnumMap.class).isEmpty()));
     }
 

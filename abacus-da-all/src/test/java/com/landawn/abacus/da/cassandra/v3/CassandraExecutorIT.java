@@ -17,16 +17,18 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
-import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import com.datastax.driver.core.BatchStatement;
@@ -40,10 +42,13 @@ import com.datastax.driver.core.ResultSet;
 import com.datastax.driver.core.Row;
 import com.datastax.driver.core.Session;
 import com.datastax.driver.core.Statement;
+import com.datastax.driver.core.UDTValue;
 import com.datastax.driver.core.UserType;
 import com.datastax.driver.core.policies.DefaultRetryPolicy;
 import com.datastax.driver.core.policies.FallthroughRetryPolicy;
 import com.landawn.abacus.da.TestBase;
+import com.landawn.abacus.da.cassandra.CassandraIntegrationFixture;
+import com.landawn.abacus.da.cassandra.CassandraIntegrationFixture.BinaryRow;
 import com.landawn.abacus.da.cassandra.CqlMapper;
 import com.landawn.abacus.da.cassandra.v3.CassandraExecutor.StatementSettings;
 import com.landawn.abacus.da.cassandra.v3.CassandraExecutor.UDTCodec;
@@ -59,45 +64,22 @@ import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.NamingPolicy;
 import com.landawn.abacus.util.stream.Stream;
 
+/** Runs against a disposable Cassandra instance initialized with src/test/resources/cassandra/simplex.cql. */
 public class CassandraExecutorIT extends TestBase {
-
-    /*
-    
-    https://stackoverflow.com/questions/50810922/how-to-connect-my-java-application-to-cassandra-running-through-docker
-    run command from windows Command:
-    docker run --name cassandra -p 9042:9042 cassandra:5.0
-    docker start cassandra
-    
-    CREATE KEYSPACE IF NOT EXISTS simplex WITH replication  = {'class':'SimpleStrategy', 'replication_factor':3};
-    DROP TYPE IF EXISTS simplex.fullname;
-    DROP TYPE IF EXISTS simplex.address;
-    DROP TABLE IF EXISTS simplex.users;
-    CREATE TYPE IF NOT EXISTS simplex.fullname(firstName text, lastName text);
-    CREATE TYPE IF NOT EXISTS simplex.address(street text, city text, zipCode int);
-    CREATE TABLE IF NOT EXISTS simplex.users(id uuid PRIMARY KEY, name frozen <fullname>, addresses map<text, frozen <address>>, someDate varchar, last_update_time time, created_time timestamp, bytes list<tinyint>, shorts set<smallint>);
-    CREATE TABLE IF NOT EXISTS simplex.users(id uuid PRIMARY KEY, name text, addresses text);
-    
-    CREATE TABLE IF NOT EXISTS simplex.songs (id uuid PRIMARY KEY, title text, album text, artist text, tags set<text>, data blob);
-    CREATE TABLE IF NOT EXISTS simplex.playlists (id uuid, title text, album text,  artist text, song_id uuid, PRIMARY KEY (id, title, album, artist));
-    
-     */
-
-    static final String collectionName = "testData";
-
     private static Cluster cluster;
     private static CassandraExecutor cassandraExecutor;
 
-    @org.junit.jupiter.api.BeforeAll
+    @BeforeAll
     static void openTestSession() {
         final CodecRegistry codecRegistry = new CodecRegistry();
-        cluster = Cluster.builder().withCodecRegistry(codecRegistry).addContactPointsWithPorts(new InetSocketAddress("127.0.0.1", 9042)).build();
+        cluster = Cluster.builder().withCodecRegistry(codecRegistry).addContactPointsWithPorts(CassandraIntegrationFixture.CONTACT_POINT).build();
         codecRegistry.register(UDTCodec.create(cluster, "simplex", "fullname", Users.Name.class));
         codecRegistry.register(UDTCodec.create(cluster, "simplex", "address", Users.Address.class));
         cassandraExecutor = new CassandraExecutor(cluster.connect());
         cassandraExecutor.registerTypeCodec(LocalDateTime.class);
     }
 
-    @org.junit.jupiter.api.AfterAll
+    @AfterAll
     static void closeTestSession() {
         if (cassandraExecutor != null) {
             cassandraExecutor.close();
@@ -109,7 +91,7 @@ public class CassandraExecutorIT extends TestBase {
     @Test
     public void test_executorSettingsDoNotMutateSharedPreparedStatement() {
         // Own the cluster so even a failing old implementation cannot contaminate other tests' prepared statements.
-        try (Cluster reviewCluster = Cluster.builder().addContactPoint("127.0.0.1").build();
+        try (Cluster reviewCluster = Cluster.builder().addContactPointsWithPorts(CassandraIntegrationFixture.CONTACT_POINT).build();
              Session reviewSession = reviewCluster.connect()) {
             final CassandraExecutor defaults = new CassandraExecutor(reviewSession);
             try {
@@ -149,6 +131,19 @@ public class CassandraExecutorIT extends TestBase {
                 defaults.close();
             }
         }
+    }
+
+    @Test
+    public void findFirstReadsBinaryAndDecimalValuesFromText() {
+        final BinaryRow row = cassandraExecutor.findFirst(BinaryRow.class, CassandraIntegrationFixture.SELECT_ROW).get();
+        CassandraIntegrationFixture.assertBinaryRow(row);
+    }
+
+    @Test
+    public void listReadsBinaryAndDecimalValuesFromText() {
+        final List<BinaryRow> rows = cassandraExecutor.list(BinaryRow.class, CassandraIntegrationFixture.SELECT_ROW);
+        assertEquals(1, rows.size());
+        CassandraIntegrationFixture.assertBinaryRow(rows.getFirst());
     }
 
     @Test
@@ -206,11 +201,11 @@ public class CassandraExecutorIT extends TestBase {
 
         List<Users> dbUsers = cassandraExecutor.async().list(Users.class, "SELECT * FROM simplex.users").get();
         N.println(dbUsers);
-        cassandraExecutor.async().delete(Users.class, Filters.in("id", N.map(dbUsers, Users::getId)));
+        cassandraExecutor.async().delete(Users.class, Filters.in("id", N.map(dbUsers, Users::getId))).get();
     }
 
     @Test
-    public void test_delete() {
+    public void test_delete() throws Exception {
         Users user = createUser();
 
         String sql = NSC.insertInto(Users.class).build().query();
@@ -233,7 +228,10 @@ public class CassandraExecutorIT extends TestBase {
         cassandraExecutor.execute(cql, ids.get(1));
         assertTrue(cassandraExecutor.get(Users.class, ids.get(1)).isEmpty());
 
-        assertFalse(cassandraExecutor.get(Users.class, ids.get(2)).isEmpty());
+        final Map<String, UUID> key = Map.of("id", ids.get(2));
+        assertEquals(ids.get(2), cassandraExecutor.get(Users.class, key).get().getId());
+        assertEquals(ids.get(2), cassandraExecutor.async().gett(Users.class, List.of("id"), key).get().getId());
+        assertTrue(cassandraExecutor.async().exists(Users.class, key).get());
         cassandraExecutor.execute(cql, ids.get(2));
         assertTrue(cassandraExecutor.get(Users.class, N.asMap("id", ids.get(2))).isEmpty());
 
@@ -366,40 +364,32 @@ public class CassandraExecutorIT extends TestBase {
 
     @Test
     public void test_query() {
-        Song song = new Song();
-        song.setId(UUID.fromString("756716f7-2e54-4715-9f00-91dcbea6cf50"));
-        song.setTitle("La Petite Tonkinoise");
-        song.setAlbum("Bye Bye Blackbird");
-        song.setArtist("Joséphine Baker");
-        song.setTags(N.asSet("jazz", "2013"));
+        final Song song = CassandraIntegrationFixture.newSong();
 
-        ResultSet resultSet = cassandraExecutor.execute("INSERT INTO simplex.songs (id, title, album, artist, tags)  VALUES (?, ?, ?, ?, ?)", song.getId(),
-                song.getTitle(), song.getAlbum(), song.getArtist(), N.stringOf(song.getTags()));
+        final ResultSet resultSet = cassandraExecutor.execute("INSERT INTO simplex.songs (id, title, album, artist, tags)  VALUES (?, ?, ?, ?, ?)",
+                song.getId(), song.getTitle(), song.getAlbum(), song.getArtist(), song.getTags());
 
-        N.println(resultSet.one());
+        assertTrue(resultSet.wasApplied());
 
         assertTrue(cassandraExecutor.exists("SELECT * FROM simplex.songs WHERE id = ?", song.getId()));
 
         assertEquals(1, cassandraExecutor.count("SELECT count(*) FROM simplex.songs WHERE id = ?", song.getId()));
 
         Song dbSong = cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = ?", song.getId()).orElse(null);
-        N.println(dbSong);
-        assertEquals(song.getId(), dbSong.getId());
+        assertEquals(song, dbSong);
 
-        Map<String, Object> map = cassandraExecutor.findFirst(Map.class, "SELECT * FROM simplex.songs WHERE id = ?", song.getId()).orElse(null);
-        N.println(map);
+        final Map<?, ?> map = cassandraExecutor.findFirst(Map.class, "SELECT * FROM simplex.songs WHERE id = ?", song.getId()).orElse(null);
         assertEquals(song.getId(), map.get("id"));
+        assertEquals(song.getTags(), map.get("tags"));
 
-        Dataset dataset = cassandraExecutor.query("SELECT * FROM simplex.songs WHERE id = 756716f7-2e54-4715-9f00-91dcbea6cf50;");
-        dataset.println();
+        final Dataset dataset = cassandraExecutor.query("SELECT * FROM simplex.songs WHERE id = ?", song.getId());
         assertEquals(song.getId(), dataset.get("id"));
+        assertEquals(song.getTags(), dataset.get("tags"));
 
-        UUID uuid = cassandraExecutor.queryForSingleValue(UUID.class, "SELECT id FROM simplex.songs WHERE id = ?", song.getId()).orElse(null);
-        N.println(uuid);
+        final UUID uuid = cassandraExecutor.queryForSingleValue(UUID.class, "SELECT id FROM simplex.songs WHERE id = ?", song.getId()).orElse(null);
         assertEquals(song.getId(), uuid);
 
-        String strUUID = cassandraExecutor.queryForSingleValue(String.class, "SELECT id FROM simplex.songs WHERE id = ?", song.getId()).orElse(null);
-        N.println(strUUID);
+        final String strUUID = cassandraExecutor.queryForSingleValue(String.class, "SELECT id FROM simplex.songs WHERE id = ?", song.getId()).orElse(null);
         assertEquals(song.getId().toString(), strUUID);
 
         assertTrue(cassandraExecutor.exists("SELECT * FROM simplex.songs WHERE id = ?", song.getId()));
@@ -410,82 +400,67 @@ public class CassandraExecutorIT extends TestBase {
 
     @Test
     public void test_find() {
-        Song song = new Song();
-        song.setId(UUID.fromString("756716f7-2e54-4715-9f00-91dcbea6cf50"));
-        song.setTitle("La Petite Tonkinoise");
-        song.setAlbum("Bye Bye Blackbird");
-        song.setArtist("Joséphine Baker");
-        song.setTags(N.asSet("jazz", "2013"));
+        final Song song = CassandraIntegrationFixture.newSong();
 
-        ResultSet resultSet = cassandraExecutor.execute("INSERT INTO simplex.songs (id, title, album, artist, tags)  VALUES (?, ?, ?, ?, ?)", song.getId(),
-                song.getTitle(), song.getAlbum(), song.getArtist(), N.stringOf(song.getTags()));
+        final ResultSet resultSet = cassandraExecutor.execute("INSERT INTO simplex.songs (id, title, album, artist, tags)  VALUES (?, ?, ?, ?, ?)",
+                song.getId(), song.getTitle(), song.getAlbum(), song.getArtist(), song.getTags());
 
-        N.println(resultSet.one());
+        assertTrue(resultSet.wasApplied());
 
         assertTrue(cassandraExecutor.exists("SELECT * FROM simplex.songs WHERE id = ?", song.getId()));
 
         assertEquals(1, cassandraExecutor.count("SELECT count(*) FROM simplex.songs WHERE id = ?", song.getId()));
 
-        List<Song> dbSongs = cassandraExecutor.list(Song.class, "SELECT * FROM simplex.songs WHERE id = ?", song.getId());
-        N.println(dbSongs);
-        assertEquals(song.getId(), dbSongs.get(0).getId());
+        final List<Song> dbSongs = cassandraExecutor.list(Song.class, "SELECT * FROM simplex.songs WHERE id = ?", song.getId());
+        assertEquals(1, dbSongs.size());
+        assertEquals(song, dbSongs.getFirst());
 
-        List<Map<String, String>> maps = (List) cassandraExecutor.list(Map.class, "SELECT * FROM simplex.songs WHERE id = ?", song.getId());
-        N.println(maps);
-        assertEquals(song.getId(), maps.get(0).get("id"));
+        final var maps = cassandraExecutor.list(Map.class, "SELECT * FROM simplex.songs WHERE id = ?", song.getId());
+        assertEquals(1, maps.size());
+        assertEquals(song.getId(), maps.getFirst().get("id"));
+        assertEquals(song.getTags(), maps.getFirst().get("tags"));
 
         List<String> strs = cassandraExecutor.list(String.class, "SELECT title FROM simplex.songs WHERE id = ?", song.getId());
-        N.println(strs);
         assertEquals(song.getTitle(), strs.get(0));
 
         cassandraExecutor.execute("DELETE FROM simplex.songs WHERE id = ?", song.getId());
         assertFalse(cassandraExecutor.exists("SELECT * FROM simplex.songs WHERE id = ?", song.getId()));
     }
 
-    /**
-     *
-     * @throws InterruptedException
-     * @throws ExecutionException
-     */
     @Test
     public void test_query_async() throws InterruptedException, ExecutionException {
-        Song song = new Song();
-        song.setId(UUID.fromString("756716f7-2e54-4715-9f00-91dcbea6cf50"));
-        song.setTitle("La Petite Tonkinoise");
-        song.setAlbum("Bye Bye Blackbird");
-        song.setArtist("Joséphine Baker");
-        song.setTags(N.asSet("jazz", "2013"));
+        final Song song = CassandraIntegrationFixture.newSong();
 
-        ResultSet resultSet = cassandraExecutor.execute("INSERT INTO simplex.songs (id, title, album, artist, tags)  VALUES (?, ?, ?, ?, ?)", song.getId(),
-                song.getTitle(), song.getAlbum(), song.getArtist(), N.stringOf(song.getTags()));
+        final ResultSet resultSet = cassandraExecutor.execute("INSERT INTO simplex.songs (id, title, album, artist, tags)  VALUES (?, ?, ?, ?, ?)",
+                song.getId(), song.getTitle(), song.getAlbum(), song.getArtist(), song.getTags());
 
-        N.println(resultSet.one());
+        assertTrue(resultSet.wasApplied());
 
         assertTrue(cassandraExecutor.async().exists("SELECT * FROM simplex.songs WHERE id = ?", song.getId()).get());
 
         assertEquals(1, cassandraExecutor.async().count("SELECT count(*) FROM simplex.songs WHERE id = ?", song.getId()).get().longValue());
 
         Song dbSong = cassandraExecutor.async().findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = ?", song.getId()).get().orElse(null);
-        N.println(dbSong);
-        assertEquals(song.getId(), dbSong.getId());
+        assertEquals(song, dbSong);
 
-        Map<String, Object> map = cassandraExecutor.async().findFirst(Map.class, "SELECT * FROM simplex.songs WHERE id = ?", song.getId()).get().orElse(null);
-        N.println(map);
+        final Map<?, ?> map = cassandraExecutor.async().findFirst(Map.class, "SELECT * FROM simplex.songs WHERE id = ?", song.getId()).get().orElse(null);
         assertEquals(song.getId(), map.get("id"));
+        assertEquals(song.getTags(), map.get("tags"));
 
-        Dataset dataset = cassandraExecutor.async().query("SELECT * FROM simplex.songs WHERE id = 756716f7-2e54-4715-9f00-91dcbea6cf50;").get();
-        dataset.println();
+        final Dataset dataset = cassandraExecutor.async().query("SELECT * FROM simplex.songs WHERE id = ?", song.getId()).get();
         assertEquals(song.getId(), dataset.get("id"));
+        assertEquals(song.getTags(), dataset.get("tags"));
 
-        UUID uuid = cassandraExecutor.async().queryForSingleValue(UUID.class, "SELECT id FROM simplex.songs WHERE id = ?", song.getId()).get().orElse(null);
-        N.println(uuid);
+        final UUID uuid = cassandraExecutor.async()
+                .queryForSingleValue(UUID.class, "SELECT id FROM simplex.songs WHERE id = ?", song.getId())
+                .get()
+                .orElse(null);
         assertEquals(song.getId(), uuid);
 
-        String strUUID = cassandraExecutor.async()
+        final String strUUID = cassandraExecutor.async()
                 .queryForSingleValue(String.class, "SELECT id FROM simplex.songs WHERE id = ?", song.getId())
                 .get()
                 .orElse(null);
-        N.println(strUUID);
         assertEquals(song.getId().toString(), strUUID);
 
         assertTrue(cassandraExecutor.exists("SELECT * FROM simplex.songs WHERE id = ?", song.getId()));
@@ -496,70 +471,51 @@ public class CassandraExecutorIT extends TestBase {
 
     @Test
     public void test_parameterized() {
-        Song song = new Song();
-        song.setId(UUID.fromString("756716f7-2e54-4715-9f00-91dcbea6cf50"));
-        song.setTitle("La Petite Tonkinoise");
-        song.setAlbum("Bye Bye Blackbird");
-        song.setArtist("Joséphine Baker");
-        song.setTags(N.asSet("jazz", "2013"));
+        final Song song = CassandraIntegrationFixture.newSong();
 
         cassandraExecutor.execute("INSERT INTO simplex.songs (id, title, album, artist, tags)  VALUES (#{id}, #{title}, #{album}, #{artist}, #{tags});", song);
 
         Song dbSong = cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = ?", song.getId()).orElse(null);
-        N.println(dbSong);
-        assertEquals(song.getId(), dbSong.getId());
+        assertEquals(song, dbSong);
 
         dbSong = cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = ?", N.asList(song.getId())).orElse(null);
-        N.println(dbSong);
-        assertEquals(song.getId(), dbSong.getId());
+        assertEquals(song, dbSong);
 
         dbSong = cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = ?", N.asMap("id", song.getId())).orElse(null);
-        N.println(dbSong);
-        assertEquals(song.getId(), dbSong.getId());
+        assertEquals(song, dbSong);
 
         dbSong = cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = ?", song).orElse(null);
-        N.println(dbSong);
-        assertEquals(song.getId(), dbSong.getId());
+        assertEquals(song, dbSong);
 
         dbSong = cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = #{id}", song.getId()).orElse(null);
-        N.println(dbSong);
-        assertEquals(song.getId(), dbSong.getId());
+        assertEquals(song, dbSong);
 
         dbSong = cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = #{id}", N.asList(song.getId())).orElse(null);
-        N.println(dbSong);
-        assertEquals(song.getId(), dbSong.getId());
+        assertEquals(song, dbSong);
 
         dbSong = cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = #{id}", N.asMap("id", song.getId())).orElse(null);
-        N.println(dbSong);
-        assertEquals(song.getId(), dbSong.getId());
+        assertEquals(song, dbSong);
 
         dbSong = cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = #{id}", song).orElse(null);
-        N.println(dbSong);
-        assertEquals(song.getId(), dbSong.getId());
+        assertEquals(song, dbSong);
 
         dbSong = cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = :id", song.getId()).orElse(null);
-        N.println(dbSong);
-        assertEquals(song.getId(), dbSong.getId());
+        assertEquals(song, dbSong);
 
         dbSong = cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = :id", N.asList(song.getId())).orElse(null);
-        N.println(dbSong);
-        assertEquals(song.getId(), dbSong.getId());
+        assertEquals(song, dbSong);
 
         dbSong = cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = :id", N.asMap("id", song.getId())).orElse(null);
-        N.println(dbSong);
-        assertEquals(song.getId(), dbSong.getId());
+        assertEquals(song, dbSong);
 
         dbSong = cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = :id", song).orElse(null);
-        N.println(dbSong);
-        assertEquals(song.getId(), dbSong.getId());
+        assertEquals(song, dbSong);
 
         dbSong = cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = :a", song.getId()).orElse(null);
-        N.println(dbSong);
-        assertEquals(song.getId(), dbSong.getId());
+        assertEquals(song, dbSong);
 
         dbSong = cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = :a", N.asList(song.getId())).orElse(null);
-        N.println(dbSong);
-        assertEquals(song.getId(), dbSong.getId());
+        assertEquals(song, dbSong);
 
         try {
             cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = :a", N.asMap("id", song.getId()));
@@ -576,60 +532,46 @@ public class CassandraExecutorIT extends TestBase {
         }
 
         dbSong = cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = ?", song.getId().toString()).orElse(null);
-        N.println(dbSong);
-        assertEquals(song.getId(), dbSong.getId());
+        assertEquals(song, dbSong);
 
         dbSong = cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = ?", N.asList(song.getId().toString())).orElse(null);
-        N.println(dbSong);
-        assertEquals(song.getId(), dbSong.getId());
+        assertEquals(song, dbSong);
 
         dbSong = cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = ?", N.asMap("id", song.getId().toString())).orElse(null);
-        N.println(dbSong);
-        assertEquals(song.getId(), dbSong.getId());
+        assertEquals(song, dbSong);
 
         dbSong = cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = ?", song).orElse(null);
-        N.println(dbSong);
-        assertEquals(song.getId(), dbSong.getId());
+        assertEquals(song, dbSong);
 
         dbSong = cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = #{id}", song.getId().toString()).orElse(null);
-        N.println(dbSong);
-        assertEquals(song.getId(), dbSong.getId());
+        assertEquals(song, dbSong);
 
         dbSong = cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = #{id}", N.asList(song.getId().toString())).orElse(null);
-        N.println(dbSong);
-        assertEquals(song.getId(), dbSong.getId());
+        assertEquals(song, dbSong);
 
         dbSong = cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = #{id}", N.asMap("id", song.getId().toString())).orElse(null);
-        N.println(dbSong);
-        assertEquals(song.getId(), dbSong.getId());
+        assertEquals(song, dbSong);
 
         dbSong = cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = #{id}", song).orElse(null);
-        N.println(dbSong);
-        assertEquals(song.getId(), dbSong.getId());
+        assertEquals(song, dbSong);
 
         dbSong = cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = :id", song.getId().toString()).orElse(null);
-        N.println(dbSong);
-        assertEquals(song.getId(), dbSong.getId());
+        assertEquals(song, dbSong);
 
         dbSong = cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = :id", N.asList(song.getId().toString())).orElse(null);
-        N.println(dbSong);
-        assertEquals(song.getId(), dbSong.getId());
+        assertEquals(song, dbSong);
 
         dbSong = cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = :id", N.asMap("id", song.getId().toString())).orElse(null);
-        N.println(dbSong);
-        assertEquals(song.getId(), dbSong.getId());
+        assertEquals(song, dbSong);
 
         dbSong = cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = :id", song).orElse(null);
-        N.println(dbSong);
-        assertEquals(song.getId(), dbSong.getId());
+        assertEquals(song, dbSong);
 
         dbSong = cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = :a", song.getId().toString()).orElse(null);
-        N.println(dbSong);
-        assertEquals(song.getId(), dbSong.getId());
+        assertEquals(song, dbSong);
 
         dbSong = cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = :a", N.asList(song.getId().toString())).orElse(null);
-        N.println(dbSong);
-        assertEquals(song.getId(), dbSong.getId());
+        assertEquals(song, dbSong);
 
         try {
             cassandraExecutor.findFirst(Song.class, "SELECT * FROM simplex.songs WHERE id = :a", N.asMap("id", song.getId().toString()));
@@ -987,6 +929,37 @@ public class CassandraExecutorIT extends TestBase {
     }
 
     @Test
+    public void preparedAddressMapMixesRegisteredAndNativeValuesInEitherOrder() {
+        final Users.Address address = new Users.Address();
+        address.setStreet("Oak");
+        address.setZipCode(123);
+        final UDTValue nativeAddress = lookupUDT("address").newValue().setString("street", "Elm").setInt("zipcode", 456);
+        final String query = "UPDATE simplex.users SET addresses = ? WHERE id = ? IF addresses = ?";
+        final UUID id = UUID.randomUUID();
+        for (final boolean nativeFirst : List.of(false, true)) {
+            final Map<String, Object> input = new LinkedHashMap<>();
+            input.put("home", nativeFirst ? nativeAddress : address);
+            input.put("work", nativeFirst ? address : nativeAddress);
+            // Two independently encoded values, separated by an ordinary UUID.
+            final Map<String, Object> condition = new LinkedHashMap<>();
+            condition.put("home", input.get("work"));
+            condition.put("work", input.get("home"));
+
+            // Decode the prepared bytes with the driver's native codec. The
+            // statement is never executed, so the fixture table remains unchanged.
+            final BoundStatement statement = (BoundStatement) cassandraExecutor.prepareStatement(query, input, id, condition);
+            final Map<String, UDTValue> values = statement.getMap(0, String.class, UDTValue.class);
+            assertEquals(id, statement.getUUID(1));
+            assertEquals(nativeAddress, values.get(nativeFirst ? "home" : "work"));
+            final UDTValue encoded = values.get(nativeFirst ? "work" : "home");
+            assertEquals("Oak", encoded.getString("street"));
+            assertEquals(123, encoded.getInt("zipcode"));
+            assertEquals(Map.of("home", values.get("work"), "work", values.get("home")), statement.getMap(2, String.class, UDTValue.class));
+            assertSame(nativeFirst ? nativeAddress : address, input.get("home"));
+        }
+    }
+
+    @Test
     public void test_v3_UDTCodec_create_fromUserType_returnsCodec() {
         UDTCodec<Users.Name> codec = UDTCodec.create(lookupUDT("fullname"), Users.Name.class);
         assertNotNull(codec);
@@ -1289,7 +1262,7 @@ public class CassandraExecutorIT extends TestBase {
 
     @Test
     public void test_v3_close_onIndependentExecutor() {
-        Cluster cluster = Cluster.builder().addContactPointsWithPorts(new InetSocketAddress("127.0.0.1", 9042)).build();
+        Cluster cluster = Cluster.builder().addContactPointsWithPorts(CassandraIntegrationFixture.CONTACT_POINT).build();
         CassandraExecutor closeExec = new CassandraExecutor(cluster.connect());
         closeExec.close();
         assertTrue(closeExec.session().isClosed());
@@ -1297,7 +1270,7 @@ public class CassandraExecutorIT extends TestBase {
 
     @Test
     public void test_v3_close_idempotent() {
-        Cluster cluster = Cluster.builder().addContactPointsWithPorts(new InetSocketAddress("127.0.0.1", 9042)).build();
+        Cluster cluster = Cluster.builder().addContactPointsWithPorts(CassandraIntegrationFixture.CONTACT_POINT).build();
         CassandraExecutor closeExec = new CassandraExecutor(cluster.connect());
         closeExec.close();
         closeExec.close();

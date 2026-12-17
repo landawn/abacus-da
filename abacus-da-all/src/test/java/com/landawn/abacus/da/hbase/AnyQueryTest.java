@@ -37,11 +37,7 @@ public class AnyQueryTest extends TestBase {
 
     // Updates and deletes
 
-    /**
-     * Null-tolerant paths inherited from HBase are preserved: a null filter clears the filter, a
-     * null consistency is stored as-is, and a null column family is accepted for a per-family time
-     * range.
-     */
+    /** A null filter clears the filter and a null consistency is stored as supplied. */
     @Test
     public void testNullTolerantSetters_preserved() {
         AnyGet get = AnyGet.of("row").setFilter(new FirstKeyOnlyFilter()).setFilter(null);
@@ -49,10 +45,6 @@ public class AnyQueryTest extends TestBase {
 
         get.setConsistency(null);
         assertNull(get.getConsistency());
-
-        get.setColumnFamilyTimeRange((String) null, 1L, 2L);
-        get.setColumnFamilyTimeRange((byte[]) null, 1L, 2L);
-        assertEquals(1, get.getColumnFamilyTimeRange().size());
     }
 
     @Test
@@ -300,11 +292,13 @@ public class AnyQueryTest extends TestBase {
         assertEquals(0, get.val().getColumnFamilyTimeRange().size());
     }
 
-    /** Pins the setColumnFamilyTimeRange doc: a null family is accepted here but cannot be serialized for execution. */
     @Test
-    public void testSetColumnFamilyTimeRange_nullFamily_failsWhenRequestIsBuilt_sliceP() {
-        AnyGet get = AnyGet.of("row").setColumnFamilyTimeRange((String) null, 1L, 2L);
-        assertThrows(NullPointerException.class, () -> org.apache.hadoop.hbase.shaded.protobuf.ProtobufUtil.toGet(get.val()));
+    public void invalidColumnFamilyTimeRangesLeavePreviousSettingsIntact() {
+        final AnyGet get = AnyGet.of("row").setColumnFamilyTimeRange("cf", 1L, 2L);
+        assertThrows(IllegalArgumentException.class, () -> get.setColumnFamilyTimeRange((String) null, 3L, 4L));
+        assertThrows(IllegalArgumentException.class, () -> get.setColumnFamilyTimeRange((byte[]) null, 3L, 4L));
+        assertEquals(1, get.getColumnFamilyTimeRange().size());
+        assertEquals(1L, get.getColumnFamilyTimeRange().get(Bytes.toBytes("cf")).getMin());
     }
 
     // ---- 2026-10-27 sliceP ----

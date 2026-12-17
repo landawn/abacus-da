@@ -74,6 +74,21 @@ import com.landawn.abacus.util.u.Optional;
  */
 public class CassandraV3Fix20261214Test {
 
+    @Test
+    public void mixedTimeValuesAreConvertedInUdtFieldsAndColumns() {
+        final List<Object> input = List.of(123L, LocalTime.of(1, 2, 3));
+        final List<Long> expected = List.of(123L, NANOS);
+
+        try (Fixture fixture = Fixture.of(WRAP)) {
+            assertEquals(expected, ((UDTValue) fixture.bind(mapOf("lt", input), 1)).getList("lt", Long.class));
+        }
+
+        try (Fixture fixture = Fixture.of(DataType.list(DataType.time()))) {
+            assertEquals(expected, fixture.bind(input, 1));
+            assertEquals(List.of(NANOS), fixture.bind(List.of(LocalTime.of(1, 2, 3)), 1));
+        }
+    }
+
     private static final CodecRegistry REGISTRY = new CodecRegistry();
     private static final UserType ADDR = userType(REGISTRY, "addr", "street", DataType.text(), "zip", DataType.cint());
     private static final UserType OUTER = userType(REGISTRY, "outer", "name", DataType.text(), "inn", ADDR, "items", DataType.list(ADDR, true));

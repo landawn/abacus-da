@@ -1347,16 +1347,30 @@ class MongoDBBaseReview20261118Test {
     @AccessFieldByMethod
     public static class Chain {
         static final int COPY_DEPTH = 65;
+        static final int LENGTH = 70;
 
         private int depth;
         private int nextSets;
         private Chain next;
         private String value;
 
+        public Chain() {
+            // Start with attached children. A missing branch is now built bottom up,
+            // so it does not exercise a getter returning a defensive copy.
+            Chain node = this;
+            for (int i = 1; i <= LENGTH; i++) {
+                node.setNext(new Chain(i));
+                node = node.next;
+            }
+        }
+
+        private Chain(final int depth) {
+            this.depth = depth;
+        }
+
         public Chain getNext() {
             if (depth == COPY_DEPTH && next != null) {
-                final Chain copy = new Chain();
-                copy.depth = next.depth;
+                final Chain copy = new Chain(next.depth);
                 copy.next = next.next;
                 copy.value = next.value;
                 return copy;
@@ -1391,7 +1405,7 @@ class MongoDBBaseReview20261118Test {
      */
     @Test
     void toEntity_dottedPathDeeperThan64Segments_setsOnlyTheCopiedIntermediateAgain() {
-        final int depth = 70;
+        final int depth = Chain.LENGTH;
         final String key = String.join(".", Collections.nCopies(depth, "next")) + ".value";
 
         final Chain root = MongoDBBase.toEntity(new Document(key, "v"), Chain.class);

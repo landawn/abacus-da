@@ -3,9 +3,11 @@ package com.landawn.abacus.da.mongodb;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
 
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -22,6 +24,65 @@ import com.mongodb.BasicDBObject;
 import com.mongodb.client.MongoIterable;
 
 public class MongoMixedRowRegressionTest extends TestBase {
+
+    @Test
+    public void scalarProjectionsReadEachRowsOwnKeyAndKeepNullRowsDistinctFromMissingFields() {
+        final Map<String, Object> first = new IdentityHashMap<>();
+        final Map<String, Object> second = new IdentityHashMap<>();
+        first.put(new String("value"), 7);
+        second.put(new String("value"), 8L);
+        assertEquals(List.of(7L, 8L), MongoDBBase.toList(iterable(List.of(first, second)), Long.class));
+
+        first.clear();
+        first.put(new String("_id"), 4L);
+        assertEquals(List.of(4, 5), MongoDBBase.toList(iterable(List.of(first, Map.of("_id", 5))), int.class));
+        final List<?> rows = Arrays.asList(null, first, new Document(), second, first);
+        assertEquals(Arrays.asList(null, 0, 0, 8, 0), MongoDBBase.toList(iterable(rows), int.class));
+        assertEquals(Arrays.asList(7, null), MongoDBBase.toList(iterable(List.of(new Document(null, 7), Map.of("_id", 5))), Integer.class));
+    }
+
+    @Test
+    public void datasetProjectionUsesStringEqualityForIdentityMapColumnsAndPaths() {
+        final Map<String, Object> row = new IdentityHashMap<>();
+        final Map<String, Object> nested = new IdentityHashMap<>();
+        nested.put(new String("b"), 4);
+        row.put(new String("value"), 2);
+        row.put(new String("a"), nested);
+        final List<?> rows = List.of(new Document("value", 1).append("a", new Document("b", 3)), row);
+
+        assertEquals(List.of(1, 2), MongoDBBase.extractData(rows, Map.class).getColumn("value"));
+        assertEquals(List.of(1, 2), MongoDBBase.extractData(List.of("value"), rows, Map.class).getColumn("value"));
+        assertEquals(List.of(1, 2), MongoDBBase.extractData(List.of("value"), rows, Object.class).getColumn("value"));
+        assertEquals(List.of(3, 4), MongoDBBase.extractData(List.of("a.b"), rows, Object.class).getColumn("a.b"));
+    }
+
+    @Test
+    public void duplicateIdentityMapKeysAreRejectedBeforeSelectingAnArbitraryIdentifier() {
+        final Map<String, Object> row = new IdentityHashMap<>();
+        row.put(new String("_id"), "first");
+        row.put(new String("_id"), "second");
+
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toList(iterable(List.of(row)), String.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toList(iterable(List.of(row)), AnnotatedRow.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.extractData(List.of(row), Map.class));
+    }
+
+    @Test
+    public void mapRowsConvertKeysBeforeTheTargetComparatorSeesThem() {
+        final Document fields = new Document("1", 7).append("2", 8);
+        final Map<Long, Long> expected = Map.of(1L, 7L, 2L, 8L);
+        assertEquals(expected, MongoDBBase.readRow(fields, NumericKeyMap.class));
+        assertEquals(List.of(expected), MongoDBBase.toList(iterable(List.of(fields)), NumericKeyMap.class));
+        assertEquals(new Document("1", 7).append("2", 8), fields);
+    }
+
+    @Test
+    public void mapRowsNeverDropAFieldThatCollidesInTheTarget() {
+        final Document fields = new Document("x", 1).append("X", 2);
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.readRow(fields, IgnoreCaseMap.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toList(iterable(List.of(fields)), IgnoreCaseMap.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.readRow(new Document("1", 1).append("01", 2), NumericKeyMap.class));
+    }
 
     @Test
     public void documentAndMapRowsConvertToBeansInEitherOrder() {
@@ -203,6 +264,22 @@ public class MongoMixedRowRegressionTest extends TestBase {
         final MongoIterable<Object> result = mock(MongoIterable.class);
         MongoIterableStubs.stubRows(result, rows);
         return result;
+    }
+
+    public static class NumericKeyMap extends TreeMap<Long, Long> {
+        private static final long serialVersionUID = 1L;
+
+        public NumericKeyMap() {
+            super(Comparator.comparingLong(Long::longValue));
+        }
+    }
+
+    public static class IgnoreCaseMap extends TreeMap<String, Long> {
+        private static final long serialVersionUID = 1L;
+
+        public IgnoreCaseMap() {
+            super(String.CASE_INSENSITIVE_ORDER);
+        }
     }
 
     public static class Row {

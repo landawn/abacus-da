@@ -44,6 +44,7 @@ import com.datastax.oss.driver.api.core.cql.PreparedStatement;
 import com.datastax.oss.driver.api.core.cql.ResultSet;
 import com.datastax.oss.driver.api.core.cql.Statement;
 import com.datastax.oss.driver.api.core.data.UdtValue;
+import com.datastax.oss.driver.api.core.detach.AttachmentPoint;
 import com.datastax.oss.driver.api.core.type.DataType;
 import com.datastax.oss.driver.api.core.type.DataTypes;
 import com.datastax.oss.driver.api.core.type.UserDefinedType;
@@ -397,6 +398,26 @@ public class CassandraExecutorFix20261121Test {
         final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> setUdtField(udt, 0, ABOVE_MAX));
         assertTrue(failure.getMessage().startsWith("Cannot set LocalDate value " + ABOVE_MAX + " to UDT field 'day' (index 0) of CQL type date"),
                 failure.getMessage());
+    }
+
+    @Test
+    public void aRegisteredDateCodecInsideAnotherWrapperStillChecksTheUdtFieldRange() {
+        final DefaultCodecRegistry registry = new DefaultCodecRegistry("nested-optional-date");
+        registry.register(ExtraTypeCodecs.optionalOf(TypeCodecs.DATE));
+        final AttachmentPoint attachment = mock(AttachmentPoint.class);
+        when(attachment.getCodecRegistry()).thenReturn(registry);
+        when(attachment.getProtocolVersion()).thenReturn(ProtocolVersion.V4);
+        final UserDefinedType type = new UserDefinedTypeBuilder("ks", "dates").withField("day", DataTypes.DATE).build();
+        type.attach(attachment);
+        final var codec = CassandraExecutor.UDTCodec.create(type, Map.class);
+
+        // The registry accepts Optional, so encoding stops after removing just the outer Holder.
+        final var valid = codec.encode(Map.of("day", Holder.of(Optional.of(MAX_DAY))), ProtocolVersion.V4);
+        assertEquals(MAX_DAY, codec.decode(valid, ProtocolVersion.V4).get("day"));
+        final IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                () -> codec.encode(Map.of("day", Holder.of(Optional.of(ABOVE_MAX))), ProtocolVersion.V4));
+        assertTrue(error.getMessage().contains("UDT field 'day' (index 0)"), error.getMessage());
+        assertTrue(error.getMessage().contains(ABOVE_MAX.toString()), error.getMessage());
     }
 
     // A text codec for a List that accepts it only if every element is a String: its accepts(Object) looks beyond the first element.

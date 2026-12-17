@@ -273,7 +273,7 @@ public class AsyncCassandraExecutorTest extends TestBase {
         // (passthrough) without mapping or first-column extraction.
         final ResultSet resultSet = mock(ResultSet.class);
         final Row row = mock(Row.class);
-        when(resultSet.all()).thenReturn(Arrays.asList(row));
+        when(resultSet.iterator()).thenReturn(List.of(row).iterator());
 
         final List<Object> result = CassandraExecutor.toList(resultSet, Object.class);
 
@@ -733,11 +733,8 @@ public class AsyncCassandraExecutorTest extends TestBase {
         final BiFunction<ColumnDefinitions, Row, String> rowMapper = (cd, r) -> "X";
         when(mockExecutor.createRowMapper(eq(rowMapper))).thenReturn(r -> "X");
 
-        ContinuableFuture<Stream<String>> future = async.stream("SELECT * FROM t WHERE id = ?", rowMapper, 1);
-        Stream<String> stream = future.get();
-        Iterator<String> it = stream.iterator();
-        assertTrue(it.hasNext());
-        assertEquals("X", it.next());
+        final ContinuableFuture<Stream<String>> future = async.stream("SELECT * FROM t WHERE id = ?", rowMapper, 1);
+        assertEquals(Collections.singletonList("X"), future.get().toList());
     }
 
     @Test

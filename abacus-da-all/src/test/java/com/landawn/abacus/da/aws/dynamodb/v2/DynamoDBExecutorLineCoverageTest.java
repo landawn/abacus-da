@@ -26,7 +26,6 @@ import java.util.logging.Logger;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.logging.LoggerFactory;
-import com.landawn.abacus.util.InternalUtil;
 import com.landawn.abacus.util.stream.Stream;
 
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
@@ -126,17 +125,14 @@ class DynamoDBExecutorLineCoverageTest extends DynamoDBExecutorTestSupport {
         when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(QueryResponse.builder().build());
         when(mockDynamoDbClient.scan(any(ScanRequest.class))).thenReturn(ScanResponse.builder().build());
 
-        try (Stream<?> query = executor.stream(QueryRequest.builder().tableName("Users").build(), Map.class);
-             Stream<?> scan = executor.scan(ScanRequest.builder().tableName("Users").build(), Map.class)) {
-            final Iterator<?> queryPages = com.landawn.abacus.da.aws.dynamodb.DynamoDBExecutorLineCoverageTest.pageIterator(query, DynamoDBExecutor.class);
-            final Iterator<?> scanPages = com.landawn.abacus.da.aws.dynamodb.DynamoDBExecutorLineCoverageTest.pageIterator(scan, DynamoDBExecutor.class);
-
-            assertFalse(queryPages.hasNext());
-            assertFalse(scanPages.hasNext());
-            final NoSuchElementException queryEnd = assertThrows(NoSuchElementException.class, queryPages::next);
-            final NoSuchElementException scanEnd = assertThrows(NoSuchElementException.class, scanPages::next);
-            assertEquals(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX, queryEnd.getMessage());
-            assertEquals(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX, scanEnd.getMessage());
+        try (Stream<?> query = executor.stream(QueryRequest.builder().tableName("Users").build());
+             Stream<?> scan = executor.scan(ScanRequest.builder().tableName("Users").build())) {
+            final Iterator<?> queryRows = query.iterator();
+            final Iterator<?> scanRows = scan.iterator();
+            assertFalse(queryRows.hasNext());
+            assertFalse(scanRows.hasNext());
+            assertThrows(NoSuchElementException.class, queryRows::next);
+            assertThrows(NoSuchElementException.class, scanRows::next);
         }
     }
 

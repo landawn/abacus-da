@@ -1407,14 +1407,12 @@ public class HBaseExecutorStaticTest extends TestBase {
     }
 
     @Test
-    public void testExecutor_isNotAutoCloseable_explicitCloseReleasesResources() throws Exception {
+    public void testExecutor_explicitCloseReleasesResources() throws Exception {
         Connection conn = mock(Connection.class);
         Admin admin = mock(Admin.class);
         when(conn.getAdmin()).thenReturn(admin);
 
-        // Like the other executor families, HBaseExecutor deliberately does NOT implement
-        // AutoCloseable; resources are released via an explicit close() call.
-        assertFalse(AutoCloseable.class.isAssignableFrom(HBaseExecutor.class));
+        assertTrue(AutoCloseable.class.isAssignableFrom(HBaseExecutor.class));
 
         HBaseExecutor executor = new HBaseExecutor(conn);
         executor.close();

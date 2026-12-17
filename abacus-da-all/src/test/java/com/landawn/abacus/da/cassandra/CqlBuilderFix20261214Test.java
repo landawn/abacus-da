@@ -29,8 +29,8 @@ import com.landawn.abacus.query.condition.Condition;
  * line comment ends only at a line break, so a statement that ended inside the comment was rejected by Cassandra ("mismatched
  * character '&lt;EOF&gt;'"), and text written after the comment on the same line was silently part of it: {@code set(a).append("// c")
  * .set(b)} rendered {@code SET a = ? // c, b = ?} and the server never wrote {@code b}. A raw expression ({@code where(String)},
- * {@code onlyIf(String)}, {@code Filters.expr(...)}, an expression value) whose rendered text ends inside a {@code --} comment the
- * parent builder does not see as one ({@code fl = [']'] -- c}) gets the line break too.
+ * {@code onlyIf(String)}, {@code Filters.expr(...)}, an expression value) also keeps later clauses outside a comment
+ * after a CQL literal such as {@code fl = [']'] -- c}.
  */
 public class CqlBuilderFix20261214Test {
 
@@ -125,14 +125,11 @@ public class CqlBuilderFix20261214Test {
     }
 
     /**
-     * Raw expressions ending in a {@code --} comment that the parent builder does not see as one, on table {@code t2} with
-     * primary key {@code (id, fl)}, {@code fl frozen<list<text>>}, {@code a int}, {@code l list<text>}, {@code s text}. The
-     * parent's tokenizer reads {@code [']']} as a bracket-quoted identifier that ends inside the string, so it emitted the
-     * rest, the comment included, as written and without a line break: the LIMIT, IF, {@code AND} operand, next SET
-     * assignment or VALUES item written next became comment text. Each one is valid CQL: it was executed or prepared on a live
-     * Cassandra 5 server, and its LIMIT/IF was honoured.
+     * A closing bracket inside a CQL string used to confuse the SQL tokenizer. It retained a trailing comment,
+     * which could then swallow a LIMIT, IF, AND, SET assignment or VALUES item. The comment is now handled
+     * like any other trailing comment in a raw expression.
      */
-    static List<Case> rawExpressionsEndingInAHiddenComment() {
+    static List<Case> rawExpressionsEndingInAComment() {
         final List<Case> cases = new ArrayList<>();
         final Map<String, Object> setList = new LinkedHashMap<>();
         setList.put("l", Filters.expr("[']'] -- c"));
@@ -143,47 +140,45 @@ public class CqlBuilderFix20261214Test {
         insertRow.put("a", 5);
         final Condition xRow = Filters.and(Filters.eq("id", 1), Filters.eq("fl", Filters.expr("['x']")));
 
-        cases.add(new Case("where(String) limit", "SELECT a FROM t2 WHERE id = 1 AND fl >= [']'] -- c\n LIMIT 1", true,
+        cases.add(new Case("where(String) limit", "SELECT a FROM t2 WHERE id = 1 AND fl >= [']'] LIMIT 1", true,
                 () -> SCCB.select("a").from("t2").where("id = 1 AND fl >= [']'] -- c").limit(1).build().query()));
-        cases.add(new Case("where(expr) limit", "SELECT a FROM t2 WHERE id = 1 AND fl >= ['[a]'] -- c\n LIMIT 1", true,
+        cases.add(new Case("where(expr) limit", "SELECT a FROM t2 WHERE id = 1 AND fl >= ['[a]'] LIMIT 1", true,
                 () -> SCCB.select("a").from("t2").where(Filters.expr("id = 1 AND fl >= ['[a]'] -- c")).limit(1).build().query()));
-        cases.add(new Case("expression value limit", "SELECT a FROM t2 WHERE id = 1 AND fl >= [']'] -- c\n LIMIT 1", true,
+        cases.add(new Case("expression value limit", "SELECT a FROM t2 WHERE id = 1 AND fl >= [']'] LIMIT 1", true,
                 () -> SCCB.select("a")
                         .from("t2")
                         .where(Filters.and(Filters.eq("id", 1), Filters.ge("fl", Filters.expr("[']'] -- c"))))
                         .limit(1)
                         .build()
                         .query()));
-        cases.add(new Case("orderBy", "SELECT a FROM t2 WHERE id = 1 AND fl >= [']'] -- c\n ORDER BY fl", true,
+        cases.add(new Case("orderBy", "SELECT a FROM t2 WHERE id = 1 AND fl >= [']'] ORDER BY fl", true,
                 () -> SCCB.select("a").from("t2").where("id = 1 AND fl >= [']'] -- c").orderBy("fl").build().query()));
-        cases.add(new Case("allowFiltering", "SELECT a FROM t2 WHERE a = 0 AND fl = [']'] -- c\n ALLOW FILTERING", true,
+        cases.add(new Case("allowFiltering", "SELECT a FROM t2 WHERE a = 0 AND fl = [']'] ALLOW FILTERING", true,
                 () -> SCCB.select("a").from("t2").where("a = 0 AND fl = [']'] -- c").allowFiltering().build().query()));
-        cases.add(new Case("junction", "SELECT a FROM t2 WHERE fl >= [']'] -- c\n AND id = 1", true,
+        cases.add(new Case("junction", "SELECT a FROM t2 WHERE fl >= [']'] AND id = 1", true,
                 () -> SCCB.select("a").from("t2").where(Filters.and(Filters.expr("fl >= [']'] -- c"), Filters.eq("id", 1))).build().query()));
-        cases.add(new Case("delete onlyIf", "DELETE FROM t2 WHERE id = 1 AND fl = [']'] -- c\n IF a = 99 -- audit\n", true,
+        cases.add(new Case("delete onlyIf", "DELETE FROM t2 WHERE id = 1 AND fl = [']'] IF a = 99 -- audit\n", true,
                 () -> SCCB.deleteFrom("t2").where("id = 1 AND fl = [']'] -- c").onlyIf(Filters.eq("a", 99)).append("-- audit").build().query()));
-        cases.add(new Case("delete ifExists", "DELETE FROM t2 WHERE id = 1 AND fl = ['q]'] -- c\n IF EXISTS", true,
+        cases.add(new Case("delete ifExists", "DELETE FROM t2 WHERE id = 1 AND fl = ['q]'] IF EXISTS", true,
                 () -> SCCB.deleteFrom("t2").where("id = 1 AND fl = ['q]'] -- c").ifExists().build().query()));
-        cases.add(new Case("update onlyIf", "UPDATE t2 SET a = ? WHERE id = 1 AND fl = [']'] -- c\n IF a = ?", true,
+        cases.add(new Case("update onlyIf", "UPDATE t2 SET a = ? WHERE id = 1 AND fl = [']'] IF a = ?", true,
                 () -> PSC.update("t2").set(Map.of("a", 7)).where("id = 1 AND fl = [']'] -- c").onlyIf(Filters.eq("a", 99)).build().query()));
-        cases.add(new Case("set continued", "UPDATE t2 SET l = [']'] -- c\n, a = 9 WHERE id = 1 AND fl = ['x']", true,
+        cases.add(new Case("set continued", "UPDATE t2 SET l = [']'], a = 9 WHERE id = 1 AND fl = ['x']", true,
                 () -> SCCB.update("t2").set(setList).where(xRow).build().query()));
-        cases.add(new Case("insert value", "INSERT INTO t2 (id, fl, a) VALUES (2, [']'] -- c\n, 5)", true,
-                () -> SCCB.insert(insertRow).into("t2").build().query()));
-        cases.add(new Case("onlyIf(String) ends the statement", "UPDATE t2 SET a = 7 WHERE id = 1 AND fl = ['x'] IF l = [']'] -- c\n", true,
+        cases.add(new Case("insert value", "INSERT INTO t2 (id, fl, a) VALUES (2, [']'], 5)", true, () -> SCCB.insert(insertRow).into("t2").build().query()));
+        cases.add(new Case("onlyIf(String) ends the statement", "UPDATE t2 SET a = 7 WHERE id = 1 AND fl = ['x'] IF l = [']']", true,
                 () -> SCCB.update("t2").set(Map.of("a", 7)).where(xRow).onlyIf("l = [']'] -- c").build().query()));
-        // The parent already ends the comment after a backslash-ended literal: one line break, not two.
-        cases.add(new Case("backslash literal", "SELECT a FROM t2 WHERE id = 1 AND s = 'C:\\' -- c\n LIMIT 1 ALLOW FILTERING", true,
+        cases.add(new Case("backslash literal", "SELECT a FROM t2 WHERE id = 1 AND s = 'C:\\' LIMIT 1 ALLOW FILTERING", true,
                 () -> SCCB.select("a").from("t2").where("id = 1 AND s = 'C:\\' -- c").limit(1).allowFiltering().build().query()));
 
         return cases;
     }
 
     @Test
-    public void rawExpressionEndingInACommentTheParentDoesNotSeeIsEndedWithALineBreak() {
+    public void rawExpressionTrailingCommentKeepsFollowingClauses() {
         final List<Executable> checks = new ArrayList<>();
 
-        for (final Case c : rawExpressionsEndingInAHiddenComment()) {
+        for (final Case c : rawExpressionsEndingInAComment()) {
             checks.add(() -> assertEquals(c.expected(), c.cql().get(), c.label()));
         }
 

@@ -3,7 +3,6 @@ package com.landawn.abacus.da.aws.dynamodb;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -104,11 +103,8 @@ public class DynamoDBExecutorReview20261103Test extends DynamoDBExecutorTestSupp
         }
     }
 
-    // A dotted attribute through a collection property is left to the dependency's path setter: in a mutable target it adds the
-    // bean it creates to the collection; in a builder-built target it reads
-    // the property from the builder and fails the item with ClassCastException.
     @Test
-    public void toEntity_dottedPathThroughCollection_mutableTargetAddsBeanBuilderTargetFails() {
+    public void toEntity_dottedPathThroughCollection_addsBeanToMutableAndBuilderTargets() {
         final Map<String, AttributeValue> item = new LinkedHashMap<>();
         item.put("addresses.city", new AttributeValue("Paris"));
 
@@ -120,7 +116,11 @@ public class DynamoDBExecutorReview20261103Test extends DynamoDBExecutorTestSupp
             final List<Address> addresses = new ArrayList<>(executorRows(item));
             assertEquals(1, addresses.size());
             assertEquals("Paris", addresses.get(0).getCity());
-        }, () -> assertThrows(ClassCastException.class, () -> DynamoDBExecutor.toEntity(item, BuiltBook.class)));
+        }, () -> {
+            final List<Address> addresses = DynamoDBExecutor.toEntity(item, BuiltBook.class).getAddresses();
+            assertEquals(1, addresses.size());
+            assertEquals("Paris", addresses.getFirst().getCity());
+        });
     }
 
     // The same rule through the row mapper of the list/stream/getItem paths.

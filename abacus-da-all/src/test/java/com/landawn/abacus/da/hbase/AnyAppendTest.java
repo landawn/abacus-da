@@ -37,16 +37,17 @@ public class AnyAppendTest extends TestBase {
     // Construction and configuration
 
     @Test
-    public void testOf_familyMapConstructorRetainsNegativeTimestampAndExistingCells() {
+    public void testOf_familyMapConstructorValidatesTimestampAndPreservesExistingCells() {
         final byte[] row = Bytes.toBytes("row");
         final byte[] family = Bytes.toBytes("cf");
         final Cell cell = new KeyValue(row, family, Bytes.toBytes("q"), 42L, Bytes.toBytes("value"));
         final NavigableMap<byte[], List<Cell>> familyMap = new TreeMap<>(Bytes.BYTES_COMPARATOR);
         familyMap.put(family, List.of(cell));
 
-        final AnyAppend append = AnyAppend.of(row, -1L, familyMap);
+        assertThrows(IllegalArgumentException.class, () -> AnyAppend.of(row, -1L, familyMap));
+        final AnyAppend append = AnyAppend.of(row, 0L, familyMap);
 
-        assertEquals(-1L, append.getTimestamp());
+        assertEquals(0L, append.getTimestamp());
         assertSame(familyMap, append.val().getFamilyCellMap());
         assertSame(cell, append.val().getFamilyCellMap().get(family).get(0));
         assertEquals(42L, cell.getTimestamp());
@@ -116,13 +117,8 @@ public class AnyAppendTest extends TestBase {
         assertTrue(copy.has("cf", "q"));
     }
 
-    /**
-     * {@code of(Append)} copies the attributes (TTL, return-results flag, custom attributes), the
-     * priority and the time range, but HBase's copy constructor does not carry over the durability
-     * level: the copy starts at {@code USE_DEFAULT} while the source keeps its own setting.
-     */
     @Test
-    public void testOf_copyExistingAppend_copiesAttributesButResetsDurability() {
+    public void testOf_copyExistingAppend_preservesAttributesPriorityAndDurability() {
         Append orig = new Append(Bytes.toBytes("k"));
         orig.setDurability(Durability.SKIP_WAL);
         orig.setTTL(5L);
@@ -139,7 +135,9 @@ public class AnyAppendTest extends TestBase {
         assertFalse(copy.isReturnResults());
         assertEquals(7, copy.getPriority());
         assertArrayEquals(Bytes.toBytes("t"), copy.getAttribute("trace"));
-        assertEquals(Durability.USE_DEFAULT, copy.getDurability());
+        assertEquals(Durability.SKIP_WAL, copy.getDurability());
+        copy.setDurability(Durability.SYNC_WAL);
+        assertEquals(Durability.SYNC_WAL, copy.getDurability());
         assertEquals(Durability.SKIP_WAL, orig.getDurability());
     }
 

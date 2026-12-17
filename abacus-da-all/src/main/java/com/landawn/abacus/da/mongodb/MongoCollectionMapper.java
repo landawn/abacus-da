@@ -17,7 +17,6 @@ package com.landawn.abacus.da.mongodb;
 import java.util.Collection;
 import java.util.Date;
 import java.util.List;
-import java.util.TimeZone;
 
 import org.bson.Document;
 import org.bson.codecs.configuration.CodecConfigurationException;
@@ -26,7 +25,6 @@ import org.bson.types.ObjectId;
 
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.da.cs;
-import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.u.Nullable;
@@ -44,7 +42,6 @@ import com.mongodb.MongoBulkWriteException;
 import com.mongodb.MongoException;
 import com.mongodb.MongoWriteException;
 import com.mongodb.bulk.BulkWriteResult;
-import com.mongodb.client.model.Aggregates;
 import com.mongodb.client.model.BulkWriteOptions;
 import com.mongodb.client.model.CountOptions;
 import com.mongodb.client.model.DeleteOptions;
@@ -89,12 +86,10 @@ import com.mongodb.client.result.UpdateResult;
  *       with a {@code null} id stores no such field; when that component is {@code String}- or {@code ObjectId}-typed it
  *       reads back with the generated {@code _id} in it (as a hex string for a {@code String} component), while one of
  *       any other type (such as {@code Long}) reads back {@code null}.</li>
- *   <li>When the {@code _id} value is omitted, MongoDB assigns an {@link ObjectId} during insert. For a
- *       bean entity (or any other non-{@link Document} entity, such as a {@code Map}, which is copied into a
- *       new document) the generated value is <strong>not</strong> written back: the entity's id property
- *       remains {@code null} after the insert returns, and the generated {@code _id} exists only in the
- *       database. A {@link Document} entity is passed to the driver unchanged, so the driver populates
- *       the generated {@code _id} on that same document instance.</li>
+ *   <li>When {@code _id} is omitted, the driver generates an {@link ObjectId}. It adds the id to a supplied
+ *       {@link Document} in place. A bean or other map is converted into a separate document, leaving the input
+ *       unchanged. For acknowledged inserts, read the generated id from {@link InsertOneResult#getInsertedId()}
+ *       or {@link InsertManyResult#getInsertedIds()}.</li>
  *   <li>The {@code get/gett} and id-keyed {@code updateOne/replaceOne/deleteOne} overloads accept
  *       either an {@link ObjectId} or its 24-hex-character {@link String} form; the string overloads
  *       throw {@link IllegalArgumentException} if the string is not a valid hex ObjectId.</li>
@@ -111,8 +106,8 @@ import com.mongodb.client.result.UpdateResult;
  *   <li>The framework's {@link MongoDBBase} mapping helpers convert the outer entity to and from a
  *       {@link Document}. The collection's codec registry remains responsible for BSON values stored
  *       inside that document.</li>
- *   <li>BSON {@code null} and missing fields both surface as Java {@code null} in the mapped entity (a primitive
- *       property keeps its default value, such as {@code 0}).</li>
+ *   <li>An omitted field leaves a mutable bean's initialized property untouched. Explicit BSON {@code null}
+ *       values use the target property's null conversion, including primitive defaults.</li>
  * </ul>
  *
  * <h2>Projection / Sort / Limit Semantics</h2>
@@ -126,14 +121,17 @@ import com.mongodb.client.result.UpdateResult;
  *       {@code com.mongodb.client.model.Projections} expression (including computed/sliced fields)
  *       is supported. Computed fields may surface in the returned entity only when the entity has
  *       a matching property/setter.</li>
- *   <li>{@code sort} is any {@link Bson} sort expression
- *       (see {@code com.mongodb.client.model.Sorts}). When {@code null}, the driver returns documents
- *       in the natural order, which is not stable across queries.</li>
- *   <li>{@code offset}/{@code count} are forwarded as the driver's {@code skip} and {@code limit}
- *       hints. {@code offset == 0} disables skip; a negative {@code offset} or {@code count} throws
- *       {@link IllegalArgumentException}, {@code count == 0} yields an empty result, and
- *       {@code Integer.MAX_VALUE} is effectively "no limit".</li>
+ *   <li>A null {@code sort} leaves order unspecified. For repeatable ordering on a fixed result set,
+ *       include a unique tie-breaker, such as {@code Sorts.descending("createdAt", "_id")}.</li>
+ *   <li>A positive {@code offset} skips that many documents. A negative {@code offset} or {@code count}
+ *       throws {@link IllegalArgumentException}. A count of zero returns no matches, and
+ *       {@code Integer.MAX_VALUE} imposes no limit.</li>
  * </ul>
+ *
+ * <p>In a named Dataset projection, ordinary fields use the converted bean properties. Exact Java
+ * property names take priority over {@code @Column} names. Exact column names take priority over
+ * case variants. A selected {@code _id} reads the mapped identifier when available. Dotted fields
+ * retain their nested BSON values after any required bean conversion succeeds.</p>
  *
  * <h2 id="single-value-rows">Single-Value Dataset Row Types</h2>
  * <p>The Dataset {@code query} methods read the documents as {@link MongoCollectionExecutor}'s Dataset {@code query} with the mapped
@@ -165,13 +163,10 @@ import com.mongodb.client.result.UpdateResult;
  *
  * <h2>Bulk-Write Atomicity</h2>
  * <ul>
- *   <li>{@link #bulkWrite(List)} and {@link #bulkWrite(List, BulkWriteOptions)} send all
- *       {@link WriteModel}s in a single bulk-write call to the server. Each individual write is
- *       atomic on its target document, but the bulk as a whole is <strong>not</strong> atomic
- *       across documents — it is not a transaction. Neither this class nor {@link MongoCollectionExecutor}
- *       has {@code ClientSession}-taking overloads, so if cross-document atomicity is required, run the
- *       writes in a driver transaction on {@link #collectionExecutor()}{@code .coll()} with a
- *       {@code ClientSession} started from the owning {@code MongoClient}.</li>
+ *   <li>{@link #bulkWrite(List)} and {@link #bulkWrite(List, BulkWriteOptions)} submit the models together.
+ *       The driver may split them into several commands. Atomicity applies per document. For a transaction
+ *       spanning documents, use the driver's session overloads on {@link #collectionExecutor()}{@code .coll()}
+ *       with a {@code ClientSession} from the owning {@code MongoClient}.</li>
  *   <li>With {@code ordered = true} (the driver default), the server stops at the first failing
  *       operation; earlier successful operations remain applied. With {@code ordered = false},
  *       all operations are attempted. In both modes a failed write makes the call throw
@@ -232,6 +227,8 @@ public final class MongoCollectionMapper<T> {
 
     private final boolean singleValueRowType;
 
+    private final boolean excludeNullDistinctGroup;
+
     /**
      * Package-private constructor used by {@link MongoDB#collectionMapper(Class)} and friends.
      *
@@ -246,6 +243,7 @@ public final class MongoCollectionMapper<T> {
         this.collectionExecutor = N.checkArgNotNull(collectionExecutor, cs.collectionExecutor);
         this.rowType = N.checkArgNotNull(resultClass, cs.resultClass);
         this.singleValueRowType = isSingleValueRowType(this.rowType);
+        this.excludeNullDistinctGroup = this.singleValueRowType && MongoCollectionSupport.excludesNullGroupKey(this.rowType);
     }
 
     /**
@@ -361,7 +359,7 @@ public final class MongoCollectionMapper<T> {
      * For large collections, consider using {@link MongoCollectionExecutor#estimatedDocumentCount() collectionExecutor().estimatedDocumentCount()} for better performance
      * when exact counts are not required.</p>
      *
-     * <p><b>Note:</b> This method performs a blocking operation. For non-blocking operations, use
+     * <p><b>Note:</b> This method performs a blocking operation. To submit it to an executor, use
      * {@link MongoCollectionExecutor#async() collectionExecutor().async()}.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -781,7 +779,7 @@ public final class MongoCollectionMapper<T> {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MongoCollectionMapper<User> mapper = mongoDB.collectionMapper(User.class);
-     * // Find the first active user (natural order; pass a sort overload for a stable "first"):
+     * // Select one matching user. Specify a sort with a unique tie-breaker for a stable first result.
      * Optional<User> user = mapper.findFirst(Filters.eq("status", "active")); // returns Optional, possibly empty
      * user.ifPresent(u -> process(u));
      * // Using a JSON filter (must be a Bson via Document.parse, not a raw String):
@@ -875,7 +873,7 @@ public final class MongoCollectionMapper<T> {
      * MongoCollectionMapper<Order> mapper = mongoDB.collectionMapper(Order.class);
      * Collection<String> fields = Arrays.asList("orderId", "total", "status");
      * Bson filter = Filters.eq("customerId", "CUST123");
-     * Bson sort = Sorts.descending("createdAt");   // Most recent first
+     * Bson sort = Sorts.descending("createdAt", "_id");   // Most recent first
      * // Sort makes "first" deterministic: the newest order for this customer:
      * Optional<Order> recentOrder = mapper.findFirst(fields, filter, sort);                    // returns Optional, possibly empty
      * Optional<Order> oldest = mapper.findFirst(fields, filter, Sorts.ascending("createdAt")); // earliest instead
@@ -1082,9 +1080,8 @@ public final class MongoCollectionMapper<T> {
     /**
      * Retrieves entities matching the filter with field projection and pagination.
      *
-     * <p>This method combines filtering, field projection, and pagination to retrieve a specific
-     * range of matching entities with only the selected fields populated. This is the most
-     * memory-efficient way to implement paginated results with large datasets.</p>
+     * <p>Only the selected fields are requested. Use {@link #list(Collection, Bson, Bson, int, int)}
+     * with a unique sort key when successive pages need a stable ordering.</p>
      *
      * <p>An object-array or {@link Collection} {@code T} (such as {@code Object[]}) is read from each document's sole non-{@code _id}
      * field, whereas {@code findFirst} and {@code stream} return each document's field values positionally; see
@@ -1127,9 +1124,8 @@ public final class MongoCollectionMapper<T> {
     /**
      * Retrieves all entities matching the filter with field projection and sorting.
      *
-     * <p>This method combines filtering, field projection, and sorting to retrieve all matching
-     * entities in the specified order with only the selected fields. The sorting ensures predictable
-     * result ordering, which is essential for consistent pagination and user interfaces.</p>
+     * <p>Retrieves projected fields in the specified order. Include a unique tie-breaker such as
+     * {@code _id} when the order of equal values matters.</p>
      *
      * <p>An object-array or {@link Collection} {@code T} (such as {@code Object[]}) is read from each document's sole non-{@code _id}
      * field, whereas {@code findFirst} and {@code stream} return each document's field values positionally; see
@@ -1171,9 +1167,8 @@ public final class MongoCollectionMapper<T> {
     /**
      * Retrieves entities matching the filter with field projection, sorting, and pagination.
      *
-     * <p>This method provides the most comprehensive querying capability, combining filtering,
-     * field projection, sorting, and pagination. It's ideal for implementing advanced search
-     * interfaces with efficient data transfer and predictable ordering.</p>
+     * <p>Applies the projection, sort and page bounds on the server. Include a unique sort key such as
+     * {@code _id} to order documents that share the same primary sort value.</p>
      *
      * <p>An object-array or {@link Collection} {@code T} (such as {@code Object[]}) is read from each document's sole non-{@code _id}
      * field, whereas {@code findFirst} and {@code stream} return each document's field values positionally; see
@@ -1184,7 +1179,7 @@ public final class MongoCollectionMapper<T> {
      * MongoCollectionMapper<User> mapper = mongoDB.collectionMapper(User.class);
      * Collection<String> fields = Arrays.asList("username", "email", "lastLoginAt");
      * Bson filter = Filters.eq("status", "active");
-     * Bson sort = Sorts.descending("lastLoginAt");
+     * Bson sort = Sorts.descending("lastLoginAt", "_id");
      * // Second page (rows 26-50) of active users, most-recent login first:
      * List<User> recentUsers = mapper.list(fields, filter, sort, 25, 25); // returns up to 25 matches (skip 25)
      * List<User> firstPage = mapper.list(fields, filter, sort, 0, 25);    // returns the first 25
@@ -1293,7 +1288,7 @@ public final class MongoCollectionMapper<T> {
      *     Projections.elemMatch("reviews", Filters.gte("rating", 4))
      * );
      * Bson filter = Filters.eq("category", "electronics");
-     * Bson sort = Sorts.descending("avgRating");
+     * Bson sort = Sorts.descending("avgRating", "_id");
      * // Top-rated electronics, first page of 20:
      * List<Product> topRated = mapper.list(projection, filter, sort, 0, 20);  // returns up to 20 matches, sorted
      * List<Product> nextPage = mapper.list(projection, filter, sort, 20, 20); // the following 20
@@ -1327,13 +1322,10 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>Only the value of {@code propName} on the first matching document is read; any remaining documents or fields are ignored.</p>
      *
-     * <p><b>Empty vs. present semantics:</b> {@code OptionalBoolean.empty()} is returned <i>only</i> when
-     * no nonempty document matches the filter. If a nonempty document is matched, the returned
-     * {@code OptionalBoolean} is <i>present</i> and holds the unboxed {@code Boolean} value — when the
-     * field is missing or stored as BSON {@code null}, the JDBC-style primitive default {@code false}
-     * may surface inside a present Optional. Use {@link #queryForSingleValue(String, Bson, Class)} with
-     * {@code Boolean.class} if you need to distinguish a missing/{@code null} field from a real
-     * {@code false}.</p>
+     * <p>Returns {@code OptionalBoolean.empty()} when no nonempty document matches. In a nonempty
+     * document a missing field or BSON {@code null} produces a present {@code OptionalBoolean} holding
+     * {@code false}. To distinguish this case from a stored {@code false}, call
+     * {@link #queryForSingleValue(String, Bson, Class)} with {@code Boolean.class}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1373,13 +1365,10 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>Only the value of {@code propName} on the first matching document is read; any remaining documents or fields are ignored.</p>
      *
-     * <p><b>Empty vs. present semantics:</b> {@code OptionalChar.empty()} is returned <i>only</i> when
-     * no nonempty document matches the filter. If a nonempty document is matched, the returned
-     * {@code OptionalChar} is <i>present</i> and holds the unboxed {@code Character} value — when the
-     * field is missing or stored as BSON {@code null}, the JDBC-style primitive default {@code (char) 0}
-     * (the NUL character) may surface inside a present Optional. Use
-     * {@link #queryForSingleValue(String, Bson, Class)} with {@code Character.class} if you need to
-     * distinguish a missing/{@code null} field from a real {@code (char) 0}.</p>
+     * <p>Returns {@code OptionalChar.empty()} when no nonempty document matches. In a nonempty
+     * document a missing field or BSON {@code null} produces a present {@code OptionalChar} holding
+     * {@code (char) 0}. To distinguish this case from a stored {@code (char) 0}, call
+     * {@link #queryForSingleValue(String, Bson, Class)} with {@code Character.class}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1418,12 +1407,10 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>Only the value of {@code propName} on the first matching document is read; any remaining documents or fields are ignored.</p>
      *
-     * <p><b>Empty vs. present semantics:</b> {@code OptionalByte.empty()} is returned <i>only</i> when
-     * no nonempty document matches the filter. If a nonempty document is matched, the returned
-     * {@code OptionalByte} is <i>present</i> and holds the unboxed {@code Byte} value — when the field
-     * is missing or stored as BSON {@code null}, the JDBC-style primitive default {@code (byte) 0} may
-     * surface inside a present Optional. Use {@link #queryForSingleValue(String, Bson, Class)} with
-     * {@code Byte.class} if you need to distinguish a missing/{@code null} field from a real {@code 0}.</p>
+     * <p>Returns {@code OptionalByte.empty()} when no nonempty document matches. In a nonempty
+     * document a missing field or BSON {@code null} produces a present {@code OptionalByte} holding
+     * {@code (byte) 0}. To distinguish this case from a stored {@code (byte) 0}, call
+     * {@link #queryForSingleValue(String, Bson, Class)} with {@code Byte.class}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1462,13 +1449,10 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>Only the value of {@code propName} on the first matching document is read; any remaining documents or fields are ignored.</p>
      *
-     * <p><b>Empty vs. present semantics:</b> {@code OptionalShort.empty()} is returned <i>only</i> when
-     * no nonempty document matches the filter. If a nonempty document is matched, the returned
-     * {@code OptionalShort} is <i>present</i> and holds the unboxed {@code Short} value — when the
-     * field is missing or stored as BSON {@code null}, the JDBC-style primitive default {@code (short) 0}
-     * may surface inside a present Optional. Use {@link #queryForSingleValue(String, Bson, Class)} with
-     * {@code Short.class} if you need to distinguish a missing/{@code null} field from a real
-     * {@code 0}.</p>
+     * <p>Returns {@code OptionalShort.empty()} when no nonempty document matches. In a nonempty
+     * document a missing field or BSON {@code null} produces a present {@code OptionalShort} holding
+     * {@code (short) 0}. To distinguish this case from a stored {@code (short) 0}, call
+     * {@link #queryForSingleValue(String, Bson, Class)} with {@code Short.class}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1507,13 +1491,10 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>Only the value of {@code propName} on the first matching document is read; any remaining documents or fields are ignored.</p>
      *
-     * <p><b>Empty vs. present semantics:</b> {@code OptionalInt.empty()} is returned <i>only</i> when
-     * no nonempty document matches the filter. If a nonempty document is matched, the returned
-     * {@code OptionalInt} is <i>present</i> and holds the unboxed {@code Integer} value — when the
-     * field is missing or stored as BSON {@code null}, the JDBC-style primitive default {@code 0} may
-     * surface inside a present Optional. Use {@link #queryForSingleValue(String, Bson, Class)} with
-     * {@code Integer.class} if you need to distinguish a missing/{@code null} field from a real
-     * {@code 0}.</p>
+     * <p>Returns {@code OptionalInt.empty()} when no nonempty document matches. In a nonempty
+     * document a missing field or BSON {@code null} produces a present {@code OptionalInt} holding
+     * {@code 0}. To distinguish this case from a stored {@code 0}, call
+     * {@link #queryForSingleValue(String, Bson, Class)} with {@code Integer.class}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1552,13 +1533,10 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>Only the value of {@code propName} on the first matching document is read; any remaining documents or fields are ignored.</p>
      *
-     * <p><b>Empty vs. present semantics:</b> {@code OptionalLong.empty()} is returned <i>only</i> when
-     * no nonempty document matches the filter. If a nonempty document is matched, the returned
-     * {@code OptionalLong} is <i>present</i> and holds the unboxed {@code Long} value — when the field
-     * is missing or stored as BSON {@code null}, the JDBC-style primitive default {@code 0L} may
-     * surface inside a present Optional. Use {@link #queryForSingleValue(String, Bson, Class)} with
-     * {@code Long.class} if you need to distinguish a missing/{@code null} field from a real
-     * {@code 0L}.</p>
+     * <p>Returns {@code OptionalLong.empty()} when no nonempty document matches. In a nonempty
+     * document a missing field or BSON {@code null} produces a present {@code OptionalLong} holding
+     * {@code 0L}. To distinguish this case from a stored {@code 0L}, call
+     * {@link #queryForSingleValue(String, Bson, Class)} with {@code Long.class}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1597,13 +1575,10 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>Only the value of {@code propName} on the first matching document is read; any remaining documents or fields are ignored.</p>
      *
-     * <p><b>Empty vs. present semantics:</b> {@code OptionalFloat.empty()} is returned <i>only</i> when
-     * no nonempty document matches the filter. If a nonempty document is matched, the returned
-     * {@code OptionalFloat} is <i>present</i> and holds the unboxed {@code Float} value — when the
-     * field is missing or stored as BSON {@code null}, the JDBC-style primitive default {@code 0.0f}
-     * may surface inside a present Optional. Use {@link #queryForSingleValue(String, Bson, Class)} with
-     * {@code Float.class} if you need to distinguish a missing/{@code null} field from a real
-     * {@code 0.0f}.</p>
+     * <p>Returns {@code OptionalFloat.empty()} when no nonempty document matches. In a nonempty
+     * document a missing field or BSON {@code null} produces a present {@code OptionalFloat} holding
+     * {@code 0.0f}. To distinguish this case from a stored {@code 0.0f}, call
+     * {@link #queryForSingleValue(String, Bson, Class)} with {@code Float.class}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1642,13 +1617,10 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>Only the value of {@code propName} on the first matching document is read; any remaining documents or fields are ignored.</p>
      *
-     * <p><b>Empty vs. present semantics:</b> {@code OptionalDouble.empty()} is returned <i>only</i> when
-     * no nonempty document matches the filter. If a nonempty document is matched, the returned
-     * {@code OptionalDouble} is <i>present</i> and holds the unboxed {@code Double} value — when the
-     * field is missing or stored as BSON {@code null}, the JDBC-style primitive default {@code 0.0d}
-     * may surface inside a present Optional. Use {@link #queryForSingleValue(String, Bson, Class)} with
-     * {@code Double.class} if you need to distinguish a missing/{@code null} field from a real
-     * {@code 0.0d}.</p>
+     * <p>Returns {@code OptionalDouble.empty()} when no nonempty document matches. In a nonempty
+     * document a missing field or BSON {@code null} produces a present {@code OptionalDouble} holding
+     * {@code 0.0d}. To distinguish this case from a stored {@code 0.0d}, call
+     * {@link #queryForSingleValue(String, Bson, Class)} with {@code Double.class}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2118,15 +2090,13 @@ public final class MongoCollectionMapper<T> {
     /**
      * Executes a paginated and sorted query with field projection returning results as a Dataset.
      * 
-     * <p>This method combines field projection, sorting, and pagination to retrieve a specific
-     * window of ordered documents as a Dataset. This is the most comprehensive query method,
-     * ideal for implementing pagination in user interfaces or processing large datasets in sorted chunks.
+     * <p>Returns one page in the requested order. Use a unique tie-breaker to order equal sort keys.
      * A dotted field name such as {@code "address.city"} becomes a column holding the nested value.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Collection<String> fields = Arrays.asList("productName", "price", "rating");
-     * Bson sort = Sorts.orderBy(Sorts.descending("rating"), Sorts.ascending("price"));
+     * Bson sort = Sorts.orderBy(Sorts.descending("rating"), Sorts.ascending("price", "_id"));
      * // Best-rated (cheapest as tie-breaker), first page of 20:
      * Dataset products = mapper.query(fields, Filters.gte("rating", 4.0), sort, 0, 20);  // returns up to 20 rows
      * Dataset nextPage = mapper.query(fields, Filters.gte("rating", 4.0), sort, 20, 20); // the next 20
@@ -2212,9 +2182,9 @@ public final class MongoCollectionMapper<T> {
      * );
      * // Newest first, first page of 50; the computed itemCount is kept only if the entity has an itemCount property:
      * Dataset orders = mapper.query(projection, Filters.gte("date", startDate),
-     *                               Sorts.descending("date"), 0, 50); // returns up to 50 rows
+     *                               Sorts.descending("date", "_id"), 0, 50); // returns up to 50 rows
      * Dataset nextPage = mapper.query(projection, Filters.gte("date", startDate),
-     *                                 Sorts.descending("date"), 50, 50); // the next 50
+     *                                 Sorts.descending("date", "_id"), 50, 50); // the next 50
      * }</pre>
      *
      * @param projection the BSON projection specification for field selection and transformation (null for all fields)
@@ -2430,9 +2400,7 @@ public final class MongoCollectionMapper<T> {
     /**
      * Creates a stream of entities with field projection and sorting.
      *
-     * <p>This method combines field projection and sorting to stream entities with only
-     * selected fields in a specific order. Sorting ensures predictable ordering for
-     * consistent processing and is essential when stream processing depends on data sequence.</p>
+     * <p>Streams the selected fields in the requested order. Equal sort keys may arrive in any order.</p>
      * 
      * <p>An object-array or {@link Collection} {@code T} (such as {@code Object[]}) receives each document's field values
      * positionally ({@code {_id: 7, a: 1}} as {@code [7, 1]}), whereas {@code list} reads the sole non-{@code _id} field; see
@@ -2477,9 +2445,8 @@ public final class MongoCollectionMapper<T> {
     /**
      * Creates a paginated stream of entities with field projection and sorting.
      *
-     * <p>This method provides the most comprehensive streaming capability, combining field projection,
-     * sorting, and pagination. It's ideal for processing specific windows of large, ordered datasets
-     * with minimal memory footprint and optimal network utilization.</p>
+     * <p>Opens a cursor for the requested page and converts each document as the stream is consumed.
+     * Close the stream after use, including when iteration stops early.</p>
      * 
      * <p>An object-array or {@link Collection} {@code T} (such as {@code Object[]}) receives each document's field values
      * positionally ({@code {_id: 7, a: 1}} as {@code [7, 1]}), whereas {@code list} reads the sole non-{@code _id} field; see
@@ -2490,7 +2457,7 @@ public final class MongoCollectionMapper<T> {
      * MongoCollectionMapper<Transaction> mapper = mongoDB.collectionMapper(Transaction.class);
      * Collection<String> fields = Arrays.asList("amount", "timestamp", "accountId");
      * Bson filter = Filters.gte("amount", 1000.0);   // High-value transactions
-     * Bson sort = Sorts.descending("timestamp");     // Most recent first
+     * Bson sort = Sorts.descending("timestamp", "_id");     // Most recent first
      * 
      * // Process recent high-value transactions in batches:
      * int batchSize = 100;
@@ -2551,7 +2518,7 @@ public final class MongoCollectionMapper<T> {
      *     Projections.computed("total", new Document("$sum", "$items.price"))
      * );
      * Bson filter = Filters.gte("orderDate", LocalDate.now().minusMonths(1));
-     * Bson sort = Sorts.descending("total");   // Highest value first
+     * Bson sort = Sorts.descending("orderDate", "_id"); // Sort on stored fields before computing the total.
      * 
      * // Stream high-value recent orders, with a computed total per order:
      * try (Stream<Order> orderStream = mapper.stream(projection, filter, sort)) { // returns a lazy, sorted Stream
@@ -2600,21 +2567,14 @@ public final class MongoCollectionMapper<T> {
      * <pre>{@code
      * MongoCollectionMapper<Analytics> mapper = mongoDB.collectionMapper(Analytics.class);
      * 
-     * // Advanced analytics with computed metrics:
+     * // Compute a total for each of the 100 most recently active users.
      * Bson projection = Projections.fields(
      *     Projections.include("userId", "events"),
-     *     Projections.computed("conversionRate", 
-     *         new Document("$divide", Arrays.asList(
-     *             new Document("$size", "$conversions"),
-     *             new Document("$size", "$events")
-     *         ))),
-     *     Projections.computed("totalValue", 
-     *         new Document("$sum", "$conversions.value"))
+     *     Projections.computed("totalValue", new Document("$sum", "$conversions.value"))
      * );
      * Bson filter = Filters.gte("lastActivity", LocalDate.now().minusWeeks(2));
-     * Bson sort = Sorts.descending("conversionRate");
-     * 
-     * // Process the top 100 performers by conversion rate:
+     * Bson sort = Sorts.descending("lastActivity", "_id");
+     *
      * try (Stream<Analytics> analyticsStream = mapper.stream(
      *         projection, filter, sort, 0, 100)) { // returns a lazy, sorted Stream, limit 100
      *     analyticsStream.forEach(analytics -> generateReport(analytics));
@@ -2650,7 +2610,7 @@ public final class MongoCollectionMapper<T> {
      * {@code _id} is not written back into the bean). A {@link Document} entity is passed through unchanged,
      * so the driver writes the generated {@code _id} into that same document.</p>
      *
-     * <p><b>Note:</b> This method performs a blocking operation. For non-blocking operations, use
+     * <p><b>Note:</b> This method performs a blocking operation. To submit it to an executor, use
      * the underlying executor's async methods via {@link MongoCollectionExecutor#async() collectionExecutor().async()}.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -2658,8 +2618,8 @@ public final class MongoCollectionMapper<T> {
      * MongoCollectionMapper<User> mapper = mongoDB.collectionMapper(User.class);
      *
      * User newUser = new User("John Doe", "john@example.com", 30);
-     * InsertOneResult result = mapper.insertOne(newUser); // for a bean, the server-assigned _id is NOT written back; result.getInsertedId() exposes it
-     * String assignedId = newUser.getId();  // post-state: still null — the generated _id exists only in the database
+     * InsertOneResult result = mapper.insertOne(newUser); // for a bean, read the generated _id via result.getInsertedId()
+     * String beanId = newUser.getId(); // still null
      *
      * mapper.insertOne((User) null);        // throws IllegalArgumentException
      * }</pre>
@@ -2698,8 +2658,8 @@ public final class MongoCollectionMapper<T> {
      *
      * InsertOneOptions options = new InsertOneOptions()
      *     .bypassDocumentValidation(false);
-     * InsertOneResult result = mapper.insertOne(newUser, options); // for a bean, the server-assigned _id is NOT written back; result.getInsertedId() exposes it
-     * String assignedId = newUser.getId(); // post-state: still null — the generated _id exists only in the database
+     * InsertOneResult result = mapper.insertOne(newUser, options); // for a bean, read the generated _id via result.getInsertedId()
+     * String beanId = newUser.getId(); // still null
      * }</pre>
      *
      * @param obj the entity to insert
@@ -2741,7 +2701,7 @@ public final class MongoCollectionMapper<T> {
      * );
      *
      * InsertManyResult result = mapper.insertMany(users);                  // for beans, assigned _ids are NOT written back; result.getInsertedIds() exposes them
-     * boolean anyHasId = users.stream().anyMatch(u -> u.getId() != null);   // post-state: anyHasId == false — generated _ids exist only in the database
+     * boolean anyHasId = users.stream().anyMatch(u -> u.getId() != null);   // false for beans inserted without ids
      *
      * mapper.insertMany(Collections.emptyList()); // throws IllegalArgumentException: empty list
      * }</pre>
@@ -2779,7 +2739,7 @@ public final class MongoCollectionMapper<T> {
      * InsertManyOptions options = new InsertManyOptions()
      *     .ordered(false)  // unordered: attempt every insert, report errors at the end
      *     .bypassDocumentValidation(true);
-     * InsertManyResult result = mapper.insertMany(products, options); // generated _ids exist only in the database, not in the entities, but result.getInsertedIds() exposes them
+     * InsertManyResult result = mapper.insertMany(products, options); // read generated ids via result.getInsertedIds()
      * }</pre>
      *
      * @param objList collection of entities to insert
@@ -2806,10 +2766,8 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>If {@code update} is already a driver-built {@link Bson} update expression
      * (for example {@code Updates.set(...)}/{@code Updates.combine(...)}) it is used verbatim.
-     * Otherwise the entity is converted to a {@link Document} via {@link MongoDBBase#toDocument(Object)}
-     * and wrapped in {@code {$set: ...}} (the immutable {@code _id} field is stripped from the
-     * converted document first); properties whose getter returns {@code null} are
-     * <i>dropped</i> by the bean conversion, so entity nulls cannot be used to clear fields through
+     * Ordinary fields are wrapped in {@code {$set: ...}} after removing the immutable {@code _id}.
+     * Bean conversion skips null-valued properties, so a bean cannot clear fields through
      * this path. Because {@code update} is typed {@code T}, a driver-built update such as {@code Updates.set(...)}
      * can be passed here only when {@code T} is {@link Bson} itself (or {@code Object}); a {@link Document} mapper can pass an operator
      * document such as {@code new Document("$set", new Document(field, null))}, which is also used verbatim. For a bean
@@ -3058,7 +3016,7 @@ public final class MongoCollectionMapper<T> {
      * filters that may match large numbers of documents. The update payload undergoes the same
      * {@code $set}-wrapping conversion documented by {@link #updateOne(String, Object)}.</p>
      *
-     * <p><b>Note:</b> This method performs a blocking operation. For non-blocking operations, use
+     * <p><b>Note:</b> This method performs a blocking operation. To submit it to an executor, use
      * {@link MongoCollectionExecutor#async() collectionExecutor().async()}.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -3360,9 +3318,7 @@ public final class MongoCollectionMapper<T> {
     /**
      * Deletes a single entity identified by ObjectId string.
      * 
-     * <p>This method deletes a single entity from the collection using its ObjectId string.
-     * This is the most direct way to delete a known entity. The operation is atomic and
-     * returns immediately after the deletion.</p>
+     * <p>Deletes the document with this identifier using the collection's configured write concern.</p>
      * 
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3488,7 +3444,7 @@ public final class MongoCollectionMapper<T> {
      * Use with caution as this operation can delete large numbers of documents.
      * Consider using deleteOne for single deletions or adding specific filters to limit scope.</p>
      *
-     * <p><b>Note:</b> This method performs a blocking operation. For non-blocking operations, use
+     * <p><b>Note:</b> This method performs a blocking operation. To submit it to an executor, use
      * {@link MongoCollectionExecutor#async() collectionExecutor().async()}.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -3551,7 +3507,7 @@ public final class MongoCollectionMapper<T> {
     }
 
     /**
-     * Inserts the supplied entities as a single MongoDB bulk-write of {@code InsertOneModel} entries
+     * Inserts the supplied entities as a MongoDB bulk-write of {@code InsertOneModel} entries
      * and returns the {@link BulkWriteResult} reported by the server.
      *
      * <p>This overload reuses the bulk-write pathway and exposes the full {@link BulkWriteResult}
@@ -3755,7 +3711,7 @@ public final class MongoCollectionMapper<T> {
      * User updates = new User();
      * updates.setLastSeen(new Date());
      * User updatedUser = mapper.findOneAndUpdate(
-     *     Filters.eq("email", "user@example.com"), updates, options); // returns the AFTER entity; upsert(true) guarantees non-null
+     *     Filters.eq("email", "user@example.com"), updates, options); // returns the updated or newly inserted entity
      * }</pre>
      *
      * @param filter the query filter to match the entity to update
@@ -3848,7 +3804,7 @@ public final class MongoCollectionMapper<T> {
      *     .upsert(true);
      * List<Product> pipeline = createPriceUpdatePipeline();
      * Product updated = mapper.findOneAndUpdate(
-     *     Filters.eq("sku", "PROD-456"), pipeline, options); // returns the AFTER entity (upsert guarantees non-null)
+     *     Filters.eq("sku", "PROD-456"), pipeline, options); // returns the updated or newly inserted entity
      * }</pre>
      *
      * @param filter the query filter to match the entity to update
@@ -3930,7 +3886,7 @@ public final class MongoCollectionMapper<T> {
      *     .projection(Projections.exclude("_id"));
      * Article newArticle = createUpdatedArticle();
      * Article result = mapper.findOneAndReplace(
-     *     Filters.eq("slug", "article-slug"), newArticle, options); // returns the AFTER entity (upsert -> non-null)
+     *     Filters.eq("slug", "article-slug"), newArticle, options); // returns the replacement or newly inserted entity
      * }</pre>
      *
      * @param filter the query filter to match the entity to replace
@@ -4090,61 +4046,11 @@ public final class MongoCollectionMapper<T> {
     public Stream<T> distinct(final String fieldName) throws IllegalArgumentException, CodecConfigurationException, IllegalStateException, MongoException {
         N.checkArgNotEmpty(fieldName, cs.fieldName);
 
-        return collectionExecutor.aggregate(distinctPipeline(fieldName, null, rowType, singleValueRowType), rowType);
-    }
-
-    // Routes distinct through a $group/$project pipeline (like groupBy) so each distinct scalar value
-    // comes back as a {fieldName: value} document decodable into the mapped entity type, as documented.
-    // The driver's native distinct(fieldName, entityClass) decodes each raw VALUE with the entity codec
-    // and throws BsonInvalidOperationException for any scalar field.
-    private static List<Bson> distinctPipeline(final String fieldName, final Bson filter, final Class<?> rowType, final boolean singleValueRowType) {
-        MongoDBBase.checkGroupFieldPath(fieldName);
-
-        final Bson groupStage = new Document("$group", new Document("_id", "$" + fieldName));
-        final Bson tailStage;
-
-        // A single-value rowType (e.g. String) reads the value straight from the {_id: value} group rows (readRow
-        // uses an _id-only row's id). Re-projecting it as {fieldName: "$_id"} would nest a dotted fieldName
-        // ("a.b" -> {a: {b: value}}), and the scalar conversion would then receive the embedded document.
-        if (singleValueRowType) {
-            // Converting a null key to a primitive default (0, false) or a non-null empty holder (Optional.empty(), Nullable.empty(), ...)
-            // would fabricate a real-looking value; same rule as MongoCollectionExecutor.groupBy.
-            tailStage = MongoCollectionExecutor.excludesNullGroupKey(rowType) ? MongoCollectionExecutor.nonNullGroupKeyMatch("_id") : null;
-        } else {
-            final Document project = new Document("_id", 0).append(fieldName, "$_id");
-
-            tailStage = new Document("$project", fieldName.startsWith("_id.") ? MongoDBBase.rebuildEmbeddedIdProjection(project) : project);
-        }
-
-        if (filter == null) {
-            return tailStage == null ? List.of(groupStage) : List.of(groupStage, tailStage);
-        } else {
-            final Bson matchStage = Aggregates.match(filter);
-
-            return tailStage == null ? List.of(matchStage, groupStage) : List.of(matchStage, groupStage, tailStage);
-        }
+        return collectionExecutor.aggregate(MongoCollectionSupport.distinctPipeline(fieldName, null, singleValueRowType, excludeNullDistinctGroup), rowType);
     }
 
     private static boolean isSingleValueRowType(final Class<?> rowType) {
-        if (rowType.isAssignableFrom(Document.class)) {
-            return false;
-        }
-
-        // Binary, Code, Symbol and some BsonValue classes (BsonRegularExpression, BsonString, ...) report a bean Type, but
-        // MongoDBBase.readRow reads them as a single value from the row's sole field (the same isBsonValueClass rule). Routed
-        // as beans, the {fieldName: "$_id"} projection nested a dotted fieldName ({a: {b: v}}, {_id: {part: v}}), so the
-        // value read was the embedded document (a Binary failed with NullPointerException, a Code came back as
-        // Code{code=null}), and the server's $project returned a Code or Symbol as plain text, which could not be read back.
-        // WHY TimeZone (and every subclass) too, the same rule as MongoCollectionExecutor.isSingleValueType: MongoDBBase reads it
-        // as one value, the stored zone id, although its Type is a bean; routed as a bean, distinct/groupBy of a dotted field
-        // converted the nested {a: {b: zone}} document and failed.
-        if (MongoDBBase.isBsonValueClass(rowType) || TimeZone.class.isAssignableFrom(rowType)) {
-            return true;
-        }
-
-        final Type<?> type = N.typeOf(rowType);
-
-        return !(type.isObjectArray() || type.isCollection() || type.isMap() || type.isBean());
+        return !rowType.isAssignableFrom(Document.class) && MongoCollectionSupport.isSingleValueType(rowType);
     }
 
     /**
@@ -4191,7 +4097,7 @@ public final class MongoCollectionMapper<T> {
         N.checkArgNotEmpty(fieldName, cs.fieldName);
         N.checkArgNotNull(filter, cs.filter);
 
-        return collectionExecutor.aggregate(distinctPipeline(fieldName, filter, rowType, singleValueRowType), rowType);
+        return collectionExecutor.aggregate(MongoCollectionSupport.distinctPipeline(fieldName, filter, singleValueRowType, excludeNullDistinctGroup), rowType);
     }
 
     /**

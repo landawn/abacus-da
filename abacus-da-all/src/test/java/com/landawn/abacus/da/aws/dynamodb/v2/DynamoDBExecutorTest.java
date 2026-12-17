@@ -1471,8 +1471,8 @@ public class DynamoDBExecutorTest extends DynamoDBExecutorTestSupport {
      * The immutable-row fix on the readers the sliceC test does not reach: stream and scan, batchGetItem, toList over a scan
      * response, readRow's Collection branch with a request, and the sorted and navigable immutable kinds. A creatable row class
      * keeps the factory's instance. EnumMap and AbstractQueue row classes, which the stand-in cannot be converted to, now fail with
-     * IllegalArgumentException (the earlier code returned HashMap/LinkedList rows typed as them); ImmutableBiMap still fails as before. A null
-     * element of a hand-built item list stays a null Map row, as in the v1 executor, whose toRowClass has the same null guard.
+     * IllegalArgumentException. ImmutableBiMap and ImmutableCollection wrap populated buffers. A null
+     * element of a hand-built item list stays a null Map row, as in the v1 executor.
      */
     @Test
     @SuppressWarnings({ "rawtypes", "unchecked" })
@@ -1530,7 +1530,9 @@ public class DynamoDBExecutorTest extends DynamoDBExecutorTestSupport {
                         executor.list(QueryRequest.builder().tableName("TestTable").build(), java.util.TreeSet.class).get(0).getClass()),
                 () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toList(queryResponse, java.util.EnumMap.class)),
                 () -> assertThrows(IllegalArgumentException.class, () -> executor.getItem(getItemRequest, java.util.AbstractQueue.class)),
-                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toList(queryResponse, com.landawn.abacus.util.ImmutableBiMap.class)),
+                () -> assertEquals(expectedMap, DynamoDBExecutor.toList(queryResponse, com.landawn.abacus.util.ImmutableBiMap.class).getFirst()),
+                () -> assertEquals(List.of("a", "2"),
+                        new java.util.ArrayList<>(DynamoDBExecutor.toList(queryResponse, com.landawn.abacus.util.ImmutableCollection.class).getFirst())),
                 () -> assertNull(DynamoDBExecutor.toList(itemsWithNull, 0, 1, com.landawn.abacus.util.ImmutableMap.class).get(0)),
                 () -> assertNull(DynamoDBExecutor.toList(itemsWithNull, 0, 1, LinkedHashMap.class).get(0)));
     }

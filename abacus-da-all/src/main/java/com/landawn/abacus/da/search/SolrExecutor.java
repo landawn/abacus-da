@@ -15,21 +15,9 @@
 package com.landawn.abacus.da.search;
 
 /**
- * Package-private placeholder executor for Apache Solr search operations.
- *
- * <p>This class is reserved for a future implementation that will wrap a Solr client
- * and expose convenience methods for indexing and querying documents against a Solr
- * core or collection. It currently exposes no API and is not visible outside this
- * package.</p>
+ * Reserved for indexing and querying documents in Apache Solr.
  *
  * @see LuceneExecutor
  */
 final class SolrExecutor { //NOSONAR
-
-    /**
-     * Package-private constructor; reserved for a future implementation.
-     */
-    SolrExecutor() {
-        // placeholder class - reserved for a future implementation
-    }
 }

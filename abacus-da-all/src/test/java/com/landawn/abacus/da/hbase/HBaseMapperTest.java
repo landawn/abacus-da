@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
@@ -17,6 +18,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.List;
 
 import org.apache.hadoop.hbase.Cell;
@@ -105,7 +107,7 @@ public class HBaseMapperTest extends TestBase {
     public void testDelete_collectionOfEntities_delegatesToTable() throws Exception {
         Mocks m = new Mocks();
         m.mapper.delete(Arrays.asList(new User("u1", "A"), new User("u2", "B")));
-        verify(m.table).delete(any(List.class));
+        verify(m.table).delete(anyList());
     }
 
     @Test
@@ -120,14 +122,14 @@ public class HBaseMapperTest extends TestBase {
     public void testDelete_listOfAnyDelete_delegatesToTable() throws Exception {
         Mocks m = new Mocks();
         m.mapper.delete(Arrays.asList(AnyDelete.of("r1"), AnyDelete.of("r2")));
-        verify(m.table).delete(any(List.class));
+        verify(m.table).delete(anyList());
     }
 
     @Test
     public void testDeleteByRowKey_collection_delegatesToTable() throws Exception {
         Mocks m = new Mocks();
         m.mapper.deleteByRowKey(Arrays.asList("rk1", "rk2"));
-        verify(m.table).delete(any(List.class));
+        verify(m.table).delete(anyList());
     }
 
     // delete() — entity, collection, by row key, AnyDelete, list of AnyDelete
@@ -216,7 +218,7 @@ public class HBaseMapperTest extends TestBase {
     @Test
     public void testExists_collectionOfRowKeys_delegates() throws Exception {
         Mocks m = new Mocks();
-        when(m.table.exists(any(List.class))).thenReturn(new boolean[] { true, false });
+        when(m.table.exists(anyList())).thenReturn(new boolean[] { true, false });
 
         List<Boolean> result = m.mapper.exists(Arrays.asList("r1", "r2"));
         assertEquals(2, result.size());
@@ -227,7 +229,7 @@ public class HBaseMapperTest extends TestBase {
     @Test
     public void testExists_listOfAnyGet_delegates() throws Exception {
         Mocks m = new Mocks();
-        when(m.table.exists(any(List.class))).thenReturn(new boolean[] { true });
+        when(m.table.exists(anyList())).thenReturn(new boolean[] { true });
 
         List<Boolean> result = m.mapper.exists(Arrays.asList(AnyGet.of("rk")));
         assertEquals(1, result.size());
@@ -266,7 +268,7 @@ public class HBaseMapperTest extends TestBase {
         Mocks m = new Mocks();
         Cell c1 = new KeyValue(Bytes.toBytes("r1"), Bytes.toBytes("info"), Bytes.toBytes("user_name"), Bytes.toBytes("A"));
         Result[] results = new Result[] { Result.create(Arrays.<Cell> asList(c1)) };
-        when(m.table.get(any(List.class))).thenReturn(results);
+        when(m.table.get(anyList())).thenReturn(results);
 
         List<User> users = m.mapper.get(Arrays.asList("r1"));
         assertEquals(1, users.size());
@@ -278,7 +280,7 @@ public class HBaseMapperTest extends TestBase {
         Mocks m = new Mocks();
         Cell c1 = new KeyValue(Bytes.toBytes("r1"), Bytes.toBytes("info"), Bytes.toBytes("user_name"), Bytes.toBytes("A"));
         Result[] results = new Result[] { Result.create(Arrays.<Cell> asList(c1)) };
-        when(m.table.get(any(List.class))).thenReturn(results);
+        when(m.table.get(anyList())).thenReturn(results);
 
         List<User> users = m.mapper.get(Arrays.asList(AnyGet.of("r1")));
         assertEquals(1, users.size());
@@ -290,7 +292,7 @@ public class HBaseMapperTest extends TestBase {
         AnyPut p1 = AnyPut.of("rk1").addColumn("info", "user_name", "Alice");
         AnyPut p2 = AnyPut.of("rk2").addColumn("info", "user_name", "Bob");
         m.mapper.put(Arrays.asList(p1, p2));
-        verify(m.table).put(any(List.class));
+        verify(m.table).put(anyList());
     }
 
     @Test
@@ -451,7 +453,7 @@ public class HBaseMapperTest extends TestBase {
     public void testPut_collectionOfEntities_delegatesToTable() throws Exception {
         Mocks m = new Mocks();
         m.mapper.put(Arrays.asList(new User("u1", "Alice"), new User("u2", "Bob")));
-        verify(m.table, atLeastOnce()).put(any(List.class));
+        verify(m.table, atLeastOnce()).put(anyList());
     }
 
     // put() — entity, collection of entities, AnyPut, list of AnyPut
@@ -535,7 +537,7 @@ public class HBaseMapperTest extends TestBase {
     // (deprecated) registerRowKeyProperty when there is one; delete(entity) used the "id" property instead and so removed
     // a different row (here "7" instead of "rk-1").
     @Test
-    @SuppressWarnings({ "deprecation", "rawtypes", "unchecked" })
+    @SuppressWarnings("deprecation")
     public void testDelete_entityUsesTheRowKeyPropertyThatPutWrites() throws Exception {
         HBaseExecutor.registerRowKeyProperty(RegisteredRowKeyEntity.class, "rowKey");
 
@@ -550,7 +552,7 @@ public class HBaseMapperTest extends TestBase {
                 .forClass(org.apache.hadoop.hbase.client.Put.class);
         final org.mockito.ArgumentCaptor<org.apache.hadoop.hbase.client.Delete> deleteCaptor = org.mockito.ArgumentCaptor
                 .forClass(org.apache.hadoop.hbase.client.Delete.class);
-        final org.mockito.ArgumentCaptor<List> deletesCaptor = org.mockito.ArgumentCaptor.forClass(List.class);
+        final org.mockito.ArgumentCaptor<List<org.apache.hadoop.hbase.client.Delete>> deletesCaptor = org.mockito.ArgumentCaptor.captor();
         verify(m.table).put(putCaptor.capture());
         verify(m.table).delete(deleteCaptor.capture());
         verify(m.table).delete(deletesCaptor.capture());
@@ -708,24 +710,29 @@ public class HBaseMapperTest extends TestBase {
      * order, while any other operation element is rejected. It used to be bean-mapped (IllegalArgumentException "row key ... null").
      */
     @Test
-    @SuppressWarnings({ "unchecked", "rawtypes" })
     public void testPut_collectionPathsPassNativePutThrough_applyHbase() throws Exception {
         final org.apache.hadoop.hbase.client.Put nativePut = new org.apache.hadoop.hbase.client.Put(Bytes.toBytes("rk")).addColumn(Bytes.toBytes("info"),
                 Bytes.toBytes("user_name"), Bytes.toBytes("Alice"));
         final Mocks m = new Mocks();
 
-        m.executor.put("users", (java.util.Collection) Arrays.asList(nativePut, AnyPut.of("rk2").addColumn("info", "user_name", "Bob")));
-        m.mapper.put((java.util.Collection) Arrays.asList(nativePut, new User("u1", "Carol")));
+        m.executor.put("users", uncheckedBatch(nativePut, AnyPut.of("rk2").addColumn("info", "user_name", "Bob")));
+        m.mapper.put(uncheckedBatch(nativePut, new User("u1", "Carol")));
 
-        final org.mockito.ArgumentCaptor<List> captor = org.mockito.ArgumentCaptor.forClass(List.class);
+        final org.mockito.ArgumentCaptor<List<org.apache.hadoop.hbase.client.Put>> captor = org.mockito.ArgumentCaptor.captor();
         verify(m.table, times(2)).put(captor.capture());
 
         org.junit.jupiter.api.Assertions.assertAll(() -> assertEquals(2, captor.getAllValues().get(0).size()),
                 () -> assertSame(nativePut, captor.getAllValues().get(0).get(0)), () -> assertEquals(2, captor.getAllValues().get(1).size()),
                 () -> assertSame(nativePut, captor.getAllValues().get(1).get(0)),
-                () -> assertThrows(IllegalArgumentException.class, () -> m.executor.put("users", (java.util.Collection) Arrays.asList(AnyDelete.of("rk")))),
+                () -> assertThrows(IllegalArgumentException.class, () -> m.executor.put("users", uncheckedBatch(AnyDelete.of("rk")))),
                 () -> assertThrows(IllegalArgumentException.class,
-                        () -> m.mapper.put((java.util.Collection) Arrays.asList(new org.apache.hadoop.hbase.client.Get(Bytes.toBytes("rk"))))));
+                        () -> m.mapper.put(uncheckedBatch(new org.apache.hadoop.hbase.client.Get(Bytes.toBytes("rk"))))));
+    }
+
+    // Exercise the Collection overload with mixed elements that only an unchecked caller can supply.
+    @SuppressWarnings("unchecked")
+    private static <T> Collection<T> uncheckedBatch(final Object... elements) {
+        return (Collection<T>) Arrays.asList(elements);
     }
 
     // ---- 2026-10-24 r2 sliceM ----
@@ -734,7 +741,6 @@ public class HBaseMapperTest extends TestBase {
     // delete(entity) looked that property up in a cache only: for a subclass declaring its own @Id that had not been put or read
     // yet, it fell back to the mapped class's "id" property and deleted another row ("ID-1" instead of "KEY-1").
     @Test
-    @SuppressWarnings({ "rawtypes", "unchecked" })
     public void testDelete_subclassWithItsOwnIdBeforeAnyPut_usesTheRowKeyThatPutWrites_r2sliceM() throws Exception {
         final Mocks m = new Mocks();
         final HBaseMapper<ConventionalIdBase, String> mapper = m.executor.mapper(ConventionalIdBase.class, "t", null);
@@ -749,7 +755,7 @@ public class HBaseMapperTest extends TestBase {
 
         final org.mockito.ArgumentCaptor<org.apache.hadoop.hbase.client.Delete> deleteCaptor = org.mockito.ArgumentCaptor
                 .forClass(org.apache.hadoop.hbase.client.Delete.class);
-        final org.mockito.ArgumentCaptor<List> deletesCaptor = org.mockito.ArgumentCaptor.forClass(List.class);
+        final org.mockito.ArgumentCaptor<List<org.apache.hadoop.hbase.client.Delete>> deletesCaptor = org.mockito.ArgumentCaptor.captor();
         final org.mockito.ArgumentCaptor<org.apache.hadoop.hbase.client.Put> putCaptor = org.mockito.ArgumentCaptor
                 .forClass(org.apache.hadoop.hbase.client.Put.class);
         verify(m.table).delete(deleteCaptor.capture());
@@ -791,7 +797,7 @@ public class HBaseMapperTest extends TestBase {
     public void testPut_nullArgument_messageNamesTheParameter_r2main() throws Exception {
         final Mocks m = new Mocks();
         final IllegalArgumentException single = assertThrows(IllegalArgumentException.class, () -> m.mapper.put((User) null));
-        final IllegalArgumentException batch = assertThrows(IllegalArgumentException.class, () -> m.mapper.put((java.util.Collection<User>) null));
+        final IllegalArgumentException batch = assertThrows(IllegalArgumentException.class, () -> m.mapper.put((Collection<User>) null));
 
         org.junit.jupiter.api.Assertions.assertAll(() -> assertTrue(single.getMessage().contains("entityToPut"), single.getMessage()),
                 () -> assertTrue(batch.getMessage().contains("entitiesToPut"), batch.getMessage()));

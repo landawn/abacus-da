@@ -110,7 +110,7 @@ public class BigQueryBuilderLifecycleTest extends BigQueryExecutorTestSupport {
             assertRejectedWithoutBuilderLeak(() -> current.query(TestEntity.class, List.of(""), null));
             // A blank key is rejected inside PSC.insert(props) before a builder is allocated.
             assertRejectedWithoutBuilderLeak(() -> current.insert(TestEntity.class, Map.of("", "updated")));
-            // A bean with no insertable value is rejected inside PSC.insert(entity) before a builder is allocated.
+            // Validate the property snapshot before allocating an INSERT builder.
             assertRejectedWithoutBuilderLeak(() -> current.insert(new SqlValueEntity()));
         }
         org.mockito.Mockito.verifyNoInteractions(mockBigQuery);

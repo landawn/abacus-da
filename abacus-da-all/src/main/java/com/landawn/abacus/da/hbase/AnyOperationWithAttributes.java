@@ -22,30 +22,9 @@ import com.landawn.abacus.da.cs;
 import com.landawn.abacus.util.N;
 
 /**
- * Abstract wrapper around HBase {@link OperationWithAttributes} that exposes attribute, operation
- * identifier, and priority management through a fluent API with automatic value conversion.
- *
- * <p>This class extends {@link AnyOperation} and is the common base for the two main families of
- * HBase operations that carry attributes: {@link AnyQuery} (and its concrete subclasses
- * {@link AnyGet}, {@link AnyScan}) and {@link AnyMutation} (and its concrete subclasses
- * {@link AnyPut}, {@link AnyDelete}, {@link AnyAppend}, {@link AnyIncrement}). Attribute
- * values supplied to {@link #setAttribute(String, Object)} are converted to byte arrays via
- * {@link HBaseExecutor#toRawBytes(Object)} before being stored on the underlying HBase
- * operation. That conversion preserves {@code byte[]} values and the remaining bytes of a
- * {@link java.nio.ByteBuffer}; strings use HBase's UTF-8 encoding and other objects use their
- * Abacus string representation. It is not a general-purpose object serialization format.</p>
- *
- * <p>Key features:</p>
- * <ul>
- * <li><strong>Attribute Management</strong>: set and retrieve named attributes that are forwarded
- *     to coprocessors and the server</li>
- * <li><strong>Operation Identification</strong>: assign a string id used in HBase's slow-query and
- *     tracing facilities</li>
- * <li><strong>Priority Control</strong>: hint the region server's request scheduler about the
- *     relative importance of this operation</li>
- * <li><strong>Automatic Conversion</strong>: supported Java values are encoded as byte arrays
- *     by {@link HBaseExecutor}</li>
- * </ul>
+ * Provides the fluent attribute, identifier and priority methods shared by {@link AnyQuery} and
+ * {@link AnyMutation}. HBase forwards attributes as bytes. The caller chooses how to decode them.
+ * The operation identifier helps correlate a request with its slow-operation log entry.
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code
@@ -86,6 +65,13 @@ abstract class AnyOperationWithAttributes<AOWA extends AnyOperationWithAttribute
         return (OperationWithAttributes) op;
     }
 
+    // Every final wrapper binds AOWA to its own class. The recursive bound preserves that type
+    // for callers, but Java still types "this" as the base class inside the shared setters.
+    @SuppressWarnings("unchecked")
+    final AOWA self() {
+        return (AOWA) this;
+    }
+
     /**
      * Returns the raw byte-array value of the attribute with the given name. Attributes are
      * named byte-array properties attached to HBase operations and forwarded to the server (and
@@ -121,21 +107,11 @@ abstract class AnyOperationWithAttributes<AOWA extends AnyOperationWithAttribute
     }
 
     /**
-     * Sets or replaces an attribute on this operation. The {@code value} is converted to a byte
-     * array via {@link HBaseExecutor#toRawBytes(Object)} before being stored. Byte arrays are
-     * passed through, {@link java.nio.ByteBuffer} values contribute their remaining bytes,
-     * strings use UTF-8, and other values are encoded from their Abacus string representation; a present value wrapper
-     * ({@code Optional}, {@code Nullable}, {@code Holder}) is encoded as the value it holds, so a wrapped {@code byte[]} is
-     * stored as its raw bytes (an empty attribute value for a wrapped empty array). An attribute is never escaped the way a
-     * cell of a wrapper-of-{@code byte[]} property is.
-     *
-     * <p><strong>Common use cases:</strong></p>
-     * <ul>
-     * <li>Client identification and version tracking</li>
-     * <li>Request correlation and tracing</li>
-     * <li>Custom coprocessor parameters</li>
-     * <li>Operation metadata and annotations</li>
-     * </ul>
+     * Sets or replaces an operation attribute. A {@code byte[]} is stored by reference. A
+     * {@link java.nio.ByteBuffer} contributes a copy of its remaining bytes without moving its position.
+     * Strings use UTF-8 and other values use their Abacus string representation. Nested value wrappers
+     * are unwrapped before conversion. An empty byte array is a real attribute value, even inside
+     * a wrapper. Attributes do not use the legacy text escaping of binary cell values.
      *
      * @param name the attribute name; null/blank handling is delegated to the underlying
      *             {@link OperationWithAttributes}, which is not validated here
@@ -146,7 +122,8 @@ abstract class AnyOperationWithAttributes<AOWA extends AnyOperationWithAttribute
      *              {@code Optional.empty()} or an empty {@code Nullable} converts to {@code null} bytes
      *              and so removes the attribute too.
      * @return this instance, to allow fluent method chaining
-     * @throws RuntimeException if converting {@code value} to bytes invokes a failing string conversion
+     * @throws IllegalArgumentException if a chain of value wrappers contains a cycle
+     * @throws RuntimeException if a value cannot be converted to its string representation
      * @see #getAttribute(String)
      * @see HBaseExecutor#toRawBytes(Object)
      */
@@ -155,7 +132,7 @@ abstract class AnyOperationWithAttributes<AOWA extends AnyOperationWithAttribute
         // the cell escape of toValueBytes (a wrapped empty array as "[]", a wrapped "[]" as "[91, 93]") must not apply.
         owa().setAttribute(name, HBaseExecutor.toRawBytes(value));
 
-        return (AOWA) this;
+        return self();
     }
 
     /**
@@ -207,7 +184,7 @@ abstract class AnyOperationWithAttributes<AOWA extends AnyOperationWithAttribute
 
         owa().setId(id);
 
-        return (AOWA) this;
+        return self();
     }
 
     /**
@@ -239,6 +216,6 @@ abstract class AnyOperationWithAttributes<AOWA extends AnyOperationWithAttribute
     public AOWA setPriority(final int priority) {
         owa().setPriority(priority);
 
-        return (AOWA) this;
+        return self();
     }
 }

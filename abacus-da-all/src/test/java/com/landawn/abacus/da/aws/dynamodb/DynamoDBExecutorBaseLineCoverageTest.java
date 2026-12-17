@@ -22,6 +22,7 @@ import com.amazonaws.services.dynamodbv2.model.AttributeValue;
 import com.landawn.abacus.annotation.Column;
 import com.landawn.abacus.annotation.JsonXmlField;
 import com.landawn.abacus.da.MockitoTestBase;
+import com.landawn.abacus.da.TypedJson;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
@@ -75,19 +76,19 @@ class DynamoDBExecutorBaseLineCoverageTest extends MockitoTestBase {
 
     @Test
     void reachableNumberFormatsIncludeArraysOwnersAndSerializableProperties() throws Exception {
-        assertTrue(DynamoDBExecutorBase.hasReachableJsonNumberFormat(N.typeOf(ReachableFormatBean[].class), new HashSet<>()));
+        assertTrue(TypedJson.hasReachableJsonNumberFormat(N.typeOf(ReachableFormatBean[].class), new HashSet<>()));
 
         final Type<?> formattedOwner = Type.of(FormatCarrier.class.getDeclaredField("nested").getGenericType());
         final java.lang.reflect.ParameterizedType formattedReflect = (java.lang.reflect.ParameterizedType) formattedOwner.reflectType();
         assertTrue(formattedReflect.getOwnerType() instanceof java.lang.reflect.ParameterizedType);
-        assertTrue(DynamoDBExecutorBase.hasReachableJsonNumberFormat(formattedOwner, new HashSet<>()));
+        assertTrue(TypedJson.hasReachableJsonNumberFormat(formattedOwner, new HashSet<>()));
 
         final Type<?> plainOwner = Type.of(PlainCarrier.class.getDeclaredField("nested").getGenericType());
         final java.lang.reflect.ParameterizedType plainReflect = (java.lang.reflect.ParameterizedType) plainOwner.reflectType();
         assertTrue(plainReflect.getOwnerType() instanceof java.lang.reflect.ParameterizedType);
-        assertFalse(DynamoDBExecutorBase.hasReachableJsonNumberFormat(plainOwner, new HashSet<>()));
+        assertFalse(TypedJson.hasReachableJsonNumberFormat(plainOwner, new HashSet<>()));
 
-        assertTrue(DynamoDBExecutorBase.hasReachableJsonNumberFormat(N.typeOf(SerializeThenFormat.class), new HashSet<>()));
+        assertTrue(TypedJson.hasReachableJsonNumberFormat(N.typeOf(SerializeThenFormat.class), new HashSet<>()));
     }
 
     @Test

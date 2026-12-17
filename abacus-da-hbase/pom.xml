@@ -44,6 +44,13 @@
 					<includes>
 						<include>com/landawn/abacus/da/hbase/**</include>
 						<include>com/landawn/abacus/da/cs.java</include>
+						<include>com/landawn/abacus/da/ContainerTypes.java</include>
+						<include>com/landawn/abacus/da/DottedPaths.java</include>
+						<include>com/landawn/abacus/da/NumberText.java</include>
+						<include>com/landawn/abacus/da/RowContainers.java</include>
+						<include>com/landawn/abacus/da/StoredJson.java</include>
+						<include>com/landawn/abacus/da/TypedJson.java</include>
+						<include>com/landawn/abacus/da/ValueWrappers.java</include>
 					</includes>
 				</configuration>
 			</plugin>
@@ -54,6 +61,13 @@
 					<includes>
 						<include>com/landawn/abacus/da/hbase/**</include>
 						<include>com/landawn/abacus/da/cs.java</include>
+						<include>com/landawn/abacus/da/ContainerTypes.java</include>
+						<include>com/landawn/abacus/da/DottedPaths.java</include>
+						<include>com/landawn/abacus/da/NumberText.java</include>
+						<include>com/landawn/abacus/da/RowContainers.java</include>
+						<include>com/landawn/abacus/da/StoredJson.java</include>
+						<include>com/landawn/abacus/da/TypedJson.java</include>
+						<include>com/landawn/abacus/da/ValueWrappers.java</include>
 					</includes>
 				</configuration>
 			</plugin>

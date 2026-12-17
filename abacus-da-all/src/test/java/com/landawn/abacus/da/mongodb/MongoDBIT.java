@@ -18,7 +18,6 @@ import java.util.Map;
 import java.util.concurrent.ExecutionException;
 
 import org.bson.BSONObject;
-import org.bson.BasicBSONObject;
 import org.bson.Document;
 import org.bson.UuidRepresentation;
 import org.bson.conversions.Bson;
@@ -33,7 +32,6 @@ import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.Fn;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Strings;
-import com.mongodb.BasicDBObject;
 import com.mongodb.MongoClientSettings;
 import com.mongodb.client.FindIterable;
 import com.mongodb.client.MongoClient;
@@ -1534,77 +1532,27 @@ public class MongoDBIT extends TestBase {
         assertEquals(0, collectionExecutor.list(filter).size());
     }
 
-    /**
-     *
-     * @throws InterruptedException
-     * @throws ExecutionException
-     */
+    @Test
+    void bulkInsertReadsBackBothBeansAndDocumentsWithTheirOwnIds() {
+        final MongoCollectionExecutor executor = dbExecutor.collectionExecutor("mixed_accounts");
+        final Account first = new Account("account-1").setFirstName("Alice").setStatus(3);
+        final Account second = new Account("64b7f2886f284f4f41234567").setFirstName("Bob").setStatus(8);
 
-    public void test_toDocument() {
-        // MongoDBExecutor.registerIdProeprty(Account.class, MongoDBExecutor.ID);
-        Account account = createAccount();
-        // account.setId(ObjectId.get().toString());
-        Document doc = MongoDBBase.toDocument(account);
-        String json = MongoDBBase.toJson(doc);
-        N.println(json);
-
-        Document doc2 = MongoDBBase.fromJson(json, Document.class);
-
-        Account account2 = MongoDBBase.readRow(doc2, Account.class);
-        assertEquals(account, account2);
+        final var result = executor.bulkInsert(List.of(first, MongoDB.toDocument(second)));
+        assertEquals(2, result.getInsertedCount());
+        assertEquals(List.of(first), executor.list(Filters.eq(_ID, first.getId()), Account.class));
+        assertEquals(List.of(second), executor.list(Filters.eq(_ID, new ObjectId(second.getId())), Account.class));
     }
 
-    public void test_toBasicBSONObject() {
-        // MongoDBExecutor.registerIdProeprty(Account.class, MongoDBExecutor.ID);
-        Account account = createAccount();
-        // account.setId(ObjectId.get().toString());
-        BasicBSONObject bsonObject = MongoDBBase.toBSONObject(account);
-        String json = MongoDBBase.toJson(bsonObject);
-        N.println(json);
+    @Test
+    void mapInsertKeepsNestedDocumentsAndArrayOrder() {
+        final MongoCollectionExecutor executor = dbExecutor.collectionExecutor("posts");
+        final var comments = List.of(Map.of("name", "Joe", "content", "first"), Map.of("name", "Ann", "content", "second"));
+        final Map<String, Object> post = Map.of(_ID, "post-1", "title", "A blog post", "comments", comments);
+        executor.insertOne(post);
 
-        BasicBSONObject bsonObject2 = MongoDBBase.fromJson(json, BasicBSONObject.class);
-
-        String json2 = MongoDBBase.toJson(bsonObject2);
-        Account account2 = N.fromJson(json2, Account.class);
-
-        assertEquals(account, account2);
-    }
-
-    public void test_toDBObject() {
-        // MongoDBExecutor.registerIdProeprty(Account.class, MongoDBExecutor.ID);
-        Account account = createAccount();
-        // account.setId(ObjectId.get().toString());
-        BasicDBObject bsonObject = MongoDBBase.toDBObject(account);
-        String json = MongoDBBase.toJson(bsonObject);
-        N.println(json);
-
-        BasicDBObject bsonObject2 = MongoDBBase.fromJson(json, BasicDBObject.class);
-
-        String json2 = MongoDBBase.toJson(bsonObject2);
-        Account account2 = N.fromJson(json2, Account.class);
-
-        assertEquals(account, account2);
-    }
-
-    public void test_bulkInsert() {
-        Account account = createAccount();
-        Account account2 = createAccount();
-        Account account3 = createAccount();
-        Account account4 = createAccount();
-        Account account5 = createAccount();
-
-        assertEquals(5,
-                collectionExecutor.bulkInsert(N.asList(account, account2, account3, MongoDBBase.toDocument(account4), MongoDBBase.toDocument(account5))));
-    }
-
-    public void test_01() {
-        collectionExecutor.deleteMany(Filters.eq("title", "A blog post"));
-
-        Map<String, Object> m = N.fromJson("{\"title\" : \"A blog post\",\n" + "\"content\" : \"...\",\n" + "\"comments\" : [\n" + "{\n"
-                + "\"name\" : \"joe\",\n" + "\"email\" : \"joe@example.com\",\n" + "\"content\" : \"nice post.\"\n" + "}\n" + "]}", Map.class);
-        collectionExecutor.insertOne(m);
-
-        N.println(collectionExecutor.list(Filters.eq("title", "A blog post"), Map.class));
+        assertEquals(List.of(post), executor.list(Filters.eq("comments.name", "Ann"), Map.class));
+        assertTrue(executor.list(Filters.eq("comments.name", "Bob"), Map.class).isEmpty());
     }
 
     @Test

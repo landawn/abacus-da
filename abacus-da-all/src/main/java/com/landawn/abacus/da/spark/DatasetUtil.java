@@ -15,17 +15,11 @@
 package com.landawn.abacus.da.spark;
 
 /**
- * Package-private placeholder utility class for Apache Spark {@code Dataset} operations.
- *
- * <p>This class is reserved for a future implementation of Spark SQL {@code Dataset}
- * helper methods. It currently exposes no API and is not visible outside this package.</p>
+ * Reserved for Apache Spark SQL operations on {@code Dataset}.
  *
  * @see DStreamUtil
  */
 final class DatasetUtil {
-
-    // Utility class - prevent instantiation
     private DatasetUtil() {
-        // utility class - prevent instantiation
     }
 }

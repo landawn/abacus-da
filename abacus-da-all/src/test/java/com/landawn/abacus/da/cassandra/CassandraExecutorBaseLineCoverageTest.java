@@ -1,10 +1,12 @@
 package com.landawn.abacus.da.cassandra;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -24,12 +26,58 @@ import com.landawn.abacus.da.cassandra.CassandraExecutorBaseTestSupport.TestCass
 import com.landawn.abacus.util.ClassUtil;
 
 /**
- * Line coverage for {@link CassandraExecutorBase} branches that the October 2026 suites left unexecuted:
- * the {@code putIfAbsent} loser, keyless and blank-key conditions, a non-String map-entity key, and the
- * batch-map update guards. Naming-policy {@code default} arms stay untested: the constructor rejects every
- * policy other than the three named ones, and the field is final.
+ * Covers key registration, batch guards, UDT field order and read-only mapping in {@link CassandraExecutorBase}.
  */
 class CassandraExecutorBaseLineCoverageTest extends MockitoTestBase {
+
+    @com.landawn.abacus.annotation.Entity
+    @com.landawn.abacus.annotation.AccessFieldByMethod
+    public static class Projection {
+        private String name;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public Projection getParent() {
+            return null;
+        }
+    }
+
+    @Test
+    void unavailableReadOnlyIntermediateSkipsConversionForBothMappingPaths() {
+        final CassandraExecutorBase.PropertyReader<String> reader = (property, value, index) -> {
+            if (index != 0) {
+                throw new AssertionError("Attempted to decode a value that cannot be assigned");
+            }
+
+            return value;
+        };
+
+        final List<String> columns = List.of("name", "parent.name");
+        final Projection single = CassandraExecutorBase.readEntity("one", Projection.class, 2, columns::get, reader);
+        final Projection mapped = CassandraExecutorBase.entityMapper(Projection.class, 2, columns::get, reader).apply("two");
+        assertEquals("one", single.getName());
+        assertEquals("two", mapped.getName());
+    }
+
+    @Test
+    void driverDefinitionsWithDifferentFieldOrderKeepIndependentMappings() {
+        final Object first = new Object();
+        final Object other = new Object();
+        final var binding = CassandraExecutorBase.udtBeanBinding(Projection.class, first, ignored -> List.of("name", "unknown"));
+        final var reordered = CassandraExecutorBase.udtBeanBinding(Projection.class, other, ignored -> List.of("unknown", "name"));
+
+        assertEquals("name", binding.property(0).name);
+        assertNull(reordered.property(0));
+        assertSame(binding, CassandraExecutorBase.udtBeanBinding(Projection.class, first, ignored -> {
+            throw new AssertionError("A repeated driver definition should reuse its resolved properties");
+        }));
+    }
 
     @Test
     void getKeyNamesReturnsTheListPublishedByTheThreadThatWonTheCache() throws Exception {
@@ -61,6 +109,8 @@ class CassandraExecutorBaseLineCoverageTest extends MockitoTestBase {
             }
 
             assertEquals(Set.of("id"), winner);
+            assertNull(CassandraExecutorBase.entityKeyNamesMap.get(RaceKeyNameSetEntity.class),
+                    "An inferred key must not retain its class in the process-wide registry");
         } finally {
             pool.shutdownNow();
             CassandraExecutorBase.entityKeyNamesMap.remove(RaceKeyNameSetEntity.class);
@@ -124,6 +174,20 @@ class CassandraExecutorBaseLineCoverageTest extends MockitoTestBase {
     }
 
     @Test
+    void prepareBatchMapUpdateRejectsDuplicatePrimaryKeyBeforeChoosingARow() {
+        final Map<String, Object> row = new IdentityHashMap<>();
+        row.put("id", 41);
+        row.put(new String("id"), 42);
+        row.put("name", "ada");
+
+        final IllegalArgumentException exception = assertThrows(IllegalArgumentException.class,
+                () -> new TestCassandraExecutor().prepareBatchMapUpdateForTest(BlankIdEntity.class, row));
+
+        assertEquals("Duplicate property name in batch update row", exception.getMessage());
+        assertEquals(3, row.size());
+    }
+
+    @Test
     void prepareBatchMapUpdateRejectsABlankCharSequenceKey() {
         final Map<String, Object> row = new LinkedHashMap<>();
         row.put("id", "");
@@ -163,7 +227,7 @@ class CassandraExecutorBaseLineCoverageTest extends MockitoTestBase {
         }
     }
 
-    /** Cold bean: the first {@code idPropNames} call is the window in which the other threads lose {@code putIfAbsent}. */
+    /** Cold bean used for concurrent first access to inferred key names. */
     public static class RaceKeyNamesEntity {
         @Id
         private Long id;

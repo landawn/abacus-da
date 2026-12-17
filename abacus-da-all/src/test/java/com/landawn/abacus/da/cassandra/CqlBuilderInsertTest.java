@@ -16,6 +16,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.sql.Timestamp;
+import java.time.Instant;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
@@ -71,6 +73,27 @@ public class CqlBuilderInsertTest extends TestBase {
         final String cql = PSC.insert("id").into("users").usingTimestamp(new Date(5L)).build().query();
 
         assertTrue(cql.contains("USING TIMESTAMP 5000"));
+    }
+
+    @Test
+    public void usingTimestampPreservesMicrosecondsInSqlTimestamps() {
+        for (final long micros : new long[] { 1_234_567L, -1L, -1_234_567L, Long.MIN_VALUE, Long.MAX_VALUE }) {
+            // Cassandra write times have microsecond resolution. The remaining nanoseconds are truncated.
+            final Instant instant = Instant.ofEpochSecond(Math.floorDiv(micros, 1_000_000L), Math.floorMod(micros, 1_000_000L) * 1000 + 999);
+            final Date timestamp = Timestamp.from(instant);
+            assertEquals(PSC.insert("id").into("users").usingTimestampMicros(micros).build().query(),
+                    PSC.insert("id").into("users").usingTimestamp(timestamp).build().query());
+        }
+    }
+
+    @Test
+    public void usingTimestampRejectsOverflowOfFractionalMicrosecondsWithoutChangingBuilder() {
+        final CqlBuilder insert = PSC.insert("id").into("users");
+        final Timestamp tooLate = Timestamp.from(Instant.ofEpochMilli(Long.MAX_VALUE / 1000).plusNanos(808_000));
+        final Timestamp tooEarly = Timestamp.from(Instant.ofEpochMilli(Math.floorDiv(Long.MIN_VALUE, 1000L)).plusNanos(191_999));
+        assertThrows(ArithmeticException.class, () -> insert.usingTimestamp(tooLate));
+        assertThrows(ArithmeticException.class, () -> insert.usingTimestamp(tooEarly));
+        assertEquals("INSERT INTO users (id) VALUES (?) USING TIMESTAMP 123", insert.usingTimestampMicros(123).build().query());
     }
 
     @Test

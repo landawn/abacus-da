@@ -44,7 +44,28 @@ public class ParsedCqlTest extends TestBase {
                 "id");
     }
 
-    // Row and entity mapping
+    @Test
+    void myBatisPropertyKeysMayContainQuotedCommasAndClosingBraces() {
+        assertIbatisParsed("SELECT * FROM t WHERE k=#{map['a,b']} AND v=#{map['}'],jdbcType=TEXT}", "SELECT * FROM t WHERE k=? AND v=?", "map['a,b']",
+                "map['}']");
+        assertIbatisParsed("UPDATE t SET m={#{keys[\"},\"]}:#{vals['it''s},here']}} WHERE id=#{id}", "UPDATE t SET m={?:?} WHERE id=?", "keys[\"},\"]",
+                "vals['it''s},here']", "id");
+        assertThrows(IllegalArgumentException.class, () -> ParsedCql.parse("SELECT * FROM t WHERE k=#{map['}']"));
+    }
+
+    @Test
+    void quotedIdentifiersCanImmediatelyFollowTheOperationKeyword() {
+        assertIbatisParsed("SELECT\"name\" FROM t WHERE id=:id", "SELECT\"name\" FROM t WHERE id=?", "id");
+        assertIbatisParsed("/* comment */ UPDATE\"Table\" SET x=:x WHERE id=:id", "UPDATE\"Table\" SET x=? WHERE id=?", "x", "id");
+        assertEquals(0, ParsedCql.parse("SELECTED FROM t WHERE id=:id").parameterCount());
+    }
+
+    @Test
+    void removingBlockCommentsLeavesTokenBoundariesIntact() {
+        assertIbatisParsed("SELECT a/*x*/FROM t WHERE a=:x-/*x*/-:y AND b=:b", "SELECT a FROM t WHERE a=?- -? AND b=?", "x", "y", "b");
+        assertIbatisParsed("UPDATE t SET a=:x//* :ignored\n WHERE id=:id", "UPDATE t SET a=? WHERE id=?", "x", "id");
+        assertIbatisParsed("UPDATE t SET a=1/ /*x*/ /2 WHERE id=:id", "UPDATE t SET a=1/ /2 WHERE id=?", "id");
+    }
 
     @Test
     public void testParse_EmptyIbatisParameterNameThrows() {
@@ -58,8 +79,7 @@ public class ParsedCqlTest extends TestBase {
     }
 
     @Test
-    public void testParse_AllLowPrivateUseCharactersPresent_usesAnotherFreePairForMasking() {
-        // Both default mask characters and the next candidates are taken, so a later free pair must be used.
+    public void testParse_LowPrivateUseCharactersRemainLiteralAlongsideBrackets() {
         final ParsedCql parsed = ParsedCql.parse("UPDATE t SET l = [?, ?] WHERE id = ? AND n = ''");
         assertEquals("UPDATE t SET l = [?, ?] WHERE id = ? AND n = ''", parsed.parameterizedCql());
         assertEquals(3, parsed.parameterCount());
@@ -298,9 +318,8 @@ public class ParsedCqlTest extends TestBase {
     }
 
     @Test
-    public void testParse_EveryMaskCandidateCharacterPresent_withBrackets_throwsInsteadOfLosingMarkers() {
-        // Every non-ASCII, non-surrogate BMP character: no mask character is left at all. With brackets present the
-        // statement cannot be parsed correctly, so it must be rejected rather than silently mis-parsed.
+    public void testParse_BracketsWorkEvenWhenAllNonAsciiCharactersOccurInAComment() {
+        // The scanner no longer needs spare characters to stand in for list delimiters.
         final StringBuilder sb = new StringBuilder();
 
         for (int ch = 0x80; ch <= Character.MAX_VALUE; ch++) {
@@ -310,9 +329,8 @@ public class ParsedCqlTest extends TestBase {
         }
 
         final String comment = " /* " + sb + " */";
-        assertThrows(IllegalArgumentException.class, () -> ParsedCql.parse("UPDATE t SET l = [:a] WHERE id = :id" + comment));
+        assertIbatisParsed("UPDATE t SET l = [:a] WHERE id = :id" + comment, "UPDATE t SET l = [?] WHERE id = ?", "a", "id");
 
-        // Without brackets nothing needs masking, so the same statement still parses.
         final ParsedCql noBrackets = ParsedCql.parse("UPDATE t SET l = :a WHERE id = :id" + comment);
         assertEquals("UPDATE t SET l = ? WHERE id = ?", noBrackets.parameterizedCql());
         assertEquals(2, noBrackets.parameterCount());
@@ -1151,6 +1169,14 @@ public class ParsedCqlTest extends TestBase {
         })));
     }
 
+    @Test
+    void cacheInitializationDoesNotSuppressFatalErrors() {
+        final OutOfMemoryError failure = new OutOfMemoryError("synthetic");
+        assertSame(failure, assertThrows(OutOfMemoryError.class, () -> ParsedCql.createCache(() -> {
+            throw failure;
+        })));
+    }
+
     // ---- 2026-10-24 sliceJ ----
 
     @Test
@@ -1161,11 +1187,13 @@ public class ParsedCqlTest extends TestBase {
     }
 
     @Test
-    public void testParse_NativeMarkerAfterTypeHintInsideBraces_isKnownLimitation() {
-        // Pins the "Known limitation" paragraph of parameterizedCql(): inside braces a native marker after a type hint is
-        // left verbatim and uncounted, while the positional and MyBatis forms of the same statement bind it. (2026-10-24
-        // apply-cql: a marker after an arithmetic operator is now rewritten, see the apply-cql block below.)
-        assertAll(() -> assertIbatisParsed("UPDATE t SET u = {f: (int) :x} WHERE k = :k", "UPDATE t SET u = {f: (int) :x} WHERE k = ?", "k"),
+    public void testParse_NativeMarkerAfterTypeHintInsideBraces_isBoundInOrder() {
+        assertAll(() -> assertIbatisParsed("UPDATE t SET u = {f: (int) :x} WHERE k = :k", "UPDATE t SET u = {f: (int) ?} WHERE k = ?", "x", "k"),
+                () -> assertIbatisParsed("UPDATE t SET u={f:(int):x, g:{k:(text) :y}} WHERE k=:k", "UPDATE t SET u={f:(int)?, g:{k:(text) ?}} WHERE k=?", "x",
+                        "y", "k"),
+                () -> assertIbatisParsed("UPDATE t SET m = {(1, 2) :3, (4, 5):(int) :x} WHERE k = :k",
+                        "UPDATE t SET m = {(1, 2) :3, (4, 5):(int) ?} WHERE k = ?", "x", "k"),
+                () -> assertThrows(IllegalArgumentException.class, () -> ParsedCql.parse("UPDATE t SET u = {f: (int) :x} WHERE k = ?")),
                 () -> assertIbatisParsed("UPDATE t SET u = {f: 1 + #{x}} WHERE k = #{k}", "UPDATE t SET u = {f: 1 + ?} WHERE k = ?", "x", "k"),
                 () -> assertIbatisParsed("UPDATE t SET u = {f: (int) #{x}} WHERE k = #{k}", "UPDATE t SET u = {f: (int) ?} WHERE k = ?", "x", "k"),
                 () -> assertEquals(2, ParsedCql.parse("UPDATE t SET u = {f: (int) ?} WHERE k = ?").parameterCount()));
@@ -1200,8 +1228,7 @@ public class ParsedCqlTest extends TestBase {
     }
 
     @Test
-    public void testParse_BareHashWithEveryMaskCandidatePresent_throws() {
-        // Like brackets, a bare '#' that cannot be masked is rejected rather than read as a comment; DDL needs no mask.
+    public void testParse_BareHashRemainsLiteralEvenWhenAllNonAsciiCharactersOccurInAComment() {
         final StringBuilder sb = new StringBuilder();
 
         for (int ch = 0x80; ch <= Character.MAX_VALUE; ch++) {
@@ -1211,7 +1238,8 @@ public class ParsedCqlTest extends TestBase {
         }
 
         final String comment = " /* " + sb + " */";
-        assertAll(() -> assertThrows(IllegalArgumentException.class, () -> ParsedCql.parse("DELETE FROM t WHERE k = ? # AND c = ?" + comment)),
+        final ParsedCql hash = ParsedCql.parse("DELETE FROM t WHERE k = ? # AND c = ?" + comment);
+        assertAll(() -> assertEquals("DELETE FROM t WHERE k = ? # AND c = ?", hash.parameterizedCql()), () -> assertEquals(2, hash.parameterCount()),
                 () -> assertEquals(1, ParsedCql.parse("SELECT * FROM t WHERE a = #{a}" + comment).parameterCount()),
                 () -> assertEquals("CREATE TABLE t (k int PRIMARY KEY) # x" + comment,
                         ParsedCql.parse("CREATE TABLE t (k int PRIMARY KEY) # x" + comment).parameterizedCql()));
@@ -1255,9 +1283,9 @@ public class ParsedCqlTest extends TestBase {
                 // Being a marker position, it gets the same checks as a marker elsewhere: empty name and mixed styles are rejected.
                 () -> assertThrows(IllegalArgumentException.class, () -> ParsedCql.parse("UPDATE t SET u = {f: 1 + :} WHERE k = :k")),
                 () -> assertThrows(IllegalArgumentException.class, () -> ParsedCql.parse("UPDATE t SET u = {f: 1 + :x} WHERE k = ?")),
-                // Pins: a negative number, an operator inside a string, and a type hint are unchanged.
+                // A negative number and an operator inside a string are literal. A type hint can follow an operator.
                 () -> assertIbatisParsed("UPDATE t SET m = {'a': -1, '+': :v} WHERE k = :k", "UPDATE t SET m = {'a': -1, '+': ?} WHERE k = ?", "v", "k"),
-                () -> assertIbatisParsed("UPDATE t SET u = {f: (int) :x} WHERE k = :k", "UPDATE t SET u = {f: (int) :x} WHERE k = ?", "k"));
+                () -> assertIbatisParsed("UPDATE t SET u = {f: 1 + (int) :x} WHERE k = :k", "UPDATE t SET u = {f: 1 + (int) ?} WHERE k = ?", "x", "k"));
     }
 
     // ---- 2026-10-24 r2 sliceJ ----

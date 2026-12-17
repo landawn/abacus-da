@@ -83,14 +83,11 @@ public class DynamoDBContainerCompatibilityRegressionTest {
     }
 
     @Test
-    public void jsonMapsRetainTheirExistingConvertedKeyReplacementBehavior() {
+    public void jsonAndItemMapsRejectConvertedKeyCollisionsLikeDirectNativeMaps() {
         forEachSdk(sdk -> {
             final Map<String, Object> keys = collidingLongKeys();
-            final ContainerRoot result = sdk.read(Map.of("longKeys", keys, "list", List.of(Map.of("longKeys", keys))), ContainerRoot.class);
-            for (final Map<Long, Bean> values : List.of(result.getLongKeys(), result.getList().get(0).getLongKeys())) {
-                assertEquals(1, values.size());
-                assertEquals("zero-one", values.get(1L).getName());
-            }
+            assertAll(() -> assertCollision(() -> sdk.read(Map.of("longKeys", keys), ContainerRoot.class)),
+                    () -> assertCollision(() -> sdk.read(Map.of("list", List.of(Map.of("longKeys", keys))), ContainerRoot.class)));
         });
     }
 

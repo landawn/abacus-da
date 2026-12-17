@@ -37,6 +37,31 @@ public class AnyMutationTest extends TestBase {
     // Construction and configuration
 
     @Test
+    public void copyRejectsMissingDurabilityAndPreservesExplicitSync() {
+        final Put source = new Put(Bytes.toBytes("row")).setDurability(Durability.FSYNC_WAL);
+        assertEquals(Durability.FSYNC_WAL, AnyPut.of(source).getDurability());
+
+        source.setDurability(null);
+        assertThrows(IllegalArgumentException.class, () -> AnyPut.of(source));
+    }
+
+    @Test
+    public void hasUsesTheSameValueEncodingAsTheMutation() {
+        final byte[] family = Bytes.toBytes("cf");
+        final byte[] qualifier = Bytes.toBytes("q");
+        final AnyAppend append = AnyAppend.of("row").setTimestamp(7).addColumn(family, qualifier, null);
+        assertTrue(append.has(family, qualifier, null));
+        assertTrue(append.has(family, qualifier, 7, null));
+        assertFalse(append.has(family, qualifier, 8, null));
+        assertTrue(append.has("cf", "q", java.util.Optional.empty()));
+        assertFalse(append.has("cf", "q", "x"));
+
+        final AnyPut put = AnyPut.of("row").addColumn("cf", "q", java.util.Optional.of(new byte[0]));
+        assertFalse(put.has(family, qualifier, null));
+        assertTrue(put.has("cf", "q", java.util.Optional.of(new byte[0])));
+    }
+
+    @Test
     public void testConstructor_nonNullMutation_succeeds() {
         Put p = new Put(Bytes.toBytes("row"));
         TestMutation m = new TestMutation(p);
@@ -430,21 +455,18 @@ public class AnyMutationTest extends TestBase {
 
     // ---- 2026-10-24 r2 sliceP ----
 
-    /**
-     * Pins the has(family, qualifier[, ts], Object value) docs: an empty value wrapper encodes to null bytes like null, so it throws
-     * NullPointerException once a queued cell matches family and qualifier (whatever the timestamp: the value is compared first),
-     * and returns false when none does; the read never adds a family entry. A present wrapper compares by its content.
-     */
     @Test
-    public void testHas_emptyValueWrapper_behavesLikeNull_r2sliceP() {
-        final AnyPut put = AnyPut.of("row").addColumn("cf", "q", 5L, "v");
+    public void hasComparesEmptyWrappersUsingTheStoredEmptyValue() {
+        final AnyPut put = AnyPut.of("row").addColumn("cf", "q", 5L, "v").addColumn("cf", "empty", 6L, (Object) null);
         final List<Object> emptyWrappers = Arrays.asList(null, java.util.Optional.empty(), java.util.OptionalInt.empty(),
                 com.landawn.abacus.util.u.Optional.empty(), com.landawn.abacus.util.u.Nullable.empty(), com.landawn.abacus.util.Holder.of(null));
 
         org.junit.jupiter.api.Assertions.assertAll(emptyWrappers.stream().map(w -> (org.junit.jupiter.api.function.Executable) () -> {
-            assertThrows(NullPointerException.class, () -> put.has("cf", "q", w));
-            assertThrows(NullPointerException.class, () -> put.has("cf", "q", 5L, w));
-            assertThrows(NullPointerException.class, () -> put.has("cf", "q", 6L, w));
+            assertFalse(put.has("cf", "q", w));
+            assertFalse(put.has("cf", "q", 5L, w));
+            assertTrue(put.has("cf", "empty", w));
+            assertFalse(put.has("cf", "empty", 5L, w));
+            assertTrue(put.has("cf", "empty", 6L, w));
             assertFalse(put.has("cf", "other", w));
             assertFalse(put.has("cf", "other", 5L, w));
             assertFalse(put.has("missing", "q", w));

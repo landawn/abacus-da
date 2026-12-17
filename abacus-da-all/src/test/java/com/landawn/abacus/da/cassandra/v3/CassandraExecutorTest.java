@@ -2,6 +2,7 @@ package com.landawn.abacus.da.cassandra.v3;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -136,6 +137,19 @@ class CassandraExecutorTest {
             fixture.executor.prepareStatement(sql);
             verify(fixture.session, times(2)).prepare(anyString());
         }
+    }
+
+    @Test
+    void tryWithResourcesClosesTheSessionClusterAndCache() throws Exception {
+        final CassandraTestFixture fixture = new CassandraTestFixture();
+        try (CassandraExecutor owned = fixture.executor) {
+            assertSame(fixture.session, owned.session());
+        }
+
+        verify(fixture.session).close();
+        verify(fixture.cluster).close();
+        assertTrue(statementPool(fixture.executor).isClosed());
+        assertNull(new CassandraExecutor.StringCodec<>(String.class).parse("nUlL"));
     }
 
     @Test

@@ -13,12 +13,14 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.TreeMap;
 
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.CellUtil;
 import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.KeyValue;
+import org.apache.hadoop.hbase.client.Increment;
 import org.apache.hadoop.hbase.client.Result;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.junit.jupiter.api.Test;
@@ -29,16 +31,18 @@ class AnyIncrementReview20261103Test {
         return CellUtil.createCell(Bytes.toBytes("r"), Bytes.toBytes(family), new byte[0], 1L, KeyValue.Type.Put.getCode(), value);
     }
 
-    // Pins the has(String, String, Object) / has(String, String, long, Object) @param caveat: an increment amount is queued as an
-    // 8-byte long, while a boxed number is encoded as its decimal text (as AnyPut stores it), so only the amount's bytes match.
     @Test
-    void boxedNumberNeverMatchesAnIncrementAmountButItsBytesDo() {
+    void boxedAmountsMatchTheBinaryEncodingUsedByAnIncrement() {
         final AnyIncrement increment = AnyIncrement.of("r").addColumn("stats", "visits", 5L);
         final AnyPut put = AnyPut.of("r").addColumn("stats", "visits", 5);
 
-        assertAll(() -> assertFalse(increment.has("stats", "visits", Long.valueOf(5))), () -> assertFalse(increment.has("stats", "visits", Integer.valueOf(5))),
+        assertAll(() -> assertTrue(increment.has("stats", "visits", Long.valueOf(5))), () -> assertTrue(increment.has("stats", "visits", Integer.valueOf(5))),
+                () -> assertTrue(increment.has("stats", "visits", Optional.of((short) 5))),
+                () -> assertTrue(increment.has("stats", "visits", Optional.of((char) 5))),
+                () -> assertFalse(increment.has("stats", "visits", Character.valueOf('5'))),
                 () -> assertTrue(increment.has("stats", "visits", Bytes.toBytes(5L))),
-                () -> assertFalse(increment.has("stats", "visits", HConstants.LATEST_TIMESTAMP, Long.valueOf(5))),
+                () -> assertTrue(increment.has("stats", "visits", HConstants.LATEST_TIMESTAMP, Long.valueOf(5))),
+                () -> assertFalse(increment.has("stats", "visits", 6L, 5)),
                 () -> assertTrue(increment.has("stats", "visits", HConstants.LATEST_TIMESTAMP, Bytes.toBytes(5L))),
                 // the primitive overload is the timestamp one
                 () -> assertFalse(increment.has("stats", "visits", 5L)),
@@ -46,20 +50,34 @@ class AnyIncrementReview20261103Test {
                 () -> assertTrue(put.has("stats", "visits", Integer.valueOf(5))), () -> assertFalse(put.has("stats", "visits", Bytes.toBytes(5L))));
     }
 
-    // Pins the add(Cell) doc: a cell whose value is not an 8-byte long is queued as-is; decoding the amounts then fails.
     @Test
-    void cellWhoseValueIsNotAnEightByteLongIsQueuedButCannotBeDecoded() throws Exception {
+    void amountComparisonDoesNotMatchTheDecimalDigitsOfAnotherLong() {
+        final long ascii = 0x3132333435363738L;
+        final AnyIncrement increment = AnyIncrement.of("r").addColumn("f", "q", ascii).addColumn("f", "other", -1L);
+        assertFalse(increment.has("f", "q", Integer.valueOf(12345678)));
+        assertTrue(increment.has("f", "q", Long.valueOf(ascii)));
+        assertTrue(increment.has("f", "other", Byte.valueOf((byte) -1)));
+        assertFalse(increment.has("f", "other", Integer.valueOf(255)));
+    }
+
+    @Test
+    void wrongLengthAmountIsRejectedBeforeItEntersTheMutation() throws Exception {
         final AnyIncrement increment = AnyIncrement.of("r");
+        for (final int length : new int[] { 0, 1, 7, 9, 16 }) {
+            assertThrows(IllegalArgumentException.class, () -> increment.add(cell("stats", new byte[length])));
+            assertEquals(0, increment.size());
+            assertFalse(increment.hasFamilies());
+        }
 
-        assertSame(increment, increment.add(cell("stats", Bytes.toBytes("5"))));
+        assertSame(increment, increment.add(cell("stats", Bytes.toBytes(7L))));
+        assertEquals(7L, increment.getFamilyMapOfLongs().get(Bytes.toBytes("stats")).get(new byte[0]));
+        assertThrows(IllegalArgumentException.class, () -> increment.add(cell("stats", Bytes.toBytes("5"))));
+        assertEquals(1, increment.size());
 
-        assertAll(() -> assertEquals(1, increment.size()), () -> assertTrue(increment.hasFamilies()),
-                () -> assertThrows(IllegalArgumentException.class, increment::getFamilyMapOfLongs),
-                () -> assertThrows(IllegalArgumentException.class, increment::toString));
-
-        final AnyIncrement eightBytes = AnyIncrement.of("r").add(cell("stats", Bytes.toBytes(7L)));
-
-        assertEquals(7L, eightBytes.getFamilyMapOfLongs().get(Bytes.toBytes("stats")).get(new byte[0]));
+        // Invalid data can still enter via a native mutation or the live family map.
+        final AnyIncrement copied = AnyIncrement.of(new Increment(Bytes.toBytes("r")).add(cell("stats", Bytes.toBytes("5"))));
+        assertThrows(IllegalArgumentException.class, copied::getFamilyMapOfLongs);
+        assertThrows(IllegalArgumentException.class, copied::toString);
     }
 
     // Pins the class-doc "Value encoding" paragraph: a counter cell (an 8-byte long, as an increment leaves it) is read as text by
@@ -113,18 +131,18 @@ class AnyIncrementReview20261103Test {
                 () -> assertTrue(fromString.has(Bytes.toBytes("cf"), null)));
     }
 
-    // Re-verifies s03's "no twin needed" for the AnyPut negative-default-timestamp @throws: Increment.addColumn never checks the
-    // default timestamp, so an increment built through of(byte[], long, NavigableMap) with a negative one queues the cell with it.
     @Test
-    void negativeDefaultTimestampIsNotRejectedByAddColumn() {
-        final AnyIncrement increment = AnyIncrement.of(Bytes.toBytes("r"), -1L, new TreeMap<>(Bytes.BYTES_COMPARATOR));
+    void negativeDefaultTimestampCannotBeQueuedEvenThroughANativeCopy() {
+        final byte[] row = Bytes.toBytes("r");
+        assertThrows(IllegalArgumentException.class, () -> AnyIncrement.of(row, -1L, new TreeMap<>(Bytes.BYTES_COMPARATOR)));
 
-        increment.addColumn("cf", "q", 1L).addColumn(Bytes.toBytes("cf"), Bytes.toBytes("q2"), 2L);
-
-        final List<Cell> cells = increment.get("cf", "q");
-
-        assertAll(() -> assertEquals(-1L, increment.getTimestamp()), () -> assertEquals(1, cells.size()), () -> assertEquals(-1L, cells.get(0).getTimestamp()),
-                () -> assertEquals(-1L, increment.get("cf", "q2").get(0).getTimestamp()), () -> assertEquals(2, increment.size()));
+        // The native family-map constructor can bypass the normal timestamp checks.
+        final AnyIncrement copied = AnyIncrement.of(new Increment(row, -1L, new TreeMap<>(Bytes.BYTES_COMPARATOR)));
+        assertThrows(IllegalArgumentException.class, () -> copied.addColumn("cf", "q", 1L));
+        assertThrows(IllegalArgumentException.class, () -> copied.addColumn(Bytes.toBytes("cf"), Bytes.toBytes("q"), 1L));
+        assertEquals(0, copied.numFamilies());
+        copied.setTimestamp(5L).addColumn("cf", "q", 1L);
+        assertEquals(5L, copied.get("cf", "q").get(0).getTimestamp());
     }
 
     public static class Counter {

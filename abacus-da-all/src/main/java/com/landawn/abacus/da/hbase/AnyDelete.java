@@ -27,6 +27,8 @@ import java.util.NavigableMap;
 import java.util.UUID;
 
 import org.apache.hadoop.hbase.Cell;
+import org.apache.hadoop.hbase.CellUtil;
+import org.apache.hadoop.hbase.KeyValue;
 import org.apache.hadoop.hbase.client.Delete;
 import org.apache.hadoop.hbase.client.Durability;
 import org.apache.hadoop.hbase.security.access.Permission;
@@ -247,40 +249,31 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * by reference, and its existing cells keep their own timestamps.
      *
      * @param rowKey the row key object for the delete operation
-     * @param timestamp the default timestamp for subsequently added columns/families; unlike the
-     *                  other constructors, a negative value is not rejected here, but the
-     *                  no-timestamp {@code addFamily}, {@code addColumn} and {@code addColumns}
-     *                  overloads then throw {@code IllegalArgumentException}
+     * @param timestamp the non-negative default timestamp for new cells. Existing cells keep their own timestamps.
      * @param familyMap a pre-populated NavigableMap of column families to their respective Cell lists, ordered by
      *                  {@code Bytes.BYTES_COMPARATOR} (with a naturally ordered map, every later {@code has} and {@code get}
      *                  call throws {@link ClassCastException}, and so does every {@code add*} call that passes HBase's own
      *                  argument checks: a negative timestamp, for example, is still an {@code IllegalArgumentException})
-     * @throws IllegalArgumentException if {@code rowKey} or {@code familyMap} is {@code null}, or {@code rowKey} is an empty value wrapper (which
+     * @throws IllegalArgumentException if the timestamp is negative, a family key is null, empty or longer than 127 bytes,
+     *         {@code rowKey} or {@code familyMap} is {@code null}, or {@code rowKey} is an empty value wrapper (which
      *         converts to no bytes), an HBase operation or {@code Any*} wrapper, bare or held by a present value wrapper
      *         (see {@link HBaseExecutor#toRowKeyBytes(Object)}), or converts to an empty byte array or one longer than 32,767 bytes
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      */
     AnyDelete(final Object rowKey, final long timestamp, final NavigableMap<byte[], List<Cell>> familyMap) throws IllegalArgumentException, RuntimeException {
-        super(new Delete(checkRowLength(toNonNullRowKeyBytes(rowKey)), timestamp, N.checkArgNotNull(familyMap, cs.familyMap)));
+        super(new Delete(checkRowLength(toNonNullRowKeyBytes(rowKey)), checkTimestamp(timestamp), checkFamilyMap(familyMap)));
     }
 
     /**
-     * Constructs a new AnyDelete instance by copying an existing Delete object.
-     *
-     * <p>Delegates to {@link Delete#Delete(Delete)}, which copies the row, timestamp, attributes,
-     * priority, and the family-to-cells map structure (the map and per-family {@code List<Cell>}
-     * are new collections, but the {@link Cell} instances themselves are shared with the source).
-     * Subsequent {@code addColumn}/{@code addFamily} calls on the wrapper do not affect the source
-     * delete. The {@link org.apache.hadoop.hbase.client.Durability Durability} is <em>not</em>
-     * copied: HBase's copy constructor leaves it at {@code Durability.USE_DEFAULT}.</p>
+     * Copies the native mutation using the same rules as {@link #of(Delete)}.
      *
      * @param deleteToCopy the HBase Delete object to copy
-     * @throws IllegalArgumentException if {@code deleteToCopy} is {@code null}
+     * @throws IllegalArgumentException if {@code deleteToCopy} or its durability is {@code null}
      * @throws NullPointerException if {@code deleteToCopy}'s family cell map is {@code null} (see {@code Mutation.setFamilyCellMap}) or
      *         contains a null cell list, or it carries an attribute with a {@code null} name
      */
     AnyDelete(final Delete deleteToCopy) throws IllegalArgumentException, NullPointerException {
-        super(new Delete(N.checkArgNotNull(deleteToCopy, cs.deleteToCopy)));
+        super(copyMutation(deleteToCopy, cs.deleteToCopy, Delete::new));
     }
 
     private Delete delete() {
@@ -475,10 +468,7 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * }</pre>
      *
      * @param rowKey the row key object for the delete operation, automatically converted to bytes
-     * @param timestamp the default timestamp for subsequently added columns/families; unlike the
-     *                  other factories, a negative value is not rejected here, but the no-timestamp
-     *                  {@code addFamily}, {@code addColumn} and {@code addColumns} overloads then
-     *                  throw {@code IllegalArgumentException}
+     * @param timestamp the non-negative default timestamp for new cells. Existing cells keep their own timestamps.
      * @param familyMap a pre-populated NavigableMap of column families to their respective Cell lists;
      *                  retained by reference. Order it by {@code Bytes.BYTES_COMPARATOR}, as HBase's own family
      *                  maps are: with a naturally ordered map (a plain {@code new TreeMap<>()}) every later
@@ -486,7 +476,8 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      *                  call that passes HBase's own argument checks (a negative timestamp, for example, is still an
      *                  {@code IllegalArgumentException})
      * @return a new AnyDelete instance with the specified configuration
-     * @throws IllegalArgumentException if {@code rowKey} or {@code familyMap} is {@code null}, or {@code rowKey} is an empty value wrapper (which
+     * @throws IllegalArgumentException if the timestamp is negative, a family key is null, empty or longer than 127 bytes,
+     *         {@code rowKey} or {@code familyMap} is {@code null}, or {@code rowKey} is an empty value wrapper (which
      *         converts to no bytes), an HBase operation or {@code Any*} wrapper, bare or held by a present value wrapper
      *         (see {@link HBaseExecutor#toRowKeyBytes(Object)}), or converts to an empty byte array or one longer than 32,767 bytes
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
@@ -503,17 +494,10 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
     /**
      * Creates a new AnyDelete instance by copying an existing HBase Delete object.
      *
-     * <p>This factory method delegates to {@link Delete#Delete(Delete)} to create a copy of the
-     * provided HBase Delete operation. The copy holds the same row, timestamp, and the same set
-     * of {@link Cell} instances in new collections, so further {@code addColumn}/{@code addFamily}
-     * calls on the returned wrapper do not mutate the source. (Note: the {@code Cell} instances
-     * themselves are shared by reference.) Attributes (including the TTL, cluster ids, ACL and
-     * cell visibility) and the priority are copied as well, but the
-     * {@link org.apache.hadoop.hbase.client.Durability Durability} is not: HBase's copy
-     * constructor leaves it at {@code Durability.USE_DEFAULT}, so re-apply
-     * {@link #setDurability(org.apache.hadoop.hbase.client.Durability) setDurability} on the copy
-     * when the source used a non-default level. This is useful when you want to extend an existing
-     * delete operation while preserving the original.</p>
+     * <p>Copies the timestamp, attributes, priority, {@link Durability} and family map.
+     * The copy has independent attribute and family maps and a new list of cells per family.
+     * The underlying row bytes, family keys, attribute values and {@link Cell} objects are shared.
+     * Treat those objects as immutable when using both mutations.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -526,9 +510,8 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * boolean different = extendedDelete.val() != existingDelete;   // different == true
      * int srcFamilies = existingDelete.getFamilyCellMap().size();   // srcFamilies == 1 (unchanged)
      *
-     * // Edge: durability is not carried over by the copy
-     * existingDelete.setDurability(Durability.SKIP_WAL);
-     * Durability d = AnyDelete.of(existingDelete).getDurability();  // Durability.USE_DEFAULT
+     * existingDelete.setDurability(Durability.SYNC_WAL);
+     * Durability d = AnyDelete.of(existingDelete).getDurability();   // Durability.SYNC_WAL
      *
      * // Edge: a null source Delete throws IllegalArgumentException
      * AnyDelete.of((Delete) null);                                  // throws IllegalArgumentException
@@ -536,7 +519,7 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      *
      * @param deleteToCopy the HBase Delete object to copy; must not be null
      * @return a new AnyDelete instance backed by a fresh Delete copied from {@code deleteToCopy}
-     * @throws IllegalArgumentException if {@code deleteToCopy} is {@code null}
+     * @throws IllegalArgumentException if {@code deleteToCopy} or its durability is {@code null}
      * @throws NullPointerException if {@code deleteToCopy}'s family cell map is {@code null} (see {@code Mutation.setFamilyCellMap}) or
      *         contains a null cell list, or it carries an attribute with a {@code null} name
      * @see Delete
@@ -629,12 +612,9 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
     /**
      * Adds an existing delete-marker Cell to this delete operation.
      *
-     * <p>Advanced API that delegates to {@link Delete#add(Cell)}. To be meaningful as a delete
-     * marker, the supplied cell should have one of the delete cell types
-     * ({@code Delete}, {@code DeleteColumn}, {@code DeleteFamily}, or
-     * {@code DeleteFamilyVersion}); the underlying call does <em>not</em> enforce this, so it is
-     * the caller's responsibility. The cell's row must, however, equal this delete's row, and
-     * its family must be non-empty — both are enforced by the underlying API.</p>
+     * <p>The cell must be a {@code Delete}, {@code DeleteColumn}, {@code DeleteFamily} or
+     * {@code DeleteFamilyVersion} marker for this row with a non-empty family. The native
+     * {@link Delete#add(Cell)} also accepts ordinary values, which fail during serialization.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -650,17 +630,20 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * AnyDelete.of("user123").add(wrongRow);           // throws IOException
      * }</pre>
      *
-     * @param cell an existing Cell to attach to this delete; must not be {@code null} and should be
-     *             a delete-type cell whose row matches this delete's row
+     * @param cell the delete marker for this row
      * @return this AnyDelete instance for method chaining
-     * @throws IllegalArgumentException if {@code cell} is {@code null}, or the matching cell has a null or empty column family
+     * @throws IllegalArgumentException if the cell is null or a matching cell has an empty or null family
+     *         or is not a delete marker
      * @throws IOException if the cell's row key does not match this mutation's row key
      * @see Cell
      * @see Delete#add(Cell)
      */
     public AnyDelete add(final Cell cell) throws IllegalArgumentException, IOException {
         N.checkArgNotNull(cell, cs.cell);
-
+        // Preserve HBase's WrongRowIOException even when the supplied cell is also the wrong type.
+        if (!CellUtil.isDelete(cell) && CellUtil.matchingRows(cell, getRow())) {
+            throw new IllegalArgumentException("A delete requires a delete marker");
+        }
         delete().add(cell);
         return this;
     }
@@ -724,17 +707,11 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      *                       .addFamily("info");                // numFamilies() == 1 (family-level tombstone wins)
      * }</pre>
      *
-     * @param family the name of the column family to delete; encoded via
-     *               {@link HBaseExecutor#toFamilyQualifierBytes(String)} (a {@code null} family is
-     *               accepted here, but a single delete then fails with a {@code NullPointerException}
-     *               while HBase builds the request; a batch delete sends it as an empty family with
-     *               the client's default {@code KeyValueCodec})
+     * @param family the column family name, encoded as UTF-8
      * @return this AnyDelete instance for method chaining
-     * @throws IllegalArgumentException if this delete's default timestamp is negative (possible only through
-     *         {@link #of(Object, long, NavigableMap)}, or {@link #of(Delete)} of a {@code Delete} built that way), or the encoded column family exceeds 127 bytes,
-     *         or this delete's row is longer than 32,767 bytes (possible only through {@link #of(Delete)} of a {@code Delete} built with
-     *         HBase's unchecking {@code Delete(byte[], long, NavigableMap)} constructor); the family and row are checked before the cells
-     *         already queued for the family are discarded, so a failed call leaves them in place and adds no empty family
+     * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes,
+     *         the default timestamp is negative or the row exceeds HBase's size limit. A failed call
+     *         leaves existing markers in place
      * @see #addFamily(String, long)
      * @see #addFamilyVersion(String, long)
      */
@@ -761,17 +738,12 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * AnyDelete.of("user123").addFamily("activity_log", -1L);   // throws IllegalArgumentException
      * }</pre>
      *
-     * @param family the name of the column family to delete; encoded via
-     *               {@link HBaseExecutor#toFamilyQualifierBytes(String)} (a {@code null} family is
-     *               accepted here, but a single delete then fails with a {@code NullPointerException}
-     *               while HBase builds the request; a batch delete sends it as an empty family with
-     *               the client's default {@code KeyValueCodec})
+     * @param family the column family name, encoded as UTF-8
      * @param timestamp the maximum timestamp for versions to delete (inclusive); must be non-negative
      * @return this AnyDelete instance for method chaining
-     * @throws IllegalArgumentException if {@code timestamp} is negative, or the encoded column family exceeds 127 bytes, or this delete's row is
-     *         longer than 32,767 bytes (possible only through {@link #of(Delete)} of a {@code Delete} built with HBase's unchecking
-     *         {@code Delete(byte[], long, NavigableMap)} constructor); these are checked before the cells already queued for the family
-     *         are discarded, so a failed call leaves them in place and adds no empty family
+     * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes,
+     *         the specified timestamp is negative or the row exceeds HBase's size limit. A failed call
+     *         leaves existing markers in place
      * @see #addFamily(String)
      * @see #addFamilyVersion(String, long)
      */
@@ -798,36 +770,16 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      *                       .addFamily(Bytes.toBytes("cf2"));   // numFamilies() == 2
      * }</pre>
      *
-     * @param family the column family name as a byte array (a {@code null} array is accepted here,
-     *               but a single delete then fails with a {@code NullPointerException} while HBase
-     *               builds the request; a batch delete sends it as an empty family with the client's
-     *               default {@code KeyValueCodec})
+     * @param family the column family name in bytes
      * @return this AnyDelete instance for method chaining
-     * @throws IllegalArgumentException if this delete's default timestamp is negative (possible only through
-     *         {@link #of(Object, long, NavigableMap)}, or {@link #of(Delete)} of a {@code Delete} built that way), or the encoded column family exceeds 127 bytes,
-     *         or this delete's row is longer than 32,767 bytes (possible only through {@link #of(Delete)} of a {@code Delete} built with
-     *         HBase's unchecking {@code Delete(byte[], long, NavigableMap)} constructor); the family and row are checked before the cells
-     *         already queued for the family are discarded, so a failed call leaves them in place and adds no empty family
+     * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes,
+     *         the default timestamp is negative or the row exceeds HBase's size limit. A failed call
+     *         leaves existing markers in place
      * @see #addFamily(String)
      * @see #addFamily(byte[], long)
      */
     public AnyDelete addFamily(final byte[] family) throws IllegalArgumentException {
-        // WHY the try/catch here and in every byte[] add* below: a failed HBase add leaves an empty family entry that the server
-        // would decode as a whole-row delete; see AnyMutation.cleanupAddedEmptyFamily.
-        final Delete delete = delete();
-        final NavigableMap<byte[], List<Cell>> familyCellMap = delete.getFamilyCellMap();
-        final int familyCount = familyCellMap.size();
-
-        checkFamilyMarker(delete.getRow(), family, delete.getTimestamp());
-
-        try {
-            delete.addFamily(family);
-        } catch (final RuntimeException e) {
-            cleanupAddedEmptyFamily(familyCellMap, familyCount, family);
-            throw e;
-        }
-
-        return this;
+        return addFamily(family, delete().getTimestamp());
     }
 
     /**
@@ -847,54 +799,51 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * AnyDelete.of("user123").addFamily(familyBytes, -1L);   // throws IllegalArgumentException
      * }</pre>
      *
-     * @param family the column family name as a byte array (a {@code null} array is accepted here,
-     *               but a single delete then fails with a {@code NullPointerException} while HBase
-     *               builds the request; a batch delete sends it as an empty family with the client's
-     *               default {@code KeyValueCodec})
+     * @param family the column family name in bytes
      * @param timestamp the maximum timestamp for versions to delete (inclusive); must be non-negative
      * @return this AnyDelete instance for method chaining
-     * @throws IllegalArgumentException if {@code timestamp} is negative, or the encoded column family exceeds 127 bytes, or this delete's row is
-     *         longer than 32,767 bytes (possible only through {@link #of(Delete)} of a {@code Delete} built with HBase's unchecking
-     *         {@code Delete(byte[], long, NavigableMap)} constructor); these are checked before the cells already queued for the family
-     *         are discarded, so a failed call leaves them in place and adds no empty family
+     * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes,
+     *         the specified timestamp is negative or the row exceeds HBase's size limit. A failed call
+     *         leaves existing markers in place
      * @see #addFamily(byte[])
      * @see #addFamilyVersion(byte[], long)
      */
     public AnyDelete addFamily(final byte[] family, final long timestamp) throws IllegalArgumentException {
+        return addMarker(family, null, timestamp, KeyValue.Type.DeleteFamily);
+    }
+
+    private AnyDelete addMarker(final byte[] family, final byte[] qualifier, final long timestamp, final KeyValue.Type marker) {
         final Delete delete = delete();
+        checkTimestamp(timestamp);
+        if (marker == KeyValue.Type.DeleteFamily) {
+            // Delete.addFamily clears existing markers before constructing its replacement.
+            // Validate the row of a copied native Delete before the driver can clear any cells.
+            final byte[] row = delete.getRow();
+            if (row == null) {
+                throw new IllegalArgumentException("Row is null");
+            }
+            if (row.length > Short.MAX_VALUE) {
+                throw new IllegalArgumentException("Row > " + Short.MAX_VALUE);
+            }
+        }
+        checkFamily(family);
+
         final NavigableMap<byte[], List<Cell>> familyCellMap = delete.getFamilyCellMap();
         final int familyCount = familyCellMap.size();
-
-        checkFamilyMarker(delete.getRow(), family, timestamp);
-
         try {
-            delete.addFamily(family, timestamp);
+            switch (marker) {
+                case DeleteFamily -> delete.addFamily(family, timestamp);
+                case DeleteFamilyVersion -> delete.addFamilyVersion(family, timestamp);
+                case Delete -> delete.addColumn(family, qualifier, timestamp);
+                case DeleteColumn -> delete.addColumns(family, qualifier, timestamp);
+                default -> throw new IllegalArgumentException("Unsupported delete marker: " + marker);
+            }
         } catch (final RuntimeException e) {
+            // An empty entry left behind by a failed add can be interpreted as a whole-row delete.
             cleanupAddedEmptyFamily(familyCellMap, familyCount, family);
             throw e;
         }
-
         return this;
-    }
-
-    // WHY: HBase's Delete.addFamily clears the cells already queued for the family BEFORE it builds the family marker, so a
-    // marker that then failed to build (a family over 127 bytes, such as a key of a family-map factory's map; a row over 32,767
-    // bytes, such as that of of(Delete) of a Delete built with HBase's unchecking family-map constructor) left that family
-    // EMPTIED: its empty cell list, sent anyway, decodes as a whole-row delete on the server. So the checks the marker's KeyValue
-    // runs (KeyValue.checkParameters; with no qualifier and no value only these can fail), with its messages, run first. A
-    // negative timestamp is left to HBase, which rejects it before touching the family.
-    private static void checkFamilyMarker(final byte[] row, final byte[] family, final long timestamp) throws IllegalArgumentException {
-        if (timestamp < 0) {
-            return;
-        }
-
-        if (row != null && row.length > Short.MAX_VALUE) {
-            throw new IllegalArgumentException("Row > " + Short.MAX_VALUE);
-        } else if (row == null) {
-            throw new IllegalArgumentException("Row is null");
-        } else if (family != null && family.length > Byte.MAX_VALUE) {
-            throw new IllegalArgumentException("Family > " + Byte.MAX_VALUE);
-        }
     }
 
     /**
@@ -916,15 +865,11 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * AnyDelete.of("user123").addFamilyVersion("snapshots", -1L);   // throws IllegalArgumentException
      * }</pre>
      *
-     * @param family the name of the column family; encoded via
-     *               {@link HBaseExecutor#toFamilyQualifierBytes(String)} (a {@code null} family is
-     *               accepted here, but a single delete then fails with a {@code NullPointerException}
-     *               while HBase builds the request; a batch delete sends it as an empty family with
-     *               the client's default {@code KeyValueCodec})
+     * @param family the column family name, encoded as UTF-8
      * @param timestamp the exact timestamp of the cells to delete; must be non-negative
      * @return this AnyDelete instance for method chaining
-     * @throws IllegalArgumentException if {@code timestamp} is negative, or the encoded column family exceeds 127 bytes or the cell exceeds HBase's
-     *         maximum size; a family entry this call added is removed again first, so the failed call leaves no empty family behind
+     * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes,
+     *         the specified timestamp is negative or the cell exceeds HBase's size limit
      * @see #addFamily(String, long)
      * @see #addColumn(String, String, long)
      */
@@ -950,30 +895,16 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * AnyDelete.of("user123").addFamilyVersion(familyBytes, -1L);   // throws IllegalArgumentException
      * }</pre>
      *
-     * @param family the column family name as a byte array (a {@code null} array is accepted here,
-     *               but a single delete then fails with a {@code NullPointerException} while HBase
-     *               builds the request; a batch delete sends it as an empty family with the client's
-     *               default {@code KeyValueCodec})
+     * @param family the column family name in bytes
      * @param timestamp the exact timestamp of the version to delete; must be non-negative
      * @return this AnyDelete instance for method chaining
-     * @throws IllegalArgumentException if {@code timestamp} is negative, or the encoded column family exceeds 127 bytes or the cell exceeds HBase's
-     *         maximum size; a family entry this call added is removed again first, so the failed call leaves no empty family behind
+     * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes,
+     *         the specified timestamp is negative or the cell exceeds HBase's size limit
      * @see #addFamilyVersion(String, long)
      * @see #addFamily(byte[], long)
      */
     public AnyDelete addFamilyVersion(final byte[] family, final long timestamp) throws IllegalArgumentException {
-        final Delete delete = delete();
-        final NavigableMap<byte[], List<Cell>> familyCellMap = delete.getFamilyCellMap();
-        final int familyCount = familyCellMap.size();
-
-        try {
-            delete.addFamilyVersion(family, timestamp);
-        } catch (final RuntimeException e) {
-            cleanupAddedEmptyFamily(familyCellMap, familyCount, family);
-            throw e;
-        }
-
-        return this;
+        return addMarker(family, null, timestamp, KeyValue.Type.DeleteFamilyVersion);
     }
 
     /**
@@ -998,17 +929,12 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * AnyDelete single = AnyDelete.of("user123").addColumn("info", "name");   // single-version tombstone
      * }</pre>
      *
-     * @param family the column family name; encoded via
-     *               {@link HBaseExecutor#toFamilyQualifierBytes(String)} (a {@code null} family is
-     *               accepted here, but a single delete then fails with a {@code NullPointerException}
-     *               while HBase builds the request; a batch delete sends it as an empty family with
-     *               the client's default {@code KeyValueCodec})
+     * @param family the column family name, encoded as UTF-8
      * @param qualifier the column qualifier name; encoded via
      *                  {@link HBaseExecutor#toFamilyQualifierBytes(String)}
      * @return this AnyDelete instance for method chaining
-     * @throws IllegalArgumentException if this delete's default timestamp is negative (possible only through
-     *         {@link #of(Object, long, NavigableMap)}, or {@link #of(Delete)} of a {@code Delete} built that way), or the encoded column family exceeds 127 bytes or the cell exceeds HBase's maximum size; a family entry
-     *         this call added is removed again first, so the failed call leaves no empty family behind
+     * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes,
+     *         the default timestamp is negative or the cell exceeds HBase's size limit
      * @see #addColumn(String, String, long)
      * @see #addColumns(String, String)
      */
@@ -1033,17 +959,13 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * AnyDelete.of("user123").addColumn("info", "email", -1L);   // throws IllegalArgumentException
      * }</pre>
      *
-     * @param family the column family name; encoded via
-     *               {@link HBaseExecutor#toFamilyQualifierBytes(String)} (a {@code null} family is
-     *               accepted here, but a single delete then fails with a {@code NullPointerException}
-     *               while HBase builds the request; a batch delete sends it as an empty family with
-     *               the client's default {@code KeyValueCodec})
+     * @param family the column family name, encoded as UTF-8
      * @param qualifier the column qualifier name; encoded via
      *                  {@link HBaseExecutor#toFamilyQualifierBytes(String)}
      * @param timestamp the exact timestamp of the version to delete; must be non-negative
      * @return this AnyDelete instance for method chaining
-     * @throws IllegalArgumentException if {@code timestamp} is negative, or the encoded column family exceeds 127 bytes or the cell exceeds HBase's
-     *         maximum size; a family entry this call added is removed again first, so the failed call leaves no empty family behind
+     * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes,
+     *         the specified timestamp is negative or the cell exceeds HBase's size limit
      * @see #addColumn(String, String)
      * @see #addColumns(String, String, long)
      */
@@ -1072,31 +994,16 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * AnyDelete single = AnyDelete.of("user123").addColumn(familyBytes, qualifierBytes);   // single-version tombstone
      * }</pre>
      *
-     * @param family the column family name as a byte array (a {@code null} array is accepted here,
-     *               but a single delete then fails with a {@code NullPointerException} while HBase
-     *               builds the request; a batch delete sends it as an empty family with the client's
-     *               default {@code KeyValueCodec})
+     * @param family the column family name in bytes
      * @param qualifier the column qualifier name as a byte array
      * @return this AnyDelete instance for method chaining
-     * @throws IllegalArgumentException if this delete's default timestamp is negative (possible only through
-     *         {@link #of(Object, long, NavigableMap)}, or {@link #of(Delete)} of a {@code Delete} built that way), or the encoded column family exceeds 127 bytes or the cell exceeds HBase's maximum size; a family entry
-     *         this call added is removed again first, so the failed call leaves no empty family behind
+     * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes,
+     *         the default timestamp is negative or the cell exceeds HBase's size limit
      * @see #addColumn(byte[], byte[], long)
      * @see #addColumns(byte[], byte[])
      */
     public AnyDelete addColumn(final byte[] family, final byte[] qualifier) throws IllegalArgumentException {
-        final Delete delete = delete();
-        final NavigableMap<byte[], List<Cell>> familyCellMap = delete.getFamilyCellMap();
-        final int familyCount = familyCellMap.size();
-
-        try {
-            delete.addColumn(family, qualifier);
-        } catch (final RuntimeException e) {
-            cleanupAddedEmptyFamily(familyCellMap, familyCount, family);
-            throw e;
-        }
-
-        return this;
+        return addColumn(family, qualifier, delete().getTimestamp());
     }
 
     /**
@@ -1117,31 +1024,17 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * AnyDelete.of("user123").addColumn(familyBytes, qualifierBytes, -1L);   // throws IllegalArgumentException
      * }</pre>
      *
-     * @param family the column family name as a byte array (a {@code null} array is accepted here,
-     *               but a single delete then fails with a {@code NullPointerException} while HBase
-     *               builds the request; a batch delete sends it as an empty family with the client's
-     *               default {@code KeyValueCodec})
+     * @param family the column family name in bytes
      * @param qualifier the column qualifier name as a byte array
      * @param timestamp the exact timestamp of the version to delete; must be non-negative
      * @return this AnyDelete instance for method chaining
-     * @throws IllegalArgumentException if {@code timestamp} is negative, or the encoded column family exceeds 127 bytes or the cell exceeds HBase's
-     *         maximum size; a family entry this call added is removed again first, so the failed call leaves no empty family behind
+     * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes,
+     *         the specified timestamp is negative or the cell exceeds HBase's size limit
      * @see #addColumn(byte[], byte[])
      * @see #addColumns(byte[], byte[], long)
      */
     public AnyDelete addColumn(final byte[] family, final byte[] qualifier, final long timestamp) throws IllegalArgumentException {
-        final Delete delete = delete();
-        final NavigableMap<byte[], List<Cell>> familyCellMap = delete.getFamilyCellMap();
-        final int familyCount = familyCellMap.size();
-
-        try {
-            delete.addColumn(family, qualifier, timestamp);
-        } catch (final RuntimeException e) {
-            cleanupAddedEmptyFamily(familyCellMap, familyCount, family);
-            throw e;
-        }
-
-        return this;
+        return addMarker(family, qualifier, timestamp, KeyValue.Type.Delete);
     }
 
     /**
@@ -1164,17 +1057,12 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * AnyDelete allVersions = AnyDelete.of("user123").addColumns("info", "name");   // all-versions tombstone
      * }</pre>
      *
-     * @param family the column family name; encoded via
-     *               {@link HBaseExecutor#toFamilyQualifierBytes(String)} (a {@code null} family is
-     *               accepted here, but a single delete then fails with a {@code NullPointerException}
-     *               while HBase builds the request; a batch delete sends it as an empty family with
-     *               the client's default {@code KeyValueCodec})
+     * @param family the column family name, encoded as UTF-8
      * @param qualifier the column qualifier name; encoded via
      *                  {@link HBaseExecutor#toFamilyQualifierBytes(String)}
      * @return this AnyDelete instance for method chaining
-     * @throws IllegalArgumentException if this delete's default timestamp is negative (possible only through
-     *         {@link #of(Object, long, NavigableMap)}, or {@link #of(Delete)} of a {@code Delete} built that way), or the encoded column family exceeds 127 bytes or the cell exceeds HBase's maximum size; a family entry
-     *         this call added is removed again first, so the failed call leaves no empty family behind
+     * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes,
+     *         the default timestamp is negative or the cell exceeds HBase's size limit
      * @see #addColumns(String, String, long)
      * @see #addColumn(String, String)
      */
@@ -1199,17 +1087,13 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * AnyDelete.of("user123").addColumns("activity", "login_history", -1L);   // throws IllegalArgumentException
      * }</pre>
      *
-     * @param family the column family name; encoded via
-     *               {@link HBaseExecutor#toFamilyQualifierBytes(String)} (a {@code null} family is
-     *               accepted here, but a single delete then fails with a {@code NullPointerException}
-     *               while HBase builds the request; a batch delete sends it as an empty family with
-     *               the client's default {@code KeyValueCodec})
+     * @param family the column family name, encoded as UTF-8
      * @param qualifier the column qualifier name; encoded via
      *                  {@link HBaseExecutor#toFamilyQualifierBytes(String)}
      * @param timestamp the maximum timestamp for versions to delete (inclusive); must be non-negative
      * @return this AnyDelete instance for method chaining
-     * @throws IllegalArgumentException if {@code timestamp} is negative, or the encoded column family exceeds 127 bytes or the cell exceeds HBase's
-     *         maximum size; a family entry this call added is removed again first, so the failed call leaves no empty family behind
+     * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes,
+     *         the specified timestamp is negative or the cell exceeds HBase's size limit
      * @see #addColumns(String, String)
      * @see #addColumn(String, String, long)
      */
@@ -1236,31 +1120,16 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * AnyDelete allVersions = AnyDelete.of("user123").addColumns(familyBytes, qualifierBytes);   // all-versions tombstone
      * }</pre>
      *
-     * @param family the column family name as a byte array (a {@code null} array is accepted here,
-     *               but a single delete then fails with a {@code NullPointerException} while HBase
-     *               builds the request; a batch delete sends it as an empty family with the client's
-     *               default {@code KeyValueCodec})
+     * @param family the column family name in bytes
      * @param qualifier the column qualifier name as a byte array
      * @return this AnyDelete instance for method chaining
-     * @throws IllegalArgumentException if this delete's default timestamp is negative (possible only through
-     *         {@link #of(Object, long, NavigableMap)}, or {@link #of(Delete)} of a {@code Delete} built that way), or the encoded column family exceeds 127 bytes or the cell exceeds HBase's maximum size; a family entry
-     *         this call added is removed again first, so the failed call leaves no empty family behind
+     * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes,
+     *         the default timestamp is negative or the cell exceeds HBase's size limit
      * @see #addColumns(byte[], byte[], long)
      * @see #addColumn(byte[], byte[])
      */
     public AnyDelete addColumns(final byte[] family, final byte[] qualifier) throws IllegalArgumentException {
-        final Delete delete = delete();
-        final NavigableMap<byte[], List<Cell>> familyCellMap = delete.getFamilyCellMap();
-        final int familyCount = familyCellMap.size();
-
-        try {
-            delete.addColumns(family, qualifier);
-        } catch (final RuntimeException e) {
-            cleanupAddedEmptyFamily(familyCellMap, familyCount, family);
-            throw e;
-        }
-
-        return this;
+        return addColumns(family, qualifier, delete().getTimestamp());
     }
 
     /**
@@ -1281,33 +1150,17 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * AnyDelete.of("user123").addColumns(familyBytes, qualifierBytes, -1L);   // throws IllegalArgumentException
      * }</pre>
      *
-     * @param family the column family name as a byte array (a {@code null} array is accepted here,
-     *               but a single delete then fails with a {@code NullPointerException} while HBase
-     *               builds the request; a batch delete sends it as an empty family with the client's
-     *               default {@code KeyValueCodec})
+     * @param family the column family name in bytes
      * @param qualifier the column qualifier name as a byte array
      * @param timestamp the maximum timestamp for versions to delete (inclusive); must be non-negative
      * @return this AnyDelete instance for method chaining
-     * @throws IllegalArgumentException if {@code timestamp} is negative, or the encoded column family exceeds 127 bytes or the cell exceeds HBase's
-     *         maximum size; a family entry this call added is removed again first, so the failed call leaves no empty family behind
+     * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes,
+     *         the specified timestamp is negative or the cell exceeds HBase's size limit
      * @see #addColumns(byte[], byte[])
      * @see #addColumn(byte[], byte[], long)
      */
     public AnyDelete addColumns(final byte[] family, final byte[] qualifier, final long timestamp) throws IllegalArgumentException {
-        // HBase's Delete inserts an empty family cell list into familyCellMap before constructing the tombstone cell,
-        // so clean up any empty family entry added by a failing call rather than leaving a phantom whole-row/family marker.
-        final Delete delete = delete();
-        final NavigableMap<byte[], List<Cell>> familyCellMap = delete.getFamilyCellMap();
-        final int familyCount = familyCellMap.size();
-
-        try {
-            delete.addColumns(family, qualifier, timestamp);
-        } catch (final RuntimeException e) {
-            cleanupAddedEmptyFamily(familyCellMap, familyCount, family);
-            throw e;
-        }
-
-        return this;
+        return addMarker(family, qualifier, timestamp, KeyValue.Type.DeleteColumn);
     }
 
     /**

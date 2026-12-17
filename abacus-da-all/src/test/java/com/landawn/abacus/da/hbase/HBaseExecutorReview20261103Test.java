@@ -182,7 +182,9 @@ class HBaseExecutorReview20261103Test {
         assertAll(
                 () -> assertEquals(Map.of(9L, HBaseColumn.valueOf(8, 9L), 5L, HBaseColumn.valueOf(7, 5L), 3L, HBaseColumn.valueOf(6, 3L)),
                         read.getByVersion().getValue()),
-                () -> assertEquals(List.of(HBaseColumn.valueOf(7, 5L), HBaseColumn.valueOf(6, 3L), HBaseColumn.valueOf(8, 9L)), read.getVersions().getValue()));
+                // The old cell's physical timestamp 100 is not a version. Its payload now merges with
+                // the current cell in version order, just like versions under different qualifiers.
+                () -> assertEquals(List.of(HBaseColumn.valueOf(8, 9L), HBaseColumn.valueOf(7, 5L), HBaseColumn.valueOf(6, 3L)), read.getVersions().getValue()));
     }
 
     /** Guard: a current-format row round-trips unchanged, and a text that is no legacy value either still fails as before. */

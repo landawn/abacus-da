@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -610,7 +611,7 @@ public class AsyncDynamoDBExecutorTest extends MockitoTestBase {
                 final DynamoDbAsyncClient client = mock(DynamoDbAsyncClient.class);
                 final AsyncDynamoDBExecutor executor = new AsyncDynamoDBExecutor(client);
                 final ObservedPageFuture<QueryResponse> firstPage = new ObservedPageFuture<>();
-                final CompletableFuture<QueryResponse> secondPage = new CompletableFuture<>();
+                final ObservedPageFuture<QueryResponse> secondPage = new ObservedPageFuture<>();
                 when(client.query(any(QueryRequest.class))).thenReturn(firstPage, secondPage, CompletableFuture.completedFuture(lastPage));
 
                 final CompletableFuture<Object> result = (CompletableFuture<Object>) invokePaginatingQuery_verifyDD(executor, method, queryRequest);
@@ -640,10 +641,10 @@ public class AsyncDynamoDBExecutorTest extends MockitoTestBase {
                     secondPage.complete(pageWithMore);
                 }
 
+                // Each request has its own callback. Wait for every page in flight when the result was completed.
                 firstPage.awaitPageChain();
-
-                if (queryCalls_verifyDD(client) != expectedCalls) {
-                    wrong.add(method + "/" + mode + ": " + queryCalls_verifyDD(client) + " query requests, expected " + expectedCalls);
+                if (expectedCalls > 1) {
+                    secondPage.awaitPageChain();
                 }
 
                 if (mode.equals("notCompletedEarly")) {
@@ -652,10 +653,34 @@ public class AsyncDynamoDBExecutorTest extends MockitoTestBase {
                 } else if (mode.equals("cancelBeforeFirstPage")) {
                     assertTrue(result.isCancelled(), method);
                 }
+
+                if (queryCalls_verifyDD(client) != expectedCalls) {
+                    wrong.add(method + "/" + mode + ": " + queryCalls_verifyDD(client) + " query requests, expected " + expectedCalls);
+                }
             }
         }
 
         assertTrue(wrong.isEmpty(), wrong.toString());
+    }
+
+    @Test
+    void cancellationWhileReadingPageItemsSkipsTheContinuationKey() throws Exception {
+        final ObservedPageFuture<QueryResponse> pending = new ObservedPageFuture<>();
+        final QueryResponse page = mock(QueryResponse.class);
+        when(mockDynamoDbAsyncClient.query(any(QueryRequest.class))).thenReturn(pending);
+
+        final var result = asyncExecutor.list(QueryRequest.builder().tableName("TestTable").build());
+        // Reproduce cancellation after the callback has started, without racing a background thread.
+        when(page.items()).thenAnswer(call -> {
+            result.cancel(false);
+            return List.of(Map.of("id", AttributeValue.fromS("1")));
+        });
+        pending.complete(page);
+        pending.awaitPageChain();
+
+        assertTrue(result.isCancelled());
+        verify(page, never()).lastEvaluatedKey();
+        verify(mockDynamoDbAsyncClient).query(any(QueryRequest.class));
     }
 
     /**

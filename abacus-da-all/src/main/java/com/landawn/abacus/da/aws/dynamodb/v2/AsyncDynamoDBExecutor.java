@@ -14,48 +14,33 @@
 
 package com.landawn.abacus.da.aws.dynamodb.v2;
 
-import static com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.addRows;
-import static com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.checkDatasetRowType;
-import static com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.checkNoKeyAttributeAlias;
-import static com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.checkReadableEntityClass;
+import static com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.batchDeletes;
+import static com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.batchKeys;
+import static com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.batchPuts;
 import static com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.createRowMapper;
-import static com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.extractData;
-import static com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.getAttrName;
+import static com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.forTable;
 import static com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.readRow;
-import static com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toAttributeValue;
-import static com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toAttributeValueUpdate;
 import static com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toEntities;
 import static com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toItem;
-import static com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toKeyAttributeValue;
-import static com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toUpdateItem;
 
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 import com.landawn.abacus.da.cs;
-import com.landawn.abacus.parser.ParserUtil;
-import com.landawn.abacus.parser.ParserUtil.BeanInfo;
-import com.landawn.abacus.parser.ParserUtil.PropInfo;
-import com.landawn.abacus.query.QueryUtil;
-import com.landawn.abacus.util.Beans;
-import com.landawn.abacus.util.ClassUtil;
-import com.landawn.abacus.util.Clazz;
+import com.landawn.abacus.da.aws.dynamodb.DynamoDBExecutorBase;
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.ExceptionUtil;
-import com.landawn.abacus.util.Fn;
-import com.landawn.abacus.util.InternalUtil;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.NamingPolicy;
-import com.landawn.abacus.util.ObjIterator;
-import com.landawn.abacus.util.Strings;
 import com.landawn.abacus.util.function.Function;
 import com.landawn.abacus.util.stream.Stream;
 
@@ -70,12 +55,10 @@ import software.amazon.awssdk.services.dynamodb.model.BatchWriteItemResponse;
 import software.amazon.awssdk.services.dynamodb.model.Condition;
 import software.amazon.awssdk.services.dynamodb.model.DeleteItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.DeleteItemResponse;
-import software.amazon.awssdk.services.dynamodb.model.DeleteRequest;
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.KeysAndAttributes;
 import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.PutItemResponse;
-import software.amazon.awssdk.services.dynamodb.model.PutRequest;
 import software.amazon.awssdk.services.dynamodb.model.QueryRequest;
 import software.amazon.awssdk.services.dynamodb.model.QueryResponse;
 import software.amazon.awssdk.services.dynamodb.model.ScanRequest;
@@ -85,38 +68,18 @@ import software.amazon.awssdk.services.dynamodb.model.UpdateItemResponse;
 import software.amazon.awssdk.services.dynamodb.model.WriteRequest;
 
 /**
- * Asynchronous DynamoDB executor providing non-blocking AWS DynamoDB operations with CompletableFuture support.
+ * Executes DynamoDB operations with an AWS SDK v2 {@link DynamoDbAsyncClient}.
  *
- * <p>This executor wraps the AWS SDK <b>v2</b> {@link DynamoDbAsyncClient} and exposes
- * {@link CompletableFuture}-based variants of all DynamoDB interactions. It is the modern counterpart to
- * {@code com.landawn.abacus.da.aws.dynamodb.AsyncDynamoDBExecutor} (which provides asynchrony by
- * dispatching calls on the synchronous AWS SDK v1 {@code AmazonDynamoDBClient} through a
- * {@code com.landawn.abacus.util.AsyncExecutor}); v1 and v2 are independent — they cannot share
- * clients, request models, or {@code AttributeValue} types, and applications should standardize on
- * one SDK generation.</p>
+ * <p>Single-item and batch operations return {@link CompletableFuture} results. To retry unprocessed
+ * reads, use the underlying client to obtain the unprocessed keys. Keep each batch within the
+ * service limits of 25 writes or 100 reads.</p>
  *
- * <h2>Key Features and Architecture</h2>
- * <h3>Key Features:</h3>
- * <ul>
- * <li><b>Non-blocking Operations</b> — every asynchronous operation method returns a {@link CompletableFuture}
- *     for asynchronous execution (streaming results are returned as a {@code CompletableFuture<Stream<T>>});
- *     factory, accessor, and lifecycle methods such as {@code mapper(..)}, {@code dynamoDBAsyncClient()},
- *     and {@code close()} are excepted</li>
- * <li><b>Complete CRUD Support</b> — async get/put/update/delete (including {@code returnValues})</li>
- * <li><b>Batch Operations</b> — efficient async batch get/write; unprocessed items must be retried
- *     by the caller (not automatic)</li>
- * <li><b>Query &amp; Scan</b> — async queries with transparent {@code lastEvaluatedKey} pagination: the
- *     eager {@code list}/{@code query} methods stop after one page when the caller sets
- *     {@code exclusiveStartKey}, while {@code stream}/{@code scan} resume from it and continue through
- *     the remaining pages</li>
- * <li><b>Stream Processing</b> — {@code CompletableFuture<Stream<T>>} for memory-efficient processing of
- *     large result sets via lazy page fetching; consuming the returned stream performs blocking
- *     page waits on the consumer thread</li>
- * <li><b>Object Mapping</b> — automatic conversion between Java beans and DynamoDB {@link AttributeValue}s</li>
- * <li><b>Type Safety</b> — {@link Mapper Mapper&lt;T&gt;} for entity-specific operations</li>
- * </ul>
+ * <p>{@code list} and {@code query} decode each page as it arrives. A nonempty
+ * {@code exclusiveStartKey} requests a single page. {@code stream} and {@code scan} return a future
+ * holding a lazy stream. They start at the supplied key and follow continuation keys until the stream
+ * ends. The thread consuming the stream blocks while each page is fetched.</p>
  *
- * <h3>Underlying executor:</h3>
+ * <h2>Completion threads</h2>
  * <p>Single-item and batch CRUD futures are completed on whatever thread the underlying
  * {@link DynamoDbAsyncClient} dispatches its asynchronous responses on: by default the SDK's
  * future-completion thread pool ({@code sdk-async-response-*} threads), or the executor configured via
@@ -132,56 +95,28 @@ import software.amazon.awssdk.services.dynamodb.model.WriteRequest;
  * if the future is already complete. Push CPU-heavy or blocking work onto your own executor with the {@code *Async} variants (e.g.
  * {@code thenApplyAsync(fn, myExecutor)}) to avoid tying up the SDK's response threads or the common pool.</p>
  *
- * <h3>Thread Safety &amp; Performance:</h3>
- * <p>This class is fully thread-safe and optimized for high-concurrency scenarios. The underlying
- * {@code DynamoDbAsyncClient} uses non-blocking NIO networking with connection pooling and the SDK's
- * configured retry strategy (with exponential backoff by default).</p>
+ * <p>{@link #close()} closes the supplied client. Wait for outstanding futures and finish consuming
+ * streams before closing it.</p>
  *
- * <h3>CompletableFuture Usage Patterns:</h3>
- * <ul>
- * <li><b>Async Chaining:</b> compose operations with {@code thenCompose()}, {@code thenApply()},
- *     {@code thenAccept()}</li>
- * <li><b>Parallel Execution:</b> combine multiple operations with {@code CompletableFuture.allOf()}</li>
- * <li><b>Error Handling:</b> use {@code exceptionally()}, {@code handle()}, or {@code whenComplete()}
- *     for robust error handling — DynamoDB exceptions are wrapped in {@link java.util.concurrent.CompletionException}</li>
- * <li><b>Timeout Control:</b> apply timeouts via {@code orTimeout()} or {@code completeOnTimeout()}</li>
- * </ul>
- *
- * <h3>Resource Management:</h3>
- * <p>Call {@link #close()} when you are finished with this executor
- * to shut down the underlying {@link DynamoDbAsyncClient}'s connection pool and async resources.</p>
- *
- * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * // Initialize async executor
- * AsyncDynamoDBExecutor executor = new AsyncDynamoDBExecutor(dynamoDbAsyncClient);
- *
- * // Basic async operations
- * CompletableFuture<User> userFuture = executor.getItem("Users", key, User.class);
- * userFuture.thenApply(User::getName)
- *           .thenAccept(System.out::println)
- *           .exceptionally(ex -> {
- *               logger.error("Failed to get user", ex);
- *               return null;
- *           });
- *
- * // Parallel operations
- * CompletableFuture<User> user1 = executor.getItem("Users", key1, User.class);
- * CompletableFuture<User> user2 = executor.getItem("Users", key2, User.class);
- * CompletableFuture<List<User>> bothUsers = user1.thenCombine(user2, Arrays::asList);
- *
- * // Batch operations
- * CompletableFuture<Map<String, List<User>>> batchResult =
- *     executor.batchGetItem(requestItems, User.class);
+ * try (AsyncDynamoDBExecutor executor = new AsyncDynamoDBExecutor(client)) {
+ *     CompletableFuture<User> first = executor.getItem("Users", key1, User.class);
+ *     CompletableFuture<User> second = executor.getItem("Users", key2, User.class);
+ *     List<User> both = first.thenCombine(second, Arrays::asList).join();
+ * }
  * }</pre>
  *
- * <h3>Error Handling:</h3>
+ * <h2>Error handling</h2>
  * <p>All CompletableFuture results may complete exceptionally with {@link software.amazon.awssdk.core.exception.SdkException}
  * (including {@link software.amazon.awssdk.services.dynamodb.model.DynamoDbException} subclasses such as
  * ResourceNotFoundException, ConditionalCheckFailedException, and ProvisionedThroughputExceededException) or item-conversion
  * {@link RuntimeException}s, wrapped in {@link java.util.concurrent.CompletionException} (or {@link ExecutionException} from
  * {@code get()}). For {@link #stream} and {@link #scan}, page-fetch and item-conversion failures are thrown directly by the
  * consuming stream operation rather than completing the returned future exceptionally.</p>
+ *
+ * <p>If the client itself throws when starting the first request, that exception reaches the caller
+ * directly. Once pagination starts, failures to submit subsequent requests complete the result
+ * future exceptionally.</p>
  *
  * <p>Argument checks and request building run on the calling thread before the request is sent, so their failures are thrown
  * directly by the method instead of completing the returned future exceptionally: an {@link IllegalArgumentException} for a
@@ -190,11 +125,10 @@ import software.amazon.awssdk.services.dynamodb.model.WriteRequest;
  * takes an entity, a collection of entities or a request: a missing key value, an entity that cannot be encoded, a request for
  * another table).</p>
  *
- * <p><b>Naming convention:</b> method names are identical to the synchronous
- * {@link com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor} (the AWS DynamoDB SDK v2 vocabulary:
- * {@code getItem}, {@code query}, {@code scan}, {@code putItem}, {@code updateItem}, {@code deleteItem},
- * plus abacus-style {@code list}/{@code stream}). Unlike the other async executors in this library
- * (which use {@code ContinuableFuture}), v2 async results are wrapped in a JDK {@code CompletableFuture}.</p>
+ * <p><b>Naming convention</b></p>
+ * <p>Operations share the synchronous SDK v2 executor's names, including {@code getItem},
+ * {@code query}, {@code scan}, {@code putItem}, {@code updateItem}, {@code deleteItem},
+ * {@code list} and {@code stream}. Asynchronous results use {@link CompletableFuture}.</p>
  *
  * @see DynamoDbAsyncClient
  * @see com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor
@@ -203,10 +137,11 @@ import software.amazon.awssdk.services.dynamodb.model.WriteRequest;
  * @see <a href="https://sdk.amazonaws.com/java/api/latest/software/amazon/awssdk/services/dynamodb/DynamoDbAsyncClient.html">DynamoDbAsyncClient JavaDoc</a>
  * @see <a href="https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/">DynamoDB Developer Guide</a>
  */
-public final class AsyncDynamoDBExecutor {
+public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements AutoCloseable {
 
-    @SuppressWarnings({ "rawtypes", "unchecked" })
-    private static final Class<Map<String, Object>> PROP_MAP_TYPE = (Class) Clazz.PROPS_MAP;
+    // A client's CompletableFuture subclass can run async actions inline. With already completed pages
+    // that would recurse through the entire query on one stack. Use the JDK default for page callbacks.
+    private static final Executor PAGE_EXECUTOR = new CompletableFuture<Void>().defaultExecutor();
 
     private final DynamoDbAsyncClient dynamoDBClient;
 
@@ -237,14 +172,9 @@ public final class AsyncDynamoDBExecutor {
      *     .region(Region.US_EAST_1)
      *     .build();
      *
-     * AsyncDynamoDBExecutor executor = new AsyncDynamoDBExecutor(client); // wraps the client
-     * executor.dynamoDBAsyncClient();                                     // returns the same client instance
-     *
-     * // Edge: a null client is rejected eagerly
-     * new AsyncDynamoDBExecutor(null);                                    // throws IllegalArgumentException
-     *
-     * // Remember to call close() when finished to shut the underlying client down
-     * executor.close();                                                  // -> client.close()
+     * try (AsyncDynamoDBExecutor executor = new AsyncDynamoDBExecutor(client)) {
+     *     User user = executor.getItem("Users", key, User.class).join();
+     * }
      * }</pre>
      *
      * @param dynamoDBClient the DynamoDB async client to use for operations. Must not be null.
@@ -269,16 +199,8 @@ public final class AsyncDynamoDBExecutor {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncDynamoDBExecutor executor = new AsyncDynamoDBExecutor(client);
-     *
-     * DynamoDbAsyncClient sameClient = executor.dynamoDBAsyncClient(); // returns the wrapped client (same instance)
-     *
-     * // Typical: drop down to the raw SDK for an operation not wrapped here
      * CompletableFuture<DescribeTableResponse> meta =
-     *     executor.dynamoDBAsyncClient().describeTable(r -> r.tableName("Users")); // raw async SDK call
-     *
-     * // Edge: do NOT close the returned client directly; let the executor own its lifecycle
-     * executor.dynamoDBAsyncClient().close(); // closes the shared client out from under the executor (avoid)
+     *     executor.dynamoDBAsyncClient().describeTable(r -> r.tableName("Users"));
      * }</pre>
      *
      * @return the DynamoDbAsyncClient instance used by this executor, never null
@@ -299,10 +221,9 @@ public final class AsyncDynamoDBExecutor {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * DynamoDbClient syncClient = DynamoDbClient.create();
-     * DynamoDBExecutor syncExecutor = asyncExecutor.sync(syncClient);
-     *
-     * Map<String, Object> item = syncExecutor.getItem("MyTable", key); // blocking call
+     * try (DynamoDBExecutor syncExecutor = asyncExecutor.sync(DynamoDbClient.create())) {
+     *     Map<String, Object> item = syncExecutor.getItem("MyTable", key);
+     * }
      * }</pre>
      *
      * @param dynamoDBSyncClient the synchronous client to back the returned executor (must not be null)
@@ -316,8 +237,7 @@ public final class AsyncDynamoDBExecutor {
         return new DynamoDBExecutor(dynamoDBSyncClient);
     }
 
-    @SuppressWarnings("rawtypes")
-    private final Map<Class<?>, Mapper> mapperPool = new ConcurrentHashMap<>();
+    private final Map<Class<?>, Mapper<?>> mapperPool = new ConcurrentHashMap<>();
 
     /**
      * Creates a type-safe async mapper for the specified entity class with automatic table name detection.
@@ -331,17 +251,9 @@ public final class AsyncDynamoDBExecutor {
      * JPA {@code @Id}); when no property is annotated, a property named {@code id} of type {@code int}/{@code Integer},
      * {@code long}/{@code Long}, {@code String}, {@code java.sql.Timestamp} or {@code UUID} is the ID by convention.</p>
      *
-     * <p><b>Async Benefits:</b></p>
-     * <ul>
-     * <li>All mapper operations return CompletableFuture for non-blocking execution</li>
-     * <li>Supports reactive programming patterns and async composition</li>
-     * <li>Efficient resource utilization for high-concurrency scenarios</li>
-     * <li>Compatible with timeout and error handling mechanisms</li>
-     * </ul>
-     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * @Table("Users")
+     * @Table(name = "Users")
      * public class User {
      *     @Id
      *     private String userId;
@@ -349,7 +261,7 @@ public final class AsyncDynamoDBExecutor {
      *     // getters and setters...
      * }
      *
-     * // Typical: table name is derived from @Table("Users")
+     * // Typical: table name is derived from @Table(name = "Users")
      * AsyncDynamoDBExecutor.Mapper<User> userMapper = executor.mapper(User.class);
      * CompletableFuture<User> userFuture = userMapper.getItem(user);
      *
@@ -367,33 +279,16 @@ public final class AsyncDynamoDBExecutor {
      * @param targetEntityClass the entity class to create a mapper for. Must be annotated with one of
      *                          the supported {@code @Table} annotations. Must not be null.
      * @return a cached async {@link Mapper} instance for the specified entity class, never null
-     * @throws IllegalArgumentException if {@code targetEntityClass} is null, is not a bean class, is a {@link Map} type (an
-     *         entity-annotated {@code Map} subclass included), is missing the {@code @Table} annotation, has no ID property (no
-     *         {@code @Id} field and no fallback property named {@code id}) or more than two {@code @Id} fields, or has two IDs that map
-     *         to the same attribute name, or a non-ID property that maps to a key attribute name
+     * @throws IllegalArgumentException if {@code targetEntityClass} is null, is a {@link Map} type, is not a bean, lacks
+     *         {@code @Table}, has fewer than one or more than two ID properties, or has duplicate or empty attribute names
      */
     public <T> Mapper<T> mapper(final Class<T> targetEntityClass) throws IllegalArgumentException {
         N.checkArgNotNull(targetEntityClass, cs.targetEntityClass);
 
-        // computeIfAbsent (matching the sync executor) so concurrent callers get the documented
-        // "same instance" guarantee instead of racing check-then-act.
-        @SuppressWarnings("rawtypes")
-        final Mapper result = mapperPool.computeIfAbsent(targetEntityClass, cls -> {
-            // The Mapper constructor repeats this check, but the class must be refused before its table name is read: an
-            // @Entity-annotated Map subclass passes Beans.isBeanClass, so without @Table it was told to add @Table (which only
-            // led to the constructor's rejection), and a non-bean class failed in getBeanInfo with another message.
-            N.checkArgument(Beans.isBeanClass(cls) && !Map.class.isAssignableFrom(cls), "{} is not an entity class with getter/setter method",
-                    ClassUtil.getCanonicalClassName(cls));
-
-            final BeanInfo entityInfo = ParserUtil.getBeanInfo(cls);
-
-            if (entityInfo.tableName.isEmpty()) {
-                throw new IllegalArgumentException("Entity class " + ClassUtil.getCanonicalClassName(cls)
-                        + " must be annotated with @Table (com.landawn.abacus.annotation, javax.persistence, or jakarta.persistence). Alternatively, use AsyncDynamoDBExecutor.mapper(Class<T> targetEntityClass, String tableName, NamingPolicy namingPolicy)");
-            }
-
-            return mapper(cls, entityInfo.tableName.get(), NamingPolicy.CAMEL_CASE);
-        });
+        // Every value is built from its own Class key, so only this lookup needs a cast.
+        @SuppressWarnings("unchecked")
+        final Mapper<T> result = (Mapper<T>) mapperPool.computeIfAbsent(targetEntityClass,
+                cls -> mapper(cls, entityTable(cls, "AsyncDynamoDBExecutor"), NamingPolicy.CAMEL_CASE));
 
         return result;
     }
@@ -445,10 +340,9 @@ public final class AsyncDynamoDBExecutor {
      * @param tableName the DynamoDB table name to use for operations. Must not be null or empty.
      * @param namingPolicy the naming policy for converting property names to attribute names. If null, defaults to CAMEL_CASE.
      * @return a new async Mapper instance configured with the specified parameters, never null
-     * @throws IllegalArgumentException if targetEntityClass is null, tableName is null or empty, targetEntityClass is not a bean class or
-     *         is a {@link Map} type (an entity-annotated {@code Map} subclass included), the entity has no ID property (no {@code @Id}
-     *         field and no fallback property named {@code id}) or more than two {@code @Id} fields, or two IDs map to the same attribute
-     *         name, or a non-ID property maps to a key attribute name (see {@link Mapper})
+     * @throws IllegalArgumentException if {@code tableName} is null or empty, or if {@code targetEntityClass} is null,
+     *         is a {@link Map} type, is not a bean, has fewer than one or more than two ID properties, or has duplicate
+     *         or empty attribute names
      */
     public <T> Mapper<T> mapper(final Class<T> targetEntityClass, final String tableName, final NamingPolicy namingPolicy) throws IllegalArgumentException {
         return new Mapper<>(targetEntityClass, this, tableName, namingPolicy);
@@ -460,14 +354,6 @@ public final class AsyncDynamoDBExecutor {
      * <p>This method performs an eventually consistent read by default and returns the item
      * as a Map of attribute names to Java objects. The CompletableFuture will complete with
      * null if the item doesn't exist, or complete exceptionally if the operation fails.</p>
-     *
-     * <p><b>Async Operation Benefits:</b></p>
-     * <ul>
-     * <li>Non-blocking - frees up calling thread for other operations</li>
-     * <li>Composable - can be chained with other async operations using thenCompose(), thenApply()</li>
-     * <li>Error handling - use exceptionally() or handle() for robust error management</li>
-     * <li>Timeout support - apply timeouts using orTimeout() methods</li>
-     * </ul>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -613,14 +499,6 @@ public final class AsyncDynamoDBExecutor {
      * The returned CompletableFuture will complete with the converted item when the operation succeeds,
      * or complete exceptionally if the operation fails.</p>
      *
-     * <p><b>Async Operation Benefits:</b></p>
-     * <ul>
-     * <li>Non-blocking - doesn't tie up calling thread</li>
-     * <li>Composable - can chain with other async operations</li>
-     * <li>Efficient - uses NIO-based networking</li>
-     * <li>Scalable - supports high concurrency</li>
-     * </ul>
-     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Map<String, AttributeValue> key = Map.of("id", AttributeValue.builder().s("u1").build());
@@ -633,7 +511,7 @@ public final class AsyncDynamoDBExecutor {
      * Map<String, AttributeValue> missing = Map.of("id", AttributeValue.builder().s("none").build());
      * User absent = executor.getItem("Users", missing, User.class).get();   // returns null
      *
-     * userFuture.thenApply(u -> u.getName().toUpperCase())   // NPE inside the stage if u is null
+     * userFuture.thenApply(u -> u == null ? "missing" : u.getName())
      *           .thenAccept(name -> System.out.println("User name: " + name))
      *           .exceptionally(ex -> {     // ex is a CompletionException wrapping the cause
      *               logger.error("Failed to get user", ex);
@@ -720,17 +598,8 @@ public final class AsyncDynamoDBExecutor {
     /**
      * Asynchronously retrieves an item using a GetItemRequest and converts it to the target type.
      *
-     * <p>This method provides the most flexibility by combining full request control with
-     * automatic type conversion. You can use all DynamoDB features while maintaining type safety
-     * and asynchronous execution benefits.</p>
-     *
-     * <p><b>Advanced Usage Benefits:</b></p>
-     * <ul>
-     * <li>Complete control over DynamoDB request parameters</li>
-     * <li>Automatic type conversion with compile-time safety</li>
-     * <li>Non-blocking execution with CompletableFuture</li>
-     * <li>Support for all DynamoDB v2 SDK features</li>
-     * </ul>
+     * <p>The request controls projection and consistency. The returned future carries only the item.
+     * Use {@link #dynamoDBAsyncClient()} directly to inspect the response metadata.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -793,13 +662,6 @@ public final class AsyncDynamoDBExecutor {
      * results. The operation performs eventually consistent reads by default and returns a
      * CompletableFuture for non-blocking execution.</p>
      *
-     * <p><b>Batch Operation Benefits:</b></p>
-     * <ul>
-     * <li>Retrieves multiple items in a single network round-trip</li>
-     * <li>Non-blocking execution reduces thread pool pressure</li>
-     * <li>Cost-efficient compared to individual GetItem calls</li>
-     * </ul>
-     *
      * <p><b>Unprocessed keys:</b> DynamoDB may return some keys as unprocessed when batch limits
      * are reached or throttling occurs. This executor does not automatically retry them, and its
      * batch-get overloads return only converted response items. Call {@link #dynamoDBAsyncClient()}
@@ -823,7 +685,7 @@ public final class AsyncDynamoDBExecutor {
      *     executor.batchGetItem(requestItems);
      *
      * batchFuture.thenAccept(results -> {
-     *     List<Map<String, Object>> users = results.get("Users");
+     *     List<Map<String, Object>> users = results.getOrDefault("Users", List.of());
      *     System.out.println("Retrieved " + users.size() + " users");
      *     users.forEach(user -> System.out.println(user.get("name")));
      * }).exceptionally(ex -> {
@@ -870,7 +732,7 @@ public final class AsyncDynamoDBExecutor {
      *     executor.batchGetItem(requestItems, "TOTAL");
      *
      * future.thenAccept(results -> {
-     *     System.out.println("Retrieved " + results.get("Products").size() + " products");
+     *     System.out.println("Retrieved " + results.getOrDefault("Products", List.of()).size() + " products");
      *     // The converted map does not expose consumed-capacity metadata; call the underlying
      *     // DynamoDbAsyncClient directly when that metadata is required.
      * });
@@ -977,7 +839,7 @@ public final class AsyncDynamoDBExecutor {
      *
      * executor.batchGetItem(requestItems, User.class)
      *     .thenAccept(results -> {
-     *         List<User> users = results.get("Users");
+     *         List<User> users = results.getOrDefault("Users", List.of());
      *         System.out.println("Retrieved " + users.size() + " users");
      *     });
      * }</pre>
@@ -1021,7 +883,7 @@ public final class AsyncDynamoDBExecutor {
      *
      * executor.batchGetItem(requestItems, "TOTAL", User.class)
      *     .thenAccept(results -> {
-     *         List<User> users = results.get("Users");
+     *         List<User> users = results.getOrDefault("Users", List.of());
      *         System.out.println("Retrieved " + users.size() + " users");
      *         // Consumed-capacity metadata is not exposed by the converted result
      *     });
@@ -1103,18 +965,8 @@ public final class AsyncDynamoDBExecutor {
     /**
      * Asynchronously puts an item into the specified DynamoDB table using AWS SDK v2.
      *
-     * <p>This method creates a new item or replaces an existing item with the same primary key
-     * asynchronously. The operation uses AWS SDK v2's non-blocking async client for improved
-     * performance and resource utilization. By default, no information about the previous
-     * item is returned.</p>
-     *
-     * <p><b>Async Operation Benefits:</b></p>
-     * <ul>
-     * <li>Non-blocking execution frees up calling thread</li>
-     * <li>Better resource utilization in high-concurrency scenarios</li>
-     * <li>Composable with other async operations using CompletableFuture</li>
-     * <li>Enhanced error handling with exception propagation</li>
-     * </ul>
+     * <p>Creates an item or replaces an entire item with the same key. The response omits prior attributes.
+     * To prevent overwrites, use a condition in {@link #putItem(PutItemRequest)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1185,8 +1037,8 @@ public final class AsyncDynamoDBExecutor {
      *
      * future.thenAccept(response -> {
      *         Map<String, AttributeValue> oldAttributes = response.attributes();
-     *         if (oldAttributes != null && !oldAttributes.isEmpty()) {
-     *             System.out.println("Previous name: " + oldAttributes.get("name").s());
+     *         if (!oldAttributes.isEmpty()) {
+     *             System.out.println("Previous item: " + oldAttributes);
      *         } else {
      *             System.out.println("Item was newly created");
      *         }
@@ -1247,9 +1099,6 @@ public final class AsyncDynamoDBExecutor {
      *
      * future.thenAccept(response -> {
      *         System.out.println("Consumed capacity: " + response.consumedCapacity().capacityUnits());
-     *         if (response.hasAttributes() && !response.attributes().isEmpty()) { // attributes() never returns null in SDK v2
-     *             System.out.println("Replaced existing item");
-     *         }
      *     })
      *     .exceptionally(ex -> {
      *         if (ex.getCause() instanceof ConditionalCheckFailedException) {
@@ -1297,11 +1146,7 @@ public final class AsyncDynamoDBExecutor {
      * @see #putItem(String, Map)
      */
     CompletableFuture<PutItemResponse> putItem(final String tableName, final Object entity) throws IllegalArgumentException, RuntimeException {
-        // There isn't much benefit to adding a method for "Object entity",
-        // and it may cause errors because "Object" is ambiguous with any type.
-        final PutItemRequest putItemRequest = PutItemRequest.builder().tableName(tableName).item(toItem(entity)).build();
-
-        return putItem(putItemRequest);
+        return putItem(tableName, toItem(entity));
     }
 
     /**
@@ -1328,9 +1173,7 @@ public final class AsyncDynamoDBExecutor {
      */
     CompletableFuture<PutItemResponse> putItem(final String tableName, final Object entity, final String returnValues)
             throws IllegalArgumentException, RuntimeException {
-        final PutItemRequest putItemRequest = PutItemRequest.builder().tableName(tableName).item(toItem(entity)).returnValues(returnValues).build();
-
-        return putItem(putItemRequest);
+        return putItem(tableName, toItem(entity), returnValues);
     }
 
     /**
@@ -1653,7 +1496,7 @@ public final class AsyncDynamoDBExecutor {
      *         fails service-side validation)
      */
     public CompletableFuture<DeleteItemResponse> deleteItem(final String tableName, final Map<String, AttributeValue> key) {
-        DeleteItemRequest deleteItemRequest = DeleteItemRequest.builder().tableName(tableName).key(key).build();
+        final DeleteItemRequest deleteItemRequest = DeleteItemRequest.builder().tableName(tableName).key(key).build();
 
         return deleteItem(deleteItemRequest);
     }
@@ -1677,8 +1520,8 @@ public final class AsyncDynamoDBExecutor {
      * executor.deleteItem("Users", key, "ALL_OLD")
      *     .thenAccept(response -> {
      *         Map<String, AttributeValue> deletedItem = response.attributes();
-     *         if (deletedItem != null && !deletedItem.isEmpty()) {
-     *             System.out.println("Deleted user: " + deletedItem.get("name").s());
+     *         if (!deletedItem.isEmpty()) {
+     *             System.out.println("Deleted user: " + deletedItem.get("userId").s());
      *             archiveDeletedUser(deletedItem);
      *         } else {
      *             System.out.println("Item didn't exist");
@@ -1806,7 +1649,7 @@ public final class AsyncDynamoDBExecutor {
      *         behavior above, represented as Maps; an empty list when the query matches nothing (or the client completes with
      *         no response at all). A null response ends the result there, as for {@link #list(QueryRequest, Class)}. A failed page
      *         request, or a failure converting an item to a Map, fails the future with that exception wrapped in
-     *         {@link java.util.concurrent.CompletionException}; neither is thrown by this call
+     *         {@link java.util.concurrent.CompletionException}
      * @throws IllegalArgumentException if queryRequest is null
      * @see #list(QueryRequest, Class)
      * @see #stream(QueryRequest)
@@ -1869,84 +1712,68 @@ public final class AsyncDynamoDBExecutor {
      *         response at all). A null response ends the result there: for the first page the list is empty, for a later page
      *         the list holds the rows of the pages before it and no further page is requested. A failed page request, or an item
      *         that cannot be converted to {@code targetClass} (for example a multi-attribute item for a single-value type), fails
-     *         the future with that exception wrapped in {@link java.util.concurrent.CompletionException}; neither is thrown by
-     *         this call
+     *         the future with that exception wrapped in {@link java.util.concurrent.CompletionException}
      * @throws IllegalArgumentException if queryRequest or targetClass is null
      */
     public <T> CompletableFuture<List<T>> list(final QueryRequest queryRequest, final Class<T> targetClass) throws IllegalArgumentException {
         N.checkArgNotNull(queryRequest, cs.queryRequest);
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        final CompletableFuture<List<T>> resultFuture = new CompletableFuture<>();
-
-        return completeWith(resultFuture, listAllPages(queryRequest, targetClass, resultFuture));
+        return queryRows(queryRequest, targetClass, rows -> rows);
     }
 
-    // The returned future is a separate CompletableFuture that the page chain completes, so the chain can see when the
-    // caller has already completed it (cancel(), orTimeout(), completeOnTimeout()): a dependent stage's cancellation does
-    // not propagate upstream, so the chain used to keep requesting (and paying read capacity for) every remaining page.
-    private <T> CompletableFuture<List<T>> listAllPages(final QueryRequest queryRequest, final Class<T> targetClass, final CompletableFuture<?> resultFuture) {
-        // One row mapper for every page, as in the sync list(QueryRequest, Class): toList(page, targetClass) resolved the row
-        // type and built a mapper per page, and copied each page's list into the result.
-        final Function<Map<String, AttributeValue>, T> rowMapper = createRowMapper(targetClass);
-
-        return dynamoDBClient.query(queryRequest).thenComposeAsync(queryResult -> {
-            // Skip converting a page nobody can observe once the caller completed resultFuture; a null response
-            // (e.g. an un-stubbed client) ends the result with no rows instead of throwing NullPointerException.
-            if (resultFuture.isDone() || queryResult == null) {
-                return CompletableFuture.completedFuture(new ArrayList<T>(0));
-            }
-
-            final List<T> res = new ArrayList<>(N.size(queryResult.items()));
-            addRows(queryResult, rowMapper, res);
-
-            if (N.notEmpty(queryResult.lastEvaluatedKey()) && N.isEmpty(queryRequest.exclusiveStartKey())) {
-                return appendQueryPages(queryRequest, queryResult.lastEvaluatedKey(), res, rowMapper, resultFuture);
-            }
-
-            return CompletableFuture.completedFuture(res);
-        });
+    private <T, R> CompletableFuture<R> queryRows(final QueryRequest request, final Class<T> targetClass, final Function<List<T>, R> finish) {
+        final Function<Map<String, AttributeValue>, T> mapper = createRowMapper(targetClass);
+        final ArrayList<T> rows = new ArrayList<>();
+        return queryPages(request, items -> addRows(items, mapper, rows), () -> finish.apply(rows));
     }
 
-    private <T> CompletableFuture<List<T>> appendQueryPages(final QueryRequest originalRequest, final Map<String, AttributeValue> lastEvaluatedKey,
-            final List<T> result, final Function<Map<String, AttributeValue>, T> rowMapper, final CompletableFuture<?> resultFuture) {
-        if (resultFuture.isDone()) {
-            // The caller cancelled or timed out the returned future: nobody can observe further pages, so stop paginating.
-            return CompletableFuture.completedFuture(result);
+    private <R> CompletableFuture<R> queryPages(final QueryRequest request, final Consumer<List<Map<String, AttributeValue>>> addPage,
+            final Supplier<R> finish) {
+        final CompletableFuture<R> result = new CompletableFuture<>();
+        queryPage(request, N.isEmpty(request.exclusiveStartKey()), addPage, finish, result);
+        return result;
+    }
+
+    // Each callback schedules at most one successor. Keeping only the caller's future avoids a chain of
+    // dependent futures spanning the entire query and lets cancellation or timeout stop further reads.
+    private <R> void queryPage(final QueryRequest request, final boolean autoPaginate, final Consumer<List<Map<String, AttributeValue>>> addPage,
+            final Supplier<R> finish, final CompletableFuture<R> result) {
+        // Cancellation or timeout can win while the preceding page's key is read and the next
+        // request is copied. Check at dispatch as well as on arrival, before starting another read.
+        if (result.isDone()) {
+            return;
         }
 
-        final QueryRequest nextRequest = originalRequest.copy(builder -> builder.exclusiveStartKey(lastEvaluatedKey));
-
-        return dynamoDBClient.query(nextRequest).thenComposeAsync(queryResponse -> {
-            // Skip a page nobody can observe once the caller completed resultFuture; a null response (e.g. an un-stubbed
-            // client) ends the result with the rows of the earlier pages instead of throwing NullPointerException.
-            if (resultFuture.isDone() || queryResponse == null) {
-                return CompletableFuture.completedFuture(result);
+        dynamoDBClient.query(request).thenAcceptAsync(page -> {
+            if (result.isDone()) {
+                return;
             }
 
-            // Convert the page straight into the result with the shared row mapper, instead of through a per-page list.
-            addRows(queryResponse, rowMapper, result);
+            if (page != null) {
+                addPage.accept(page.items());
 
-            return N.notEmpty(queryResponse.lastEvaluatedKey())
-                    ? appendQueryPages(originalRequest, queryResponse.lastEvaluatedKey(), result, rowMapper, resultFuture)
-                    : CompletableFuture.completedFuture(result);
-        });
-    }
+                if (result.isDone()) {
+                    return;
+                }
 
-    /**
-     * Completes {@code resultFuture} with the outcome of {@code source} (an exceptional outcome is passed through as-is, so
-     * {@code get()} and {@code exceptionally(...)} see the same exception as they would on {@code source}).
-     */
-    private static <R> CompletableFuture<R> completeWith(final CompletableFuture<R> resultFuture, final CompletableFuture<? extends R> source) {
-        source.whenComplete((result, failure) -> {
-            if (failure == null) {
-                resultFuture.complete(result);
-            } else {
-                resultFuture.completeExceptionally(failure);
+                if (autoPaginate) {
+                    final Map<String, AttributeValue> next = page.lastEvaluatedKey();
+                    if (N.notEmpty(next)) {
+                        queryPage(request.copy(builder -> builder.exclusiveStartKey(next)), true, addPage, finish, result);
+                        return;
+                    }
+                }
             }
-        });
 
-        return resultFuture;
+            if (!result.isDone()) {
+                result.complete(finish.get());
+            }
+        }, PAGE_EXECUTOR).exceptionally(failure -> {
+            // Preserve the dependent stage's exception for get(), join() and failure handlers.
+            result.completeExceptionally(failure);
+            return null;
+        });
     }
 
     /**
@@ -2002,7 +1829,7 @@ public final class AsyncDynamoDBExecutor {
      *         pagination behavior as {@link #list(QueryRequest)}; empty when the query matches nothing, and also when no returned
      *         item has any attribute, because a Dataset without columns has no rows. A failed page request, or a failure
      *         converting an item to a Map, fails the future with that exception wrapped in
-     *         {@link java.util.concurrent.CompletionException}; neither is thrown by this call
+     *         {@link java.util.concurrent.CompletionException}
      * @throws IllegalArgumentException if queryRequest is null
      * @see #query(QueryRequest, Class)
      */
@@ -2072,61 +1899,12 @@ public final class AsyncDynamoDBExecutor {
         // Fail at the call, like the other argument checks: N.newDataset would reject the row type only after every page was read.
         checkDatasetRowType(targetClass);
 
-        // A separate result future lets the page chain stop once the caller completes it (see listAllPages).
-        final CompletableFuture<Dataset> resultFuture = new CompletableFuture<>();
-
         if (Map.class.isAssignableFrom(targetClass)) {
-            final CompletableFuture<QueryResponse> queryResultFuture = dynamoDBClient.query(queryRequest);
-
-            return completeWith(resultFuture, queryResultFuture.thenComposeAsync(queryResult -> {
-                // Skip a page nobody can observe once the caller completed resultFuture; a null response
-                // (e.g. an un-stubbed client) ends the result with an empty Dataset instead of throwing NullPointerException.
-                if (resultFuture.isDone() || queryResult == null) {
-                    return CompletableFuture.completedFuture(N.newEmptyDataset());
-                }
-
-                List<Map<String, AttributeValue>> items = queryResult.items();
-
-                if (N.notEmpty(queryResult.lastEvaluatedKey()) && N.isEmpty(queryRequest.exclusiveStartKey())) {
-                    // QueryResponse.items() returns an immutable list, so copy it before aggregating subsequent pages.
-                    items = new ArrayList<>(items);
-                    final List<Map<String, AttributeValue>> resultItems = items;
-
-                    return appendRawQueryPages(queryRequest, queryResult.lastEvaluatedKey(), resultItems, resultFuture)
-                            .thenApply(allItems -> resultFuture.isDone() ? N.newEmptyDataset() : extractData(allItems, 0, N.size(allItems)));
-                }
-
-                return CompletableFuture.completedFuture(extractData(items, 0, N.size(items)));
-            }));
-        } else {
-            return completeWith(resultFuture,
-                    listAllPages(queryRequest, targetClass, resultFuture).thenApply(rows -> resultFuture.isDone() ? N.newEmptyDataset() : N.newDataset(rows)));
-        }
-    }
-
-    private CompletableFuture<List<Map<String, AttributeValue>>> appendRawQueryPages(final QueryRequest originalRequest,
-            final Map<String, AttributeValue> lastEvaluatedKey, final List<Map<String, AttributeValue>> result, final CompletableFuture<?> resultFuture) {
-        if (resultFuture.isDone()) {
-            // The caller cancelled or timed out the returned future: nobody can observe further pages, so stop paginating.
-            return CompletableFuture.completedFuture(result);
+            final ItemColumns<AttributeValue> columns = new ItemColumns<>(DynamoDBExecutor::toValue);
+            return queryPages(queryRequest, columns::addPage, columns::finish);
         }
 
-        final QueryRequest nextRequest = originalRequest.copy(builder -> builder.exclusiveStartKey(lastEvaluatedKey));
-
-        return dynamoDBClient.query(nextRequest).thenComposeAsync(queryResponse -> {
-            // Skip a page nobody can observe once the caller completed resultFuture; a null response (e.g. an un-stubbed
-            // client) ends the result with the items of the earlier pages instead of throwing NullPointerException.
-            if (resultFuture.isDone() || queryResponse == null) {
-                return CompletableFuture.completedFuture(result);
-            }
-
-            if (queryResponse.hasItems()) {
-                result.addAll(queryResponse.items());
-            }
-
-            return N.notEmpty(queryResponse.lastEvaluatedKey()) ? appendRawQueryPages(originalRequest, queryResponse.lastEvaluatedKey(), result, resultFuture)
-                    : CompletableFuture.completedFuture(result);
-        });
+        return queryRows(queryRequest, targetClass, N::newDataset);
     }
 
     /**
@@ -2251,83 +2029,28 @@ public final class AsyncDynamoDBExecutor {
         N.checkArgNotNull(queryRequest, cs.queryRequest);
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        final Iterator<List<Map<String, AttributeValue>>> iterator = new ObjIterator<>() {
-            private QueryRequest newQueryRequest = queryRequest;
-            private boolean firstPage = true;
-            private Map<String, AttributeValue> lastEvaluatedKey = null;
-            private List<Map<String, AttributeValue>> items = null;
-
-            /**
-             * Fetches pages as needed to determine whether another nonempty page exists.
-             *
-             * @throws RuntimeException if fetching a page fails, its future is cancelled, or the waiting thread is interrupted
-             */
+        final PageIterator<QueryResponse, AttributeValue> pages = new PageIterator<>(QueryResponse::lastEvaluatedKey, QueryResponse::items) {
             @Override
-            public boolean hasNext() throws RuntimeException {
-                if (items == null || items.isEmpty()) {
-                    while (firstPage || N.notEmpty(lastEvaluatedKey)) {
-                        if (!firstPage) {
-                            final Map<String, AttributeValue> startKey = lastEvaluatedKey;
-                            newQueryRequest = newQueryRequest.copy(builder -> builder.exclusiveStartKey(startKey));
-                        }
-
-                        // Keep each QueryResponse local so response metadata and consumed page references are not retained across pages.
-                        final QueryResponse queryResult;
-
-                        try {
-                            queryResult = dynamoDBClient.query(newQueryRequest).get();
-                        } catch (final InterruptedException e) {
-                            Thread.currentThread().interrupt();
-                            throw ExceptionUtil.toRuntimeException(e, true);
-                        } catch (final ExecutionException e) {
-                            // throwIfItIsError = true: an Error failing the page future (AssertionError, OutOfMemoryError...) is
-                            // rethrown as is, as the sync executor's stream surfaces it; the 2-arg overload wraps it in a RuntimeException.
-                            throw ExceptionUtil.toRuntimeException(e, true, true);
-                        }
-
-                        // Cleared only after the page future completes, so a failed first request is re-sent if the caller retries hasNext().
-                        firstPage = false;
-
-                        // A null response (e.g. an un-stubbed client) ends the stream instead of throwing NullPointerException.
-                        if (queryResult == null) {
-                            lastEvaluatedKey = null;
-                            items = null;
-                            break;
-                        }
-
-                        lastEvaluatedKey = queryResult.lastEvaluatedKey();
-
-                        if (queryResult.hasItems() && !queryResult.items().isEmpty()) {
-                            items = queryResult.items();
-                            break;
-                        } else {
-                            items = null;
-                        }
-                    }
-                }
-
-                return N.notEmpty(items);
-            }
-
-            /**
-             * Returns the next nonempty page, fetching it if necessary.
-             *
-             * @throws RuntimeException if fetching a page fails, its future is cancelled, or the waiting thread is interrupted
-             * @throws NoSuchElementException if all result pages have been exhausted
-             */
-            @Override
-            public List<Map<String, AttributeValue>> next() throws RuntimeException, NoSuchElementException {
-                if (!hasNext()) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                final List<Map<String, AttributeValue>> ret = items;
-                items = null;
-                return ret;
+            protected QueryResponse fetchPage(final Map<String, AttributeValue> continuation) {
+                final QueryRequest request = continuation == null ? queryRequest : queryRequest.copy(builder -> builder.exclusiveStartKey(continuation));
+                return awaitPage(dynamoDBClient.query(request));
             }
         };
 
-        return CompletableFuture.supplyAsync(() -> Stream.of(iterator).flatmap(Fn.identity()).map(createRowMapper(targetClass)));
+        return CompletableFuture.supplyAsync(() -> pages.rows(createRowMapper(targetClass)));
+    }
+
+    /** The lazy stream's consumer waits for each page and can interrupt the wait. */
+    private static <R> R awaitPage(final CompletableFuture<R> page) {
+        try {
+            return page.get();
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw ExceptionUtil.toRuntimeException(e, true);
+        } catch (final ExecutionException e) {
+            // Rethrow an Error unchanged, matching the synchronous stream's failure semantics.
+            throw ExceptionUtil.toRuntimeException(e, true, true);
+        }
     }
 
     /**
@@ -2363,11 +2086,7 @@ public final class AsyncDynamoDBExecutor {
      * @throws IllegalArgumentException if tableName is null
      */
     public CompletableFuture<Stream<Map<String, Object>>> scan(final String tableName, final List<String> attributesToGet) throws IllegalArgumentException {
-        N.checkArgNotNull(tableName, cs.tableName);
-
-        final ScanRequest scanRequest = ScanRequest.builder().tableName(tableName).attributesToGet(N.isEmpty(attributesToGet) ? null : attributesToGet).build();
-
-        return scan(scanRequest);
+        return scan(tableName, attributesToGet, null, PROP_MAP_TYPE);
     }
 
     /**
@@ -2404,11 +2123,7 @@ public final class AsyncDynamoDBExecutor {
      */
     public CompletableFuture<Stream<Map<String, Object>>> scan(final String tableName, final Map<String, Condition> scanFilter)
             throws IllegalArgumentException {
-        N.checkArgNotNull(tableName, cs.tableName);
-
-        final ScanRequest scanRequest = ScanRequest.builder().tableName(tableName).scanFilter(scanFilter).build();
-
-        return scan(scanRequest);
+        return scan(tableName, null, scanFilter, PROP_MAP_TYPE);
     }
 
     /**
@@ -2447,15 +2162,7 @@ public final class AsyncDynamoDBExecutor {
      */
     public CompletableFuture<Stream<Map<String, Object>>> scan(final String tableName, final List<String> attributesToGet,
             final Map<String, Condition> scanFilter) throws IllegalArgumentException {
-        N.checkArgNotNull(tableName, cs.tableName);
-
-        final ScanRequest scanRequest = ScanRequest.builder()
-                .tableName(tableName)
-                .attributesToGet(N.isEmpty(attributesToGet) ? null : attributesToGet)
-                .scanFilter(scanFilter)
-                .build();
-
-        return scan(scanRequest);
+        return scan(tableName, attributesToGet, scanFilter, PROP_MAP_TYPE);
     }
 
     /**
@@ -2532,12 +2239,7 @@ public final class AsyncDynamoDBExecutor {
      */
     public <T> CompletableFuture<Stream<T>> scan(final String tableName, final List<String> attributesToGet, final Class<T> targetClass)
             throws IllegalArgumentException {
-        N.checkArgNotNull(tableName, cs.tableName);
-        N.checkArgNotNull(targetClass, cs.targetClass);
-
-        final ScanRequest scanRequest = ScanRequest.builder().tableName(tableName).attributesToGet(N.isEmpty(attributesToGet) ? null : attributesToGet).build();
-
-        return scan(scanRequest, targetClass);
+        return scan(tableName, attributesToGet, null, targetClass);
     }
 
     /**
@@ -2570,12 +2272,7 @@ public final class AsyncDynamoDBExecutor {
      */
     public <T> CompletableFuture<Stream<T>> scan(final String tableName, final Map<String, Condition> scanFilter, final Class<T> targetClass)
             throws IllegalArgumentException {
-        N.checkArgNotNull(tableName, cs.tableName);
-        N.checkArgNotNull(targetClass, cs.targetClass);
-
-        final ScanRequest scanRequest = ScanRequest.builder().tableName(tableName).scanFilter(scanFilter).build();
-
-        return scan(scanRequest, targetClass);
+        return scan(tableName, null, scanFilter, targetClass);
     }
 
     /**
@@ -2672,82 +2369,15 @@ public final class AsyncDynamoDBExecutor {
         N.checkArgNotNull(scanRequest, cs.scanRequest);
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        final Iterator<List<Map<String, AttributeValue>>> iterator = new ObjIterator<>() {
-            private ScanRequest newScanRequest = scanRequest;
-            private boolean firstPage = true;
-            private Map<String, AttributeValue> lastEvaluatedKey = null;
-            private List<Map<String, AttributeValue>> items = null;
-
-            /**
-             * Fetches pages as needed to determine whether another nonempty page exists.
-             *
-             * @throws RuntimeException if fetching a page fails, its future is cancelled, or the waiting thread is interrupted
-             */
+        final PageIterator<ScanResponse, AttributeValue> pages = new PageIterator<>(ScanResponse::lastEvaluatedKey, ScanResponse::items) {
             @Override
-            public boolean hasNext() throws RuntimeException {
-                if (items == null || items.isEmpty()) {
-                    while (firstPage || N.notEmpty(lastEvaluatedKey)) {
-                        if (!firstPage) {
-                            final Map<String, AttributeValue> startKey = lastEvaluatedKey;
-                            newScanRequest = newScanRequest.copy(builder -> builder.exclusiveStartKey(startKey));
-                        }
-
-                        // Keep each ScanResponse local so response metadata and consumed page references are not retained across pages.
-                        final ScanResponse scanResult;
-
-                        try {
-                            scanResult = dynamoDBClient.scan(newScanRequest).get();
-                        } catch (final InterruptedException e) {
-                            Thread.currentThread().interrupt();
-                            throw ExceptionUtil.toRuntimeException(e, true);
-                        } catch (final ExecutionException e) {
-                            // throwIfItIsError = true: rethrow an Error failing the page future as is (see the query iterator above).
-                            throw ExceptionUtil.toRuntimeException(e, true, true);
-                        }
-
-                        // Cleared only after the page future completes, so a failed first request is re-sent if the caller retries hasNext().
-                        firstPage = false;
-
-                        // A null response (e.g. an un-stubbed client) ends the stream instead of throwing NullPointerException.
-                        if (scanResult == null) {
-                            lastEvaluatedKey = null;
-                            items = null;
-                            break;
-                        }
-
-                        lastEvaluatedKey = scanResult.lastEvaluatedKey();
-
-                        if (scanResult.hasItems() && !scanResult.items().isEmpty()) {
-                            items = scanResult.items();
-                            break;
-                        } else {
-                            items = null;
-                        }
-                    }
-                }
-
-                return N.notEmpty(items);
-            }
-
-            /**
-             * Returns the next nonempty page, fetching it if necessary.
-             *
-             * @throws RuntimeException if fetching a page fails, its future is cancelled, or the waiting thread is interrupted
-             * @throws NoSuchElementException if all result pages have been exhausted
-             */
-            @Override
-            public List<Map<String, AttributeValue>> next() throws RuntimeException, NoSuchElementException {
-                if (!hasNext()) {
-                    throw new NoSuchElementException(InternalUtil.ERROR_MSG_FOR_NO_SUCH_EX);
-                }
-
-                final List<Map<String, AttributeValue>> ret = items;
-                items = null;
-                return ret;
+            protected ScanResponse fetchPage(final Map<String, AttributeValue> continuation) {
+                final ScanRequest request = continuation == null ? scanRequest : scanRequest.copy(builder -> builder.exclusiveStartKey(continuation));
+                return awaitPage(dynamoDBClient.scan(request));
             }
         };
 
-        return CompletableFuture.supplyAsync(() -> Stream.of(iterator).flatmap(Fn.identity()).map(createRowMapper(targetClass)));
+        return CompletableFuture.supplyAsync(() -> pages.rows(createRowMapper(targetClass)));
     }
 
     /**
@@ -2763,39 +2393,21 @@ public final class AsyncDynamoDBExecutor {
      * <p><b>Note on shared clients:</b> if the {@link DynamoDbAsyncClient} passed to the constructor
      * is also used elsewhere, calling {@code close()} here will close it for those callers too.</p>
      *
-     * <p><b>Resource Management:</b></p>
-     * <ul>
-     * <li>Closes all HTTP connections in the connection pool</li>
-     * <li>Shuts down internal async thread pools</li>
-     * <li>Releases NIO channels and buffers</li>
-     * <li>Any in-flight requests may fail with an SDK shutdown error</li>
-     * </ul>
-     *
-     * <p><b>Best Practices:</b></p>
-     * <ul>
-     * <li>Always call {@code close()} when finished with the executor</li>
-     * <li>Call {@code close()} from a finally block for guaranteed cleanup</li>
-     * <li>Avoid calling {@code close()} while operations are still pending</li>
-     * <li>For graceful shutdown, wait for outstanding {@code CompletableFuture}s to complete first</li>
-     * </ul>
+     * <p>Closing the client can fail in-flight requests. Wait for outstanding {@link CompletableFuture}s
+     * to finish first. The resources released depend on the HTTP client's configuration and ownership.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AsyncDynamoDBExecutor executor = new AsyncDynamoDBExecutor(client);
-     * try {
-     *     CompletableFuture<User> future = executor.getItem(tableName, key, User.class);
-     *     User user = future.get();
-     * } finally {
-     *     executor.close();   // closes the wrapped client; further operations on it will fail
+     * try (AsyncDynamoDBExecutor executor = new AsyncDynamoDBExecutor(client)) {
+     *     User user = executor.getItem(tableName, key, User.class).join();
      * }
      * }</pre>
      *
      * @see DynamoDbAsyncClient#close()
      */
+    @Override
     public void close() {
-        if (dynamoDBClient != null) {
-            dynamoDBClient.close();
-        }
+        dynamoDBClient.close();
     }
 
     /**
@@ -2821,12 +2433,10 @@ public final class AsyncDynamoDBExecutor {
      * value; null, Boolean, collection, map, array (other than {@code byte[]}, the binary key), and empty String/binary IDs are
      * rejected with {@link IllegalArgumentException}.</p>
      *
-     * <p>Only the ID properties may map to the key attribute names: a class with another property whose {@code @Column} name (or
-     * naming-policy name) equals a key attribute name is refused with {@link IllegalArgumentException} when the mapper is
-     * created, since a put would write that property's value over the validated key. A subclass instance declaring such a
-     * property is refused the same way by the put and update methods, before a future is created. A subclass instance that is
-     * a {@code Map} is not checked: it is written from its entries, as {@link DynamoDBExecutor#toItem(Object)} writes a
-     * {@code Map}, with the validated key replacing an entry named like a key attribute.</p>
+     * <p>Every property must resolve to a distinct, nonempty attribute name after applying {@code @Column}
+     * and the naming policy. The mapper validates the declared class at construction. Put and update also
+     * validate subclass properties before sending a request or creating a future. If a subclass implements {@code Map},
+     * its entries supply the attributes, with the mapper's validated key taking precedence.</p>
      *
      * <p>A mapper can be created for a concrete class that no item can be read into: a class abacus-common treats as immutable
      * (one with getters only, even if it has a no-args constructor, or one without a no-args constructor that can be invoked)
@@ -2869,20 +2479,9 @@ public final class AsyncDynamoDBExecutor {
     public static class Mapper<T> {
         private final AsyncDynamoDBExecutor dynamoDBExecutor;
         private final String tableName;
-        private final Class<T> targetEntityClass;
-        private final BeanInfo entityInfo;
-        private final List<String> keyPropNames;
-        private final List<PropInfo> keyPropInfos;
-        private final NamingPolicy namingPolicy;
-        // Subclasses of targetEntityClass that passed checkNoKeyAttributeAlias; a refused subclass is never added, so it is
-        // checked (and refused) again on every call. Strong references are deliberate. abacus-common's BeanInfo pool is capped
-        // and evicts entries (since 8.3.5), so it does not pin the class for good: this set is what keeps a checked subclass,
-        // and so its class loader, reachable for as long as the mapper is. That is accepted because the set is bounded by the
-        // number of entity subclasses the application passes to this one mapper (one reference each), and a weak set would
-        // only buy a repeated check of a class that is normally loaded for the life of the application anyway.
+        private final EntityMapping<T> mapping;
+        // Only subclasses that passed attribute validation enter this mapper-local set.
         private final Set<Class<?>> checkedSubclasses = ConcurrentHashMap.newKeySet();
-        // Set once a read found that items can be read into targetEntityClass (see readTargetClass()).
-        private volatile boolean readable;
 
         /**
          * Constructs a new Mapper instance for the specified entity class and DynamoDB table.
@@ -2906,74 +2505,18 @@ public final class AsyncDynamoDBExecutor {
          * @param tableName the name of the DynamoDB table. Must not be null or empty.
          * @param namingPolicy the policy for converting property names to attribute names.
          *                    If null, defaults to CAMEL_CASE.
-         * @throws IllegalArgumentException if targetEntityClass or dynamoDBExecutor is null, tableName is null or empty, targetEntityClass
-         *         is not a bean class, is a {@link Map} type (an entity-annotated {@code Map} subclass included), or has no ID property
-         *         (no {@code @Id} field and no fallback property named {@code id}) or more than two {@code @Id} fields, or two IDs map to
-         *         the same attribute name, or a non-ID property maps to a key attribute name (for example a second
-         *         {@code @Column("pk")}); a put would write that property over the key, so such a class is refused rather than mapped
-         *         (an entity subclass declaring such a property is refused by the put and update methods with
-         *         {@link IllegalArgumentException})
+         * @throws IllegalArgumentException if the executor or entity class is null, the table name is null or empty,
+         *         or the entity is a {@link Map} type, is not a bean, has fewer than one or more than two ID properties,
+         *         or has duplicate or empty attribute names
          */
         Mapper(final Class<T> targetEntityClass, final AsyncDynamoDBExecutor dynamoDBExecutor, final String tableName, final NamingPolicy namingPolicy)
                 throws IllegalArgumentException {
-            N.checkArgNotNull(targetEntityClass, cs.targetEntityClass);
-            // Beans.isBeanClass also accepts an @Entity-annotated Map subclass, but toItem and the row readers treat a Map as its
-            // entries (toEntity rejects a Map type), so such a mapper validated a key read from an ID property that it never sent
-            // (the item lacked the key).
-            N.checkArgument(Beans.isBeanClass(targetEntityClass) && !Map.class.isAssignableFrom(targetEntityClass),
-                    "{} is not an entity class with getter/setter method", ClassUtil.getCanonicalClassName(targetEntityClass));
-
-            final List<String> idPropNames = QueryUtil.idPropNames(targetEntityClass);
-
-            if (idPropNames.isEmpty() || idPropNames.size() > 2) {
-                throw new IllegalArgumentException("A DynamoDB primary key requires one partition-key property and may have one sort-key property, but found "
-                        + idPropNames.size() + " ID properties " + idPropNames + " in class: " + ClassUtil.getCanonicalClassName(targetEntityClass));
-            }
-
-            final NamingPolicy effectiveNamingPolicy = namingPolicy == null ? NamingPolicy.CAMEL_CASE : namingPolicy;
-            final BeanInfo validatedEntityInfo = ParserUtil.getBeanInfo(targetEntityClass);
-            final List<PropInfo> validatedKeyPropInfos = Stream.of(idPropNames).map(validatedEntityInfo::getPropInfo).toList();
-            // Key names must use the same property metadata and naming policy as item conversion.
-            final List<String> validatedKeyPropNames = Stream.of(validatedKeyPropInfos).map(it -> getAttrName(it, effectiveNamingPolicy)).toList();
-
-            if (validatedKeyPropNames.size() == 2 && validatedKeyPropNames.get(0).equals(validatedKeyPropNames.get(1))) {
-                throw new IllegalArgumentException("ID properties " + idPropNames + " in " + ClassUtil.getCanonicalClassName(targetEntityClass)
-                        + " both map to DynamoDB key attribute '" + validatedKeyPropNames.get(0) + "'");
-            }
-
-            // A non-key property named like a key attribute (e.g. a second @Column("pk")) would make a put write its value over the
-            // validated key, while an update had to drop it: refuse the ambiguous mapping instead.
-            checkNoKeyAttributeAlias(validatedEntityInfo, validatedKeyPropInfos, validatedKeyPropNames, effectiveNamingPolicy);
-
+            mapping = new EntityMapping<>(targetEntityClass, namingPolicy, checkedSubclasses);
             N.checkArgNotNull(dynamoDBExecutor, cs.dynamoDBExecutor);
             N.checkArgNotEmpty(tableName, cs.tableName);
 
             this.dynamoDBExecutor = dynamoDBExecutor;
-            this.targetEntityClass = targetEntityClass;
-            this.entityInfo = validatedEntityInfo;
             this.tableName = tableName;
-            this.namingPolicy = effectiveNamingPolicy;
-            keyPropInfos = validatedKeyPropInfos;
-            keyPropNames = validatedKeyPropNames;
-        }
-
-        /**
-         * Returns the entity class for a read method, after checking (once per mapper) that an item can be read into it. It is
-         * called on the calling thread, before a future is created.
-         *
-         * @throws IllegalArgumentException if the entity class is a concrete class that no item can be read into
-         */
-        private Class<T> readTargetClass() throws IllegalArgumentException {
-            if (!readable) {
-                // WHY: checked by the first read, not when the mapper is created: a class no item can be read into (getters only
-                // and a no-args constructor, as JPA entities are often written) is still written, updated and deleted through its
-                // mapper, and only a read needs an instance. The read fails here, before a request is sent, with an exception that
-                // names the class and the remedy instead of abacus-common's "No all arguments constructor found".
-                checkReadableEntityClass(entityInfo);
-                readable = true;
-            }
-
-            return targetEntityClass;
         }
 
         /**
@@ -3004,7 +2547,7 @@ public final class AsyncDynamoDBExecutor {
          * @throws RuntimeException if an entity property accessor or value converter fails while constructing the request
          */
         public CompletableFuture<T> getItem(final T entity) throws IllegalArgumentException, RuntimeException {
-            return dynamoDBExecutor.getItem(tableName, createKey(entity), readTargetClass());
+            return dynamoDBExecutor.getItem(tableName, createKey(entity), mapping.readTargetClass());
         }
 
         /**
@@ -3034,7 +2577,7 @@ public final class AsyncDynamoDBExecutor {
          * @throws RuntimeException if an entity property accessor or value converter fails while constructing the request
          */
         public CompletableFuture<T> getItem(final T entity, final Boolean consistentRead) throws IllegalArgumentException, RuntimeException {
-            return dynamoDBExecutor.getItem(tableName, createKey(entity), consistentRead, readTargetClass());
+            return dynamoDBExecutor.getItem(tableName, createKey(entity), consistentRead, mapping.readTargetClass());
         }
 
         /**
@@ -3061,7 +2604,7 @@ public final class AsyncDynamoDBExecutor {
          * @throws IllegalArgumentException if no item can be read into this mapper's entity class (see {@link Mapper})
          */
         public CompletableFuture<T> getItem(final Map<String, AttributeValue> key) {
-            return dynamoDBExecutor.getItem(tableName, key, readTargetClass());
+            return dynamoDBExecutor.getItem(tableName, key, mapping.readTargetClass());
         }
 
         /**
@@ -3099,7 +2642,7 @@ public final class AsyncDynamoDBExecutor {
          *         from this mapper's table, or no item can be read into this mapper's entity class (see {@link Mapper})
          */
         public CompletableFuture<T> getItem(final GetItemRequest getItemRequest) throws IllegalArgumentException {
-            return dynamoDBExecutor.getItem(checkItem(getItemRequest), readTargetClass());
+            return dynamoDBExecutor.getItem(forTable(tableName, getItemRequest), mapping.readTargetClass());
         }
 
         /**
@@ -3147,14 +2690,8 @@ public final class AsyncDynamoDBExecutor {
          * @throws RuntimeException if an entity property accessor or value converter fails while constructing the request
          */
         public CompletableFuture<List<T>> batchGetItem(final Collection<? extends T> entities) throws IllegalArgumentException, RuntimeException {
-            return dynamoDBExecutor.batchGetItem(createKeys(entities), readTargetClass()).thenApply(batchGetItemResponse -> {
-                if (N.isEmpty(batchGetItemResponse)) {
-                    return new ArrayList<>();
-                } else {
-                    final List<T> result = batchGetItemResponse.get(tableName);
-                    return result != null ? result : new ArrayList<>();
-                }
-            });
+            return dynamoDBExecutor.batchGetItem(batchKeys(tableName, entities, mapping), mapping.readTargetClass())
+                    .thenApply(response -> tableRows(response, tableName));
         }
 
         /**
@@ -3187,15 +2724,8 @@ public final class AsyncDynamoDBExecutor {
          */
         public CompletableFuture<List<T>> batchGetItem(final Collection<? extends T> entities, final String returnConsumedCapacity)
                 throws IllegalArgumentException, RuntimeException {
-            return dynamoDBExecutor.batchGetItem(createKeys(entities), returnConsumedCapacity, readTargetClass()).thenApply(batchGetItemResponse -> {
-
-                if (N.isEmpty(batchGetItemResponse)) {
-                    return new ArrayList<>();
-                } else {
-                    final List<T> result = batchGetItemResponse.get(tableName);
-                    return result != null ? result : new ArrayList<>();
-                }
-            });
+            return dynamoDBExecutor.batchGetItem(batchKeys(tableName, entities, mapping), returnConsumedCapacity, mapping.readTargetClass())
+                    .thenApply(response -> tableRows(response, tableName));
         }
 
         /**
@@ -3226,15 +2756,8 @@ public final class AsyncDynamoDBExecutor {
          *         item can be read into this mapper's entity class (see {@link Mapper})
          */
         public CompletableFuture<List<T>> batchGetItem(final BatchGetItemRequest batchGetItemRequest) throws IllegalArgumentException {
-            return dynamoDBExecutor.batchGetItem(checkItem(batchGetItemRequest), readTargetClass()).thenApply(batchGetItemResponse -> {
-
-                if (N.isEmpty(batchGetItemResponse)) {
-                    return new ArrayList<>();
-                } else {
-                    final List<T> result = batchGetItemResponse.get(tableName);
-                    return result != null ? result : new ArrayList<>();
-                }
-            });
+            return dynamoDBExecutor.batchGetItem(forTable(tableName, batchGetItemRequest), mapping.readTargetClass())
+                    .thenApply(response -> tableRows(response, tableName));
         }
 
         /**
@@ -3261,7 +2784,7 @@ public final class AsyncDynamoDBExecutor {
          * @return a CompletableFuture containing the PutItemResponse with operation metadata
          * @throws IllegalArgumentException if {@code entity} is null, an ID is null, empty, or not a supported scalar key value, or a
          *         property value is {@code Float.NaN}, {@code Double.NaN}, or a floating-point infinity,
-         *         or {@code entity} is a subclass instance declaring a non-ID property that maps to a key attribute name
+         *         or {@code entity} is a subclass instance with a duplicate or empty attribute name
          * @throws RuntimeException if an entity property accessor or value converter fails while constructing the request
          */
         public CompletableFuture<PutItemResponse> putItem(final T entity) throws IllegalArgumentException, RuntimeException {
@@ -3293,7 +2816,7 @@ public final class AsyncDynamoDBExecutor {
          * @return a CompletableFuture containing the PutItemResponse with specified return values
          * @throws IllegalArgumentException if {@code entity} is null, an ID is null, empty, or not a supported scalar key value, or a
          *         property value is {@code Float.NaN}, {@code Double.NaN}, or a floating-point infinity,
-         *         or {@code entity} is a subclass instance declaring a non-ID property that maps to a key attribute name
+         *         or {@code entity} is a subclass instance with a duplicate or empty attribute name
          * @throws RuntimeException if an entity property accessor or value converter fails while constructing the request
          */
         public CompletableFuture<PutItemResponse> putItem(final T entity, final String returnValues) throws IllegalArgumentException, RuntimeException {
@@ -3327,7 +2850,7 @@ public final class AsyncDynamoDBExecutor {
          * @throws IllegalArgumentException if {@code putItemRequest} is null or the request specifies a different table name
          */
         public CompletableFuture<PutItemResponse> putItem(final PutItemRequest putItemRequest) throws IllegalArgumentException {
-            return dynamoDBExecutor.putItem(checkItem(putItemRequest));
+            return dynamoDBExecutor.putItem(forTable(tableName, putItemRequest));
         }
 
         /**
@@ -3370,12 +2893,12 @@ public final class AsyncDynamoDBExecutor {
          * @return a CompletableFuture containing the BatchWriteItemResponse with unprocessed items if any
          * @throws IllegalArgumentException if {@code entities} (or any element in it) is null, an ID is null, empty, or not a supported
          *         scalar key value, or a property value is {@code Float.NaN}, {@code Double.NaN}, or a floating-point infinity,
-         *         or an entity is a subclass instance declaring a non-ID property that maps to a key attribute name
+         *         or an entity is a subclass instance with a duplicate or empty attribute name
          * @throws RuntimeException if an entity property accessor or value converter fails while constructing the request
          */
         public CompletableFuture<BatchWriteItemResponse> batchPutItem(final Collection<? extends T> entities)
                 throws IllegalArgumentException, RuntimeException {
-            return dynamoDBExecutor.batchWriteItem(createBatchPutRequest(entities));
+            return dynamoDBExecutor.batchWriteItem(batchPuts(tableName, entities, mapping));
         }
 
         /**
@@ -3398,9 +2921,9 @@ public final class AsyncDynamoDBExecutor {
          * <pre>{@code
          * User updateUser = new User();
          * updateUser.setUserId("user123");          // Key for identification
-         * updateUser.setEmail("new@example.com");   // Only this will be updated
+         * updateUser.setEmail("new@example.com");
          * updateUser.setLastLogin(Instant.now());
-         * // name and other properties remain unchanged
+         * // Email, lastLogin, and any other non-null or primitive properties will be written.
          *
          * CompletableFuture<UpdateItemResponse> future = userMapper.updateItem(updateUser);
          * future.thenAccept(response -> {
@@ -3412,7 +2935,7 @@ public final class AsyncDynamoDBExecutor {
          * @return a CompletableFuture containing the UpdateItemResponse with operation metadata
          * @throws IllegalArgumentException if {@code entity} is null, an ID is invalid, a property value is {@code Float.NaN},
          *         {@code Double.NaN}, or a floating-point infinity, or no non-key attributes are populated,
-         *         or {@code entity} is a subclass instance declaring a non-ID property that maps to a key attribute name
+         *         or {@code entity} is a subclass instance with a duplicate or empty attribute name
          * @throws RuntimeException if an entity property accessor or value converter fails while constructing the request
          */
         public CompletableFuture<UpdateItemResponse> updateItem(final T entity) throws IllegalArgumentException, RuntimeException {
@@ -3447,7 +2970,7 @@ public final class AsyncDynamoDBExecutor {
          * @return a CompletableFuture containing the UpdateItemResponse with specified return values
          * @throws IllegalArgumentException if {@code entity} is null, an ID is invalid, a property value is {@code Float.NaN},
          *         {@code Double.NaN}, or a floating-point infinity, or no non-key attributes are populated,
-         *         or {@code entity} is a subclass instance declaring a non-ID property that maps to a key attribute name
+         *         or {@code entity} is a subclass instance with a duplicate or empty attribute name
          * @throws RuntimeException if an entity property accessor or value converter fails while constructing the request
          */
         public CompletableFuture<UpdateItemResponse> updateItem(final T entity, final String returnValues) throws IllegalArgumentException, RuntimeException {
@@ -3484,7 +3007,7 @@ public final class AsyncDynamoDBExecutor {
          * @throws IllegalArgumentException if {@code updateItemRequest} is null or the request specifies a different table name
          */
         public CompletableFuture<UpdateItemResponse> updateItem(final UpdateItemRequest updateItemRequest) throws IllegalArgumentException {
-            return dynamoDBExecutor.updateItem(checkItem(updateItemRequest));
+            return dynamoDBExecutor.updateItem(forTable(tableName, updateItemRequest));
         }
 
         /**
@@ -3596,7 +3119,7 @@ public final class AsyncDynamoDBExecutor {
          * @throws IllegalArgumentException if {@code deleteItemRequest} is null or the request specifies a different table name
          */
         public CompletableFuture<DeleteItemResponse> deleteItem(final DeleteItemRequest deleteItemRequest) throws IllegalArgumentException {
-            return dynamoDBExecutor.deleteItem(checkItem(deleteItemRequest));
+            return dynamoDBExecutor.deleteItem(forTable(tableName, deleteItemRequest));
         }
 
         /**
@@ -3637,7 +3160,7 @@ public final class AsyncDynamoDBExecutor {
          */
         public CompletableFuture<BatchWriteItemResponse> batchDeleteItem(final Collection<? extends T> entities)
                 throws IllegalArgumentException, RuntimeException {
-            return dynamoDBExecutor.batchWriteItem(createBatchDeleteRequest(entities));
+            return dynamoDBExecutor.batchWriteItem(batchDeletes(tableName, entities, mapping));
         }
 
         /**
@@ -3676,7 +3199,7 @@ public final class AsyncDynamoDBExecutor {
          * @throws IllegalArgumentException if {@code batchWriteItemRequest} is null or the request specifies a different table name
          */
         public CompletableFuture<BatchWriteItemResponse> batchWriteItem(final BatchWriteItemRequest batchWriteItemRequest) throws IllegalArgumentException {
-            return dynamoDBExecutor.batchWriteItem(checkItem(batchWriteItemRequest));
+            return dynamoDBExecutor.batchWriteItem(forTable(tableName, batchWriteItemRequest));
         }
 
         /**
@@ -3708,12 +3231,12 @@ public final class AsyncDynamoDBExecutor {
          * @param queryRequest the QueryRequest specifying query parameters. Must not be null.
          * @return a CompletableFuture containing entities materialized according to the pagination
          *         behavior above; a failed page request, or an item that cannot be converted to the entity class, fails the future
-         *         with that exception wrapped in {@link java.util.concurrent.CompletionException}; neither is thrown by this call
+         *         with that exception wrapped in {@link java.util.concurrent.CompletionException}
          * @throws IllegalArgumentException if {@code queryRequest} is null or the request specifies a different table name, or no item can
          *         be read into this mapper's entity class (see {@link Mapper})
          */
         public CompletableFuture<List<T>> list(final QueryRequest queryRequest) throws IllegalArgumentException {
-            return dynamoDBExecutor.list(checkQueryRequest(queryRequest), readTargetClass());
+            return dynamoDBExecutor.list(forTable(tableName, queryRequest), mapping.readTargetClass());
         }
 
         /**
@@ -3749,12 +3272,12 @@ public final class AsyncDynamoDBExecutor {
          * @return a CompletableFuture containing a Dataset of matching entities, whose columns are the entity properties, except that a
          *         query matching nothing gives an empty Dataset without any columns; a failed page request, or an item that cannot be
          *         converted to the entity class, fails the future with that exception wrapped in
-         *         {@link java.util.concurrent.CompletionException}; neither is thrown by this call
+         *         {@link java.util.concurrent.CompletionException}
          * @throws IllegalArgumentException if {@code queryRequest} is null or the request specifies a different table name, or no item can
          *         be read into this mapper's entity class (see {@link Mapper})
          */
         public CompletableFuture<Dataset> query(final QueryRequest queryRequest) throws IllegalArgumentException {
-            return dynamoDBExecutor.query(checkQueryRequest(queryRequest), readTargetClass());
+            return dynamoDBExecutor.query(forTable(tableName, queryRequest), mapping.readTargetClass());
         }
 
         /**
@@ -3794,7 +3317,7 @@ public final class AsyncDynamoDBExecutor {
          *         be read into this mapper's entity class (see {@link Mapper})
          */
         public CompletableFuture<Stream<T>> stream(final QueryRequest queryRequest) throws IllegalArgumentException {
-            return dynamoDBExecutor.stream(checkQueryRequest(queryRequest), readTargetClass());
+            return dynamoDBExecutor.stream(forTable(tableName, queryRequest), mapping.readTargetClass());
         }
 
         /**
@@ -3822,7 +3345,7 @@ public final class AsyncDynamoDBExecutor {
          * @throws IllegalArgumentException if no item can be read into this mapper's entity class (see {@link Mapper})
          */
         public CompletableFuture<Stream<T>> scan(final List<String> attributesToGet) {
-            return dynamoDBExecutor.scan(tableName, attributesToGet, readTargetClass());
+            return dynamoDBExecutor.scan(tableName, attributesToGet, mapping.readTargetClass());
         }
 
         /**
@@ -3851,7 +3374,7 @@ public final class AsyncDynamoDBExecutor {
          * @throws IllegalArgumentException if no item can be read into this mapper's entity class (see {@link Mapper})
          */
         public CompletableFuture<Stream<T>> scan(final Map<String, Condition> scanFilter) {
-            return dynamoDBExecutor.scan(tableName, scanFilter, readTargetClass());
+            return dynamoDBExecutor.scan(tableName, scanFilter, mapping.readTargetClass());
         }
 
         /**
@@ -3880,7 +3403,7 @@ public final class AsyncDynamoDBExecutor {
          * @throws IllegalArgumentException if no item can be read into this mapper's entity class (see {@link Mapper})
          */
         public CompletableFuture<Stream<T>> scan(final List<String> attributesToGet, final Map<String, Condition> scanFilter) {
-            return dynamoDBExecutor.scan(tableName, attributesToGet, scanFilter, readTargetClass());
+            return dynamoDBExecutor.scan(tableName, attributesToGet, scanFilter, mapping.readTargetClass());
         }
 
         /**
@@ -3920,7 +3443,7 @@ public final class AsyncDynamoDBExecutor {
          *         be read into this mapper's entity class (see {@link Mapper})
          */
         public CompletableFuture<Stream<T>> scan(final ScanRequest scanRequest) throws IllegalArgumentException {
-            return dynamoDBExecutor.scan(checkScanRequest(scanRequest), readTargetClass());
+            return dynamoDBExecutor.scan(forTable(tableName, scanRequest), mapping.readTargetClass());
         }
 
         /**
@@ -3931,416 +3454,21 @@ public final class AsyncDynamoDBExecutor {
          * @throws RuntimeException if an entity property accessor or value converter fails while constructing the request
          */
         private Map<String, AttributeValue> createKey(final T entity) throws IllegalArgumentException, RuntimeException {
-            N.checkArgNotNull(entity, cs.entity);
-
-            final Map<String, AttributeValue> key = N.newHashMap(keyPropNames.size());
-
-            for (int i = 0, len = keyPropNames.size(); i < len; i++) {
-                final String keyPropName = keyPropNames.get(i);
-                key.put(keyPropName, toKeyAttributeValue(keyPropName, keyPropInfos.get(i).getPropValue(entity)));
-            }
-
-            return key;
-        }
-
-        /**
-         * Refuses a subclass instance whose class declares a non-ID property mapped to a key attribute name (see
-         * {@code checkNoKeyAttributeAlias}); each passing subclass is checked once per mapper.
-         *
-         * @throws IllegalArgumentException if {@code subclass} has a non-ID property that maps to a key attribute name
-         */
-        private void checkSubclassKeyAttributes(final Class<?> subclass) throws IllegalArgumentException {
-            if (!checkedSubclasses.contains(subclass)) {
-                checkNoKeyAttributeAlias(ParserUtil.getBeanInfo(subclass), keyPropInfos, keyPropNames, namingPolicy);
-                checkedSubclasses.add(subclass);
-            }
+            return mapping.key(entity, DynamoDBExecutor::toKeyAttributeValue);
         }
 
         private Map<String, AttributeValue> encodeEntityItem(final T entity) throws IllegalArgumentException, RuntimeException {
-            final Map<String, AttributeValue> key = createKey(entity);
-
-            if (entity.getClass() != targetEntityClass) {
-                final Map<String, AttributeValue> attrs;
-
-                if (entity instanceof Map || !Beans.isBeanClass(entity.getClass())) {
-                    // Not encoded as a bean by toItem (a Map is written by its entries), so no key property is read again.
-                    // WHY no key-alias check here: the check reads the subclass's BeanInfo, which does not exist for a Map
-                    // subclass that is not an @Entity (ParserUtil.getBeanInfo throws "Not a bean class"), so running it first
-                    // refused the very instances this branch is for; and for an @Entity Map subclass its bean properties are
-                    // not what is written. An entry named like a key attribute is replaced by the validated key below.
-                    attrs = toItem(entity, namingPolicy);
-                } else {
-                    // Subclass instances may declare additional properties beyond targetEntityClass's BeanInfo; one of them
-                    // mapped to a key attribute would overwrite the key just validated, so it is refused as in the constructor.
-                    checkSubclassKeyAttributes(entity.getClass());
-
-                    // WHY: a copy of toItem's bean branch over the SUBCLASS's BeanInfo (mirrored from DynamoDBExecutor's mapper)
-                    // that reuses the key values createKey just read and validated: each key property is read exactly once per
-                    // put, so a key getter that is not idempotent (another value, null, or an exception on its second call)
-                    // cannot change or fail the item. The subclass's ID properties are other PropInfo instances than
-                    // keyPropInfos, so they are matched by property name (as checkNoKeyAttributeAlias does); each takes the
-                    // validated value at the position and under the attribute name toItem gives it. It must mirror toItem's bean
-                    // branch (property order, null skipping, getAttrName naming, toAttributeValue), or a mapped put would write
-                    // an item other than toItem(entity) for the same bean.
-                    final BeanInfo subclassInfo = ParserUtil.getBeanInfo(entity.getClass());
-                    final String keyPropName0 = keyPropInfos.get(0).name;
-                    final String keyPropName1 = keyPropInfos.size() == 2 ? keyPropInfos.get(1).name : null;
-                    attrs = N.newLinkedHashMap(subclassInfo.propInfoList.size() + keyPropNames.size());
-
-                    for (final PropInfo propInfo : subclassInfo.propInfoList) {
-                        if (propInfo.name.equals(keyPropName0)) {
-                            attrs.put(getAttrName(propInfo, namingPolicy), key.get(keyPropNames.get(0)));
-                        } else if (propInfo.name.equals(keyPropName1)) {
-                            attrs.put(getAttrName(propInfo, namingPolicy), key.get(keyPropNames.get(1)));
-                        } else {
-                            final Object propValue = propInfo.getPropValue(entity);
-
-                            if (propValue != null) {
-                                attrs.put(getAttrName(propInfo, namingPolicy), toAttributeValue(propValue));
-                            }
-                        }
-                    }
-                }
-
-                // The validated key is always written under the mapper's key attribute names: a no-op for the usual subclass
-                // (its ID properties map to those names), an addition when the subclass has no such property or re-maps it.
-                for (final String keyPropName : keyPropNames) {
-                    attrs.put(keyPropName, key.get(keyPropName));
-                }
-
-                return attrs;
-            }
-
-            // Same-class fast path: a copy of toItem's bean branch (mirrored from DynamoDBExecutor's mapper) that reuses the key
-            // values createKey just read and validated instead of reading the key properties a second time. It must mirror that
-            // branch (property order, null skipping, getAttrName naming, toAttributeValue), or a mapped put would write an item
-            // other than toItem(entity) for the same bean.
-            final Map<String, AttributeValue> attrs = N.newLinkedHashMap(entityInfo.propInfoList.size());
-            final PropInfo keyProp0 = keyPropInfos.get(0);
-            final PropInfo keyProp1 = keyPropInfos.size() == 2 ? keyPropInfos.get(1) : null;
-
-            for (final PropInfo propInfo : entityInfo.propInfoList) {
-                if (propInfo == keyProp0) {
-                    attrs.put(keyPropNames.get(0), key.get(keyPropNames.get(0)));
-                } else if (propInfo == keyProp1) {
-                    attrs.put(keyPropNames.get(1), key.get(keyPropNames.get(1)));
-                } else {
-                    final Object propValue = propInfo.getPropValue(entity);
-
-                    if (propValue != null) {
-                        attrs.put(getAttrName(propInfo, namingPolicy), toAttributeValue(propValue));
-                    }
-                }
-            }
-
-            return attrs;
+            return mapping.item(entity, DynamoDBExecutor::toKeyAttributeValue, DynamoDBExecutor::toAttributeValue);
         }
 
-        /**
-         * Builds the non-key attributes for an update request. The key properties are not read here: {@code key} carries the values
-         * {@code createKey} read and validated for the same request, so each key property is read once per mapped update.
-         *
-         * @param entity the entity to update
-         * @param key the key {@code createKey(entity)} returned for this request
-         * @throws IllegalArgumentException if the entity is null, an attribute value is invalid, or there are no non-key attributes to update
-         * @throws RuntimeException if an entity property accessor or value converter fails while constructing the request
-         */
+        /** Reuses the key already read and validated for the request. */
         private Map<String, AttributeValueUpdate> createUpdateItem(final T entity, final Map<String, AttributeValue> key)
                 throws IllegalArgumentException, RuntimeException {
-            N.checkArgNotNull(entity, cs.entity);
-
-            final Map<String, AttributeValueUpdate> attributeUpdates;
-
-            if (entity.getClass() == targetEntityClass) {
-                // Same-class fast path: a copy of toUpdateItem's bean branch that skips the key properties instead of reading
-                // them and removing their entries afterwards (createKey already reads them for the request key). It must mirror
-                // that branch (property order, null skipping, getAttrName naming, toAttributeValueUpdate) minus the key
-                // attributes, or a mapped update would send other attribute updates than the subclass path below.
-                attributeUpdates = N.newLinkedHashMap(entityInfo.propInfoList.size());
-                final PropInfo keyProp0 = keyPropInfos.get(0);
-                final PropInfo keyProp1 = keyPropInfos.size() == 2 ? keyPropInfos.get(1) : null;
-
-                for (final PropInfo propInfo : entityInfo.propInfoList) {
-                    if (propInfo == keyProp0 || propInfo == keyProp1) {
-                        continue;
-                    }
-
-                    final Object propValue = propInfo.getPropValue(entity);
-
-                    if (propValue == null) {
-                        continue;
-                    }
-
-                    // No other property maps to a key attribute name: the constructor refuses such a class.
-                    attributeUpdates.put(getAttrName(propInfo, namingPolicy), toAttributeValueUpdate(propValue));
-                }
-            } else {
-                if (entity instanceof Map || !Beans.isBeanClass(entity.getClass())) {
-                    // Not encoded as a bean by toUpdateItem (a Map is written by its entries), so no key property is read again.
-                    // The key-alias check is for bean subclasses only (see encodeEntityItem): it needs the subclass's BeanInfo,
-                    // which a Map subclass that is not an @Entity does not have. An entry named like a key attribute is removed
-                    // below.
-                    attributeUpdates = toUpdateItem(entity, namingPolicy);
-                } else {
-                    checkSubclassKeyAttributes(entity.getClass());
-
-                    // WHY: a copy of toUpdateItem's bean branch over the SUBCLASS's BeanInfo (mirrored from DynamoDBExecutor's
-                    // mapper) that does not read the key properties again (createKey read them for the request key), so a key
-                    // getter that is not idempotent cannot fail or change the update. The subclass's ID properties are matched
-                    // by property name, as in encodeEntityItem: one mapped to its key attribute is left out, one the subclass
-                    // re-mapped to another attribute name keeps that attribute with the validated key value. It must mirror
-                    // toUpdateItem's bean branch (property order, null skipping, getAttrName naming, toAttributeValueUpdate)
-                    // minus the key attributes.
-                    final BeanInfo subclassInfo = ParserUtil.getBeanInfo(entity.getClass());
-                    final String keyPropName0 = keyPropInfos.get(0).name;
-                    final String keyPropName1 = keyPropInfos.size() == 2 ? keyPropInfos.get(1).name : null;
-                    attributeUpdates = N.newLinkedHashMap(subclassInfo.propInfoList.size());
-
-                    for (final PropInfo propInfo : subclassInfo.propInfoList) {
-                        final int keyIndex = propInfo.name.equals(keyPropName0) ? 0 : propInfo.name.equals(keyPropName1) ? 1 : -1;
-
-                        if (keyIndex >= 0) {
-                            final String attrName = getAttrName(propInfo, namingPolicy);
-
-                            if (!keyPropNames.contains(attrName)) {
-                                attributeUpdates.put(attrName,
-                                        AttributeValueUpdate.builder().action(AttributeAction.PUT).value(key.get(keyPropNames.get(keyIndex))).build());
-                            }
-
-                            continue;
-                        }
-
-                        final Object propValue = propInfo.getPropValue(entity);
-
-                        if (propValue != null) {
-                            attributeUpdates.put(getAttrName(propInfo, namingPolicy), toAttributeValueUpdate(propValue));
-                        }
-                    }
-                }
-
-                for (final String keyPropName : keyPropNames) {
-                    attributeUpdates.remove(keyPropName);
-                }
-            }
+            final Map<String, AttributeValueUpdate> attributeUpdates = mapping.updates(entity, key, DynamoDBExecutor::toAttributeValueUpdate,
+                    value -> AttributeValueUpdate.builder().action(AttributeAction.PUT).value(value).build());
 
             N.checkArgument(N.notEmpty(attributeUpdates), "No non-key attributes to update for table '%s'", tableName);
-
             return attributeUpdates;
-        }
-
-        /**
-         * Builds the batch-get request items (this mapper's table mapped to the keys of {@code entities}).
-         *
-         * @throws IllegalArgumentException if {@code entities} is null, contains a null entity, or a primary-key value is missing or is not a
-         *         supported nonempty scalar value
-         * @throws RuntimeException if an entity property accessor or value converter fails while constructing the request
-         */
-        private Map<String, KeysAndAttributes> createKeys(final Collection<? extends T> entities) throws IllegalArgumentException, RuntimeException {
-            N.checkArgNotNull(entities, cs.entities);
-
-            final List<Map<String, AttributeValue>> keys = new ArrayList<>(entities.size());
-
-            for (final T entity : entities) {
-                keys.add(createKey(entity));
-            }
-
-            final Map<String, KeysAndAttributes> requestItems = N.newLinkedHashMap(1);
-            requestItems.put(tableName, KeysAndAttributes.builder().keys(keys).build());
-            return requestItems;
-        }
-
-        /**
-         * Builds the batch-write request items holding one put request per entity, validating each entity's key first.
-         *
-         * @throws IllegalArgumentException if {@code entities} is null, contains a null entity, a primary-key value is missing or is not a
-         *         supported nonempty scalar value, or a property value is {@code Float.NaN}, {@code Double.NaN}, or a floating-point infinity
-         * @throws RuntimeException if an entity property accessor or value converter fails while constructing the request
-         */
-        private Map<String, List<WriteRequest>> createBatchPutRequest(final Collection<? extends T> entities)
-                throws IllegalArgumentException, RuntimeException {
-            N.checkArgNotNull(entities, cs.entities);
-
-            final List<WriteRequest> keys = new ArrayList<>(entities.size());
-
-            for (final T entity : entities) {
-                keys.add(WriteRequest.builder().putRequest(PutRequest.builder().item(encodeEntityItem(entity)).build()).build());
-            }
-
-            final Map<String, List<WriteRequest>> requestItems = N.newLinkedHashMap(1);
-            requestItems.put(tableName, keys);
-            return requestItems;
-        }
-
-        /**
-         * Builds the batch-write request items holding one delete request (by primary key) per entity.
-         *
-         * @throws IllegalArgumentException if {@code entities} is null, contains a null entity, or a primary-key value is missing or is not a
-         *         supported nonempty scalar value
-         * @throws RuntimeException if an entity property accessor or value converter fails while constructing the request
-         */
-        private Map<String, List<WriteRequest>> createBatchDeleteRequest(final Collection<? extends T> entities)
-                throws IllegalArgumentException, RuntimeException {
-            N.checkArgNotNull(entities, cs.entities);
-
-            final List<WriteRequest> keys = new ArrayList<>(entities.size());
-
-            for (final T entity : entities) {
-                keys.add(WriteRequest.builder().deleteRequest(DeleteRequest.builder().key(createKey(entity)).build()).build());
-            }
-
-            final Map<String, List<WriteRequest>> requestItems = N.newLinkedHashMap(1);
-            requestItems.put(tableName, keys);
-            return requestItems;
-        }
-
-        /**
-         * Checks the request and applies this mapper's table name when none is specified.
-         *
-         * @throws IllegalArgumentException if the request is null or specifies a table name different from this mapper's table
-         */
-        private GetItemRequest checkItem(final GetItemRequest item) throws IllegalArgumentException {
-            N.checkArgNotNull(item, cs.getItemRequest);
-
-            if (Strings.isEmpty(item.tableName())) {
-                return item.copy(builder -> builder.tableName(tableName));
-            } else {
-                checkTableName(item.tableName());
-            }
-
-            return item;
-        }
-
-        /**
-         * Checks that the request is non-null and that every table it names is this mapper's table. Unlike the
-         * single-item requests, a batch request keys its items by table name, so no table name is substituted.
-         *
-         * @throws IllegalArgumentException if the request is null or names a table different from this mapper's table
-         */
-        private BatchGetItemRequest checkItem(final BatchGetItemRequest item) throws IllegalArgumentException {
-            N.checkArgNotNull(item, cs.batchGetItemRequest);
-
-            if (item.requestItems() != null) {
-                for (final String tableNameInRequest : item.requestItems().keySet()) {
-                    checkTableName(tableNameInRequest);
-                }
-            }
-
-            return item;
-
-        }
-
-        /**
-         * Checks that the request is non-null and that every table it names is this mapper's table. Unlike the
-         * single-item requests, a batch request keys its items by table name, so no table name is substituted.
-         *
-         * @throws IllegalArgumentException if the request is null or names a table different from this mapper's table
-         */
-        private BatchWriteItemRequest checkItem(final BatchWriteItemRequest item) throws IllegalArgumentException {
-            N.checkArgNotNull(item, cs.batchWriteItemRequest);
-
-            if (item.requestItems() != null) {
-                for (final String tableNameInRequest : item.requestItems().keySet()) {
-                    checkTableName(tableNameInRequest);
-                }
-            }
-
-            return item;
-        }
-
-        /**
-         * Checks the request and applies this mapper's table name when none is specified.
-         *
-         * @throws IllegalArgumentException if the request is null or specifies a table name different from this mapper's table
-         */
-        private PutItemRequest checkItem(final PutItemRequest item) throws IllegalArgumentException {
-            N.checkArgNotNull(item, cs.putItemRequest);
-
-            if (Strings.isEmpty(item.tableName())) {
-                return item.copy(builder -> builder.tableName(tableName));
-            } else {
-                checkTableName(item.tableName());
-            }
-
-            return item;
-        }
-
-        /**
-         * Checks the request and applies this mapper's table name when none is specified.
-         *
-         * @throws IllegalArgumentException if the request is null or specifies a table name different from this mapper's table
-         */
-        private UpdateItemRequest checkItem(final UpdateItemRequest item) throws IllegalArgumentException {
-            N.checkArgNotNull(item, cs.updateItemRequest);
-
-            if (Strings.isEmpty(item.tableName())) {
-                return item.copy(builder -> builder.tableName(tableName));
-            } else {
-                checkTableName(item.tableName());
-            }
-
-            return item;
-        }
-
-        /**
-         * Checks the request and applies this mapper's table name when none is specified.
-         *
-         * @throws IllegalArgumentException if the request is null or specifies a table name different from this mapper's table
-         */
-        private DeleteItemRequest checkItem(final DeleteItemRequest item) throws IllegalArgumentException {
-            N.checkArgNotNull(item, cs.deleteItemRequest);
-
-            if (Strings.isEmpty(item.tableName())) {
-                return item.copy(builder -> builder.tableName(tableName));
-            } else {
-                checkTableName(item.tableName());
-            }
-
-            return item;
-        }
-
-        /**
-         * Checks the request and applies this mapper's table name when none is specified.
-         *
-         * @throws IllegalArgumentException if the request is null or specifies a table name different from this mapper's table
-         */
-        private QueryRequest checkQueryRequest(final QueryRequest queryRequest) throws IllegalArgumentException {
-            N.checkArgNotNull(queryRequest, cs.queryRequest);
-
-            if (Strings.isEmpty(queryRequest.tableName())) {
-                return queryRequest.copy(builder -> builder.tableName(tableName));
-            } else {
-                checkTableName(queryRequest.tableName());
-            }
-
-            return queryRequest;
-        }
-
-        /**
-         * Checks the request and applies this mapper's table name when none is specified.
-         *
-         * @throws IllegalArgumentException if the request is null or specifies a table name different from this mapper's table
-         */
-        private ScanRequest checkScanRequest(final ScanRequest scanRequest) throws IllegalArgumentException {
-            N.checkArgNotNull(scanRequest, cs.scanRequest);
-
-            if (Strings.isEmpty(scanRequest.tableName())) {
-                return scanRequest.copy(builder -> builder.tableName(tableName));
-            } else {
-                checkTableName(scanRequest.tableName());
-            }
-
-            return scanRequest;
-        }
-
-        /**
-         * Checks that a request targets this mapper's table.
-         *
-         * @throws IllegalArgumentException if {@code tableNameInRequest} differs from this mapper's table name
-         */
-        private void checkTableName(final String tableNameInRequest) throws IllegalArgumentException {
-            if (!tableName.equals(tableNameInRequest)) {
-                throw new IllegalArgumentException("Table name mismatch: request has '" + tableNameInRequest + "' but mapper expects '" + tableName + "'");
-            }
         }
     }
 }

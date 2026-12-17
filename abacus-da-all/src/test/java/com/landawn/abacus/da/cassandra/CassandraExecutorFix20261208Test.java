@@ -9,43 +9,56 @@
 
 package com.landawn.abacus.da.cassandra;
 
+import static com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.ADDR;
+import static com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.HOLDER;
+import static com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.INNER;
+import static com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.NAMED;
+import static com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.POSITIONAL;
+import static com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.SINGLE_NAMED;
+import static com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.SINGLE_POSITIONAL;
+import static com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.addr;
+import static com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.definitions;
+import static com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.fieldMap;
+import static com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.mappedCodec;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.io.Serializable;
+import java.math.BigDecimal;
 import java.net.InetAddress;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.SequencedCollection;
 import java.util.SequencedMap;
+import java.util.SequencedSet;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CopyOnWriteArraySet;
 
 import org.junit.jupiter.api.Test;
 
 import com.datastax.oss.driver.api.core.CqlIdentifier;
-import com.datastax.oss.driver.api.core.CqlSession;
-import com.datastax.oss.driver.api.core.context.DriverContext;
 import com.datastax.oss.driver.api.core.cql.BatchType;
-import com.datastax.oss.driver.api.core.cql.BoundStatement;
-import com.datastax.oss.driver.api.core.cql.ColumnDefinition;
 import com.datastax.oss.driver.api.core.cql.ColumnDefinitions;
-import com.datastax.oss.driver.api.core.cql.PreparedStatement;
 import com.datastax.oss.driver.api.core.cql.ResultSet;
 import com.datastax.oss.driver.api.core.cql.Row;
-import com.datastax.oss.driver.api.core.cql.Statement;
+import com.datastax.oss.driver.api.core.data.CqlVector;
 import com.datastax.oss.driver.api.core.data.TupleValue;
 import com.datastax.oss.driver.api.core.data.UdtValue;
 import com.datastax.oss.driver.api.core.type.DataType;
@@ -59,8 +72,19 @@ import com.datastax.oss.driver.api.core.type.codec.registry.CodecRegistry;
 import com.datastax.oss.driver.api.core.type.reflect.GenericType;
 import com.datastax.oss.driver.internal.core.type.UserDefinedTypeBuilder;
 import com.datastax.oss.driver.internal.core.type.codec.registry.DefaultCodecRegistry;
+import com.landawn.abacus.annotation.Column;
+import com.landawn.abacus.annotation.JsonXmlField;
+import com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.AddrMapCodec;
+import com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.Fixture;
 import com.landawn.abacus.util.Dataset;
+import com.landawn.abacus.util.Fraction;
 import com.landawn.abacus.util.Holder;
+import com.landawn.abacus.util.ImmutableBiMap;
+import com.landawn.abacus.util.ImmutableCollection;
+import com.landawn.abacus.util.ImmutableList;
+import com.landawn.abacus.util.ImmutableMap;
+import com.landawn.abacus.util.ImmutableSet;
+import com.landawn.abacus.util.u.Nullable;
 import com.landawn.abacus.util.u.Optional;
 
 /**
@@ -74,38 +98,196 @@ import com.landawn.abacus.util.u.Optional;
  */
 public class CassandraExecutorFix20261208Test {
 
-    private static final UserDefinedType ADDR = new UserDefinedTypeBuilder(CqlIdentifier.fromInternal("ks"), CqlIdentifier.fromInternal("addr"))
-            .withField(CqlIdentifier.fromInternal("street"), DataTypes.TEXT)
-            .withField(CqlIdentifier.fromInternal("zip"), DataTypes.INT)
-            .build();
-
-    private static final UserDefinedType INNER = new UserDefinedTypeBuilder(CqlIdentifier.fromInternal("ks"), CqlIdentifier.fromInternal("inner"))
-            .withField(CqlIdentifier.fromInternal("a"), DataTypes.INT)
-            .build();
-
-    private static final UserDefinedType HOLDER = new UserDefinedTypeBuilder(CqlIdentifier.fromInternal("ks"), CqlIdentifier.fromInternal("holder"))
-            .withField(CqlIdentifier.fromInternal("lst"), DataTypes.listOf(INNER, true))
-            .withField(CqlIdentifier.fromInternal("n"), DataTypes.INT)
-            .build();
+    @Test
+    public void distinctFieldNamesMustNotMergeWhenDecodedAsMapKeys() {
+        // Both names decode to the same byte. The first value is deliberately null.
+        final UserDefinedType udt = new UserDefinedTypeBuilder(CqlIdentifier.fromInternal("ks"), CqlIdentifier.fromInternal("encoded"))
+                .withField(CqlIdentifier.fromInternal("QQ=="), DataTypes.TEXT)
+                .withField(CqlIdentifier.fromInternal("QR=="), DataTypes.TEXT)
+                .build();
+        final Row value = row(definitions("mbb"), udt.newValue().setString(1, "other"));
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.toEntity(value, Texts.class));
+        assertTrue(failure.getMessage().contains("distinct keys"), failure.getMessage());
+    }
 
     private static final TupleType INT_TEXT = DataTypes.tupleOf(DataTypes.INT, DataTypes.TEXT);
 
-    private static UdtValue addr(final String street, final int zip) {
-        return ADDR.newValue().setString(0, street).setInt(1, zip);
+    public record SwappedAddress(@Column(name = "zip") int street, @Column(name = "street") String zip) {
     }
 
-    private static ColumnDefinitions definitions(final String... names) {
-        final ColumnDefinitions definitions = mock(ColumnDefinitions.class);
-        when(definitions.size()).thenReturn(names.length);
+    @Test
+    public void udtFieldsUseExactNamesEvenWhenTheInputMapDoesNot() {
+        final UserDefinedType type = new UserDefinedTypeBuilder(CqlIdentifier.fromInternal("ks"), CqlIdentifier.fromInternal("case_sensitive"))
+                .withField(CqlIdentifier.fromInternal("upc"), DataTypes.TEXT)
+                .withField(CqlIdentifier.fromInternal("UPC"), DataTypes.TEXT)
+                .build();
+        final UserDefinedType outer = new UserDefinedTypeBuilder(CqlIdentifier.fromInternal("ks"), CqlIdentifier.fromInternal("outer_case"))
+                .withField(CqlIdentifier.fromInternal("payload"), type)
+                .build();
+        final var codec = CassandraExecutor.UDTCodec.create(type, Map.class);
+        final var nested = CassandraExecutor.UDTCodec.create(outer, Map.class);
+        final Map<String, String> folded = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        folded.put("upc", "lower");
+        final var expected = type.newValue().setString(0, "lower");
+        assertEquals(expected, codec.serialize(folded));
+        assertEquals(expected, nested.serialize(Map.of("payload", folded)).getUdtValue(0));
+        folded.clear();
+        folded.put("UpC", "neither");
+        assertThrows(CodecNotFoundException.class, () -> codec.serialize(folded));
+        assertThrows(CodecNotFoundException.class, () -> nested.serialize(Map.of("payload", folded)));
 
-        for (int i = 0; i < names.length; i++) {
-            final ColumnDefinition column = mock(ColumnDefinition.class);
-            when(definitions.get(i)).thenReturn(column);
-            when(column.getName()).thenReturn(CqlIdentifier.fromInternal(names[i]));
-            when(column.getType()).thenReturn(DataTypes.TEXT);
+        final Map<String, String> identity = new IdentityHashMap<>();
+        identity.put(new String("upc"), "lower");
+        assertEquals(expected, codec.serialize(identity));
+        identity.put(new String("upc"), "other");
+        assertThrows(IllegalArgumentException.class, () -> codec.serialize(identity));
+    }
+
+    @Test
+    public void udtAndPositionalColumnsUsePhysicalNamesWhileExplicitMarkersUsePropertyNames() {
+        final SwappedAddress source = new SwappedAddress(7, "Oak");
+        final var codec = CassandraExecutor.UDTCodec.create(ADDR, SwappedAddress.class);
+        assertEquals(source, codec.deserialize(addr("Oak", 7)));
+        assertEquals(addr("Oak", 7), codec.serialize(source));
+
+        try (Fixture fixture = new Fixture(CodecRegistry.DEFAULT, true, new String[] { "street", "zip" }, DataTypes.TEXT, DataTypes.INT)) {
+            final Object[] expected = { "Oak", 7 };
+            assertArrayEquals(expected, fixture.bind("INSERT INTO t(street,zip) VALUES (?,?)", source));
+            assertArrayEquals(expected, fixture.bind("INSERT INTO t(street,zip) VALUES (:zip,:street)", source));
+        }
+    }
+
+    public record QuotedAddress(@Column(name = "\"firstName\"") String code, String firstName) {
+    }
+
+    @Test
+    public void preparedColumnsAndNamedMarkersResolveQuotedSiblingsIndependently() {
+        final QuotedAddress source = new QuotedAddress("key", "display");
+        final String insert = "INSERT INTO items (\"firstName\", first_name) VALUES ";
+        try (Fixture fixture = new Fixture(CodecRegistry.DEFAULT, true, new String[] { "firstName", "first_name" }, DataTypes.TEXT, DataTypes.TEXT)) {
+            final Object[] expected = { "key", "display" };
+            assertArrayEquals(expected, fixture.bind(insert + "(?, ?)", source));
+            assertArrayEquals(expected, fixture.bind(insert + "(:code, :firstName)", source));
+            assertArrayEquals(expected, fixture.bind(insert + "(?, ?)", Map.of("firstName", "key", "first_name", "display")));
+        }
+    }
+
+    public record TypedAddress<T>(T street, int zip) {
+    }
+
+    public record AddressViews(TypedAddress<Number> amount, TypedAddress<ByteBuffer> encoded, TypedAddress<String> label) {
+    }
+
+    @Test
+    public void udtFieldsUseTheGenericBindingOfEachProperty() {
+        final BigDecimal exact = new BigDecimal("9007199254740993.12345678901234567890");
+        final ColumnDefinitions columns = definitions("amount", "encoded", "label");
+        final Row row = row(columns, addr(exact.toString(), 1), addr("AQI=", 2), addr("Oak", 3));
+        final AddressViews expected = new AddressViews(new TypedAddress<>(exact, 1), new TypedAddress<>(ByteBuffer.wrap(new byte[] { 1, 2 }), 2),
+                new TypedAddress<>("Oak", 3));
+
+        // Three fields have the same raw bean class and UDT definition. A cache must keep their bindings distinct.
+        assertEquals(expected, CassandraExecutor.toEntity(row, AddressViews.class));
+        assertEquals(expected, CassandraExecutor.toList(resultSet(columns, row), AddressViews.class).getFirst());
+        final Dataset data = CassandraExecutor.extractData(resultSet(columns, row), AddressViews.class);
+        assertEquals(expected.amount(), data.getColumn("amount").getFirst());
+        assertEquals(expected.encoded(), data.getColumn("encoded").getFirst());
+        assertEquals(expected.label(), data.getColumn("label").getFirst());
+    }
+
+    public record NestedAddresses(Set<TypedAddress<List<List<Number>>>> addresses) {
+    }
+
+    @Test
+    public void nestedSingletonUdtFieldsPreserveEveryLevelOfKeyIdentity() {
+        final var columns = definitions("addresses");
+        final var first = new TypedAddress<List<List<Number>>>(List.of(List.of(new BigDecimal("1.00"))), 3);
+        final var second = new TypedAddress<List<List<Number>>>(List.of(List.of(new BigDecimal("1.000"))), 3);
+        for (int depth = 0; depth <= 2; depth++) {
+            final String open = "[".repeat(depth);
+            final String close = "]".repeat(depth);
+            final var pair = List.of(addr(open + "1.00" + close, 3), addr(open + "1.000" + close, 3));
+            assertEquals(Set.of(first, second), CassandraExecutor.toEntity(row(columns, pair), NestedAddresses.class).addresses());
+        }
+    }
+
+    public record AddressMembers(Set<TypedAddress<Number>> beans, Set<TypedAddress<java.util.Optional<Number>>> wrapped, Set<Map<String, Number>> maps,
+            Set<TypedAddress<List<Number>>> amounts, List<TypedAddress<Number>> ordinary) {
+    }
+
+    @Test
+    public void udtMembersPreserveDecimalScaleAcrossBeanWrapperMapAndJsonFields() {
+        final var columns = definitions("beans", "wrapped", "maps", "amounts", "ordinary");
+        final var pair = List.of(addr("1.00", 3), addr("1.000", 3));
+        final var arrays = List.of(addr("[1.00]", 3), addr("[1.000]", 3));
+        final var input = row(columns, pair, pair, pair, arrays, pair);
+        final var first = new BigDecimal("1.00");
+        final var second = new BigDecimal("1.000");
+        final var expected = new AddressMembers(Set.of(new TypedAddress<>(first, 3), new TypedAddress<>(second, 3)),
+                Set.of(new TypedAddress<>(java.util.Optional.of(first), 3), new TypedAddress<>(java.util.Optional.of(second), 3)),
+                Set.of(Map.of("street", first, "zip", 3), Map.of("street", second, "zip", 3)),
+                Set.of(new TypedAddress<>(List.of(first), 3), new TypedAddress<>(List.of(second), 3)),
+                List.of(new TypedAddress<>(1.0d, 3), new TypedAddress<>(1.0d, 3)));
+
+        // The same field type is also an ordinary list value. Only members need to preserve scale.
+        assertEquals(expected, CassandraExecutor.toEntity(input, AddressMembers.class));
+        assertEquals(expected, CassandraExecutor.toList(resultSet(columns, input), AddressMembers.class).getFirst());
+        assertEquals(expected.beans(), CassandraExecutor.extractData(resultSet(columns, input), AddressMembers.class).getColumn("beans").getFirst());
+    }
+
+    public record AddressIndexes(Map<TypedAddress<Number>, TypedAddress<Number>> indexes) {
+    }
+
+    @Test
+    public void udtMapKeysKeepTheirScaleIndependentlyOfOrdinaryValues() {
+        final var columns = definitions("indexes");
+        final var first = addr("1.00", 7);
+        final var second = addr("1.000", 7);
+        final var indexes = CassandraExecutor.toEntity(row(columns, Map.of(first, second, second, first)), AddressIndexes.class).indexes();
+        assertEquals(2, indexes.size());
+        for (final var amount : List.of("1.00", "1.000")) {
+            assertEquals(new TypedAddress<>(1.0d, 7), indexes.get(new TypedAddress<Number>(new BigDecimal(amount), 7)));
+        }
+    }
+
+    public record AddressMember(Set<TypedAddress<Number>> single) {
+    }
+
+    @Test
+    public void singleUdtUsesTheSameNumericPolicyAsASetOfUdts() {
+        final var member = CassandraExecutor.toEntity(row(definitions("single"), addr("1.000", 3)), AddressMember.class);
+        assertEquals(Set.of(new TypedAddress<>(new BigDecimal("1.000"), 3)), member.single());
+    }
+
+    public record AddressProjection(String street) {
+        public int getZip() {
+            return 42;
         }
 
-        return definitions;
+        public District getDistrict() {
+            return new District();
+        }
+    }
+
+    public static class District {
+        public String name;
+    }
+
+    @Test
+    public void computedRecordGettersNeverDecodeUnassignableColumns() {
+        final ColumnDefinitions columns = definitions("street", "zip", "district.name");
+        final Row row = row(columns, "Oak");
+        when(row.getObject(1)).thenThrow(new IllegalStateException("computed property"));
+        when(row.getObject(2)).thenThrow(new IllegalStateException("computed intermediate"));
+
+        final AddressProjection expected = new AddressProjection("Oak");
+        assertEquals(expected, CassandraExecutor.toEntity(row, AddressProjection.class));
+        assertEquals(expected, CassandraExecutor.toList(resultSet(columns, row), AddressProjection.class).getFirst());
+
+        final UdtValue value = mock(UdtValue.class);
+        when(value.getObject(0)).thenReturn("Oak");
+        when(value.getObject(1)).thenThrow(new IllegalStateException("computed field"));
+        assertEquals(expected, CassandraExecutor.UDTCodec.create(ADDR, AddressProjection.class).deserialize(value));
     }
 
     private static Row row(final ColumnDefinitions definitions, final Object... values) {
@@ -125,6 +307,27 @@ public class CassandraExecutorFix20261208Test {
         when(resultSet.iterator()).thenAnswer(inv -> Arrays.asList(rows).iterator());
         when(resultSet.getAvailableWithoutFetching()).thenReturn(rows.length);
         return resultSet;
+    }
+
+    @Test
+    public void ignoredColumnsNeverInvokeTheirCodecs() {
+        final ColumnDefinitions defs = definitions("s", "other", "other.value");
+        final Row row = row(defs, "kept");
+        when(row.getObject(1)).thenThrow(new IllegalStateException("unmapped"));
+        when(row.getObject(2)).thenThrow(new IllegalStateException("unmapped path"));
+
+        assertEquals("kept", CassandraExecutor.toEntity(row, Texts.class).getS());
+        assertEquals("kept", CassandraExecutor.toList(resultSet(defs, row), Texts.class).getFirst().getS());
+    }
+
+    @Test
+    public void excessivePageSizeIsOnlyAnAllocationHint() {
+        final ColumnDefinitions defs = definitions("s");
+        final ResultSet rows = resultSet(defs, row(defs, "kept"));
+        when(rows.getAvailableWithoutFetching()).thenReturn(Integer.MAX_VALUE);
+
+        assertEquals("kept", CassandraExecutor.extractData(rows, Texts.class).getColumn("s").getFirst());
+        assertEquals("kept", CassandraExecutor.toList(rows, Texts.class).getFirst().getS());
     }
 
     /** One property per column name; each test reads one driver value into one or more of them. */
@@ -455,23 +658,81 @@ public class CassandraExecutorFix20261208Test {
     public abstract static class AbstractRowMap extends java.util.AbstractMap<String, Object> {
     }
 
-    /**
-     * A map row class that cannot be created ({@code SequencedMap}, an abstract {@code AbstractMap} subclass) and an EMPTY
-     * result is an empty list, as in earlier versions: the map factory is resolved at the first row. A row still fails.
-     */
     @Test
-    public void testAnEmptyResultOfAnUncreatableMapRowClassIsAnEmptyList() {
-        final ColumnDefinitions definitions = definitions("id");
+    public void abstractMapFactoryIsDeferredUntilTheFirstRow() {
+        final ColumnDefinitions columns = definitions("id");
+        assertEquals(List.of(), CassandraExecutor.toList(resultSet(columns), AbstractRowMap.class));
+        assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.toList(resultSet(columns, row(columns, "1")), AbstractRowMap.class));
 
-        for (final Class<?> rowClass : new Class<?>[] { SequencedMap.class, AbstractRowMap.class }) {
-            assertEquals(List.of(), CassandraExecutor.toList(resultSet(definitions), rowClass), rowClass.getName());
-            assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.toList(resultSet(definitions, row(definitions, 1)), rowClass),
-                    rowClass.getName());
+        final ResultSet rows = resultSet(columns, row(columns, "1"), row(columns, "2"));
+        assertEquals(List.of(Map.of("id", "1"), Map.of("id", "2")), CassandraExecutor.toList(rows, LinkedHashMap.class));
+    }
+
+    @Test
+    public void sequencedAndImmutableRowsRetainColumnOrderAndRejectDuplicateInverseKeys() {
+        final ColumnDefinitions columns = definitions("z", "a", "m");
+        final Row row = row(columns, "third", "first", "third");
+        final Map<?, ?> ordered = CassandraExecutor.toList(resultSet(columns, row), SequencedMap.class).getFirst();
+        assertEquals(List.of("z", "a", "m"), List.copyOf(ordered.keySet()));
+        assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.toList(resultSet(columns, row), ImmutableBiMap.class));
+
+        for (final Class<?> rowClass : List.of(SequencedCollection.class, SequencedSet.class, ImmutableCollection.class, CopyOnWriteArrayList.class,
+                CopyOnWriteArraySet.class)) {
+            final Object result = CassandraExecutor.toList(resultSet(columns, row), rowClass).getFirst();
+            assertInstanceOf(rowClass, result);
+            final Collection<?> values = (Collection<?>) result;
+            assertEquals(Set.class.isAssignableFrom(rowClass) ? List.of("third", "first") : List.of("third", "first", "third"), List.copyOf(values));
+
+            if (rowClass == ImmutableCollection.class) {
+                assertThrows(UnsupportedOperationException.class, values::clear);
+            }
+        }
+    }
+
+    public record NamedAddress(ImmutableBiMap<String, Object> address) {
+    }
+
+    public static class SizedUdtList extends ArrayList<Object> {
+        private static final long serialVersionUID = 1L;
+        final int sizeHint;
+
+        public SizedUdtList() {
+            sizeHint = -1;
         }
 
-        // A map row class that can be created is filled as before, each row a new map.
-        final List<LinkedHashMap> rows = CassandraExecutor.toList(resultSet(definitions, row(definitions, 1), row(definitions, 2)), LinkedHashMap.class);
-        assertEquals(List.of(Map.of("id", 1), Map.of("id", 2)), rows);
+        public SizedUdtList(final int size) {
+            sizeHint = size;
+        }
+    }
+
+    @Test
+    public void udtAndRowConstructionKeepTheirOriginalCapacityContracts() {
+        final SizedUdtList fields = CassandraExecutor.UDTCodec.create(ADDR, SizedUdtList.class).deserialize(addr("Main", 7));
+        assertEquals(2, fields.sizeHint);
+        final ColumnDefinitions columns = definitions("street", "zip");
+        final SizedUdtList row = CassandraExecutor.toList(resultSet(columns, row(columns, "Main", 7)), SizedUdtList.class).getFirst();
+        assertEquals(-1, row.sizeHint);
+        assertEquals(fields, row);
+    }
+
+    @Test
+    public void udtCodecsReturnTheRequestedMapAndCollectionClasses() {
+        final UdtValue address = addr("Main", 7);
+        final Map<?, ?> ordered = CassandraExecutor.UDTCodec.create(ADDR, SequencedMap.class).deserialize(address);
+        assertEquals(List.of("street", "zip"), List.copyOf(ordered.keySet()));
+        final Map<?, ?> immutable = CassandraExecutor.UDTCodec.create(ADDR, ImmutableBiMap.class).deserialize(address);
+        assertInstanceOf(ImmutableBiMap.class, immutable);
+        assertEquals(Map.of("street", "Main", "zip", 7), immutable);
+        assertThrows(UnsupportedOperationException.class, immutable::clear);
+        final NamedAddress projection = CassandraExecutor.toEntity(row(definitions("address"), address), NamedAddress.class);
+        assertEquals(immutable, projection.address());
+
+        for (final Class<?> rowClass : List.of(SequencedCollection.class, SequencedSet.class, ImmutableCollection.class, CopyOnWriteArrayList.class,
+                CopyOnWriteArraySet.class)) {
+            final Object result = CassandraExecutor.UDTCodec.create(ADDR, rowClass).deserialize(address);
+            assertInstanceOf(rowClass, result);
+            assertEquals(List.of("Main", 7), List.copyOf((Collection<?>) result));
+        }
     }
 
     /**
@@ -532,75 +793,462 @@ public class CassandraExecutorFix20261208Test {
 
     // ---- binding ----------------------------------------------------------------------------------------------------------
 
-    private static final class Fixture implements AutoCloseable {
-        final List<Object[]> binds = new ArrayList<>();
-        final CassandraExecutor executor;
-
-        // driverLookup: the prepared statement's bind looks each value's codec up and encodes it, as the driver does
-        // (codecFor(type, value).encode(value)).
-        Fixture(final CodecRegistry registry, final boolean driverLookup, final String[] names, final DataType... types) {
-            final CqlSession session = mock(CqlSession.class);
-            final PreparedStatement prepared = mock(PreparedStatement.class);
-            final DriverContext context = mock(DriverContext.class);
-            when(session.getContext()).thenReturn(context);
-            when(context.getCodecRegistry()).thenReturn(registry);
-
-            final ColumnDefinitions variables = mock(ColumnDefinitions.class);
-            when(variables.size()).thenReturn(names.length);
-
-            for (int i = 0; i < names.length; i++) {
-                final ColumnDefinition variable = mock(ColumnDefinition.class);
-                when(variables.get(i)).thenReturn(variable);
-                when(variable.getName()).thenReturn(CqlIdentifier.fromInternal(names[i]));
-                when(variable.getType()).thenReturn(types[i]);
-            }
-
-            when(prepared.getVariableDefinitions()).thenReturn(variables);
-            when(prepared.bind(any(Object[].class))).thenAnswer(inv -> {
-                final Object[] values = ((Object[]) inv.getRawArguments()[0]).clone();
-
-                if (driverLookup) {
-                    for (int i = 0; i < values.length; i++) {
-                        // The driver encodes a token without a codec lookup.
-                        if (values[i] != null && !(values[i] instanceof com.datastax.oss.driver.api.core.metadata.token.Token)) {
-                            registry.codecFor(types[i], values[i]).encode(values[i], com.datastax.oss.driver.api.core.ProtocolVersion.DEFAULT);
-                        }
-                    }
-                }
-
-                binds.add(values);
-                return mock(BoundStatement.class);
-            });
-            when(session.prepare(anyString())).thenReturn(prepared);
-            when(session.execute(any(Statement.class))).thenReturn(mock(ResultSet.class));
-            executor = new CassandraExecutor(session);
-        }
-
-        static Fixture of(final DataType type) {
-            return new Fixture(CodecRegistry.DEFAULT, true, new String[] { "c", "id" }, type, DataTypes.INT);
-        }
-
-        static Fixture single(final DataType type) {
-            return new Fixture(CodecRegistry.DEFAULT, true, new String[] { "c" }, type);
-        }
-
-        Object[] bind(final String query, final Object... parameters) {
-            binds.clear();
-            executor.prepareStatement(query, parameters);
-            assertEquals(1, binds.size());
-            return binds.get(0);
-        }
-
-        @Override
-        public void close() {
-            executor.close();
+    @Test
+    public void oversizedBatchFailsBeforePreparingOrGeneratingAnyStatements() {
+        try (Fixture fixture = Fixture.of(ADDR)) {
+            // Deliberately invalid rows. Exceeding the protocol limit must fail before any statement is built.
+            final List<Object> rows = java.util.Collections.nCopies(65_536, new Object());
+            assertThrows(IllegalStateException.class, () -> fixture.executor.prepareBatchUpdateStatement(POSITIONAL, rows, null));
+            assertThrows(IllegalStateException.class, () -> fixture.executor.prepareBatchInsertStatement(rows, null));
+            org.mockito.Mockito.verify(fixture.executor.session(), org.mockito.Mockito.never()).prepare(anyString());
         }
     }
 
-    private static final String POSITIONAL = "UPDATE t SET c = ? WHERE id = ?";
-    private static final String NAMED = "UPDATE t SET c = :c WHERE id = :id";
-    private static final String SINGLE_POSITIONAL = "UPDATE t SET c = ? WHERE id = 1";
-    private static final String SINGLE_NAMED = "UPDATE t SET c = :c WHERE id = 1";
+    @Test
+    public void codecRejectsValueClassesWithBeanLikeAccessors() {
+        final var codec = CassandraExecutor.UDTCodec.create(ADDR, java.util.GregorianCalendar.class);
+        assertThrows(IllegalArgumentException.class,
+                () -> codec.encode(new java.util.GregorianCalendar(), com.datastax.oss.driver.api.core.ProtocolVersion.DEFAULT));
+    }
+
+    public record Amount(Number amount) {
+    }
+
+    public record FormattedAmount(@JsonXmlField(numberFormat = "#,##0.00") Number amount) {
+    }
+
+    public record JsonNumbers(List<Number> amounts, List<java.util.Optional<Number>> wrapped, Number[] array, Map<String, Number> byKey, Amount nested) {
+    }
+
+    public record JsonKeys(Map<Long, String> data) {
+    }
+
+    public record JsonBinary(Map<Number, ByteBuffer> data) {
+    }
+
+    public record Blob(ByteBuffer bytes) {
+    }
+
+    public record BinaryCollections(List<ByteBuffer> ordered, Set<ByteBuffer> unique, Set<Blob> nested) {
+    }
+
+    @Test
+    public void jsonCodecDoesNotSilentlyMergeDifferentWrittenBuffers() {
+        final var codec = new CassandraExecutor.StringCodec<>(BinaryCollections.class);
+        final var distinct = assertThrows(IllegalArgumentException.class, () -> codec.parse("'{\"unique\":[\"QQ==\",\"Qg==\"]}'"));
+        assertTrue(distinct.getMessage().contains("ByteBuffer"));
+        assertThrows(IllegalArgumentException.class, () -> codec.parse("'{\"nested\":[{\"bytes\":\"QQ==\"},{\"bytes\":\"Qg==\"}]}'"));
+
+        // The JSON codec leaves the position after the written bytes. Lists can hold two such
+        // buffers and an exact repeated set element is a legitimate duplicate.
+        final var decoded = codec.parse("'{\"ordered\":[\"QQ==\",\"Qg==\"],\"unique\":[\"QQ==\",\"QQ==\"]}'");
+        assertEquals(1, decoded.unique().size());
+        assertEquals(1, decoded.unique().iterator().next().position());
+        assertEquals(2, decoded.ordered().size());
+        final var roundTrip = codec.parse(codec.format(decoded));
+        assertEquals(ByteBuffer.wrap(new byte[] { 65 }), roundTrip.ordered().getFirst().duplicate().flip());
+        assertEquals(ByteBuffer.wrap(new byte[] { 66 }), roundTrip.ordered().getLast().duplicate().flip());
+    }
+
+    public record BinaryWrappers(List<Optional<ByteBuffer>> optional, List<Nullable<ByteBuffer>> nullable, List<Holder<ByteBuffer>> held) {
+    }
+
+    @Test
+    public void wrappedJsonBuffersRemainReadableInEntitiesAndDatasets() {
+        final ColumnDefinitions columns = definitions("optional", "nullable", "held");
+        final String array = "[\"AQI=\",\"AwQ=\"]";
+        final Row row = row(columns, array, array, array);
+        final BinaryWrappers entity = CassandraExecutor.toEntity(row, BinaryWrappers.class);
+        final ByteBuffer first = ByteBuffer.wrap(new byte[] { 1, 2 });
+        final ByteBuffer second = ByteBuffer.wrap(new byte[] { 3, 4 });
+        assertEquals(List.of(Optional.of(first), Optional.of(second)), entity.optional());
+        assertEquals(second, entity.nullable().getLast().orElseNull());
+        assertEquals(first, entity.held().getFirst().value());
+
+        final Dataset data = CassandraExecutor.extractData(resultSet(columns, row), BinaryWrappers.class);
+        assertEquals(entity.optional(), data.getColumn("optional").getFirst());
+        assertEquals(entity.nullable(), data.getColumn("nullable").getFirst());
+        assertEquals(entity.held(), data.getColumn("held").getFirst());
+    }
+
+    public record BinaryMaps(Map<Integer, String> labels, Map<Integer, ByteBuffer> binary, SequencedMap<Integer, ByteBuffer> ordered,
+            SequencedSet<ByteBuffer> distinct, ImmutableBiMap<Integer, ByteBuffer> inverse, SequencedCollection<ByteBuffer> sequence,
+            ImmutableCollection<ByteBuffer> immutable) {
+    }
+
+    @Test
+    public void differentKeysWithTheSameNumericValueCannotOverwriteOneAnother() {
+        for (final String name : List.of("labels", "binary", "ordered", "inverse")) {
+            final ColumnDefinitions columns = definitions(name);
+            for (final Object source : List.of("{\"01\":\"AQI=\",\"1\":\"AwQ=\"}", Map.of("01", "AQI=", "1", "AwQ="))) {
+                final Row row = row(columns, source);
+                assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.toEntity(row, BinaryMaps.class), name);
+                assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.extractData(resultSet(columns, row), BinaryMaps.class), name);
+            }
+        }
+    }
+
+    @Test
+    public void binaryMapTargetsPreserveEntryOrderAndReadableBytes() {
+        final ByteBuffer first = ByteBuffer.wrap(new byte[] { 1, 2 });
+        final ByteBuffer second = ByteBuffer.wrap(new byte[] { 3, 4 });
+        final Map<Integer, ByteBuffer> bytes = new LinkedHashMap<>();
+        bytes.put(8, first);
+        bytes.put(1, second);
+        final ColumnDefinitions columns = definitions("ordered", "inverse");
+        for (final Object source : List.of("{\"8\":\"AQI=\",\"1\":\"AwQ=\"}", java.util.Collections.unmodifiableMap(bytes))) {
+            final BinaryMaps result = CassandraExecutor.toEntity(row(columns, source, source), BinaryMaps.class);
+            assertEquals(List.of(8, 1), List.copyOf(result.ordered().keySet()));
+            assertEquals(List.of(first, second), List.copyOf(result.ordered().values()));
+            assertEquals(bytes, result.inverse());
+        }
+
+        // Noncanonical padding bits can give the same decoded byte for two distinct Base64 strings.
+        final ColumnDefinitions inverse = definitions("inverse");
+        for (final Object source : List.of("{\"8\":\"QQ==\",\"1\":\"QR==\"}", Map.of("8", "QQ==", "1", "QR=="))) {
+            assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.toEntity(row(inverse, source), BinaryMaps.class));
+        }
+    }
+
+    @Test
+    public void binaryCollectionTargetsPreserveElementOrderAndReadableBytes() {
+        final ByteBuffer first = ByteBuffer.wrap(new byte[] { 1, 2 });
+        final ByteBuffer second = ByteBuffer.wrap(new byte[] { 3, 4 });
+        final List<ByteBuffer> bytes = List.of(first, second, first);
+        final ColumnDefinitions columns = definitions("distinct", "sequence", "immutable");
+        for (final Object source : List.of("[\"AQI=\",\"AwQ=\",\"AQI=\"]", bytes)) {
+            final BinaryMaps result = CassandraExecutor.toEntity(row(columns, source, source, source), BinaryMaps.class);
+            assertEquals(List.of(first, second), List.copyOf(result.distinct()));
+            assertEquals(bytes, List.copyOf(result.sequence()));
+            assertEquals(bytes, List.copyOf(result.immutable()));
+        }
+    }
+
+    public record ImmutableBinary(ImmutableList<ByteBuffer> list, ImmutableSet<ByteBuffer> set, ImmutableMap<String, ByteBuffer> map) {
+    }
+
+    @Test
+    public void immutableJsonBuffersRetainAllValues() {
+        final ColumnDefinitions columns = definitions("list", "set", "map");
+        final String array = "[\"AQI=\",\"AwQ=\"]";
+        final Row row = row(columns, array, array, "{\"x\":\"AQI=\",\"y\":\"AwQ=\"}");
+        final ImmutableBinary entity = CassandraExecutor.toEntity(row, ImmutableBinary.class);
+        final ByteBuffer first = ByteBuffer.wrap(new byte[] { 1, 2 });
+        final ByteBuffer second = ByteBuffer.wrap(new byte[] { 3, 4 });
+        assertEquals(List.of(first, second), entity.list());
+        assertEquals(Set.of(first, second), entity.set());
+        assertEquals(Map.of("x", first, "y", second), entity.map());
+    }
+
+    @Test
+    public void jsonNumbersStayExactInColumnsDatasetsAndCodecs() {
+        final BigDecimal amount = new BigDecimal("9007199254740993.12345678901234567890");
+        final ColumnDefinitions columns = definitions("amounts", "wrapped", "array", "by_key", "nested");
+        final String array = "[" + amount + "]";
+        final String object = "{\"amount\":" + amount + "}";
+        final Row row = row(columns, "  " + array, "[\"" + amount + "\"]", array, object, object);
+        final JsonNumbers entity = CassandraExecutor.toEntity(row, JsonNumbers.class);
+        assertEquals(List.of(amount), entity.amounts());
+        assertEquals(List.of(java.util.Optional.of(amount)), entity.wrapped());
+        assertArrayEquals(new Number[] { amount }, entity.array());
+        assertEquals(Map.of("amount", amount), entity.byKey());
+        assertEquals(new Amount(amount), entity.nested());
+
+        final Dataset data = CassandraExecutor.extractData(resultSet(columns, row), JsonNumbers.class);
+        assertEquals(entity.amounts(), data.getColumn("amounts").getFirst());
+        assertEquals(entity.wrapped(), data.getColumn("wrapped").getFirst());
+        assertArrayEquals(entity.array(), (Number[]) data.getColumn("array").getFirst());
+        assertEquals(entity.byKey(), data.getColumn("by_key").getFirst());
+        assertEquals(entity.nested(), data.getColumn("nested").getFirst());
+
+        final CassandraExecutor.StringCodec<JsonNumbers> codec = new CassandraExecutor.StringCodec<>(JsonNumbers.class);
+        final JsonNumbers decoded = codec.parse(codec.format(entity));
+        assertEquals(entity.amounts(), decoded.amounts());
+        assertEquals(entity.wrapped(), decoded.wrapped());
+        assertArrayEquals(entity.array(), decoded.array());
+        assertEquals(entity.byKey(), decoded.byKey());
+        assertEquals(entity.nested(), decoded.nested());
+
+        final CassandraExecutor.StringCodec<FormattedAmount> formatted = new CassandraExecutor.StringCodec<>(FormattedAmount.class);
+        assertEquals(new FormattedAmount(new BigDecimal("9007199254740993.12")), formatted.deserialize("{\"amount\":\"9,007,199,254,740,993.12\"}"));
+    }
+
+    @Test
+    public void jsonKeyConversionRejectsCollisionsAndPreservesReadableBinaryValues() {
+        final ColumnDefinitions columns = definitions("data");
+        final String keys = "{\"1\":\"a\",\"01\":\"b\"}";
+        final Row duplicate = row(columns, keys);
+        assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.toEntity(duplicate, JsonKeys.class));
+        assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.extractData(resultSet(columns, duplicate), JsonKeys.class));
+        final CassandraExecutor.StringCodec<JsonKeys> codec = new CassandraExecutor.StringCodec<>(JsonKeys.class);
+        assertThrows(IllegalArgumentException.class, () -> codec.deserialize("{\"data\":" + keys + "}"));
+
+        final BigDecimal key = new BigDecimal("9007199254740993.12345678901234567890");
+        final Row binary = row(columns, "{\"" + key + "\":\"AQI=\"}");
+        final Map<Number, ByteBuffer> expected = Map.of(key, ByteBuffer.wrap(new byte[] { 1, 2 }));
+        assertEquals(expected, CassandraExecutor.toEntity(binary, JsonBinary.class).data());
+        assertEquals(expected, CassandraExecutor.extractData(resultSet(columns, binary), JsonBinary.class).getColumn("data").getFirst());
+    }
+
+    @Test
+    public void storedNumberSpellingsRoundTripThroughTextAndJson() {
+        final var scalar = new CassandraExecutor.StringCodec<>(Number.class);
+        final var bean = new CassandraExecutor.StringCodec<>(Amount.class);
+        final ColumnDefinitions columns = definitions("amount");
+        try (Fixture fixture = Fixture.single(DataTypes.TEXT)) {
+            for (final Number value : List.<Number> of(Fraction.of(2, 3), Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY)) {
+                final String text = (String) fixture.bind(SINGLE_POSITIONAL, value)[0];
+                assertEquals(value.toString(), text);
+                assertEquals(new Amount(value), CassandraExecutor.toEntity(row(columns, text), Amount.class));
+                assertEquals(value, scalar.parse(scalar.format(value)));
+                assertEquals(new Amount(value), bean.parse(bean.format(new Amount(value))));
+            }
+        }
+    }
+
+    @Test
+    public void numericMapKeysRetainDistinctStoredScalesAlongsideBuffers() {
+        final String text = "{\"1.00\":\"QQ==\",\"1.000\":\"Qg==\"}";
+        final ColumnDefinitions columns = definitions("data");
+        final var nativeMap = CassandraExecutor.toEntity(row(columns, text), JsonBinary.class).data();
+        final var json = new CassandraExecutor.StringCodec<>(JsonBinary.class);
+        final var writtenMap = json.deserialize("{\"data\":" + text + "}").data();
+        assertEquals(Map.of(new BigDecimal("1.00"), ByteBuffer.wrap(new byte[] { 65 }), new BigDecimal("1.000"), ByteBuffer.wrap(new byte[] { 66 })),
+                nativeMap);
+        assertEquals(nativeMap.keySet(), writtenMap.keySet());
+        writtenMap.forEach((key, buffer) -> assertEquals(nativeMap.get(key), buffer.duplicate().flip()));
+    }
+
+    @Test
+    public void scalarNumberCodecPreservesSignificantDigitsOnTheWireAndInLiterals() {
+        final BigDecimal amount = new BigDecimal("9007199254740993.12345678901234567890");
+        final CassandraExecutor.StringCodec<Number> codec = new CassandraExecutor.StringCodec<>(Number.class);
+        final var protocol = com.datastax.oss.driver.api.core.ProtocolVersion.DEFAULT;
+        assertEquals(amount, codec.decode(codec.encode(amount, protocol), protocol));
+        assertEquals(amount, codec.parse(codec.format(amount)));
+        assertEquals(42, codec.parse(codec.format(42)));
+        assertEquals(0.5d, codec.parse(codec.format(0.5d)));
+        assertNull(codec.parse("NULL"));
+    }
+
+    @Test
+    public void jsonCodecRoundTripsWrittenBufferBytesAndDecimalKeys() {
+        final BigDecimal key = new BigDecimal("9007199254740993.12345678901234567890");
+        final ByteBuffer written = ByteBuffer.allocate(8).put(new byte[] { 1, 2 });
+        final CassandraExecutor.StringCodec<JsonBinary> codec = new CassandraExecutor.StringCodec<>(JsonBinary.class);
+        final JsonBinary decoded = codec.parse(codec.format(new JsonBinary(Map.of(key, written))));
+        assertEquals(2, written.position());
+        final ByteBuffer buffer = decoded.data().get(key);
+        assertEquals(2, buffer.position());
+        assertEquals(ByteBuffer.wrap(new byte[] { 1, 2 }), buffer.flip());
+    }
+
+    @Test
+    public void aJsonArrayColumnInAnArrayRowContainsReadableBuffers() {
+        final ColumnDefinitions columns = definitions("blobs");
+        final Row row = row(columns, "[\"AQI=\",\"AwQ=\"]");
+        final ByteBuffer[][] decoded = CassandraExecutor.toList(resultSet(columns, row), ByteBuffer[][].class).getFirst();
+        assertArrayEquals(new ByteBuffer[] { ByteBuffer.wrap(new byte[] { 1, 2 }), ByteBuffer.wrap(new byte[] { 3, 4 }) }, decoded[0]);
+    }
+
+    public static class FixedNumbers extends ArrayList<Number> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public static class FixedLabels extends LinkedHashMap<Long, String> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public static class Flipped<V, K> extends LinkedHashMap<K, V> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public static class FixedBuffers extends ArrayList<ByteBuffer> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public static class FixedDoubles extends ArrayList<Double> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public static class RecursiveValues extends ArrayList<RecursiveValues> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public record InheritedTypes(FixedNumbers amounts, FixedLabels labels, Flipped<String, Long> flipped, FixedBuffers buffers, FixedDoubles vector) {
+    }
+
+    public record Tree(RecursiveValues children) {
+    }
+
+    @Test
+    public void inheritedTypesAreResolvedForJsonColumns() {
+        final BigDecimal number = new BigDecimal("9007199254740993.12345678901234567890");
+        final ColumnDefinitions columns = definitions("amounts", "labels", "flipped", "buffers");
+        final Row row = row(columns, "[" + number + "]", "{\"7\":\"seven\"}", "{\"8\":\"eight\"}", "[\"AQI=\",\"AwQ=\"]");
+        final InheritedTypes entity = CassandraExecutor.toEntity(row, InheritedTypes.class);
+        assertEquals(List.of(number), entity.amounts());
+        assertEquals(Map.of(7L, "seven"), entity.labels());
+        assertEquals(Map.of(8L, "eight"), entity.flipped());
+        assertEquals(List.of(ByteBuffer.wrap(new byte[] { 1, 2 }), ByteBuffer.wrap(new byte[] { 3, 4 })), entity.buffers());
+        final Dataset data = CassandraExecutor.extractData(resultSet(columns, row), InheritedTypes.class);
+        assertEquals(entity.amounts(), data.getColumn("amounts").getFirst());
+        assertEquals(entity.labels(), data.getColumn("labels").getFirst());
+        assertEquals(entity.flipped(), data.getColumn("flipped").getFirst());
+        assertEquals(entity.buffers(), data.getColumn("buffers").getFirst());
+    }
+
+    @Test
+    public void nativeMapsAndVectorsUseInheritedTypesWithoutMutatingTheDriverValues() {
+        final ColumnDefinitions columns = definitions("labels", "flipped", "vector");
+        final ByteBuffer bytes = ByteBuffer.wrap(new byte[] { 0, 1, 2 }).position(1).asReadOnlyBuffer();
+        final Map<String, ByteBuffer> source = Map.of("7", bytes);
+        final Row row = row(columns, source, source, CqlVector.newInstance(List.of(1.25f, 2.5f)));
+        final InheritedTypes entity = CassandraExecutor.toEntity(row, InheritedTypes.class);
+        assertEquals(Map.of(7L, "AQI="), entity.labels());
+        assertEquals(entity.labels(), entity.flipped());
+        assertEquals(List.of(1.25d, 2.5d), entity.vector());
+        final Dataset data = CassandraExecutor.extractData(resultSet(columns, row), InheritedTypes.class);
+        assertEquals(entity.labels(), data.getColumn("labels").getFirst());
+        assertEquals(entity.flipped(), data.getColumn("flipped").getFirst());
+        assertEquals(entity.vector(), data.getColumn("vector").getFirst());
+        assertEquals(1, bytes.position());
+
+        final Row alreadyTyped = row(definitions("flipped"), Map.of(1L, "one"));
+        assertEquals(Map.of(1L, "one"), CassandraExecutor.toEntity(alreadyTyped, InheritedTypes.class).flipped());
+    }
+
+    @Test
+    public void aSingleNativeColumnCanBeDecodedAsAConcreteContainer() {
+        final ColumnDefinitions columns = definitions("labels");
+        final Row row = row(columns, Map.of("7", ByteBuffer.wrap(new byte[] { 1, 2 })));
+        assertEquals(Map.of(7L, "AQI="), CassandraExecutor.toList(resultSet(columns, row), FixedLabels[].class).getFirst()[0]);
+    }
+
+    @Test
+    public void inheritedMapKeysRejectCollisionsForNativeAndJsonColumns() {
+        final ColumnDefinitions columns = definitions("labels");
+        for (final Object value : List.of(Map.of("1", "a", "01", "b"), "{\"1\":\"a\",\"01\":\"b\"}")) {
+            assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.toEntity(row(columns, value), InheritedTypes.class));
+        }
+    }
+
+    public record NestedBinary(Flipped<Flipped<ByteBuffer, Long>, Long> data) {
+    }
+
+    @Test
+    public void aRepeatedGenericMapClassCanContainNestedBinaryValues() {
+        final ColumnDefinitions columns = definitions("data");
+        final Row row = row(columns, "{\"7\":{\"8\":\"AQI=\"}}");
+        final NestedBinary result = CassandraExecutor.toEntity(row, NestedBinary.class);
+        assertEquals(Map.of(7L, Map.of(8L, ByteBuffer.wrap(new byte[] { 1, 2 }))), result.data());
+    }
+
+    @Test
+    public void recursiveCollectionsRequireAnActualNestedValue() {
+        final ColumnDefinitions columns = definitions("children");
+        for (final Object nested : List.of(List.of(List.of()), "[[]]")) {
+            final Tree tree = CassandraExecutor.toEntity(row(columns, nested), Tree.class);
+            assertInstanceOf(RecursiveValues.class, ((List<?>) tree.children()).getFirst());
+        }
+        assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.toEntity(row(columns, 7), Tree.class));
+    }
+
+    public record NumberProjection(Number amount, java.util.Optional<Number> maybe, Holder<Number> held, Optional<Number> optional) {
+    }
+
+    @Test
+    public void decimalTextRoundTripsThroughNumberAndWrappedNumber() {
+        final BigDecimal amount = new BigDecimal("12345678901234567890.12345678901234567890");
+        final String text;
+        try (Fixture fixture = Fixture.single(DataTypes.TEXT)) {
+            text = (String) fixture.bind(SINGLE_POSITIONAL, amount)[0];
+            assertEquals(amount.toString(), text);
+            assertEquals(text, fixture.bind(SINGLE_POSITIONAL, Holder.of(java.util.Optional.of(amount)))[0]);
+        }
+
+        final ColumnDefinitions single = definitions("amount");
+        final Row scalar = row(single, text);
+        assertEquals(amount, CassandraExecutor.toList(resultSet(single, scalar), Number.class).getFirst());
+
+        final ColumnDefinitions columns = definitions("amount", "maybe", "held", "optional");
+        final Row row = row(columns, text, text, text, text);
+        final NumberProjection entity = CassandraExecutor.toEntity(row, NumberProjection.class);
+        assertEquals(amount, entity.amount());
+        assertEquals(amount, entity.maybe().orElseThrow());
+        assertEquals(amount, entity.held().value());
+        assertEquals(amount, entity.optional().get());
+
+        final Dataset data = CassandraExecutor.extractData(resultSet(columns, row), NumberProjection.class);
+        assertEquals(entity.amount(), data.getColumn("amount").getFirst());
+        assertEquals(entity.maybe(), data.getColumn("maybe").getFirst());
+        assertEquals(entity.optional(), data.getColumn("optional").getFirst());
+    }
+
+    @Test
+    public void nestedWrappersUseTheInnerCodecForParametersAndUdtFields() {
+        final DefaultCodecRegistry registry = new DefaultCodecRegistry("nested-wrapper");
+        final List<String> encoded = new ArrayList<>();
+        registry.register(mappedCodec(TypeCodecs.TEXT, Holder.class, holder -> {
+            final String text = "custom:" + holder.value();
+            encoded.add(text);
+            return text;
+        }, Holder::of));
+        final Holder<String> inner = Holder.of("x");
+        final Object wrapped = java.util.Optional.of(inner);
+        final var point = mock(com.datastax.oss.driver.api.core.detach.AttachmentPoint.class);
+        when(point.getProtocolVersion()).thenReturn(com.datastax.oss.driver.api.core.ProtocolVersion.V4);
+        when(point.getCodecRegistry()).thenReturn(registry);
+        final UserDefinedType udt = new UserDefinedTypeBuilder(CqlIdentifier.fromInternal("ks"), CqlIdentifier.fromInternal("item"))
+                .withField(CqlIdentifier.fromInternal("label"), DataTypes.TEXT)
+                .withAttachmentPoint(point)
+                .build();
+
+        try (Fixture fixture = new Fixture(registry, true, new String[] { "c", "item" }, DataTypes.TEXT, udt)) {
+            final Object[] bound = fixture.bind("INSERT INTO t(c,item) VALUES (?,?)", wrapped, Map.of("label", wrapped));
+            assertSame(inner, bound[0]);
+            assertEquals("custom:x", ((UdtValue) bound[1]).getString(0));
+            assertEquals(List.of("custom:x", "custom:x"), encoded);
+        }
+    }
+
+    @Test
+    public void nativeInetAndDurationSurviveWrappedParameterBinding() {
+        final InetAddress host = InetAddress.getLoopbackAddress();
+        final var duration = com.datastax.oss.driver.api.core.data.CqlDuration.from("1h30m");
+        try (Fixture fixture = new Fixture(CodecRegistry.DEFAULT, true, new String[] { "host", "d" }, DataTypes.INET, DataTypes.DURATION)) {
+            final Object[] bound = fixture.bind("INSERT INTO t(host,d) VALUES (?,?)", Holder.of(host), java.util.Optional.of(duration));
+            assertSame(host, bound[0]);
+            assertSame(duration, bound[1]);
+        }
+    }
+
+    @Test
+    public void wrappedParametersRejectCyclesAndPreservePrimitiveOptionals() {
+        final Holder<Object> cycle = new Holder<>();
+        cycle.setValue(java.util.Optional.of(cycle));
+
+        try (Fixture fixture = Fixture.of(DataTypes.INT)) {
+            final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> fixture.bind(POSITIONAL, cycle, 1));
+            assertTrue(ex.getMessage().contains("Cyclic"));
+            assertTrue(fixture.binds.isEmpty());
+
+            assertEquals(7, fixture.bind(POSITIONAL, Holder.of(Optional.of(java.util.OptionalInt.of(7))), 1)[0]);
+            assertNull(fixture.bind(POSITIONAL, Holder.of(Optional.empty()), 1)[0]);
+        }
+    }
+
+    @Test
+    public void nestedUdtFieldsRejectCyclesAndAcceptWrappedValues() {
+        final Holder<Object> cycle = new Holder<>();
+        cycle.setValue(cycle);
+        try (Fixture fixture = Fixture.of(ADDR)) {
+            final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> fixture.bind(POSITIONAL, Map.of("zip", cycle), 1));
+            assertTrue(ex.getMessage().contains("Cyclic") && ex.getMessage().contains("zip"), ex.getMessage());
+
+            assertEquals(addr("Main", 9), fixture.bind(POSITIONAL, Map.of("street", "Main", "zip", Holder.of(Optional.of(9))), 1)[0]);
+        }
+    }
 
     public static class MapBean {
         private Map<String, Object> c;
@@ -621,13 +1269,6 @@ public class CassandraExecutorFix20261208Test {
         public void setId(final int id) {
             this.id = id;
         }
-    }
-
-    private static Map<String, Object> fieldMap(final String street, final Integer zip) {
-        final Map<String, Object> map = new LinkedHashMap<>();
-        map.put("street", street);
-        map.put("zip", zip);
-        return map;
     }
 
     /**
@@ -748,24 +1389,6 @@ public class CassandraExecutorFix20261208Test {
             // The single Map parameter that is not keyed by the marker's name is the column value.
             assertEquals(Map.of("k", addr("x", 5)), fixture.bind(SINGLE_POSITIONAL, Map.of("k", fieldMap("x", 5)))[0]);
             assertEquals(Map.of("k", addr("x", 5)), fixture.bind(SINGLE_NAMED, Map.of("k", fieldMap("x", 5)))[0]);
-        }
-    }
-
-    // A codec for a UDT (street text, zip int) <-> a Map; its use is visible in the street it writes ("codec:" + street).
-    @SuppressWarnings("rawtypes")
-    private static final class AddrMapCodec extends MappingCodec<UdtValue, Map> {
-        AddrMapCodec(final UserDefinedType udt) {
-            super(TypeCodecs.udtOf(udt), GenericType.of(Map.class));
-        }
-
-        @Override
-        protected Map innerToOuter(final UdtValue value) {
-            return value == null ? null : new LinkedHashMap<>(Map.of("street", value.getString(0)));
-        }
-
-        @Override
-        protected UdtValue outerToInner(final Map value) {
-            return value == null ? null : ((UserDefinedType) getCqlType()).newValue().setString(0, "codec:" + value.get("street"));
         }
     }
 
@@ -1066,6 +1689,8 @@ public class CassandraExecutorFix20261208Test {
 
             // The single parameter of a one-marker query: a mixed list is the column value.
             assertEquals(expected, fixture.bind(SINGLE_POSITIONAL, List.of(addr("x", 5), fieldMap("y", 6)))[0]);
+            // The same list inside a one-element positional parameter bundle must have all of its elements converted.
+            assertEquals(expected, fixture.bind(SINGLE_POSITIONAL, List.of(List.of(addr("x", 5), fieldMap("y", 6))))[0]);
         }
     }
 
@@ -1156,6 +1781,18 @@ public class CassandraExecutorFix20261208Test {
             assertEquals(List.of(ab, c, b, d), new ArrayList<>((Set<?>) read(fourTexts, "sbb").get("sbb")));
             assertEquals(firstKeys, new ArrayList<>(((Map<?, ?>) read(fourKeys, "mbb").get("mbb")).keySet()));
         }
+    }
+
+    @Test
+    public void mapKeysThatDecodeToTheSameBytesCannotSilentlyDiscardAnEntry() {
+        // The base64 encodings differ in unused padding bits and both yield the byte 65.
+        final Map<String, String> keys = Map.of("QQ==", "first", "QR==", "second");
+        final IllegalArgumentException fromMap = assertThrows(IllegalArgumentException.class, () -> read(keys, "mbb"));
+        final IllegalArgumentException fromText = assertThrows(IllegalArgumentException.class,
+                () -> read("{\"QQ==\": \"first\", \"QR==\": \"second\"}", "mbb"));
+        assertTrue(fromMap.getMessage().contains("distinct keys"));
+        assertTrue(fromText.getMessage().contains("distinct keys"));
+        assertEquals(2, keys.size());
     }
 
     /**

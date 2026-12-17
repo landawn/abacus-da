@@ -348,6 +348,12 @@ class CassandraExecutorLineCoverageTest extends MockitoTestBase {
 
         assertSame(userType, codec.getCqlType());
         assertEquals("'javaClazz' cannot be null", missingClass.getMessage());
+        assertTrue(assertThrows(java.util.NoSuchElementException.class, () -> CassandraExecutor.UDTCodec.create(cluster, "absent", "line_type", Map.class))
+                .getMessage()
+                .contains("absent"));
+        assertTrue(assertThrows(java.util.NoSuchElementException.class, () -> CassandraExecutor.UDTCodec.create(cluster, "line_ks", "missing", Map.class))
+                .getMessage()
+                .contains("line_ks.missing"));
     }
 
     static List<Throwable> cursorFailures() {

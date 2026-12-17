@@ -565,6 +565,8 @@ public class CassandraExecutorBaseFix20261208Test extends CassandraExecutorBaseT
             final Condition byEntity = CassandraExecutorBase.entityToCondition(entity);
             assertEquals(Filters.and(Filters.eq("userID", "u1"), Filters.eq("tenantId", "t1")), byEntity);
             assertEquals(byEntity, CassandraExecutorBase.idsToCondition(CompositeRow.class, "u1", "t1"));
+            assertEquals(byEntity, CassandraExecutorBase.idsToCondition(CompositeRow.class, Map.of("tenant_id", "t1", "userId", "u1")));
+            assertEquals(byEntity, CassandraExecutorBase.idsToCondition(CompositeRow.class, Map.of("tid", "t1", "uid", "u1")));
 
             for (final NamingPolicy namingPolicy : NAMING_POLICIES) {
                 final TestCassandraExecutor executor = new TestCassandraExecutor(namingPolicy);

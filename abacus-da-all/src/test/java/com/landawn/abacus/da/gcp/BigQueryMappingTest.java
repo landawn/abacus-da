@@ -1984,23 +1984,20 @@ public class BigQueryMappingTest extends BigQueryExecutorTestSupport {
                         BigQueryExecutor.toEntity(fields, row, R2SliceLMapEntity.class)));
     }
 
-    /**
-     * Pins the class Javadoc: the fields of a STRUCT read into a typed {@code Map}/{@code Collection} property are converted
-     * from their cell text, without the native TIMESTAMP/BYTES decoding, while the same STRUCT mapped to a bean is decoded.
-     */
     @Test
-    public void testStructFieldsOfTypedContainerPropertyAreConvertedFromText_r2sliceL() throws Exception {
+    public void testStructTimestampsDecodeTheSameForAMapAndABean_r2sliceL() {
         final FieldList sub = FieldList.of(Field.of("seenAt", StandardSQLTypeName.TIMESTAMP));
         final FieldList fields = FieldList.of(Field.of("times", StandardSQLTypeName.STRUCT, sub), Field.of("visit", StandardSQLTypeName.STRUCT, sub));
         final FieldValue cell = FieldValue.of(FieldValue.Attribute.RECORD, FieldValueList.of(Arrays.asList(verifyCell("1718900000.5")), sub));
+        final R2SliceLTimesHolder row = BigQueryExecutor.toEntity(fields, FieldValueList.of(Arrays.asList(cell, cell), fields), R2SliceLTimesHolder.class);
+        final java.time.Instant expected = java.time.Instant.ofEpochSecond(1_718_900_000L, 500_000_000L);
 
-        assertThrows(RuntimeException.class, () -> BigQueryExecutor.toEntity(FieldList.of(fields.get(0)),
-                FieldValueList.of(Arrays.asList(cell), FieldList.of(fields.get(0))), R2SliceLTimesHolder.class));
-        assertEquals(java.time.Instant.ofEpochSecond(1_718_900_000L, 500_000_000L),
-                BigQueryExecutor
-                        .toEntity(FieldList.of(fields.get(1)), FieldValueList.of(Arrays.asList(cell), FieldList.of(fields.get(1))), R2SliceLTimesHolder.class)
-                        .getVisit()
-                        .getSeenAt());
+        assertEquals(expected, row.getVisit().getSeenAt());
+        assertEquals(Map.of("seenAt", expected), row.getTimes());
+
+        final FieldValue invalid = fixBqRecord(verifyCell("bad-timestamp"));
+        assertThrows(NumberFormatException.class,
+                () -> BigQueryExecutor.toEntity(fields, FieldValueList.of(Arrays.asList(invalid, cell), fields), R2SliceLTimesHolder.class));
     }
 
     public static class R2SliceLObjectHolder {

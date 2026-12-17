@@ -25,6 +25,7 @@ import org.bson.Document;
 import org.bson.codecs.DecoderContext;
 import org.junit.jupiter.api.Test;
 
+import com.landawn.abacus.annotation.JsonXmlField;
 import com.mongodb.client.MongoIterable;
 
 /**
@@ -905,7 +906,7 @@ public class MongoDBBaseFix20261121R2Test {
      * enclosing type (Outer&lt;Long&gt;.Rows, whose Type keeps the class Outer.Rows alone: the declared reflection type is read),
      * hold the bound types (failed before this change: the decoded Integers): the property type itself, with a parameter of
      * the inner class, two enclosing levels, a map class, and as the type of an Optional, an array component, a List element
-     * (also a wildcard's bound) and a Map value.
+     * (also a wildcard's bound), a Map value and a generic bean's type argument.
      */
     @Test
     public void beanProperties_ofInnerClassesOfAParameterizedType_bindTheEnclosingTypeVariables() {
@@ -926,6 +927,7 @@ public class MongoDBBaseFix20261121R2Test {
         final AccessorBean accessor = MongoDBBase.toEntity(new Document("rows", int32Lists()), AccessorBean.class);
         final OwnerRecord record = MongoDBBase.toEntity(new Document("rows", int32Lists()).append("listed", List.of(int32Lists())), OwnerRecord.class);
         final BoxBean nestedBean = MongoDBBase.toEntity(new Document("child", new Document("direct", int32Lists())), BoxBean.class);
+        final BoxBean box = MongoDBBase.toEntity(new Document("box", new Document("value", int32Lists())), BoxBean.class);
 
         assertAll(() -> assertEquals(List.of(1L, 2L), bean.getLongRows().get(0)), () -> assertEquals(List.of(1L, 2L), bean.getMid().get(0)),
                 () -> assertEquals(List.of(1L, 2L), bean.getLongTable().get(0).get(0)), () -> assertInstanceOf(Outer.Rows.class, bean.getDirect()),
@@ -939,14 +941,13 @@ public class MongoDBBaseFix20261121R2Test {
                 () -> assertInstanceOf(Outer.Rows.class, int64.getDirect()), () -> assertEquals(List.of(1L), int64.getDirect().get(0)),
                 () -> assertEquals(List.of(1L, 2L), accessor.getRows().get(0)), () -> assertEquals(List.of(1L, 2L), record.rows().get(0)),
                 () -> assertEquals(List.of(1L, 2L), record.listed().get(0).get(0)),
-                () -> assertEquals(List.of(1L, 2L), nestedBean.getChild().getDirect().get(0)));
+                () -> assertEquals(List.of(1L, 2L), nestedBean.getChild().getDirect().get(0)),
+                () -> assertInstanceOf(Outer.Rows.class, box.getBox().getValue()), () -> assertEquals(List.of(1L, 2L), box.getBox().getValue().get(0)));
     }
 
     /**
-     * Nothing is bound, and the decoded values are kept without failing, as before this change: for an inner class requested
-     * by its class or declared with a raw enclosing type, for a superclass with a raw enclosing type, and for a type argument
-     * of a generic bean (a Type does not carry the enclosing type's arguments, and a generic bean's properties are resolved
-     * from Types). A static nested class takes nothing from the enclosing class and binds its own parameter as any class.
+     * An inner class with a raw enclosing type keeps its values as decoded, including when
+     * used as a superclass. A static nested class binds only its own parameters.
      */
     @Test
     public void innerClasses_withoutEnclosingTypeArguments_keepDecodedValues() {
@@ -955,12 +956,10 @@ public class MongoDBBaseFix20261121R2Test {
         final RawOwnerRows rawOwner = MongoDBBase.convertBsonValue(int32Lists(), RawOwnerRows.class);
         final LongStaticRows staticRows = MongoDBBase.convertBsonValue(int32Lists(), LongStaticRows.class);
         final OwnerBean bean = MongoDBBase.toEntity(new Document("rawOwner", int32Lists()).append("staticRows", int32Lists()), OwnerBean.class);
-        final BoxBean box = MongoDBBase.toEntity(new Document("box", new Document("value", int32Lists())), BoxBean.class);
 
         assertAll(() -> assertEquals(int32Lists(), rawClass), () -> assertEquals(List.of(List.of(1)), rawRow), () -> assertEquals(int32Lists(), rawOwner),
                 () -> assertEquals(List.of(1L, 2L), staticRows.get(0)), () -> assertInstanceOf(Outer.Rows.class, bean.getRawOwner()),
-                () -> assertEquals(int32Lists(), bean.getRawOwner()), () -> assertEquals(List.of(1L, 2L), bean.getStaticRows().get(0)),
-                () -> assertInstanceOf(Outer.Rows.class, box.getBox().getValue()), () -> assertEquals(int32Lists(), box.getBox().getValue()));
+                () -> assertEquals(int32Lists(), bean.getRawOwner()), () -> assertEquals(List.of(1L, 2L), bean.getStaticRows().get(0)));
     }
 
     // ---------------------------------------------------------------- the declared shape is enforced in every use
@@ -1474,6 +1473,14 @@ public class MongoDBBaseFix20261121R2Test {
         return com.landawn.abacus.util.Beans.getPropValue(MongoDBBase.toEntity(new Document(property, value), ChainBean.class), property);
     }
 
+    // Model a deeply parameterized field through the public bean reader, without depending on private conversion signatures.
+    private static final String TEN_LISTS = "List<List<List<List<List<List<List<List<List<List<";
+    private static final String SIXTY_LISTS = TEN_LISTS + TEN_LISTS + TEN_LISTS + TEN_LISTS + TEN_LISTS + TEN_LISTS + "Long"
+            + ">>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>";
+
+    public record NestedLists(@JsonXmlField(type = SIXTY_LISTS) List<?> values) {
+    }
+
     /**
      * A single value, or a list of one, stored for a long but finite chain of collection classes ending in Long (C06 ... C70:
      * 65 classes; C01 ... C70: 70) is wrapped through every level and converted to Long (failed before this change: a chain
@@ -1481,20 +1488,10 @@ public class MongoDBBaseFix20261121R2Test {
      * stored for a parameterized type nesting 60 levels (a Type nests 64 at most).
      */
     @Test
-    public void longFiniteChainOfCollectionTypes_wrapsASingleValueThroughEveryLevel() throws Exception {
-        final StringBuilder name = new StringBuilder("Long");
-
-        for (int i = 0; i < 60; i++) {
-            name.insert(0, "List<").append('>');
-        }
-
-        final java.lang.reflect.Method toDeclaredElement = MongoDBBase.class.getDeclaredMethod("toDeclaredElement", Object.class,
-                com.landawn.abacus.type.Type.class);
-        toDeclaredElement.setAccessible(true);
-        final com.landawn.abacus.type.Type<?> deep = com.landawn.abacus.util.N.typeOf(name.toString());
-
-        assertAll(() -> assertArrayEquals(new Object[] { 60, 1L }, unwrap(toDeclaredElement.invoke(null, 1, deep))),
-                () -> assertArrayEquals(new Object[] { 60, 1L }, unwrap(toDeclaredElement.invoke(null, List.of(List.of(1)), deep))));
+    public void longFiniteChainOfCollectionTypes_wrapsASingleValueThroughEveryLevel() {
+        assertAll(() -> assertArrayEquals(new Object[] { 60, 1L }, unwrap(MongoDBBase.toEntity(new Document("values", 1), NestedLists.class).values())),
+                () -> assertArrayEquals(new Object[] { 60, 1L },
+                        unwrap(MongoDBBase.toEntity(new Document("values", List.of(List.of(1))), NestedLists.class).values())));
 
         assertAll(() -> assertArrayEquals(new Object[] { 65, 1L }, unwrap(chain("chain65", 1))),
                 () -> assertArrayEquals(new Object[] { 65, 1L }, unwrap(chain("chain65", List.of(1)))),

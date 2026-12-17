@@ -39,30 +39,23 @@ import com.landawn.abacus.da.cs;
 import com.landawn.abacus.util.N;
 
 /**
- * A comprehensive wrapper around HBase's {@link Scan} class that provides simplified scanning
- * operations with automatic type conversion and a fluent API design.
- *
- * <p>This class extends {@code AnyQuery} and exposes the functionality of HBase's native
- * {@link Scan} class while reducing the complexity of working with byte arrays. Every mutator
- * returns {@code this}, enabling method chaining. The underlying {@link Scan} instance is
- * accessible through {@link #val()} for interoperation with native HBase APIs.</p>
- *
+ * Fluent wrapper around HBase's {@link Scan} with automatic conversion of row keys, families
+ * and qualifiers to byte arrays. {@link #val()} returns the backing scan by reference.
  * <h2>Scan range semantics</h2>
  * <ul>
  *   <li><b>Start row</b> is <i>inclusive</i> by default and can be flipped with
  *       {@link #withStartRow(Object, boolean)}; if it does not exist the scanner advances to the
- *       next lexicographically greater row.</li>
+ *       next row in the scan direction.</li>
  *   <li><b>Stop row</b> is <i>exclusive</i> by default and can be flipped with
  *       {@link #withStopRow(Object, boolean)}.</li>
  *   <li><b>Open bounds</b>: a {@code null} start or stop row, or one that converts to no bytes (an empty
  *       {@code Optional}/{@code Nullable}/{@code OptionalInt} and the like, a {@code Holder} of {@code null}), is
  *       stored as the empty row, which leaves that end of the range unbounded.</li>
- *   <li><b>Prefix scans</b> can be configured via {@link #setStartStopRowForPrefixScan(Object)}
- *       which translates the prefix into appropriate start/stop bounds without server-side filtering.
- *       The computed bounds are those of a forward scan; they are not swapped for a reversed scan.</li>
- *   <li><b>Reversed scans</b> ({@link #setReversed(boolean)}) swap the natural traversal order: the
- *       scanner starts at the start row (now treated as the upper bound) and moves backwards toward
- *       the stop row.</li>
+ *   <li>{@link #setStartStopRowForPrefixScan(Object)} sets both bounds for a prefix in either
+ *       direction without a server-side filter.</li>
+ *   <li>{@link #setReversed(boolean)} scans from the upper bound toward the lower bound.
+ *       This wrapper reorders its prefix bounds automatically. For explicit bounds, supply
+ *       the higher key as the start row and the lower key as the stop row.</li>
  * </ul>
  *
  * <h2>Throughput tuning</h2>
@@ -97,19 +90,15 @@ import com.landawn.abacus.util.N;
  *     .setCaching(10);
  * }</pre>
  *
- * <p>Key features:</p>
- * <ul>
- *   <li>Automatic conversion between Java values and byte arrays for row keys / families / qualifiers</li>
- *   <li>Fluent API for method chaining</li>
- *   <li>Support for HBase scan operations and filters</li>
- *   <li>Easy configuration of scan parameters like caching, batching, and limits</li>
- * </ul>
- *
  * @see <a href="https://hbase.apache.org/devapidocs/index.html">Apache HBase Java API Documentation</a>
  * @see org.apache.hadoop.hbase.client.Scan
  * @see AnyGet
  */
 public final class AnyScan extends AnyQuery<AnyScan> {
+
+    // Retain only the two array references already held by Scan, and only for a prefix set through this wrapper.
+    private byte[] prefixLower;
+    private byte[] prefixUpper;
 
     /**
      * Constructs a new AnyScan with default configuration.
@@ -269,16 +258,16 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      *                              .withStopRow("user_999")
      *                              .addFamily("data");
      *
-     * ResultScanner scanner = table.getScanner(initialScan.val());
      * Cursor progress = null;
-     * for (Result result : scanner) {
-     *     if (result.isCursor()) {
-     *         progress = result.getCursor();
-     *         break;
+     * try (ResultScanner scanner = table.getScanner(initialScan.val())) {
+     *     for (Result result : scanner) {
+     *         if (result.isCursor()) {
+     *             progress = result.getCursor();
+     *             break;
+     *         }
+     *         // Process a normal data result.
      *     }
-     *     // Process a normal data result.
      * }
-     *
      * if (progress != null) {
      *     AnyScan resumedScan = AnyScan.createScanFromCursor(progress)
      *                                    .withStopRow("user_999")
@@ -659,18 +648,14 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * int count = scan.numFamilies();                 // returns 2
      * }</pre>
      *
-     * @param family the column family name to retrieve; the value is converted to bytes and forwarded
-     *               to the underlying {@link Scan} (an empty or {@code null} family is accepted here, but
-     *               HBase cannot serialize a {@code null} family: executing the scan then fails with a
-     *               {@code NullPointerException} while the request is built)
+     * @param family the column family name, encoded as UTF-8
      * @return this AnyScan instance for method chaining
+     * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes
      * @see #addColumn(String, String)
      * @see #addFamily(byte[])
      */
-    public AnyScan addFamily(final String family) {
-        scan().addFamily(toFamilyQualifierBytes(family));
-
-        return this;
+    public AnyScan addFamily(final String family) throws IllegalArgumentException {
+        return addFamily(toFamilyQualifierBytes(family));
     }
 
     /**
@@ -689,15 +674,13 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * int count = scan.numFamilies();                           // returns 1
      * }</pre>
      *
-     * @param family the column family name as byte array; forwarded to the underlying {@link Scan}
-     *               (an empty or {@code null} array is accepted here, but HBase cannot serialize a
-     *               {@code null} family: executing the scan then fails with a {@code NullPointerException}
-     *               while the request is built)
+     * @param family the column family name in bytes
      * @return this AnyScan instance for method chaining
+     * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes
      * @see #addFamily(String)
      */
-    public AnyScan addFamily(final byte[] family) {
-        scan().addFamily(family);
+    public AnyScan addFamily(final byte[] family) throws IllegalArgumentException {
+        scan().addFamily(checkFamily(family));
 
         return this;
     }
@@ -762,8 +745,8 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * AnyScan.create().setFamilyMap((Map<byte[], NavigableSet<byte[]>>) null);   // throws IllegalArgumentException
      * }</pre>
      *
-     * <p>The supplied map is validated to be non-{@code null} before being passed to
-     * {@link Scan#setFamilyMap(Map)}, which simply stores the reference.</p>
+     * <p>The family keys are validated before the wrapped scan retains a reference to the map.
+     * Later modifications to this live map must also use valid family names.</p>
      *
      * @param familyMap the complete family-to-qualifiers mapping; must not be {@code null}. It is retained by
      *                  reference, so order it by {@code Bytes.BYTES_COMPARATOR}, as HBase's own family map is: with a
@@ -771,13 +754,11 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      *                  duplicate family entry, and with a naturally ordered map (a plain {@code new TreeMap<>()}) every
      *                  later {@code addFamily}/{@code addColumn} call throws {@link ClassCastException}
      * @return this {@link AnyScan} instance for method chaining
-     * @throws IllegalArgumentException if {@code familyMap} is {@code null}
+     * @throws IllegalArgumentException if {@code familyMap} is null or a family key is null, empty or longer than 127 bytes
      * @see #getFamilyMap()
      */
     public AnyScan setFamilyMap(final Map<byte[], NavigableSet<byte[]>> familyMap) throws IllegalArgumentException {
-        N.checkArgNotNull(familyMap, cs.familyMap);
-
-        scan().setFamilyMap(familyMap);
+        scan().setFamilyMap(checkFamilyMap(familyMap));
 
         return this;
     }
@@ -810,22 +791,17 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * AnyScan.create().setColumnFamilyTimeRange("cf", -1L, 100L);    // throws IllegalArgumentException
      * }</pre>
      *
-     * @param family the column family name; converted to bytes and forwarded to the underlying
-     *               {@link Scan} (a {@code null} family is accepted here, but HBase cannot serialize it:
-     *               executing the scan then fails with a {@code NullPointerException} while the request
-     *               is built)
+     * @param family the column family name, encoded as UTF-8
      * @param minTimestamp the minimum timestamp (inclusive)
      * @param maxTimestamp the maximum timestamp (exclusive)
      * @return this AnyScan instance for method chaining
-     * @throws IllegalArgumentException if {@code minTimestamp} or {@code maxTimestamp} is negative,
-     *         or if {@code maxTimestamp} is smaller than {@code minTimestamp}
+     * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes,
+     *         a timestamp is negative or the upper bound precedes the lower bound
      * @see #setTimeRange(long, long)
      */
     @Override
     public AnyScan setColumnFamilyTimeRange(final String family, final long minTimestamp, final long maxTimestamp) throws IllegalArgumentException {
-        scan().setColumnFamilyTimeRange(toFamilyQualifierBytes(family), minTimestamp, maxTimestamp);
-
-        return this;
+        return super.setColumnFamilyTimeRange(family, minTimestamp, maxTimestamp);
     }
 
     /**
@@ -847,21 +823,17 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * AnyScan.create().setColumnFamilyTimeRange(family, -1L, 100L);    // throws IllegalArgumentException
      * }</pre>
      *
-     * @param family the column family name as byte array; forwarded to the underlying {@link Scan}
-     *               (a {@code null} array is accepted here, but HBase cannot serialize it: executing the
-     *               scan then fails with a {@code NullPointerException} while the request is built)
+     * @param family the column family name in bytes
      * @param minTimestamp the minimum timestamp (inclusive)
      * @param maxTimestamp the maximum timestamp (exclusive)
      * @return this AnyScan instance for method chaining
-     * @throws IllegalArgumentException if {@code minTimestamp} or {@code maxTimestamp} is negative,
-     *         or if {@code maxTimestamp} is smaller than {@code minTimestamp}
+     * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes,
+     *         a timestamp is negative or the upper bound precedes the lower bound
      * @see #setColumnFamilyTimeRange(String, long, long)
      */
     @Override
     public AnyScan setColumnFamilyTimeRange(final byte[] family, final long minTimestamp, final long maxTimestamp) throws IllegalArgumentException {
-        scan().setColumnFamilyTimeRange(family, minTimestamp, maxTimestamp);
-
-        return this;
+        return super.setColumnFamilyTimeRange(family, minTimestamp, maxTimestamp);
     }
 
     /**
@@ -884,20 +856,16 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * int count = scan.numFamilies();                          // returns 2 ("userinfo" and "preferences")
      * }</pre>
      *
-     * @param family the column family name; converted to bytes and forwarded to the underlying
-     *               {@link Scan} (an empty or {@code null} family is accepted here, but HBase cannot
-     *               serialize a {@code null} family: executing the scan then fails with a
-     *               {@code NullPointerException} while the request is built)
+     * @param family the column family name, encoded as UTF-8
      * @param qualifier the column qualifier name; converted to bytes (an empty or {@code null}
      *               qualifier is tolerated)
      * @return this AnyScan instance for method chaining
+     * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes
      * @see #addFamily(String)
      * @see #addColumn(byte[], byte[])
      */
-    public AnyScan addColumn(final String family, final String qualifier) {
-        scan().addColumn(toFamilyQualifierBytes(family), toFamilyQualifierBytes(qualifier));
-
-        return this;
+    public AnyScan addColumn(final String family, final String qualifier) throws IllegalArgumentException {
+        return addColumn(toFamilyQualifierBytes(family), toFamilyQualifierBytes(qualifier));
     }
 
     /**
@@ -917,16 +885,14 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * int count = scan.numFamilies();                                 // returns 1
      * }</pre>
      *
-     * @param family the column family name as byte array; forwarded to the underlying {@link Scan}
-     *               (an empty or {@code null} array is accepted here, but HBase cannot serialize a
-     *               {@code null} family: executing the scan then fails with a {@code NullPointerException}
-     *               while the request is built)
+     * @param family the column family name in bytes
      * @param qualifier the column qualifier name as byte array (an empty or {@code null} array is tolerated)
      * @return this AnyScan instance for method chaining
+     * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes
      * @see #addColumn(String, String)
      */
-    public AnyScan addColumn(final byte[] family, final byte[] qualifier) {
-        scan().addColumn(family, qualifier);
+    public AnyScan addColumn(final byte[] family, final byte[] qualifier) throws IllegalArgumentException {
+        scan().addColumn(checkFamily(family), qualifier);
 
         return this;
     }
@@ -1057,9 +1023,8 @@ public final class AnyScan extends AnyQuery<AnyScan> {
     /**
      * Returns the start row key for this scan.
      * <p>
-     * The start row defines the beginning of the scan range. Rows that are
-     * lexicographically greater than or equal to (if inclusive) or greater than
-     * (if exclusive) this row key will be considered for scanning.
+     * The start row is the lower bound for a forward scan and the upper bound for a reversed
+     * scan. {@link #includeStartRow()} determines whether the key itself is eligible.
      * </p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -1083,9 +1048,8 @@ public final class AnyScan extends AnyQuery<AnyScan> {
     /**
      * Sets the start row for the scan; the start row itself is included in the scan (inclusive).
      * <p>
-     * The scan will start from this row key. If the exact row doesn't exist,
-     * the scan will start from the next closest row that is lexicographically
-     * greater than the specified start row.
+     * If the row is absent, scanning starts at the next greater key for a forward scan
+     * or the next smaller key for a reversed scan.
      * </p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -1100,7 +1064,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * }</pre>
      *
      * @param startRow the row key to start scanning from (inclusive); may be {@code null}, which is
-     *                 stored as the empty row and leaves the scan with an open lower bound
+     *                 stored as the empty row and leaves the start of the scan unbounded
      *                 ({@link #getStartRow()} then returns an empty array)
      * @return this AnyScan instance for method chaining
      * @throws IllegalArgumentException if {@code startRow} is an HBase operation or {@code Any*} wrapper, bare or held by a
@@ -1110,9 +1074,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #includeStartRow()
      */
     public AnyScan withStartRow(final Object startRow) throws IllegalArgumentException, RuntimeException {
-        scan().withStartRow(toRowBoundBytes(startRow, HConstants.EMPTY_START_ROW));
-
-        return this;
+        return withStartRow(startRow, true);
     }
 
     /**
@@ -1132,7 +1094,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * }</pre>
      *
      * @param startRow the row key to start scanning from; may be {@code null}, which is stored as the
-     *                 empty row and leaves the scan with an open lower bound
+     *                 empty row and leaves the start of the scan unbounded
      * @param inclusive {@code true} to include the start row, {@code false} to exclude it
      * @return this AnyScan instance for method chaining
      * @throws IllegalArgumentException if {@code startRow} is an HBase operation or {@code Any*} wrapper, bare or held by a
@@ -1143,6 +1105,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      */
     public AnyScan withStartRow(final Object startRow, final boolean inclusive) throws IllegalArgumentException, RuntimeException {
         scan().withStartRow(toRowBoundBytes(startRow, HConstants.EMPTY_START_ROW), inclusive);
+        clearPrefix();
 
         return this;
     }
@@ -1175,9 +1138,8 @@ public final class AnyScan extends AnyQuery<AnyScan> {
     /**
      * Returns the stop row key for this scan.
      * <p>
-     * The stop row defines the end of the scan range. Rows that are
-     * lexicographically less than (if exclusive) or less than or equal to
-     * (if inclusive) this row key will be considered for scanning.
+     * The stop row is the upper bound for a forward scan and the lower bound for a reversed
+     * scan. {@link #includeStopRow()} determines whether the key itself is eligible.
      * </p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -1201,8 +1163,8 @@ public final class AnyScan extends AnyQuery<AnyScan> {
     /**
      * Sets the stop row for the scan; the stop row itself is excluded from the scan (exclusive).
      * <p>
-     * The scan will stop before reaching this row key. Rows that are lexicographically
-     * less than the stop row will be included in the scan results.
+     * A forward scan visits only keys smaller than the stop row. A reversed scan visits only
+     * keys greater than the stop row. An empty stop row leaves this end of the scan unbounded.
      * </p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -1213,7 +1175,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * }</pre>
      *
      * @param stopRow the row key to stop scanning before (exclusive); may be {@code null}, which is
-     *                stored as the empty row and leaves the scan with an open upper bound
+     *                stored as the empty row and leaves the end of the scan unbounded
      *                ({@link #getStopRow()} then returns an empty array)
      * @return this AnyScan instance for method chaining
      * @throws IllegalArgumentException if {@code stopRow} is an HBase operation or {@code Any*} wrapper, bare or held by a
@@ -1223,9 +1185,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #includeStopRow()
      */
     public AnyScan withStopRow(final Object stopRow) throws IllegalArgumentException, RuntimeException {
-        scan().withStopRow(toRowBoundBytes(stopRow, HConstants.EMPTY_END_ROW));
-
-        return this;
+        return withStopRow(stopRow, false);
     }
 
     /**
@@ -1245,7 +1205,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * }</pre>
      *
      * @param stopRow the row key to stop scanning at; may be {@code null}, which is stored as the
-     *                empty row and leaves the scan with an open upper bound
+     *                empty row and leaves the end of the scan unbounded
      * @param inclusive {@code true} to include the stop row, {@code false} to exclude it
      * @return this AnyScan instance for method chaining
      * @throws IllegalArgumentException if {@code stopRow} is an HBase operation or {@code Any*} wrapper, bare or held by a
@@ -1256,28 +1216,13 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      */
     public AnyScan withStopRow(final Object stopRow, final boolean inclusive) throws IllegalArgumentException, RuntimeException {
         scan().withStopRow(toRowBoundBytes(stopRow, HConstants.EMPTY_END_ROW), inclusive);
+        clearPrefix();
 
         return this;
     }
 
     /**
-     * Sets the row prefix bounds via start/stop rows (the name is a misnomer &mdash; no
-     * {@link Filter} is installed).
-     *
-     * <p>Despite the name, no server-side {@link Filter} is registered: this method delegates to
-     * {@link Scan#setRowPrefixFilter(byte[])}, which configures startRow and stopRow to bracket
-     * all keys beginning with the given prefix. The same bound-replacement rules as
-     * {@link #setStartStopRowForPrefixScan(Object)} apply.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * AnyScan scan = AnyScan.create().setRowPrefixFilter("user_");   // returns this scan
-     * byte[] sr = scan.getStartRow();                                // returns the bytes of "user_"
-     *
-     * // A null prefix is tolerated and clears the range.
-     * AnyScan cleared = AnyScan.create().setRowPrefixFilter((Object) null);   // no exception
-     * int len = cleared.getStartRow().length;                                 // returns 0
-     * }</pre>
+     * Alias for {@link #setStartStopRowForPrefixScan(Object)}. No server-side filter is installed.
      *
      * @param rowPrefix the row prefix; converted to bytes via {@link HBaseExecutor#toRowKeyBytes(Object)}.
      *                  May be {@code null}, an empty value wrapper (such as {@code Optional.empty()},
@@ -1293,49 +1238,25 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      */
     @Deprecated
     public AnyScan setRowPrefixFilter(final Object rowPrefix) throws IllegalArgumentException, RuntimeException {
-        scan().setRowPrefixFilter(toRowKeyBytes(rowPrefix));
-
-        return this;
+        return setStartStopRowForPrefixScan(rowPrefix);
     }
 
     /**
      * Sets the start and stop rows to scan every row whose key begins with the given prefix.
      *
-     * <p>This is an optimized prefix scan that translates the supplied prefix into an
-     * inclusive start row and a lexicographically computed exclusive stop row, avoiding the
-     * cost of a server-side filter. Delegates to {@link Scan#setStartStopRowForPrefixScan(byte[])}.</p>
+     * <p>Replaces both bounds with the half-open range from the prefix (inclusive) to its
+     * lexicographic successor (exclusive). The upper end is unbounded when every prefix byte
+     * is {@code 0xFF}. No server-side filter is installed.</p>
      *
-     * <p>The computed bounds <i>replace</i> any start/stop rows set earlier, and the start row is
-     * reset to inclusive and the stop row to exclusive. Conversely, a later
-     * {@link #withStartRow(Object)} / {@link #withStopRow(Object)} call overwrites the computed bound.
-     * HBase documents that combining a prefix scan with explicit start/stop rows yields undefined
-     * results, so use one or the other.</p>
+     * <p>Calling {@link #setReversed(boolean)} before or after this method selects the same rows
+     * in the requested order. Setting either bound explicitly disables automatic reordering.
+     * A prefix set directly on the underlying {@link Scan} is treated as explicit bounds.</p>
      *
-     * <p>The computed bounds are those of a forward scan, and HBase does not swap them for a
-     * {@linkplain #setReversed(boolean) reversed} scan (before or after this call). A reversed scan
-     * treats the start row (here the prefix itself) as its upper bound and the stop row as its lower
-     * bound. For a non-empty prefix, the rows that extend it sort above that start row and are never
-     * returned, and unless the prefix consists only of {@code 0xFF} bytes the computed stop row sorts
-     * above the start row as well, so the scan returns no rows at all. For a reversed scan over a
-     * prefix, set the start and stop rows explicitly.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // The prefix value is converted to row-key bytes (as by HBaseExecutor.toRowKeyBytes), so a String prefix works directly.
-     * AnyScan scan = AnyScan.create().setStartStopRowForPrefixScan("user_");   // returns this scan
-     * byte[] sr = scan.getStartRow();                                          // returns the bytes of "user_" (inclusive lower bound)
-     * byte[] st = scan.getStopRow();                                           // returns the bytes of "user`" (exclusive upper bound)
-     *
-     * // A pre-converted byte[] prefix is passed through unchanged.
-     * AnyScan scan2 = AnyScan.create().setStartStopRowForPrefixScan(Bytes.toBytes("user_"));
-     *
-     * // A null prefix is tolerated and resets the scan to the full row range.
-     * AnyScan cleared = AnyScan.create().setStartStopRowForPrefixScan((Object) null);   // no exception
-     * int len = cleared.getStartRow().length;                                           // returns 0
-     *
-     * // Edge: the bounds are not swapped for a reversed scan, so this reversed scan returns no rows.
-     * AnyScan reversed = AnyScan.create().setStartStopRowForPrefixScan("user_").setReversed(true);
-     * byte[] upper = reversed.getStartRow();   // still returns the bytes of "user_"
+     * AnyScan scan = AnyScan.create().setStartStopRowForPrefixScan("user_");
+     * // Forward from "user_" inclusive to "user`" exclusive.
+     * scan.setReversed(true);
+     * // Backward from "user`" exclusive to "user_" inclusive.
      * }</pre>
      *
      * @param rowPrefix the row key prefix; passed through {@link HBaseExecutor#toRowKeyBytes(Object)} (a {@code byte[]} input is returned as-is).
@@ -1350,9 +1271,36 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see Scan#setStartStopRowForPrefixScan(byte[])
      */
     public AnyScan setStartStopRowForPrefixScan(final Object rowPrefix) throws IllegalArgumentException, RuntimeException {
-        scan().setStartStopRowForPrefixScan(toRowKeyBytes(rowPrefix));
+        final Scan scan = scan();
+        scan.setStartStopRowForPrefixScan(toRowKeyBytes(rowPrefix));
+
+        if (scan.getStartRow().length == 0) {
+            clearPrefix();
+        } else {
+            prefixLower = scan.getStartRow();
+            prefixUpper = scan.getStopRow();
+
+            if (scan.isReversed()) {
+                applyPrefixBounds(scan, true);
+            }
+        }
 
         return this;
+    }
+
+    private void clearPrefix() {
+        prefixLower = null;
+        prefixUpper = null;
+    }
+
+    private void applyPrefixBounds(final Scan scan, final boolean reversed) {
+        // HBase always computes a forward range. Move inclusivity with each key, except that an
+        // empty upper bound denotes the end of the table and uses the default open start row.
+        if (reversed) {
+            scan.withStartRow(prefixUpper, prefixUpper.length == 0).withStopRow(prefixLower, true);
+        } else {
+            scan.withStartRow(prefixLower, true).withStopRow(prefixUpper, false);
+        }
     }
 
     /**
@@ -1535,7 +1483,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      *                      .readVersions(1);
      * int limit = scan.getMaxResultsPerColumnFamily();   // returns 10
      *
-     * // Pagination: Get columns 10-20 from each family
+     * // Skip the first 10 cells and return cells 11 through 20 in each family.
      * AnyScan paginatedScan = AnyScan.create()
      *                                .setRowOffsetPerColumnFamily(10)
      *                                .setMaxResultsPerColumnFamily(10);
@@ -1900,12 +1848,9 @@ public final class AnyScan extends AnyQuery<AnyScan> {
     /**
      * Sets whether this scan should proceed in reverse (descending) row-key order.
      *
-     * <p>When set to {@code true}, the start row becomes the upper bound and the stop row becomes
-     * the lower bound, and rows are visited in descending lexicographic order. This is useful for
-     * time-series data where the most recent entries are wanted first. Reversed scans typically
-     * have slightly lower performance than forward scans because HBase storage is optimized for
-     * ascending iteration.</p>
-     *
+     * <p>For explicit bounds, supply the upper key as the start and the lower key as the stop.
+     * For a range set through {@link #setStartStopRowForPrefixScan(Object)}, this method
+     * reorders the generated bounds while preserving the set of matching keys.</p>
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Reversed: start at the high key (Dec 31), stop before the low key (Jan 01).
@@ -1921,7 +1866,23 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @see #isReversed()
      */
     public AnyScan setReversed(final boolean reversed) {
-        scan().setReversed(reversed);
+        final Scan scan = scan();
+
+        if (prefixLower != null) {
+            // val() exposes a mutable Scan. Only reorder the exact bounds and flags we generated.
+            final boolean forwardRange = scan.getStartRow() == prefixLower && scan.getStopRow() == prefixUpper && scan.includeStartRow()
+                    && !scan.includeStopRow();
+            final boolean reverseRange = scan.getStartRow() == prefixUpper && scan.getStopRow() == prefixLower
+                    && scan.includeStartRow() == (prefixUpper.length == 0) && scan.includeStopRow();
+
+            if (!forwardRange && !reverseRange) {
+                clearPrefix();
+            } else if (reversed != reverseRange) {
+                applyPrefixBounds(scan, reversed);
+            }
+        }
+
+        scan.setReversed(reversed);
 
         return this;
     }
@@ -1967,10 +1928,10 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * boolean allowed = scan.getAllowPartialResults();      // returns true
      *
      * // Process partial results
-     * ResultScanner scanner = table.getScanner(scan.val());
-     * for (Result result : scanner) {
-     *     // Handle potentially partial result
-     *     // Check result.mayHaveMoreCellsInRow() to detect partials
+     * try (ResultScanner scanner = table.getScanner(scan.val())) {
+     *     for (Result result : scanner) {
+     *         // Check result.mayHaveMoreCellsInRow() before treating the row as complete.
+     *     }
      * }
      * }</pre>
      *
@@ -2011,9 +1972,8 @@ public final class AnyScan extends AnyQuery<AnyScan> {
     /**
      * Sets whether this should be a raw scan that includes delete markers.
      * <p>
-     * Raw scans include cells that have been marked for deletion but not yet compacted.
-     * This is primarily useful for debugging, system administration, or implementing
-     * custom compaction strategies. Normal applications should not need raw scans.
+     * Raw scans expose delete markers and deleted cells that HBase has retained. Request entire
+     * families, as HBase rejects a raw scan that specifies individual qualifiers.
      * </p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -2025,11 +1985,11 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      *                          .readAllVersions();
      * boolean raw = rawScan.isRaw();   // returns true
      *
-     * ResultScanner scanner = table.getScanner(rawScan.val());
-     * for (Result result : scanner) {
-     *     // Will include cells marked with DELETE markers
-     *     for (Cell cell : result.rawCells()) {
-     *         // Process cells including tombstones
+     * try (ResultScanner scanner = table.getScanner(rawScan.val())) {
+     *     for (Result result : scanner) {
+     *         for (Cell cell : result.rawCells()) {
+     *             // Inspect cells including tombstones that have not been garbage-collected.
+     *         }
      *     }
      * }
      * }</pre>

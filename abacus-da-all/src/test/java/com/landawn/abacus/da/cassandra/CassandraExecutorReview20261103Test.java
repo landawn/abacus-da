@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.TreeSet;
 import java.util.concurrent.ArrayBlockingQueue;
 
@@ -323,7 +324,7 @@ class CassandraExecutorReview20261103Test {
         private String name;
 
         public String getName() {
-            return name == null ? null : name.toUpperCase();
+            return name == null ? null : name.toUpperCase(Locale.ROOT);
         }
 
         public void setName(final String name) {
@@ -419,7 +420,7 @@ class CassandraExecutorReview20261103Test {
         private String URL;
 
         public String getID() {
-            return ID == null ? null : ID.toUpperCase();
+            return ID == null ? null : ID.toUpperCase(Locale.ROOT);
         }
 
         public void setID(final String id) {
@@ -427,7 +428,7 @@ class CassandraExecutorReview20261103Test {
         }
 
         public String getURL() {
-            return URL == null ? null : URL.toUpperCase();
+            return URL == null ? null : URL.toUpperCase(Locale.ROOT);
         }
 
         public void setURL(final String url) {
@@ -734,8 +735,64 @@ class CassandraExecutorReview20261103Test {
                 () -> assertEquals(6, siblings.<Object> get("id")), () -> assertEquals(entity.getId(), siblings.get("id")));
     }
 
+    @Test
+    void primitiveRowsUseBoxedValuesAndNullDefaultsAcrossMetadataChanges() {
+        final Row first = row(new String[] { "count" }, 7);
+        final Row otherPage = row(new String[] { "renamed" }, 9);
+        final Row missing = row(new String[] { "renamed" }, (Object) null);
+
+        assertEquals(List.of(7, 9, 0), CassandraExecutor.toList(result(first, otherPage, missing), int.class));
+        assertEquals(Arrays.asList(7, 9, null), CassandraExecutor.toList(result(first, otherPage, missing), Integer.class));
+    }
+
+    @Test
+    void untypedNestedRowsKeepTheirArrayShapeAndNullColumns() {
+        final Row child = row(new String[] { "id", "name" }, 11L, null);
+        final Row outer = row(new String[] { "child" }, child);
+
+        final Object value = CassandraExecutor.extractData(result(outer), null).getColumn("child").getFirst();
+        assertArrayEquals(new Object[] { 11L, null }, assertInstanceOf(Object[].class, value));
+    }
+
+    @Test
+    void defaultMapQueriesKeepProjectionOrderAndNulls() {
+        try (Fixture fixture = new Fixture(new String[0])) {
+            final Row source = row(new String[] { "z", "a" }, 3, null);
+            when(fixture.session.execute(any(Statement.class))).thenAnswer(invocation -> {
+                final ResultSet rs = result(source);
+                when(rs.one()).thenReturn(source);
+                return rs;
+            });
+
+            final String query = "SELECT z, a FROM t";
+            final var first = fixture.executor.findFirst(query).orElseThrow();
+            final var listed = fixture.executor.list(query).getFirst();
+            for (final var properties : List.of(first, listed)) {
+                assertEquals(List.of("z", "a"), List.copyOf(properties.keySet()));
+                assertEquals(3, properties.get("z"));
+                assertNull(properties.get("a"));
+            }
+        }
+    }
+
+    @Test
+    void widerRowTargetKeepsTheRowsWithoutExposingTheDriversTypedList() {
+        final ResultSet rs = mock(ResultSet.class);
+        final Row row = mock(Row.class);
+        final List<Row> rows = new ArrayList<>(List.of(row));
+        when(rs.all()).thenReturn(rows);
+        when(rs.iterator()).thenAnswer(invocation -> rows.iterator());
+
+        final List<Object> result = CassandraExecutor.toList(rs, Object.class);
+        assertSame(row, result.getFirst());
+        result.set(0, "a caller may write any object");
+        assertEquals(List.of(row), rows);
+        verify(rs, never()).all();
+        verify(rs, never()).getColumnDefinitions();
+    }
+
     /**
-     * Pins the toList contract for a raw-row target: the list {@code ResultSet.all()} returns is handed back as is, the driver's
+     * Pins the toList contract for Row.class: the list {@code ResultSet.all()} returns is handed back as is, the driver's
      * immutable {@code Collections.emptyList()} for an exhausted result set included, while any other target gets a new mutable list.
      */
     @Test
@@ -761,6 +818,15 @@ class CassandraExecutorReview20261103Test {
 
     public static class Town {
         private String city;
+        private String country;
+
+        public String getCountry() {
+            return country;
+        }
+
+        public void setCountry(final String country) {
+            this.country = country;
+        }
 
         public String getCity() {
             return city;
@@ -803,7 +869,7 @@ class CassandraExecutorReview20261103Test {
             private List<Town> towns;
 
             public Builder towns(final List<Town> towns) {
-                this.towns = towns;
+                this.towns = List.copyOf(towns);
                 return this;
             }
 
@@ -813,14 +879,9 @@ class CassandraExecutorReview20261103Test {
         }
     }
 
-    /**
-     * Pins the toEntity Javadoc sentence on a dotted column through a collection property (the same as the DynamoDB executors'):
-     * it is left to the dependency's path setter, which writes into the first element of the collection, or into a new bean it
-     * adds when the collection is missing or empty, and which fails a builder-based target with ClassCastException.
-     */
     @Test
-    void dottedColumnThroughCollection_writesTheFirstElement_builderTargetFails() {
-        final Row row = row(new String[] { "towns.city" }, "Paris");
+    void dottedColumnsThroughCollectionPopulateOneElementIncludingBuilders() {
+        final Row row = row(new String[] { "towns.city", "towns.country" }, "Paris", "France");
 
         assertAll(() -> {
             final List<Town> towns = CassandraExecutor.toEntity(row, TownBook.class).getTowns();
@@ -835,7 +896,16 @@ class CassandraExecutorReview20261103Test {
             final List<Town> towns = CassandraExecutor.toEntity(row, EmptyTownBook.class).getTowns();
             assertEquals(1, towns.size());
             assertEquals("Paris", towns.get(0).getCity());
-        }, () -> assertThrows(ClassCastException.class, () -> CassandraExecutor.toEntity(row, BuiltTownBook.class)));
+        }, () -> {
+            final List<Town> towns = CassandraExecutor.toEntity(row, BuiltTownBook.class).getTowns();
+            assertEquals(1, towns.size());
+            assertEquals("Paris", towns.getFirst().getCity());
+            assertEquals("France", towns.getFirst().getCountry());
+
+            final BuiltTownBook repeated = CassandraExecutor.toList(result(row), BuiltTownBook.class).getFirst();
+            assertEquals("Paris", repeated.getTowns().getFirst().getCity());
+            assertEquals("France", repeated.getTowns().getFirst().getCountry());
+        });
     }
 
     /** A TownBook whose constructor fills the collection with two towns. */

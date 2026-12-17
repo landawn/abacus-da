@@ -1,0 +1,1255 @@
+package com.landawn.abacus.da;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
+
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.ConcurrentModificationException;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.PriorityQueue;
+import java.util.Queue;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.DelayQueue;
+import java.util.concurrent.Delayed;
+import java.util.concurrent.PriorityBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import org.junit.jupiter.api.Test;
+
+import com.google.common.collect.ImmutableList;
+import com.landawn.abacus.annotation.AccessFieldByMethod;
+import com.landawn.abacus.annotation.Column;
+import com.landawn.abacus.parser.ParserUtil;
+import com.landawn.abacus.parser.ParserUtil.PropInfo;
+import com.landawn.abacus.util.ImmutableSet;
+
+class DottedPathsTest {
+    public record View(Node writable) {
+        public Node getComputed() {
+            return new Node();
+        }
+    }
+
+    @Test
+    void immutableRootRequiresAConstructorSlotForAnIntermediate() {
+        final var info = ParserUtil.getBeanInfo(View.class);
+        assertFalse(DottedPaths.isWritable(info, List.of()));
+        assertFalse(DottedPaths.isWritable(info, info.getPropInfoChain("computed.text")));
+        assertTrue(DottedPaths.isWritable(info, info.getPropInfoChain("writable.text")));
+    }
+
+    @Test
+    void exactColumnsSurviveCaseFoldingInBeanAndSetPaths() {
+        final var info = ParserUtil.getBeanInfo(CaseColumns.class);
+        assertTrue(DottedPaths.hasColumnOverrides(CaseColumns.class));
+        assertEquals("upper", DottedPaths.property(info, "UPC").name);
+        assertEquals("lower", DottedPaths.property(info, "upc").name);
+        assertSame(info.getPropInfo("Upc"), DottedPaths.property(info, "Upc"));
+        assertNull(DottedPaths.property(info, "other"));
+        assertFalse(DottedPaths.hasColumnOverrides(Swapped.class));
+        assertEquals("left", DottedPaths.property(ParserUtil.getBeanInfo(Swapped.class), "left").name);
+
+        final var root = new AliasedPaths();
+        final var paths = ParserUtil.getBeanInfo(AliasedPaths.class);
+        assertTrue(DottedPaths.set(root, DottedPaths.resolve(paths, "ROWS.UPC"), "a", null));
+        assertTrue(DottedPaths.set(root, DottedPaths.resolve(paths, "rows.upc"), 7L, null));
+        assertEquals("a", root.primary.getFirst().upper);
+        assertNull(root.primary.getFirst().lower);
+        assertNull(root.secondary.getFirst().upper);
+        assertEquals(7L, root.secondary.getFirst().lower);
+    }
+
+    public static class CaseColumns {
+        @Column(name = "UPC")
+        public String upper;
+        @Column(name = "upc")
+        public Long lower;
+    }
+
+    public static class AliasedPaths {
+        @Column(name = "ROWS")
+        public LinkedHashSet<CaseColumns> primary = new LinkedHashSet<>(List.of(new CaseColumns()));
+        @Column(name = "rows")
+        public LinkedHashSet<CaseColumns> secondary = new LinkedHashSet<>(List.of(new CaseColumns()));
+    }
+
+    public record Swapped(@Column(name = "right") String left, @Column(name = "left") String right) {
+    }
+
+    @Test
+    void directAssignmentsOnlyNeedStorageForPotentialBuilderIntermediates() {
+        final var mutable = ParserUtil.getBeanInfo(Node.class);
+        final Node parent = new Node();
+        final Node child = new Node();
+        assertNull(DottedPaths.setDirect(mutable, parent, mutable.getPropInfo("child"), child, null));
+        assertSame(child, parent.getChild());
+
+        final var record = ParserUtil.getBeanInfo(View.class);
+        final Object arguments = record.createBeanResult();
+        assertNull(DottedPaths.setDirect(record, arguments, record.getPropInfo("writable"), child, null));
+        assertSame(child, ((View) record.finishBeanResult(arguments)).writable());
+
+        final var built = ParserUtil.getBeanInfo(BuiltNodes.class);
+        final Object builder = built.createBeanResult();
+        assertNull(DottedPaths.setDirect(built, builder, built.getPropInfo("name"), "flat", null));
+        assertEquals("flat", ((BuiltNodes) built.finishBeanResult(builder)).getName());
+    }
+
+    @Test
+    void builderCachesTheActualReplacementOfAnUnmodifiableLeadingNull() {
+        final var info = ParserUtil.getBeanInfo(BuiltNodes.class);
+        final Object builder = info.createBeanResult();
+        final Node other = new Node();
+        final List<Node> original = Collections.unmodifiableList(java.util.Arrays.asList(null, other));
+        final var rows = info.getPropInfo("rows");
+        final Map<PropInfo, Object> state = DottedPaths.setDirect(info, builder, rows, original, null);
+        final var first = DottedPaths.resolve(info, "rows.text");
+        assertThrows(IllegalStateException.class, () -> DottedPaths.setLazy(builder, first, () -> {
+            throw new IllegalStateException("conversion");
+        }, state));
+        assertSame(original, state.get(rows));
+        assertTrue(DottedPaths.set(builder, first, "parent", state));
+        assertTrue(DottedPaths.set(builder, DottedPaths.resolve(info, "rows.child.text"), "leaf", state));
+
+        final var result = (BuiltNodes) info.finishBeanResult(builder);
+        assertNull(original.getFirst());
+        assertEquals("parent", result.getRows().getFirst().getText());
+        assertEquals("leaf", result.getRows().getFirst().getChild().getText());
+        assertSame(other, result.getRows().getLast());
+    }
+
+    @Test
+    void builderReindexesAnImmutableSetAndRetainsEveryMemberAcrossDottedWrites() {
+        final var info = ParserUtil.getBeanInfo(BuiltNodes.class);
+        final Object builder = info.createBeanResult();
+        final var first = new CheckedNode();
+        final var second = new CheckedNode();
+        final var nodes = ImmutableSet.wrap(new LinkedHashSet<>(List.of(first, second)));
+        final var state = DottedPaths.setDirect(info, builder, info.getPropInfo("frozen"), nodes, null);
+        final var path = DottedPaths.resolve(info, "frozen.text");
+        assertTrue(DottedPaths.set(builder, path, "initial", state));
+        assertTrue(DottedPaths.set(builder, path, "updated", state));
+
+        final var result = (BuiltNodes) info.finishBeanResult(builder);
+        assertEquals("updated", first.getText());
+        assertNull(second.getText());
+        assertEquals(List.of(first, second), List.copyOf(result.getFrozen()));
+        assertTrue(result.getFrozen().contains(first));
+        assertThrows(UnsupportedOperationException.class, result.getFrozen()::clear);
+    }
+
+    public static final class BuiltNodes {
+        private final String name;
+        private final List<Node> rows;
+        private final ImmutableSet<CheckedNode> frozen;
+
+        private BuiltNodes(final Builder builder) {
+            name = builder.name;
+            rows = builder.rows;
+            frozen = builder.frozen;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public List<Node> getRows() {
+            return rows;
+        }
+
+        public ImmutableSet<CheckedNode> getFrozen() {
+            return frozen;
+        }
+
+        public static Builder builder() {
+            return new Builder();
+        }
+
+        public static final class Builder {
+            private String name;
+            private List<Node> rows;
+            private ImmutableSet<CheckedNode> frozen;
+
+            public Builder name(final String value) {
+                name = value;
+                return this;
+            }
+
+            public Builder rows(final List<Node> value) {
+                rows = value;
+                return this;
+            }
+
+            public Builder frozen(final ImmutableSet<CheckedNode> value) {
+                frozen = value;
+                return this;
+            }
+
+            public BuiltNodes build() {
+                return new BuiltNodes(this);
+            }
+        }
+    }
+
+    @Test
+    void deepPathsOnlyWriteBackDetachedChildren() {
+        final var info = ParserUtil.getBeanInfo(Node.class);
+        final List<PropInfo> chain = new ArrayList<>();
+        final Node root = new Node();
+        Node parent = root;
+
+        for (int depth = 0; depth < 66; depth++) {
+            parent.child = new Node();
+            parent.copyOnRead = depth >= 64;
+            parent = parent.child;
+            chain.add(info.getPropInfo("child"));
+        }
+
+        chain.add(info.getPropInfo("text"));
+        assertTrue(DottedPaths.set(root, chain, "value", null));
+
+        parent = root;
+        for (int depth = 0; depth < 66; depth++) {
+            // A long bit mask aliases 64 and 65 to 0 and 1, triggering two unrelated setters.
+            assertEquals(depth >= 64 ? 1 : 0, parent.writes, "depth " + depth);
+            parent = parent.child;
+        }
+
+        assertEquals("value", parent.text);
+    }
+
+    @Test
+    void missingListsAndNullFirstElementsReceiveThePopulatedChild() {
+        final var info = ParserUtil.getBeanInfo(Node.class);
+        final Node root = new Node();
+        final var chain = info.getPropInfoChain("children.text");
+
+        assertTrue(DottedPaths.set(root, chain, "value", null));
+        assertEquals("value", root.children.getFirst().text);
+        final Node second = new Node();
+        root.children.set(0, null);
+        root.children.add(second);
+        assertTrue(DottedPaths.set(root, chain, "first", null));
+        assertEquals("first", root.children.getFirst().text);
+        assertSame(second, root.children.get(1));
+    }
+
+    @Test
+    void validatingListSettersSeeTheFinalElementAndCopiesPreserveSiblings() {
+        final var info = ParserUtil.getBeanInfo(CopyingList.class);
+        final var root = new CopyingList();
+        assertTrue(DottedPaths.set(root, info.getPropInfoChain("nodes.text"), "root", null));
+        assertTrue(DottedPaths.set(root, info.getPropInfoChain("nodes.child.text"), "child", null));
+
+        assertEquals(1, root.nodes.size());
+        assertEquals("root", root.nodes.getFirst().text);
+        assertEquals("child", root.nodes.getFirst().child.text);
+    }
+
+    @Test
+    void skippedAndFailedWritesLeaveCollectionsUnchanged() {
+        final var info = ParserUtil.getBeanInfo(ListOwner.class);
+        final var root = new ListOwner();
+        final var path = info.getPropInfoChain("rows.missing.text");
+        assertTrue(DottedPaths.setLazy(root, path, () -> fail("No destination"), null));
+        assertNull(root.rows);
+
+        root.rows = new ArrayList<>();
+        assertTrue(DottedPaths.setLazy(root, path, () -> fail("No destination"), null));
+        assertTrue(root.rows.isEmpty());
+
+        root.rows.add(null);
+        assertThrows(IllegalStateException.class, () -> DottedPaths.setLazy(root, info.getPropInfoChain("rows.id"), () -> {
+            throw new IllegalStateException();
+        }, null));
+        assertNull(root.rows.getFirst());
+    }
+
+    @Test
+    void aCollectionSuffixUpdatesTheDetachedChildBeforeWriteBack() {
+        final var info = ParserUtil.getBeanInfo(Node.class);
+        final Node root = new Node();
+        root.copyOnRead = true;
+        root.child = new Node();
+
+        assertTrue(DottedPaths.set(root, info.getPropInfoChain("child.children.text"), "value", null));
+        assertEquals("value", root.child.children.getFirst().text);
+    }
+
+    @Test
+    void nullReadOnlyIntermediateIsSkipped() {
+        final var info = ParserUtil.getBeanInfo(ReadOnly.class);
+        assertTrue(DottedPaths.set(new ReadOnly(), info.getPropInfoChain("missing.text"), "value", null));
+    }
+
+    @Test
+    void lazyValueIsReadOnlyAtAnAssignableDestination() {
+        final var info = ParserUtil.getBeanInfo(ReadOnly.class);
+        final var root = new ReadOnly();
+        final var reads = new AtomicInteger();
+        for (final String path : List.of("missing.text", "missingChildren.text", "children.missing.text")) {
+            assertTrue(DottedPaths.setLazy(root, info.getPropInfoChain(path), reads::incrementAndGet, null), path);
+        }
+
+        final var node = new Node();
+        final var nodeInfo = ParserUtil.getBeanInfo(Node.class);
+        node.members = new LinkedHashSet<>(List.of(new Node()));
+        // An existing set must be rehashed by the adapter's regular path setter.
+        assertFalse(DottedPaths.setLazy(node, nodeInfo.getPropInfoChain("members.text"), reads::incrementAndGet, null));
+        assertEquals(0, reads.get());
+
+        assertTrue(DottedPaths.setLazy(node, nodeInfo.getPropInfoChain("child.children.text"), () -> "value" + reads.incrementAndGet(), null));
+        assertEquals("value1", node.getChild().getChildren().getFirst().getText());
+        assertEquals(1, reads.get());
+    }
+
+    @Test
+    void validatedChildrenOfExistingSetMembersArePopulatedBeforeRehashing() {
+        final var info = ParserUtil.getBeanInfo(Group.class);
+        final var group = new Group();
+        final var member = group.members.getFirst();
+        final var path = info.getPropInfoChain("members.child.text");
+        if (!DottedPaths.set(group, path, "filled", null)) {
+            info.setPropValue(group, "members.child.text", "filled");
+        }
+        assertEquals("filled", member.child.text);
+        assertEquals(1, member.assignments);
+        assertTrue(group.members.contains(member));
+        assertEquals(1, group.members.size());
+    }
+
+    @Test
+    void aMissingReadOnlyChildOfASetMemberSkipsDecodingAndPublication() {
+        final var info = ParserUtil.getBeanInfo(Group.class);
+        final var group = new Group();
+        final var member = group.members.getFirst();
+        final var path = info.getPropInfoChain("members.readOnly.missing.text");
+        assertTrue(DottedPaths.setLazy(group, path, () -> fail("No destination"), null));
+        assertNull(member.readOnly);
+        assertTrue(group.members.contains(member));
+    }
+
+    @Test
+    void newChildrenArePublishedOnlyAfterTheLeafHasBeenAssigned() {
+        final var info = ParserUtil.getBeanInfo(Parent.class);
+        final var parent = new Parent();
+        final var path = info.getPropInfoChain("child.text");
+
+        assertTrue(DottedPaths.set(parent, path, "filled", null));
+        assertEquals("filled", parent.getChild().getText());
+        assertEquals(1, parent.assignments);
+    }
+
+    @Test
+    void failedOrSkippedColumnsDoNotAttachAnEmptyIntermediate() {
+        final var info = ParserUtil.getBeanInfo(Parent.class);
+        final var parent = new Parent();
+        final var failure = new NumberFormatException("invalid");
+        assertSame(failure, assertThrows(NumberFormatException.class, () -> DottedPaths.setLazy(parent, info.getPropInfoChain("child.text"), () -> {
+            throw failure;
+        }, null)));
+        assertNull(parent.getChild());
+        assertEquals(0, parent.assignments);
+
+        assertTrue(DottedPaths.setLazy(parent, info.getPropInfoChain("readOnly.missing.text"), () -> fail("No writable destination"), null));
+        assertNull(parent.getReadOnly());
+    }
+
+    @Test
+    void eachChangedSetIsReindexedBeforeAnImmutableParentCopiesItsMembers() {
+        final var root = new Forest();
+        final var group = root.frozen.iterator().next();
+        final var branch = group.branches.getFirst();
+        final var path = DottedPaths.resolve(ParserUtil.getBeanInfo(Forest.class), "frozen.branches.nodes.text");
+
+        assertTrue(DottedPaths.set(root, path, "a", null));
+        assertTrue(DottedPaths.set(root, path, "b", null));
+        assertEquals("b", branch.nodes.getFirst().getText());
+        assertTrue(group.branches.contains(branch));
+        assertSame(group, root.frozen.iterator().next());
+        assertTrue(root.frozen.contains(group));
+    }
+
+    @Test
+    void failedConversionsLeaveSetsIntactAndThrowingSettersRestoreEveryChangedHash() {
+        final var root = new Forest();
+        final var group = root.groups.iterator().next();
+        final var branch = group.branches.getFirst();
+        final var node = branch.nodes.getFirst();
+        final var path = DottedPaths.resolve(ParserUtil.getBeanInfo(Forest.class), "groups.branches.nodes.text");
+        final var failure = new NumberFormatException("conversion");
+
+        assertSame(failure, assertThrows(NumberFormatException.class, () -> DottedPaths.setLazy(root, path, () -> {
+            assertTrue(root.groups.contains(group));
+            assertTrue(group.branches.contains(branch));
+            throw failure;
+        }, null)));
+        assertNull(node.getText());
+
+        // A user setter can change a field and then throw. Both enclosing hash codes have already changed.
+        assertThrows(IllegalArgumentException.class, () -> DottedPaths.set(root, path, "fail", null));
+        assertEquals("fail", node.getText());
+        assertTrue(group.branches.contains(branch));
+        assertTrue(root.groups.contains(group));
+        assertTrue(DottedPaths.set(root, path, "retry", null));
+        assertEquals("retry", node.getText());
+    }
+
+    @Test
+    void anAddDisabledKeySetDoesNotLoseItsEntryOnAnUnsupportedWrite() {
+        final var root = new Forest();
+        final var group = new Tree();
+        final var data = new LinkedHashMap<Tree, String>();
+        data.put(group, "kept");
+        root.groups = data.keySet();
+        final var path = DottedPaths.resolve(ParserUtil.getBeanInfo(Forest.class), "groups.branches.nodes.text");
+
+        assertThrows(UnsupportedOperationException.class, () -> DottedPaths.set(root, path, "ignored", null));
+        assertEquals("kept", data.get(group));
+        assertNull(group.branches.getFirst().nodes.getFirst().getText());
+    }
+
+    @Test
+    void reindexingAnAddEnabledKeySetRetainsTheOriginalMapValue() {
+        final var root = new Forest();
+        final var group = new Tree();
+        final var data = new ConcurrentHashMap<Tree, String>();
+        data.put(group, "kept");
+        root.groups = data.keySet("default");
+        final var path = DottedPaths.resolve(ParserUtil.getBeanInfo(Forest.class), "groups.branches.nodes.text");
+
+        assertTrue(DottedPaths.set(root, path, "updated", null));
+        assertEquals("updated", group.branches.getFirst().nodes.getFirst().getText());
+        assertEquals("kept", data.get(group));
+        assertThrows(IllegalArgumentException.class, () -> DottedPaths.set(root, path, "fail", null));
+        assertEquals("kept", data.get(group));
+        assertEquals(1, data.size());
+    }
+
+    @Test
+    void reindexingAnAddEnabledKeySetRejectsACollisionWithAnotherMapping() {
+        final var root = new Node();
+        final var data = new ConcurrentHashMap<Node, String>();
+        final var left = new TextKey("left");
+        final var right = new TextKey("right");
+        data.put(left, "first");
+        data.put(right, "second");
+        root.setMembers(data.keySet("default"));
+
+        // The map determines which key is visited first.
+        final Node other = root.getMembers().iterator().next() == left ? right : left;
+        final var path = DottedPaths.resolve(ParserUtil.getBeanInfo(Node.class), "members.child.text");
+        assertThrows(IllegalArgumentException.class, () -> DottedPaths.set(root, path, other.getChild().getText(), null));
+        assertEquals("left", left.getChild().getText());
+        assertEquals("right", right.getChild().getText());
+        assertEquals(Map.of(left, "first", right, "second"), data);
+    }
+
+    @Test
+    void aCollisionInASetFromMapPreservesBothMembersAndTheirHashes() {
+        final var root = new Node();
+        final var path = DottedPaths.resolve(ParserUtil.getBeanInfo(Node.class), "members.child.text");
+        for (final Set<Node> members : List.<Set<Node>> of(Collections.newSetFromMap(new ConcurrentHashMap<>()),
+                Collections.newSetFromMap(new LinkedHashMap<>()), new LinkedHashSet<>(), new CopyOnWriteArraySet<>())) {
+            final var left = new TextKey("left");
+            final var right = new TextKey("right");
+            members.add(left);
+            members.add(right);
+            root.setMembers(members);
+            final var other = members.iterator().next() == left ? right : left;
+            assertThrows(IllegalArgumentException.class, () -> DottedPaths.set(root, path, other.getChild().getText(), null));
+            assertEquals("left", left.getChild().getText());
+            assertEquals("right", right.getChild().getText());
+            assertEquals(Set.of(new TextKey("left"), new TextKey("right")), members);
+            assertTrue(members.contains(left));
+            assertTrue(members.contains(right));
+            assertTrue(DottedPaths.set(root, path, "updated", null));
+            assertTrue(members.contains(new TextKey("updated")));
+            assertEquals(2, members.size());
+        }
+    }
+
+    @Test
+    void aDirectSetMemberCollisionCannotBypassReinsertionChecks() {
+        final var root = new Node();
+        final Set<Node> members = Collections.newSetFromMap(new LinkedHashMap<>());
+        final var left = new DirectKey("left");
+        final var right = new DirectKey("right");
+        members.add(left);
+        members.add(right);
+        root.setMembers(members);
+        final var path = DottedPaths.resolve(ParserUtil.getBeanInfo(Node.class), "members.text");
+        assertThrows(IllegalArgumentException.class, () -> DottedPaths.set(root, path, "right", null));
+        assertEquals("left", left.getText());
+        assertEquals(Set.of(new DirectKey("left"), new DirectKey("right")), members);
+        assertTrue(members.contains(left));
+        assertTrue(members.contains(right));
+    }
+
+    @Test
+    void collisionAfterAThrowingSetterRestoresTheKeyAndPreservesTheSetterFailure() {
+        final var root = new Node();
+        final var left = new DirectKey("left") {
+            @Override
+            public void setText(final String text) {
+                super.setText(text);
+                if ("right".equals(text)) {
+                    throw new IllegalStateException("setter failed");
+                }
+            }
+        };
+        final var right = new DirectKey("right");
+        root.members = new LinkedHashSet<>(List.of(left, right));
+        final var path = DottedPaths.resolve(ParserUtil.getBeanInfo(Node.class), "members.text");
+        final var failure = assertThrows(IllegalStateException.class, () -> DottedPaths.set(root, path, "right", null));
+        assertEquals("setter failed", failure.getMessage());
+        assertEquals(1, failure.getSuppressed().length);
+        assertTrue(failure.getSuppressed()[0] instanceof IllegalArgumentException);
+        assertEquals("left", left.getText());
+        assertEquals(Set.of(new DirectKey("left"), new DirectKey("right")), root.members);
+    }
+
+    @Test
+    void aSetterFailureDuringRollbackDoesNotHideTheCollisionOrPreventReindexing() {
+        final var setterFailure = new IllegalStateException("setter failed after restoring the value");
+        final var member = new DirectKey("left") {
+            @Override
+            public void setText(final String text) {
+                super.setText(text);
+                if ("left".equals(text)) {
+                    throw setterFailure;
+                }
+            }
+        };
+        // The changed member still fits in its own set, but its parent now matches the other group.
+        final var group = new SlotKey();
+        group.setMembers(new LinkedHashSet<>(List.of(member, new DirectKey("sibling"))));
+        final var other = new SlotKey();
+        other.setMembers(new LinkedHashSet<>(List.of(new DirectKey("right"))));
+        final var root = new Node();
+        root.setMembers(new LinkedHashSet<>(List.of(group, other)));
+        final var path = DottedPaths.resolve(ParserUtil.getBeanInfo(Node.class), "members.members.text");
+
+        final var collision = assertThrows(IllegalArgumentException.class, () -> DottedPaths.set(root, path, "right", null));
+        assertEquals(1, collision.getSuppressed().length);
+        assertSame(setterFailure, collision.getSuppressed()[0]);
+        assertSame(member, group.getMembers().iterator().next());
+        assertEquals(Set.of(new DirectKey("left"), new DirectKey("sibling")), group.getMembers());
+        assertTrue(group.getMembers().contains(member));
+        assertEquals(2, root.getMembers().size());
+        assertTrue(root.getMembers().contains(group));
+        assertTrue(root.getMembers().contains(other));
+        assertTrue(DottedPaths.set(root, path, "retry", null));
+        assertEquals("retry", member.getText());
+    }
+
+    private static class DirectKey extends Node {
+        DirectKey(final String text) {
+            super.setText(text);
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            return obj instanceof final DirectKey other && getText().equals(other.getText());
+        }
+
+        @Override
+        public int hashCode() {
+            return getText().hashCode();
+        }
+    }
+
+    @Test
+    void anOuterCollisionReversesFirstElementInsertionsAndNullReplacements() {
+        final var root = new Node();
+        final var info = ParserUtil.getBeanInfo(Node.class);
+        final var right = new SlotKey();
+        right.setChildren(List.of(new DirectKey("right")));
+        for (final String name : List.of("children", "members")) {
+            final var path = DottedPaths.resolve(info, "members." + name + ".text");
+            for (final boolean leadingNull : List.of(false, true)) {
+                final var left = new SlotKey();
+                if (name.equals("children")) {
+                    left.setChildren(new ArrayList<>());
+                } else {
+                    left.setMembers(new LinkedHashSet<>());
+                }
+                final var original = left.entries();
+                if (leadingNull) {
+                    original.add(null);
+                }
+                root.members = new LinkedHashSet<>(List.of(left, right));
+                assertThrows(IllegalArgumentException.class, () -> DottedPaths.set(root, path, "right", null));
+                assertSame(original, left.entries());
+                assertEquals(leadingNull ? Collections.singletonList(null) : List.of(), new ArrayList<>(original));
+                assertEquals(2, root.members.size());
+                assertTrue(root.members.contains(left));
+                assertTrue(root.members.contains(right));
+                assertTrue(DottedPaths.set(root, path, "retry", null));
+                assertEquals("retry", left.firstText());
+                assertTrue(root.members.contains(left));
+            }
+        }
+    }
+
+    private static final class SlotKey extends Node {
+        Collection<Node> entries() {
+            return getChildren() != null ? getChildren() : getMembers();
+        }
+
+        String firstText() {
+            final Node first = entries().isEmpty() ? null : entries().iterator().next();
+            return first == null ? "" : first.getText();
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            return obj instanceof final SlotKey other && firstText().equals(other.firstText());
+        }
+
+        @Override
+        public int hashCode() {
+            return firstText().hashCode();
+        }
+    }
+
+    @Test
+    void nullLeadingMemberIsReplacedOnlyAfterTheNestedAssignmentSucceeds() {
+        final var root = new Forest();
+        final var other = new Tree();
+        root.groups.clear();
+        root.groups.add(null);
+        root.groups.add(other);
+        final var path = DottedPaths.resolve(ParserUtil.getBeanInfo(Forest.class), "groups.branches.nodes.text");
+        assertThrows(IllegalArgumentException.class, () -> DottedPaths.set(root, path, "fail", null));
+        assertNull(root.groups.iterator().next());
+
+        assertTrue(DottedPaths.set(root, path, "first", null));
+        assertEquals("first", root.groups.iterator().next().branches.getFirst().nodes.getFirst().getText());
+        assertEquals(2, root.groups.size());
+        assertTrue(root.groups.contains(other));
+    }
+
+    @Test
+    void updatingAQueueHeadReordersEveryOccurrenceOfTheSameObject() {
+        final var path = DottedPaths.resolve(ParserUtil.getBeanInfo(Schedule.class), "tasks.priority");
+        for (final Queue<Task> queue : List.<Queue<Task>> of(new PriorityQueue<>(), new PriorityBlockingQueue<>(), new DelayQueue<>())) {
+            final Schedule schedule = new Schedule();
+            schedule.tasks = queue;
+            final Task first = new Task(1);
+            final Task next = new Task(2);
+            queue.addAll(List.of(first, next, first));
+
+            assertTrue(DottedPaths.set(schedule, path, 9, null));
+            assertEquals(9, first.getPriority());
+            assertSame(next, queue.peek());
+            assertEquals(3, queue.size());
+
+            // A setter may change its priority and then throw. A delayed task is still ineligible for poll().
+            assertThrows(IllegalArgumentException.class, () -> DottedPaths.set(schedule, path, 13, null));
+            assertEquals(13, next.getPriority());
+            assertSame(first, queue.peek());
+            assertEquals(3, queue.size());
+            assertTrue(queue.remove(first));
+            assertTrue(queue.remove(first));
+            assertSame(next, queue.peek());
+        }
+    }
+
+    @Test
+    void anEqualReplacementInstalledDuringConversionIsNeverRemovedOrOverwritten() {
+        final var path = DottedPaths.resolve(ParserUtil.getBeanInfo(Registry.class), "owners.child.text");
+        final var backing = new ConcurrentHashMap<Owner, String>();
+        final var keys = backing.keySet("default");
+        for (final Set<Owner> members : List.of(new LinkedHashSet<Owner>(), Collections.synchronizedSet(new LinkedHashSet<Owner>()), keys)) {
+            final boolean keySet = members == keys;
+            final var entry = new Owner();
+            final var replacement = new Owner();
+            final var registry = new Registry();
+            registry.owners = members;
+            registry.owners.add(entry);
+            assertThrows(ConcurrentModificationException.class, () -> DottedPaths.setLazy(registry, path, () -> {
+                // A codec can run arbitrary user code between selection and reindexing.
+                registry.owners.clear();
+                if (keySet) {
+                    backing.put(replacement, "replacement");
+                } else {
+                    registry.owners.add(replacement);
+                }
+                return "stale";
+            }, null));
+            assertEquals(1, registry.owners.size());
+            assertSame(replacement, registry.owners.iterator().next());
+            assertNull(entry.child.getText());
+            assertNull(replacement.child.getText());
+            if (keySet) {
+                assertEquals("replacement", backing.get(replacement));
+            }
+        }
+    }
+
+    @Test
+    void aWrappedKeySetCannotRestoreTheOriginalMapValue() {
+        final var entry = new Owner();
+        final var backing = new ConcurrentHashMap<Owner, String>();
+        backing.put(entry, "stored");
+        final var keys = backing.keySet("default");
+        final var registry = new Registry();
+        final var path = DottedPaths.resolve(ParserUtil.getBeanInfo(Registry.class), "owners.child.text");
+        for (final var view : List.of(Collections.synchronizedSet(keys), Collections.checkedSet(keys, Owner.class))) {
+            registry.owners = view;
+            assertThrows(UnsupportedOperationException.class, () -> DottedPaths.set(registry, path, "changed", null));
+            assertEquals("stored", backing.get(entry));
+            assertNull(entry.child.getText());
+        }
+    }
+
+    @Test
+    void aReadOnlyOwnerOrAnIncompatibleCollectionTypeCannotAcceptAReplacementList() {
+        final var root = new ReadOnly();
+        final var child = root.getChildren().getFirst();
+        final var path = DottedPaths.resolve(ParserUtil.getBeanInfo(ReadOnly.class), "children.children.id");
+        assertThrows(UnsupportedOperationException.class, () -> DottedPaths.set(root, path, "unwritable", null));
+        assertSame(child, root.getChildren().getFirst());
+        assertTrue(child.getChildren().isEmpty());
+
+        // A writable field may still require a specific immutable implementation.
+        final var snapshot = new Snapshot();
+        final var original = snapshot.children;
+        final var text = DottedPaths.resolve(ParserUtil.getBeanInfo(Snapshot.class), "children.text");
+        assertThrows(UnsupportedOperationException.class, () -> DottedPaths.set(snapshot, text, "unwritable", null));
+        assertSame(original, snapshot.children);
+        assertTrue(original.isEmpty());
+    }
+
+    public static class Snapshot {
+        public ImmutableList<Node> children = ImmutableList.of();
+    }
+
+    @Test
+    void writableListWithAnUnmodifiableEmptyDefaultAcceptsThePopulatedChild() {
+        final var root = new Node();
+        final var path = DottedPaths.resolve(ParserUtil.getBeanInfo(Node.class), "children.text");
+        for (final List<Node> original : List.of(List.<Node> of(), Collections.<Node> emptyList())) {
+            root.children = original;
+            assertTrue(DottedPaths.set(root, path, "filled", null));
+            assertEquals("filled", root.children.getFirst().text);
+            assertTrue(original.isEmpty());
+        }
+    }
+
+    @Test
+    void writableSetCanReplaceAnUnmodifiableLeadingNullWithoutLosingItsOtherMembers() {
+        final var root = new Node();
+        final var kept = new Node();
+        final var entries = new LinkedHashSet<Node>();
+        entries.add(null);
+        entries.add(kept);
+
+        for (final String name : List.of("members.text", "members.child.text")) {
+            root.members = Collections.unmodifiableSet(entries);
+            final var path = DottedPaths.resolve(ParserUtil.getBeanInfo(Node.class), name);
+            assertTrue(DottedPaths.set(root, path, "filled", null));
+            assertEquals(2, root.members.size());
+            final var first = root.members.iterator().next();
+            assertEquals("filled", name.contains("child") ? first.child.text : first.text);
+            assertTrue(root.members.contains(kept));
+            assertFalse(root.members.contains(null));
+            assertNull(entries.getFirst());
+            assertNull(kept.text);
+        }
+    }
+
+    @Test
+    void detachedEmptyViewsAndUnmodifiableLeadingNullsAreReplacedByWritableOwners() {
+        final var root = new EmptyView();
+        final var path = DottedPaths.resolve(ParserUtil.getBeanInfo(EmptyView.class), "nodes.text");
+        assertTrue(DottedPaths.set(root, path, "first", null));
+        assertEquals("first", root.nodes.getFirst().text);
+
+        final Node other = new Node();
+        root.nodes = java.util.Arrays.asList(null, other);
+        assertTrue(DottedPaths.set(root, path, "second", null));
+        assertEquals("second", root.nodes.getFirst().text);
+        assertSame(other, root.nodes.getLast());
+
+        final var parent = new Node();
+        parent.members = Set.of();
+        assertTrue(DottedPaths.set(parent, DottedPaths.resolve(ParserUtil.getBeanInfo(Node.class), "members.text"), "set", null));
+        assertEquals("set", parent.members.iterator().next().text);
+    }
+
+    @Test
+    void nestedSetUpdatesSupportSnapshotAndMapBackedSetsAndRejectReadOnlyKeys() {
+        final var registry = new Registry();
+        final var path = DottedPaths.resolve(ParserUtil.getBeanInfo(Registry.class), "owners.child.text");
+        for (final Set<Owner> owners : List.<Set<Owner>> of(new CopyOnWriteArraySet<>(), Collections.newSetFromMap(new ConcurrentHashMap<>()),
+                new AppendOnlyOrder<>())) {
+            final var first = new Owner();
+            owners.add(first);
+            registry.owners = owners;
+            assertTrue(DottedPaths.set(registry, path, "changed", null));
+            assertSame(first, owners.iterator().next());
+            assertEquals("changed", first.child.getText());
+        }
+
+        final var data = new ConcurrentHashMap<Owner, String>();
+        final var owner = new Owner();
+        data.put(owner, "stored");
+        registry.owners = data.keySet();
+        assertThrows(UnsupportedOperationException.class, () -> DottedPaths.set(registry, path, "rejected", null));
+        assertNull(owner.child.getText());
+        assertEquals("stored", data.get(owner));
+    }
+
+    @Test
+    void deepSetMembershipIsRestoredIterativelyOnSuccessAndFailure() {
+        final var info = ParserUtil.getBeanInfo(Level.class);
+        final var chain = new ArrayList<PropInfo>();
+        final var root = new Level();
+        Level leaf = root;
+        for (int i = 0; i < 12_000; i++) {
+            final Level next = new Level();
+            leaf.nodes.add(next);
+            leaf = next;
+            chain.add(info.getPropInfo("nodes"));
+        }
+        chain.add(info.getPropInfo("value"));
+        chain.add(ParserUtil.getBeanInfo(CheckedNode.class).getPropInfo("text"));
+
+        assertTrue(DottedPaths.set(root, chain, "present", null));
+        assertEquals("present", leaf.value.getText());
+        assertThrows(IllegalArgumentException.class, () -> DottedPaths.set(root, chain, "fail", null));
+        Level current = root;
+        for (int i = 0; i < chain.size() - 2; i++) {
+            current = current.nodes.getFirst();
+        }
+        assertSame(leaf, current);
+        assertEquals("fail", leaf.value.getText());
+    }
+
+    @Test
+    void cleanupFailuresDoNotHideAThrowingSetterOrPreventOuterRestoration() {
+        final var root = new Level();
+        final var nested = new Level();
+        root.nodes.add(nested);
+        final var rejected = new IllegalStateException("reinsertion");
+        nested.nodes = new LinkedHashSet<>() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public void addFirst(final Level element) {
+                throw rejected;
+            }
+        };
+        nested.nodes.add(new Level());
+
+        final var path = DottedPaths.resolve(ParserUtil.getBeanInfo(Level.class), "nodes.nodes.value.text");
+        final var primary = assertThrows(IllegalArgumentException.class, () -> DottedPaths.set(root, path, "fail", null));
+        assertEquals("fail", primary.getMessage());
+        assertEquals(List.of(rejected), List.of(primary.getSuppressed()));
+        assertSame(nested, root.nodes.getFirst());
+    }
+
+    public static class Level {
+        public LinkedHashSet<Level> nodes = new LinkedHashSet<>();
+        public CheckedNode value = new CheckedNode();
+    }
+
+    @Test
+    void writingThroughAFreshListViewKeepsTheBackingListMutable() {
+        final var bean = new ListView();
+        final var path = DottedPaths.resolve(ParserUtil.getBeanInfo(ListView.class), "nodes.text");
+        for (final boolean snapshot : List.of(false, true)) {
+            bean.snapshot = snapshot;
+            assertTrue(DottedPaths.set(bean, path, "updated", null));
+            assertEquals("updated", bean.getNodes().getFirst().getText());
+            bean.nodes.add(new Node());
+        }
+        assertEquals(3, bean.getNodes().size());
+    }
+
+    @AccessFieldByMethod
+    public static class ListView {
+        private boolean snapshot;
+        private List<Node> nodes = new ArrayList<>(List.of(new Node()));
+
+        public List<Node> getNodes() {
+            return snapshot ? List.copyOf(nodes) : Collections.unmodifiableList(nodes);
+        }
+
+        public void setNodes(final List<Node> nodes) {
+            this.nodes = nodes;
+        }
+    }
+
+    @AccessFieldByMethod
+    public static class EmptyView {
+        private List<Node> nodes = new ArrayList<>();
+
+        public List<Node> getNodes() {
+            return Collections.unmodifiableList(nodes);
+        }
+
+        public void setNodes(final List<Node> nodes) {
+            this.nodes = List.copyOf(nodes);
+        }
+    }
+
+    private static final class AppendOnlyOrder<T> extends LinkedHashSet<T> {
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        public void addFirst(final T value) {
+            throw new UnsupportedOperationException("explicit positioning");
+        }
+    }
+
+    public static class Registry {
+        public Set<Owner> owners;
+    }
+
+    public static class Owner {
+        public Node child = new Node();
+
+        @Override
+        public boolean equals(final Object obj) {
+            return obj instanceof Owner;
+        }
+
+        @Override
+        public int hashCode() {
+            return 1;
+        }
+    }
+
+    public static class Schedule {
+        public Queue<Task> tasks;
+    }
+
+    @AccessFieldByMethod
+    public static class Task implements Delayed {
+        private int priority;
+
+        public Task() {
+        }
+
+        Task(final int priority) {
+            this.priority = priority;
+        }
+
+        public int getPriority() {
+            return priority;
+        }
+
+        public void setPriority(final int priority) {
+            this.priority = priority;
+            if (priority == 13) {
+                throw new IllegalArgumentException("rejected priority");
+            }
+        }
+
+        @Override
+        public long getDelay(final TimeUnit unit) {
+            return unit.convert(priority, TimeUnit.DAYS);
+        }
+
+        @Override
+        public int compareTo(final Delayed other) {
+            return Long.compare(getDelay(TimeUnit.NANOSECONDS), other.getDelay(TimeUnit.NANOSECONDS));
+        }
+    }
+
+    @Test
+    void unresolvedPathsDoNotGuessAnElementOrDropEmptySegments() {
+        final var info = ParserUtil.getBeanInfo(Forest.class);
+        for (final String key : List.of("unknown", "unknown.text", "groups.unknown", "groups..text", "groups.branches.nodes.",
+                "groups.branches.nodes.text.value")) {
+            assertTrue(DottedPaths.resolve(info, key).isEmpty(), key);
+        }
+    }
+
+    @Test
+    void cachedPathsDistinguishNamesWithTheSameHashAndSkipVeryLongNames() {
+        final var info = ParserUtil.getBeanInfo(Collisions.class);
+        assertEquals("Aa.text".hashCode(), "BB.text".hashCode());
+        for (int i = 0; i < 3; i++) {
+            assertEquals(CheckedNode.class, DottedPaths.resolve(info, "Aa.text").getLast().declaringClass);
+            assertEquals(Node.class, DottedPaths.resolve(info, "BB.text").getLast().declaringClass);
+            assertTrue(DottedPaths.resolve(info, "Aa.missing").isEmpty());
+            assertTrue(DottedPaths.resolve(info, "Aa.missing").isEmpty());
+        }
+
+        final var longPath = DottedPaths.resolve(ParserUtil.getBeanInfo(Node.class), "child.".repeat(64) + "text");
+        assertEquals(65, longPath.size());
+        assertEquals("text", longPath.getLast().name);
+    }
+
+    @Test
+    void parameterizedOwnersResolveDifferentTypesForTheSamePath() throws ReflectiveOperationException {
+        final var numbers = ParserUtil.getBeanInfo(Types.class.getDeclaredField("numbers").getGenericType());
+        final var words = ParserUtil.getBeanInfo(Types.class.getDeclaredField("words").getGenericType());
+        for (int i = 0; i < 3; i++) {
+            assertEquals(Long.class, DottedPaths.resolve(numbers, "entries.value").getLast().clazz);
+            assertEquals(String.class, DottedPaths.resolve(words, "entries.value").getLast().clazz);
+        }
+    }
+
+    public static class Collisions {
+        public FixedNodes Aa;
+        public List<Node> BB;
+    }
+
+    public static class Box<T> {
+        public T value;
+    }
+
+    public static class Table<T> {
+        public List<Box<T>> entries;
+    }
+
+    public static class Types {
+        public Table<Long> numbers;
+        public Table<String> words;
+    }
+
+    public static class Forest {
+        public Set<Tree> groups = new LinkedHashSet<>(List.of(new Tree()));
+        public ImmutableSet<Tree> frozen = ImmutableSet.of(new Tree());
+    }
+
+    public static class Tree {
+        public LinkedHashSet<Branch> branches = new LinkedHashSet<>(List.of(new Branch()));
+
+        @Override
+        public int hashCode() {
+            return branches.hashCode();
+        }
+    }
+
+    public static class Branch {
+        public FixedNodes nodes = new FixedNodes();
+
+        @Override
+        public int hashCode() {
+            return nodes.hashCode();
+        }
+    }
+
+    public static class FixedNodes extends ArrayList<CheckedNode> {
+        private static final long serialVersionUID = 1L;
+
+        public FixedNodes() {
+            add(new CheckedNode());
+        }
+    }
+
+    @AccessFieldByMethod
+    public static class CheckedNode {
+        private String text;
+
+        public String getText() {
+            return text;
+        }
+
+        public void setText(final String text) {
+            this.text = text;
+            if ("fail".equals(text)) {
+                throw new IllegalArgumentException(text);
+            }
+        }
+
+        @Override
+        public int hashCode() {
+            return text == null ? 0 : text.hashCode();
+        }
+    }
+
+    public static class Group {
+        public LinkedHashSet<Parent> members = new LinkedHashSet<>(List.of(new Parent()));
+    }
+
+    @AccessFieldByMethod
+    public static class Parent {
+        private Node child;
+        private ReadOnly readOnly;
+        private int assignments;
+
+        public Node getChild() {
+            return child;
+        }
+
+        public void setChild(final Node child) {
+            assignments++;
+            if (child.getText() == null) {
+                throw new IllegalArgumentException("Expected a populated child");
+            }
+            this.child = new Node();
+            this.child.setText(child.getText());
+        }
+
+        public ReadOnly getReadOnly() {
+            return readOnly;
+        }
+
+        public void setReadOnly(final ReadOnly readOnly) {
+            this.readOnly = readOnly;
+        }
+
+        @Override
+        public int hashCode() {
+            return child == null ? 0 : child.text.hashCode();
+        }
+
+        @Override
+        public boolean equals(final Object other) {
+            return this == other;
+        }
+    }
+
+    @com.landawn.abacus.annotation.Entity
+    @AccessFieldByMethod
+    public static class ReadOnly {
+        private final List<ReadOnly> children;
+
+        public ReadOnly() {
+            this(true);
+        }
+
+        private ReadOnly(final boolean root) {
+            children = root ? List.of(new ReadOnly(false)) : List.of();
+        }
+
+        public List<ReadOnly> getChildren() {
+            return children;
+        }
+
+        public List<Node> getMissingChildren() {
+            return null;
+        }
+
+        public Node getMissing() {
+            return null;
+        }
+
+        public void setId(final String id) {
+            this.id = id;
+        }
+
+        private String id;
+
+        public String getId() {
+            return id;
+        }
+    }
+
+    public static class ListOwner {
+        public List<ReadOnly> rows;
+    }
+
+    @AccessFieldByMethod
+    public static class CopyingList {
+        private List<Node> nodes;
+
+        public List<Node> getNodes() {
+            if (nodes == null) {
+                return null;
+            }
+
+            final Node copy = new Node();
+            copy.text = nodes.getFirst().text;
+            copy.child = nodes.getFirst().child;
+            return List.of(copy);
+        }
+
+        public void setNodes(final List<Node> nodes) {
+            if (nodes.getFirst().text == null) {
+                throw new IllegalArgumentException("Expected a populated list");
+            }
+            this.nodes = List.copyOf(nodes);
+        }
+    }
+
+    private static final class TextKey extends Node {
+        TextKey(final String text) {
+            setChild(new Node());
+            getChild().setText(text);
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            return obj instanceof final TextKey other && getChild().getText().equals(other.getChild().getText());
+        }
+
+        @Override
+        public int hashCode() {
+            return getChild().getText().hashCode();
+        }
+    }
+
+    @AccessFieldByMethod
+    public static class Node {
+        private Set<Node> members;
+
+        public Set<Node> getMembers() {
+            return members;
+        }
+
+        public void setMembers(final Set<Node> members) {
+            this.members = members;
+        }
+
+        private Node child;
+        private List<Node> children;
+        private String text;
+        private boolean copyOnRead;
+        private int writes;
+
+        public Node getChild() {
+            if (!copyOnRead || child == null) {
+                return child;
+            }
+
+            final Node copy = new Node();
+            copy.child = child.child;
+            copy.copyOnRead = child.copyOnRead;
+            copy.text = child.text;
+            copy.writes = child.writes;
+            return copy;
+        }
+
+        public void setChild(final Node child) {
+            this.child = child;
+            writes++;
+        }
+
+        public List<Node> getChildren() {
+            return children;
+        }
+
+        public void setChildren(final List<Node> children) {
+            this.children = children;
+        }
+
+        public String getText() {
+            return text;
+        }
+
+        public void setText(final String text) {
+            this.text = text;
+        }
+    }
+}

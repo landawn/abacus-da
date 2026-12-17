@@ -18,6 +18,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
 
 import com.datastax.oss.driver.api.core.cql.AsyncResultSet;
 import com.datastax.oss.driver.api.core.cql.ColumnDefinitions;
@@ -43,7 +44,7 @@ import com.landawn.abacus.util.N;
  * <ul>
  * <li><strong>Async-to-Sync Bridging:</strong> Wraps an {@link AsyncResultSet} as a {@link ResultSet}.</li>
  * <li><strong>Transparent Paging:</strong> Automatically fetches subsequent pages during iteration.</li>
- * <li><strong>Memory Efficient:</strong> Keeps only the current page in memory.</li>
+ * <li><strong>Memory use:</strong> Retains the current page of rows and execution metadata for each page.</li>
  * </ul>
  *
  * <h2>Thread Safety</h2>
@@ -81,7 +82,8 @@ final class ResultSets {
      * a {@link RuntimeException} or {@link Error} cause (for example the driver's timeout exception) is
      * rethrown as is, and a checked cause is converted into a runtime exception via
      * {@link com.landawn.abacus.util.ExceptionUtil}. If the wait is interrupted, the
-     * current thread's interrupt status is restored and an {@link UncheckedInterruptedException} is thrown.</li>
+     * current thread's interrupt status is restored and an {@link UncheckedInterruptedException} is thrown.
+     * Resuming iteration after an interrupt waits for the already requested page.</li>
      * <li>Consuming the result on a driver thread throws {@link IllegalStateException} when another page
      * is required. Rows already available in the current page can be consumed without triggering this check.</li>
      * </ul>
@@ -121,6 +123,8 @@ final class ResultSets {
         private Iterator<Row> currentRows;
 
         private final Iterator<Row> rowIterator = new Iterator<>() {
+            private Future<AsyncResultSet> interruptedFetch;
+
             /**
              * @return whether a row remains, fetching subsequent pages as necessary
              * @throws IllegalStateException if another page is required while running on a driver thread
@@ -129,12 +133,21 @@ final class ResultSets {
              */
             @Override
             public boolean hasNext() throws RuntimeException, UncheckedInterruptedException {
-                while ((currentRows == null || !currentRows.hasNext()) && currentResultSet.hasMorePages()) {
+                while (currentRows == null || !currentRows.hasNext()) {
+                    if (interruptedFetch == null && !currentResultSet.hasMorePages()) {
+                        currentRows = null;
+                        return false;
+                    }
+
+                    BlockingOperation.checkNotDriverThread();
+                    final Future<AsyncResultSet> fetch = interruptedFetch != null ? interruptedFetch : currentResultSet.fetchNextPage().toCompletableFuture();
+                    interruptedFetch = null;
+
                     try {
-                        BlockingOperation.checkNotDriverThread();
-                        currentResultSet = currentResultSet.fetchNextPage().toCompletableFuture().get();
-                        executionInfos.add(currentResultSet.getExecutionInfo());
+                        currentResultSet = fetch.get();
                     } catch (final InterruptedException e) {
+                        // Interrupting get() stops this wait, but the driver request continues. Reuse it if iteration resumes.
+                        interruptedFetch = fetch;
                         Thread.currentThread().interrupt();
                         throw ExceptionUtil.toRuntimeException(e, true);
                     } catch (final ExecutionException e) {
@@ -144,17 +157,11 @@ final class ResultSets {
                         throw ExceptionUtil.toRuntimeException(e, true, true);
                     }
 
+                    executionInfos.add(currentResultSet.getExecutionInfo());
                     currentRows = N.iterate(currentResultSet.currentPage());
                 }
 
-                if (currentRows != null && currentRows.hasNext()) {
-                    return true;
-                }
-
-                // WHY: drop the exhausted iterator wrapper once every page is consumed. The last page itself stays reachable
-                // through currentResultSet (needed for getColumnDefinitions/wasApplied/remaining), so this only frees the wrapper.
-                currentRows = null;
-                return false;
+                return true;
             }
 
             /**
@@ -183,6 +190,12 @@ final class ResultSets {
         @Override
         public ColumnDefinitions getColumnDefinitions() {
             return currentResultSet.getColumnDefinitions();
+        }
+
+        @Override
+        public ExecutionInfo getExecutionInfo() {
+            // The driver's default implementation copies our entire execution history just to read the last entry.
+            return executionInfos.getLast();
         }
 
         @Override
@@ -224,7 +237,7 @@ final class ResultSets {
             final List<Row> rows = new ArrayList<>(Math.max(0, currentResultSet.remaining()));
 
             while (rowIterator.hasNext()) {
-                rows.add(rowIterator.next());
+                currentRows.forEachRemaining(rows::add);
             }
 
             return rows;

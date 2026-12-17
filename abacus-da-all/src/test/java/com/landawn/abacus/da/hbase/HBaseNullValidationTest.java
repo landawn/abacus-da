@@ -3,24 +3,85 @@
  */
 package com.landawn.abacus.da.hbase;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.TreeMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 
+import org.apache.hadoop.hbase.Cell;
+import org.apache.hadoop.hbase.TableName;
+import org.apache.hadoop.hbase.client.Admin;
+import org.apache.hadoop.hbase.client.Connection;
+import org.apache.hadoop.hbase.client.Durability;
 import org.apache.hadoop.hbase.client.Result;
 import org.apache.hadoop.hbase.client.ResultScanner;
+import org.apache.hadoop.hbase.util.Bytes;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.da.TestBase;
 import com.landawn.abacus.util.NamingPolicy;
 
 public class HBaseNullValidationTest extends TestBase {
+
+    @Test
+    void invalidFamilyMapKeysAreRejectedBeforeReplacingExistingState() {
+        final byte[] row = Bytes.toBytes("row");
+        final AnyScan scan = AnyScan.create().addFamily("saved");
+        for (final byte[] family : new byte[][] { null, new byte[0], new byte[128] }) {
+            final TreeMap<byte[], List<Cell>> cells = new TreeMap<>(Bytes.BYTES_COMPARATOR);
+            cells.put(family, List.of());
+            assertThrows(IllegalArgumentException.class, () -> AnyDelete.of(row, 0, cells));
+            assertThrows(IllegalArgumentException.class, () -> AnyAppend.of(row, 0, cells));
+            assertThrows(IllegalArgumentException.class, () -> AnyIncrement.of(row, 0, cells));
+            assertEquals(1, cells.size());
+
+            final var invalid = java.util.Collections.<byte[], java.util.NavigableSet<byte[]>> singletonMap(family, null);
+            assertThrows(IllegalArgumentException.class, () -> scan.setFamilyMap(invalid));
+            assertTrue(scan.getFamilyMap().containsKey(Bytes.toBytes("saved")));
+        }
+    }
+
+    @Test
+    void invalidCounterOrScanArgumentsFailBeforeTableAcquisition() throws IOException {
+        final Connection connection = mock(Connection.class);
+        when(connection.getAdmin()).thenReturn(mock(Admin.class));
+        try (var executor = new HBaseExecutor(connection)) {
+            for (final Object row : new Object[] { null, java.util.Optional.empty(), "", new byte[32768] }) {
+                assertThrows(IllegalArgumentException.class, () -> executor.incrementColumnValue("t", row, "cf", "q", 1L));
+                assertThrows(IllegalArgumentException.class, () -> executor.incrementColumnValue("t", row, "cf", "q", 1L, Durability.SYNC_WAL));
+            }
+            for (final String name : new String[] { null, "", "é".repeat(64) }) {
+                final byte[] family = name == null ? null : Bytes.toBytes(name);
+                assertThrows(IllegalArgumentException.class, () -> executor.incrementColumnValue("t", "key", name, "q", 1L));
+                assertThrows(IllegalArgumentException.class, () -> executor.incrementColumnValue("t", "key", family, null, 1L, Durability.SYNC_WAL));
+                assertThrows(IllegalArgumentException.class, () -> executor.scan("t", name));
+                assertThrows(IllegalArgumentException.class, () -> executor.scan("t", family, Bytes.toBytes("q"), String.class));
+            }
+
+            final AsyncHBaseExecutor async = executor.async();
+            assertThrows(IllegalArgumentException.class, () -> async.scan("t", (String) null));
+            assertThrows(IllegalArgumentException.class, () -> async.scan("t", new byte[0], String.class));
+            assertThrows(IllegalArgumentException.class, () -> async.incrementColumnValue("t", null, "cf", "q", 1L));
+            assertThrows(IllegalArgumentException.class, () -> async.incrementColumnValue("t", "key", "", "q", 1L));
+
+            final var scan = async.scan("t", "é".repeat(64));
+            final var increment = async.incrementColumnValue("t", "key", new byte[128], null, 1L);
+            assertInstanceOf(IllegalArgumentException.class, assertThrows(ExecutionException.class, () -> scan.get(10, TimeUnit.SECONDS)).getCause());
+            assertInstanceOf(IllegalArgumentException.class, assertThrows(ExecutionException.class, () -> increment.get(10, TimeUnit.SECONDS)).getCause());
+        }
+        verify(connection, never()).getTable(TableName.valueOf("t"));
+    }
 
     @Test
     void requiredConversionArgumentsUseArgumentValidationInSignatureOrder() {
@@ -81,6 +142,6 @@ public class HBaseNullValidationTest extends TestBase {
         final AnyPut put = AnyPut.of("row").addColumn("family", "qualifier", "value");
         assertFalse(put.has("missing", "qualifier", (Object) null));
         assertFalse(put.has("family", "missing", (Object) null));
-        assertThrows(NullPointerException.class, () -> put.has("family", "qualifier", (Object) null));
+        assertFalse(put.has("family", "qualifier", (Object) null));
     }
 }

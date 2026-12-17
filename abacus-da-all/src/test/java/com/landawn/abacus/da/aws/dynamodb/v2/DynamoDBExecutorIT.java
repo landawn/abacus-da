@@ -1102,12 +1102,12 @@ public class DynamoDBExecutorIT extends TestBase {
                 for (final String mode : List.of("cancel", "orTimeout", "notCompletedEarly")) {
                     final String where = method + "/" + mode;
                     final AtomicInteger queryRequests = new AtomicInteger();
-                    final java.util.concurrent.atomic.AtomicReference<ObservedPageFuture<software.amazon.awssdk.services.dynamodb.model.QueryResponse>> firstPage = new java.util.concurrent.atomic.AtomicReference<>();
+                    final List<ObservedPageFuture<?>> pages = new java.util.concurrent.CopyOnWriteArrayList<>();
                     final CompletableFuture<Void> page2Gate = mode.equals("notCompletedEarly") ? CompletableFuture.completedFuture(null)
                             : new CompletableFuture<>();
                     final CompletableFuture<CompletableFuture<?>> page2Response = new CompletableFuture<>();
                     final AsyncDynamoDBExecutor asyncExecutor = new AsyncDynamoDBExecutor(
-                            gatedQueryClient_coverageDC(realAsyncClient, queryRequests, page2Gate, page2Response, firstPage));
+                            gatedQueryClient_coverageDC(realAsyncClient, queryRequests, page2Gate, page2Response, pages));
                     final CompletableFuture<?> result = invokePaginatingAsyncQuery_coverageDC(asyncExecutor, method, request);
 
                     if (mode.equals("notCompletedEarly")) {
@@ -1129,7 +1129,9 @@ public class DynamoDBExecutorIT extends TestBase {
                     }
 
                     page2Gate.complete(null); // hand the real page-2 response to the page chain
-                    firstPage.get().awaitPageChain(30, TimeUnit.SECONDS);
+                    // Each page now has its own callback. The first callback schedules the second.
+                    pages.get(0).awaitPageChain(30, TimeUnit.SECONDS);
+                    pages.get(1).awaitPageChain(30, TimeUnit.SECONDS);
 
                     if (queryRequests.get() != 2) {
                         wrong.add(where + ": " + queryRequests.get() + " query requests, expected 2");
@@ -1152,8 +1154,7 @@ public class DynamoDBExecutorIT extends TestBase {
      * that response back until {@code page2Gate} completes.
      */
     private static DynamoDbAsyncClient gatedQueryClient_coverageDC(final DynamoDbAsyncClient delegate, final AtomicInteger queryRequests,
-            final CompletableFuture<Void> page2Gate, final CompletableFuture<CompletableFuture<?>> page2Response,
-            final java.util.concurrent.atomic.AtomicReference<ObservedPageFuture<software.amazon.awssdk.services.dynamodb.model.QueryResponse>> firstPage) {
+            final CompletableFuture<Void> page2Gate, final CompletableFuture<CompletableFuture<?>> page2Response, final List<ObservedPageFuture<?>> pages) {
         return (DynamoDbAsyncClient) java.lang.reflect.Proxy.newProxyInstance(DynamoDbAsyncClient.class.getClassLoader(),
                 new Class<?>[] { DynamoDbAsyncClient.class }, (proxy, method, args) -> {
                     if ("query".equals(method.getName()) && args != null && args.length == 1 && args[0] instanceof QueryRequest) {
@@ -1161,8 +1162,8 @@ public class DynamoDBExecutorIT extends TestBase {
 
                         final int pageNumber = queryRequests.incrementAndGet();
                         final ObservedPageFuture<software.amazon.awssdk.services.dynamodb.model.QueryResponse> delivered = new ObservedPageFuture<>();
-                        if (pageNumber == 1) {
-                            firstPage.set(delivered);
+                        if (pageNumber <= 2) {
+                            pages.add(delivered);
                         }
                         final CompletableFuture<software.amazon.awssdk.services.dynamodb.model.QueryResponse> released;
                         if (pageNumber == 2) {

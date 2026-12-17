@@ -15,18 +15,11 @@
 package com.landawn.abacus.da.spark;
 
 /**
- * Package-private placeholder utility class for Apache Spark {@code DStream}
- * (Discretized Stream) operations.
- *
- * <p>This class is reserved for a future implementation of Spark Streaming helper
- * methods. It currently exposes no API and is not visible outside this package.</p>
+ * Reserved for Spark Streaming operations on discretized streams ({@code DStream}).
  *
  * @see DatasetUtil
  */
 final class DStreamUtil {
-
-    // Utility class - prevent instantiation
     private DStreamUtil() {
-        // utility class - prevent instantiation
     }
 }

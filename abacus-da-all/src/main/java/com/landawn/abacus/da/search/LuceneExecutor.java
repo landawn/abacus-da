@@ -15,21 +15,9 @@
 package com.landawn.abacus.da.search;
 
 /**
- * Package-private placeholder executor for Apache Lucene search operations.
- *
- * <p>This class is reserved for a future implementation that will wrap a Lucene
- * {@code IndexSearcher}/{@code IndexWriter} pair and expose convenience methods for
- * indexing and querying documents. It currently exposes no API and is not visible
- * outside this package.</p>
+ * Reserved for Apache Lucene indexing and search.
  *
  * @see SolrExecutor
  */
 final class LuceneExecutor { //NOSONAR
-
-    /**
-     * Package-private constructor; reserved for a future implementation.
-     */
-    LuceneExecutor() {
-        // placeholder class - reserved for a future implementation
-    }
 }

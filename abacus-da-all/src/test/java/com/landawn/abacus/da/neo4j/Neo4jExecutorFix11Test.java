@@ -2,22 +2,23 @@ package com.landawn.abacus.da.neo4j;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.atLeastOnce;
-import static org.mockito.Mockito.doReturn;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.function.Consumer;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -30,6 +31,7 @@ import org.neo4j.ogm.metadata.MetaData;
 import org.neo4j.ogm.request.GraphRowListModelRequest;
 import org.neo4j.ogm.request.Request;
 import org.neo4j.ogm.request.RestModelRequest;
+import org.neo4j.ogm.session.Session;
 import org.neo4j.ogm.session.SessionFactory;
 import org.neo4j.ogm.transaction.AbstractTransaction;
 
@@ -37,14 +39,7 @@ import com.landawn.abacus.da.neo4j.Neo4jExecutorDeepReview2026OgmContractTest.Ad
 import com.landawn.abacus.da.neo4j.Neo4jExecutorDeepReview2026OgmContractTest.Owner;
 import com.landawn.abacus.da.neo4j.Neo4jExecutorDeepReview2026OgmContractTest.Pet;
 
-/**
- * When the session factory's metadata cannot tell whether the loaded/counted class is a relationship entity
- * ({@code SessionFactory.metaData()}, {@code MetaData.classInfo} or {@code MetaData.isRelationshipEntity} throws a
- * {@link RuntimeException}), {@link Neo4jExecutor} still sends copies of the caller's filters, but without resetting the
- * first start-node/end-node {@code AND}: the failure is not raised by the executor, and Neo4j-OGM (whose session uses its own
- * metadata) renders the filters exactly as it would without the executor. Driven against a real OGM {@link SessionFactory}
- * whose {@link Driver} is mocked (no database), for {@code count} and a {@code Filters} {@code loadAll} overload.
- */
+/** Checks that relationship filters use the mapping of the session that generates the Cypher. */
 public class Neo4jExecutorFix11Test {
 
     private static final String PREFIX = Neo4jExecutorDeepReview2026OgmContractTest.class.getName() + "$";
@@ -123,68 +118,87 @@ public class Neo4jExecutorFix11Test {
                 () -> assertNull(ownerName.getOwnerEntityType()), () -> assertNull(years.getOwnerEntityType()));
     }
 
-    private void assertNotReset() {
-        assertAll(() -> assertEquals(2, countStatements.size()), () -> assertEquals(1, loadStatements.size()),
-                () -> assertTrue(countStatements.get(0).contains("WHERE ( AND n.`name` = $`owner_name_1` ) AND r0.`years` > $`years_0`"),
-                        countStatements.get(0)),
-                () -> assertTrue(loadStatements.get(0).contains("WHERE ( AND n.`name` = $`owner_name_1` ) AND r0.`years` > $`years_0`"), loadStatements.get(0)),
-                () -> assertTrue(countStatements.get(1).contains("WHERE ( AND m.`name` = $`pet_name_1` ) AND r0.`years` > $`years_0`"),
-                        countStatements.get(1)));
-    }
-
-    /**
-     * The contrast case: with readable metadata the first start-node and end-node {@code AND} are reset, so the statements
-     * are valid Cypher.
-     */
-    @Test
-    public void readableMetadataResetsFirstNodeFilterOperators() {
-        countAndLoad(new Neo4jExecutor(petFactory()));
-
+    private void assertNormalized() {
         assertAll(() -> assertEquals(2, countStatements.size()), () -> assertEquals(1, loadStatements.size()),
                 () -> assertTrue(countStatements.get(0).contains("WHERE ( n.`name` = $`owner_name_1` ) AND r0.`years` > $`years_0`"), countStatements.get(0)),
                 () -> assertTrue(loadStatements.get(0).contains("WHERE ( n.`name` = $`owner_name_1` ) AND r0.`years` > $`years_0`"), loadStatements.get(0)),
-                () -> assertTrue(countStatements.get(1).contains("WHERE ( m.`name` = $`pet_name_1` ) AND r0.`years` > $`years_0`"), countStatements.get(1)));
+                () -> assertTrue(
+                        countStatements.get(1).contains("$Pet`) WHERE n.`name` = $`name_1` WITH n MATCH (n)<-[r0:`ADOPTED`]-(m) WHERE r0.`years` > $`years_0`"),
+                        countStatements.get(1)));
     }
 
-    /**
-     * {@code SessionFactory.metaData()} throws: count and loadAll do not fail with that exception; they send the copies
-     * without the reset, and Neo4j-OGM renders its own {@code WHERE ( AND ...}.
-     */
     @Test
-    public void metaDataFailureSendsCopiesWithoutReset() {
+    public void readableMetadataResetsFirstNodeFilterOperators() {
+        countAndLoad(new Neo4jExecutor(petFactory()));
+        assertNormalized();
+    }
+
+    @Test
+    public void activeSessionStillNormalizesWhenFactoryMetadataIsUnavailable() {
         final SessionFactory factory = spy(petFactory());
         doThrow(new IllegalStateException("metadata unavailable")).when(factory).metaData();
 
         countAndLoad(new Neo4jExecutor(factory));
 
-        verify(factory, atLeastOnce()).metaData();
-        assertNotReset();
+        verify(factory, never()).metaData();
+        assertNormalized();
     }
 
-    /** {@code MetaData.classInfo} or {@code MetaData.isRelationshipEntity} throws: the same fallback as a failing {@code metaData()}. */
     @Test
-    public void classInfoOrIsRelationshipEntityFailureSendsCopiesWithoutReset() {
-        final List<Consumer<MetaData>> failures = List.of(metaData -> when(metaData.classInfo(anyString())).thenThrow(new IllegalStateException("classInfo")),
-                metaData -> {
-                    // a real ClassInfo, so the classification is reached
-                    final MetaData real = petFactory().metaData();
-                    when(metaData.classInfo(anyString())).thenAnswer(invocation -> real.classInfo((String) invocation.getArgument(0)));
-                    when(metaData.isRelationshipEntity(anyString())).thenThrow(new IllegalStateException("isRelationshipEntity"));
-                });
+    public void customSessionCanUseTheFactoryMapping() {
+        final SessionFactory real = petFactory();
+        final SessionFactory factory = mock(SessionFactory.class);
+        // A decorator that exposes only Session cannot provide Neo4jSession.metaData().
+        final Session decorated = mock(Session.class, delegatesTo(real.openSession()));
+        when(factory.openSession()).thenReturn(decorated);
+        when(factory.metaData()).thenReturn(real.metaData());
 
-        for (final Consumer<MetaData> failure : failures) {
-            countStatements.clear();
-            loadStatements.clear();
+        countAndLoad(new Neo4jExecutor(factory));
+        assertNormalized();
+    }
 
-            final MetaData metaData = mock(MetaData.class);
-            failure.accept(metaData);
-            final SessionFactory factory = spy(petFactory());
-            doReturn(metaData).when(factory).metaData();
+    @Test
+    public void customSessionCanHandleFiltersWhenItsFactoryCannotClassifyTheTarget() {
+        final SessionFactory factory = mock(SessionFactory.class);
+        final Session session = mock(Session.class);
+        final MetaData metadata = mock(MetaData.class);
+        when(factory.openSession()).thenReturn(session);
+        when(factory.metaData()).thenReturn(metadata);
+        when(metadata.classInfo(Adoption.class.getName())).thenThrow(new IllegalStateException("unsupported metadata lookup"));
 
-            countAndLoad(new Neo4jExecutor(factory));
+        final Filter original = new Filter("years", ComparisonOperator.EQUALS, 7);
+        when(session.count(eq(Adoption.class), any())).thenAnswer(call -> {
+            assertNotSame(original, call.<Iterable<Filter>> getArgument(1).iterator().next());
+            return 1L;
+        });
+        when(session.loadAll(eq(Adoption.class), any(Filter.class))).thenAnswer(call -> {
+            assertNotSame(original, call.getArgument(1));
+            return List.of();
+        });
+        final Neo4jExecutor executor = new Neo4jExecutor(factory);
+        assertEquals(1L, executor.count(Adoption.class, List.of(original)));
+        assertTrue(executor.loadAll(Adoption.class, original).isEmpty());
+        verify(session, times(2)).clear();
+        verify(factory).openSession();
+    }
 
-            verify(factory, atLeastOnce()).metaData();
-            assertNotReset();
-        }
+    @Test
+    public void customSessionWithoutMetadataStillReceivesCopies() {
+        final SessionFactory factory = mock(SessionFactory.class);
+        final Session session = mock(Session.class);
+        when(factory.openSession()).thenReturn(session);
+        when(factory.metaData()).thenThrow(new IllegalStateException("custom mapping"));
+
+        final Filter original = nested("owner", Owner.class, new Filter("name", ComparisonOperator.EQUALS, "bob"));
+        when(session.count(eq(Adoption.class), any())).thenAnswer(call -> {
+            final Filter copy = call.<Iterable<Filter>> getArgument(1).iterator().next();
+            assertNotSame(original, copy);
+            assertEquals("owner", copy.getNestedPropertyName());
+            assertEquals(BooleanOperator.NONE, copy.getBooleanOperator());
+            return 1L;
+        });
+
+        assertEquals(1L, new Neo4jExecutor(factory).count(Adoption.class, List.of(original)));
+        assertNull(original.getOwnerEntityType());
     }
 }

@@ -26,8 +26,6 @@ import com.landawn.abacus.da.cs;
 import com.landawn.abacus.da.cassandra.AsyncCassandraExecutorBase;
 import com.landawn.abacus.util.ContinuableFuture;
 import com.landawn.abacus.util.N;
-import com.landawn.abacus.util.u.Nullable;
-import com.landawn.abacus.util.u.Optional;
 import com.landawn.abacus.util.stream.Stream;
 
 /**
@@ -36,7 +34,8 @@ import com.landawn.abacus.util.stream.Stream;
  * <p>This executor exposes the same set of operations as {@link CassandraExecutor} but returns each
  * result wrapped in a {@link ContinuableFuture}, executing statements through the driver's
  * {@code executeAsync} API. Instances are obtained from {@link CassandraExecutor#async()}, and
- * the backing synchronous executor can be retrieved via {@link #sync()}.</p>
+ * the backing synchronous executor can be retrieved via {@link #sync()}. Finish using the returned futures
+ * and streams before closing that executor.</p>
  *
  * <p><b>Naming convention:</b> method names are identical to the synchronous {@link CassandraExecutor}
  * (the abacus "house" CRUD vocabulary: {@code get}/{@code gett}, {@code findFirst}, {@code list},
@@ -62,8 +61,6 @@ import com.landawn.abacus.util.stream.Stream;
 @Deprecated
 public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row, ResultSet, Statement, PreparedStatement, BatchStatement.Type> {
 
-    private final CassandraExecutor cassandraExecutor;
-
     /**
      * Package-private constructor invoked by {@link CassandraExecutor#async()}; not intended for
      * direct use.
@@ -73,7 +70,6 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
      */
     AsyncCassandraExecutor(final CassandraExecutor cassandraExecutor) throws IllegalArgumentException {
         super(cassandraExecutor);
-        this.cassandraExecutor = cassandraExecutor;
     }
 
     /**
@@ -97,50 +93,7 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
      */
     @Override
     public CassandraExecutor sync() {
-        return cassandraExecutor;
-    }
-
-    /**
-     * Asynchronously executes the given CQL query and returns a future that completes with a
-     * {@link Stream} where each row is exposed as an {@link Object} array of column values.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * AsyncCassandraExecutor async = executor.async();
-     *
-     * // Typical: bind a positional parameter, then consume the streamed rows.
-     * ContinuableFuture<Stream<Object[]>> future =
-     *     async.stream("SELECT id, name FROM users WHERE status = ?", "active");
-     * Stream<Object[]> rows = future.get();               // blocks until the query completes
-     * rows.forEach(row -> System.out.println(row[0] + "=" + row[1]));
-     *
-     * // Typical: chain transformations off the future without blocking the caller.
-     * ContinuableFuture<Long> count = async.stream("SELECT id FROM users").map(Stream::count); // future of the row count
-     *
-     * // Edge: no matching rows -> the future completes with an empty Stream.
-     * long n = async.stream("SELECT id FROM users WHERE id = ?", -1).map(Stream::count).get(); // n == 0
-     *
-     * // Edge: the statement is prepared synchronously before the async call is issued, so a
-     * // malformed query throws directly from async.stream(...) (not from a later get()).
-     * async.stream("SELECT FROM");                        // throws the driver parse failure synchronously
-     * }</pre>
-     *
-     * @param query the CQL query to execute
-     * @param parameters the parameter values to bind (positional values, or a single {@code Object[]}, {@code Collection},
-     *                   {@code Map}, or JavaBean parameter bundle)
-     * @return a future that completes with a Stream of {@code Object[]} rows; further result pages are fetched
-     *         (blocking) while the stream is consumed, so a page-fetch or row-mapping failure is thrown by the stream's terminal
-     *         operation rather than reported by the future
-     * @throws IllegalArgumentException if {@code query} is {@code null}, the CQL contains malformed or mixed
-     *         parameter markers, the supplied parameter count or names do not match the prepared statement, or a parameter value is
-     *         rejected when converted to its column's type (see <i>Number Conversion</i> and <i>Date, Timestamp, Inet and Blob
-     *         Conversion</i> in {@link CassandraExecutor})
-     * @throws RuntimeException if synchronous CQL preparation or parameter binding fails, or the driver rejects request
-     *         submission; failures after submission are reported by the returned future
-     */
-    @Override
-    public ContinuableFuture<Stream<Object[]>> stream(final String query, final Object... parameters) throws IllegalArgumentException, RuntimeException {
-        return super.stream(query, parameters);
+        return (CassandraExecutor) cassandraExecutor;
     }
 
     /**
@@ -190,7 +143,7 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
         N.checkArgNotNull(query, cs.query);
         N.checkArgNotNull(rowMapper, cs.rowMapper);
 
-        return execute(query, parameters).map(memoize(resultSet -> Stream.of(resultSet.iterator()).map(cassandraExecutor.createRowMapper(rowMapper))));
+        return execute(query, parameters).map(memoize(resultSet -> Stream.of(resultSet.iterator()).map(sync().createRowMapper(rowMapper))));
     }
 
     /**
@@ -236,176 +189,7 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
         N.checkArgNotNull(statement, cs.statement);
         N.checkArgNotNull(rowMapper, cs.rowMapper);
 
-        return execute(statement).map(memoize(resultSet -> Stream.of(resultSet.iterator()).map(cassandraExecutor.createRowMapper(rowMapper))));
-    }
-
-    /**
-     * Asynchronously executes the given CQL query and returns a future that completes with the
-     * first row mapped to an instance of {@code targetClass}, or an empty {@link Optional} if
-     * no row is returned.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * AsyncCassandraExecutor async = executor.async();
-     *
-     * // Typical: fetch and map the first matching row to an entity.
-     * ContinuableFuture<Optional<User>> future =
-     *     async.findFirst(User.class, "SELECT * FROM users WHERE id = ?", 42);
-     * Optional<User> user = future.get();                   // blocks until the query completes
-     * user.ifPresent(u -> System.out.println(u.getName())); // prints the name only when a row was found
-     *
-     * // Typical: provide a default off the future without blocking, via map.
-     * ContinuableFuture<String> name = async.findFirst(User.class, "SELECT * FROM users WHERE id = ?", 42)
-     *     .map(opt -> opt.map(User::getName).orElse("unknown")); // future of the name, or "unknown" if absent
-     *
-     * // Edge: no matching row -> the future completes with an empty Optional.
-     * Optional<User> missing = async.findFirst(User.class, "SELECT * FROM users WHERE id = ?", -1).get();
-     * boolean empty = missing.isEmpty();                  // returns true
-     *
-     * // Edge: the statement is prepared synchronously before the async call is issued, so a
-     * // malformed query throws directly from async.findFirst(...) (not from a later get()).
-     * async.findFirst(User.class, "SELECT FROM users");   // throws the driver parse failure synchronously
-     * }</pre>
-     *
-     * @param <T> the result type
-     * @param targetClass the class to map the first row to (must not be {@code null})
-     * @param query the CQL query to execute
-     * @param parameters the parameter values to bind (positional values, or a single {@code Object[]}, {@code Collection},
-     *                   {@code Map}, or JavaBean parameter bundle)
-     * @return a future that completes with an {@code Optional} of the first mapped row, or empty
-     *         if no row exists; if the first row maps to {@code null} (for example, a {@code NULL} column
-     *         read into a single-value reference type), {@code get()} throws an {@code ExecutionException}
-     *         whose cause is a {@link NullPointerException}, and if {@code targetClass} is a single-value type but the
-     *         first row does not have exactly one column, the cause is an {@link IllegalArgumentException}
-     * @throws IllegalArgumentException if {@code targetClass} or {@code query} is {@code null}, the CQL contains malformed or mixed
-     *         parameter markers, the supplied parameter count or names do not match the prepared statement, or a parameter value is
-     *         rejected when converted to its column's type (see <i>Number Conversion</i> and <i>Date, Timestamp, Inet and Blob
-     *         Conversion</i> in {@link CassandraExecutor})
-     * @throws RuntimeException if synchronous CQL preparation or parameter binding fails, or the driver rejects request
-     *         submission; failures after submission are reported by the returned future
-     */
-    @Override
-    public <T> ContinuableFuture<Optional<T>> findFirst(final Class<T> targetClass, final String query, final Object... parameters)
-            throws IllegalArgumentException, RuntimeException {
-        return super.findFirst(targetClass, query, parameters);
-    }
-
-    /**
-     * Asynchronously executes the given CQL query and returns a future that completes with a
-     * single value from the first column of the first row converted to {@code valueClass}, or
-     * an empty {@link Nullable} if no row is returned. The value may be {@code null}.
-     *
-     * <p><b>Empty vs. present semantics:</b> the future completes with {@code Nullable.empty()} <i>only</i> when the
-     * query produces no rows. If a row exists but the column is {@code NULL}, the value maps to the default value of
-     * {@code valueClass}: a primitive class token yields the primitive default (for example, {@code int.class} yields
-     * {@code Nullable.of(0)}), a type whose default is not {@code null}, such as {@code Optional}, {@code Nullable} or
-     * {@code OptionalInt}, yields its empty value (for example, {@code Optional.class} yields
-     * {@code Nullable.of(Optional.empty())}), and a wrapper or other reference type yields a <i>present-but-null</i>
-     * {@code Nullable} ({@code Nullable.of(null)}). Use a wrapper class such as {@code Integer.class} to preserve
-     * a {@code NULL} integer value.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * AsyncCassandraExecutor async = executor.async();
-     *
-     * // Typical: read one scalar column from the first row.
-     * ContinuableFuture<Nullable<String>> future =
-     *     async.queryForSingleValue(String.class, "SELECT name FROM users WHERE id = ?", 42);
-     * String name = future.get().orElse("unknown");       // blocks, then unwraps with a default
-     *
-     * // Typical: convert the column to a numeric type.
-     * Nullable<Integer> age =
-     *     async.queryForSingleValue(Integer.class, "SELECT age FROM users WHERE id = ?", 42).get();
-     *
-     * // Edge: no matching row -> the future completes with an empty Nullable.
-     * Nullable<String> none =
-     *     async.queryForSingleValue(String.class, "SELECT name FROM users WHERE id = ?", -1).get();
-     * boolean empty = none.isEmpty();                      // returns true
-     *
-     * // Edge: a row exists but the column is SQL NULL -> present Nullable holding null (NOT empty).
-     * Nullable<String> sqlNull =
-     *     async.queryForSingleValue(String.class, "SELECT middle_name FROM users WHERE id = ?", 42).get();
-     * boolean presentButNull = sqlNull.isPresent() && sqlNull.orElse("x") == null; // distinguishes null from "no row"
-     * }</pre>
-     *
-     * @param <V> the value type
-     * @param valueClass the class to convert the single value to (must not be {@code null})
-     * @param query the CQL query to execute
-     * @param parameters the parameter values to bind (positional values, or a single {@code Object[]}, {@code Collection},
-     *                   {@code Map}, or JavaBean parameter bundle)
-     * @return a future that completes with a <i>present</i> {@code Nullable} holding the converted column value (the
-     *         default value of {@code valueClass}, as described above, for a {@code NULL} column) when at least one row
-     *         is returned, or {@code Nullable.empty()} if no row exists
-     * @throws IllegalArgumentException if {@code valueClass} or {@code query} is {@code null}, the CQL contains malformed or mixed
-     *         parameter markers, the supplied parameter count or names do not match the prepared statement, or a parameter value is
-     *         rejected when converted to its column's type (see <i>Number Conversion</i> and <i>Date, Timestamp, Inet and Blob
-     *         Conversion</i> in {@link CassandraExecutor})
-     * @throws RuntimeException if synchronous CQL preparation or parameter binding fails, or the driver rejects request
-     *         submission; failures after submission are reported by the returned future
-     */
-    @Override
-    public <V> ContinuableFuture<Nullable<V>> queryForSingleValue(final Class<V> valueClass, final String query, final Object... parameters)
-            throws IllegalArgumentException, RuntimeException {
-        return super.queryForSingleValue(valueClass, query, parameters);
-    }
-
-    /**
-     * Asynchronously executes the given CQL query and returns a future that completes with a
-     * non-{@code null} value from the first column of the first row converted to
-     * {@code valueClass}, or an empty {@link Optional} if no row is returned. If a row is returned
-     * but the converted value is {@code null}, {@code get()} throws an {@code ExecutionException} whose cause is a
-     * {@link NullPointerException} (an {@link Optional} cannot hold {@code null}).
-     *
-     * <p>A {@code NULL} column maps to the default value of {@code valueClass}: the primitive default for a primitive
-     * class token (for example, {@code int.class} yields {@code Optional.of(0)}), an empty value for a type whose
-     * default is not {@code null} such as {@code Optional}, {@code Nullable} or {@code OptionalInt} (for example,
-     * {@code OptionalInt.class} yields {@code Optional.of(OptionalInt.empty())}), and {@code null} for a wrapper or
-     * other reference type, which fails the future as described above.
-     * Use {@link #queryForSingleValue(Class, String, Object...)} (which returns {@link Nullable}) with a wrapper or
-     * other reference target whose default is {@code null} (not an {@code Optional}-like type) to preserve {@code NULL}.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * AsyncCassandraExecutor async = executor.async();
-     *
-     * // Typical: read a column that is expected to be non-null when the row exists.
-     * ContinuableFuture<Optional<Long>> future =
-     *     async.queryForSingleNonNull(Long.class, "SELECT COUNT(*) FROM users WHERE status = ?", "active");
-     * long total = future.get().orElse(0L);               // blocks, then unwraps with a default
-     *
-     * // Typical: map the value off the future without blocking.
-     * ContinuableFuture<String> label = async.queryForSingleNonNull(String.class, "SELECT name FROM users WHERE id = ?", 42)
-     *     .map(opt -> opt.orElse("unknown")); // future of the name, or "unknown" if absent
-     *
-     * // Edge: no matching row -> the future completes with an empty Optional.
-     * Optional<String> none = async.queryForSingleNonNull(String.class, "SELECT name FROM users WHERE id = ?", -1).get();
-     * boolean empty = none.isEmpty();                      // returns true
-     *
-     * // Edge: a row exists but the column is SQL NULL -> Optional.of(null) throws NullPointerException.
-     * // For this ContinuableFuture the mapping runs inside get(), which reports the failure as an
-     * // ExecutionException whose cause is that NullPointerException.
-     * Optional<String> ignored = async.queryForSingleNonNull(String.class, "SELECT middle_name FROM users WHERE id = ?", 42).get(); // throws ExecutionException
-     * }</pre>
-     *
-     * @param <V> the value type
-     * @param valueClass the class to convert the single value to (must not be {@code null})
-     * @param query the CQL query to execute
-     * @param parameters the parameter values to bind (positional values, or a single {@code Object[]}, {@code Collection},
-     *                   {@code Map}, or JavaBean parameter bundle)
-     * @return a future that completes with an {@code Optional} of the non-null value, or empty
-     *         if no row exists; primitive targets receive their default for {@code NULL}; if the converted value is
-     *         {@code null}, {@code get()} throws an {@code ExecutionException} whose cause is a {@link NullPointerException}
-     * @throws IllegalArgumentException if {@code valueClass} or {@code query} is {@code null}, the CQL contains malformed or mixed
-     *         parameter markers, the supplied parameter count or names do not match the prepared statement, or a parameter value is
-     *         rejected when converted to its column's type (see <i>Number Conversion</i> and <i>Date, Timestamp, Inet and Blob
-     *         Conversion</i> in {@link CassandraExecutor})
-     * @throws RuntimeException if synchronous CQL preparation or parameter binding fails, or the driver rejects request
-     *         submission; failures after submission are reported by the returned future
-     */
-    @Override
-    public <V> ContinuableFuture<Optional<V>> queryForSingleNonNull(final Class<V> valueClass, final String query, final Object... parameters)
-            throws IllegalArgumentException, RuntimeException {
-        return super.queryForSingleNonNull(valueClass, query, parameters);
+        return execute(statement).map(memoize(resultSet -> Stream.of(resultSet.iterator()).map(sync().createRowMapper(rowMapper))));
     }
 
     /**
@@ -446,7 +230,7 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
      */
     @Override
     public ContinuableFuture<ResultSet> execute(final String query) throws IllegalArgumentException, RuntimeException {
-        return ContinuableFuture.wrap(cassandraExecutor.session().executeAsync(cassandraExecutor.prepareStatement(query)));
+        return execute(sync().prepareStatement(query));
     }
 
     /**
@@ -491,7 +275,7 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
      */
     @Override
     public ContinuableFuture<ResultSet> execute(final String query, final Object... parameters) throws IllegalArgumentException, RuntimeException {
-        return ContinuableFuture.wrap(cassandraExecutor.session().executeAsync(cassandraExecutor.prepareStatement(query, parameters)));
+        return execute(sync().prepareStatement(query, parameters));
     }
 
     /**
@@ -533,7 +317,7 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
      */
     @Override
     public ContinuableFuture<ResultSet> execute(final String query, final Map<String, Object> parameters) throws IllegalArgumentException, RuntimeException {
-        return ContinuableFuture.wrap(cassandraExecutor.session().executeAsync(cassandraExecutor.prepareStatement(query, parameters)));
+        return execute(sync().prepareStatement(query, parameters));
     }
 
     /**
@@ -576,6 +360,6 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
     public ContinuableFuture<ResultSet> execute(final Statement statement) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(statement, cs.statement);
 
-        return ContinuableFuture.wrap(cassandraExecutor.session().executeAsync(statement));
+        return ContinuableFuture.wrap(sync().session().executeAsync(statement));
     }
 }

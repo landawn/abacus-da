@@ -1079,6 +1079,8 @@ public class CqlBuilderTest extends TestBase {
                 () -> assertEquals("UPDATE \"order\" SET \"desc\" = ? WHERE ID = ? IF \"token\" = ?",
                         PAC.update("ORDER").set("DESC").where(Filters.eq("id", 1)).onlyIf(Filters.eq("Token", 2)).build().query()),
                 () -> assertEquals("SELECT \"desc\" FROM ks.\"order\"", PSB.select("Desc").from("ks.order").build().query()),
+                () -> assertEquals("SELECT \"add\", \"and\", \"asc\", adc, a_c, a2c FROM \"columnfamily\".\"by\"",
+                        PSB.select("ADD", "AnD", "asc", "adc", "a_c", "a2c").from("ColumnFamily.BY").build().query()),
                 () -> assertEquals("INSERT INTO ks.\"order\" (\"desc\", group) VALUES (?, ?)",
                         ParsedCql.parse(NSC.insert("desc", "group").into("ks.\"order\"").build().query()).parameterizedCql()),
                 () -> assertEquals("DELETE FROM \"from\" WHERE \"where\" = ?", PSC.deleteFrom("from").where(Filters.eq("where", 1)).build().query()),

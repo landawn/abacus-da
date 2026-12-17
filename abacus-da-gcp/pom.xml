@@ -25,6 +25,10 @@
 			<artifactId>abacus-query</artifactId>
 		</dependency>
 		<dependency>
+			<groupId>com.google.guava</groupId>
+			<artifactId>guava</artifactId>
+		</dependency>
+		<dependency>
 			<groupId>com.google.cloud</groupId>
 			<artifactId>google-cloud-bigquery</artifactId>
 		</dependency>
@@ -40,6 +44,14 @@
 					<includes>
 						<include>com/landawn/abacus/da/gcp/**</include>
 						<include>com/landawn/abacus/da/cs.java</include>
+						<include>com/landawn/abacus/da/ContainerTypes.java</include>
+						<include>com/landawn/abacus/da/DottedPaths.java</include>
+						<include>com/landawn/abacus/da/JsonBuffers.java</include>
+						<include>com/landawn/abacus/da/NumberText.java</include>
+						<include>com/landawn/abacus/da/RowContainers.java</include>
+						<include>com/landawn/abacus/da/StoredJson.java</include>
+						<include>com/landawn/abacus/da/TypedJson.java</include>
+						<include>com/landawn/abacus/da/ValueWrappers.java</include>
 					</includes>
 				</configuration>
 			</plugin>
@@ -50,6 +62,14 @@
 					<includes>
 						<include>com/landawn/abacus/da/gcp/**</include>
 						<include>com/landawn/abacus/da/cs.java</include>
+						<include>com/landawn/abacus/da/ContainerTypes.java</include>
+						<include>com/landawn/abacus/da/DottedPaths.java</include>
+						<include>com/landawn/abacus/da/JsonBuffers.java</include>
+						<include>com/landawn/abacus/da/NumberText.java</include>
+						<include>com/landawn/abacus/da/RowContainers.java</include>
+						<include>com/landawn/abacus/da/StoredJson.java</include>
+						<include>com/landawn/abacus/da/TypedJson.java</include>
+						<include>com/landawn/abacus/da/ValueWrappers.java</include>
 					</includes>
 				</configuration>
 			</plugin>

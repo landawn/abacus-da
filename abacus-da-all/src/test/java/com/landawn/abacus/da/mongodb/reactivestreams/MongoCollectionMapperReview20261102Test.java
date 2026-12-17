@@ -40,16 +40,14 @@ import org.junit.jupiter.api.Test;
 import org.reactivestreams.Subscriber;
 
 import com.landawn.abacus.da.MockitoTestBase;
-import com.landawn.abacus.da.mongodb.MongoDBBase;
 import com.mongodb.reactivestreams.client.AggregatePublisher;
 import com.mongodb.reactivestreams.client.MongoCollection;
 
 import reactor.core.publisher.Flux;
 
 /**
- * Review 2026-11-02 of the reactive {@link MongoCollectionMapper}: its private copy of the BSON-value row-type rule, the
- * single-value routing it shares with the executors and the blocking mapper, and the {@code distinct} pipeline for the BSON
- * document and container row types.
+ * Checks the reactive mapper's single-value routing and the {@code distinct} pipeline for BSON scalars,
+ * documents and container row types.
  */
 public class MongoCollectionMapperReview20261102Test extends MockitoTestBase {
 
@@ -76,14 +74,17 @@ public class MongoCollectionMapperReview20261102Test extends MockitoTestBase {
         return method;
     }
 
-    /** The copy exists only because MongoDBBase's rule is package-private; it must not drift from it. */
+    /** A BSON scalar must receive the leaf even if it has bean accessors. A projection would re-nest the dotted path. */
     @Test
-    public void testBsonValueClassCopyMatchesMongoDBBase() throws Exception {
-        final Method copy = staticMethod(MongoCollectionMapper.class, "isBsonValueClass");
-        final Method base = staticMethod(MongoDBBase.class, "isBsonValueClass");
+    public void testDistinctBsonScalarsReadTheGroupKeyDirectly() {
+        final List<List<? extends Bson>> pipelines = new ArrayList<>();
+        final MongoCollectionExecutor executor = executor(pipelines, List.of());
+        final Document group = new Document("$group", new Document("_id", "$a.b"));
 
-        for (final Class<?> type : TYPES) {
-            assertEquals(base.invoke(null, type), copy.invoke(null, type), type::getName);
+        for (final Class<?> type : List.of(Binary.class, Code.class, CodeWithScope.class, Symbol.class, BsonString.class, BsonInt32.class, BsonBinary.class,
+                BsonRegularExpression.class, BsonNull.class, BsonValue.class)) {
+            new MongoCollectionMapper<>(executor, type).distinct("a.b").blockLast();
+            assertEquals(List.of(group), pipelines.getLast(), type::getName);
         }
     }
 

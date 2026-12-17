@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.UUID;
+import java.util.function.UnaryOperator;
 
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.CellScanner;
@@ -111,6 +112,17 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
         super(mutation);
     }
 
+    static <M extends Mutation> M copyMutation(final M source, final String name, final UnaryOperator<M> constructor) {
+        N.checkArgNotNull(source, name);
+
+        // HBase 2.x's Mutation copy constructor drops the WAL policy. A copy must honor the
+        // caller's explicit durability even when the table uses a different default.
+        final Durability durability = N.checkArgNotNull(source.getDurability(), cs.durability);
+        final M copy = constructor.apply(source);
+        copy.setDurability(durability);
+        return copy;
+    }
+
     /**
      * Returns the wrapped HBase {@link Mutation}.
      *
@@ -120,12 +132,8 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
         return (Mutation) op;
     }
 
-    // Converts the Object value has(family, qualifier, [ts,] value) looks for to the bytes this kind of mutation queues for it.
-    // WHY not toValueBytes for every mutation: its escape of a wrapped byte[] (an empty array as "[]", the two bytes "[]" as
-    // "[91, 93]") is the form of a whole cell that a wrapper-of-byte[] property reads back, which only a Put queues (AnyPut
-    // overrides this with it). An Append queues a fragment to concatenate, an Increment an 8-byte amount and a Delete a marker
-    // without a value: has(...) with a wrapped array compared the escaped text with them, so it missed a queued empty fragment
-    // or an amount whose eight bytes happen to be such text ("[11, 22]").
+    // Appends compare raw fragments and deletes compare markers. Puts and increments
+    // override this for escaped binary values and binary long amounts respectively.
     byte[] toQueuedValueBytes(final Object value) throws RuntimeException {
         return HBaseExecutor.toRawBytes(value);
     }
@@ -139,23 +147,9 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * @param familyCountBefore {@code familyCellMap.size()} read immediately before the failed call
      * @param family the family the failed call was adding to
      */
-    // WHY: HBase registers the family's (new, empty) cell list in the family map BEFORE it builds the cell or delete marker, so an
-    // add that then fails (a family over 127 bytes, an oversized row, qualifier or cell...) leaves an EMPTY
-    // cell list behind, and a caller that catches the exception and keeps using the mutation sees a family without a cell:
-    // - Put: isEmpty() == false and numFamilies() == 1, so HBase's client check that rejects an empty put ("No columns to put")
-    //   lets it through;
-    // - Increment: hasFamilies()/numFamilies() report the family, so the "zero columns specified" check lets it through;
-    // - Delete: isEmpty() turns false while size() stays 0, and the server decodes the sent delete as a phantom WHOLE-ROW delete.
-    // Only the entry the failed call added is removed, and only while it is still empty; an entry that existed before the call is
-    // never touched (HBase's Delete.addFamily clears its cells on success; AnyDelete.addFamily runs the marker's checks before
-    // delegating, see AnyDelete.checkFamilyMarker, so a FAILED call no longer clears them, also for a family that a family-map
-    // factory or a copied native mutation brought in unchecked (an oversized family name) or the oversized row of a copied
-    // native mutation).
-    // The family count, not a containsKey/get before the call, tells whether the call added the entry (one call adds no other
-    // family): it is free on this per-cell path and never throws, whereas a key lookup on a family map not ordered by
-    // Bytes.BYTES_COMPARATOR (AnyDelete.of(row, ts, familyMap) retains the caller's map) fails with ClassCastException or
-    // NullPointerException BEFORE HBase's own argument checks (negative timestamp, null family) could raise their
-    // IllegalArgumentException. The get below runs only after the map has grown, i.e. after it accepted this key.
+    // HBase inserts a family entry before building the cell. An empty list can make a put or increment
+    // look nonempty and a delete look like a whole-row delete. Check the size first so a failed add
+    // never removes a pre-existing entry or looks up a key the supplied map rejected.
     static void cleanupAddedEmptyFamily(final NavigableMap<byte[], List<Cell>> familyCellMap, final int familyCountBefore, final byte[] family) {
         if (familyCellMap.size() > familyCountBefore) {
             final List<Cell> cells = familyCellMap.get(family);
@@ -174,16 +168,22 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * @return {@code row}
      * @throws IllegalArgumentException if {@code row} is longer than {@link HConstants#MAX_ROW_LENGTH} bytes
      */
-    // WHY: HBase's Mutation(byte[], long, NavigableMap) constructor, behind Delete/Increment/Append(row, ts, familyMap), checks
-    // only that the row is not null or empty, not the maximum length every other constructor enforces. An oversized row was
-    // accepted, and every later add then failed while building its cell, AFTER Delete.addFamily had cleared the existing
-    // family's cells: the delete was left with a family without cells (isEmpty() false, size() 0), a phantom whole-row delete.
+    // The native family-map constructor omits the row length check. Detect an oversized row
+    // before a later call such as Delete.addFamily can discard the family's existing cells.
     static byte[] checkRowLength(final byte[] row) throws IllegalArgumentException {
         if (row != null && row.length > HConstants.MAX_ROW_LENGTH) {
             throw new IllegalArgumentException("Row length " + row.length + " is > " + HConstants.MAX_ROW_LENGTH);
         }
 
         return row;
+    }
+
+    // The native family-map constructor bypasses Mutation.setTimestamp's range check.
+    static long checkTimestamp(final long timestamp) {
+        if (timestamp < 0) {
+            throw new IllegalArgumentException("Timestamp cannot be negative. ts=" + timestamp);
+        }
+        return timestamp;
     }
 
     /**
@@ -260,7 +260,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
 
         mutation().setDurability(durability);
 
-        return (AM) this;
+        return self();
     }
 
     /**
@@ -270,8 +270,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * prefer the family-specific {@link #get(String, String)} or the dedicated subclass APIs for
      * normal use.
      *
-     * @return the family-to-cell {@link NavigableMap} held by the wrapped mutation; never
-     *         {@code null}, but may be empty
+     * @return the live family map, possibly empty or {@code null} if cleared by a native setter
      * @see Cell
      * @see #get(String, String)
      * @see #cellScanner()
@@ -312,7 +311,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
     public AM setTimestamp(final long timestamp) throws IllegalArgumentException {
         mutation().setTimestamp(timestamp);
 
-        return (AM) this;
+        return self();
     }
 
     /**
@@ -346,7 +345,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
 
         mutation().setClusterIds(clusterIds);
 
-        return (AM) this;
+        return self();
     }
 
     /**
@@ -395,7 +394,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
 
         mutation().setCellVisibility(expression);
 
-        return (AM) this;
+        return self();
     }
 
     /**
@@ -430,7 +429,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
 
         mutation().setACL(user, perms);
 
-        return (AM) this;
+        return self();
     }
 
     /**
@@ -462,7 +461,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
 
         mutation().setACL(perms);
 
-        return (AM) this;
+        return self();
     }
 
     /**
@@ -504,7 +503,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
     public AM setTTL(final long ttl) throws UnsupportedOperationException {
         mutation().setTTL(ttl);
 
-        return (AM) this;
+        return self();
     }
 
     /**
@@ -632,46 +631,30 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
     }
 
     /**
-     * Returns {@code true} if a queued {@link Cell} matches the given family, qualifier, and
-     * value. The value is converted to bytes before comparison, as this kind of mutation queues it: via
-     * {@link HBaseExecutor#toValueBytes(Object)} on an {@link AnyPut}, via {@link HBaseExecutor#toRawBytes(Object)} on an
-     * {@link AnyAppend}, {@link AnyIncrement} or {@link AnyDelete} (the two differ only for a value wrapper holding a
-     * {@code byte[]}, see {@code value}).
+     * Checks whether a queued {@link Cell} matches the given family, qualifier and encoded value.
+     * Puts use the same encoding as {@link AnyPut#addColumn(String, String, Object)}. Appends and
+     * deletes compare raw bytes. Increments compare boxed integral amounts as binary longs.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * AnyPut put = AnyPut.of("user123");
-     * put.addColumn("profile", "name", "Alice");
+     * AnyPut put = AnyPut.of("user123").addColumn("profile", "name", "Alice");
+     * put.has("profile", "name", "Alice");                 // true
      *
-     * // Check if mutation will write specific value
-     * if (put.has("profile", "name", "Alice")) {
-     *     System.out.println("Mutation will write 'Alice' to name column");
-     * }
-     *
-     * // This would return false
-     * boolean hasBob = put.has("profile", "name", "Bob");
-     *
-     * // Trap: a primitive byte, short, char, int or long argument selects has(String, String, long) and is compared
-     * // with the cell timestamp, not the value. Box it to look for a numeric value.
-     * AnyPut counter = AnyPut.of("user123").addColumn("stats", "visits", 5);
-     * counter.has("stats", "visits", 5);                    // returns false (timestamp 5)
-     * counter.has("stats", "visits", Integer.valueOf(5));   // returns true
-     *
-     * // Trap: a boxed number is encoded as its decimal text, as AnyPut stored it above, but an AnyIncrement queues its
-     * // amounts as 8-byte longs. Look for an increment amount by its bytes.
+     * // A primitive third argument selects the timestamp overload. Box an amount to search for its value.
      * AnyIncrement increment = AnyIncrement.of("user123").addColumn("stats", "visits", 5L);
-     * increment.has("stats", "visits", Long.valueOf(5));    // returns false (the text "5" is one byte)
-     * increment.has("stats", "visits", Bytes.toBytes(5L));  // returns true
+     * increment.has("stats", "visits", 5L);                 // false (timestamp 5)
+     * increment.has("stats", "visits", Long.valueOf(5));    // true
+     * increment.has("stats", "visits", Bytes.toBytes(5L));  // true
      * }</pre>
      *
      * @param family the column-family name
      * @param qualifier the column-qualifier name
-     * @param value the value to look for; an empty value
-     *        wrapper such as {@code Optional.empty()} encodes to {@code null} bytes like {@code null}. A primitive
+     * @param value the value to look for. A {@code null} or empty wrapper matches a zero-length cell value. A primitive
      *        {@code byte}, {@code short}, {@code char}, {@code int} or {@code long} argument does not reach this overload: it selects
-     *        {@link #has(String, String, long)}, which compares it with the cell timestamp; pass a boxed value instead. A boxed
-     *        number is encoded as its decimal text, so it never matches an {@link AnyIncrement} amount (queued as an 8-byte
-     *        long): pass {@code Bytes.toBytes(amount)} for that. On an {@link AnyPut}, a value wrapper holding a {@code byte[]}
+     *        {@link #has(String, String, long)}, which compares the timestamp. Pass a boxed value instead.
+     *        {@link AnyIncrement} encodes boxed integral values ({@code Byte}, {@code Short}, {@code Character},
+     *        {@code Integer}, {@code Long}) as eight-byte longs, including inside object wrappers.
+     *        On an {@link AnyPut}, a value wrapper holding a {@code byte[]}
      *        is compared in its cell form (an empty array, or one that is itself {@code "[1, 2]"}-style text, as the text of its
      *        bytes), which is how a property declared as a wrapper of {@code byte[]} is written; a cell that an entity property
      *        of another declared type ({@code Object}, {@code Optional<Object>}) wrote raw is matched by the bare
@@ -685,8 +668,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      *        its raw bytes, like the bare array
      * @return {@code true} if a matching cell is queued; {@code false} otherwise
      * @throws NullPointerException if the wrapped mutation has a {@code null} family cell map (see {@code Mutation.setFamilyCellMap}),
-     *         {@code value} is {@code null} or an empty value wrapper and a queued cell matches {@code family} and
-     *         {@code qualifier}, or traversal of the requested family reaches a null cell
+     *         or traversal of the requested family reaches a null cell
      * @throws RuntimeException if non-empty cells exist for {@code family} and converting {@code value} to bytes invokes a failing string conversion
      * @see #has(String, String)
      * @see #has(String, String, long, Object)
@@ -720,16 +702,11 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * @param family the column-family name
      * @param qualifier the column-qualifier name
      * @param ts the cell timestamp, in milliseconds since the epoch
-     * @param value the value to look for; an empty value
-     *        wrapper such as {@code Optional.empty()} encodes to {@code null} bytes like {@code null}. A boxed number is
-     *        encoded as its decimal text, so it never matches an {@link AnyIncrement} amount (queued as an 8-byte long):
-     *        pass {@code Bytes.toBytes(amount)} for that. A value wrapper holding a {@code byte[]} is compared in its cell form
-     *        on an {@link AnyPut} and as its raw bytes on the other mutations, as described for
-     *        {@link #has(String, String, Object)}
+     * @param value the value to look for, encoded as in {@link #has(String, String, Object)}.
+     *        A {@code null} or empty wrapper matches a zero-length cell value.
      * @return {@code true} if a matching cell is queued; {@code false} otherwise
      * @throws NullPointerException if the wrapped mutation has a {@code null} family cell map (see {@code Mutation.setFamilyCellMap}),
-     *         {@code value} is {@code null} or an empty value wrapper and a queued cell matches {@code family} and
-     *         {@code qualifier}, or traversal of the requested family reaches a null cell
+     *         or traversal of the requested family reaches a null cell
      * @throws RuntimeException if non-empty cells exist for {@code family} and converting {@code value} to bytes invokes a failing string conversion
      * @see #has(String, String)
      * @see #has(String, String, long)
@@ -782,11 +759,10 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      *
      * @param family the column-family name as a byte array
      * @param qualifier the column-qualifier name as a byte array
-     * @param value the value to look for as a byte array
+     * @param value the value to look for as a byte array, or {@code null} to match a zero-length value
      * @return {@code true} if a matching cell is queued; {@code false} otherwise
      * @throws NullPointerException if the wrapped mutation has a {@code null} family cell map (see {@code Mutation.setFamilyCellMap}),
-     *         {@code value} is {@code null} and a queued cell matches {@code family} and {@code qualifier}, or traversal of the
-     *         requested family reaches a null cell
+     *         or traversal of the requested family reaches a null cell
      * @see #has(String, String, Object)
      * @see #has(byte[], byte[], long, byte[])
      */
@@ -802,11 +778,10 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * @param family the column-family name as a byte array
      * @param qualifier the column-qualifier name as a byte array
      * @param ts the cell timestamp, in milliseconds since the epoch
-     * @param value the value to look for as a byte array
+     * @param value the value to look for as a byte array, or {@code null} to match a zero-length value
      * @return {@code true} if a matching cell is queued; {@code false} otherwise
      * @throws NullPointerException if the wrapped mutation has a {@code null} family cell map (see {@code Mutation.setFamilyCellMap}),
-     *         {@code value} is {@code null} and a queued cell matches {@code family} and {@code qualifier}, or traversal of the
-     *         requested family reaches a null cell
+     *         or traversal of the requested family reaches a null cell
      * @see #has(String, String, long, Object)
      * @see #has(byte[], byte[])
      */
@@ -833,11 +808,11 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
 
     private static boolean hasCell(final List<Cell> cells, final byte[] family, final byte[] qualifier, final long ts, final byte[] value,
             final boolean ignoreTS, final boolean ignoreValue) {
-        // Match HBase Mutation#has evaluation order: value comparison runs before timestamp comparison so a null
-        // value throws NullPointerException whenever a cell matches both family and qualifier.
+        // KeyValue stores a null payload as zero bytes. Check the timestamp before comparing potentially large values.
+        final byte[] expectedValue = value == null ? N.EMPTY_BYTE_ARRAY : value;
         for (final Cell cell : cells) {
-            if (CellUtil.matchingFamily(cell, family) && CellUtil.matchingQualifier(cell, qualifier) && (ignoreValue || CellUtil.matchingValue(cell, value))
-                    && (ignoreTS || cell.getTimestamp() == ts)) {
+            if ((ignoreTS || cell.getTimestamp() == ts) && CellUtil.matchingFamily(cell, family) && CellUtil.matchingQualifier(cell, qualifier)
+                    && (ignoreValue || CellUtil.matchingValue(cell, expectedValue))) {
                 return true;
             }
         }
@@ -858,7 +833,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
 
     /**
      * Returns whether this mutation's family-to-cell map has no entries. This does not indicate
-     * that executing the mutation is a no-op: a {@link AnyDelete} with no column selections deletes
+     * that executing the mutation is a no-op: an {@link AnyDelete} with no column selections deletes
      * the row, while HBase rejects empty puts, appends, and increments.
      *
      * @return {@code true} if the family-to-cell map is empty; {@code false} otherwise

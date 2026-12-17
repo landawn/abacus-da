@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import org.junit.jupiter.api.Test;
@@ -113,9 +114,41 @@ public class CassandraExecutorBaseCanonicalKeyCacheTest {
         }
     }
 
-    /** Registers {@code keyName} as the only key of {@code entityClass} exactly as spelled, as {@code registerKeys} stores an entry. */
+    /** Simulates a subclass storing a key under the getter spelling in the protected registry. */
     private static void seedKey(final Class<?> entityClass, final String keyName) {
         CassandraExecutorBase.entityKeyNamesMap.put(entityClass, Tuple.of(ImmutableList.of(keyName), ImmutableSet.of(keyName)));
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    void namedKeysResolveAliasesOfTheRegistrationAndPreservePositionalOrder() {
+        final Class<?> type = MismatchedGetterKeyRow.class;
+        try {
+            for (final String registered : List.of("userId", "userID", "user_id")) {
+                for (final boolean direct : List.of(true, false)) {
+                    if (direct) {
+                        seedKey(type, registered);
+                    } else {
+                        CassandraExecutorBase.registerKeys(type, List.of(registered));
+                    }
+                    final var positional = CassandraExecutorBase.idsToCondition(type, "x");
+                    for (final String supplied : List.of("userId", "userID", "user_id")) {
+                        assertEquals(positional, CassandraExecutorBase.idsToCondition(type, Map.of(supplied, "x")));
+                    }
+                }
+            }
+
+            CassandraExecutorBase.entityKeyNamesMap.put(type, Tuple.of(ImmutableList.of("userId", "label"), ImmutableSet.of("userId", "label")));
+            assertEquals(CassandraExecutorBase.idsToCondition(type, "x", "y"),
+                    CassandraExecutorBase.idsToCondition(type, Map.of("label", "y", "user_id", "x")));
+            assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.idsToCondition(type, Map.of("userID", "x", "user_id", "y")));
+            assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.idsToCondition(type, Map.of("other", "x", "label", "y")));
+
+            CassandraExecutorBase.entityKeyNamesMap.put(type, Tuple.of(ImmutableList.of("userId", "userID"), ImmutableSet.of("userId", "userID")));
+            assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.idsToCondition(type, Map.of("userId", "x", "userID", "y")));
+        } finally {
+            CassandraExecutorBase.entityKeyNamesMap.remove(type);
+        }
     }
 
     @Test
