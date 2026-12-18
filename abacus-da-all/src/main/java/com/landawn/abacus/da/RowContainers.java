@@ -112,6 +112,7 @@ public final class RowContainers {
                 || rowClass == SequencedCollection.class;
     }
 
+    @SuppressWarnings({ "rawtypes", "unchecked" })
     private static Collection<Object> newCollection(final Class<?> rowClass, final int size, final boolean sized) {
         if (rowClass == ArrayBlockingQueue.class) {
             return new ArrayBlockingQueue<>(Math.max(1, size));
@@ -123,7 +124,10 @@ public final class RowContainers {
         if (rowClass == SequencedSet.class) {
             return LinkedHashSet.newLinkedHashSet(size);
         }
-        return sized ? N.newCollection(rowClass.asSubclass(Collection.class), size) : N.newCollection(rowClass.asSubclass(Collection.class));
+        // Unchecked, not asSubclass: the factory rejects a non-collection class with the documented
+        // IllegalArgumentException, where asSubclass threw a ClassCastException.
+        final Class<? extends Collection> collectionClass = (Class<? extends Collection>) rowClass;
+        return sized ? N.newCollection(collectionClass, size) : N.newCollection(collectionClass);
     }
 
     /**
@@ -157,6 +161,7 @@ public final class RowContainers {
      * @return the size-aware factory for buffers to pass to {@link #finish}
      * @throws IllegalArgumentException if the class has no suitable map factory
      */
+    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static <K, V> IntFunction<? extends Map<K, V>> mapFactory(final Class<?> rowClass) {
         if (rowClass == SequencedMap.class) {
             return LinkedHashMap::newLinkedHashMap;
@@ -164,7 +169,8 @@ public final class RowContainers {
         if (rowClass == ImmutableBiMap.class) {
             return BiMap::new;
         }
-        return IntFunctions.ofMap(rowClass.asSubclass(Map.class));
+        // see newCollection: the factory reports a non-map class with the documented IllegalArgumentException
+        return IntFunctions.ofMap((Class<? extends Map>) rowClass);
     }
 
     /**

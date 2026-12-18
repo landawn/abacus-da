@@ -31,6 +31,9 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.Function;
 
 import com.landawn.abacus.annotation.Internal;
+import com.landawn.abacus.parser.ParserUtil;
+import com.landawn.abacus.parser.ParserUtil.BeanInfo;
+import com.landawn.abacus.parser.ParserUtil.PropInfo;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.type.TypeFactory;
 import com.landawn.abacus.util.N;
@@ -67,6 +70,45 @@ public final class ContainerTypes {
     private static final Cache<Type<?>, Type<?>> iterableListTypePool = new Cache<>();
     private static final Cache<Type<?>, Type<?>> listTypePool = new Cache<>();
     private static final Cache<Object, OwnerArguments> ownerArgumentsPool = new Cache<>();
+    private static final Cache<Type<?>, java.lang.reflect.Type> boundedBeanTypePool = new Cache<>();
+
+    /**
+     * Per class: whether it or a class enclosing it (an inner class uses the type variables of both) has a type variable
+     * with a bound other than {@code Object}, the only beans {@link #boundedBeanType(Type)} resolves.
+     */
+    private static final ClassValue<Boolean> boundedVariablesPool = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(final Class<?> cls) {
+            try {
+                for (Class<?> c = cls; c != null; c = Modifier.isStatic(c.getModifiers()) ? null : c.getDeclaringClass()) {
+                    for (final TypeVariable<?> variable : c.getTypeParameters()) {
+                        if (variable.getBounds()[0] != Object.class) {
+                            return Boolean.TRUE;
+                        }
+                    }
+                }
+            } catch (final RuntimeException | LinkageError e) {
+                // a declaration reflection cannot resolve keeps its reflection type, as before
+            }
+
+            return Boolean.FALSE;
+        }
+    };
+
+    // ParserUtil starts a new, empty binding scope at a raw superclass. A parameterized declaration of the
+    // child cannot carry arguments across that boundary. Remember only the ancestors that need a second lookup.
+    private static final ClassValue<List<Class<?>>> rawBoundedParents = new ClassValue<>() {
+        @Override
+        protected List<Class<?>> computeValue(final Class<?> cls) {
+            final List<Class<?>> parents = new ArrayList<>();
+            for (Class<?> child = cls; child != null && child != Object.class; child = child.getSuperclass()) {
+                if (child.getGenericSuperclass() instanceof final Class<?> parent && boundedVariablesPool.get(parent)) {
+                    parents.add(parent);
+                }
+            }
+            return List.copyOf(parents);
+        }
+    };
 
     private ContainerTypes() {
     }
@@ -615,7 +657,8 @@ public final class ContainerTypes {
 
     /**
      * Returns the reflection type of {@code type}, with its type arguments: a Type reports only its class as
-     * {@link Type#reflectType()} when it was made from a declaration such as {@code Nested<Long>}.
+     * {@link Type#reflectType()} when it was made from a declaration such as {@code Nested<Long>}. A bean Type that keeps its
+     * declaration also keeps its parameterized enclosing type ({@code Outer<Long>.Rows}), with unbound variables erased.
      */
     private static java.lang.reflect.Type toReflectType(final Type<?> type) {
         final Class<?> cls = type.javaType();
@@ -626,21 +669,27 @@ public final class ContainerTypes {
             return component instanceof Class ? cls : new ResolvedGenericArrayType(component);
         }
 
+        // WHY the declared owner: a bean Type of an inner class keeps its declaration (Outer<Long>.Rows), but its parameter
+        // types lack the enclosing arguments. Rebuilt from them alone, the List<T> of the Rows elements of an
+        // Iterable<Outer<Long>.Rows> (made List<Rows> by iterableAsList) or of a Flip<String, Outer<Long>.Rows> lost its Long.
+        final java.lang.reflect.Type declared = type.reflectType();
+        final java.lang.reflect.Type owner = declared instanceof final ParameterizedType parameterized && parameterized.getRawType() == cls
+                && parameterized.getOwnerType() instanceof ParameterizedType ? substituteTypeVariables(parameterized.getOwnerType(), Map.of(), true) : null;
         final List<Type<?>> actual = type.parameterTypes();
 
         if (actual.isEmpty() || actual.size() != cls.getTypeParameters().length) {
-            return cls;
+            return owner == null || cls.getTypeParameters().length > 0 ? cls : new ResolvedParameterizedType(cls, List.of(), owner);
         }
 
         final List<java.lang.reflect.Type> arguments = new ArrayList<>(actual.size());
-        boolean stated = false;
+        boolean stated = owner != null;
 
         for (final Type<?> argument : actual) {
             stated |= argument.javaType() != Object.class;
             arguments.add(toReflectType(argument));
         }
 
-        return stated ? new ResolvedParameterizedType(cls, List.copyOf(arguments)) : cls;
+        return stated ? new ResolvedParameterizedType(cls, List.copyOf(arguments), owner == null ? cls.getDeclaringClass() : owner) : cls;
     }
 
     /**
@@ -756,34 +805,135 @@ public final class ContainerTypes {
     /**
      * Restores declared upper bounds lost when an open bean argument is represented by Object.
      * For example, the value of {@code Box<T extends Address>} still has Address members through
-     * a {@code Box<?>} property. Concrete arguments remain available to dependent bounds.
+     * a {@code Box<?>} property. Concrete arguments, including those of an enclosing type, remain available to dependent
+     * bounds: the {@code B} of {@code Box<A, B extends A>} is a {@code List<Long>} through a {@code Box<List<Long>, ?>}, and
+     * the {@code B} of {@code Outer<T>.In<B extends T>} an {@code Address} through an {@code Outer<Address>.In<?>}.
+     * A raw inner class retains the bounds declared by its enclosing classes, even if it has no type parameters of its own.
+     * An unsupported bound retains its expressible parts. For example, an unknown enum in a list leaves the element
+     * untyped until a concrete enum is supplied. Use {@link #boundedProperty(BeanInfo, PropInfo)} for raw superclasses.
+     *
+     * <p>Every reader that gets the properties of a bean from its Type must use this declaration (see
+     * {@link #beanInfo(Type)}): the declared one types such a {@code B} property {@code Object}, so its values were kept as
+     * decoded (the text {@code "12"} in a {@code List<Long>}, a map for an {@code Address}).</p>
      *
      * @param type the bean whose properties will be inspected
-     * @return the reflection type to use for bean metadata
+     * @return the reflection type to use for bean metadata: {@code type.reflectType()} itself unless an open position
+     *         has a bound
      */
     public static java.lang.reflect.Type boundedBeanType(final Type<?> type) {
-        final Class<?> raw = type.javaType();
-        final TypeVariable<?>[] variables = raw.getTypeParameters();
-        final List<Type<?>> actual = type.parameterTypes();
-        final boolean supplied = actual.size() == variables.length;
-        for (int i = 0; i < variables.length; i++) {
-            if ((!supplied || actual.get(i).isObject()) && variables[i].getBounds()[0] != Object.class) {
-                final Map<TypeVariable<?>, java.lang.reflect.Type> bindings = new HashMap<>();
-                if (supplied) {
-                    for (int j = 0; j < variables.length; j++) {
-                        if (!actual.get(j).isObject()) {
-                            bindings.put(variables[j], actual.get(j).reflectType());
-                        }
-                    }
+        // This runs for each bean a reader decodes: a class without a bounded type variable (nearly every bean) costs a
+        // ClassValue lookup, and the others are resolved once per Type.
+        return boundedVariablesPool.get(type.javaType()) ? boundedBeanTypePool.resolve(type, ContainerTypes::resolveBoundedBeanType) : type.reflectType();
+    }
+
+    /**
+     * Gets the properties of a bean Type with its open bounded positions resolved, see {@link #boundedBeanType(Type)}.
+     *
+     * @param type the bean Type
+     * @return its bean metadata
+     */
+    public static BeanInfo beanInfo(final Type<?> type) {
+        return ParserUtil.getBeanInfo(boundedBeanType(type));
+    }
+
+    static boolean hasRawBoundedParent(final Class<?> cls) {
+        return cls.getSuperclass() != Object.class && !rawBoundedParents.get(cls).isEmpty();
+    }
+
+    /**
+     * Recovers the property declaration inherited through a raw superclass, such as {@code Child extends Base}
+     * where {@code Base<T extends List<Long>>} declares a {@code T} property. A concrete superclass argument,
+     * a hidden field or a different accessor must keep the child's binding.
+     *
+     * @param owner the bean being mapped
+     * @param property a property resolved on that bean, possibly null
+     * @return the bounded inherited property, or the original property if no substitution applies
+     */
+    public static PropInfo boundedProperty(final BeanInfo owner, final PropInfo property) {
+        if (property == null || property.declaringClass == owner.clazz || owner.isImmutable) {
+            return property;
+        }
+
+        for (final Class<?> parent : rawBoundedParents.get(owner.clazz)) {
+            if (property.declaringClass.isAssignableFrom(parent)) {
+                final BeanInfo inherited = beanInfo(N.typeOf(parent));
+                final PropInfo bound = inherited.getPropInfo(property.name);
+                // Only reuse accessors on the same mutable member. Constructor indexes and builder slots belong to their owner.
+                if (!inherited.isImmutable && bound != null && !bound.jsonXmlType.equals(property.jsonXmlType) && Objects.equals(bound.field, property.field)
+                        && Objects.equals(bound.getMethod, property.getMethod) && Objects.equals(bound.setMethod, property.setMethod)) {
+                    return bound;
                 }
-                final List<java.lang.reflect.Type> resolved = new ArrayList<>(variables.length);
-                for (final TypeVariable<?> variable : variables) {
-                    resolved.add(substituteTypeVariables(variable, bindings, true));
-                }
-                return new ResolvedParameterizedType(raw, resolved);
             }
         }
-        return type.reflectType();
+        return property;
+    }
+
+    private static java.lang.reflect.Type beanArgument(final TypeVariable<?> variable, final Map<TypeVariable<?>, java.lang.reflect.Type> bindings) {
+        // An unresolved Enum<E> or a one-parameter map subclass must not prevent reading even unrelated fields.
+        // Keep the erased map class when its parameter list cannot be expressed, so the setter still gets its declared type.
+        final java.lang.reflect.Type resolved = substituteTypeVariables(substituteTypeVariables(variable, bindings, true), Map.of(), true);
+        final java.lang.reflect.Type supported = toExpressibleType(resolved);
+        return supported == Object.class && resolved instanceof final ParameterizedType p && isExpressibleType(p.getRawType()) ? p.getRawType() : supported;
+    }
+
+    /** Computes {@link #boundedBeanType(Type)} for a class that {@link #boundedVariablesPool} accepts. */
+    private static java.lang.reflect.Type resolveBoundedBeanType(final Type<?> type) {
+        final Class<?> raw = type.javaType();
+        final TypeVariable<?>[] variables = raw.getTypeParameters();
+        final java.lang.reflect.Type declared = type.reflectType();
+        ParameterizedType source = declared instanceof final ParameterizedType p && p.getRawType() == raw
+                && p.getActualTypeArguments().length == variables.length ? p : null;
+
+        // WHY the Type's arguments only as a fallback: a collection, map or wrapper Type reports only its raw class as its
+        // reflectType(), and toReflectType rebuilds the arguments from the Types, which do not tell a wildcard from Object.
+        // The declaration keeps both. The TypeFactory makes no bean Type whose arguments do not come from its declaration;
+        // this is for any other Type of a bean class (one registered by an application).
+        if (source == null && variables.length > 0 && type.parameterTypes().size() == variables.length
+                && toReflectType(type) instanceof final ParameterizedType rebuilt) {
+            source = rebuilt;
+        }
+
+        // WHY resolveBindings: it binds the enclosing arguments too (Outer<Address>.In<?>) and resolves each open position
+        // (an Object, as a wildcard is reported) by its bound with every supplied argument in scope. Only the class's own
+        // arguments were bound, so the B of Outer<T>.In<B extends T> fell back to the bound of T, Object.
+        final Map<TypeVariable<?>, java.lang.reflect.Type> found = source == null ? null : resolveBindings(source, raw, Map.of());
+        final Map<TypeVariable<?>, java.lang.reflect.Type> bindings = found == null ? Map.of() : found;
+        final List<java.lang.reflect.Type> arguments = new ArrayList<>(variables.length);
+
+        for (final TypeVariable<?> variable : variables) {
+            // A binding can still name a variable of the class declaring the property (Box<T, ?> in a Holder<T>).
+            arguments.add(beanArgument(variable, bindings));
+        }
+
+        java.lang.reflect.Type owner = source == null ? raw.getDeclaringClass() : source.getOwnerType();
+        if (owner instanceof final Class<?> enclosing && !Modifier.isStatic(raw.getModifiers()) && boundedVariablesPool.get(enclosing)) {
+            // Outer.In has no supplied owner arguments, but T extends List<Long> still constrains its T properties.
+            // Resolve each raw enclosing class up to the nearest static boundary, including non-generic intermediates.
+            owner = boundedBeanType(N.typeOf(enclosing));
+        } else {
+            owner = boundOwnerType(owner, bindings);
+        }
+
+        final ResolvedParameterizedType result = new ResolvedParameterizedType(raw, List.copyOf(arguments), owner);
+
+        // the declaration itself when nothing changed, so the bean metadata stays the one other paths look up
+        return result.equals(declared) ? declared : result;
+    }
+
+    /** Rebuilds a parameterized enclosing type from the bindings of its type variables (open ones resolved to their bounds). */
+    private static java.lang.reflect.Type boundOwnerType(final java.lang.reflect.Type owner, final Map<TypeVariable<?>, java.lang.reflect.Type> bindings) {
+        if (!(owner instanceof final ParameterizedType parameterized) || !(parameterized.getRawType() instanceof final Class<?> raw)) {
+            return owner;
+        }
+
+        final TypeVariable<?>[] variables = raw.getTypeParameters();
+        final List<java.lang.reflect.Type> arguments = new ArrayList<>(variables.length);
+
+        for (final TypeVariable<?> variable : variables) {
+            arguments.add(beanArgument(variable, bindings));
+        }
+
+        return new ResolvedParameterizedType(raw, List.copyOf(arguments), boundOwnerType(parameterized.getOwnerType(), bindings));
     }
 
     /**

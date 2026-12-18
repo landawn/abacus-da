@@ -308,8 +308,9 @@ public final class StoredJson {
     }
 
     /**
-     * Tests for a bare decimal integer of at most 18 digits with an optional minus sign. A leading zero,
-     * a plus sign or {@code -0} is excluded: the codecs give those spellings their own meanings.
+     * Tests for a bare decimal integer of at most 18 digits with an optional minus sign. A leading zero
+     * before other digits (as in {@code 007}), a plus sign or {@code -0} is excluded: the codecs give those
+     * spellings their own meanings. The single digit {@code 0} is included.
      * Such a token always fits in a {@code long}, and its value is {@link #smallIntegerValue()}.
      *
      * @return whether this token is a plain JSON integer that can be read without a substring

@@ -24,6 +24,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -2031,9 +2032,9 @@ public class CosmosContainerExecutor {
      * nested path {@code c.address.city}, so a stored field whose name holds a dot is mapped with the bracket accessor,
      * {@code @Column(name = "c[\"address.city\"]")}. A name after a {@code .} is a member name, also after a spaced {@code .}: {@code meta . firstName} stays
      * {@code c.meta . firstName}, even if {@code firstName} is a property. The naming policy still converts such a member name as it
-     * converts every name of a raw expression ({@code meta . firstName} and {@code meta.firstName} become {@code c.meta . first_name}
-     * and {@code c.meta.first_name} under {@link NamingPolicy#SNAKE_CASE}), except one glued to a {@code .} that follows whitespace
-     * ({@code meta .firstName} stays {@code c.meta .firstName}). Because the alias the SQL builder puts before such a
+     * converts every name of a raw expression, however the {@code .} is spaced ({@code meta . firstName}, {@code meta .firstName} and
+     * {@code meta.firstName} become {@code c.meta . first_name}, {@code c.meta .first_name} and {@code c.meta.first_name} under
+     * {@link NamingPolicy#SNAKE_CASE}). Because the alias the SQL builder puts before such a
      * property is dropped there, a member literally named {@code c} after a spaced {@code .} ({@code meta . c.y}) cannot be told apart
      * from it and becomes {@code c.meta . y}; write such a member with the bracket accessor ({@code meta["c"].y}). The FROM source is the entity's table name when that name is
      * a plain identifier that is not a reserved word. Another name (an entity named {@code Order}, or a {@code @Table} name such as
@@ -6711,6 +6712,123 @@ public class CosmosContainerExecutor {
 
         private final Class<?> mappedClass;
         private final ImmutableMap<String, ColumnInfo> mappedPropColumnInfoMap;
+        // State of one retry of appendStringExpr with rendered column names hidden from the SQL builder's quote check.
+        private boolean quoteSafeRendering;
+        private String mappedNamePlaceholderPrefix;
+        private final Map<String, String> mappedNameOriginals = new LinkedHashMap<>();
+
+        /**
+         * The SQL builder validates a raw expression on its rendered text. For Cosmos a mapped {@code @Column} name such as
+         * {@code o'clock} is rendered without quotes here and rewritten to {@code c["o'clock"]} by the later Cosmos passes;
+         * the SQL builder's quote check would read that apostrophe as opening a literal. Retry with such names hidden behind
+         * plain identifier placeholders, then put the exact mapped text back before those passes see it.
+         */
+        @Override
+        protected void appendStringExpr(final String expr, final boolean isFromAppendColumn) {
+            final int start = _sb.length();
+
+            try {
+                super.appendStringExpr(expr, isFromAppendColumn);
+                return;
+            } catch (final IllegalArgumentException e) {
+                if (isFromAppendColumn || e.getMessage() == null || !e.getMessage().contains("unterminated quoted literal or identifier")) {
+                    throw e;
+                }
+
+                // The parent restored the buffer before throwing; keep that invariant if another build throws differently.
+                _sb.setLength(start);
+                final String prefix = mappedNamePlaceholderPrefix(expr);
+                quoteSafeRendering = true;
+                mappedNamePlaceholderPrefix = prefix;
+                mappedNameOriginals.clear();
+
+                try {
+                    super.appendStringExpr(expr, isFromAppendColumn);
+                    restoreMappedNames(start, prefix, mappedNameOriginals);
+                } finally {
+                    quoteSafeRendering = false;
+                    mappedNamePlaceholderPrefix = null;
+                    mappedNameOriginals.clear();
+                }
+            }
+        }
+
+        @Override
+        protected String normalizeColumnName(final ImmutableMap<String, ColumnInfo> propColumnNameMap, final String propName) {
+            final String rendered = super.normalizeColumnName(propColumnNameMap, propName);
+
+            if (!quoteSafeRendering || isPlainRenderedName(rendered)) {
+                return rendered;
+            }
+
+            final String placeholder = mappedNamePlaceholderPrefix + mappedNameOriginals.size() + "__";
+            mappedNameOriginals.put(placeholder, rendered);
+            return placeholder;
+        }
+
+        private static String mappedNamePlaceholderPrefix(final String expr) {
+            String prefix = "__cosmos_mapped_name_";
+
+            while (expr.contains(prefix)) {
+                prefix = "_" + prefix;
+            }
+
+            return prefix;
+        }
+
+        private static boolean isPlainRenderedName(final String name) {
+            if (name.isEmpty()) {
+                return false;
+            }
+
+            for (int i = 0; i < name.length(); i++) {
+                final char ch = name.charAt(i);
+
+                if (!(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '_' || ch == '$' || ch == '.')) {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private void restoreMappedNames(final int start, final String prefix, final Map<String, String> originals) {
+            final String text = _sb.substring(start);
+            final StringBuilder restored = new StringBuilder(text.length());
+            int index = 0;
+
+            while (index < text.length()) {
+                final int placeholderStart = text.indexOf(prefix, index);
+
+                if (placeholderStart < 0) {
+                    restored.append(text, index, text.length());
+                    break;
+                }
+
+                restored.append(text, index, placeholderStart);
+                int digitsEnd = placeholderStart + prefix.length();
+
+                while (digitsEnd < text.length() && Character.isDigit(text.charAt(digitsEnd))) {
+                    digitsEnd++;
+                }
+
+                if (digitsEnd > placeholderStart + prefix.length() && text.startsWith("__", digitsEnd)) {
+                    final String original = originals.get(text.substring(placeholderStart, digitsEnd + 2));
+
+                    if (original != null) {
+                        restored.append(original);
+                        index = digitsEnd + 2;
+                        continue;
+                    }
+                }
+
+                restored.append(prefix);
+                index = placeholderStart + prefix.length();
+            }
+
+            _sb.setLength(start);
+            _sb.append(restored);
+        }
 
         private CosmosSqlBuilder(final Dsl dsl, final Collection<String> propOrColumnNames, final Class<?> mappedClass,
                 final ImmutableMap<String, ColumnInfo> mappedPropColumnInfoMap) {
@@ -6879,7 +6997,7 @@ public class CosmosContainerExecutor {
             while (true) {
                 final int dotIndex = propPath.indexOf('.', start);
                 final String segment = propPath.substring(start, dotIndex < 0 ? propPath.length() : dotIndex);
-                final PropInfo propInfo = owner == null ? null : owner.getPropInfo(segment);
+                final PropInfo propInfo = owner == null ? null : ContainerTypes.boundedProperty(owner, owner.getPropInfo(segment));
 
                 if (propInfo == null || !propInfo.name.equals(segment)
                         || !(start == 0 ? isColumnPathRoot(owner.clazz, propInfo, namingPolicy) : isMappedProperty(owner.clazz, propInfo))) {

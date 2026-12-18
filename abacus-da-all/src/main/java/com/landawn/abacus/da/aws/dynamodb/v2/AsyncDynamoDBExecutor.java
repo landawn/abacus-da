@@ -116,7 +116,8 @@ import software.amazon.awssdk.services.dynamodb.model.WriteRequest;
  *
  * <p>If the client itself throws when starting the first request, that exception reaches the caller
  * directly. Once pagination starts, failures to submit subsequent requests complete the result
- * future exceptionally.</p>
+ * future exceptionally. {@code stream} and {@code scan} send no request before their stream is consumed, so there
+ * every request, the first included, fails the consuming stream operation as described above.</p>
  *
  * <p>Argument checks and request building run on the calling thread before the request is sent, so their failures are thrown
  * directly by the method instead of completing the returned future exceptionally: an {@link IllegalArgumentException} for a
@@ -2906,7 +2907,10 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
          *
          * <p>This method extracts the primary key from the entity and creates update operations
          * for all non-null, non-key properties (no change tracking is performed — every non-null
-         * property is written), making it suitable for partial updates. The key attributes are used to identify the item.</p>
+         * property is written), making it suitable for partial updates. The key attributes are used to identify the item.
+         * As with DynamoDB's UpdateItem, no condition is sent: when no item has the entity's key, a new item holding the key
+         * and these attributes is created (use {@link #updateItem(UpdateItemRequest)} with a condition expression to update
+         * only an existing item).</p>
          *
          * <p><b>Update Behavior:</b></p>
          * <ul>
@@ -2949,7 +2953,8 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
          *
          * <p>This method is similar to {@link #updateItem(Object)} but allows specifying
          * which values to return after the update. This is useful for retrieving the updated
-         * values or the old values for audit purposes.</p>
+         * values or the old values for audit purposes. As with {@link #updateItem(Object)}, an item is created when none
+         * has the entity's key.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code

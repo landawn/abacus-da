@@ -28,6 +28,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
 
@@ -41,10 +42,10 @@ import org.apache.hadoop.hbase.security.access.Permission;
 import org.apache.hadoop.hbase.security.visibility.CellVisibility;
 
 import com.landawn.abacus.annotation.SuppressFBWarnings;
+import com.landawn.abacus.da.ContainerTypes;
 import com.landawn.abacus.da.cs;
 import com.landawn.abacus.da.hbase.HBaseExecutor.WriteColumn;
 import com.landawn.abacus.da.hbase.annotation.ColumnFamily;
-import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
 import com.landawn.abacus.type.Type;
@@ -165,6 +166,8 @@ import com.landawn.abacus.util.NamingPolicy;
  *
  * <h3>Entity Mapping Rules:</h3>
  * <ul>
+ * <li>Declared generic bounds apply to both the row and its nested beans. For example, a property declared as
+ *     {@code T extends List<HBaseColumn<Long>>} writes one cell per version.</li>
  * <li><strong>Row Key</strong>: The single {@code @Id}/{@code @ReadOnlyId}-annotated property (or, when no property is annotated,
  *     a property named {@code id} of type {@code int}/{@code Integer}, {@code long}/{@code Long}, {@code String},
  *     {@code java.sql.Timestamp} or {@code UUID}; or the property registered via the deprecated
@@ -986,7 +989,8 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      *
      * @param entity the Java object to convert; must not be null, and must not be an HBase operation ({@code Operation}/{@code Row},
      *               such as a {@code Put}) or an {@code Any*} wrapper
-     * @param selectPropNames the property names to include in the put; if null, all properties are included
+     * @param selectPropNames the property names to include in the put; if null, all properties are included. A property named
+     *                        more than once (or under another spelling of its name, such as {@code first_name}) is written once
      * @return a new AnyPut instance with only the selected properties
      * @throws IllegalArgumentException if {@code entity} is {@code null} or an HBase operation or {@code Any*} wrapper, an entity to convert is
      *         not a bean or has missing, multiple or unsupported row-key properties, its row-key value is null, empty or exceeds 32,767 bytes, a
@@ -1023,7 +1027,8 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      *
      * @param entity the Java object to convert; must not be null, and must not be an HBase operation ({@code Operation}/{@code Row},
      *               such as a {@code Put}) or an {@code Any*} wrapper
-     * @param selectPropNames the property names to include; if null, all properties are included
+     * @param selectPropNames the property names to include; if null, all properties are included. A property named more than
+     *                        once is written once
      * @param namingPolicy the naming policy for property-to-column name conversion; must not be null
      * @return a new AnyPut instance with only the selected properties
      * @throws IllegalArgumentException if {@code entity} or {@code namingPolicy} is {@code null}, {@code entity} is an HBase operation or
@@ -1070,7 +1075,8 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * }</pre>
      *
      * @param entities the collection of Java objects to convert; must not be null
-     * @param selectPropNames the property names to include from each entity; if null, all properties are included
+     * @param selectPropNames the property names to include from each entity; if null, all properties are included. A property
+     *                        named more than once is written once
      * @return a list of AnyPut instances with only the selected properties from each entity
      * @throws IllegalArgumentException if {@code entities} or one of its elements is {@code null}, an element is an HBase operation
      *         ({@code Operation}/{@code Row}) or {@code Any*} wrapper other than a {@code Put} or {@code AnyPut}, an entity to convert is not a
@@ -1108,7 +1114,8 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * }</pre>
      *
      * @param entities the collection of Java objects to convert; must not be null
-     * @param selectPropNames the property names to include from each entity; if null, all properties included
+     * @param selectPropNames the property names to include from each entity; if null, all properties included. A property
+     *                        named more than once is written once
      * @param namingPolicy the naming policy for property-to-column name conversion; must not be null
      * @return a list of AnyPut instances with selected properties from each entity
      * @throws IllegalArgumentException if {@code entities} or one of its elements or {@code namingPolicy} is {@code null}, an element is an
@@ -1141,7 +1148,7 @@ public final class AnyPut extends AnyMutation<AnyPut> {
             } else if (entity instanceof final Put put) {
                 puts.add(fromPut.apply(put));
             } else {
-                if (meta == null || meta.cls != entity.getClass()) {
+                if (meta == null || meta.entityInfo.clazz != entity.getClass()) {
                     checkNotOperation(entity);
                     checkNotMap(entity);
                     meta = resolvePutEntityMeta(entity.getClass(), selectPropNames, namingPolicy);
@@ -1181,22 +1188,37 @@ public final class AnyPut extends AnyMutation<AnyPut> {
         }
     }
 
-    private record PutEntityMeta(Class<?> cls, Map<String, WriteColumn> columns, Method rowKeyGetMethod, Collection<PropInfo> selectPropInfos) {
+    private record PutEntityMeta(BeanInfo entityInfo, Map<String, WriteColumn> columns, Method rowKeyGetMethod, Collection<PropInfo> selectPropInfos) {
     }
 
     private static PutEntityMeta resolvePutEntityMeta(final Class<?> cls, final Collection<String> selectPropNames, final NamingPolicy namingPolicy)
             throws IllegalArgumentException {
-        final BeanInfo entityInfo = ParserUtil.getBeanInfo(cls);
-        final Collection<PropInfo> selectPropInfos = selectPropNames == null ? entityInfo.propInfoList : N.map(selectPropNames, propName -> {
-            final PropInfo propInfo = entityInfo.getPropInfo(propName);
+        // The reader expands a bounded list of HBaseColumn values into versions. Erasing the bound here would
+        // instead store the entire list as one JSON cell at the put's timestamp.
+        final BeanInfo entityInfo = ContainerTypes.beanInfo(N.typeOf(cls));
+        final Collection<PropInfo> selectPropInfos;
 
-            if (propInfo == null) {
-                throw new IllegalArgumentException(
-                        "The specified class: " + ClassUtil.getCanonicalClassName(cls) + " doesn't have the specified property: " + propName);
+        if (selectPropNames == null) {
+            selectPropInfos = entityInfo.propInfoList;
+        } else {
+            // WHY a set: a property named twice (["name", "name"], or spellings getPropInfo resolves to the same property, such
+            // as "firstName" and "first_name") is still ONE property. Listed twice, it queued two identical cells, which
+            // checkGeneratedCells rejects as "Multiple entity values would write ..." although only one value exists.
+            final Set<PropInfo> selected = N.newLinkedHashSet(selectPropNames.size());
+
+            for (final String propName : selectPropNames) {
+                final PropInfo propInfo = entityInfo.getPropInfo(propName);
+
+                if (propInfo == null) {
+                    throw new IllegalArgumentException(
+                            "The specified class: " + ClassUtil.getCanonicalClassName(cls) + " doesn't have the specified property: " + propName);
+                }
+
+                selected.add(propInfo);
             }
 
-            return propInfo;
-        });
+            selectPropInfos = selected;
+        }
 
         HBaseExecutor.checkEntityClass(cls);
 
@@ -1208,7 +1230,7 @@ public final class AnyPut extends AnyMutation<AnyPut> {
                     "Row key property is required to create AnyPut instance. But no row key property found in class: " + ClassUtil.getCanonicalClassName(cls));
         }
 
-        return new PutEntityMeta(cls, columns, rowKeyGetMethod, selectPropInfos);
+        return new PutEntityMeta(entityInfo, columns, rowKeyGetMethod, selectPropInfos);
     }
 
     /**
@@ -1224,7 +1246,7 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @throws NullPointerException if a versioned column collection or map contains a null {@code HBaseColumn}
      * @throws RuntimeException if reading an entity property or converting a row key or column value fails
      */
-    // Resolve generic nested properties exactly as the reader does. Their declared types control
+    // Resolve generic properties exactly as the reader does. Their declared types control
     // version expansion and the escape for legacy byte-array text.
     private static Put createPut(final Object entity, final NamingPolicy namingPolicy, final PutEntityMeta meta)
             throws IllegalArgumentException, NullPointerException, RuntimeException {
@@ -1233,7 +1255,7 @@ public final class AnyPut extends AnyMutation<AnyPut> {
         if (rowKeyValue == null) {
             throw new IllegalArgumentException(
                     "Row key property is required to create AnyPut instance. But the row key property value is null in the entity of class: "
-                            + ClassUtil.getCanonicalClassName(meta.cls));
+                            + ClassUtil.getCanonicalClassName(meta.entityInfo.clazz));
         }
 
         // String keys are freshly encoded here. Arrays supplied by callers, including wrapped ones, still need a defensive copy.
@@ -1241,7 +1263,8 @@ public final class AnyPut extends AnyMutation<AnyPut> {
         String family = null;
         byte[] familyBytes = null;
 
-        for (final PropInfo property : meta.selectPropInfos) {
+        for (final PropInfo selected : meta.selectPropInfos) {
+            final PropInfo property = ContainerTypes.boundedProperty(meta.entityInfo, selected);
             if (meta.rowKeyGetMethod.equals(property.getMethod)) {
                 continue;
             }
@@ -1262,14 +1285,15 @@ public final class AnyPut extends AnyMutation<AnyPut> {
                 final BeanInfo nestedInfo = HBaseExecutor.getNestedBeanInfo(property, nestedType);
                 final Map<String, WriteColumn> nestedColumns = HBaseExecutor.getClassFamilyColumnNameMap(nestedType, namingPolicy);
 
-                for (final PropInfo nested : nestedInfo.propInfoList) {
+                for (final PropInfo field : nestedInfo.propInfoList) {
+                    final PropInfo nested = ContainerTypes.boundedProperty(nestedInfo, field);
                     final Object nestedValue = nested.getPropValue(value);
                     if (nestedValue != null && !HBaseExecutor.isSkippedValue(nestedValue, nested.jsonXmlType)) {
-                        addProperty(put, familyBytes, nestedColumns.get(nested.name).qualifier(), nested, nestedValue, nestedInfo, nestedType);
+                        addProperty(put, familyBytes, nestedColumns.get(nested.name).qualifier(), nested, nestedValue, nestedInfo);
                     }
                 }
             } else {
-                addProperty(put, familyBytes, column.topLevelQualifier(), property, value, null, null);
+                addProperty(put, familyBytes, column.topLevelQualifier(), property, value, meta.entityInfo);
             }
         }
 
@@ -1356,7 +1380,7 @@ public final class AnyPut extends AnyMutation<AnyPut> {
     }
 
     private static void addProperty(final Put put, final byte[] family, final byte[] qualifier, final PropInfo property, final Object value,
-            final BeanInfo nestedInfo, final Class<?> nestedType) {
+            final BeanInfo owner) {
         final Type<?> type = property.jsonXmlType;
         final Type<?> valueType = HBaseExecutor.versionedValueType(type);
         if (valueType == null) {
@@ -1364,7 +1388,7 @@ public final class AnyPut extends AnyMutation<AnyPut> {
             return;
         }
 
-        final Type<?> legacyType = nestedInfo == null ? null : HBaseExecutor.legacyVersionedTextType(nestedInfo, nestedType, property, valueType);
+        final Type<?> legacyType = HBaseExecutor.legacyVersionedTextType(owner, property, valueType);
         if (type.javaType() == HBaseColumn.class) {
             addVersionedColumnToPut(put, family, qualifier, (HBaseColumn<?>) value, valueType, legacyType, null);
             return;
@@ -1388,8 +1412,8 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @param column the versioned value
      * @param valueType the declared value type of the versioned property, as the read side resolves it for the same cell
      * @param legacyTextType the type whose legacy one-cell text the read side looks for in the cell (a versioned property of
-     *        a generic nested bean whose value type wraps {@code byte[]}: see {@code HBaseExecutor.legacyVersionedTextType}),
-     *        or {@code null} if it looks for none (every top-level versioned property)
+     *        a generic bean whose value type wraps {@code byte[]}, see {@code HBaseExecutor.legacyVersionedTextType}),
+     *        or {@code null} if it looks for none
      * @param mapPropInfo the versioned {@code Map} property {@code column} belongs to, whose declared key type must be able to
      *        hold the version when the cell is read back (see {@code HBaseExecutor.checkVersionKeyOnWrite}), or {@code null} for
      *        a single or {@code Collection} versioned property

@@ -527,7 +527,8 @@ public final class MongoCollectionMapper<T> {
      * <pre>{@code
      * MongoCollectionMapper<User> mapper = mongoDB.collectionMapper(User.class);
      * Collection<String> fields = Arrays.asList("name", "email", "status");
-     * // Only name/email/status are populated; _id is always returned, other props stay null:
+     * // Only name/email/status (and _id, always returned) are read; the other props keep the values a new User has
+     * // (null, 0/false for a primitive, or the field's initializer):
      * Optional<User> partialUser = mapper.get("507f1f77bcf86cd799439011", fields); // returns Optional, possibly empty
      *
      * // Passing null for selectPropNames is equivalent to fetching every field:
@@ -689,10 +690,10 @@ public final class MongoCollectionMapper<T> {
      * <pre>{@code
      * MongoCollectionMapper<User> mapper = mongoDB.collectionMapper(User.class);
      * Collection<String> fields = Arrays.asList("name", "email", "department");
-     * // Only the listed props (plus _id) are populated; others stay null:
+     * // Only the listed props (plus _id) are read; the others keep the values a new User has (null, 0/false, or initialized):
      * User partialUser = mapper.gett("507f1f77bcf86cd799439011", fields); // returns the entity, or null if absent
      * if (partialUser != null) {
-     *     String dept = partialUser.getDepartment(); // populated; e.g. getStatus() would be null (not selected)
+     *     String dept = partialUser.getDepartment(); // populated; e.g. getStatus() is not read (null unless initialized)
      * }
      * }</pre>
      *
@@ -979,8 +980,8 @@ public final class MongoCollectionMapper<T> {
      *
      * @param filter the query filter to match entities against
      * @return a List containing all matching entities (empty list if none found)
-     * @throws IllegalArgumentException if {@code filter} is null, or if a returned document has multiple non-{@code _id} fields for a scalar result
-     *         type, inconsistent scalar projection fields, or a value that cannot be converted to the requested type
+     * @throws IllegalArgumentException if {@code filter} is null, or if a returned document has multiple non-{@code _id} fields for a scalar, object-array or {@link Collection}
+     *         result type, inconsistent scalar projection fields, or a value that cannot be converted to the requested type
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
@@ -1021,7 +1022,7 @@ public final class MongoCollectionMapper<T> {
      *        {@code Integer.MAX_VALUE} is effectively "no limit")
      * @return a List containing the requested page of matching entities
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if a
-     *         returned document has multiple non-{@code _id} fields for a scalar result type, inconsistent scalar projection fields, or a value that cannot
+     *         returned document has multiple non-{@code _id} fields for a scalar, object-array or {@link Collection} result type, inconsistent scalar projection fields, or a value that cannot
      *         be converted to the requested type
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
@@ -1061,7 +1062,7 @@ public final class MongoCollectionMapper<T> {
      * @param filter the query filter to match entities against
      * @return a List containing all matching entities with projected fields
      * @throws IllegalArgumentException if {@code filter} is null, or if a returned document has multiple non-{@code _id} fields for a
-     *         scalar result type, inconsistent scalar projection fields, or a value that cannot be converted to the requested type, or
+     *         scalar, object-array or {@link Collection} result type, inconsistent scalar projection fields, or a value that cannot be converted to the requested type, or
      *         if {@code selectPropNames} contains a null name (the driver rejects it while encoding the query, whatever the mapped type is)
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
@@ -1103,7 +1104,7 @@ public final class MongoCollectionMapper<T> {
      * @param count the maximum number of entities to return
      * @return a List containing the specified range of matching entities with projected fields
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or
-     *         if a returned document has multiple non-{@code _id} fields for a scalar result type, inconsistent scalar projection
+     *         if a returned document has multiple non-{@code _id} fields for a scalar, object-array or {@link Collection} result type, inconsistent scalar projection
      *         fields, or a value that cannot be converted to the requested type, or if {@code selectPropNames} contains a null name and
      *         {@code count} is positive (the driver rejects it while encoding the query, whatever the mapped type is; a {@code count} of 0
      *         sends no projection)
@@ -1147,7 +1148,7 @@ public final class MongoCollectionMapper<T> {
      * @param sort the sort specification for result ordering (null for the natural, unspecified order)
      * @return a List containing all matching entities with projected fields in sorted order
      * @throws IllegalArgumentException if {@code filter} is null, or if a returned document has multiple non-{@code _id} fields for a
-     *         scalar result type, inconsistent scalar projection fields, or a value that cannot be converted to the requested type, or
+     *         scalar, object-array or {@link Collection} result type, inconsistent scalar projection fields, or a value that cannot be converted to the requested type, or
      *         if {@code selectPropNames} contains a null name (the driver rejects it while encoding the query, whatever the mapped type is)
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
@@ -1192,7 +1193,7 @@ public final class MongoCollectionMapper<T> {
      * @param count the maximum number of entities to return
      * @return a List containing the specified range of matching entities with projected fields in sorted order
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or
-     *         if a returned document has multiple non-{@code _id} fields for a scalar result type, inconsistent scalar projection
+     *         if a returned document has multiple non-{@code _id} fields for a scalar, object-array or {@link Collection} result type, inconsistent scalar projection
      *         fields, or a value that cannot be converted to the requested type, or if {@code selectPropNames} contains a null name and
      *         {@code count} is positive (the driver rejects it while encoding the query, whatever the mapped type is; a {@code count} of 0
      *         sends no projection)
@@ -1246,8 +1247,8 @@ public final class MongoCollectionMapper<T> {
      * @param filter the query filter to match entities against
      * @param sort the sort specification for result ordering (null for the natural, unspecified order)
      * @return a List containing all matching entities with BSON-projected fields in sorted order
-     * @throws IllegalArgumentException if {@code filter} is null, or if a returned document has multiple non-{@code _id} fields for a scalar result
-     *         type, inconsistent scalar projection fields, or a value that cannot be converted to the requested type
+     * @throws IllegalArgumentException if {@code filter} is null, or if a returned document has multiple non-{@code _id} fields for a scalar, object-array or {@link Collection}
+     *         result type, inconsistent scalar projection fields, or a value that cannot be converted to the requested type
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
@@ -1301,7 +1302,7 @@ public final class MongoCollectionMapper<T> {
      * @param count the maximum number of entities to return
      * @return a List containing the specified range of matching entities with BSON-projected fields in sorted order
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if a
-     *         returned document has multiple non-{@code _id} fields for a scalar result type, inconsistent scalar projection fields, or a value that cannot
+     *         returned document has multiple non-{@code _id} fields for a scalar, object-array or {@link Collection} result type, inconsistent scalar projection fields, or a value that cannot
      *         be converted to the requested type
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
@@ -1917,7 +1918,8 @@ public final class MongoCollectionMapper<T> {
      * }</pre>
      *
      * @param filter the query filter to match entities against
-     * @return a Dataset containing the query results
+     * @return a Dataset containing the query results; when no document matches it is empty and has no columns (use
+     *         {@link #query(Collection, Bson)} to keep named columns)
      * @throws IllegalArgumentException if {@code filter} is null, or if the mapped type is not a supported Dataset row type (such as
      *         {@code String}, {@code MutableInt} or {@code Pair}), or if a returned document cannot be converted to the mapped type, or if the
      *         mapped type is a single-value class (such as {@code Binary} or {@code Holder}) and a returned document holds a field besides
@@ -1951,7 +1953,8 @@ public final class MongoCollectionMapper<T> {
      * @param filter the query filter to match entities against
      * @param offset the number of documents to skip (0-based)
      * @param count the maximum number of entities to return
-     * @return a Dataset containing the paginated query results
+     * @return a Dataset containing the paginated query results; when no document matches it is empty and has no columns (use
+     *         {@link #query(Collection, Bson, int, int)} to keep named columns)
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if the
      *         mapped type is not a supported Dataset row type (such as {@code String}, {@code MutableInt} or {@code Pair}), or if a returned
      *         document cannot be converted to the mapped type, or if the mapped type is a single-value class (such as {@code Binary} or
@@ -2142,14 +2145,17 @@ public final class MongoCollectionMapper<T> {
      * );
      * // Sorted by name; only name/address (no id) are populated on each row:
      * Dataset results = mapper.query(projection, Filters.eq("city", "NYC"), Sorts.ascending("name")); // returns Dataset
-     * // With a bean row type the columns are still ALL of the entity's properties (unfetched ones are null);
-     * // use query(Collection, Bson, Bson) to restrict the Dataset columns to the selected fields.
+     * // With a bean row type the columns are still ALL of the entity's properties when documents are returned (an unfetched
+     * // one holds the value a new entity has: null, 0/false for a primitive, or its field's initializer), and none when
+     * // nothing matches; use query(Collection, Bson, Bson) to restrict the Dataset columns to the selected fields.
      * }</pre>
      *
      * @param projection the BSON projection specification for field selection and transformation (null for all fields)
      * @param filter the query filter to match entities against
      * @param sort the sort specification for result ordering (null for the natural, unspecified order)
-     * @return a Dataset containing the sorted query results with BSON-projected fields
+     * @return a Dataset containing the sorted query results with BSON-projected fields; when no document matches it is empty and has
+     *         no columns, since the field names inside a {@code Bson} projection are not known (use
+     *         {@link #query(Collection, Bson, Bson)} to keep the selected columns)
      * @throws IllegalArgumentException if {@code filter} is null, or if the mapped type is not a supported Dataset row type (such as
      *         {@code String}, {@code MutableInt} or {@code Pair}), or if a returned document cannot be converted to the mapped type, or if the
      *         mapped type is a single-value class (such as {@code Binary} or {@code Holder}) and a returned document holds two or more
@@ -2192,7 +2198,9 @@ public final class MongoCollectionMapper<T> {
      * @param sort the sort specification for result ordering (null for the natural, unspecified order)
      * @param offset the number of matching documents to skip (0-based)
      * @param count the maximum number of documents to return
-     * @return a Dataset containing the paginated and sorted query results with BSON-projected fields
+     * @return a Dataset containing the paginated and sorted query results with BSON-projected fields; when no document matches it is
+     *         empty and has no columns, since the field names inside a {@code Bson} projection are not known (use
+     *         {@link #query(Collection, Bson, Bson, int, int)} to keep the selected columns)
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if the
      *         mapped type is not a supported Dataset row type (such as {@code String}, {@code MutableInt} or {@code Pair}), or if a returned
      *         document cannot be converted to the mapped type, or if the mapped type is a single-value class (such as {@code Binary} or

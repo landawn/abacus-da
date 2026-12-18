@@ -4134,7 +4134,8 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          *
          * <p>This method performs a partial update, modifying only the attributes that have non-null
          * values in the entity. Unlike putItem which replaces the entire item, this method preserves
-         * any attributes not included in the entity.</p>
+         * any attributes not included in the entity. As with DynamoDB's UpdateItem, no condition is sent:
+         * when no item has the entity's key, a new item holding the key and these attributes is created.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -4162,7 +4163,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
 
         /**
          * Updates an existing item in DynamoDB with the non-null values from the provided entity,
-         * optionally returning values.
+         * optionally returning values. As with {@link #updateItem(Object)}, an item is created when none has the entity's key.
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code

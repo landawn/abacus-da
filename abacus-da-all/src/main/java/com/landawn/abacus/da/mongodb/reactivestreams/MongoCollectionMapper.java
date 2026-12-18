@@ -1862,7 +1862,7 @@ public final class MongoCollectionMapper<T> {
      * of a {@code List<Long>} property become {@code Long}s, a {@code LocalDate} property is read in UTC, a {@code String} or
      * {@code ObjectId} id property takes the document's own {@code id} field, if any, over its {@code _id}), and an array of
      * embedded documents requested as a bean array likewise element by element. A value requested as a date-time class is
-     * read by the rules of {@linkplain MongoDBBase##date-time Date-Time Conversion}: a BSON date, and a number as its epoch
+     * read by the rules of {@linkplain com.landawn.abacus.da.mongodb.MongoDBBase##date-time Date-Time Conversion}: a BSON date, and a number as its epoch
      * milliseconds (other than as an {@code OffsetTime}, which rejects a number), in UTC (also as a {@code Calendar} or
      * {@code XMLGregorianCalendar}), text by the library's text conversion.</p>
      *
@@ -1955,7 +1955,8 @@ public final class MongoCollectionMapper<T> {
      *
      * @param filter the query filter to match documents
      * @return a {@code Mono} that, on subscription, emits exactly one {@code Dataset} containing
-     *         all matching documents (possibly empty), then completes
+     *         all matching documents, then completes; when no document matches the Dataset is empty and has no columns (use
+     *         {@link #query(Collection, Bson)} to keep named columns)
      * @throws IllegalArgumentException if {@code filter} is null, or if the mapped type is not a supported Dataset row type (such as
      *         {@code String}, {@code MutableInt} or {@code Pair}). A single-value mapped type (such as {@code Binary} or {@code Holder})
      *         reads the documents as the executor's Dataset {@code query} with that row type does, so a document it cannot read makes the
@@ -1998,7 +1999,8 @@ public final class MongoCollectionMapper<T> {
      * @param filter the query filter to match documents against
      * @param offset the number of documents to skip (must be {@code >= 0})
      * @param count the maximum number of documents to return (must be {@code >= 0}; {@code 0} yields an empty result)
-     * @return a Mono that emits a Dataset containing the paginated results
+     * @return a Mono that emits a Dataset containing the paginated results; when no document matches it is empty and has no
+     *         columns (use {@link #query(Collection, Bson, int, int)} to keep named columns)
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if the
      *         mapped type is not a supported Dataset row type (such as {@code String}, {@code MutableInt} or {@code Pair}). A single-value
      *         mapped type (such as {@code Binary} or {@code Holder}) reads the documents as the executor's Dataset {@code query} with that
@@ -2239,7 +2241,9 @@ public final class MongoCollectionMapper<T> {
      * @param projection the BSON projection document for field selection (can be null to select all fields)
      * @param filter the query filter to match documents against
      * @param sort the sort specification for ordering results (can be null for unspecified order)
-     * @return a Mono that emits a Dataset with projection and sorting applied
+     * @return a Mono that emits a Dataset with projection and sorting applied; when no document matches it is empty and has no
+     *         columns, since the field names inside a {@code Bson} projection are not known (use
+     *         {@link #query(Collection, Bson, Bson)} to keep the selected columns)
      * @throws IllegalArgumentException if {@code filter} is null, or if the mapped type is not a supported Dataset row type (such as
      *         {@code String}, {@code MutableInt} or {@code Pair}). A single-value mapped type (such as {@code Binary} or {@code Holder})
      *         reads the documents as the executor's Dataset {@code query} with that row type does, so a document it cannot read, or
@@ -2284,7 +2288,9 @@ public final class MongoCollectionMapper<T> {
      * @param sort the sort specification for ordering results (can be null for unspecified order)
      * @param offset the number of documents to skip (must be {@code >= 0})
      * @param count the maximum number of documents to return (must be {@code >= 0}; {@code 0} yields an empty result)
-     * @return a Mono that emits a fully controlled Dataset with projection
+     * @return a Mono that emits a fully controlled Dataset with projection; when no document matches it is empty and has no
+     *         columns, since the field names inside a {@code Bson} projection are not known (use
+     *         {@link #query(Collection, Bson, Bson, int, int)} to keep the selected columns)
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if the
      *         mapped type is not a supported Dataset row type (such as {@code String}, {@code MutableInt} or {@code Pair}). A single-value
      *         mapped type (such as {@code Binary} or {@code Holder}) reads the documents as the executor's Dataset {@code query} with that

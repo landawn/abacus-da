@@ -148,7 +148,7 @@ public final class DottedPaths {
 
     private static List<PropInfo> resolvePath(final BeanInfo entityInfo, final String name) {
         final List<PropInfo> ordinary = entityInfo.getPropInfoChain(name);
-        if (!ordinary.isEmpty() && !needsResolvedPath(ordinary)) {
+        if (!ordinary.isEmpty() && !ContainerTypes.hasRawBoundedParent(entityInfo.clazz) && !needsResolvedPath(ordinary)) {
             return ordinary;
         }
 
@@ -161,7 +161,7 @@ public final class DottedPaths {
             if (end == start) {
                 return List.of();
             }
-            final PropInfo property = property(owner, name.substring(start, end));
+            final PropInfo property = ContainerTypes.boundedProperty(owner, property(owner, name.substring(start, end)));
             if (property == null) {
                 return List.of();
             }
@@ -169,7 +169,7 @@ public final class DottedPaths {
             if (!Beans.isBeanClass(child.javaType())) {
                 return List.of();
             }
-            owner = ParserUtil.getBeanInfo(child.reflectType());
+            owner = ContainerTypes.beanInfo(child);
             if (path == null) {
                 path = new ArrayList<>(4);
             }
@@ -177,7 +177,7 @@ public final class DottedPaths {
             start = end + 1;
         }
 
-        final PropInfo leaf = path == null || start == name.length() ? null : property(owner, name.substring(start));
+        final PropInfo leaf = path == null || start == name.length() ? null : ContainerTypes.boundedProperty(owner, property(owner, name.substring(start)));
         if (leaf == null) {
             return List.of();
         }
@@ -190,7 +190,8 @@ public final class DottedPaths {
         // column. Use the resolved descriptors for annotated paths and for inherited element types.
         for (int i = chain.size() - 1; i >= 0; i--) {
             final PropInfo property = chain.get(i);
-            if (property.columnName.isPresent() || i < chain.size() - 1 && property.type.isCollection() && ContainerTypes.hasAdjustedArguments(property.type)) {
+            if (property.columnName.isPresent() || i < chain.size() - 1 && (ContainerTypes.hasRawBoundedParent(property.clazz)
+                    || property.type.isCollection() && ContainerTypes.hasAdjustedArguments(property.type))) {
                 return true;
             }
         }

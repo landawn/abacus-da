@@ -231,7 +231,8 @@ public abstract class DynamoDBExecutorBase {
         }
 
         final Map<String, String> column2FieldNameMap = QueryUtil.columnToPropNameMap(targetType.javaType());
-        final BeanInfo entityInfo = ParserUtil.getBeanInfo(targetType.reflectType());
+        // The bounded declaration: the declared one types the B of a Box<List<Long>, ?> (Box<A, B extends A>) Object.
+        final BeanInfo entityInfo = ContainerTypes.beanInfo(targetType);
         final Object entity = entityInfo.createBeanResult();
         final boolean usesBuilderIntermediates = needsBuilderIntermediates(entityInfo, entity);
         Map<PropInfo, Object> builderIntermediates = null;
@@ -278,6 +279,7 @@ public abstract class DynamoDBExecutorBase {
                 continue;
             }
 
+            propInfo = ContainerTypes.boundedProperty(entityInfo, propInfo);
             // JSON reads skip every SERIALIZE_ONLY property; database mapping only skips properties without a write path.
             // isReadOnlyProperty (abacus-common 8.2+) also covers a field-backed getter-only property of an
             // @AccessFieldByMethod bean, whose setPropValue throws UnsupportedOperationException; testing only
@@ -1777,11 +1779,12 @@ public abstract class DynamoDBExecutorBase {
          * @param <V> the SDK's attribute-value type
          * @param entity the source entity
          * @param encoder validates and converts a key name and value
-         * @return the primary key attributes
+         * @return the primary key attributes, in a map that lists the partition key first and then the sort key, if any
          */
         public <V> Map<String, V> key(final T entity, final BiFunction<String, Object, V> encoder) {
             N.checkArgNotNull(entity, cs.entity);
-            final Map<String, V> key = N.newHashMap(names.size());
+            // Partition key first, then sort key, as item() writes them: a hash map listed a composite key in hash order.
+            final Map<String, V> key = N.newLinkedHashMap(names.size());
 
             for (int i = 0; i < names.size(); i++) {
                 key.put(names.get(i), keyValue(entity, i, encoder));

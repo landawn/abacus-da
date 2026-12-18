@@ -578,7 +578,8 @@ public final class TypedJson {
         if (!input.isObject()) {
             throw new IllegalArgumentException("Expected a JSON object for " + targetType.name());
         }
-        final BeanInfo info = ParserUtil.getBeanInfo(targetType.reflectType());
+        // WHY not the declaration itself: it types the B of a Box<List<Long>, ?> (Box<A, B extends A>) Object, see ContainerTypes.
+        final BeanInfo info = ContainerTypes.beanInfo(targetType);
         final Map<String, String> columns = QueryUtil.columnToPropNameMap(targetType.javaType());
         final Object bean = info.createBeanResult();
 
@@ -618,7 +619,8 @@ public final class TypedJson {
         if (prop == null && columns.containsKey(key)) {
             prop = info.getPropInfo(columns.get(key));
         }
-        return prop == null || prop.isSkippedOnWrite() || prop.jsonXmlExpose == JsonXmlField.Direction.SERIALIZE_ONLY ? null : prop;
+        return prop == null || prop.isSkippedOnWrite() || prop.jsonXmlExpose == JsonXmlField.Direction.SERIALIZE_ONLY ? null
+                : ContainerTypes.boundedProperty(info, prop);
     }
 
     /**
@@ -633,7 +635,7 @@ public final class TypedJson {
      * @throws IllegalArgumentException if a field name is not text
      */
     public Object convertObject(final Map<?, ?> fields, final Type<?> type, final BiFunction<Object, Type<?>, Object> decode) {
-        final BeanInfo info = ParserUtil.getBeanInfo(type.reflectType());
+        final BeanInfo info = ContainerTypes.beanInfo(type);
         final Map<String, String> columns = QueryUtil.columnToPropNameMap(type.javaType());
         final Object bean = info.createBeanResult();
         for (final var entry : fields.entrySet()) {
@@ -699,8 +701,10 @@ public final class TypedJson {
             if (!structured && !token.isNull()) {
                 final Class<?> leaf = unwrappedClass(type);
                 // Keep a scalar inside the token reader until the nested element type is known.
-                // A quoted serialized array still uses its explicit array shape.
-                if ((leaf == Iterable.class || Collection.class.isAssignableFrom(leaf) || Object[].class.isAssignableFrom(leaf)) && readsTokens(type)
+                // A quoted serialized array still uses its explicit array shape. A bare stored NaN or
+                // infinity in an untyped collection must stay a Double, as it does in an explicit array.
+                if ((leaf == Iterable.class || Collection.class.isAssignableFrom(leaf) || Object[].class.isAssignableFrom(leaf))
+                        && (readsTokens(type) || !token.isQuoted() && hasDynamicTokens(type, token.text()))
                         && (!token.isQuoted() || !token.text().stripLeading().startsWith("["))) {
                     return readStructure(token, type, null);
                 }
@@ -741,13 +745,17 @@ public final class TypedJson {
                 if (target == long.class || target == Long.class) {
                     return integer;
                 }
-                if (target == java.util.Date.class) {
-                    return new java.util.Date(integer);
-                }
                 if ((target == short.class || target == Short.class) && integer >= Short.MIN_VALUE && integer <= Short.MAX_VALUE) {
                     return (short) integer;
                 }
-                if (integer != 0 || !token.text().startsWith("-")) {
+                // The untyped scalar reader also yields integers for hexadecimal spellings such as 0x10 or #10,
+                // which the floating-point, Date and Timestamp codecs reject, as the Date codec rejects -0.
+                // Convert decimal spellings only. A small integer is decimal and never -0, so the common case
+                // scans no substring.
+                if (token.isSmallInteger() || NumberText.isDecimalLiteral(token.text()) && (integer != 0 || !token.text().startsWith("-"))) {
+                    if (target == java.util.Date.class) {
+                        return new java.util.Date(integer);
+                    }
                     if (target == double.class || target == Double.class) {
                         return (double) integer;
                     }
@@ -825,6 +833,7 @@ public final class TypedJson {
 
     /**
      * Determines whether the default codec could lose an element type, numeric precision, formats or distinct map keys.
+     * This includes bean bounds resolved from the raw class or from arguments supplied separately by a custom {@link Type}.
      *
      * @param type declared type, including generic arguments
      * @return whether a JSON object or array needs token-preserving conversion
@@ -894,7 +903,14 @@ public final class TypedJson {
         if (DottedPaths.hasColumnOverrides(type.javaType())) {
             return true;
         }
-        final BeanInfo beanInfo = ParserUtil.getBeanInfo(type.reflectType());
+        final java.lang.reflect.Type bounded = ContainerTypes.boundedBeanType(type);
+        if (bounded != type.reflectType() || ContainerTypes.hasRawBoundedParent(type.javaType())) {
+            // The default codec uses the original declaration. Even a raw class can gain a parameterized bound
+            // (T extends List<Long>), or a custom Type can supply the arguments of Box<List<Long>, ?> separately.
+            // Use readObject in both cases so quoted elements are converted using the resolved bean properties.
+            return true;
+        }
+        final BeanInfo beanInfo = ParserUtil.getBeanInfo(bounded);
         // Check the current instantiation first; its resolved properties may already contain a numeric wrapper.
         for (final PropInfo property : beanInfo.propInfoList) {
             final JsonXmlField config = fieldJsonXmlAnnotation(property);

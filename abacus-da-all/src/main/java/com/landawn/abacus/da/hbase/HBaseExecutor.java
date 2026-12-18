@@ -163,7 +163,7 @@ import com.landawn.abacus.util.stream.Stream;
  * the cell {@code "[91, 93]"}, and one holding the six bytes of {@code "[1, 2]"} is the cell
  * {@code "[91, 49, 44, 32, 50, 93]"}; each reads back as exactly the array that was written, no two distinct arrays share a
  * cell, and every other array is stored as its raw bytes. A raw HBase client (or a bare {@code byte[]} property mapped to the
- * same column) sees the text form for those rare values. A versioned property of a generic nested bean (the
+ * same column) sees the text form for those rare values. A versioned property of a generic row or nested bean (the
  * {@code T value} of a {@code Box<List<HBaseColumn<Optional<byte[]>>>>} property, or of the single-{@code HBaseColumn} or
  * {@code Map} form) was stored by earlier versions as ONE text cell holding all its versions
  * ({@code ["5:[1, 2]", "3:[3]"]}, at the put's timestamp; the {@code Map} form as a JSON object keyed by the text of its keys,
@@ -186,7 +186,7 @@ import com.landawn.abacus.util.stream.Stream;
  * wrapped array (a fragment that the server concatenates onto the cell; a wrapped empty array appends no bytes), and
  * {@code has} on an {@code AnyAppend}, {@code AnyIncrement} or {@code AnyDelete} compares them raw. Such a
  * cell written by {@code AnyPut.addColumn} is therefore meant to be read by a wrapper-of-{@code byte[]} property (the
- * escape for the one-cell text of a generic nested versioned property, above, is applied only to entity properties).
+ * escape for the one-cell text of a generic versioned property, above, is applied only to entity properties).
  * Row keys are never escaped or decoded that way: a row-key property typed as a wrapper of {@code byte[]} (any nesting)
  * reads the row's raw bytes, so writing the entity back ({@code AnyPut.create(entity)}, the mapper's put and delete)
  * addresses the row it was read from; a row written as the text {@code "[1, -2]"} reads back as the seven bytes of that text,
@@ -288,6 +288,14 @@ import com.landawn.abacus.util.stream.Stream;
  * and that type as the actual element or value. A field declared as {@code History} where
  * {@code History extends ArrayList<HBaseColumn<Integer>>} keeps its existing single JSON cell. Declare
  * {@code List<HBaseColumn<Integer>>} on the field to store one cell per version.</p>
+ *
+ * <p><b>Legacy single-cell versions with text-accepting value types:</b> a generic versioned property whose earlier
+ * writer stored the whole property as one text cell at the put's timestamp cannot be told apart from one version
+ * whose value is that text when its value type accepts any text ({@code String}, {@code Object}):
+ * {@code ["321:v", "300:n"]} is both the earlier cell for two versions and a valid value of one
+ * {@code HBaseColumn<String>}. Such a cell is read as one version at the cell's timestamp holding the whole text, so
+ * the embedded versions are not recovered. Other value types that reject the text still fall back to the legacy
+ * decoding and receive the embedded versions separately.</p>
  *
  * <p><b>Migration:</b> earlier versions read every such map with {@code Long} keys whatever key type it declared (and wrote any),
  * so a row they stored for a property with another key type may now fail to read (a timestamp version under an
@@ -655,7 +663,7 @@ public final class HBaseExecutor implements AutoCloseable {
                     + " doesn't have getter or setter method for the specified row key property: " + rowKeyPropertyName);
         }
 
-        final BeanInfo entityInfo = ParserUtil.getBeanInfo(cls);
+        final BeanInfo entityInfo = ContainerTypes.beanInfo(N.typeOf(cls));
         final PropInfo rowKeyPropInfo = entityInfo.getPropInfo(rowKeyPropertyName);
         if (rowKeyPropInfo == null || rowKeyPropInfo.getMethod == null || rowKeyPropInfo.setMethod == null || rowKeyPropInfo.isSkippedOnWrite()) {
             throw new IllegalArgumentException("No writable row key property '" + rowKeyPropertyName + "' on " + ClassUtil.getCanonicalClassName(cls));
@@ -1270,8 +1278,11 @@ public final class HBaseExecutor implements AutoCloseable {
      * for a timestamp wins, including aliases, duplicate coordinates in a client-built result and
      * overlapping serialized versions. For a single serialized map, the last value for each embedded timestamp
      * wins even when the original map keys differ. A list decoded from a single serialized cell keeps
-     * each timestamp in its first position with its last value. A generic nested property that can hold
-     * either format must decode every cell, including superseded aliases. An unreadable cell fails the
+     * each timestamp in its first position with its last value. A generic property that can hold
+     * either format must decode every cell, including superseded aliases. A value type that accepts any
+     * text ({@code String}, {@code Object}) reads an earlier single text cell holding a collection as one
+     * version at the cell's timestamp containing that whole text; its embedded versions are not recovered.
+     * An unreadable cell fails the
      * conversion because its physical timestamp cannot identify all the versions its contents might supply.
      * Merged lists and insertion-ordered containers receive the newest version first. A map holds each version under
      * its timestamp converted to the key type it declares ({@code String} keys hold its decimal text, {@code Date} keys
@@ -1280,6 +1291,9 @@ public final class HBaseExecutor implements AutoCloseable {
      * in the class documentation for supported types and conversions. Standard {@link CopyOnWriteArrayList} and
      * {@link CopyOnWriteArraySet} containers are filled in bulk. An {@link ArrayBlockingQueue} is created with
      * a capacity equal to the number of decoded versions, with a minimum of one for an empty legacy cell.</p>
+     *
+     * <p>Raw JavaBean classes retain their declared generic bounds. For example, a property of type
+     * {@code T extends List<Long>} receives {@code Long} elements even when a stored number fits in an integer.</p>
      *
      * <p>When only one property writes a cell across all naming policies, the reader routes it to that property. For
      * example, a nested {@code id} can share the row key's name because the row key is never written as a cell. If several
@@ -1296,7 +1310,12 @@ public final class HBaseExecutor implements AutoCloseable {
      * the actual entity class must reproduce the original nonempty row bytes. A getter or setter that
      * normalizes the key to different bytes fails the read. Use {@code String} for keys with padding or noncanonical
      * text formats and {@code byte[]} for arbitrary binary keys. Structured keys use their declared generic
-     * types. Other text values use {@link Type#valueOf(String)}. Map targets are rejected.</p>
+     * types. Other text values use {@link Type#valueOf(String)}. Map targets are rejected. An {@link HBaseColumn} target
+     * is read from its cell's {@code "version:value"} text, the form {@code AnyPut.addColumn(family, qualifier, value)}
+     * writes for an {@code HBaseColumn} value. Unlike an {@code HBaseColumn} property of an entity, it never takes the
+     * cell's timestamp as its version: a bare value whose text happens to match {@code "<version>:<value>"} (such as
+     * {@code 7:abc}) is read as version 7 whatever the cell timestamp is, a zero-length cell reads as {@code null}, and
+     * other bare text (one an entity property wrote, such as {@code abc}) fails with {@link IllegalArgumentException}.</p>
      *
      * <p>Conversion reads the cells through {@code result.cellScanner()}, which resets and then
      * advances the {@link Result}'s single internal cell cursor; the same {@code Result} instance
@@ -1420,7 +1439,7 @@ public final class HBaseExecutor implements AutoCloseable {
 
     private static <T> T readBean(final RowMapperMeta<T> meta, final Result result) throws IOException {
         final Object entity = meta.entityInfo.createBeanResult();
-        final BeanCells root = new BeanCells(entity, null, false);
+        final BeanCells root = new BeanCells(entity, meta.entityInfo, false);
         Map<PropInfo, BeanCells> children = null;
 
         final CellScanner scanner = result.cellScanner();
@@ -1481,7 +1500,7 @@ public final class HBaseExecutor implements AutoCloseable {
                 continue;
             }
 
-            final PropInfo property = binding.property;
+            final PropInfo property = ContainerTypes.boundedProperty(meta.entityInfo, binding.property);
             if (!binding.flattened()) {
                 if (!property.isSkippedOnWrite()) {
                     versions = root.add(property, cell, row, index);
@@ -1497,8 +1516,8 @@ public final class HBaseExecutor implements AutoCloseable {
 
             BeanCells child = children == null ? null : children.get(property);
             final Class<?> childClass = property.jsonXmlType.javaType();
-            final BeanInfo childInfo = child == null ? getNestedBeanInfo(property, childClass) : child.nestedInfo;
-            final PropInfo field = childInfo.getPropInfo(nestedNames(childClass).getOrDefault(qualifier, qualifier));
+            final BeanInfo childInfo = child == null ? getNestedBeanInfo(property, childClass) : child.beanInfo;
+            final PropInfo field = ContainerTypes.boundedProperty(childInfo, childInfo.getPropInfo(nestedNames(childClass).getOrDefault(qualifier, qualifier)));
             if (field == null || field.isSkippedOnWrite()) {
                 continue;
             }
@@ -1524,7 +1543,7 @@ public final class HBaseExecutor implements AutoCloseable {
                 final BeanCells child = entry.getValue();
                 child.assign();
                 if (!child.held) {
-                    property.setPropValue(entity, child.nestedInfo.finishBeanResult(child.target));
+                    property.setPropValue(entity, child.beanInfo.finishBeanResult(child.target));
                 } else if (!property.isSkippedOnWrite() && property.getPropValue(entity) != child.target) {
                     // A getter may return a fresh copy each time.
                     property.setPropValue(entity, child.target);
@@ -1580,13 +1599,13 @@ public final class HBaseExecutor implements AutoCloseable {
     // physical columns for one property, and two properties may hold beans of the same class.
     private static final class BeanCells {
         final Object target;
-        final BeanInfo nestedInfo;
+        final BeanInfo beanInfo;
         final boolean held;
         private final Map<PropInfo, Object> columns = new LinkedHashMap<>(4);
 
-        BeanCells(final Object target, final BeanInfo nestedInfo, final boolean held) {
+        BeanCells(final Object target, final BeanInfo beanInfo, final boolean held) {
             this.target = target;
-            this.nestedInfo = nestedInfo;
+            this.beanInfo = beanInfo;
             this.held = held;
         }
 
@@ -1619,7 +1638,7 @@ public final class HBaseExecutor implements AutoCloseable {
         }
 
         private Type<?> legacyType(final PropInfo property) {
-            return nestedInfo == null ? null : legacyVersionedType(nestedInfo, nestedInfo.clazz, property);
+            return legacyVersionedType(beanInfo, property);
         }
 
         void assign() {
@@ -1672,7 +1691,8 @@ public final class HBaseExecutor implements AutoCloseable {
             return new RowMapperMeta<>(type, null, null, null, null);
         }
 
-        return resolveRowKey(targetType).reader(type, ParserUtil.getBeanInfo(targetType));
+        // Root properties need the same bounds as flattened beans. Otherwise [12] in T extends List<Long> becomes List<Integer>.
+        return resolveRowKey(targetType).reader(type, ContainerTypes.beanInfo(type));
     }
 
     // Guard here rather than in each scan(..., Class) overload: the returned Stream is lazy, so an
@@ -1900,15 +1920,14 @@ public final class HBaseExecutor implements AutoCloseable {
         }
     }
 
-    // The whole type of the versioned property columnPropInfo of a nested bean read with the parameterized BeanInfo propBeanInfo
-    // (see getNestedBeanInfo) when the class's BeanInfo types it as no versioned type (a type variable: the T value of Box<T> for
-    // a Box<Map<Long, HBaseColumn<Integer>>> property), or null. Earlier versions wrote nested beans with the class's BeanInfo, so
-    // they stored such a property's HBaseColumn value(s) as ONE text cell ("5:7", or a JSON list or map of them) at the put's
-    // timestamp, which the parameterized BeanInfo then decoded as a single value of the column's value type (NumberFormatException).
-    private static Type<?> legacyVersionedType(final BeanInfo propBeanInfo, final Class<?> propEntityClass, final PropInfo columnPropInfo) {
-        final BeanInfo classBeanInfo = ParserUtil.getBeanInfo(propEntityClass);
+    // Earlier writers used erased metadata for generic roots and nested beans. If the resolved type is versioned but
+    // the erased type was not, keep the whole property type for the legacy decoder. For example, a property declared
+    // as T extends List<HBaseColumn<Long>> appeared to be a List<Object>. The writer stored all versions as one
+    // text cell at the put's timestamp. Decoding the whole list as a single Long failed with NumberFormatException.
+    private static Type<?> legacyVersionedType(final BeanInfo propBeanInfo, final PropInfo columnPropInfo) {
+        final BeanInfo classBeanInfo = ParserUtil.getBeanInfo(propBeanInfo.clazz);
 
-        if (propBeanInfo == classBeanInfo) {
+        if (propBeanInfo == classBeanInfo && columnPropInfo.declaringClass == propBeanInfo.clazz) {
             return null;
         }
 
@@ -1917,12 +1936,11 @@ public final class HBaseExecutor implements AutoCloseable {
         return classPropInfo == null || versionedValueType(classPropInfo.jsonXmlType) != null ? null : columnPropInfo.jsonXmlType;
     }
 
-    // The type whose legacy text the reader looks for in a cell of this versioned nested property before it decodes the cell as
+    // The type whose legacy text the reader looks for in a cell of this versioned property before it decodes the cell as
     // one binary version (see decodeVersionedCell): legacyVersionedType when valueType, the property's HBaseColumn value type,
     // wraps byte[]; otherwise null. The write side (AnyPut.create) escapes by the same type (see toVersionedValueBytes).
-    static Type<?> legacyVersionedTextType(final BeanInfo propBeanInfo, final Class<?> propEntityClass, final PropInfo columnPropInfo,
-            final Type<?> valueType) {
-        return isWrappedByteArrayType(valueType) ? legacyVersionedType(propBeanInfo, propEntityClass, columnPropInfo) : null;
+    static Type<?> legacyVersionedTextType(final BeanInfo propBeanInfo, final PropInfo columnPropInfo, final Type<?> valueType) {
+        return isWrappedByteArrayType(valueType) ? legacyVersionedType(propBeanInfo, columnPropInfo) : null;
     }
 
     // Keep the reader and AnyPut in sync for T, List<T> and Map<K, T> where T is HBaseColumn<V>.
@@ -2000,7 +2018,7 @@ public final class HBaseExecutor implements AutoCloseable {
     }
 
     /**
-     * Decodes {@code bytes} as the one text cell earlier versions wrote for a versioned property of a generic nested bean
+     * Decodes {@code bytes} as the one text cell earlier versions wrote for a versioned property of a generic bean
      * (see {@code legacyVersionedType}) whose value type wraps {@code byte[]}: the {@code N.stringOf} text of the property's
      * whole value ({@code "5:[1, 2]"} for an {@code HBaseColumn}, {@code ["5:[1, 2]", "3:[3]"]} for a collection of them,
      * {@code {"5": "5:[1, 2]"}} for a map, whose keys are the text of the map's declared key type, such as
@@ -2735,8 +2753,10 @@ public final class HBaseExecutor implements AutoCloseable {
     // bound such as N extends Number failed. The parameterized BeanInfo resolves them, as the JSON parser reads such a bean.
     // Only a fully concrete type is used: a wildcard or unresolved type variable keeps the class's BeanInfo, as before.
     // AnyPut.create writes nested beans with the same BeanInfo, so both sides type a generic nested bean alike.
+    // An open position with a bound counts as its bound (ContainerTypes.boundedBeanType): the B of a Box<List<Long>, ?>
+    // (Box<A, B extends A>) is a List<Long>, where the class's BeanInfo typed both A and B Object.
     static BeanInfo getNestedBeanInfo(final PropInfo propInfo, final Class<?> propEntityClass) {
-        final java.lang.reflect.Type reflectType = propInfo.jsonXmlType.reflectType();
+        final java.lang.reflect.Type reflectType = ContainerTypes.boundedBeanType(propInfo.jsonXmlType);
 
         return reflectType instanceof ParameterizedType && isConcreteType(reflectType) ? ParserUtil.getBeanInfo(reflectType)
                 : ParserUtil.getBeanInfo(propEntityClass);

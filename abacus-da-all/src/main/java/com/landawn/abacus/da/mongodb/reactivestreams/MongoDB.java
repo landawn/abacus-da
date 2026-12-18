@@ -476,12 +476,15 @@ public final class MongoDB extends MongoDBBase {
      *         if a scalar {@code rowType} is requested for a row with multiple non-{@code _id} fields,
      *         if {@code rowType} is a {@code BsonArray} or {@code BsonDocument} subclass other than
      *         {@link org.bson.RawBsonArray} and {@link org.bson.RawBsonDocument}, or if a field value cannot be converted to {@code rowType}
+     *         (or to the component type of an object-array {@code rowType}, or to a property of a bean {@code rowType}; a value that
+     *         cannot be read as a {@code java.time} class with the {@link java.time.DateTimeException} as its cause)
      * @throws ArrayStoreException if {@code rowType} is a reference-array type and a row value converted to its component type is
      *         still not an instance of it (a value that cannot be converted to it fails with {@link IllegalArgumentException})
      * @throws org.bson.codecs.configuration.CodecConfigurationException if {@code rowType} is {@link org.bson.BsonDocument},
-     *         {@link org.bson.RawBsonDocument}, {@link org.bson.BsonArray}, {@link org.bson.RawBsonArray} or a {@link org.bson.BsonValue}
-     *         class and a value has no usable codec (for example a
-     *         {@code UUID}, since the framework codec registry specifies no UUID representation)
+     *         {@link org.bson.RawBsonDocument}, {@link org.bson.BsonArray}, {@link org.bson.RawBsonArray}, a {@link org.bson.BsonValue},
+     *         {@link org.bson.types.Binary}, {@link org.bson.types.Code} or {@link org.bson.types.Symbol} class (or a subclass of one), or an
+     *         entity with a property, element or record component of such a class, and a value has no usable codec (for example a
+     *         {@code UUID} read as a {@code Binary}, since the framework codec registry specifies no UUID representation)
      * @throws RuntimeException if converting a row value overflows its target numeric range, a registered converter or type handler throws,
      *         or constructing the requested collection, map, or bean, adding row values, or invoking a bean accessor fails
      * @see MongoDBBase#readRow(Document, Class)

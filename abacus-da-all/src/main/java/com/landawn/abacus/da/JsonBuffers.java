@@ -23,7 +23,6 @@ import java.util.Set;
 
 import com.landawn.abacus.annotation.Internal;
 import com.landawn.abacus.annotation.JsonXmlField;
-import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.Strings;
@@ -131,9 +130,10 @@ public enum JsonBuffers implements TypedJson.Adapter {
             if (active.add(cls)) {
                 try {
                     if (type.isBean()) {
-                        for (final PropInfo property : ParserUtil.getBeanInfo(type.reflectType()).propInfoList) {
+                        final var bean = ContainerTypes.beanInfo(type);
+                        for (final PropInfo property : bean.propInfoList) {
                             if (!property.isSkippedOnWrite() && property.jsonXmlExpose != JsonXmlField.Direction.SERIALIZE_ONLY
-                                    && containsBuffer(property.jsonXmlType, active, examined)) {
+                                    && containsBuffer(ContainerTypes.boundedProperty(bean, property).jsonXmlType, active, examined)) {
                                 return true;
                             }
                         }

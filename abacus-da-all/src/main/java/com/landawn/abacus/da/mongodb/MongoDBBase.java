@@ -171,6 +171,9 @@ import com.mongodb.MongoClientSettings;
 import com.mongodb.MongoException;
 import com.mongodb.client.MongoCursor;
 import com.mongodb.client.MongoIterable;
+import com.mongodb.client.model.Aggregates;
+import com.mongodb.client.model.Filters;
+import com.mongodb.client.model.Updates;
 
 /**
  * Base class providing essential MongoDB utilities, BSON conversion methods, and codec registry management.
@@ -453,7 +456,9 @@ public abstract class MongoDBBase {
      * and whether earlier versions stored the id as an ordinary field next to a generated {@code _id}
      * ({@code legacyNamedField}: the name they looked the id up by, see {@link #legacyIdLookupName(Method)}, differs from
      * the key they wrote it under, see {@link #legacyWrittenKey(Class, String, Method)}; see
-     * {@link #legacyStoredId(Map, ParserUtil.BeanInfo, ObjectIdSetter, PropInfo, Object)}).
+     * {@link #legacyStoredId(Map, ParserUtil.BeanInfo, ObjectIdSetter, PropInfo, Object)}), and that lookup name itself
+     * ({@code legacyLookupName}, the entry key an {@code @Entity} Map subclass's id is written from; cached because computing
+     * it takes several reflective field lookups, and it would otherwise run on every such write).
      *
      * <p><b>WHY a name, not the {@link PropInfo}:</b> this is cached for the life of the class, but abacus-common (since 8.3.5)
      * keeps a bounded pool of {@code BeanInfo}s and builds a new one, with new {@code PropInfo} instances, for a type it has
@@ -463,7 +468,7 @@ public abstract class MongoDBBase {
      * by this name in the {@code BeanInfo} of each read instead.</p>
      */
     private record ObjectIdSetter(String propName, Method setMethod, String beanPropName, Class<?> rawParameterType, Class<?> parameterType,
-            boolean genericOrBridge, boolean legacyNamedField) {
+            boolean genericOrBridge, boolean legacyNamedField, String legacyLookupName) {
     }
 
     // A ClassValue does not pin application classes. Discovery completes before a registration can replace the
@@ -513,7 +518,11 @@ public abstract class MongoDBBase {
                 return NON_BEAN_READ_META;
             }
 
-            final PropConversions conversions = N.typeOf(cls).isBean() ? resolvePropConversions(cls, cls) : NO_PROP_CONVERSIONS;
+            // A raw declaration can still specify a concrete element type through a bound such as T extends List<Long>.
+            // Cache its resolved conversions with the class so embedded documents and stored JSON use the same rules.
+            final Type<?> classType = N.typeOf(cls);
+            final PropConversions conversions = classType.isBean() ? resolvePropConversions(cls, ContainerTypes.boundedBeanType(classType))
+                    : NO_PROP_CONVERSIONS;
             final Map<String, PropertyRead> properties = new HashMap<>();
             for (final PropInfo property : ParserUtil.getBeanInfo(cls).propInfoList) {
                 if (property.isSkippedOnWrite()) {
@@ -1060,10 +1069,14 @@ public abstract class MongoDBBase {
      * Converts a BSON object to its JSON string representation.
      *
      * <p>This method converts a BSON object to a JSON string using MongoDB's codec registry.
-     * If the BSON object is a plain Map (such as a {@link Document}), it's converted directly. Otherwise
-     * (a driver-built filter/update/sort/projection, or a {@link BsonDocument}), it's first rendered to a
-     * BsonDocument, decoded to a {@link Document} of plain Java values, and then converted. The output
-     * follows standard JSON format (not MongoDB Extended JSON).</p>
+     * For a plain map such as a {@link Document}, it reads the map and its nested maps and collections once in iteration order.
+     * Ordinary map and collection values shared with a driver codec (for example, the value of {@code Filters.eq})
+     * use the same snapshot. For builders that iterate arguments directly, such as {@code Filters.in}, sharing requires
+     * the driver to expose its inputs to reflection. Circular or excessively nested filters raise a {@link ParsingException}.
+     * It decodes a {@link BsonDocument} or the BSON produced by a driver-built filter, update, sort or projection
+     * to a {@link Document} of plain Java values before conversion. A {@link BsonValue} or a
+     * driver-built filter nested in a plain Map ({@code new Document("$or", List.of(Filters.eq("a", 1)))}) is rendered as the
+     * value it decodes to, as in a {@code BsonDocument}. The output follows standard JSON format (not MongoDB Extended JSON).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1088,8 +1101,9 @@ public abstract class MongoDBBase {
      * @param bson the BSON object to convert to JSON; must not be {@code null}
      * @return the JSON string representation of the BSON object
      * @throws IllegalArgumentException if {@code bson} is {@code null}
-     * @throws CodecConfigurationException if a non-Map BSON value or one of its fields has no usable codec
-     * @throws ParsingException if a document value has an unsupported or cyclic structure during JSON serialization
+     * @throws CodecConfigurationException if a non-Map BSON value (also one nested in a Map) or one of its fields has no usable codec
+     * @throws ParsingException if a document contains a cycle, exceeds the JSON nesting limit, has duplicate map keys under
+     *         equality comparison, or has an unsupported structure
      * @throws UncheckedIOException if a value serializer cannot read an underlying stream or reader while generating JSON
      * @throws RuntimeException if the supplied BSON implementation or one of its codecs throws while materializing the document
      * @see Document
@@ -1100,22 +1114,665 @@ public abstract class MongoDBBase {
         N.checkArgNotNull(bson, cs.bson);
 
         if (bson instanceof Map && !(bson instanceof BsonDocument)) {
-            return N.toJson(bson);
+            return mapToJson(bson);
         }
 
         // A BsonDocument (also what driver builders such as Filters/Updates render to) holds BsonValue wrappers,
         // which N.toJson would serialize as beans ({"a": {"value": 1}}). Decode it to a plain Document first.
-        final BsonDocument bsonDocument = bson instanceof final BsonDocument bd ? bd : bson.toBsonDocument(Document.class, codecRegistry);
+        final JsonTraversal traversal = new JsonTraversal();
+        return N.toJson(traversal.decodeForJson(bson,
+                () -> bson instanceof final BsonDocument bd ? bd : traversal.snapshotFilter(bson, 1).toBsonDocument(Document.class, JSON_CODEC_REGISTRY)));
+    }
 
-        return N.toJson(jsonDocumentCodec.decode(new BsonDocumentReader(bsonDocument), DEFAULT_DECODER_CONTEXT));
+    private static String mapToJson(final Object map) {
+        return N.toJson(new JsonTraversal().plainJsonValue(map, 1));
+    }
+
+    /** The nesting limit for structured values in {@code N.toJson} (JsonParserImpl.MAX_SERIALIZATION_DEPTH). */
+    private static final int MAX_JSON_DEPTH = 256;
+
+    /**
+     * Some driver builders consume their iterables or call child filters directly, without invoking a codec.
+     * The public Bson API only exposes the result, by which time a one-shot input is exhausted. Identify the
+     * driver's actual builder classes by their factories and read only those inputs, without modifying a filter.
+     * If a different driver layout or module policy hides a field, leave the builder to its own implementation.
+     */
+    private static final class FilterInputs {
+        private static final Class<?> ITEMS = Filters.in("x", List.of()).getClass();
+        private static final Class<?> AND = Filters.and(List.of()).getClass();
+        private static final Class<?> OR_NOR = Filters.or(List.of()).getClass();
+        private static final Class<?> NOT = Filters.not(Filters.eq("x", 1)).getClass();
+        private static final Class<?> ELEM_MATCH = Filters.elemMatch("x", Filters.eq("y", 1)).getClass();
+        private static final Class<?> SIMPLE_ENCODING = Filters.eq("x", 1).getClass();
+        private static final Class<?> PUSH_EACH = Updates.pushEach("x", List.of()).getClass();
+        private static final Class<?> WITH_EACH = Updates.addEachToSet("x", List.of()).getClass();
+        private static final Class<?> PULL_ALL = Updates.pullAll("x", List.of()).getClass();
+        private static final Class<?> COMPOSITE = Updates.combine(List.of()).getClass();
+        private static final Class<?> SIMPLE_UPDATE = Updates.pull("x", 1).getClass();
+        private static final Class<?> SIMPLE_BSON_KEY_VALUE = Updates.set((Bson) new BsonDocument()).getClass();
+        private static final Class<?> PIPELINE_STAGE = Aggregates.match(Filters.eq("x", 1)).getClass();
+
+        private static final Field VALUES = field(ITEMS, "values");
+        private static final Field NAME = field(ITEMS, "fieldName");
+        private static final Field OPERATOR = field(ITEMS, "operatorName");
+        private static final Field CONJUNCTS = field(AND, "filters");
+        private static final Field DISJUNCTS = field(OR_NOR, "filters");
+        private static final Field CONNECTIVE = field(OR_NOR, "operator");
+        private static final Field NEGATED = field(NOT, "filter");
+        // Filters.elemMatch returns an anonymous class whose captured parameters are named val$fieldName and val$filter.
+        private static final Field ELEM_MATCH_NAME = field(ELEM_MATCH, "val$fieldName");
+        private static final Field ELEM_MATCH_FILTER = field(ELEM_MATCH, "val$filter");
+        private static final Field ENCODING_NAME = field(SIMPLE_ENCODING, "fieldName");
+        private static final Field ENCODING_VALUE = field(SIMPLE_ENCODING, "value");
+        // PushUpdate inherits fieldName, values and operator from WithEachUpdate; options is its own field.
+        private static final Field EACH_NAME = fieldFromHierarchy(PUSH_EACH, "fieldName");
+        private static final Field EACH_VALUES = fieldFromHierarchy(PUSH_EACH, "values");
+        private static final Field EACH_OPERATOR = fieldFromHierarchy(PUSH_EACH, "operator");
+        private static final Field EACH_OPTIONS = field(PUSH_EACH, "options");
+        private static final Field PULL_ALL_NAME = field(PULL_ALL, "fieldName");
+        private static final Field PULL_ALL_VALUES = field(PULL_ALL, "values");
+        private static final Field COMPOSITE_UPDATES = field(COMPOSITE, "updates");
+        private static final Field UPDATE_NAME = field(SIMPLE_UPDATE, "fieldName");
+        private static final Field UPDATE_VALUE = field(SIMPLE_UPDATE, "value");
+        private static final Field UPDATE_OPERATOR = field(SIMPLE_UPDATE, "operator");
+        private static final Field KEY_VALUE_NAME = field(SIMPLE_BSON_KEY_VALUE, "fieldName");
+        private static final Field KEY_VALUE_VALUE = field(SIMPLE_BSON_KEY_VALUE, "value");
+        private static final Field STAGE_NAME = field(PIPELINE_STAGE, "name");
+        private static final Field STAGE_VALUE = field(PIPELINE_STAGE, "value");
+
+        private static Field field(final Class<?> type, final String name) {
+            try {
+                final Field field = type.getDeclaredField(name);
+                return field.trySetAccessible() ? field : null;
+            } catch (final NoSuchFieldException | SecurityException e) {
+                return null;
+            }
+        }
+
+        private static Field fieldFromHierarchy(final Class<?> type, final String name) {
+            for (Class<?> current = type; current != null; current = current.getSuperclass()) {
+                final Field field = field(current, name);
+
+                if (field != null) {
+                    return field;
+                }
+            }
+
+            return null;
+        }
+
+        static Object read(final Field field, final Bson filter) {
+            try {
+                return field == null ? null : field.get(filter);
+            } catch (final IllegalAccessException e) {
+                return null;
+            }
+        }
+    }
+
+    /**
+     * One traversal per toJson call. Plain fields and driver codecs may visit the same single-pass container in either
+     * order. Keep its original elements for codecs and cache the normalized values separately for plain JSON. Only the
+     * driver callbacks need thread-local access, since their API does not take a traversal argument.
+     */
+    private static final class JsonTraversal {
+        private final IdentityHashMap<Object, Object> sources = new IdentityHashMap<>(4);
+        private final IdentityHashMap<Object, Object> snapshots = new IdentityHashMap<>(4);
+        private int codecDepth;
+        private boolean cut;
+
+        @SuppressWarnings("unchecked")
+        private List<Object> elements(final Iterable<?> collection) {
+            List<Object> elements = (List<Object>) sources.get(collection);
+
+            if (elements == null) {
+                elements = new ArrayList<>();
+
+                // Even size() or toArray() can consume a single-pass source.
+                for (final Object element : collection) {
+                    elements.add(element);
+                }
+
+                sources.put(collection, elements);
+            }
+
+            return elements;
+        }
+
+        /**
+         * A map's own entries in iteration order, read once. Keys stay exactly as they are: a BSON codec must see
+         * their original types (the driver rejects non-String keys), while the plain JSON copy normalizes its keys.
+         */
+        @SuppressWarnings("unchecked")
+        private Map<Object, Object> sourceEntries(final Map<?, ?> map) {
+            final Map<Object, Object> existing = (Map<Object, Object>) sources.get(map);
+
+            if (existing != null) {
+                return existing;
+            }
+
+            // DocumentCodec requires a Document. The ordinary map codec accepts any Map in iteration order.
+            final Map<?, ?> target = map instanceof Document ? new Document() : new LinkedHashMap<>();
+            final Map<Object, Object> copy = (Map<Object, Object>) target;
+            int count = 0;
+
+            for (final Map.Entry<?, ?> entry : map.entrySet()) {
+                try {
+                    copy.put(entry.getKey(), entry.getValue());
+                } catch (final StackOverflowError e) {
+                    // An IdentityHashMap can hold a self-referential container key; hashing it overflows the stack.
+                    throw new ParsingException("Cannot hash a circular or excessively nested JSON map key", e);
+                }
+                count++;
+            }
+
+            if (copy.size() != count) {
+                throw new ParsingException("Duplicate JSON field names");
+            }
+
+            sources.put(map, copy);
+            return copy;
+        }
+
+        /** A null snapshot marks an active visit. Completed snapshots can be shared by sibling fields. */
+        private Object plainJsonValue(final Object value, final int depth) {
+            if (value instanceof BsonValue || value instanceof Bson && !(value instanceof Map)) {
+                return decodeDriverBsonValue(value);
+            } else if (!(value instanceof Map || value instanceof Collection || value instanceof Object[])) {
+                return value;
+            } else if (value instanceof Collection && !(value instanceof List || value instanceof Set) && !N.typeOf(value.getClass()).isCollection()) {
+                // A custom type such as Multiset writes its counts as text, not as a JSON array.
+                return value;
+            }
+
+            if (depth > MAX_JSON_DEPTH) {
+                throw jsonDepthExceeded(value.getClass());
+            }
+
+            if (snapshots.containsKey(value)) {
+                final Object previous = snapshots.get(value);
+
+                if (previous == null) {
+                    throw new ParsingException("Cannot serialize a circular reference to " + ClassUtil.getClassName(value.getClass()));
+                }
+
+                return previous;
+            }
+
+            snapshots.put(value, null);
+            final Object result;
+
+            if (value instanceof final Map<?, ?> map) {
+                final Map<Object, Object> source = sourceEntries(map);
+                final Map<Object, Object> copy = new LinkedHashMap<>(source.size());
+
+                for (final Map.Entry<?, ?> entry : source.entrySet()) {
+                    final Object key = entry.getKey();
+                    final Object plainKey = key instanceof String ? key : plainJsonValue(key, depth + 1);
+                    final Object plainValue = plainJsonValue(entry.getValue(), depth + 1);
+
+                    try {
+                        copy.put(plainKey, plainValue);
+                    } catch (final StackOverflowError e) {
+                        // A non-container key can itself hash a cyclic member, for example a record holding a recursive list.
+                        throw new ParsingException("Cannot hash a circular or excessively nested JSON map key", e);
+                    }
+                }
+
+                if (copy.size() != source.size()) {
+                    throw new ParsingException("Duplicate JSON field names");
+                }
+
+                result = copy;
+            } else if (value instanceof final Collection<?> collection) {
+                final List<Object> source = elements(collection);
+                List<Object> copy = source;
+
+                for (int i = 0; i < source.size(); i++) {
+                    final Object plain = plainJsonValue(source.get(i), depth + 1);
+
+                    if (plain != source.get(i)) {
+                        if (copy == source) {
+                            copy = new ArrayList<>(source);
+                        }
+
+                        copy.set(i, plain);
+                    }
+                }
+
+                result = copy;
+            } else {
+                result = plainJsonArray((Object[]) value, depth);
+            }
+
+            snapshots.put(value, result);
+            return result;
+        }
+
+        private Object[] plainJsonArray(final Object[] array, final int depth) {
+            Object[] copy = null;
+
+            for (int i = 0; i < array.length; i++) {
+                final Object plain = plainJsonValue(array[i], depth + 1);
+
+                if (copy == null && plain != array[i]) {
+                    // The array's component type may not hold the decoded value.
+                    copy = Arrays.copyOf(array, array.length, Object[].class);
+                }
+
+                if (copy != null) {
+                    copy[i] = plain;
+                }
+            }
+
+            return copy == null ? array : copy;
+        }
+
+        /**
+         * Rebuild only builders that bypass the registry, using the same snapshots as ordinary document fields.
+         * {@code elemMatch}, the update builders that iterate their list fields and aggregate stages call their inputs
+         * directly; the others visit values through the registry, where {@link #codecValue} shares the snapshots.
+         */
+        private Bson snapshotFilter(final Bson filter, final int depth) {
+            final Class<?> type = filter.getClass();
+
+            if (type != FilterInputs.ITEMS && type != FilterInputs.AND && type != FilterInputs.OR_NOR && type != FilterInputs.NOT
+                    && type != FilterInputs.ELEM_MATCH && type != FilterInputs.SIMPLE_ENCODING && type != FilterInputs.PUSH_EACH
+                    && type != FilterInputs.WITH_EACH && type != FilterInputs.PULL_ALL && type != FilterInputs.COMPOSITE && type != FilterInputs.SIMPLE_UPDATE
+                    && type != FilterInputs.SIMPLE_BSON_KEY_VALUE && type != FilterInputs.PIPELINE_STAGE) {
+                return filter;
+            }
+
+            if (cut || depth > MAX_JSON_DEPTH || snapshots.containsKey(filter) && snapshots.get(filter) == null) {
+                // As in JsonDepthGuardCodec, let the outer encoder finish before reporting a cycle.
+                cut = true;
+                return new BsonDocument();
+            }
+
+            if (snapshots.get(filter) instanceof final Bson previous) {
+                return previous;
+            }
+
+            snapshots.put(filter, null);
+            final Bson result = copyFilter(filter, type, depth);
+            snapshots.put(filter, result);
+            return result;
+        }
+
+        private Bson copyFilter(final Bson filter, final Class<?> type, final int depth) {
+            if (type == FilterInputs.ITEMS) {
+                if (FilterInputs.read(FilterInputs.NAME, filter) instanceof final String name
+                        && FilterInputs.read(FilterInputs.OPERATOR, filter) instanceof final String operator
+                        && FilterInputs.read(FilterInputs.VALUES, filter) instanceof final Iterable<?> values) {
+                    return switch (operator) {
+                        case "$in" -> Filters.in(name, elements(values));
+                        case "$nin" -> Filters.nin(name, elements(values));
+                        case "$all" -> Filters.all(name, elements(values));
+                        default -> filter;
+                    };
+                }
+            } else if (type == FilterInputs.NOT) {
+                if (FilterInputs.read(FilterInputs.NEGATED, filter) instanceof final Bson child) {
+                    return Filters.not(snapshotFilter(child, depth + 1));
+                }
+            } else if (type == FilterInputs.AND || type == FilterInputs.OR_NOR) {
+                final boolean and = type == FilterInputs.AND;
+                final Object operator = and ? null : FilterInputs.read(FilterInputs.CONNECTIVE, filter);
+
+                if (!and && (!(operator instanceof final Enum<?> op) || !("OR".equals(op.name()) || "NOR".equals(op.name())))) {
+                    return filter;
+                }
+
+                if (FilterInputs.read(and ? FilterInputs.CONJUNCTS : FilterInputs.DISJUNCTS, filter) instanceof final Iterable<?> children) {
+                    final List<Bson> copy = new ArrayList<>();
+
+                    for (final Object child : elements(children)) {
+                        copy.add(snapshotFilter((Bson) child, depth + 1));
+
+                        if (cut) {
+                            return new BsonDocument();
+                        }
+                    }
+
+                    return and ? Filters.and(copy) : "OR".equals(((Enum<?>) operator).name()) ? Filters.or(copy) : Filters.nor(copy);
+                }
+            } else if (type == FilterInputs.ELEM_MATCH) {
+                if (FilterInputs.read(FilterInputs.ELEM_MATCH_NAME, filter) instanceof final String name
+                        && FilterInputs.read(FilterInputs.ELEM_MATCH_FILTER, filter) instanceof final Bson child) {
+                    return Filters.elemMatch(name, snapshotFilter(child, depth + 1));
+                }
+            } else if (type == FilterInputs.SIMPLE_ENCODING) {
+                if (FilterInputs.read(FilterInputs.ENCODING_NAME, filter) instanceof final String name
+                        && FilterInputs.read(FilterInputs.ENCODING_VALUE, filter) instanceof final Bson child) {
+                    return Filters.eq(name, snapshotFilter(child, depth + 1));
+                }
+            } else if (type == FilterInputs.PUSH_EACH) {
+                final Object options = FilterInputs.read(FilterInputs.EACH_OPTIONS, filter);
+
+                if (FilterInputs.read(FilterInputs.EACH_NAME, filter) instanceof final String name
+                        && FilterInputs.read(FilterInputs.EACH_VALUES, filter) instanceof final Iterable<?> values && options != null) {
+                    return Updates.pushEach(name, elements(values), (com.mongodb.client.model.PushOptions) options);
+                }
+            } else if (type == FilterInputs.WITH_EACH) {
+                if (FilterInputs.read(FilterInputs.EACH_NAME, filter) instanceof final String name
+                        && FilterInputs.read(FilterInputs.EACH_VALUES, filter) instanceof final Iterable<?> values
+                        && "$addToSet".equals(FilterInputs.read(FilterInputs.EACH_OPERATOR, filter))) {
+                    return Updates.addEachToSet(name, elements(values));
+                }
+            } else if (type == FilterInputs.PULL_ALL) {
+                if (FilterInputs.read(FilterInputs.PULL_ALL_NAME, filter) instanceof final String name
+                        && FilterInputs.read(FilterInputs.PULL_ALL_VALUES, filter) instanceof final Iterable<?> values) {
+                    return Updates.pullAll(name, elements(values));
+                }
+            } else if (type == FilterInputs.COMPOSITE) {
+                if (FilterInputs.read(FilterInputs.COMPOSITE_UPDATES, filter) instanceof final Iterable<?> updates) {
+                    final List<Bson> copy = new ArrayList<>();
+
+                    for (final Object child : elements(updates)) {
+                        copy.add(snapshotFilter((Bson) child, depth + 1));
+
+                        if (cut) {
+                            return new BsonDocument();
+                        }
+                    }
+
+                    return Updates.combine(copy);
+                }
+            } else if (type == FilterInputs.SIMPLE_UPDATE) {
+                if (FilterInputs.read(FilterInputs.UPDATE_NAME, filter) instanceof final String name
+                        && FilterInputs.read(FilterInputs.UPDATE_OPERATOR, filter) instanceof final String operator
+                        && FilterInputs.read(FilterInputs.UPDATE_VALUE, filter) instanceof final Bson child) {
+                    return encodeSimpleUpdate(name, operator, snapshotFilter(child, depth + 1));
+                }
+            } else if (type == FilterInputs.SIMPLE_BSON_KEY_VALUE) {
+                if (FilterInputs.read(FilterInputs.KEY_VALUE_NAME, filter) instanceof final String name
+                        && FilterInputs.read(FilterInputs.KEY_VALUE_VALUE, filter) instanceof final Bson child) {
+                    return encodeKeyValue(name, snapshotFilter(child, depth + 1));
+                }
+            } else if (type == FilterInputs.PIPELINE_STAGE) {
+                if (FilterInputs.read(FilterInputs.STAGE_NAME, filter) instanceof final String name
+                        && FilterInputs.read(FilterInputs.STAGE_VALUE, filter) instanceof final Bson child) {
+                    final Bson snapshot = snapshotFilter(child, depth + 1);
+
+                    return new Bson() {
+                        @Override
+                        public <TDocument> BsonDocument toBsonDocument(final Class<TDocument> documentClass, final CodecRegistry registry) {
+                            return new BsonDocument(name, snapshot.toBsonDocument(documentClass, registry));
+                        }
+                    };
+                }
+            }
+
+            return filter;
+        }
+
+        /** A SimpleUpdate (for example {@code Updates.pull(field, Bson)}) whose Bson value must be snapshotted. */
+        private Bson encodeSimpleUpdate(final String fieldName, final String operator, final Bson value) {
+            return new Bson() {
+                @Override
+                public <TDocument> BsonDocument toBsonDocument(final Class<TDocument> documentClass, final CodecRegistry registry) {
+                    final BsonDocumentWriter writer = new BsonDocumentWriter(new BsonDocument());
+                    writer.writeStartDocument();
+                    writer.writeName(operator);
+                    writer.writeStartDocument();
+                    writer.writeName(fieldName);
+                    writeEncodedValue(writer, value, registry);
+                    writer.writeEndDocument();
+                    writer.writeEndDocument();
+                    return writer.getDocument();
+                }
+            };
+        }
+
+        /** A SimpleBsonKeyValue (the whole-document form of {@code Updates.set}) with its Bson value snapshotted. */
+        private Bson encodeKeyValue(final String operator, final Bson value) {
+            return new Bson() {
+                @Override
+                public <TDocument> BsonDocument toBsonDocument(final Class<TDocument> documentClass, final CodecRegistry registry) {
+                    final BsonDocumentWriter writer = new BsonDocumentWriter(new BsonDocument());
+                    writer.writeStartDocument();
+                    writer.writeName(operator);
+                    writeEncodedValue(writer, value, registry);
+                    writer.writeEndDocument();
+                    return writer.getDocument();
+                }
+            };
+        }
+
+        /** Mirrors the driver's builder helper: a Bson value is rendered directly, any other value through its codec. */
+        private static void writeEncodedValue(final BsonWriter writer, final Object value, final CodecRegistry registry) {
+            if (value == null) {
+                writer.writeNull();
+            } else if (value instanceof final Bson bson) {
+                registry.get(BsonDocument.class).encode(writer, bson.toBsonDocument(BsonDocument.class, registry), EncoderContext.builder().build());
+            } else {
+                writeCodecValue(writer, value, registry);
+            }
+        }
+
+        @SuppressWarnings({ "rawtypes", "unchecked" })
+        private static void writeCodecValue(final BsonWriter writer, final Object value, final CodecRegistry registry) {
+            ((Codec) registry.get(value.getClass())).encode(writer, value, EncoderContext.builder().build());
+        }
+
+        /** Keep dedicated BSON codecs on their native values. Share inputs of the driver's container and filter codecs. */
+        @SuppressWarnings("unchecked")
+        private <T> T codecValue(final T value, final Class<T> encoderClass) {
+            if (!(value instanceof BsonValue || value instanceof BSONObject)) {
+                if (value instanceof final Iterable<?> collection && (encoderClass == Iterable.class || Collection.class.isAssignableFrom(encoderClass))) {
+                    return (T) elements(collection);
+                } else if (value instanceof final Map<?, ?> map && Map.class.isAssignableFrom(encoderClass)) {
+                    return (T) sourceEntries(map);
+                } else if (value instanceof final Bson filter && encoderClass == Bson.class) {
+                    return (T) snapshotFilter(filter, 1);
+                }
+            }
+
+            return value;
+        }
+
+        /** Returns the Java value a Document field holding the driver BSON value decodes to. */
+        private Object decodeDriverBsonValue(final Object value) {
+            return decodeForJson(value, () -> {
+                final BsonDocument holder = new BsonDocument();
+                JSON_DOCUMENT_CODEC.encode(new BsonDocumentWriter(holder), new Document(_ID, value), DEFAULT_ENCODER_CONTEXT);
+
+                return holder;
+            }).get(_ID);
+        }
+
+        private Document decodeForJson(final Object value, final Supplier<BsonDocument> encoding) {
+            // A record accessor can call toJson while the outer call is encoding. Restore its depth, cut flag and sources.
+            final JsonTraversal outer = JSON_CODEC_STATE.get();
+            JSON_CODEC_STATE.set(this);
+
+            try {
+                // A lazy BsonDocumentWrapper is first encoded when the decoder reads it.
+                final Document decoded = jsonDocumentCodec.decode(new JsonDocumentReader(encoding.get()), DEFAULT_DECODER_CONTEXT);
+
+                if (cut) {
+                    throw jsonDepthExceeded(value.getClass());
+                }
+
+                return decoded;
+            } catch (final RuntimeException e) {
+                // A driver codec wraps a failure of a nested value in CodecConfigurationException. Keep the documented
+                // contract: duplicate keys and cycles in a value stay ParsingException however deeply the value is nested.
+                final ParsingException parsing = parsingCause(e);
+
+                if (parsing != null && parsing != e) {
+                    throw parsing;
+                }
+
+                throw e;
+            } catch (final StackOverflowError e) {
+                // An opaque builder can still call child filters directly, bypassing the registry and the BSON reader.
+                throw new ParsingException("Cannot serialize circular or excessively nested BSON of type " + ClassUtil.getClassName(value.getClass()), e);
+            } finally {
+                if (outer == null) {
+                    JSON_CODEC_STATE.remove();
+                } else {
+                    JSON_CODEC_STATE.set(outer);
+                }
+            }
+        }
+    }
+
+    private static ParsingException parsingCause(final Throwable error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof final ParsingException parsing) {
+                return parsing;
+            }
+        }
+
+        return null;
+    }
+
+    private static ParsingException jsonDepthExceeded(final Class<?> type) {
+        return new ParsingException("Serialization nesting depth exceeded " + MAX_JSON_DEPTH + " while writing " + ClassUtil.getClassName(type)
+                + ": the object graph is probably circular (self reference)");
+    }
+
+    /**
+     * A supplied BsonDocument can reference itself without ever passing through an encoder. Bound both kinds of
+     * container while the driver reads them, before its recursive decoder can overflow the stack.
+     */
+    private static final class JsonDocumentReader extends BsonDocumentReader {
+        private int depth;
+
+        JsonDocumentReader(final BsonDocument document) {
+            super(document);
+        }
+
+        @Override
+        protected void doReadStartDocument() {
+            if (++depth > MAX_JSON_DEPTH) {
+                throw jsonDepthExceeded(BsonDocument.class);
+            }
+            super.doReadStartDocument();
+        }
+
+        @Override
+        protected void doReadEndDocument() {
+            super.doReadEndDocument();
+            depth--;
+        }
+
+        @Override
+        protected void doReadStartArray() {
+            if (++depth > MAX_JSON_DEPTH) {
+                throw jsonDepthExceeded(BsonArray.class);
+            }
+            super.doReadStartArray();
+        }
+
+        @Override
+        protected void doReadEndArray() {
+            super.doReadEndArray();
+            depth--;
+        }
+    }
+
+    /**
+     * The most codecs {@link #JSON_CODEC_REGISTRY} runs nested in one another: twice {@link #MAX_JSON_DEPTH}, as a level of
+     * nesting can take two codecs (a record component declared as {@code Object} is encoded by its declared type's codec,
+     * which hands the value to the codec of its own class), so no value {@code N.toJson} would write is cut.
+     */
+    private static final int MAX_JSON_CODEC_DEPTH = 2 * MAX_JSON_DEPTH;
+
+    /** The traversal whose driver callbacks are currently running on this thread. */
+    private static final ThreadLocal<JsonTraversal> JSON_CODEC_STATE = new ThreadLocal<>();
+
+    /**
+     * The {@link #codecRegistry} codecs, each (but a {@link org.bson.codecs.RepresentationConfigurable} one, a leaf
+     * {@code String} codec, which a record codec configures) in a {@link JsonDepthGuardCodec} that bounds how deeply they
+     * nest: {@code toJson} encodes a driver-built value with them, in {@link JsonTraversal#decodeForJson(Object, Supplier)}.
+     *
+     * <p><b>WHY:</b> the codecs of a driver-built filter encode its values through the registry, each nested filter into a
+     * writer of its own, so neither a writer's depth limit nor {@code N.toJson} saw the nesting: a document holding
+     * {@code Filters.eq("w", document)} (the document itself) or a filter of a very deep list overflowed the stack, where
+     * {@code N.toJson} rejected such a map with a {@link ParsingException}.</p>
+     */
+    private static final CodecRegistry JSON_CODEC_REGISTRY = CodecRegistries.fromProviders(new org.bson.codecs.configuration.CodecProvider() {
+        @Override
+        public <T> Codec<T> get(final Class<T> clazz, final CodecRegistry registry) {
+            return get(clazz, Collections.emptyList(), registry);
+        }
+
+        @Override
+        public <T> Codec<T> get(final Class<T> clazz, final List<java.lang.reflect.Type> typeArguments, final CodecRegistry registry) {
+            // codecRegistry's codecs, built to resolve the codecs of nested values through registry (this registry)
+            final Codec<T> codec = codecRegistry.get(clazz, typeArguments, registry);
+
+            return codec == null || codec instanceof org.bson.codecs.RepresentationConfigurable ? codec : new JsonDepthGuardCodec<>(codec);
+        }
+    });
+
+    // Only the value inside a synthetic one-field holder needs guarding. Caching the temporary holder in sources
+    // would retain a second Document for every nested BSON value until the entire traversal finishes.
+    private static final DocumentCodec JSON_DOCUMENT_CODEC = new DocumentCodec(JSON_CODEC_REGISTRY);
+
+    /**
+     * A codec that encodes with {@code delegate} unless {@link #MAX_JSON_CODEC_DEPTH} such encodings already run on the current
+     * thread or one was cut: then it writes an empty document instead, and marks the encoding as cut, for
+     * {@link JsonTraversal#decodeForJson(Object, Supplier)} to reject it. See {@link #JSON_CODEC_REGISTRY}.
+     *
+     * <p><b>WHY not throw here:</b> the exception would pass the {@code BsonCodec} of a driver-built filter on its way out,
+     * which wraps it in a message built from the filter's {@code toString}, recursing through the same cycle and overflowing the
+     * stack. Every value encoded once the encoding is cut is cut too, so a cycle that branches is not followed further.</p>
+     */
+    private static final class JsonDepthGuardCodec<T> implements Codec<T> {
+        private final Codec<T> delegate;
+
+        JsonDepthGuardCodec(final Codec<T> delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public void encode(final BsonWriter writer, final T value, final EncoderContext encoderContext) {
+            final JsonTraversal state = JSON_CODEC_STATE.get();
+
+            if (state == null) {
+                delegate.encode(writer, value, encoderContext);
+                return;
+            }
+
+            if (state.cut || state.codecDepth >= MAX_JSON_CODEC_DEPTH) {
+                state.cut = true;
+
+                // valid wherever a value or a top-level document is expected
+                writer.writeStartDocument();
+                writer.writeEndDocument();
+
+                return;
+            }
+
+            state.codecDepth++;
+
+            try {
+                delegate.encode(writer, state.codecValue(value, delegate.getEncoderClass()), encoderContext);
+            } finally {
+                state.codecDepth--;
+            }
+        }
+
+        @Override
+        public T decode(final BsonReader reader, final DecoderContext decoderContext) {
+            return delegate.decode(reader, decoderContext);
+        }
+
+        @Override
+        public Class<T> getEncoderClass() {
+            return delegate.getEncoderClass();
+        }
     }
 
     /**
      * Converts a BSONObject to its JSON string representation.
      *
      * <p>This method converts a BSONObject to a JSON string. If the BSONObject is already a Map,
-     * it's converted directly. Otherwise, it's first converted to a Map and then to JSON format.
-     * The output follows standard JSON format.</p>
+     * it's converted directly. Otherwise, it's first converted to a Map and then to JSON format. A nested {@link BsonValue}
+     * or driver-built filter is rendered as by {@link #toJson(Bson)}. The output follows standard JSON format.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1135,14 +1792,16 @@ public abstract class MongoDBBase {
      * @param bsonObject the BSONObject to convert to JSON; must not be {@code null}
      * @return the JSON string representation of the BSONObject
      * @throws IllegalArgumentException if {@code bsonObject} is {@code null}
-     * @throws ParsingException if a document value has an unsupported or cyclic structure during JSON serialization
+     * @throws ParsingException if a document contains a cycle, exceeds the JSON nesting limit, has duplicate map keys under
+     *         equality comparison, or has an unsupported structure
      * @throws UncheckedIOException if a value serializer cannot read an underlying stream or reader while generating JSON
+     * @throws CodecConfigurationException if a nested driver-built filter or one of its values has no usable codec
      * @see org.bson.BSONObject
      */
     public static String toJson(final BSONObject bsonObject) throws IllegalArgumentException, ParsingException, UncheckedIOException {
         N.checkArgNotNull(bsonObject, cs.bsonObject);
 
-        return bsonObject instanceof Map ? N.toJson(bsonObject) : N.toJson(bsonObject.toMap());
+        return mapToJson(bsonObject instanceof Map ? bsonObject : bsonObject.toMap());
     }
 
     /**
@@ -1151,7 +1810,8 @@ public abstract class MongoDBBase {
      * <p>This method converts a MongoDB BasicDBObject to a JSON string using the standard JSON
      * serialization format. BasicDBObject is part of the legacy MongoDB Java driver and is
      * equivalent to a Map&lt;String, Object&gt; with BSON type awareness. The method handles all
-     * standard BSON types and produces human-readable JSON output.</p>
+     * standard BSON types and produces human-readable JSON output; a nested {@link BsonValue} or driver-built filter is
+     * rendered as by {@link #toJson(Bson)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1169,13 +1829,15 @@ public abstract class MongoDBBase {
      * @param bsonObject the BasicDBObject to convert to JSON; may be {@code null}
      * @return the JSON string representation of the BasicDBObject, or an empty string if
      *         {@code bsonObject} is {@code null}
-     * @throws ParsingException if a document value has an unsupported or cyclic structure during JSON serialization
+     * @throws ParsingException if a document contains a cycle, exceeds the JSON nesting limit, has duplicate map keys under
+     *         equality comparison, or has an unsupported structure
      * @throws UncheckedIOException if a value serializer cannot read an underlying stream or reader while generating JSON
+     * @throws CodecConfigurationException if a nested driver-built filter or one of its values has no usable codec
      * @see com.mongodb.BasicDBObject
      * @see #toJson(BSONObject)
      */
     public static String toJson(final BasicDBObject bsonObject) throws ParsingException, UncheckedIOException {
-        return N.toJson(bsonObject);
+        return mapToJson(bsonObject);
     }
 
     /**
@@ -1411,7 +2073,7 @@ public abstract class MongoDBBase {
                 }
             }
         } else {
-            putDeepBeanProperties(obj, result, new IdentityHashMap<>());
+            putDeepBeanProperties(obj, result, new IdentityHashMap<>(), obj.getClass());
         }
     }
 
@@ -1427,8 +2089,12 @@ public abstract class MongoDBBase {
      * collections, maps or arrays are not), at every level; a value the codec registry writes as a single value is kept as
      * {@code toDocument} keeps it, also where a bean type is declared (a {@link Binary}, {@link Code}, {@link Symbol},
      * {@code BsonString} or any other {@link BsonValue}, a {@link TimeZone}, a {@code JsonObject}), so the map holds what
-     * {@code toDocument} writes. Its {@code null} property values are left out, and its id and {@code _id} are handled as by
-     * {@link #toDocument(Object)}.</p>
+     * {@code toDocument} writes. Its {@code null} property values are left out, and its id and {@code _id} (a nested bean's
+     * too, as the codec writes it) are handled as by {@link #toDocument(Object)}.</p>
+     *
+     * <p>Nested records contribute only their component accessors, in the driver's field order. A generic record uses the
+     * type arguments its property declares (a raw declaration uses its bounds). The driver validates
+     * annotations even for null components. A string with an ObjectId representation is converted after its accessor runs.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1447,8 +2113,9 @@ public abstract class MongoDBBase {
      *
      * @param obj the object to convert; must not be {@code null} - can be an entity with getter/setter methods, {@code Map<String, Object>}, or array of property name-value pairs
      * @return a BasicBSONObject representation of the object; never {@code null}
-     * @throws IllegalArgumentException if {@code obj} is null or unsupported, a map contains duplicate field names,
+     * @throws IllegalArgumentException if {@code obj} is null or unsupported, a map or nested record has duplicate BSON field names,
      *         a field name is not a String, or a name/value array has odd length
+     * @throws CodecConfigurationException if the driver rejects a nested record's annotations or component codecs
      * @throws RuntimeException if a bean property getter cannot be accessed or throws while the document is being constructed
      * @see BasicBSONObject
      * @see #toBSONObject(Object...)
@@ -1485,8 +2152,9 @@ public abstract class MongoDBBase {
      *          <li>Multiple objects - interpreted as property name-value pairs</li>
      *          </ul>
      * @return a BasicBSONObject representation of the arguments
-     * @throws IllegalArgumentException if a single argument is null or unsupported, a map contains duplicate field names,
+     * @throws IllegalArgumentException if a single argument is null or unsupported, a map or nested record has duplicate BSON field names,
      *         a field name is not a String, or a name/value array has odd length
+     * @throws CodecConfigurationException if the driver rejects a nested record's annotations or component codecs
      * @throws RuntimeException if a bean property getter cannot be accessed or throws while the document is being constructed
      * @see #toBSONObject(Object)
      * @see BasicBSONObject
@@ -1511,8 +2179,12 @@ public abstract class MongoDBBase {
      * collections, maps or arrays are not), at every level; a value the codec registry writes as a single value is kept as
      * {@code toDocument} keeps it, also where a bean type is declared (a {@link Binary}, {@link Code}, {@link Symbol},
      * {@code BsonString} or any other {@link BsonValue}, a {@link TimeZone}, a {@code JsonObject}), so the map holds what
-     * {@code toDocument} writes. Its {@code null} property values are left out, and its id and {@code _id} are handled as by
-     * {@link #toDocument(Object)}.</p>
+     * {@code toDocument} writes. Its {@code null} property values are left out, and its id and {@code _id} (a nested bean's
+     * too, as the codec writes it) are handled as by {@link #toDocument(Object)}.</p>
+     *
+     * <p>Nested records contribute only their component accessors, in the driver's field order. A generic record uses the
+     * type arguments its property declares (a raw declaration uses its bounds). The driver validates
+     * annotations even for null components. A string with an ObjectId representation is converted after its accessor runs.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1531,8 +2203,9 @@ public abstract class MongoDBBase {
      *
      * @param obj the object to convert; must not be {@code null} - can be an entity with getter/setter methods, {@code Map<String, Object>}, or array of property name-value pairs
      * @return a BasicDBObject representation of the object; never {@code null}
-     * @throws IllegalArgumentException if {@code obj} is null or unsupported, a map contains duplicate field names,
+     * @throws IllegalArgumentException if {@code obj} is null or unsupported, a map or nested record has duplicate BSON field names,
      *         a field name is not a String, or a name/value array has odd length
+     * @throws CodecConfigurationException if the driver rejects a nested record's annotations or component codecs
      * @throws RuntimeException if a bean property getter cannot be accessed or throws while the document is being constructed
      * @see BasicDBObject
      * @see #toDBObject(Object...)
@@ -1572,8 +2245,9 @@ public abstract class MongoDBBase {
      *          <li>Multiple objects - interpreted as property name-value pairs</li>
      *          </ul>
      * @return a BasicDBObject representation of the arguments
-     * @throws IllegalArgumentException if a single argument is null or unsupported, a map contains duplicate field names,
+     * @throws IllegalArgumentException if a single argument is null or unsupported, a map or nested record has duplicate BSON field names,
      *         a field name is not a String, or a name/value array has odd length
+     * @throws CodecConfigurationException if the driver rejects a nested record's annotations or component codecs
      * @throws RuntimeException if a bean property getter cannot be accessed or throws while the document is being constructed
      * @see #toDBObject(Object)
      * @see BasicDBObject
@@ -1591,7 +2265,9 @@ public abstract class MongoDBBase {
      * {@code Beans.deepBeanToMap(bean, output)} does (a property declared as a bean type holding an entity becomes the map of
      * its own properties, recursively; beans inside collections, maps or arrays stay as they are), except that a value the
      * codec registry writes as a single value is kept as it is, as {@link #toDocument(Object)} keeps it: see
-     * {@link #isNestedEntity(Object)}.
+     * {@link #isNestedEntity(Object)}. The id property of a nested bean (not a record) is written as {@code _id}, as
+     * {@code toDocument} writes it; the components of a nested record as the driver's record codec writes them (see
+     * {@link #RECORD_FIELDS}).
      *
      * <p><b>WHY:</b> {@code deepBeanToMap} turned every value whose class has bean accessors into the map of them, value
      * classes included: a {@link Binary} into {@code {type, data}}, a {@code BsonString} into {@code {value}}, a {@link Code}
@@ -1601,34 +2277,223 @@ public abstract class MongoDBBase {
      * matched the documents {@code toDocument} writes.</p>
      *
      * @param path the beans being converted on the way to {@code bean}, to reject a cycle
-     * @throws IllegalArgumentException if the beans reference each other in a cycle
+     * @throws IllegalArgumentException if the beans reference each other in a cycle or a nested record has duplicate BSON field names
+     * @throws CodecConfigurationException if the driver rejects a nested record's annotations or component codecs
      */
-    private static void putDeepBeanProperties(final Object bean, final Map<String, Object> output, final IdentityHashMap<Object, Boolean> path)
-            throws IllegalArgumentException {
+    private static void putDeepBeanProperties(final Object bean, final Map<String, Object> output, final IdentityHashMap<Object, Boolean> path,
+            final java.lang.reflect.Type declaredType) throws IllegalArgumentException {
         if (path.put(bean, Boolean.TRUE) != null) {
             throw new IllegalArgumentException("Cyclic bean reference cannot be converted to a map: " + ClassUtil.getCanonicalClassName(bean.getClass()));
         }
 
         try {
-            for (final PropInfo propInfo : ParserUtil.getBeanInfo(bean.getClass()).propInfoList) {
-                final Object value = propInfo.getPropValue(bean);
+            // The root uses the same bean convention as toDocument. Nested records go through the driver's record codec,
+            // which calls component accessors (possibly overridden) and never writes additional JavaBean getters.
+            if (path.size() > 1 && bean.getClass().isRecord()) {
+                final Class<?> recordClass = bean.getClass();
+                final List<java.lang.reflect.Type> typeArguments = recordTypeArguments(recordClass, declaredType);
+                // Build our metadata first: a conflicting BSON field name must stay the IllegalArgumentException this
+                // API documents, not the driver's IllegalStateException for the same collision.
+                final List<RecordField> recordFields = RECORD_FIELDS.get(recordClass);
+                // Validate the record with the type arguments its property declares. The raw class drops them and the
+                // driver's record codec rejects any parameterized record (and validates annotated components differently).
+                validateRecordCodec(recordClass, typeArguments);
 
-                if (value == null) {
-                    continue;
+                for (final RecordField field : recordFields) {
+                    final Object value = Beans.getPropValue(bean, field.accessor());
+
+                    if (value != null) {
+                        final java.lang.reflect.Type componentType = resolveRecordComponentType(recordClass, typeArguments, field.genericType());
+                        output.put(field.name(), field.objectId() && rawClassOf(componentType) == String.class ? new ObjectId((String) value)
+                                : deepPropertyValue(value, path, componentType));
+                    }
                 }
+            } else {
+                for (final PropInfo propInfo : ParserUtil.getBeanInfo(bean.getClass()).propInfoList) {
+                    final Object value = propInfo.getPropValue(bean);
 
-                if (propInfo.jsonXmlType.isBean() && isNestedEntity(value)) {
-                    final Map<String, Object> nested = new LinkedHashMap<>();
-                    putDeepBeanProperties(value, nested, path);
-                    output.put(propInfo.name, nested);
-                } else {
-                    output.put(propInfo.name, value);
+                    if (value != null) {
+                        output.put(propInfo.name, propInfo.jsonXmlType.isBean() ? deepPropertyValue(value, path, propInfo.jsonXmlType.reflectType()) : value);
+                    }
                 }
             }
         } finally {
             path.remove(bean);
         }
     }
+
+    private static Object deepPropertyValue(final Object value, final IdentityHashMap<Object, Boolean> path, final java.lang.reflect.Type declaredType) {
+        if (!isNestedEntity(value)) {
+            return value;
+        }
+
+        final Map<String, Object> nested = new LinkedHashMap<>();
+        putDeepBeanProperties(value, nested, path, declaredType);
+
+        // GeneralCodec applies the bean's id conventions. A record's _id is already determined by its annotations.
+        if (!value.getClass().isRecord()) {
+            resetObjectId(value, nested);
+        }
+
+        return nested;
+    }
+
+    /** A record component in BSON write order, with its effective field name, type and String-to-ObjectId conversion. */
+    private record RecordField(String name, Method accessor, java.lang.reflect.Type genericType, boolean objectId) {
+    }
+
+    /** The actual type arguments of a record, using declared bounds when the declaration is raw or has no argument. */
+    private static List<java.lang.reflect.Type> recordTypeArguments(final Class<?> recordClass, final java.lang.reflect.Type declaredType) {
+        final TypeVariable<?>[] variables = recordClass.getTypeParameters();
+
+        if (variables.length == 0) {
+            return List.of();
+        }
+
+        if (declaredType instanceof final ParameterizedType parameterized && parameterized.getRawType() == recordClass) {
+            final java.lang.reflect.Type[] arguments = parameterized.getActualTypeArguments();
+
+            if (arguments.length == variables.length) {
+                return List.of(arguments);
+            }
+        }
+
+        final List<java.lang.reflect.Type> bounds = new ArrayList<>(variables.length);
+        for (final TypeVariable<?> variable : variables) {
+            bounds.add(variable.getBounds()[0]);
+        }
+
+        return List.copyOf(bounds);
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private static void validateRecordCodec(final Class<?> recordClass, final List<java.lang.reflect.Type> typeArguments) {
+        codecRegistry.get((Class) recordClass, typeArguments, codecRegistry);
+    }
+
+    private static Class<?> rawClassOf(final java.lang.reflect.Type type) {
+        return type instanceof final Class<?> cls ? cls : type instanceof final ParameterizedType parameterized ? rawClassOf(parameterized.getRawType()) : null;
+    }
+
+    private static java.lang.reflect.Type resolveRecordComponentType(final Class<?> recordClass, final List<java.lang.reflect.Type> typeArguments,
+            final java.lang.reflect.Type componentType) {
+        final TypeVariable<?>[] variables = recordClass.getTypeParameters();
+        final Map<TypeVariable<?>, java.lang.reflect.Type> bindings = new HashMap<>(variables.length);
+
+        for (int i = 0; i < variables.length; i++) {
+            bindings.put(variables[i], typeArguments.get(i));
+        }
+
+        return substituteRecordTypeVariables(componentType, bindings);
+    }
+
+    private static java.lang.reflect.Type substituteRecordTypeVariables(final java.lang.reflect.Type type,
+            final Map<TypeVariable<?>, java.lang.reflect.Type> bindings) {
+        if (type instanceof final TypeVariable<?> variable) {
+            return bindings.getOrDefault(variable, type);
+        } else if (type instanceof final ParameterizedType parameterized) {
+            final java.lang.reflect.Type[] arguments = parameterized.getActualTypeArguments();
+            java.lang.reflect.Type[] resolved = null;
+
+            for (int i = 0; i < arguments.length; i++) {
+                final java.lang.reflect.Type argument = substituteRecordTypeVariables(arguments[i], bindings);
+
+                if (argument != arguments[i]) {
+                    if (resolved == null) {
+                        resolved = arguments.clone();
+                    }
+                    resolved[i] = argument;
+                }
+            }
+
+            return resolved == null ? parameterized : new RecordParameterizedType(parameterized.getRawType(), resolved, parameterized.getOwnerType());
+        } else if (type instanceof final GenericArrayType array) {
+            final java.lang.reflect.Type component = substituteRecordTypeVariables(array.getGenericComponentType(), bindings);
+            return component == array.getGenericComponentType() ? array : new RecordGenericArrayType(component);
+        }
+
+        return type;
+    }
+
+    /** A parameterized component type with the record's type variables resolved. */
+    private record RecordParameterizedType(java.lang.reflect.Type rawType, java.lang.reflect.Type[] arguments, java.lang.reflect.Type ownerType)
+            implements ParameterizedType {
+        @Override
+        public java.lang.reflect.Type[] getActualTypeArguments() {
+            return arguments.clone();
+        }
+
+        @Override
+        public java.lang.reflect.Type getRawType() {
+            return rawType;
+        }
+
+        @Override
+        public java.lang.reflect.Type getOwnerType() {
+            return ownerType;
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            return obj instanceof final ParameterizedType other && rawType.equals(other.getRawType()) && Objects.equals(ownerType, other.getOwnerType())
+                    && Arrays.equals(arguments, other.getActualTypeArguments());
+        }
+
+        @Override
+        public int hashCode() {
+            return rawType.hashCode() ^ Objects.hashCode(ownerType) ^ Arrays.hashCode(arguments);
+        }
+    }
+
+    /** A generic array component type with the record's type variables resolved. */
+    private record RecordGenericArrayType(java.lang.reflect.Type component) implements GenericArrayType {
+        @Override
+        public java.lang.reflect.Type getGenericComponentType() {
+            return component;
+        }
+    }
+
+    private static final ClassValue<List<RecordField>> RECORD_FIELDS = new ClassValue<>() {
+        @Override
+        protected List<RecordField> computeValue(final Class<?> recordClass) {
+            final List<RecordField> fields = new ArrayList<>();
+            final Set<String> names = new HashSet<>();
+
+            for (final java.lang.reflect.RecordComponent component : recordClass.getRecordComponents()) {
+                final Field field;
+
+                try {
+                    field = recordClass.getDeclaredField(component.getName());
+                } catch (final NoSuchFieldException e) {
+                    throw new IllegalArgumentException("Missing record field " + component.getName() + " in " + recordClass.getName(), e);
+                }
+
+                final org.bson.codecs.pojo.annotations.BsonProperty property = field.getAnnotation(org.bson.codecs.pojo.annotations.BsonProperty.class);
+                final String name = field.isAnnotationPresent(org.bson.codecs.pojo.annotations.BsonId.class) ? _ID
+                        : property != null ? property.value() : component.getName();
+
+                // Validate the declaration even when one of the colliding components is null and would be omitted.
+                if (!names.add(name)) {
+                    throw new IllegalArgumentException("Duplicate BSON field '" + name + "' in record " + recordClass.getName());
+                }
+
+                final org.bson.codecs.pojo.annotations.BsonRepresentation representation = field
+                        .getAnnotation(org.bson.codecs.pojo.annotations.BsonRepresentation.class);
+                final Method accessor = component.getAccessor();
+                accessor.trySetAccessible();
+                final RecordField binding = new RecordField(name, accessor, component.getGenericType(),
+                        representation != null && representation.value() == BsonType.OBJECT_ID);
+
+                if (_ID.equals(name)) {
+                    fields.addFirst(binding);
+                } else {
+                    fields.add(binding);
+                }
+            }
+
+            return List.copyOf(fields);
+        }
+    };
 
     /**
      * Tells whether {@link #toBSONObject(Object)} and {@link #toDBObject(Object)} convert {@code value}, the value of a property
@@ -2666,7 +3531,7 @@ public abstract class MongoDBBase {
         }
 
         if (type != null && isJsonBean(type)) {
-            final ParserUtil.BeanInfo bean = ParserUtil.getBeanInfo(type.reflectType());
+            final ParserUtil.BeanInfo bean = storedBeanInfo(type);
             // This insertion-ordered BSON map supports direct lookups in documentFields. Size it
             // for the default 0.75 load factor and keep each repeated name at its last position
             // relative to aliases, without removing and recreating its entry.
@@ -2698,7 +3563,7 @@ public abstract class MongoDBBase {
                     // A JSON format belongs to the property's owner. For example, "20250101"
                     // in a yyyyMMdd field is a calendar date, not an epoch millisecond count.
                     final Type<?> ownerType = chain.isEmpty() ? type : nestedOwnerType(chain);
-                    final ParserUtil.BeanInfo owner = chain.isEmpty() ? bean : ParserUtil.getBeanInfo(ownerType.reflectType());
+                    final ParserUtil.BeanInfo owner = chain.isEmpty() ? bean : storedBeanInfo(ownerType);
                     if (TypedJson.hasFormat(owner, property)) {
                         fields.putLast(name, new FormattedScalar(owner, property, value.text()));
                         continue;
@@ -3622,9 +4487,16 @@ public abstract class MongoDBBase {
         return convertBsonValue(element, cls, parent);
     }
 
-    /** Whether to treat a single embedded document as one bean element of this array or collection. */
+    /**
+     * Whether to treat a single embedded document as one bean element of this array or collection, also one of wrapped bean
+     * elements ({@code List<Optional<Inner>>}).
+     *
+     * <p><b>WHY wrapped elements too:</b> a single document stored for a {@code List<Optional<Inner>>} property was wrapped by
+     * plain bean mapping, which skips the rules of {@code toEntity} (a {@code LocalDate} inside came back in the JVM's default
+     * time zone), where the same document stored as a one-element array is read in UTC.</p>
+     */
     private static boolean holdsBeanElements(final Type<?> type) {
-        final Type<?> elementType = type.isObjectArray() || type.isCollection() ? ContainerTypes.element(type) : null;
+        final Type<?> elementType = type.isObjectArray() || type.isCollection() ? unwrapValueWrappers(ContainerTypes.element(type)) : null;
 
         return elementType != null && isBeanRowType(elementType.javaType(), elementType);
     }
@@ -4000,11 +4872,22 @@ public abstract class MongoDBBase {
      */
     private static PropConversions propConversions(final Type<?> beanType) {
         // This runs for every bean read (each row and each bean element), so the plain-class case is a ClassValue lookup.
-        final PropConversions conversions = beanType.reflectType() instanceof ParameterizedType
-                ? (beanType.isBean() ? propConversionsPool.resolve(beanType, k -> resolvePropConversions(k.javaType(), k.reflectType())) : NO_PROP_CONVERSIONS)
+        // A custom Type may supply the arguments of Box<List<Long>, ?> separately from its raw reflection type.
+        // Such conversions depend on the Type and cannot be shared by every use of the raw class.
+        final PropConversions conversions = beanType.reflectType() instanceof ParameterizedType || !beanType.parameterTypes().isEmpty()
+                ? (beanType.isBean() ? propConversionsPool.resolve(beanType, k -> resolvePropConversions(k.javaType(), ContainerTypes.boundedBeanType(k)))
+                        : NO_PROP_CONVERSIONS)
                 : beanReadMetaPool.get(beanType.javaType()).propConversions();
 
         return conversions == NO_PROP_CONVERSIONS ? null : conversions;
+    }
+
+    /** Uses the same declaration for reading stored JSON tokens and converting the resulting property values. */
+    private static ParserUtil.BeanInfo storedBeanInfo(final Type<?> type) {
+        // Resolving bounds only while reading left numeric tokens as text and recursive bean elements as BSON objects
+        // when the conversion pass treated the same raw property as untyped.
+        final PropConversions conversions = propConversions(type);
+        return ParserUtil.getBeanInfo(conversions != null && conversions.parameterizedType() != null ? conversions.parameterizedType() : type.reflectType());
     }
 
     /**
@@ -4020,7 +4903,8 @@ public abstract class MongoDBBase {
         final Map<String, PropertyBinding> resolved = new HashMap<>();
 
         for (final PropInfo rawPropInfo : rawBeanInfo.propInfoList) {
-            final PropInfo resolvedPropInfo = resolvedBeanInfo == rawBeanInfo ? rawPropInfo : resolvedBeanInfo.getPropInfo(rawPropInfo.name);
+            final PropInfo resolvedPropInfo = ContainerTypes.boundedProperty(resolvedBeanInfo,
+                    resolvedBeanInfo == rawBeanInfo ? rawPropInfo : resolvedBeanInfo.getPropInfo(rawPropInfo.name));
 
             if (resolvedPropInfo == null || resolvedPropInfo.isSkippedOnWrite() || resolvedPropInfo.jsonXmlType.javaType() == Object.class) {
                 continue;
@@ -4819,8 +5703,10 @@ public abstract class MongoDBBase {
      *         (see the <a href="#date-time">class description</a>).
      * @throws IllegalArgumentException if {@code findIterable} or {@code rowType} is null, or a result document has multiple non-{@code _id} fields
      *         for a scalar target, inconsistent scalar projection fields, or cannot be converted to {@code rowType} (for example a bean,
-     *         collection or array result requested as a scalar type, or a map result with a {@code null} field value requested as a map
-     *         type that rejects it, such as {@code ConcurrentHashMap})
+     *         collection or array result requested as a scalar type, a scalar or BSON value result ({@code Binary}, {@code Code},
+     *         {@code BsonString}, ...) or another single value with getters ({@code ByteBuffer}, {@code TimeZone},
+     *         {@code GregorianCalendar}, ...) requested as a map or bean type, or a map result with a {@code null} field value requested as a
+     *         map type that rejects it, such as {@code ConcurrentHashMap})
      * @throws IllegalStateException if the {@code MongoClient} that created {@code findIterable} has been closed
      * @throws MongoException if fetching documents from {@code findIterable} fails because the cursor or MongoDB command fails
      * @throws ClassCastException if a map contains non-String field names needed for bean or scalar mapping, its keys are incompatible with
@@ -5140,6 +6026,21 @@ public abstract class MongoDBBase {
         }
 
         private Object convertBeanOrMapRow(final Object row) {
+            if (!(row instanceof Map) && !isBeanRow(row)) {
+                // WHY: a BSON value row (Binary, Code, Symbol, BsonString, ...; e.g. from distinct(field, Object.class)) or
+                // another single value (ByteBuffer, TimeZone, GregorianCalendar, ...: see isBeanRow) has getters, so
+                // Beans.beanToMap/copyAs read it as a bean of its own accessors: a Binary became the map {type, data}, a
+                // BsonString the map {value: "x"} (or the BsonDocument {"value": "x"}), a ByteBuffer {limit, position}, and
+                // requested as an entity an empty bean (or one filled by a same-named property, Code into a bean with a
+                // "code" property). Reject it, as toList documents ("conversions that would treat the scalar's getters as a
+                // bean are rejected") and as a scalar row requested as a bean or map is rejected
+                // (that one failed with Beans' own "Not a bean class" message).
+                // The message names the row's class, not the row: its toString may throw, or overflow the stack on a
+                // self-referencing collection, which would hide this rejection.
+                throw new IllegalArgumentException("Cannot convert document of class " + ClassUtil.getCanonicalClassName(row.getClass()) + " to class: "
+                        + ClassUtil.getCanonicalClassName(rowType));
+            }
+
             // A MongoIterable may contain different Map implementations. Dispatch each row independently;
             // choosing the Document branch from the first row made later maps fail a cast.
             if (mapFactory == null && targetType.isMap()) {
@@ -5543,10 +6444,14 @@ public abstract class MongoDBBase {
      * {@code Beans.copyAs}: a {@link Beans#isBeanClass(Class) bean class} instance that is neither a {@link Map} nor a BSON value type.
      * {@code Beans.isBeanClass} is true for {@link Binary}, {@link Code}, {@link Symbol} and {@link BsonValue} classes such as
      * {@code BsonBinary} or {@code BsonString} (they have getters), but such a value is a single scalar: reading it as a bean
-     * turned a {@code Binary} row into a {@code {type: 0, data: [...]}} map, or copied it into an empty target bean.
+     * turned a {@code Binary} row into a {@code {type: 0, data: [...]}} map, or copied it into an empty target bean. Nor is
+     * any other class {@link #isBeanRowType(Class)} reads as a single value: a {@link TimeZone}, or a class whose {@code Type}
+     * is a value type of its own although it has getters and setters ({@link ByteBuffer}, {@link GregorianCalendar},
+     * {@code Holder}, {@code MutableBoolean}, ...; see {@link #isSingleValueBeanClass(Class)}), which became the map of its
+     * accessors ({@code {limit, position}}, {@code {ID, rawOffset}}).
      */
     private static boolean isBeanRow(final Object row) {
-        return !(row instanceof Map) && !isBsonValueType(row) && Beans.isBeanClass(row.getClass());
+        return !(row instanceof Map) && !isBsonValueType(row) && Beans.isBeanClass(row.getClass()) && isBeanRowType(row.getClass());
     }
 
     /**
@@ -5791,17 +6696,26 @@ public abstract class MongoDBBase {
      * type is returned as-is, while a {@link #isBsonValueType(Object) BSON value} is wrapped as the one-column map
      * {@code {<column>: value}}. The Dataset reads a scalar row into its single column, but {@code Beans.isBeanClass} is true
      * for {@link Binary}, {@link Code}, {@link Symbol} and the {@link BsonValue} classes, so passed as-is such a value would be
-     * read as a bean of its own properties and leave the column {@code null}.
+     * read as a bean of its own properties and leave the column {@code null}. So is any other single value with getters that
+     * {@link #isBeanRow(Object)} does not read as a bean ({@link TimeZone}, {@link ByteBuffer}, {@code Holder}, ...), which
+     * left the column {@code null} too (of a bean row type's Dataset, or of any for a {@code TimeZone}), where an
+     * {@code Integer} or a {@code Binary} row fills it.
      *
      * @param row the input row, possibly null
      * @param selectPropNames the selected column names, or null/empty when they are taken from {@code firstRow}
      * @param firstRow the first non-null row, whose keys or bean properties name the columns when {@code selectPropNames} is empty
-     * @return {@code row}, or the one-column map holding a BSON value row
-     * @throws IllegalArgumentException if {@code row} is a BSON value and the Dataset has more (or fewer) than one column, as for any
+     * @return {@code row}, or the one-column map holding a BSON value or other single-value row
+     * @throws IllegalArgumentException if {@code row} is such a value and the Dataset has more (or fewer) than one column, as for any
      *         other scalar row
      */
     private static Object asDatasetRow(final Object row, final Collection<String> selectPropNames, final Object firstRow) throws IllegalArgumentException {
-        return isBsonValueType(row) ? asSingleColumnRow(row, selectPropNames, firstRow) : row;
+        return isBsonValueType(row) || isSingleValueBeanRow(row) ? asSingleColumnRow(row, selectPropNames, firstRow) : row;
+    }
+
+    /** Tells whether {@code row} is a non-Map value with bean accessors that {@link #isBeanRow(Object)} reads as a single value. */
+    private static boolean isSingleValueBeanRow(final Object row) {
+        // An @Entity collection still supplies one element per selected column.
+        return row != null && !(row instanceof Collection || row instanceof Map) && Beans.isBeanClass(row.getClass()) && !isBeanRowType(row.getClass());
     }
 
     /**
@@ -7085,10 +7999,11 @@ public abstract class MongoDBBase {
         // otherwise than 8.3.4 did (a getID() over a field "Object ID" of another type: "ID" now, "id" then); earlier versions
         // then wrote the id under the very name they looked it up by, so stored it as _id, and a document holding an
         // unrelated "ID" field next to its _id had that field read as the id.
-        final boolean legacyNamedField = !legacyWrittenKey(beanClass, canonicalName, getters.get(canonicalName)).equals(legacyIdLookupName(setMethod));
+        final String legacyLookupName = legacyIdLookupName(setMethod);
+        final boolean legacyNamedField = !legacyWrittenKey(beanClass, canonicalName, getters.get(canonicalName)).equals(legacyLookupName);
 
         return new ObjectIdSetter(canonicalName, setMethod, propInfo == null ? null : propInfo.name, rawParameterType, parameterType, genericOrBridge,
-                legacyNamedField);
+                legacyNamedField, legacyLookupName);
     }
 
     /**
@@ -7224,7 +8139,7 @@ public abstract class MongoDBBase {
                 // conflicted on the id, and a lookup by _id no longer found it). Its entries are the document's fields, not
                 // its accessors, so the key is the name of the entry, not of the getter. Read back as that Map class, the
                 // document gives its _id entry, as it always did (readRow copies a document's fields into such a map as they are).
-                return obj instanceof Map ? legacyIdLookupName(idSetter.setMethod()) : idSetter.propName();
+                return obj instanceof Map ? idSetter.legacyLookupName() : idSetter.propName();
             }
         }
 

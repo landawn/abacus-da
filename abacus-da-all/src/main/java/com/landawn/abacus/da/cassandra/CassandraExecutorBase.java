@@ -42,6 +42,7 @@ import java.util.function.IntFunction;
 import java.util.function.Supplier;
 
 import com.landawn.abacus.annotation.Beta;
+import com.landawn.abacus.da.ContainerTypes;
 import com.landawn.abacus.da.DottedPaths;
 import com.landawn.abacus.da.RowContainers;
 import com.landawn.abacus.da.ValueWrappers;
@@ -420,7 +421,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
             final IntFunction<String> propertyAt = CqlColumns.of(beanInfo.clazz).resolver(properties.length, fieldNames::get, false);
 
             for (int i = 0; i < properties.length; i++) {
-                properties[i] = beanInfo.getPropInfo(propertyAt.apply(i));
+                properties[i] = ContainerTypes.boundedProperty(beanInfo, beanInfo.getPropInfo(propertyAt.apply(i)));
             }
         }
 
@@ -852,7 +853,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
             throw new IllegalStateException("A Cassandra batch supports at most 65535 statements, got " + rows.size());
         }
 
-        N.checkElementNotNull(rows);
+        // Name the argument: the one-argument overload says only "null element is found in collection".
+        N.checkElementNotNull(rows, argument);
     }
 
     /**
@@ -1020,6 +1022,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
     /**
      * Resolves dataset columns against a bean once. A public field can shadow a getter alias such as
      * {@code isActive} for {@code getActive()}, including when reached through {@code @Column}.
+     * A raw bean class supplies the same declared bounds as it does for entity reads.
      *
      * @param beanClass target bean class
      * @param names column names in result order
@@ -1028,7 +1031,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      */
     protected static Type<?>[] datasetColumnTypes(final Class<?> beanClass, final List<String> names, final Class<?>[] classes) {
         final IntFunction<String> propertyAt = CqlColumns.of(beanClass).resolver(classes.length, names::get, false);
-        final BeanInfo beanInfo = ParserUtil.getBeanInfo(beanClass);
+        // Dataset cells have no setter to recover the element type lost by erasure.
+        final BeanInfo beanInfo = ContainerTypes.beanInfo(N.typeOf(beanClass));
         final Type<?>[] types = new Type<?>[classes.length];
 
         for (int i = 0; i < classes.length; i++) {
@@ -1552,14 +1556,15 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      */
     protected static <R, T> Function<R, T> entityMapper(final Class<T> rowClass, final int columnCount, final IntFunction<String> columnName,
             final PropertyReader<R> reader) {
-        final BeanInfo entityInfo = ParserUtil.getBeanInfo(rowClass);
+        // A raw row class can still bind its property elements (T extends List<Long>), just like a nested UDT.
+        final BeanInfo entityInfo = ContainerTypes.beanInfo(N.typeOf(rowClass));
         final IntFunction<String> propertyAt = CqlColumns.of(rowClass).resolver(columnCount, columnName, false);
         final PropInfo[] propInfos = new PropInfo[columnCount];
         DottedColumn[] paths = null;
 
         for (int i = 0; i < columnCount; i++) {
             final String name = propertyAt.apply(i);
-            PropInfo prop = entityInfo.getPropInfo(name);
+            PropInfo prop = ContainerTypes.boundedProperty(entityInfo, entityInfo.getPropInfo(name));
 
             if (prop == null && name != null && name.indexOf(SK._PERIOD) > 0) {
                 final List<PropInfo> chain = DottedPaths.resolve(entityInfo, name);
@@ -1613,14 +1618,15 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      */
     protected static <R, T> T readEntity(final R row, final Class<T> rowClass, final int columnCount, final IntFunction<String> columnName,
             final PropertyReader<R> reader) {
-        final BeanInfo entityInfo = ParserUtil.getBeanInfo(rowClass);
+        // Keep one-off row reads consistent with the cached entity mapper.
+        final BeanInfo entityInfo = ContainerTypes.beanInfo(N.typeOf(rowClass));
         final IntFunction<String> propertyAt = CqlColumns.of(rowClass).resolver(columnCount, columnName, false);
         final Object entity = entityInfo.createBeanResult();
         Map<PropInfo, Object> builderIntermediates = null;
 
         for (int i = 0; i < columnCount; i++) {
             final String name = propertyAt.apply(i);
-            final PropInfo prop = entityInfo.getPropInfo(name);
+            final PropInfo prop = ContainerTypes.boundedProperty(entityInfo, entityInfo.getPropInfo(name));
 
             if (prop != null) {
                 if (!prop.isSkippedOnWrite()) {
@@ -2927,8 +2933,9 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
     /**
      * Checks if any records exist matching the specified condition.
      *
-     * <p>This method performs an efficient existence check using the provided
-     * WHERE condition. It's optimized to return only a minimal result set.</p>
+     * <p>This method performs an existence check using the provided WHERE condition: it selects the primary-key columns of
+     * {@code targetClass} with {@code LIMIT 1} (every property's column for a class without a key) and reports whether a row
+     * came back.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5408,19 +5415,24 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * @param propNamesToDelete collection of property names to delete, or null to delete entire records
      * @param whereClause the WHERE condition
      * @return the prepared statement with parameters
-     * @throws IllegalArgumentException if {@code targetClass} or {@code whereClause} is {@code null}, a named deletion property is
-     *         a primary key, or the condition uses a relation unsupported by CQL
+     * @throws IllegalArgumentException if {@code targetClass} or {@code whereClause} is {@code null}, {@code propNamesToDelete} is
+     *         empty (but not {@code null}), a named deletion property is a primary key, or the condition uses a relation unsupported
+     *         by CQL
      */
     protected SP prepareDelete(final Class<?> targetClass, final Collection<String> propNamesToDelete, final Condition whereClause)
             throws IllegalArgumentException {
         N.checkArgNotNull(targetClass, cs.targetClass);
-        if (N.notEmpty(propNamesToDelete)) {
+        // WHY: an empty (non-null) collection rendered a whole-row DELETE, a destructive reading of "no columns". Every public
+        // delete façade (sync and async) already rejects it; reject it here as well so no caller of this hook can reach it.
+        N.checkArgument(propNamesToDelete == null || !propNamesToDelete.isEmpty(), "'propNamesToDelete' can't be empty (pass null to delete the entire row)");
+
+        if (propNamesToDelete != null) {
             checkNoPrimaryKeyProperties(targetClass, propNamesToDelete, "propNamesToDelete");
         }
 
         N.checkArgNotNull(whereClause, cs.whereClause);
 
-        if (N.isEmpty(propNamesToDelete)) {
+        if (propNamesToDelete == null) {
             return buildCql(dsl.deleteFrom(targetClass), builder -> builder.where(whereClause));
         }
 

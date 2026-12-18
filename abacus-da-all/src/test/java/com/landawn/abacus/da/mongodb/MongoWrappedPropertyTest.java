@@ -236,8 +236,8 @@ class MongoWrappedPropertyTest {
     public record Day(@JsonXmlField(dateFormat = "yyyyMMdd", timeZone = "UTC") Date date) {
     }
 
-    public record Label(@JsonXmlField(direction = JsonXmlField.Direction.SERIALIZE_ONLY) String name, @JsonXmlField(name = "x", aliases = {
-            "alias", "other" }) Number count){
+    public record Label(@JsonXmlField(direction = JsonXmlField.Direction.SERIALIZE_ONLY) String name,
+            @JsonXmlField(name = "x", aliases = { "alias", "other" }) Number count) {
     }
 
     public record Report(Optional<Amount> amount, Optional<Price> price, Optional<Day> day, Optional<Label> label) {

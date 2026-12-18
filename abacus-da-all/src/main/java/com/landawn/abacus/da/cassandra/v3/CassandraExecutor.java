@@ -81,6 +81,7 @@ import com.datastax.driver.core.ResultSet;
 import com.datastax.driver.core.Row;
 import com.datastax.driver.core.Session;
 import com.datastax.driver.core.Statement;
+import com.datastax.driver.core.Token;
 import com.datastax.driver.core.TupleType;
 import com.datastax.driver.core.TupleValue;
 import com.datastax.driver.core.TypeCodec;
@@ -1111,6 +1112,9 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * <li><strong>Read-only properties:</strong> a column matching a property that cannot be written (for example a
      *     getter-only property) is skipped, whatever its {@code @JsonXmlField} direction</li>
      * </ul>
+     *
+     * <p>A raw entity or UDT class retains its declared bounds. For example, a property of type {@code T extends List<Long>}
+     * receives {@code Long} elements even when only the class is supplied.</p>
      *
      * <p>Note: a UDT column of a type with a registered {@link UDTCodec} is decoded by that codec to its Java class; an
      * unregistered one is a {@link UDTValue}, converted to the property's type as above.</p>
@@ -2169,7 +2173,8 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                 checkMapSize(map, userType.size());
                 return asDeclaredContainer(type, map);
             } else if (isStructBeanClass(cls)) {
-                return readUdtBean(udtValue, udtValue.getType(), type.reflectType(), key);
+                // The bounded declaration: the declared one types the B of a Box<List<Long>, ?> (Box<A, B extends A>) Object.
+                return readUdtBean(udtValue, udtValue.getType(), ContainerTypes.boundedBeanType(type), key);
             }
         } else if (Map.class.isAssignableFrom(cls) || isStructBeanClass(cls)) {
             throw new com.landawn.abacus.exception.ParsingException("Cannot convert the tuple value " + value + " to " + ClassUtil.getCanonicalClassName(cls)
@@ -3727,7 +3732,10 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         for (int i = 0; i < parameterCount; i++) {
             final Object original = supplied[i];
 
-            if (original == null) {
+            // A token is encoded by the driver itself (BoundStatement.bind bypasses the codec registry for a Token); no codec
+            // accepts it, so skip the failing codec lookup and the conversion through its text (to a Long for a Murmur3 token),
+            // which bound the same bytes. Same rule as the 4.x executor.
+            if (original == null || original instanceof Token) {
                 continue;
             }
 
@@ -3864,7 +3872,8 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      *       getter-backed property is not matched through an {@code @JsonXmlField} name or alias, so such a name is a
      *       missing parameter). A single value of a type that abacus handles
      *       as a value although it has getters and setters (e.g. a {@code Calendar} or {@code ByteBuffer}) is one
-     *       positional value, not a bean.</li>
+     *       positional value, not a bean, and so is a driver {@link Token} (the value of a {@code token(...)} marker), which
+     *       the driver encodes itself.</li>
      * </ul>
      * <p>A codec registered for a scalar or bean value takes precedence over expanding bean properties or
      * coercing it to the column's default Java type. Positional collections and named maps retain their
@@ -6189,7 +6198,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                         checkMapSize(map, size);
                         return RowContainers.finish(map, javaClazz);
                     } else if (isStructBeanClass(javaClazz)) {
-                        return javaClazz.cast(readUdtBean(udtValue, userType, javaClazz, false));
+                        return javaClazz.cast(readUdtBean(udtValue, userType, ContainerTypes.boundedBeanType(N.typeOf(javaClazz)), false));
                     } else {
                         throw new IllegalArgumentException(
                                 "Invalid Java class type: " + ClassUtil.getCanonicalClassName(javaClazz) + ". Expected: Collection, Map, or Bean class");

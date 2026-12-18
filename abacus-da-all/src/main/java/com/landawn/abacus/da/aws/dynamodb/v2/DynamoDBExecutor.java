@@ -4165,7 +4165,8 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          *
          * <p>This method performs a partial update, only modifying attributes that are non-null
          * in the provided entity. The key fields must be populated to identify the item to update.
-         * Fields with null values in the entity will not be modified in DynamoDB.</p>
+         * Fields with null values in the entity will not be modified in DynamoDB. As with DynamoDB's UpdateItem, no condition
+         * is sent: when no item has the entity's key, a new item holding the key and these attributes is created.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -4195,7 +4196,8 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          * Updates an item with optional return values specification.
          *
          * <p>This method allows you to specify what values should be returned after the update,
-         * such as all new attribute values or only the updated attributes.</p>
+         * such as all new attribute values or only the updated attributes. As with {@link #updateItem(Object)}, an item is
+         * created when none has the entity's key.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code

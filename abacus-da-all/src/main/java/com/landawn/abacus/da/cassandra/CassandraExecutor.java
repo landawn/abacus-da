@@ -1066,6 +1066,9 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      *     getter-only property) is skipped, whatever its {@code @JsonXmlField} direction</li>
      * </ul>
      *
+     * <p>A raw entity or UDT class retains its declared bounds. For example, a property of type {@code T extends List<Long>}
+     * receives {@code Long} elements even when only the class is supplied.</p>
+     *
      * <p>A UDT column of a type with a registered {@link UDTCodec} is decoded by that codec to its Java class; an unregistered
      * one is a {@link UdtValue}, converted to the property's type as above.</p>
      *
@@ -2273,7 +2276,8 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                 checkMapSize(map, fieldNames.size());
                 return asDeclaredContainer(type, map);
             } else if (isStructBeanClass(cls)) {
-                return readUdtBean(udtValue, udtValue.getType(), type.reflectType(), key);
+                // The bounded declaration: the declared one types the B of a Box<List<Long>, ?> (Box<A, B extends A>) Object.
+                return readUdtBean(udtValue, udtValue.getType(), ContainerTypes.boundedBeanType(type), key);
             }
         } else if (Map.class.isAssignableFrom(cls) || isStructBeanClass(cls)) {
             throw new com.landawn.abacus.exception.ParsingException(
@@ -3617,7 +3621,9 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         for (int i = 0; i < parameterCount; i++) {
             final Object original = supplied[i];
 
-            if (original == null) {
+            // A token is encoded by the driver itself (see bind); no codec accepts it and no conversion applies, so skip the
+            // failing codec lookup and conversion attempt that left it unchanged anyway.
+            if (original == null || original instanceof Token) {
                 continue;
             }
 
@@ -3764,7 +3770,8 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * beside {@code getURL()}, only by ignoring case), while a getter-backed property is not matched
      * through an {@code @JsonXmlField} name or alias, so such a name is a missing parameter. A single value of a type
      * that abacus handles as a value although it has getters and setters (e.g. a {@code Calendar} or {@code ByteBuffer}) is one positional value,
-     * not a bean. A single empty map, collection, or array supplies no values, so it is accepted for a query without
+     * not a bean, and so is a driver {@link Token} (the value of a {@code token(...)} marker, which the driver encodes).
+     * A single empty map, collection, or array supplies no values, so it is accepted for a query without
      * bind markers.</p>
      *
      * <p>A value (a collection, map or array among the unpacked values included) that neither the column's codec nor a codec
@@ -3873,6 +3880,14 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         }
 
         final Object single = parameters[0];
+
+        if (single instanceof Token) {
+            // WHY: a driver token is the value of a token(...) marker, which the driver encodes itself (see bind); it is never a
+            // parameter container. As the only parameter it was taken for a bean (a driver token has a getter and a constructor
+            // taking its value), so its "properties" were looked up as the named parameters and the bind failed with a missing
+            // parameter, while the same token beside another parameter was bound. One positional value: bindValues checks the count.
+            return bindValues(preStmt, columnDefinitions, query, namedParameters, parameters, false);
+        }
 
         if (parameterCount == 1) {
             if (single == null) {
@@ -5982,7 +5997,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                         checkMapSize(map, size);
                         return RowContainers.finish(map, javaClazz);
                     } else if (isStructBeanClass(javaClazz)) {
-                        return javaClazz.cast(readUdtBean(udtValue, userType, javaClazz, false));
+                        return javaClazz.cast(readUdtBean(udtValue, userType, ContainerTypes.boundedBeanType(N.typeOf(javaClazz)), false));
                     } else {
                         throw new IllegalArgumentException(
                                 "Invalid Java class type: " + ClassUtil.getCanonicalClassName(javaClazz) + ". Expected: Collection, Map, or Bean class");

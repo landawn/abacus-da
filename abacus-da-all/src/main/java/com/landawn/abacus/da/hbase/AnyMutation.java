@@ -478,9 +478,9 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
     }
 
     /**
-     * Sets the Time-To-Live (TTL), in milliseconds, for cells written by this mutation. Cells
-     * older than their TTL are eligible for removal during the next major compaction. The
-     * effective TTL on a cell is the minimum of the per-mutation TTL set here and the column
+     * Sets the Time-To-Live (TTL), in milliseconds, for cells written by this mutation. Once a
+     * cell is older than its TTL, reads no longer return it, and a later compaction removes it.
+     * The effective TTL on a cell is the minimum of the per-mutation TTL set here and the column
      * family's TTL.
      *
      * <p><b>Usage Examples:</b></p>

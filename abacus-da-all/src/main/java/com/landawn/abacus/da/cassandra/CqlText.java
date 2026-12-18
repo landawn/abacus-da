@@ -49,7 +49,11 @@ final class CqlText {
         return closingIndex < 0 ? cql.length() - 1 : closingIndex + 1;
     }
 
-    /** Skips a CQL {@code --} or {@code //} line comment within the specified range. */
+    /**
+     * Skips a CQL {@code --} or {@code //} line comment within the specified range. Returns the index of the {@code \r} or
+     * {@code \n} that ends the comment (callers decide whether that line break is kept), or {@code toIndex - 1} if the
+     * comment runs to the end of the range.
+     */
     static int skipLineComment(final CharSequence cql, int index, final int toIndex) {
         for (index += 2; index < toIndex; index++) {
             final char ch = cql.charAt(index);

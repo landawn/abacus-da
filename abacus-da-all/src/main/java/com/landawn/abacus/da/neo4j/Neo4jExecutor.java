@@ -144,7 +144,9 @@ import com.landawn.abacus.util.stream.Stream;
  * ({@code d1_}, {@code d2_}, ...) to each subsequent set of keys. This prefix applies only to
  * parameters. It leaves stored property names and custom sessions' node identifiers intact. A native point comparison
  * requires a nonempty property name. The first or only filter ignores any operator left over
- * from a previous chain. A single-use iterable passed to {@code count} is consumed once.</p>
+ * from a previous chain. The operators of the other filters combine them as one Cypher expression,
+ * in which {@code AND} binds more tightly than {@code OR}: {@code a.or(b).and(c)} means
+ * {@code a OR (b AND c)}. A single-use iterable passed to {@code count} is consumed once.</p>
  *
  * <p>Use Java property names or stored {@code @Property} names with the corresponding
  * Java values. An exact Java field name takes precedence over an exact stored name, followed by
@@ -1959,8 +1961,10 @@ public final class Neo4jExecutor {
      * Loads entities of the specified type from Neo4j that match the given multiple filter criteria.
      * <p>
      * This method retrieves entities that satisfy the logical expression encoded by the
-     * {@link Filters} object. Use {@link Filters#and(Filter)} and {@link Filters#or(Filter)} to
-     * specify how each filter after the first is joined to the preceding expression.
+     * {@link Filters} object. Use {@link Filters#and(Filter)} and {@link Filters#or(Filter)} to set
+     * the operator between each filter after the first and the filter before it. The operators are not
+     * applied left to right: as in Cypher, {@code AND} binds more tightly than {@code OR}, so
+     * {@code a.or(b).and(c)} matches {@code a OR (b AND c)}, not {@code (a OR b) AND c}.
      * The OGM default load depth of 1 applies: immediate relationships are loaded along with entity properties.
      *
      * <p><b>Usage Examples:</b></p>

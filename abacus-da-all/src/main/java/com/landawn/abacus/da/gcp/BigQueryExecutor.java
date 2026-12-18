@@ -673,7 +673,9 @@ public class BigQueryExecutor {
      * values are converted recursively, with the sub-schema of
      * their field in {@code fields}, into the property's declared type (including the element types of a {@code Map} or
      * {@code Collection} property such as {@code Map<String, Long>}, arguments fixed or reordered by a container subclass,
-     * and the type arguments of a generic bean property such as {@code Box<Long>}). An {@code Object} or {@code Serializable}
+     * and the type arguments of a generic bean property such as {@code Box<Long>}). Raw target classes and nested beans
+     * retain their declared bounds, so a property of type {@code T extends List<Long>} receives {@code Long} elements.
+     * An {@code Object} or {@code Serializable}
      * property (the non-{@code Iterable} types a
      * {@link FieldValueList} is an instance of) receives a {@code STRUCT} value as the raw {@code FieldValueList}, while a
      * property declared as {@code Iterable} (or another {@code Iterable} type that is neither a {@code Collection} nor a bean) is not
@@ -747,7 +749,8 @@ public class BigQueryExecutor {
             return targetClass.cast(readRowMap(fields, fieldValueList, RowContainers.mapFactory(targetClass), targetClass));
         }
 
-        return toEntity(fields, fieldValueList, ParserUtil.getBeanInfo(targetClass));
+        // A class-only target may still have a bound such as T extends List<Long> on a repeated column.
+        return toEntity(fields, fieldValueList, ContainerTypes.beanInfo(N.typeOf(targetClass)));
     }
 
     /**
@@ -799,6 +802,7 @@ public class BigQueryExecutor {
                     propInfo = entityInfo.getPropInfo(propName);
                 }
 
+                propInfo = ContainerTypes.boundedProperty(entityInfo, propInfo);
                 List<PropInfo> propInfoChain = null;
 
                 if (propInfo == null && propName.indexOf(SK._PERIOD) > 0) { //NOSONAR
@@ -834,7 +838,7 @@ public class BigQueryExecutor {
                         BeanInfo owner = entityInfo;
                         if (propInfoChain != null) {
                             final Type<?> parent = propInfoChain.get(propInfoChain.size() - 2).type;
-                            owner = ParserUtil.getBeanInfo((parent.isCollection() ? ContainerTypes.element(parent) : parent).reflectType());
+                            owner = ContainerTypes.beanInfo(parent.isCollection() ? ContainerTypes.element(parent) : parent);
                         }
                         columnOptions[i] = new ColumnOptions(propName, propInfoChain, wrappedType, containerType, bareIterable, rawJsonText, owner);
                     }
@@ -1674,8 +1678,8 @@ public class BigQueryExecutor {
         BeanRowPlan plan = nestedPlans.structPlan(column, subFields);
 
         if (plan == null) {
-            plan = new BeanRowPlan(genericBeanType != null ? ParserUtil.getBeanInfo(genericBeanType.reflectType()) : ParserUtil.getBeanInfo(beanClass),
-                    subFields);
+            // A raw STRUCT and its wildcard declaration must use the same declared bounds.
+            plan = new BeanRowPlan(ContainerTypes.beanInfo(genericBeanType != null ? genericBeanType : N.typeOf(beanClass)), subFields);
             nestedPlans.setStructPlan(column, plan);
         }
 
@@ -1707,7 +1711,8 @@ public class BigQueryExecutor {
         final FieldList fields = schema == null ? getSchema(struct) : schema;
         checkFieldCount(fields, struct);
 
-        return toEntity(fields, struct, ParserUtil.getBeanInfo(beanType.reflectType()));
+        // The bounded declaration: the declared one types the B of a Box<List<Long>, ?> (Box<A, B extends A>) Object.
+        return toEntity(fields, struct, ContainerTypes.beanInfo(beanType));
     }
 
     // convertRepeatedValue returns the property's container type for a collection or array property, but the plain unwrapped
@@ -2067,7 +2072,7 @@ public class BigQueryExecutor {
                 final boolean clientRecord = elementFields != null && fieldValue != null && isRecordCell(fieldValue);
                 if (elementPlan == null && elementFields != null && (fieldValue != null || manualRecord || wrappedInput || element instanceof String)) {
                     // Client, supplied and encoded records share one schema and binding.
-                    elementPlan = new BeanRowPlan(ParserUtil.getBeanInfo(elementType.reflectType()), elementFields);
+                    elementPlan = new BeanRowPlan(ContainerTypes.beanInfo(elementType), elementFields);
                     if (nestedPlans != null) {
                         nestedPlans.setElementPlan(column, elementPlan);
                     }
@@ -2329,7 +2334,7 @@ public class BigQueryExecutor {
             return null;
         }
         if (!positional && type.isBean()) {
-            final BeanRowPlan plan = new BeanRowPlan(ParserUtil.getBeanInfo(type.reflectType()), fields);
+            final BeanRowPlan plan = new BeanRowPlan(ContainerTypes.beanInfo(type), fields);
             return plan.readEncodedBean(encoded ? StoredJson.parse(text) : token, type);
         }
 
@@ -2782,7 +2787,7 @@ public class BigQueryExecutor {
 
         final SuppliedPath path = new SuppliedPath(value, ancestors);
         if (bean) {
-            final BeanRowPlan plan = elementPlan != null ? elementPlan : new BeanRowPlan(ParserUtil.getBeanInfo(type.reflectType()), fields);
+            final BeanRowPlan plan = elementPlan != null ? elementPlan : new BeanRowPlan(ContainerTypes.beanInfo(type), fields);
             return readSuppliedBean(plan, value, path);
         }
         if (type.isMap()) {
@@ -4428,7 +4433,7 @@ public class BigQueryExecutor {
                 public T apply(final FieldValueList row) {
                     BeanRowPlan current = plan;
                     if (current == null) {
-                        current = new BeanRowPlan(ParserUtil.getBeanInfo(rowClass), fields);
+                        current = new BeanRowPlan(ContainerTypes.beanInfo(N.typeOf(rowClass)), fields);
                         plan = current;
                     }
 
@@ -4643,8 +4648,8 @@ public class BigQueryExecutor {
         final List<String> columnNameList = new ArrayList<>(fieldCount);
         final List<List<Object>> columnList = new ArrayList<>(fieldCount);
         final boolean isMap = targetClass != null && Map.class.isAssignableFrom(targetClass);
-        final BeanRowPlan plan = targetClass != null && !isMap && N.typeOf(targetClass).isBean() ? new BeanRowPlan(ParserUtil.getBeanInfo(targetClass), fields)
-                : null;
+        final Type<?> targetType = targetClass == null || isMap ? null : N.typeOf(targetClass);
+        final BeanRowPlan plan = targetType != null && targetType.isBean() ? new BeanRowPlan(ContainerTypes.beanInfo(targetType), fields) : null;
 
         for (int i = 0; i < fieldCount; i++) {
             columnNameList.add(fields.get(i).getName());
