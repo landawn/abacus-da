@@ -2,6 +2,7 @@ package com.landawn.abacus.da.gcp;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -311,6 +312,25 @@ class BigQueryWrappedCellTest extends BigQueryExecutorTestSupport {
     }
 
     @Test
+    void structuredTextRejectsRepeatedCellCyclesButAllowsSharedValues() {
+        final Field tags = Field.newBuilder("tags", StandardSQLTypeName.STRING).setMode(Field.Mode.REPEATED).build();
+        final FieldList fields = FieldList.of(Field.of("n", StandardSQLTypeName.STRUCT, tags));
+        final List<FieldValue> elements = new ArrayList<>();
+        final FieldValue repeated = FieldValue.of(FieldValue.Attribute.REPEATED, elements);
+        final FieldValueList input = row(FieldValue.of(FieldValue.Attribute.RECORD, row(repeated)));
+        final FieldValue shared = cell("one");
+        elements.add(shared);
+        elements.add(shared);
+        final String json = N.toJson(List.of("one", "one"));
+        assertEquals(Map.of("tags", json), BigQueryExecutor.toEntity(fields, input, NamedText.class).n());
+        assertEquals(List.of(json), BigQueryExecutor.toEntity(fields, input, Words.class).n());
+
+        elements.add(repeated);
+        assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(fields, input, NamedText.class));
+        assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(fields, input, Words.class));
+    }
+
+    @Test
     void cyclesInsideClientRecordsFailBeforeTheUntypedJsonFallback() {
         final var holder = Holder.<Object> of(null);
         final var loop = cell(holder);
@@ -599,5 +619,52 @@ class BigQueryWrappedCellTest extends BigQueryExecutorTestSupport {
         final var error = assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toList(mockTableResult, TreeSet.class));
         assertInstanceOf(ClassCastException.class, error.getCause());
         assertTrue(error.getMessage().startsWith("Field (n, " + IdentityHashMap.class.getName() + ")"));
+    }
+
+    @Test
+    void wrappedRecordAndRepeatedCellsUnwrapBeforeDispatchInSingleValueArrayAndRowReads() throws Exception {
+        final FieldList visitFields = FieldList.of(Field.of("visit", StandardSQLTypeName.STRUCT, verifyVisitFields()));
+        final FieldValue sdkStruct = fixBqRecord(verifyCell("SF"), verifyCell("94105"), verifyCell("1.000001"));
+        for (final FieldValue wrappedStruct : List.of(cell(Optional.of(sdkStruct)), cell(Holder.of(sdkStruct)))) {
+            final FieldValueList visitRow = FieldValueList.of(List.of(wrappedStruct), visitFields);
+            fixBqStubResult(visitFields, visitRow);
+
+            final List<?> singleList = executor.queryForSingleValue(List.class, "SELECT visit FROM t").orElseThrow();
+            assertFalse(singleList instanceof FieldValueList, "must not leak raw FieldValueList");
+            assertEquals(List.of("SF", "94105", "1.000001"), singleList);
+
+            final Visit singleVisit = executor.queryForSingleValue(Visit.class, "SELECT visit FROM t").orElseThrow();
+            assertEquals("SF", singleVisit.getCity());
+            assertEquals(94105L, singleVisit.getZip());
+            assertEquals(WHEN, singleVisit.getSeenAt());
+
+            final List<?> arrayList = BigQueryExecutor.toList(mockTableResult, List[].class).getFirst()[0];
+            assertFalse(arrayList instanceof FieldValueList, "array element must not leak raw FieldValueList");
+            assertEquals(List.of("SF", "94105", "1.000001"), arrayList);
+
+            final Visit arrayVisit = BigQueryExecutor.toList(mockTableResult, Visit[].class).getFirst()[0];
+            assertEquals("SF", arrayVisit.getCity());
+            assertEquals(94105L, arrayVisit.getZip());
+            assertEquals(WHEN, arrayVisit.getSeenAt());
+        }
+
+        final FieldList bytesFields = FieldList.of(fixBqRepeatedField("blobs", StandardSQLTypeName.BYTES));
+        final FieldValue wrappedRepeatedBytes = cell(Optional.of(fixBqRepeated(verifyCell("AQID"), verifyCell("BAUG"))));
+        final FieldValueList bytesRow = FieldValueList.of(List.of(wrappedRepeatedBytes), bytesFields);
+        fixBqStubResult(bytesFields, bytesRow);
+
+        final byte[][] singleBlobs = executor.queryForSingleValue(byte[][].class, "SELECT blobs FROM t").orElseThrow();
+        assertArrayEquals(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 } }, singleBlobs);
+        final byte[][] arrayBlobs = BigQueryExecutor.toList(mockTableResult, byte[][][].class).getFirst()[0];
+        assertArrayEquals(new byte[][] { { 1, 2, 3 }, { 4, 5, 6 } }, arrayBlobs);
+
+        // Single-value readRow branch via registered FieldValueList converter.
+        final FieldList intStructFields = FieldList.of(Field.of("s", StandardSQLTypeName.STRUCT, Field.of("x", StandardSQLTypeName.INT64)));
+        final FieldValueList oneFieldRow = FieldValueList.of(List.of(cell(Optional.of(fixBqRecord(verifyCell("42"))))), intStructFields);
+        assertEquals(42L, N.convert(oneFieldRow, Long.class));
+
+        final FieldList repIntFields = FieldList.of(fixBqRepeatedField("nums", StandardSQLTypeName.INT64));
+        final FieldValueList repIntRow = FieldValueList.of(List.of(cell(Optional.of(fixBqRepeated(verifyCell("1"), verifyCell("2"))))), repIntFields);
+        assertArrayEquals(new long[] { 1L, 2L }, N.convert(repIntRow, long[].class));
     }
 }

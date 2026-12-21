@@ -20,6 +20,7 @@ import java.nio.ByteBuffer;
 import java.util.Collection;
 
 import com.landawn.abacus.annotation.Internal;
+import com.landawn.abacus.da.RowContainers;
 import com.landawn.abacus.da.ValueWrappers;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.ClassUtil;
@@ -189,6 +190,12 @@ public final class CassandraValues {
             return targetClass.cast(blobText(buffer));
         } else if (targetClass.isInstance(buffer)) {
             return targetClass.cast(buffer);
+        } else if (RowContainers.needsCollectionFactory(targetClass)) {
+            final Collection<Object> result = RowContainers.newSizedCollection(targetClass, 1);
+            result.add(buffer);
+            return RowContainers.finish(result, targetClass);
+        } else if (targetClass == Iterable.class) {
+            return targetClass.cast(N.asList(buffer));
         }
 
         // Preserve application-defined Type implementations that can consume the buffer directly.

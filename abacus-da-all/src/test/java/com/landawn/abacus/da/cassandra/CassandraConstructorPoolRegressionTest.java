@@ -200,16 +200,21 @@ public class CassandraConstructorPoolRegressionTest extends TestBase {
                     assertThrows(IllegalStateException.class, () -> executor.execute("SELECT * FROM rounify_cache")));
             Mockito.verify(session, Mockito.times(1)).prepare(Mockito.anyString());
 
-            // 3. Pool closed by the time get()/put() run: a miss, the statement runs uncached.
+            // 3. Pool closed between the isClosed() precheck and get()/put(): a miss, the statement runs uncached.
             Mockito.reset(failingPool);
-            Mockito.when(failingPool.isClosed()).thenReturn(true);
+            Mockito.when(failingPool.isClosed()).thenReturn(false, true, true, true, true, true);
             Mockito.when(failingPool.get(Mockito.anyString())).thenThrow(new IllegalStateException("GenericKeyedObjectPool has been closed"));
             Mockito.when(failingPool.put(Mockito.anyString(), Mockito.any())).thenThrow(new IllegalStateException("GenericKeyedObjectPool has been closed"));
             executor.execute("SELECT * FROM rounify_cache");
+            Mockito.verify(session, Mockito.times(2)).prepare(Mockito.anyString());
+
+            // 4. Pool already closed: prepared without touching the cache at all (matches driver 4).
+            Mockito.reset(failingPool);
+            Mockito.when(failingPool.isClosed()).thenReturn(true);
             executor.execute("SELECT k FROM rounify_cache", new Object[0]);
             Mockito.verify(session, Mockito.times(3)).prepare(Mockito.anyString());
-            Mockito.verify(failingPool, Mockito.times(2)).get(Mockito.anyString());
-            Mockito.verify(failingPool, Mockito.times(2)).put(Mockito.anyString(), Mockito.any());
+            Mockito.verify(failingPool, Mockito.never()).get(Mockito.anyString());
+            Mockito.verify(failingPool, Mockito.never()).put(Mockito.anyString(), Mockito.any());
         } finally {
             poolField.set(executor, realPool);
             executor.close();

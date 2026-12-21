@@ -186,6 +186,20 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
         return timestamp;
     }
 
+    // Mutation.add(Cell) bypasses the timestamp checks used by addColumn and reads
+    // cell.getFamilyLength() as a signed byte (lengths 128..255 appear negative and would
+    // throw NegativeArraySizeException inside CellUtil.cloneFamily). Leave mismatched rows
+    // to the driver so callers still receive WrongRowIOException for those cells.
+    final void checkCell(final Cell cell) {
+        N.checkArgNotNull(cell, cs.cell);
+        if (CellUtil.matchingRows(cell, getRow())) {
+            checkTimestamp(cell.getTimestamp());
+            if (Byte.toUnsignedInt(cell.getFamilyLength()) > Byte.MAX_VALUE) {
+                throw new IllegalArgumentException("Family > " + Byte.MAX_VALUE);
+            }
+        }
+    }
+
     /**
      * Returns a {@link CellScanner} over every cell this mutation will write. Lower-overhead than
      * materializing the family map; useful for inspection, debugging, or forwarding the cells to
@@ -215,7 +229,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * @see #toMap()
      */
     @Override
-    public Map<String, Object> getFingerprint() {
+    public Map<String, Object> getFingerprint() throws NullPointerException {
         return mutation().getFingerprint();
     }
 
@@ -508,9 +522,8 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
 
     /**
      * Returns every {@link Cell} already queued by this mutation that matches the given column
-     * family and qualifier. The family and qualifier names are converted to bytes via
-     * {@link HBaseExecutor#toFamilyQualifierBytes(String)}. Use this to inspect what will be
-     * written before the mutation is sent.
+     * family and qualifier. The family and qualifier names are encoded as UTF-8 bytes. Use this
+     * to inspect what will be written before the mutation is sent.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -534,7 +547,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      */
     public List<Cell> get(final String family, final String qualifier) throws NullPointerException {
         final byte[] familyBytes = toFamilyQualifierBytes(family);
-        final List<Cell> cells = mutation().getFamilyCellMap().get(familyBytes);
+        final List<Cell> cells = cellsForFamily(familyBytes);
 
         if (N.isEmpty(cells)) {
             return new ArrayList<>();
@@ -556,7 +569,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * @see Cell
      */
     public List<Cell> get(final byte[] family, final byte[] qualifier) throws NullPointerException {
-        final List<Cell> cells = mutation().getFamilyCellMap().get(family);
+        final List<Cell> cells = cellsForFamily(family);
 
         if (N.isEmpty(cells)) {
             return new ArrayList<>();
@@ -567,8 +580,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
 
     /**
      * Returns {@code true} if at least one {@link Cell} already queued by this mutation matches
-     * the given family and qualifier. The family and qualifier names are converted to bytes via
-     * {@link HBaseExecutor#toFamilyQualifierBytes(String)}.
+     * the given family and qualifier. The family and qualifier names are encoded as UTF-8 bytes.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -591,7 +603,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      */
     public boolean has(final String family, final String qualifier) throws NullPointerException {
         final byte[] familyBytes = toFamilyQualifierBytes(family);
-        final List<Cell> cells = mutation().getFamilyCellMap().get(familyBytes);
+        final List<Cell> cells = cellsForFamily(familyBytes);
 
         return N.notEmpty(cells) && hasCell(cells, familyBytes, toFamilyQualifierBytes(qualifier), 0L, null, true, true);
     }
@@ -625,7 +637,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      */
     public boolean has(final String family, final String qualifier, final long ts) throws NullPointerException {
         final byte[] familyBytes = toFamilyQualifierBytes(family);
-        final List<Cell> cells = mutation().getFamilyCellMap().get(familyBytes);
+        final List<Cell> cells = cellsForFamily(familyBytes);
 
         return N.notEmpty(cells) && hasCell(cells, familyBytes, toFamilyQualifierBytes(qualifier), ts, null, false, true);
     }
@@ -675,7 +687,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      */
     public boolean has(final String family, final String qualifier, final Object value) throws NullPointerException, RuntimeException {
         final byte[] familyBytes = toFamilyQualifierBytes(family);
-        final List<Cell> cells = mutation().getFamilyCellMap().get(familyBytes);
+        final List<Cell> cells = cellsForFamily(familyBytes);
 
         return N.notEmpty(cells) && hasCell(cells, familyBytes, toFamilyQualifierBytes(qualifier), 0L, toQueuedValueBytes(value), true, false);
     }
@@ -714,7 +726,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      */
     public boolean has(final String family, final String qualifier, final long ts, final Object value) throws NullPointerException, RuntimeException {
         final byte[] familyBytes = toFamilyQualifierBytes(family);
-        final List<Cell> cells = mutation().getFamilyCellMap().get(familyBytes);
+        final List<Cell> cells = cellsForFamily(familyBytes);
 
         return N.notEmpty(cells) && hasCell(cells, familyBytes, toFamilyQualifierBytes(qualifier), ts, toQueuedValueBytes(value), false, false);
     }
@@ -731,7 +743,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * @see #has(byte[], byte[], long)
      */
     public boolean has(final byte[] family, final byte[] qualifier) throws NullPointerException {
-        final List<Cell> cells = mutation().getFamilyCellMap().get(family);
+        final List<Cell> cells = cellsForFamily(family);
 
         return N.notEmpty(cells) && hasCell(cells, family, qualifier, 0L, null, true, true);
     }
@@ -749,7 +761,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * @see #has(byte[], byte[], long, byte[])
      */
     public boolean has(final byte[] family, final byte[] qualifier, final long ts) throws NullPointerException {
-        final List<Cell> cells = mutation().getFamilyCellMap().get(family);
+        final List<Cell> cells = cellsForFamily(family);
 
         return N.notEmpty(cells) && hasCell(cells, family, qualifier, ts, null, false, true);
     }
@@ -767,7 +779,7 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * @see #has(byte[], byte[], long, byte[])
      */
     public boolean has(final byte[] family, final byte[] qualifier, final byte[] value) throws NullPointerException {
-        final List<Cell> cells = mutation().getFamilyCellMap().get(family);
+        final List<Cell> cells = cellsForFamily(family);
 
         return N.notEmpty(cells) && hasCell(cells, family, qualifier, 0L, value, true, false);
     }
@@ -786,9 +798,19 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      * @see #has(byte[], byte[])
      */
     public boolean has(final byte[] family, final byte[] qualifier, final long ts, final byte[] value) throws NullPointerException {
-        final List<Cell> cells = mutation().getFamilyCellMap().get(family);
+        final List<Cell> cells = cellsForFamily(family);
 
         return N.notEmpty(cells) && hasCell(cells, family, qualifier, ts, value, false, false);
+    }
+
+    // Read familyCellMap first so a null map still throws NullPointerException, then guard null
+    // family keys before TreeMap(Bytes.BYTES_COMPARATOR).get(null) can throw on non-empty mutations.
+    private List<Cell> cellsForFamily(final byte[] family) {
+        final NavigableMap<byte[], List<Cell>> familyMap = mutation().getFamilyCellMap();
+        if (familyMap == null) {
+            throw new NullPointerException("Family cell map is null");
+        }
+        return family == null ? null : familyMap.get(family);
     }
 
     // Read directly from familyCellMap in a single lookup instead of containsKey + Mutation#get / Mutation#has:

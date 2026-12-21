@@ -29,6 +29,9 @@ import org.apache.hadoop.hbase.client.ResultScanner;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.junit.jupiter.api.Test;
 
+import com.google.protobuf.Descriptors;
+import com.google.protobuf.Service;
+import com.google.protobuf.StringValue;
 import com.landawn.abacus.da.TestBase;
 import com.landawn.abacus.util.NamingPolicy;
 
@@ -143,5 +146,63 @@ public class HBaseNullValidationTest extends TestBase {
         assertFalse(put.has("missing", "qualifier", (Object) null));
         assertFalse(put.has("family", "missing", (Object) null));
         assertFalse(put.has("family", "qualifier", (Object) null));
+    }
+
+    @Test
+    void nullDurabilityAndNullCoprocessorArgumentsFailEagerlyBeforeTableOrAsyncSubmission() throws IOException {
+        final Connection connection = mock(Connection.class);
+        when(connection.getAdmin()).thenReturn(mock(Admin.class));
+        final Descriptors.MethodDescriptor method = mock(Descriptors.MethodDescriptor.class);
+        final StringValue request = StringValue.of("req");
+        final StringValue response = StringValue.of("resp");
+        final org.apache.hadoop.hbase.client.coprocessor.Batch.Call<Service, String> call = s -> "ok";
+        final org.apache.hadoop.hbase.client.coprocessor.Batch.Callback<String> callback = (r, row, v) -> {
+        };
+        final org.apache.hadoop.hbase.client.coprocessor.Batch.Callback<StringValue> msgCallback = (r, row, v) -> {
+        };
+
+        try (var executor = new HBaseExecutor(connection)) {
+            final var mapper = executor.mapper(HBaseMapperTest.Profile.class, "t", NamingPolicy.CAMEL_CASE);
+            final AsyncHBaseExecutor async = executor.async();
+
+            // Null Durability rejected eagerly on HBaseExecutor, HBaseMapper, and AsyncHBaseExecutor.
+            assertThrows(IllegalArgumentException.class, () -> executor.incrementColumnValue("t", "k", "cf", "q", 1L, null));
+            assertThrows(IllegalArgumentException.class, () -> executor.incrementColumnValue("t", "k", Bytes.toBytes("cf"), Bytes.toBytes("q"), 1L, null));
+            assertThrows(IllegalArgumentException.class, () -> mapper.incrementColumnValue("k", "cf", "q", 1L, null));
+            assertThrows(IllegalArgumentException.class, () -> mapper.incrementColumnValue("k", Bytes.toBytes("cf"), Bytes.toBytes("q"), 1L, null));
+            assertThrows(IllegalArgumentException.class, () -> async.incrementColumnValue("t", "k", "cf", "q", 1L, null));
+            assertThrows(IllegalArgumentException.class, () -> async.incrementColumnValue("t", "k", Bytes.toBytes("cf"), Bytes.toBytes("q"), 1L, null));
+
+            // Null service / methodDescriptor / request / responsePrototype rejected eagerly (and without checked throws Exception).
+            assertThrows(IllegalArgumentException.class, () -> executor.coprocessorService("t", (Class<Service>) null, "a", "z", call));
+            assertThrows(IllegalArgumentException.class, () -> executor.coprocessorService("t", (Class<Service>) null, "a", "z", call, callback));
+            assertThrows(IllegalArgumentException.class, () -> mapper.coprocessorService((Class<Service>) null, "a", "z", call));
+            assertThrows(IllegalArgumentException.class, () -> mapper.coprocessorService((Class<Service>) null, "a", "z", call, callback));
+            assertThrows(IllegalArgumentException.class, () -> async.coprocessorService("t", (Class<Service>) null, "a", "z", call));
+            assertThrows(IllegalArgumentException.class, () -> async.coprocessorService("t", (Class<Service>) null, "a", "z", call, callback));
+
+            assertThrows(IllegalArgumentException.class, () -> executor.batchCoprocessorService("t", null, request, "a", "z", response));
+            assertThrows(IllegalArgumentException.class, () -> executor.batchCoprocessorService("t", method, null, "a", "z", response));
+            assertThrows(IllegalArgumentException.class, () -> executor.batchCoprocessorService("t", method, request, "a", "z", null));
+            assertThrows(IllegalArgumentException.class, () -> executor.batchCoprocessorService("t", null, request, "a", "z", response, msgCallback));
+            assertThrows(IllegalArgumentException.class, () -> executor.batchCoprocessorService("t", method, null, "a", "z", response, msgCallback));
+            assertThrows(IllegalArgumentException.class, () -> executor.batchCoprocessorService("t", method, request, "a", "z", null, msgCallback));
+
+            assertThrows(IllegalArgumentException.class, () -> mapper.batchCoprocessorService(null, request, "a", "z", response));
+            assertThrows(IllegalArgumentException.class, () -> mapper.batchCoprocessorService(method, null, "a", "z", response));
+            assertThrows(IllegalArgumentException.class, () -> mapper.batchCoprocessorService(method, request, "a", "z", null));
+            assertThrows(IllegalArgumentException.class, () -> mapper.batchCoprocessorService(null, request, "a", "z", response, msgCallback));
+            assertThrows(IllegalArgumentException.class, () -> mapper.batchCoprocessorService(method, null, "a", "z", response, msgCallback));
+            assertThrows(IllegalArgumentException.class, () -> mapper.batchCoprocessorService(method, request, "a", "z", null, msgCallback));
+
+            assertThrows(IllegalArgumentException.class, () -> async.batchCoprocessorService("t", null, request, "a", "z", response));
+            assertThrows(IllegalArgumentException.class, () -> async.batchCoprocessorService("t", method, null, "a", "z", response));
+            assertThrows(IllegalArgumentException.class, () -> async.batchCoprocessorService("t", method, request, "a", "z", null));
+            assertThrows(IllegalArgumentException.class, () -> async.batchCoprocessorService("t", null, request, "a", "z", response, msgCallback));
+            assertThrows(IllegalArgumentException.class, () -> async.batchCoprocessorService("t", method, null, "a", "z", response, msgCallback));
+            assertThrows(IllegalArgumentException.class, () -> async.batchCoprocessorService("t", method, request, "a", "z", null, msgCallback));
+        }
+
+        verify(connection, never()).getTable(TableName.valueOf("t"));
     }
 }

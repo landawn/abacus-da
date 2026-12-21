@@ -187,7 +187,7 @@ public final class cs { // NOSONAR
     public static final String clazz = "clazz";
 
     /**
-     * Parameter name for Class objects (camelCase {@code cls} form).
+     * Parameter name for Class objects ({@code cls} form).
      */
     public static final String cls = "cls";
 
@@ -235,6 +235,11 @@ public final class cs { // NOSONAR
      * Parameter name for a connection or client object.
      */
     public static final String conn = "conn";
+
+    /**
+     * Parameter name for an HBase read {@code Consistency} level.
+     */
+    public static final String consistency = "consistency";
 
     /**
      * Parameter name for Cosmos DB patch operations.
@@ -397,7 +402,7 @@ public final class cs { // NOSONAR
     public static final String fieldValueList = "fieldValueList";
 
     /**
-     * Parameter name for a {@link java.io.File} to read from or write to.
+     * Parameter name for a {@code java.io.File} to read from or write to.
      */
     public static final String file = "file";
 
@@ -550,6 +555,11 @@ public final class cs { // NOSONAR
      * Parameter name for suppliers that create map instances for collecting results.
      */
     public static final String mapSupplier = "mapSupplier";
+
+    /**
+     * Parameter name for an HBase coprocessor protobuf {@code Descriptors.MethodDescriptor}.
+     */
+    public static final String methodDescriptor = "methodDescriptor";
 
     /**
      * Parameter name for a {@code MongoDB} instance.
@@ -707,14 +717,14 @@ public final class cs { // NOSONAR
     public static final String querySpec = "querySpec";
 
     /**
-     * Parameter name for an HBase scan {@code ReadType} (STREAM, PREAD, or DEFAULT).
-     */
-    public static final String readType = "readType";
-
-    /**
      * Parameter name for a BSON reader.
      */
     public static final String reader = "reader";
+
+    /**
+     * Parameter name for an HBase scan {@code ReadType} (STREAM, PREAD, or DEFAULT).
+     */
+    public static final String readType = "readType";
 
     /**
      * Parameter name for a reduce function.
@@ -727,9 +737,19 @@ public final class cs { // NOSONAR
     public static final String replacement = "replacement";
 
     /**
+     * Parameter name for a single request object.
+     */
+    public static final String request = "request";
+
+    /**
      * Parameter name for a collection of requests.
      */
     public static final String requests = "requests";
+
+    /**
+     * Parameter name for a protobuf response prototype message.
+     */
+    public static final String responsePrototype = "responsePrototype";
 
     /**
      * Parameter name for an HBase {@code Result}.
@@ -812,9 +832,19 @@ public final class cs { // NOSONAR
     public static final String schema = "schema";
 
     /**
+     * Parameter name for an HBase coprocessor protobuf service class.
+     */
+    public static final String service = "service";
+
+    /**
      * Parameter name for a database session.
      */
     public static final String session = "session";
+
+    /**
+     * Parameter name for a Neo4j OGM {@code SessionFactory}.
+     */
+    public static final String sessionFactory = "sessionFactory";
 
     /**
      * Parameter name for the SQL dialect used to generate statements.

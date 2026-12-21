@@ -13,7 +13,6 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -38,7 +37,9 @@ import org.apache.hadoop.hbase.filter.IncompatibleFilterException;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.junit.jupiter.api.Test;
 
+import com.google.protobuf.Descriptors;
 import com.google.protobuf.Service;
+import com.google.protobuf.StringValue;
 import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.da.TestBase;
 import com.landawn.abacus.exception.UncheckedIOException;
@@ -92,7 +93,7 @@ public class HBaseExceptionContractTest extends TestBase {
     }
 
     @Test
-    void mapperReadsPropagateUnsupportedRowKeyMetadata() throws IOException {
+    void mapperRejectsUnsupportedRowKeyMetadataEagerlyAtConstruction() throws IOException {
         final Connection connection = mock(Connection.class);
         final Table table = mock(Table.class);
         when(connection.getAdmin()).thenReturn(mock(Admin.class));
@@ -100,21 +101,28 @@ public class HBaseExceptionContractTest extends TestBase {
         final Result row = Result.create(List.of(new KeyValue(Bytes.toBytes("row"), Bytes.toBytes("family"), new byte[0], Bytes.toBytes("value"))));
         when(table.get(any(Get.class))).thenReturn(row);
         when(table.get(anyList())).thenReturn(new Result[] { row });
-        final HBaseExecutor.HBaseMapper<VersionedKeyEntity, String> mapper = new HBaseExecutor(connection).mapper(VersionedKeyEntity.class, "table", null);
+        final HBaseExecutor executor = new HBaseExecutor(connection);
 
-        assertThrows(IllegalArgumentException.class, () -> mapper.get("row"));
-        assertThrows(IllegalArgumentException.class, () -> mapper.get((Collection<String>) List.of("row")));
-        assertThrows(IllegalArgumentException.class, () -> mapper.get(AnyGet.of("row")));
-        assertThrows(IllegalArgumentException.class, () -> mapper.get(List.of(AnyGet.of("row"))));
+        // HBaseMapper eagerly validates row-key metadata at creation instead of failing on the first read.
+        assertThrows(IllegalArgumentException.class, () -> executor.mapper(VersionedKeyEntity.class, "table", null));
+        verify(connection, never()).getTable(any(TableName.class));
+
+        // Direct executor typed reads still reject unsupported row-key metadata.
+        assertThrows(IllegalArgumentException.class, () -> executor.get("table", "row", VersionedKeyEntity.class));
+        assertThrows(IllegalArgumentException.class, () -> executor.get("table", AnyGet.of("row"), VersionedKeyEntity.class));
+        assertThrows(IllegalArgumentException.class, () -> executor.get("table", List.of(AnyGet.of("row")), VersionedKeyEntity.class));
     }
 
     @Test
-    void coprocessorBoundaryConversionFailuresPreserveCauseAndCloseTable() throws IOException {
+    void coprocessorBoundaryConversionFailuresPreserveCauseBeforeAcquiringTable() throws IOException {
         final Connection connection = mock(Connection.class);
         final Table table = mock(Table.class);
         when(connection.getAdmin()).thenReturn(mock(Admin.class));
         when(connection.getTable(any(TableName.class))).thenReturn(table);
         final HBaseExecutor executor = new HBaseExecutor(connection);
+        final Descriptors.MethodDescriptor method = mock(Descriptors.MethodDescriptor.class);
+        final StringValue request = StringValue.of("req");
+        final StringValue response = StringValue.of("resp");
 
         for (final Throwable failure : List.of(new IllegalStateException("cannot encode boundary"), new AssertionError("boundary conversion error"))) {
             final Object boundary = new Object() {
@@ -127,17 +135,19 @@ public class HBaseExceptionContractTest extends TestBase {
                 }
             };
 
+            assertSame(failure, assertThrows(failure.getClass(), () -> executor.coprocessorService("table", boundary)));
             assertSame(failure, assertThrows(failure.getClass(), () -> executor.coprocessorService("table", Service.class, boundary, null, service -> null)));
             assertSame(failure, assertThrows(failure.getClass(),
                     () -> executor.coprocessorService("table", Service.class, boundary, null, service -> null, (region, row, value) -> {
                     })));
-            assertSame(failure, assertThrows(failure.getClass(), () -> executor.batchCoprocessorService("table", null, null, boundary, null, null)));
-            assertSame(failure,
-                    assertThrows(failure.getClass(), () -> executor.batchCoprocessorService("table", null, null, boundary, null, null, (region, row, value) -> {
+            assertSame(failure, assertThrows(failure.getClass(), () -> executor.batchCoprocessorService("table", method, request, boundary, null, response)));
+            assertSame(failure, assertThrows(failure.getClass(),
+                    () -> executor.batchCoprocessorService("table", method, request, boundary, null, response, (region, row, value) -> {
                     })));
         }
 
-        verify(table, times(8)).close();
+        verify(connection, never()).getTable(any(TableName.class));
+        verify(table, never()).close();
     }
 
     @Test

@@ -127,7 +127,13 @@ public final class CassandraContainers {
             return RowContainers.finish(result, cls);
         }
 
-        return N.convert(converted, type);
+        final Object result = N.convert(converted, type);
+        if (converted instanceof final Map<?, ?> map && result instanceof final Map<?, ?> targetMap) {
+            // Guard against Map subclasses forwarding <K, V> with a custom comparator (e.g. case-insensitive TreeMap)
+            // silently merging distinct entries during N.convert.
+            checkMapSize(targetMap, map.size());
+        }
+        return result;
     }
 
     /**
@@ -213,6 +219,7 @@ public final class CassandraContainers {
      * @return the decoded value, or {@link CassandraValues#NOT_A_WRAPPER} to use the original scalar or raw-class codec
      * @throws IllegalArgumentException if different JSON keys convert to the same key, or a set cannot
      *         represent distinct binary elements with their buffers positioned at the end
+     * @throws ParsingException if structured text cannot be parsed for the declared type
      */
     public static Object readDeclaredJson(final Class<?> targetClass, final Object value) {
         if (targetClass == Number.class && value instanceof final CharSequence text) {
@@ -325,7 +332,7 @@ public final class CassandraContainers {
             }
         } else if (value instanceof final Map<?, ?> map && (raw == Map.class || Map.class.isAssignableFrom(raw) && ContainerTypes.usesDeclaredArguments(raw))) {
             final java.lang.reflect.Type[] arguments = group.getActualTypeArguments();
-            if (arguments.length == 2) {
+            if (arguments.length == 2 && (arguments[0] != Object.class || arguments[1] != Object.class)) {
                 for (final Map.Entry<?, ?> entry : map.entrySet()) {
                     if (!membersMatch(arguments[0], entry.getKey()) || !membersMatch(arguments[1], entry.getValue())) {
                         return false;

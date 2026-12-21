@@ -332,6 +332,7 @@ public final class MongoCollectionExecutor {
      * @see com.mongodb.client.model.Filters
      */
     public boolean exists(final Bson filter) throws IllegalArgumentException, CodecConfigurationException, IllegalStateException, MongoException {
+        // CountOptions is mutable. Each operation owns its limit, skip and any driver overrides.
         return count(filter, new CountOptions().limit(1)) > 0;
     }
 
@@ -606,7 +607,7 @@ public final class MongoCollectionExecutor {
      *
      * @param <T> the target type for the retrieved document
      * @param objectId the string representation of the ObjectId to search for
-     * @param selectPropNames collection of field names to include in the projection (null for all fields)
+     * @param selectPropNames collection of field names to include in the projection (null or empty for all fields)
      * @param rowType the Class representing the target type for conversion
      * @return an Optional containing the converted object with projected fields, or empty if not found
      * @throws IllegalArgumentException if {@code objectId} is null or is not a 24-character hexadecimal ObjectId, or if {@code rowType}
@@ -644,7 +645,7 @@ public final class MongoCollectionExecutor {
      *
      * @param <T> the target type for the retrieved document
      * @param objectId the ObjectId to search for
-     * @param selectPropNames collection of field names to include (null includes all fields)
+     * @param selectPropNames collection of field names to include (null or empty includes all fields)
      * @param rowType the Class representing the target type for conversion
      * @return an Optional containing the converted object with only the specified fields, or empty if not found
      * @throws IllegalArgumentException if {@code objectId} is null, or if {@code rowType} is null, or if a returned document has
@@ -815,7 +816,7 @@ public final class MongoCollectionExecutor {
      *
      * @param <T> the target type for the retrieved document
      * @param objectId the string representation of the ObjectId (24 hex characters)
-     * @param selectPropNames collection of field names to include in the projection (null for all fields)
+     * @param selectPropNames collection of field names to include in the projection (null or empty for all fields)
      * @param rowType the Class representing the target type for conversion
      * @return the matching document with projected fields converted to the specified type, or {@code null} if not found
      * @throws IllegalArgumentException if {@code objectId} is null or is not a 24-character hexadecimal ObjectId, or if {@code rowType}
@@ -858,7 +859,7 @@ public final class MongoCollectionExecutor {
      *
      * @param <T> the target type for the retrieved document
      * @param objectId the ObjectId to search for
-     * @param selectPropNames collection of field names to include in the projection (null for all fields)
+     * @param selectPropNames collection of field names to include in the projection (null or empty for all fields)
      * @param rowType the Class representing the target type for conversion
      * @return the matching document with projected fields converted to the specified type, or {@code null} if not found
      * @throws IllegalArgumentException if {@code objectId} is null, or if {@code rowType} is null, or if a returned document has
@@ -955,7 +956,7 @@ public final class MongoCollectionExecutor {
      * }</pre>
      *
      * @param <T> the target type for the retrieved document
-     * @param selectPropNames collection of field names to include in the projection (null for all fields)
+     * @param selectPropNames collection of field names to include in the projection (null or empty for all fields)
      * @param filter the query filter to match documents against (must not be null)
      * @param rowType the Class representing the target type for conversion
      * @return an Optional containing the first matching converted object with projected fields, or empty if none found
@@ -986,8 +987,9 @@ public final class MongoCollectionExecutor {
      * When exactly one field is selected (a repeated name, as in {@code ["a", "a"]}, counts as one field) for a scalar
      * {@code rowType} (a BSON value type such as {@link org.bson.types.Binary Binary},
      * {@link org.bson.types.Code Code} or {@link org.bson.types.Symbol Symbol} is scalar here too), that named field is converted
-     * directly; a missing field yields {@link Optional#empty()} rather than converting MongoDB's implicit
-     * {@code _id} projection. Result types that can directly hold a {@link Document} (such as
+     * directly; a missing or BSON {@code null} field is converted as {@code null} for {@code rowType} (yielding {@link Optional#empty()}
+     * for ordinary reference types, or the boxed/empty default such as {@code 0} or {@code Optional.empty()} for primitive and
+     * optional row types) rather than converting MongoDB's implicit {@code _id} projection. Result types that can directly hold a {@link Document} (such as
      * {@code Object} or {@link Bson}) receive the raw projected document, matching {@code list}/{@code stream}.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -1000,7 +1002,7 @@ public final class MongoCollectionExecutor {
      * }</pre>
      *
      * @param <T> the target type for the retrieved document
-     * @param selectPropNames collection of field names to include in the projection (null for all fields)
+     * @param selectPropNames collection of field names to include in the projection (null or empty for all fields)
      * @param filter the query filter to match documents against (must not be null)
      * @param sort the sort criteria for ordering results (null for no sorting)
      * @param rowType the Class representing the target type for conversion
@@ -1196,7 +1198,7 @@ public final class MongoCollectionExecutor {
      * }</pre>
      *
      * @param <T> the target type for each document in the result list
-     * @param selectPropNames collection of field names to include in projection (null for all fields)
+     * @param selectPropNames collection of field names to include in projection (null or empty for all fields)
      * @param filter BSON filter criteria to match documents (must not be null)
      * @param rowType the target type for conversion of each document
      * @return a list of all matching documents converted to the specified type
@@ -1233,7 +1235,7 @@ public final class MongoCollectionExecutor {
      * }</pre>
      *
      * @param <T> the target type for each document in the result list
-     * @param selectPropNames collection of field names to include in projection (null for all fields)
+     * @param selectPropNames collection of field names to include in projection (null or empty for all fields)
      * @param filter BSON filter criteria to match documents (must not be null)
      * @param offset number of documents to skip from the beginning (0 for first page)
      * @param count maximum number of documents to return
@@ -1275,7 +1277,7 @@ public final class MongoCollectionExecutor {
      * }</pre>
      *
      * @param <T> the target type for each document in the result list
-     * @param selectPropNames collection of field names to include in projection (null for all fields)
+     * @param selectPropNames collection of field names to include in projection (null or empty for all fields)
      * @param filter BSON filter criteria to match documents (must not be null)
      * @param sort BSON sort specification for result ordering (null leaves the order unspecified)
      * @param rowType the target type for conversion of each document
@@ -1308,8 +1310,9 @@ public final class MongoCollectionExecutor {
      * When exactly one field is selected (a repeated name, as in {@code ["a", "a"]}, counts as one field) into a scalar
      * type (a BSON value type such as {@link org.bson.types.Binary Binary},
      * {@link org.bson.types.Code Code} or {@link org.bson.types.Symbol Symbol} included), that requested value is extracted directly;
-     * dotted paths such as {@code address.city} resolve the nested value, and a missing value becomes
-     * {@code null} instead of being mistaken for MongoDB's implicitly projected {@code _id}.
+     * dotted paths such as {@code address.city} resolve the nested value, and a missing or BSON {@code null} value is converted
+     * as {@code null} for {@code rowType} ({@code null} for ordinary reference types, or the boxed/empty default such as {@code 0}
+     * for primitive and optional row types) instead of being mistaken for MongoDB's implicitly projected {@code _id}.
      * Result types that can directly hold a {@link Document} (such as {@code Object} or {@link Bson})
      * continue to receive the raw projected document.</p>
      *
@@ -1328,12 +1331,12 @@ public final class MongoCollectionExecutor {
      * }</pre>
      *
      * @param <T> the target type for each document in the result list
-     * @param selectPropNames collection of field names to include in projection (null for all fields)
+     * @param selectPropNames collection of field names to include in projection (null or empty for all fields)
      * @param filter BSON filter criteria to match documents (must not be null)
      * @param sort BSON sort specification for result ordering (null leaves the order unspecified)
      * @param offset number of documents to skip from the beginning of results (0 for no offset)
      * @param count maximum number of documents to return (Integer.MAX_VALUE for all matching)
-     * @param rowType an entity class with getter/setter method, <code>Map.class</code> or basic single value type (Primitive/String/Date...)
+     * @param rowType an entity class with getter/setter method, {@code Map.class} or basic single value type (Primitive/String/Date...)
      * @return a list of documents converted to the specified type, may be empty but never null
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or
      *         if {@code rowType} is null, or if a returned document has multiple non-{@code _id} fields for a scalar, object-array or
@@ -1360,7 +1363,7 @@ public final class MongoCollectionExecutor {
 
         final FindIterable<Document> findIterable = query(selectPropNames, filter, sort, offset, count);
 
-        if (!rowType.isAssignableFrom(Document.class) && isSingleValueType(rowType) && MongoCollectionSupport.hasSingleUniquePropName(selectPropNames)) {
+        if (MongoCollectionSupport.isSingleValueRowType(rowType) && MongoCollectionSupport.hasSingleUniquePropName(selectPropNames)) {
             return MongoDBBase.collectRows(findIterable, new ProjectedColumn<>(singleFieldScalarMapper(selectPropNames.iterator().next(), rowType))).finish();
         }
 
@@ -1397,7 +1400,7 @@ public final class MongoCollectionExecutor {
      * @param projection BSON projection specification for field selection (null for all fields)
      * @param filter BSON filter criteria to match documents (must not be null)
      * @param sort BSON sort specification for result ordering (null leaves the order unspecified)
-     * @param rowType an entity class with getter/setter method, <code>Map.class</code> or basic single value type (Primitive/String/Date...)
+     * @param rowType an entity class with getter/setter method, {@code Map.class} or basic single value type (Primitive/String/Date...)
      * @return a list of all matching documents converted to the specified type, may be empty but never null
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null, or if a returned document has multiple non-{@code
      *         _id} fields for a scalar, object-array or {@link Collection} result type, inconsistent scalar projection fields, or a value that cannot be converted to the requested type
@@ -1451,7 +1454,7 @@ public final class MongoCollectionExecutor {
      * @param sort BSON sort specification for result ordering (null leaves the order unspecified)
      * @param offset number of documents to skip from the beginning of results (0 for no offset)
      * @param count maximum number of documents to return (Integer.MAX_VALUE for all matching)
-     * @param rowType an entity class with getter/setter method, <code>Map.class</code> or basic single value type (Primitive/String/Date...)
+     * @param rowType an entity class with getter/setter method, {@code Map.class} or basic single value type (Primitive/String/Date...)
      * @return a list of documents converted to the specified type, may be empty but never null
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if {@code
      *         rowType} is null, or if a returned document has multiple non-{@code _id} fields for a scalar, object-array or {@link Collection} result type, inconsistent scalar projection
@@ -1912,11 +1915,11 @@ public final class MongoCollectionExecutor {
      *         Filters.eq("userId", "u1"), java.sql.Date.class); // converted to java.sql.Date; Nullable.empty() if no doc matched
      * }</pre>
      *
-     * @param <T> the specific Date subtype to retrieve
+     * @param <V> the specific Date subtype to retrieve
      * @param propName the name of the field to retrieve the Date value from
      * @param filter BSON filter criteria to match documents (must not be null)
      * @param valueType the specific Date class to convert the value to
-     * @return a <i>present</i> {@code Nullable<T>} holding the converted field value (possibly
+     * @return a <i>present</i> {@code Nullable<V>} holding the converted field value (possibly
      *         {@code null} for a missing/null field) when a nonempty document is matched; {@code Nullable.empty()}
      *         when no nonempty document is found
      * @throws IllegalArgumentException if {@code propName} is null or empty, or if {@code filter} is null, or if {@code valueType} is null, or if
@@ -1930,7 +1933,8 @@ public final class MongoCollectionExecutor {
      * @see #queryForDate(String, Bson)
      * @see #queryForSingleValue(String, Bson, Class)
      */
-    public <T extends Date> Nullable<T> queryForDate(final String propName, final Bson filter, final Class<T> valueType)
+    @Beta
+    public <V extends Date> Nullable<V> queryForDate(final String propName, final Bson filter, final Class<V> valueType)
             throws IllegalArgumentException, CodecConfigurationException, IllegalStateException, MongoException, ClassCastException, RuntimeException {
         return queryForSingleValue(propName, filter, valueType);
     }
@@ -2226,7 +2230,7 @@ public final class MongoCollectionExecutor {
      * List<String> departments = userData.getColumn("department");
      * }</pre>
      *
-     * @param selectPropNames collection of field names to include in projection (null for all fields)
+     * @param selectPropNames collection of field names to include in projection (null or empty for all fields)
      * @param filter BSON filter criteria to match documents (must not be null)
      * @param rowType the Dataset row type: a bean class, a Map or {@link Document} class, or a single-value class (see
      *        {@linkplain MongoCollectionExecutor##single-value-rows Single-Value Dataset Row Types}), which needs exactly one selected
@@ -2279,7 +2283,7 @@ public final class MongoCollectionExecutor {
      *                                .sum();
      * }</pre>
      *
-     * @param selectPropNames collection of field names to include in projection (null for all fields)
+     * @param selectPropNames collection of field names to include in projection (null or empty for all fields)
      * @param filter BSON filter criteria to match documents (must not be null)
      * @param offset number of documents to skip from the beginning (0 for first page)
      * @param count maximum number of documents to return
@@ -2333,7 +2337,7 @@ public final class MongoCollectionExecutor {
      * // Prices are guaranteed to be in ascending order
      * }</pre>
      *
-     * @param selectPropNames collection of field names to include in projection (null for all fields)
+     * @param selectPropNames collection of field names to include in projection (null or empty for all fields)
      * @param filter BSON filter criteria to match documents (must not be null)
      * @param sort BSON sort specification for result ordering (null leaves the order unspecified)
      * @param rowType the Dataset row type: a bean class, a Map or {@link Document} class, or a single-value class (see
@@ -2369,10 +2373,9 @@ public final class MongoCollectionExecutor {
      * a specific subset of documents with only selected fields, ordered by the specified criteria. The results
      * are converted to the specified row type and organized in a Dataset for tabular operations. A dotted
      * field name such as {@code "address.city"} becomes a column holding the nested value, read from the
-     * returned document after any required bean conversion succeeds. For a single-value row type
-     * the selected field itself is converted to {@code rowType}.</p>
+     * returned document after any required bean conversion succeeds.</p>
      *
-     * <p>Exception: when exactly one field is selected and {@code rowType} is a single-value class accepted as a row type,
+     * <p>When exactly one field is selected and {@code rowType} is a single-value class accepted as a row type,
      * that is a BSON value class (such as {@link org.bson.types.Binary}, {@link org.bson.types.Code} or {@link org.bson.BsonString})
      * or another class that passes the row-type check through its bean-like accessors but is not read as a bean (such as
      * {@link java.util.GregorianCalendar}, {@code MutableBoolean}, {@code Holder} or {@code Triple}), the Dataset has
@@ -2399,7 +2402,7 @@ public final class MongoCollectionExecutor {
      * List<Date> lastLogins = userPage.getColumn("lastLogin");
      * }</pre>
      *
-     * @param selectPropNames collection of field names to include in projection (null for all fields)
+     * @param selectPropNames collection of field names to include in projection (null or empty for all fields)
      * @param filter BSON filter criteria to match documents (must not be null)
      * @param sort BSON sort specification for result ordering (null leaves the order unspecified)
      * @param offset number of documents to skip from the beginning (0 for first page)
@@ -2444,13 +2447,15 @@ public final class MongoCollectionExecutor {
 
         if (N.isEmpty(selectPropNames)) {
             return MongoDBBase.extractData(findIterable, rowType);
-        } else if (!rowType.isAssignableFrom(Document.class) && isSingleValueType(rowType) && selectPropNames.size() == 1) {
+        } else if (MongoCollectionSupport.isSingleValueRowType(rowType) && selectPropNames.size() == 1) {
             final String firstProp = selectPropNames.iterator().next();
 
             if (firstProp != null) {
                 // A single-value row type such as Binary can pass the bean check despite representing one cell.
-                // Reading its named field directly also prevents an implicit _id from replacing a missing value.
-                return MongoDBBase.collectRows(findIterable, new ProjectedColumn<>(singleFieldScalarMapper(firstProp, rowType))).toDataset(firstProp);
+                // Reading its named field directly also prevents an implicit _id from replacing a missing value,
+                // while singleValueCellMapper preserves null cells and wraps conversion failures as IllegalArgumentException.
+                return MongoDBBase.collectRows(findIterable, new ProjectedColumn<>(MongoCollectionSupport.singleValueCellMapper(firstProp, rowType)))
+                        .toDataset(firstProp);
             }
         }
 
@@ -2496,7 +2501,7 @@ public final class MongoCollectionExecutor {
      *         {@link #query(Collection, Bson, Bson, Class)} to keep the selected columns)
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null or is not a supported row type (such as
      *         {@code String}, {@code MutableInt} or {@code Pair}), or if a returned document cannot be converted to a bean {@code rowType}, or if
-     *         {@code rowType} is a single-value class and a returned document holds two or more fields besides {@code _id} or a field other
+     *         {@code rowType} is a single-value class and a returned document holds more than one field (including {@code _id} alongside another field) or a field other
      *         than the one column's, or documents are returned and none of them holds a field, or a value cannot be converted to it (thrown
      *         once the documents are fetched; see {@linkplain MongoCollectionExecutor##single-value-rows Single-Value Dataset Row Types})
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
@@ -2547,7 +2552,7 @@ public final class MongoCollectionExecutor {
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if {@code
      *         rowType} is null or is not a supported row type (such as {@code String}, {@code MutableInt} or {@code Pair}), or if a returned
      *         document cannot be converted to a bean {@code rowType}, or if {@code rowType} is a single-value class and a returned document
-     *         holds two or more fields besides {@code _id} or a field other than the one column's, or documents are returned and none of
+     *         holds more than one field (including {@code _id} alongside another field) or a field other than the one column's, or documents are returned and none of
      *         them holds a field, or a value cannot be converted to it (thrown once the documents are fetched; see
      *         {@linkplain MongoCollectionExecutor##single-value-rows Single-Value Dataset Row Types})
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
@@ -2680,7 +2685,7 @@ public final class MongoCollectionExecutor {
      * Bson premiumFilter = Filters.eq("accountType", "premium");
      * Optional<Document> firstExpired = executor.stream(premiumFilter)
      *                                          .filter(doc -> doc.getDate("expiresAt").before(new Date()))
-     *                                          .findFirst();
+     *                                          .first();
      *
      * // Aggregate data with streams:
      * double avgAge = executor.stream(Filters.exists("age"))
@@ -2808,7 +2813,7 @@ public final class MongoCollectionExecutor {
      * stream.</p>
      *
      * @param <T> the target type for each document
-     * @param selectPropNames collection of field names to include in projection (null for all fields)
+     * @param selectPropNames collection of field names to include in projection (null or empty for all fields)
      * @param filter BSON filter criteria to match documents (must not be null)
      * @param rowType the target type for conversion of each document
      * @return a Stream of typed objects with specified fields
@@ -2833,7 +2838,7 @@ public final class MongoCollectionExecutor {
      * <pre>{@code
      * // Get specific fields with pagination
      * List<String> fields = Arrays.asList("name", "status");
-     * executor.stream(fields, filter, 0, 100, User.class)
+     * List<User> users = executor.stream(fields, filter, 0, 100, User.class)
      *         .collect(Collectors.toList());
      * }</pre>
      *
@@ -2841,7 +2846,7 @@ public final class MongoCollectionExecutor {
      * stream.</p>
      *
      * @param <T> the target type for each document
-     * @param selectPropNames collection of field names to include in projection (null for all fields)
+     * @param selectPropNames collection of field names to include in projection (null or empty for all fields)
      * @param filter BSON filter criteria to match documents (must not be null)
      * @param offset number of documents to skip
      * @param count maximum number of documents to return
@@ -2868,7 +2873,8 @@ public final class MongoCollectionExecutor {
      * <p>When exactly one field is selected (a repeated name, as in {@code ["a", "a"]}, counts as one field) into a
      * single-value {@code rowType}, that field's value is extracted
      * directly (a dotted path such as {@code address.city} resolves the nested value), and a document that lacks
-     * the field yields a {@code null} element instead of its converted {@code _id}. Result types that can directly
+     * the field (or holds BSON {@code null}) converts {@code null} for {@code rowType} ({@code null} for ordinary reference types,
+     * or the boxed/empty default such as {@code 0} for primitive and optional row types) instead of its converted {@code _id}. Result types that can directly
      * hold a {@link Document} (such as {@code Object} or {@link Bson}) receive the raw projected documents.</p>
      *
      * <p>The selected scalar field is captured when the stream is created. Reusing or changing the supplied field-name
@@ -2887,7 +2893,7 @@ public final class MongoCollectionExecutor {
      * stream.</p>
      *
      * @param <T> the target type for each document
-     * @param selectPropNames collection of field names to include in projection (null for all fields)
+     * @param selectPropNames collection of field names to include in projection (null or empty for all fields)
      * @param filter BSON filter criteria to match documents (must not be null)
      * @param sort BSON sort criteria (null for no sorting)
      * @param rowType the target type for conversion of each document
@@ -2915,7 +2921,8 @@ public final class MongoCollectionExecutor {
      * <p>When exactly one field is selected (a repeated name, as in {@code ["a", "a"]}, counts as one field) into a
      * single-value {@code rowType}, that field's value is extracted
      * directly (a dotted path such as {@code address.city} resolves the nested value), and a document that lacks
-     * the field yields a {@code null} element instead of its converted {@code _id}. Result types that can directly
+     * the field (or holds BSON {@code null}) converts {@code null} for {@code rowType} ({@code null} for ordinary reference types,
+     * or the boxed/empty default such as {@code 0} for primitive and optional row types) instead of its converted {@code _id}. Result types that can directly
      * hold a {@link Document} (such as {@code Object} or {@link Bson}) receive the raw projected documents.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -2932,7 +2939,7 @@ public final class MongoCollectionExecutor {
      * stream.</p>
      *
      * @param <T> the target type for each document
-     * @param selectPropNames collection of field names to include in projection (null for all fields)
+     * @param selectPropNames collection of field names to include in projection (null or empty for all fields)
      * @param filter BSON filter criteria to match documents (must not be null)
      * @param sort BSON sort criteria (null for no sorting)
      * @param offset number of documents to skip
@@ -3090,7 +3097,7 @@ public final class MongoCollectionExecutor {
     private static <T> T toEntity(final Document doc, final Class<T> rowType) throws IllegalArgumentException, ArrayStoreException, RuntimeException {
         // Same short-circuit as list/stream/findFirst: without it, readRow's scalar fallback rejects a
         // multi-field document requested as Object/Bson (and converts the sole value of a single-field one).
-        if (rowType != null && rowType.isAssignableFrom(Document.class)) {
+        if (rowType.isAssignableFrom(Document.class)) {
             return rowType.cast(doc);
         }
 
@@ -3112,7 +3119,7 @@ public final class MongoCollectionExecutor {
     }
 
     private static <T> Function<Document, T> toEntity(final Class<T> rowType, final Collection<String> selectPropNames) {
-        if (!rowType.isAssignableFrom(Document.class) && isSingleValueType(rowType) && MongoCollectionSupport.hasSingleUniquePropName(selectPropNames)) {
+        if (MongoCollectionSupport.isSingleValueRowType(rowType) && MongoCollectionSupport.hasSingleUniquePropName(selectPropNames)) {
             return singleFieldScalarMapper(selectPropNames.iterator().next(), rowType);
         }
 
@@ -3120,7 +3127,9 @@ public final class MongoCollectionExecutor {
     }
 
     private static <T> Function<Document, T> singleFieldScalarMapper(final String propName, final Class<T> rowType) {
-        return MongoCollectionSupport.scalarMapper(propName, rowType);
+        // Convert missing/null fields through convertBsonValue so primitive class tokens (e.g. int.class) produce
+        // their boxed default (0) consistently with Bson-projection list/findFirst, toList, and queryForSingleValue.
+        return MongoCollectionSupport.scalarMapper(propName, rowType, true);
     }
 
     /**
@@ -3149,10 +3158,10 @@ public final class MongoCollectionExecutor {
         // With a single named projection, a missing value is not the document's _id. readRow's
         // generic scalar fallback cannot know which field was requested and otherwise converts _id,
         // producing a fabricated result for findFirst/stream when the projected field is absent.
-        if (!rowType.isAssignableFrom(Document.class) && isSingleValueType(rowType) && MongoCollectionSupport.hasSingleUniquePropName(selectPropNames)) {
+        if (MongoCollectionSupport.isSingleValueRowType(rowType) && MongoCollectionSupport.hasSingleUniquePropName(selectPropNames)) {
             final Object value = getPropValueByPath(doc, selectPropNames.iterator().next());
 
-            return value == null ? null : MongoDBBase.convertBsonValue(value, rowType);
+            return MongoDBBase.convertBsonValue(value, rowType);
         }
 
         return toEntity(doc, rowType);
@@ -3163,7 +3172,7 @@ public final class MongoCollectionExecutor {
     }
 
     private static boolean shouldReturnNullForEmptyDocument(final Document doc, final Class<?> rowType) {
-        return doc == null || doc.isEmpty() && rowType != null && isSingleValueType(rowType);
+        return doc == null || doc.isEmpty() && isSingleValueType(rowType);
     }
 
     /**
@@ -3187,7 +3196,7 @@ public final class MongoCollectionExecutor {
         N.checkArgNotNegative(count, cs.count);
 
         if (count == 0 || N.isEmpty(selectPropNames)) {
-            // count == 0 makes executeQuery send the always-false {$expr: false} query without a projection, so none is built: the
+            // count == 0 makes executeQuery send an always-false EOF filter without a projection, so none is built: the
             // documented contract is that a null name is rejected (by the driver, while encoding the projection) only for a positive count.
             return executeQuery(null, filter, sort, offset, count);
         } else if (selectPropNames instanceof List) {
@@ -3224,8 +3233,8 @@ public final class MongoCollectionExecutor {
 
         if (count == 0) {
             // The MongoDB driver treats limit(0) as "no limit" (return all matching documents).
-            // A request for zero documents must yield zero documents, so use an always-false filter.
-            return coll.find(new Document("$expr", false));
+            // A request for zero documents must yield zero documents without scanning the collection.
+            return coll.find(MongoCollectionSupport.EMPTY_RESULT_FILTER);
         }
 
         FindIterable<Document> findIterable = coll.find(filter);

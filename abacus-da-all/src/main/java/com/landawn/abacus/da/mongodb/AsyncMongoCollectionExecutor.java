@@ -76,9 +76,14 @@ import com.mongodb.client.result.UpdateResult;
  * runs a call on the submitting thread. For reactive driver operations see
  * {@link com.landawn.abacus.da.mongodb.reactivestreams.MongoCollectionExecutor}.</p>
  *
- * <p>Null or empty required arguments fail at the call site with {@link IllegalArgumentException}.
- * The future reports exceptions from the synchronous operation, including invalid ObjectId text,
- * negative offsets or counts, conversion errors and database errors.</p>
+ * <p>Null or empty required arguments, as well as negative {@code offset} or {@code count} arguments,
+ * fail at the call site with {@link IllegalArgumentException}. The future reports exceptions from the
+ * synchronous operation, including invalid ObjectId text, conversion errors and database errors.</p>
+ *
+ * <p>Stream-returning methods wrap the submitted task through {@code ContinuableFuture.wrap}, which
+ * references {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR} before attaching this
+ * instance's backing executor; if that shared default executor has already been shut down (for example
+ * during JVM shutdown), stream-returning calls throw {@link IllegalStateException} before submitting work.</p>
  *
  * <p>Arguments are captured by reference. Keep them unchanged while the operation can still use them.
  * For example, an element added to a list after calling {@link #insertMany(Collection)} could be
@@ -241,7 +246,7 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(exists -> System.out.println("User exists: " + exists));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code exists} operation fails while converting documents or executing the
+     * <p>The returned future completes exceptionally if the delegated {@code exists} operation fails while executing the
      * MongoDB command. This includes an {@link IllegalArgumentException} when {@code objectId} is not a 24-character hexadecimal ObjectId.</p>
      *
      * @param objectId the string representation of the ObjectId to check
@@ -270,7 +275,7 @@ public final class AsyncMongoCollectionExecutor {
      * async.exists(id).thenRunAsync(exists -> processExistence(exists));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code exists} operation fails while converting documents or executing the
+     * <p>The returned future completes exceptionally if the delegated {@code exists} operation fails while executing the
      * MongoDB command.</p>
      *
      * @param objectId the ObjectId to check for existence
@@ -300,7 +305,7 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(hasActive -> System.out.println("Has active users: " + hasActive));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code exists} operation fails while converting documents or executing the
+     * <p>The returned future completes exceptionally if the delegated {@code exists} operation fails while executing the
      * MongoDB command.</p>
      *
      * @param filter the query filter to match documents against (must not be null)
@@ -328,7 +333,7 @@ public final class AsyncMongoCollectionExecutor {
      * async.count().thenRunAsync(total -> System.out.println("Total documents: " + total));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code count} operation fails while converting documents or executing the
+     * <p>The returned future completes exceptionally if the delegated {@code count} operation fails while executing the
      * MongoDB command.</p>
      *
      * @return a ContinuableFuture that completes with the total document count
@@ -353,7 +358,7 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(activeCount -> System.out.println("Active users: " + activeCount));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code count} operation fails while converting documents or executing the
+     * <p>The returned future completes exceptionally if the delegated {@code count} operation fails while executing the
      * MongoDB command.</p>
      *
      * @param filter the query filter to count matching documents (must not be null)
@@ -384,7 +389,7 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(count -> System.out.println("Users with email: " + count));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code count} operation fails while converting documents or executing the
+     * <p>The returned future completes exceptionally if the delegated {@code count} operation fails while executing the
      * MongoDB command.</p>
      *
      * @param filter the query filter to count matching documents (must not be null)
@@ -418,8 +423,8 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(approx -> System.out.println("~" + approx + " documents"));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code estimatedDocumentCount} operation fails while converting documents
-     * or executing the MongoDB command.</p>
+     * <p>The returned future completes exceptionally if the delegated {@code estimatedDocumentCount} operation fails while
+     * executing the MongoDB command.</p>
      *
      * @return a ContinuableFuture that completes with the estimated document count
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
@@ -447,8 +452,8 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(approx -> System.out.println("~" + approx + " documents"));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code estimatedDocumentCount} operation fails while converting documents
-     * or executing the MongoDB command.</p>
+     * <p>The returned future completes exceptionally if the delegated {@code estimatedDocumentCount} operation fails while
+     * executing the MongoDB command.</p>
      *
      * @param options additional options for the estimated count operation (null uses defaults)
      * @return a ContinuableFuture that completes with the estimated document count
@@ -475,7 +480,7 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(docOpt -> docOpt.ifPresent(doc -> processDocument(doc)));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code get} operation fails while converting documents or executing the
+     * <p>The returned future completes exceptionally if the delegated {@code get} operation fails while executing the
      * MongoDB command. This includes an {@link IllegalArgumentException} when {@code objectId} is not a 24-character hexadecimal ObjectId.</p>
      *
      * @param objectId the string representation of the ObjectId to search for
@@ -505,7 +510,7 @@ public final class AsyncMongoCollectionExecutor {
      * async.get(id).thenRunAsync(docOpt -> docOpt.ifPresent(doc -> processDocument(doc)));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code get} operation fails while converting documents or executing the
+     * <p>The returned future completes exceptionally if the delegated {@code get} operation fails while executing the
      * MongoDB command.</p>
      *
      * @param objectId the ObjectId to search for
@@ -607,7 +612,7 @@ public final class AsyncMongoCollectionExecutor {
      *
      * @param <T> the target type for the retrieved document
      * @param objectId the string representation of the ObjectId to search for
-     * @param selectPropNames collection of field names to include in the projection (null for all fields); a null name in it fails the
+     * @param selectPropNames collection of field names to include in the projection (null or empty for all fields); a null name in it fails the
      *        returned future with an {@link IllegalArgumentException} (the driver rejects it while encoding the query, whatever
      *        {@code rowType} is)
      * @param rowType the Class representing the target type for conversion
@@ -644,7 +649,7 @@ public final class AsyncMongoCollectionExecutor {
      *
      * @param <T> the target type for the retrieved document
      * @param objectId the ObjectId to search for
-     * @param selectPropNames collection of field names to include (null includes all fields); a null name in it fails the returned
+     * @param selectPropNames collection of field names to include (null or empty includes all fields); a null name in it fails the returned
      *        future with an {@link IllegalArgumentException} (the driver rejects it while encoding the query, whatever {@code rowType} is)
      * @param rowType the Class representing the target type for conversion
      * @return a ContinuableFuture that completes with an Optional containing the converted object with only the specified fields, or empty if not found
@@ -677,7 +682,7 @@ public final class AsyncMongoCollectionExecutor {
      *      });
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code gett} operation fails while converting documents or executing the
+     * <p>The returned future completes exceptionally if the delegated {@code gett} operation fails while executing the
      * MongoDB command. This includes an {@link IllegalArgumentException} when {@code objectId} is not a 24-character hexadecimal ObjectId.</p>
      *
      * @param objectId the string representation of the ObjectId (24 hex characters)
@@ -711,7 +716,7 @@ public final class AsyncMongoCollectionExecutor {
      *      });
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code gett} operation fails while converting documents or executing the
+     * <p>The returned future completes exceptionally if the delegated {@code gett} operation fails while executing the
      * MongoDB command.</p>
      *
      * @param objectId the ObjectId to search for
@@ -826,7 +831,7 @@ public final class AsyncMongoCollectionExecutor {
      *
      * @param <T> the target type for the retrieved document
      * @param objectId the string representation of the ObjectId (24 hex characters)
-     * @param selectPropNames collection of field names to include in the projection (null for all fields); a null name in it fails the
+     * @param selectPropNames collection of field names to include in the projection (null or empty for all fields); a null name in it fails the
      *        returned future with an {@link IllegalArgumentException} (the driver rejects it while encoding the query, whatever
      *        {@code rowType} is)
      * @param rowType the Class representing the target type for conversion
@@ -869,7 +874,7 @@ public final class AsyncMongoCollectionExecutor {
      *
      * @param <T> the target type for the retrieved document
      * @param objectId the ObjectId to search for
-     * @param selectPropNames collection of field names to include in the projection (null for all fields); a null name in it fails the
+     * @param selectPropNames collection of field names to include in the projection (null or empty for all fields); a null name in it fails the
      *        returned future with an {@link IllegalArgumentException} (the driver rejects it while encoding the query, whatever
      *        {@code rowType} is)
      * @param rowType the Class representing the target type for conversion
@@ -901,7 +906,7 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(userOpt -> userOpt.ifPresent(user -> System.out.println(user.getString("name"))));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code findFirst} operation fails while converting documents or executing
+     * <p>The returned future completes exceptionally if the delegated {@code findFirst} operation fails while executing
      * the MongoDB command.</p>
      *
      * @param filter the query filter to match documents against (must not be null)
@@ -975,7 +980,7 @@ public final class AsyncMongoCollectionExecutor {
      * the MongoDB command.</p>
      *
      * @param <T> the target type for the document conversion
-     * @param selectPropNames collection of field names to include in projection (null for all fields); a null name in it fails the
+     * @param selectPropNames collection of field names to include in projection (null or empty for all fields); a null name in it fails the
      *        returned future with an {@link IllegalArgumentException} (the driver rejects it while encoding the query, whatever
      *        {@code rowType} is)
      * @param filter BSON filter criteria to match documents (must not be null)
@@ -1020,7 +1025,7 @@ public final class AsyncMongoCollectionExecutor {
      * the MongoDB command.</p>
      *
      * @param <T> the target type for the document conversion
-     * @param selectPropNames collection of field names to include in projection (null for all fields); a null name in it fails the
+     * @param selectPropNames collection of field names to include in projection (null or empty for all fields); a null name in it fails the
      *        returned future with an {@link IllegalArgumentException} (the driver rejects it while encoding the query, whatever
      *        {@code rowType} is)
      * @param filter BSON filter criteria to match documents (must not be null)
@@ -1097,7 +1102,7 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(activeUsers -> activeUsers.forEach(user -> processUser(user)));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code list} operation fails while converting documents or executing the
+     * <p>The returned future completes exceptionally if the delegated {@code list} operation fails while executing the
      * MongoDB command.</p>
      *
      * @param filter the query filter to match documents against (must not be null)
@@ -1167,7 +1172,7 @@ public final class AsyncMongoCollectionExecutor {
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the delegated {@code list} operation fails while converting documents or executing the
-     * MongoDB command. This includes an {@link IllegalArgumentException} when {@code offset} or {@code count} is negative.</p>
+     * MongoDB command.</p>
      *
      * @param <T> the target type for document conversion
      * @param filter BSON filter criteria to match documents (must not be null)
@@ -1175,7 +1180,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param count the maximum number of documents to return
      * @param rowType the target type for conversion of each document
      * @return a ContinuableFuture that completes with a List of converted entities within the specified range
-     * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
+     * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if {@code rowType} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
      *         shut down
@@ -1184,6 +1189,8 @@ public final class AsyncMongoCollectionExecutor {
     public <T> ContinuableFuture<List<T>> list(final Bson filter, final int offset, final int count, final Class<T> rowType)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(filter, cs.filter);
+        N.checkArgNotNegative(offset, cs.offset);
+        N.checkArgNotNegative(count, cs.count);
         N.checkArgNotNull(rowType, cs.rowType);
 
         return asyncExecutor.execute(() -> collectionExecutor.list(filter, offset, count, rowType));
@@ -1209,7 +1216,7 @@ public final class AsyncMongoCollectionExecutor {
      * MongoDB command.</p>
      *
      * @param <T> the target type for document conversion
-     * @param selectPropNames collection of field names to include in projection (null for all fields); a null name in it fails the
+     * @param selectPropNames collection of field names to include in projection (null or empty for all fields); a null name in it fails the
      *        returned future with an {@link IllegalArgumentException} (the driver rejects it while encoding the query, whatever
      *        {@code rowType} is)
      * @param filter BSON filter criteria to match documents (must not be null)
@@ -1246,10 +1253,10 @@ public final class AsyncMongoCollectionExecutor {
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the delegated {@code list} operation fails while converting documents or executing the
-     * MongoDB command. This includes an {@link IllegalArgumentException} when {@code offset} or {@code count} is negative.</p>
+     * MongoDB command.</p>
      *
      * @param <T> the target type for document conversion
-     * @param selectPropNames collection of field names to include in projection (null for all fields); when {@code count} is positive,
+     * @param selectPropNames collection of field names to include in projection (null or empty for all fields); when {@code count} is positive,
      *        a null name in it fails the returned future with an {@link IllegalArgumentException} (the driver rejects it while encoding
      *        the query; a {@code count} of 0 sends no projection)
      * @param filter BSON filter criteria to match documents (must not be null)
@@ -1257,7 +1264,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param count the maximum number of documents to return
      * @param rowType the target type for conversion of each document
      * @return a ContinuableFuture that completes with a List of converted entities with projected fields within the range
-     * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
+     * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if {@code rowType} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
      *         shut down
@@ -1266,6 +1273,8 @@ public final class AsyncMongoCollectionExecutor {
     public <T> ContinuableFuture<List<T>> list(final Collection<String> selectPropNames, final Bson filter, final int offset, final int count,
             final Class<T> rowType) throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(filter, cs.filter);
+        N.checkArgNotNegative(offset, cs.offset);
+        N.checkArgNotNegative(count, cs.count);
         N.checkArgNotNull(rowType, cs.rowType);
 
         return asyncExecutor.execute(() -> collectionExecutor.list(selectPropNames, filter, offset, count, rowType));
@@ -1291,7 +1300,7 @@ public final class AsyncMongoCollectionExecutor {
      * MongoDB command.</p>
      *
      * @param <T> the target type for document conversion
-     * @param selectPropNames collection of field names to include in projection (null for all fields); a null name in it fails the
+     * @param selectPropNames collection of field names to include in projection (null or empty for all fields); a null name in it fails the
      *        returned future with an {@link IllegalArgumentException} (the driver rejects it while encoding the query, whatever
      *        {@code rowType} is)
      * @param filter BSON filter criteria to match documents (must not be null)
@@ -1319,8 +1328,9 @@ public final class AsyncMongoCollectionExecutor {
      * When exactly one field is selected (a repeated name, as in {@code ["a", "a"]}, counts as one field) into a scalar
      * {@code rowType} (a BSON value type such as {@link org.bson.types.Binary Binary},
      * {@link org.bson.types.Code Code} or {@link org.bson.types.Symbol Symbol} included), that field's value is extracted directly;
-     * a dotted path such as {@code address.city} resolves the nested value, and a document that lacks the field
-     * yields a {@code null} element instead of its converted {@code _id}. Result types that can directly hold a
+     * a dotted path such as {@code address.city} resolves the nested value, and a document that lacks the field (or holds
+     * BSON {@code null}) converts {@code null} for {@code rowType} ({@code null} for ordinary reference types, or the
+     * boxed/empty default such as {@code 0} for primitive and optional row types) instead of its converted {@code _id}. Result types that can directly hold a
      * {@link Document} (such as {@code Object} or {@link Bson}) receive the raw projected documents.</p>
      *
      * <p>An object-array or {@link Collection} {@code rowType} (such as {@code Object[]} or {@code List}) is read from
@@ -1338,10 +1348,10 @@ public final class AsyncMongoCollectionExecutor {
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the delegated {@code list} operation fails while converting documents or executing the
-     * MongoDB command. This includes an {@link IllegalArgumentException} when {@code offset} or {@code count} is negative.</p>
+     * MongoDB command.</p>
      *
      * @param <T> the target type for document conversion
-     * @param selectPropNames collection of field names to include in projection (null for all fields); when {@code count} is positive,
+     * @param selectPropNames collection of field names to include in projection (null or empty for all fields); when {@code count} is positive,
      *        a null name in it fails the returned future with an {@link IllegalArgumentException} (the driver rejects it while encoding
      *        the query; a {@code count} of 0 sends no projection)
      * @param filter BSON filter criteria to match documents (must not be null)
@@ -1350,7 +1360,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param count the maximum number of documents to return
      * @param rowType the target type for conversion of each document
      * @return a ContinuableFuture that completes with a sorted List of converted entities with projected fields within the range
-     * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
+     * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if {@code rowType} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
      *         shut down
@@ -1359,6 +1369,8 @@ public final class AsyncMongoCollectionExecutor {
     public <T> ContinuableFuture<List<T>> list(final Collection<String> selectPropNames, final Bson filter, final Bson sort, final int offset, final int count,
             final Class<T> rowType) throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(filter, cs.filter);
+        N.checkArgNotNegative(offset, cs.offset);
+        N.checkArgNotNegative(count, cs.count);
         N.checkArgNotNull(rowType, cs.rowType);
 
         return asyncExecutor.execute(() -> collectionExecutor.list(selectPropNames, filter, sort, offset, count, rowType));
@@ -1441,7 +1453,7 @@ public final class AsyncMongoCollectionExecutor {
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the delegated {@code list} operation fails while converting documents or executing the
-     * MongoDB command. This includes an {@link IllegalArgumentException} when {@code offset} or {@code count} is negative.</p>
+     * MongoDB command.</p>
      *
      * @param <T> the target type for document conversion
      * @param projection BSON projection document for field inclusion/exclusion (null for all fields)
@@ -1451,7 +1463,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param count the maximum number of documents to return
      * @param rowType the target type for conversion of each document
      * @return a ContinuableFuture that completes with a sorted List of converted entities with projected fields within the range
-     * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
+     * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if {@code rowType} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
      *         shut down
@@ -1461,6 +1473,8 @@ public final class AsyncMongoCollectionExecutor {
     public <T> ContinuableFuture<List<T>> list(final Bson projection, final Bson filter, final Bson sort, final int offset, final int count,
             final Class<T> rowType) throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(filter, cs.filter);
+        N.checkArgNotNegative(offset, cs.offset);
+        N.checkArgNotNegative(count, cs.count);
         N.checkArgNotNull(rowType, cs.rowType);
 
         return asyncExecutor.execute(() -> collectionExecutor.list(projection, filter, sort, offset, count, rowType));
@@ -1997,6 +2011,7 @@ public final class AsyncMongoCollectionExecutor {
      * @see MongoCollectionExecutor#queryForDate(String, Bson, Class)
      * @see #queryForSingleValue(String, Bson, Class)
      */
+    @Beta
     public <T extends Date> ContinuableFuture<Nullable<T>> queryForDate(final String propName, final Bson filter, final Class<T> valueType)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotEmpty(propName, cs.propName);
@@ -2216,10 +2231,9 @@ public final class AsyncMongoCollectionExecutor {
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the delegated {@code query} operation fails while converting documents or executing the
-     * MongoDB command. This includes an {@link IllegalArgumentException} when {@code offset} or {@code count} is negative, and an {@link
-     * IllegalArgumentException} when {@code rowType} is not a supported row type (such as {@code String}, {@code MutableInt} or
-     * {@code Pair}), and one when {@code rowType} is a single-value class and a returned document holds a field besides {@code _id}, or
-     * a value cannot be converted to it (see {@code rowType}).</p>
+     * MongoDB command. This includes an {@link IllegalArgumentException} when {@code rowType} is not a supported row type (such as {@code String},
+     * {@code MutableInt} or {@code Pair}), and one when {@code rowType} is a single-value class and a returned document holds a field besides
+     * {@code _id}, or a value cannot be converted to it (see {@code rowType}).</p>
      *
      * @param filter the query filter to match documents (must not be null)
      * @param offset the number of documents to skip
@@ -2231,7 +2245,7 @@ public final class AsyncMongoCollectionExecutor {
      *        that leaves one field ({@link #query(Bson, Bson, Bson, int, int, Class)})
      * @return a ContinuableFuture that completes with a typed Dataset containing the paginated results; when no document matches
      *         it is empty and has no columns (use {@link #query(Collection, Bson, int, int, Class)} to keep named columns)
-     * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
+     * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if {@code rowType} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
      *         shut down
@@ -2241,6 +2255,8 @@ public final class AsyncMongoCollectionExecutor {
     public ContinuableFuture<Dataset> query(final Bson filter, final int offset, final int count, final Class<?> rowType)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(filter, cs.filter);
+        N.checkArgNotNegative(offset, cs.offset);
+        N.checkArgNotNegative(count, cs.count);
         N.checkArgNotNull(rowType, cs.rowType);
 
         return asyncExecutor.execute(() -> collectionExecutor.query(filter, offset, count, rowType));
@@ -2303,10 +2319,9 @@ public final class AsyncMongoCollectionExecutor {
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the delegated {@code query} operation fails while converting documents or executing the
-     * MongoDB command. This includes an {@link IllegalArgumentException} when {@code offset} or {@code count} is negative, an {@link
-     * IllegalArgumentException} when {@code rowType} is not a supported row type (such as {@code String}, {@code MutableInt} or
-     * {@code Pair}) or a single-value class cannot read the selected fields (see {@code rowType}), and a {@link ClassCastException} when
-     * a dotted field name traverses a non-null value that is not a Document.</p>
+     * MongoDB command. This includes an {@link IllegalArgumentException} when {@code rowType} is not a supported row type (such as {@code String},
+     * {@code MutableInt} or {@code Pair}) or a single-value class cannot read the selected fields (see {@code rowType}), and a
+     * {@link ClassCastException} when a dotted field name traverses a non-null value that is not a Document.</p>
      *
      * @param selectPropNames the collection of BSON field names to include in the projection (null or empty for all fields); each name
      *        is a Dataset column, so a null or duplicated name fails the returned future with an {@link IllegalArgumentException}, even
@@ -2320,7 +2335,7 @@ public final class AsyncMongoCollectionExecutor {
      *        is missing); with null or empty {@code selectPropNames} it is read as by {@link #query(Bson, Class)}. Two or more selected
      *        fields fail the returned future with an {@link IllegalArgumentException} once a document is returned
      * @return a ContinuableFuture that completes with a typed Dataset containing paginated projected results
-     * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
+     * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if {@code rowType} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
      *         shut down
@@ -2329,6 +2344,8 @@ public final class AsyncMongoCollectionExecutor {
     public ContinuableFuture<Dataset> query(final Collection<String> selectPropNames, final Bson filter, final int offset, final int count,
             final Class<?> rowType) throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(filter, cs.filter);
+        N.checkArgNotNegative(offset, cs.offset);
+        N.checkArgNotNegative(count, cs.count);
         N.checkArgNotNull(rowType, cs.rowType);
 
         return asyncExecutor.execute(() -> collectionExecutor.query(selectPropNames, filter, offset, count, rowType));
@@ -2396,10 +2413,9 @@ public final class AsyncMongoCollectionExecutor {
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the delegated {@code query} operation fails while converting documents or executing the
-     * MongoDB command. This includes an {@link IllegalArgumentException} when {@code offset} or {@code count} is negative, an {@link
-     * IllegalArgumentException} when {@code rowType} is not a supported row type (such as {@code String}, {@code MutableInt} or
-     * {@code Pair}) or a single-value class cannot read the selected fields (see {@code rowType}), and a {@link ClassCastException} when
-     * a dotted field name traverses a non-null value that is not a Document.</p>
+     * MongoDB command. This includes an {@link IllegalArgumentException} when {@code rowType} is not a supported row type (such as {@code String},
+     * {@code MutableInt} or {@code Pair}) or a single-value class cannot read the selected fields (see {@code rowType}), and a
+     * {@link ClassCastException} when a dotted field name traverses a non-null value that is not a Document.</p>
      *
      * @param selectPropNames the collection of BSON field names to include in the projection (null or empty for all fields); each name
      *        is a Dataset column, so a null or duplicated name fails the returned future with an {@link IllegalArgumentException}, even
@@ -2414,7 +2430,7 @@ public final class AsyncMongoCollectionExecutor {
      *        is missing); with null or empty {@code selectPropNames} it is read as by {@link #query(Bson, Class)}. Two or more selected
      *        fields fail the returned future with an {@link IllegalArgumentException} once a document is returned
      * @return a ContinuableFuture that completes with a typed Dataset containing the complete query results
-     * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
+     * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if {@code rowType} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
      *         shut down
@@ -2423,6 +2439,8 @@ public final class AsyncMongoCollectionExecutor {
     public ContinuableFuture<Dataset> query(final Collection<String> selectPropNames, final Bson filter, final Bson sort, final int offset, final int count,
             final Class<?> rowType) throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(filter, cs.filter);
+        N.checkArgNotNegative(offset, cs.offset);
+        N.checkArgNotNegative(count, cs.count);
         N.checkArgNotNull(rowType, cs.rowType);
 
         return asyncExecutor.execute(() -> collectionExecutor.query(selectPropNames, filter, sort, offset, count, rowType));
@@ -2447,7 +2465,7 @@ public final class AsyncMongoCollectionExecutor {
      * <p>The returned future completes exceptionally if the delegated {@code query} operation fails while converting documents or executing the
      * MongoDB command. This includes an {@link IllegalArgumentException} when {@code rowType} is not a supported row type (such as
      * {@code String}, {@code MutableInt} or {@code Pair}), and one when {@code rowType} is a single-value class and a returned document
-     * holds two or more fields besides {@code _id} or a field other than the one column's, or documents are returned and none of them
+     * holds two or more fields (including {@code _id}) or a field other than the one column's, or documents are returned and none of them
      * holds a field, or a value cannot be converted to it (see {@code rowType}).</p>
      *
      * @param projection the BSON projection specification (null for all fields)
@@ -2490,10 +2508,9 @@ public final class AsyncMongoCollectionExecutor {
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the delegated {@code query} operation fails while converting documents or executing the
-     * MongoDB command. This includes an {@link IllegalArgumentException} when {@code offset} or {@code count} is negative, and an {@link
-     * IllegalArgumentException} when {@code rowType} is not a supported row type (such as {@code String}, {@code MutableInt} or
-     * {@code Pair}), and one when {@code rowType} is a single-value class and a returned document holds two or more fields besides
-     * {@code _id} or a field other than the one column's, or documents are returned and none of them holds a field, or a value cannot
+     * MongoDB command. This includes an {@link IllegalArgumentException} when {@code rowType} is not a supported row type (such as {@code String},
+     * {@code MutableInt} or {@code Pair}), and one when {@code rowType} is a single-value class and a returned document holds two or more fields
+     * (including {@code _id}) or a field other than the one column's, or documents are returned and none of them holds a field, or a value cannot
      * be converted to it (see {@code rowType}).</p>
      *
      * @param projection the BSON projection specification (null for all fields)
@@ -2508,7 +2525,7 @@ public final class AsyncMongoCollectionExecutor {
      * @return a ContinuableFuture that completes with a typed Dataset containing the complete query results; when no document
      *         matches it is empty and has no columns, since the field names inside a {@code Bson} projection are not known (use
      *         {@link #query(Collection, Bson, Bson, int, int, Class)} to keep the selected columns)
-     * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
+     * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if {@code rowType} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
      *         shut down
@@ -2518,6 +2535,8 @@ public final class AsyncMongoCollectionExecutor {
     public ContinuableFuture<Dataset> query(final Bson projection, final Bson filter, final Bson sort, final int offset, final int count,
             final Class<?> rowType) throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(filter, cs.filter);
+        N.checkArgNotNegative(offset, cs.offset);
+        N.checkArgNotNegative(count, cs.count);
         N.checkArgNotNull(rowType, cs.rowType);
 
         return asyncExecutor.execute(() -> collectionExecutor.query(projection, filter, sort, offset, count, rowType));
@@ -2536,7 +2555,7 @@ public final class AsyncMongoCollectionExecutor {
      *                               .forEach(doc -> processAdultDocument(doc)));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code stream} operation fails while converting documents or executing the
+     * <p>The returned future completes exceptionally if the delegated {@code stream} operation fails while opening the cursor or executing the
      * MongoDB command. Failures while consuming the returned stream are raised during consumption.</p>
      *
      * <p>If cancellation of the returned future succeeds, any stream created by this operation is closed,
@@ -2554,7 +2573,7 @@ public final class AsyncMongoCollectionExecutor {
      * @see Document
      */
     public ContinuableFuture<Stream<Document>> stream() throws IllegalStateException, RejectedExecutionException {
-        return executeStream(() -> collectionExecutor.stream());
+        return executeStream(collectionExecutor::stream);
     }
 
     /**
@@ -2572,7 +2591,7 @@ public final class AsyncMongoCollectionExecutor {
      * async.stream((Class<User>) null); // throws IllegalArgumentException (rowType must not be null; no task submitted)
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code stream} operation fails while converting documents or executing the
+     * <p>The returned future completes exceptionally if the delegated {@code stream} operation fails while opening the cursor or executing the
      * MongoDB command. Failures while consuming the returned stream are raised during consumption.</p>
      *
      * <p>If cancellation of the returned future succeeds, any stream created by this operation is closed,
@@ -2610,7 +2629,7 @@ public final class AsyncMongoCollectionExecutor {
      *                               .forEach(doc -> processLog(doc)));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code stream} operation fails while converting documents or executing the
+     * <p>The returned future completes exceptionally if the delegated {@code stream} operation fails while opening the cursor or executing the
      * MongoDB command. Failures while consuming the returned stream are raised during consumption.</p>
      *
      * <p>If cancellation of the returned future succeeds, any stream created by this operation is closed,
@@ -2647,7 +2666,7 @@ public final class AsyncMongoCollectionExecutor {
      *                               .forEach(System.out::println));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code stream} operation fails while converting documents or executing the
+     * <p>The returned future completes exceptionally if the delegated {@code stream} operation fails while opening the cursor or executing the
      * MongoDB command. Failures while consuming the returned stream are raised during consumption.</p>
      *
      * <p>If cancellation of the returned future succeeds, any stream created by this operation is closed,
@@ -2685,9 +2704,8 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(stream -> stream.forEach(customer -> sendNewsletter(customer)));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code stream} operation fails while converting documents or executing the
-     * MongoDB command. This includes an {@link IllegalArgumentException} when {@code offset} or {@code count} is negative. Failures while
-     * consuming the returned stream are raised during consumption.</p>
+     * <p>The returned future completes exceptionally if the delegated {@code stream} operation fails while opening the cursor or executing the
+     * MongoDB command. Failures while consuming the returned stream are raised during consumption.</p>
      *
      * <p>If cancellation of the returned future succeeds, any stream created by this operation is closed,
      * including a stream created after cancellation. Cancellation after successful completion returns
@@ -2699,7 +2717,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param count the maximum number of documents to stream
      * @param rowType the Class object representing the row type
      * @return a ContinuableFuture that completes with a paginated typed Stream
-     * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
+     * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if {@code rowType} is null
      * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
      *         has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
@@ -2709,6 +2727,8 @@ public final class AsyncMongoCollectionExecutor {
     public <T> ContinuableFuture<Stream<T>> stream(final Bson filter, final int offset, final int count, final Class<T> rowType)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(filter, cs.filter);
+        N.checkArgNotNegative(offset, cs.offset);
+        N.checkArgNotNegative(count, cs.count);
         N.checkArgNotNull(rowType, cs.rowType);
 
         return executeStream(() -> collectionExecutor.stream(filter, offset, count, rowType));
@@ -2727,7 +2747,7 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(stream -> calculateDailyRevenue(stream));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code stream} operation fails while converting documents or executing the
+     * <p>The returned future completes exceptionally if the delegated {@code stream} operation fails while opening the cursor or executing the
      * MongoDB command. Failures while consuming the returned stream are raised during consumption.</p>
      *
      * <p>If cancellation of the returned future succeeds, any stream created by this operation is closed,
@@ -2771,9 +2791,8 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(stream -> archiveAuditLogs(stream));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code stream} operation fails while converting documents or executing the
-     * MongoDB command. This includes an {@link IllegalArgumentException} when {@code offset} or {@code count} is negative. Failures while
-     * consuming the returned stream are raised during consumption.</p>
+     * <p>The returned future completes exceptionally if the delegated {@code stream} operation fails while opening the cursor or executing the
+     * MongoDB command. Failures while consuming the returned stream are raised during consumption.</p>
      *
      * <p>If cancellation of the returned future succeeds, any stream created by this operation is closed,
      * including a stream created after cancellation. Cancellation after successful completion returns
@@ -2788,7 +2807,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param count the maximum number of documents to stream
      * @param rowType the Class object representing the row type
      * @return a ContinuableFuture that completes with a paginated projected typed Stream
-     * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
+     * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if {@code rowType} is null
      * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
      *         has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
@@ -2799,6 +2818,8 @@ public final class AsyncMongoCollectionExecutor {
     public <T> ContinuableFuture<Stream<T>> stream(final Collection<String> selectPropNames, final Bson filter, final int offset, final int count,
             final Class<T> rowType) throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(filter, cs.filter);
+        N.checkArgNotNegative(offset, cs.offset);
+        N.checkArgNotNegative(count, cs.count);
         N.checkArgNotNull(rowType, cs.rowType);
 
         return executeStream(() -> collectionExecutor.stream(selectPropNames, filter, offset, count, rowType));
@@ -2813,7 +2834,8 @@ public final class AsyncMongoCollectionExecutor {
      * <p>When exactly one field is selected (a repeated name, as in {@code ["a", "a"]}, counts as one field) into a
      * single-value {@code rowType}, that field's value is extracted
      * directly (a dotted path such as {@code address.city} resolves the nested value), and a document that lacks
-     * the field yields a {@code null} element instead of its converted {@code _id}. Result types that can directly
+     * the field (or holds BSON {@code null}) converts {@code null} for {@code rowType} ({@code null} for ordinary reference types,
+     * or the boxed/empty default such as {@code 0} for primitive and optional row types) instead of its converted {@code _id}. Result types that can directly
      * hold a {@link Document} (such as {@code Object} or {@link Bson}) receive the raw projected documents.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -2823,7 +2845,7 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(stream -> displayLeaderboard(stream));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code stream} operation fails while converting documents or executing the
+     * <p>The returned future completes exceptionally if the delegated {@code stream} operation fails while opening the cursor or executing the
      * MongoDB command. Failures while consuming the returned stream are raised during consumption.</p>
      *
      * <p>If cancellation of the returned future succeeds, any stream created by this operation is closed,
@@ -2863,7 +2885,8 @@ public final class AsyncMongoCollectionExecutor {
      * <p>When exactly one field is selected (a repeated name, as in {@code ["a", "a"]}, counts as one field) into a
      * single-value {@code rowType}, that field's value is extracted
      * directly (a dotted path such as {@code address.city} resolves the nested value), and a document that lacks
-     * the field yields a {@code null} element instead of its converted {@code _id}. Result types that can directly
+     * the field (or holds BSON {@code null}) converts {@code null} for {@code rowType} ({@code null} for ordinary reference types,
+     * or the boxed/empty default such as {@code 0} for primitive and optional row types) instead of its converted {@code _id}. Result types that can directly
      * hold a {@link Document} (such as {@code Object} or {@link Bson}) receive the raw projected documents.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -2873,9 +2896,8 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(stream -> displayTopArticles(stream));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code stream} operation fails while converting documents or executing the
-     * MongoDB command. This includes an {@link IllegalArgumentException} when {@code offset} or {@code count} is negative. Failures while
-     * consuming the returned stream are raised during consumption.</p>
+     * <p>The returned future completes exceptionally if the delegated {@code stream} operation fails while opening the cursor or executing the
+     * MongoDB command. Failures while consuming the returned stream are raised during consumption.</p>
      *
      * <p>If cancellation of the returned future succeeds, any stream created by this operation is closed,
      * including a stream created after cancellation. Cancellation after successful completion returns
@@ -2891,7 +2913,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param count the maximum number of documents to stream
      * @param rowType the Class object representing the row type
      * @return a ContinuableFuture that completes with a fully configured typed Stream
-     * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
+     * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if {@code rowType} is null
      * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
      *         has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
@@ -2901,6 +2923,8 @@ public final class AsyncMongoCollectionExecutor {
     public <T> ContinuableFuture<Stream<T>> stream(final Collection<String> selectPropNames, final Bson filter, final Bson sort, final int offset,
             final int count, final Class<T> rowType) throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(filter, cs.filter);
+        N.checkArgNotNegative(offset, cs.offset);
+        N.checkArgNotNegative(count, cs.count);
         N.checkArgNotNull(rowType, cs.rowType);
 
         return executeStream(() -> collectionExecutor.stream(selectPropNames, filter, sort, offset, count, rowType));
@@ -2926,7 +2950,7 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(stream -> exportUserList(stream));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code stream} operation fails while converting documents or executing the
+     * <p>The returned future completes exceptionally if the delegated {@code stream} operation fails while opening the cursor or executing the
      * MongoDB command. Failures while consuming the returned stream are raised during consumption.</p>
      *
      * <p>If cancellation of the returned future succeeds, any stream created by this operation is closed,
@@ -2978,9 +3002,8 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(stream -> displayBookRecommendations(stream));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code stream} operation fails while converting documents or executing the
-     * MongoDB command. This includes an {@link IllegalArgumentException} when {@code offset} or {@code count} is negative. Failures while
-     * consuming the returned stream are raised during consumption.</p>
+     * <p>The returned future completes exceptionally if the delegated {@code stream} operation fails while opening the cursor or executing the
+     * MongoDB command. Failures while consuming the returned stream are raised during consumption.</p>
      *
      * <p>If cancellation of the returned future succeeds, any stream created by this operation is closed,
      * including a stream created after cancellation. Cancellation after successful completion returns
@@ -2994,7 +3017,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param count the maximum number of documents to stream
      * @param rowType the Class object representing the row type
      * @return a ContinuableFuture that completes with a fully configured typed Stream
-     * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
+     * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if {@code rowType} is null
      * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
      *         has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task, for example because its queue is full or it has
@@ -3005,6 +3028,8 @@ public final class AsyncMongoCollectionExecutor {
     public <T> ContinuableFuture<Stream<T>> stream(final Bson projection, final Bson filter, final Bson sort, final int offset, final int count,
             final Class<T> rowType) throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(filter, cs.filter);
+        N.checkArgNotNegative(offset, cs.offset);
+        N.checkArgNotNegative(count, cs.count);
         N.checkArgNotNull(rowType, cs.rowType);
 
         return executeStream(() -> collectionExecutor.stream(projection, filter, sort, offset, count, rowType));
@@ -3485,7 +3510,9 @@ public final class AsyncMongoCollectionExecutor {
      * the MongoDB command.</p>
      *
      * @param filter the query filter to select the document to update
-     * @param update the update specification
+     * @param update the update specification; can be Bson/Document/{@code Map<String, Object>}/entity class
+     *               with getter/setter methods. A non-operator payload is wrapped in {@code $set} (use
+     *               {@code replaceOne} to replace the whole document)
      * @param options the options to apply to the update operation (null uses defaults)
      * @return a ContinuableFuture that completes with UpdateResult containing operation details
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code update} is null
@@ -3957,7 +3984,7 @@ public final class AsyncMongoCollectionExecutor {
      *      });
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code deleteOne} operation fails while converting documents or executing
+     * <p>The returned future completes exceptionally if the delegated {@code deleteOne} operation fails while executing
      * the MongoDB command. This includes an {@link IllegalArgumentException} when {@code objectId} is not a 24-character hexadecimal
      * ObjectId.</p>
      *
@@ -3991,7 +4018,7 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(result -> System.out.println("Deleted: " + result.getDeletedCount()));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code deleteOne} operation fails while converting documents or executing
+     * <p>The returned future completes exceptionally if the delegated {@code deleteOne} operation fails while executing
      * the MongoDB command.</p>
      *
      * @param objectId the ObjectId to identify the document for deletion
@@ -4025,7 +4052,7 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(result -> System.out.println("Deleted inactive users: " + result.getDeletedCount())); // 0 or 1
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code deleteOne} operation fails while converting documents or executing
+     * <p>The returned future completes exceptionally if the delegated {@code deleteOne} operation fails while executing
      * the MongoDB command.</p>
      *
      * @param filter the query filter to select the document for deletion
@@ -4060,7 +4087,7 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(result -> System.out.println("Case-insensitive delete: " + result.getDeletedCount()));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code deleteOne} operation fails while converting documents or executing
+     * <p>The returned future completes exceptionally if the delegated {@code deleteOne} operation fails while executing
      * the MongoDB command.</p>
      *
      * @param filter the query filter to select the document for deletion
@@ -4108,7 +4135,7 @@ public final class AsyncMongoCollectionExecutor {
      *      });
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code deleteMany} operation fails while converting documents or executing
+     * <p>The returned future completes exceptionally if the delegated {@code deleteMany} operation fails while executing
      * the MongoDB command.</p>
      *
      * @param filter the query filter to select documents for deletion
@@ -4141,7 +4168,7 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(result -> System.out.println("Archived records deleted: " + result.getDeletedCount()));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code deleteMany} operation fails while converting documents or executing
+     * <p>The returned future completes exceptionally if the delegated {@code deleteMany} operation fails while executing
      * the MongoDB command.</p>
      *
      * @param filter the query filter to select documents for deletion
@@ -4256,7 +4283,7 @@ public final class AsyncMongoCollectionExecutor {
      *     System.out.println("Modified: " + result.getModifiedCount()));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code bulkWrite} operation fails while converting documents or executing
+     * <p>The returned future completes exceptionally if the delegated {@code bulkWrite} operation fails while executing
      * the MongoDB command. This includes an {@link IllegalArgumentException} when {@code requests} contains a null write model.</p>
      *
      * @param requests the list of write operations to perform
@@ -4293,7 +4320,7 @@ public final class AsyncMongoCollectionExecutor {
      * // the callback runs only if every write succeeded; otherwise the future fails with MongoBulkWriteException
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code bulkWrite} operation fails while converting documents or executing
+     * <p>The returned future completes exceptionally if the delegated {@code bulkWrite} operation fails while executing
      * the MongoDB command. This includes an {@link IllegalArgumentException} when {@code requests} contains a null write model. With
      * {@code ordered(false)} the remaining operations are still attempted after a failure, but any failed write still completes the future
      * exceptionally with a {@link com.mongodb.MongoBulkWriteException} (its {@code getWriteErrors()} lists the failures and its
@@ -4370,8 +4397,8 @@ public final class AsyncMongoCollectionExecutor {
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the delegated {@code findOneAndUpdate} operation fails while converting documents or
-     * executing the MongoDB command. The returned document is converted to {@code rowType} after the server has applied the update, so
-     * when that conversion fails the update has already been made: retrying the call updates again.</p>
+     * executing the MongoDB command. The returned document is converted to {@code rowType} after the server has applied the update (or, with
+     * {@code upsert}, inserted the document), so when that conversion fails the write has already been made: retrying the call writes again.</p>
      *
      * @param <T> the type of the result document
      * @param filter the query filter to find the document
@@ -4448,8 +4475,8 @@ public final class AsyncMongoCollectionExecutor {
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the delegated {@code findOneAndUpdate} operation fails while converting documents or
-     * executing the MongoDB command. The returned document is converted to {@code rowType} after the server has applied the update, so
-     * when that conversion fails the update has already been made: retrying the call updates again.</p>
+     * executing the MongoDB command. The returned document is converted to {@code rowType} after the server has applied the update (or, with
+     * {@code upsert}, inserted the document), so when that conversion fails the write has already been made: retrying the call writes again.</p>
      *
      * @param <T> the type of the result document
      * @param filter the query filter to find the document
@@ -4543,8 +4570,8 @@ public final class AsyncMongoCollectionExecutor {
      *
      * <p>The returned future completes exceptionally if the delegated {@code findOneAndUpdate} operation fails while converting documents or
      * executing the MongoDB command. This includes an {@link IllegalArgumentException} when {@code objList} contains a null element.
-     * The returned document is converted to {@code rowType} after the server has applied the update, so when that conversion fails the
-     * update has already been made: retrying the call updates again.</p>
+     * The returned document is converted to {@code rowType} after the server has applied the update (or, with {@code upsert}, inserted
+     * the document), so when that conversion fails the write has already been made: retrying the call writes again.</p>
      *
      * @param <T> the type of the result document
      * @param filter the query filter to find the document
@@ -4625,8 +4652,8 @@ public final class AsyncMongoCollectionExecutor {
      *
      * <p>The returned future completes exceptionally if the delegated {@code findOneAndUpdate} operation fails while converting documents or
      * executing the MongoDB command. This includes an {@link IllegalArgumentException} when {@code objList} contains a null element.
-     * The returned document is converted to {@code rowType} after the server has applied the update, so when that conversion fails the
-     * update has already been made: retrying the call updates again.</p>
+     * The returned document is converted to {@code rowType} after the server has applied the update (or, with {@code upsert}, inserted
+     * the document), so when that conversion fails the write has already been made: retrying the call writes again.</p>
      *
      * @param <T> the type of the result document
      * @param filter the query filter to find the document
@@ -4655,8 +4682,9 @@ public final class AsyncMongoCollectionExecutor {
      * Asynchronously finds and replaces a single document atomically.
      *
      * <p>Submits an atomic find-and-replace operation. It finds the
-     * first document matching the filter and replaces it entirely (except the _id) with the
-     * replacement document. Returns the document before replacement by default.</p>
+     * first document matching the filter and replaces it entirely (preserving the matched {@code _id}
+     * when {@code replacement} omits {@code _id}; supplying a different {@code _id} is rejected by MongoDB).
+     * Returns the document before replacement by default.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4827,7 +4855,7 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(doc -> System.out.println("Deleted document: " + doc));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code findOneAndDelete} operation fails while converting documents or
+     * <p>The returned future completes exceptionally if the delegated {@code findOneAndDelete} operation fails while
      * executing the MongoDB command.</p>
      *
      * @param filter the query filter to find the document
@@ -4903,7 +4931,7 @@ public final class AsyncMongoCollectionExecutor {
      *      });
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code findOneAndDelete} operation fails while converting documents or
+     * <p>The returned future completes exceptionally if the delegated {@code findOneAndDelete} operation fails while
      * executing the MongoDB command.</p>
      *
      * @param filter the query filter to find the document
@@ -5067,7 +5095,7 @@ public final class AsyncMongoCollectionExecutor {
      *     stream.forEach(doc -> System.out.println(doc)));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code aggregate} operation fails while converting documents or executing
+     * <p>The returned future completes exceptionally if the delegated {@code aggregate} operation fails while opening the cursor or executing
      * the MongoDB command. This includes the driver's {@link IllegalArgumentException} when {@code pipeline} contains a null stage (only a
      * null {@code pipeline} itself is rejected at the call site). Failures while consuming the returned stream are raised during
      * consumption.</p>
@@ -5111,7 +5139,7 @@ public final class AsyncMongoCollectionExecutor {
      *     stream.limit(10).forEach(result -> System.out.println(result)));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code aggregate} operation fails while converting documents or executing
+     * <p>The returned future completes exceptionally if the delegated {@code aggregate} operation fails while opening the cursor or executing
      * the MongoDB command. This includes the driver's {@link IllegalArgumentException} when {@code pipeline} contains a null stage (only a
      * null {@code pipeline} itself is rejected at the call site). Failures while consuming the returned stream are raised during
      * consumption.</p>
@@ -5154,7 +5182,7 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(stream -> stream.forEach(group -> System.out.println(group.get("_id"))));   // each distinct department
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code groupBy} operation fails while converting documents or executing
+     * <p>The returned future completes exceptionally if the delegated {@code groupBy} operation fails while opening the cursor or executing
      * the MongoDB command. Failures while consuming the returned stream are raised during consumption.</p>
      *
      * <p>If cancellation of the returned future succeeds, any stream created by this operation is closed,
@@ -5207,7 +5235,7 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(stream -> stream.forEach(city -> System.out.println(city)));   // each distinct city, e.g. "Paris", "Rome"
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code groupBy} operation fails while converting documents or executing
+     * <p>The returned future completes exceptionally if the delegated {@code groupBy} operation fails while opening the cursor or executing
      * the MongoDB command. Failures while consuming the returned stream are raised during consumption.</p>
      *
      * <p>If cancellation of the returned future succeeds, any stream created by this operation is closed,
@@ -5257,7 +5285,7 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(stream -> stream.forEach(group -> System.out.println(group)));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code groupBy} operation fails while converting documents or executing
+     * <p>The returned future completes exceptionally if the delegated {@code groupBy} operation fails while opening the cursor or executing
      * the MongoDB command. Failures while consuming the returned stream are raised during consumption.</p>
      *
      * <p>If cancellation of the returned future succeeds, any stream created by this operation is closed,
@@ -5312,7 +5340,7 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(stream -> stream.forEach(group -> processMonthly(group)));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code groupBy} operation fails while converting documents or executing
+     * <p>The returned future completes exceptionally if the delegated {@code groupBy} operation fails while opening the cursor or executing
      * the MongoDB command. Failures while consuming the returned stream are raised during consumption.</p>
      *
      * <p>If cancellation of the returned future succeeds, any stream created by this operation is closed,
@@ -5367,7 +5395,7 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(stream -> stream.forEach(System.out::println));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code groupByAndCount} operation fails while converting documents or
+     * <p>The returned future completes exceptionally if the delegated {@code groupByAndCount} operation fails while opening the cursor or
      * executing the MongoDB command. Failures while consuming the returned stream are raised during consumption.</p>
      *
      * <p>If cancellation of the returned future succeeds, any stream created by this operation is closed,
@@ -5413,7 +5441,7 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(stream -> stream.forEach(count -> processCount(count)));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code groupByAndCount} operation fails while converting documents or
+     * <p>The returned future completes exceptionally if the delegated {@code groupByAndCount} operation fails while opening the cursor or
      * executing the MongoDB command. This includes an {@link IllegalArgumentException} when {@code fieldName} is {@code "count"} or starts
      * with {@code "count."} (it would collide with the count column) and {@code rowType} is not {@link Document}. Failures while consuming the
      * returned stream are raised during consumption.</p>
@@ -5477,7 +5505,7 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(stream -> stream.forEach(System.out::println));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code groupByAndCount} operation fails while converting documents or
+     * <p>The returned future completes exceptionally if the delegated {@code groupByAndCount} operation fails while opening the cursor or
      * executing the MongoDB command. Failures while consuming the returned stream are raised during consumption.</p>
      *
      * <p>If cancellation of the returned future succeeds, any stream created by this operation is closed,
@@ -5529,7 +5557,7 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(stream -> stream.forEach(count -> processQuarterly(count)));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code groupByAndCount} operation fails while converting documents or
+     * <p>The returned future completes exceptionally if the delegated {@code groupByAndCount} operation fails while opening the cursor or
      * executing the MongoDB command. This includes an {@link IllegalArgumentException} when {@code fieldNames} contains {@code "count"} or a
      * path starting with {@code "count."} (either would collide with the count column) and {@code rowType} is not {@link Document}. Failures
      * while consuming the returned stream are raised during consumption.</p>
@@ -5577,7 +5605,7 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(stream -> stream.forEach(System.out::println));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code mapReduce} operation fails while converting documents or executing
+     * <p>The returned future completes exceptionally if the delegated {@code mapReduce} operation fails while opening the cursor or executing
      * the MongoDB command. Failures while consuming the returned stream are raised during consumption.</p>
      *
      * <p>If cancellation of the returned future succeeds, any stream created by this operation is closed,
@@ -5617,7 +5645,7 @@ public final class AsyncMongoCollectionExecutor {
      *      .thenRunAsync(stream -> stream.forEach(sum -> System.out.println(sum)));
      * }</pre>
      *
-     * <p>The returned future completes exceptionally if the delegated {@code mapReduce} operation fails while converting documents or executing
+     * <p>The returned future completes exceptionally if the delegated {@code mapReduce} operation fails while opening the cursor or executing
      * the MongoDB command. Failures while consuming the returned stream are raised during consumption.</p>
      *
      * <p>If cancellation of the returned future succeeds, any stream created by this operation is closed,
@@ -5650,6 +5678,10 @@ public final class AsyncMongoCollectionExecutor {
 
     private <T> ContinuableFuture<Stream<T>> executeStream(final Callable<Stream<T>> command) {
         final Executor executor = asyncExecutor.getExecutor();
+        // Check before submitting so a misconfigured AsyncExecutor with a null backing Executor cannot
+        // fail in thenUse(executor) after the driver task has already been scheduled or opened a cursor.
+        N.checkState(executor != null, "Backing AsyncExecutor returned a null Executor");
+
         final CloseOnCancelFuture<T> future = new CloseOnCancelFuture<>();
         // Wrap before submitting: ContinuableFuture.wrap reads abacus-common's shared default executor, which throws
         // IllegalStateException once that pool's JVM shutdown hook has run. Thrown after submission, that failure left
@@ -5663,8 +5695,15 @@ public final class AsyncMongoCollectionExecutor {
             return stream;
         }));
 
-        // thenUse must follow setDelegate: its delay stage asks the wrapped future isDone() when it is created.
-        return wrapped.thenUse(executor);
+        try {
+            // thenUse must follow setDelegate: its delay stage asks the wrapped future isDone() when it is created.
+            return wrapped.thenUse(executor);
+        } catch (final Throwable e) {
+            // No future will ever be returned to the caller, so cancel the submitted task and close any stream
+            // that has already been produced (or arrives later) to avoid leaking an open cursor.
+            future.abortUnreturned();
+            throw e;
+        }
     }
 
     private static final class CloseOnCancelFuture<T> implements Future<Stream<T>> {
@@ -5691,6 +5730,35 @@ public final class AsyncMongoCollectionExecutor {
 
             if (closeOnCancel && stream != null) {
                 closeQuietly(stream);
+            }
+        }
+
+        /**
+         * Cancels and closes any stream produced by a submitted task whose future could not be returned to the
+         * caller (for example, if {@code thenUse(executor)} throws after submission). Unlike {@link #cancel(boolean)},
+         * this also closes a stream that already completed inline or before abort ran.
+         */
+        void abortUnreturned() {
+            final Future<Stream<T>> currentDelegate = delegate;
+
+            if (currentDelegate != null) {
+                try {
+                    currentDelegate.cancel(true);
+                } catch (final Throwable ignored) {
+                    // Best effort: still mark cancelled and close any stream already published below.
+                }
+            }
+
+            final Stream<T> streamToClose;
+
+            synchronized (this) {
+                cancelled = true;
+                streamToClose = stream;
+                stream = null;
+            }
+
+            if (streamToClose != null) {
+                closeQuietly(streamToClose);
             }
         }
 
@@ -5752,19 +5820,23 @@ public final class AsyncMongoCollectionExecutor {
             return delegate.isDone();
         }
 
+        private void releaseStream() {
+            synchronized (this) {
+                stream = null;
+            }
+        }
+
         @Override
         public Stream<T> get() throws InterruptedException, ExecutionException {
-            return delivered(delegate.get());
+            final Stream<T> result = delegate.get();
+            releaseStream();
+            return result;
         }
 
         @Override
         public Stream<T> get(final long timeout, final TimeUnit unit) throws InterruptedException, ExecutionException, TimeoutException {
-            return delivered(delegate.get(timeout, unit));
-        }
-
-        private synchronized Stream<T> delivered(final Stream<T> result) {
-            // A successful get transfers ownership. The delegate keeps the result available for later get calls.
-            stream = null;
+            final Stream<T> result = delegate.get(timeout, unit);
+            releaseStream();
             return result;
         }
     }

@@ -32,6 +32,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -80,17 +82,21 @@ import software.amazon.awssdk.services.dynamodb.model.WriteRequest;
  * ends. The thread consuming the stream blocks while each page is fetched.</p>
  *
  * <h2>Completion threads</h2>
- * <p>Single-item and batch CRUD futures are completed on whatever thread the underlying
+ * <p>Single-item and batch CRUD futures, as well as single-page {@code list}/{@code query} calls (those
+ * carrying a non-empty {@code exclusiveStartKey}), are completed on whatever thread the underlying
  * {@link DynamoDbAsyncClient} dispatches its asynchronous responses on: by default the SDK's
  * future-completion thread pool ({@code sdk-async-response-*} threads), or the executor configured via
- * {@code DynamoDbAsyncClientBuilder.asyncConfiguration(...)}. The auto-paginating
- * {@code list}/{@code query}/{@code stream}/{@code scan} methods instead deliver their result on
- * {@code CompletableFuture}'s default asynchronous executor (see the threading notes on those methods): the
- * common {@code ForkJoinPool}, or a new thread for every task when the common pool's parallelism is below two,
- * which is the default on a host with one or two available processors. A failed page request of {@code list}/{@code query}
- * is the exception: it fails the returned future on the SDK's response thread, as for the single-item futures. For stream
- * and scan, only the lazy stream is delivered there; its page fetches block the thread that consumes it.
- * Continuations attached with
+ * {@code DynamoDbAsyncClientBuilder.asyncConfiguration(...)}. Auto-paginating {@code list}/{@code query}
+ * calls (without an {@code exclusiveStartKey}) instead run their page callbacks and deliver their result
+ * on the {@code pageExecutor} supplied to {@link #AsyncDynamoDBExecutor(DynamoDbAsyncClient, Executor)},
+ * or by default {@code CompletableFuture}'s default asynchronous executor (the common
+ * {@code ForkJoinPool}, or a new thread for every task when the common pool's parallelism is below two,
+ * which is the default on a host with one or two available processors). A failed page request of
+ * {@code list}/{@code query} is the exception: it fails the returned future on the SDK's response thread,
+ * as for single-item futures. {@code stream} and {@code scan} do no I/O when invoked and return an
+ * already-completed future on the calling thread holding a lazy {@link Stream}; its page fetches block
+ * the thread that consumes it (do not consume the stream on an SDK response thread or inside a
+ * {@code ForkJoinPool.commonPool()} task). Continuations attached with
  * {@code thenApply}/{@code thenAccept} may run on the completing thread, or immediately on the attaching thread
  * if the future is already complete. Push CPU-heavy or blocking work onto your own executor with the {@code *Async} variants (e.g.
  * {@code thenApplyAsync(fn, myExecutor)}) to avoid tying up the SDK's response threads or the common pool.</p>
@@ -141,10 +147,11 @@ import software.amazon.awssdk.services.dynamodb.model.WriteRequest;
 public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements AutoCloseable {
 
     // A client's CompletableFuture subclass can run async actions inline. With already completed pages
-    // that would recurse through the entire query on one stack. Use the JDK default for page callbacks.
+    // that would recurse through the entire query on one stack. Use the JDK default unless the caller supplies one.
     private static final Executor PAGE_EXECUTOR = new CompletableFuture<Void>().defaultExecutor();
 
     private final DynamoDbAsyncClient dynamoDBClient;
+    private final Executor pageExecutor;
 
     /**
      * Constructs a new {@code AsyncDynamoDBExecutor} wrapping the specified AWS SDK v2 async client.
@@ -153,7 +160,9 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      * configuration — region, credentials provider, retry strategy, HTTP/connection settings, and
      * the async-execution {@code Executor} attached via
      * {@code DynamoDbAsyncClientBuilder.asyncConfiguration(...)}. Configure the client fully before
-     * passing it here.</p>
+     * passing it here. Auto-paginating {@code list}/{@code query} page callbacks run on
+     * {@code CompletableFuture}'s default asynchronous executor; use
+     * {@link #AsyncDynamoDBExecutor(DynamoDbAsyncClient, Executor)} to supply a dedicated executor.</p>
      *
      * <p><b>Ownership note:</b> calling {@link #close()} on this executor closes the supplied
      * client. Do not share the client with code that expects to control its lifecycle.</p>
@@ -180,12 +189,42 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      *
      * @param dynamoDBClient the DynamoDB async client to use for operations. Must not be null.
      * @throws IllegalArgumentException if {@code dynamoDBClient} is null
+     * @see #AsyncDynamoDBExecutor(DynamoDbAsyncClient, Executor)
      */
     public AsyncDynamoDBExecutor(final DynamoDbAsyncClient dynamoDBClient) throws IllegalArgumentException {
+        this(dynamoDBClient, PAGE_EXECUTOR);
+    }
+
+    /**
+     * Constructs a new {@code AsyncDynamoDBExecutor} wrapping the specified AWS SDK v2 async client
+     * and running auto-paginating {@code list}/{@code query} page callbacks on the given executor.
+     *
+     * <p>An executor may run callbacks inline. Even if every page is already available, pagination uses
+     * constant stack space. With an inline executor, the initial call can process all pages before returning.</p>
+     *
+     * <p>Supplying a dedicated {@code pageExecutor} isolates multi-page decoding and continuation
+     * dispatch from {@link java.util.concurrent.ForkJoinPool#commonPool()} (and avoids per-task thread
+     * creation on 1–2 vCPU hosts). Single-item, batch, and single-page ({@code exclusiveStartKey})
+     * queries still complete on the client's response thread, and {@code stream}/{@code scan} return
+     * an already-completed future on the calling thread.</p>
+     *
+     * <p><b>Ownership note:</b> calling {@link #close()} closes {@code dynamoDBClient}, but does
+     * <i>not</i> shut down {@code pageExecutor}; the caller retains lifecycle ownership of
+     * {@code pageExecutor}.</p>
+     *
+     * @param dynamoDBClient the DynamoDB async client to use for operations. Must not be null.
+     * @param pageExecutor the executor used to run auto-paginating {@code list}/{@code query} page
+     *        callbacks. Must not be null.
+     * @throws IllegalArgumentException if {@code dynamoDBClient} or {@code pageExecutor} is null
+     */
+    public AsyncDynamoDBExecutor(final DynamoDbAsyncClient dynamoDBClient, final Executor pageExecutor) throws IllegalArgumentException {
         if (dynamoDBClient == null) {
             throw new IllegalArgumentException("dynamoDBClient cannot be null");
         }
+        N.checkArgNotNull(pageExecutor, "pageExecutor");
+
         this.dynamoDBClient = dynamoDBClient;
+        this.pageExecutor = pageExecutor;
     }
 
     /**
@@ -484,8 +523,8 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      * }</pre>
      *
      * @param getItemRequest the complete GetItemRequest with all parameters configured. Must not be null.
-     * @return a CompletableFuture containing the item as a Map of attribute names to values,
-     *         or null if not found
+     * @return a CompletableFuture that completes with the item as a Map of attribute names to values,
+     *         or {@code null} if not found
      * @throws IllegalArgumentException if {@code getItemRequest} is null — it is rejected before the request is sent, so this is thrown
      *         synchronously instead of being reported through the returned {@code CompletableFuture}
      */
@@ -1238,7 +1277,7 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
     public CompletableFuture<BatchWriteItemResponse> batchWriteItem(final Map<String, List<WriteRequest>> requestItems) {
         final BatchWriteItemRequest batchWriteItemRequest = BatchWriteItemRequest.builder().requestItems(requestItems).build();
 
-        return dynamoDBClient.batchWriteItem(batchWriteItemRequest);
+        return batchWriteItem(batchWriteItemRequest);
     }
 
     /**
@@ -1306,7 +1345,7 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Map<String, AttributeValue> key = asKey("userId", "user123");
+     * Map<String, AttributeValue> key = DynamoDBExecutor.asKey("userId", "user123");
      *
      * Map<String, AttributeValueUpdate> updates = new HashMap<>();
      * updates.put("loginCount", AttributeValueUpdate.builder()
@@ -1367,7 +1406,7 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Map<String, AttributeValue> key = asKey("userId", "user123");
+     * Map<String, AttributeValue> key = DynamoDBExecutor.asKey("userId", "user123");
      * Map<String, AttributeValueUpdate> updates = createUpdates();
      *
      * executor.updateItem("Users", key, updates, "ALL_NEW")
@@ -1421,7 +1460,7 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      * <pre>{@code
      * UpdateItemRequest request = UpdateItemRequest.builder()
      *     .tableName("Users")
-     *     .key(asKey("userId", "user123"))
+     *     .key(DynamoDBExecutor.asKey("userId", "user123"))
      *     .updateExpression("SET #name = :name, #updated = :time ADD #loginCount :inc")
      *     .conditionExpression("attribute_exists(userId)")  // Only update if exists
      *     .expressionAttributeNames(Map.of(
@@ -1516,7 +1555,7 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Map<String, AttributeValue> key = asKey("userId", "user123");
+     * Map<String, AttributeValue> key = DynamoDBExecutor.asKey("userId", "user123");
      *
      * executor.deleteItem("Users", key, "ALL_OLD")
      *     .thenAccept(response -> {
@@ -1563,7 +1602,7 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      * <pre>{@code
      * DeleteItemRequest request = DeleteItemRequest.builder()
      *     .tableName("Users")
-     *     .key(asKey("userId", "user123"))
+     *     .key(DynamoDBExecutor.asKey("userId", "user123"))
      *     .conditionExpression("attribute_exists(userId) AND #status = :inactive")
      *     .expressionAttributeNames(Map.of("#status", "status"))
      *     .expressionAttributeValues(Map.of(
@@ -1640,10 +1679,11 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      * });
      * }</pre>
      *
-     * <p><b>Threading note:</b> same as {@link #list(QueryRequest, Class)}: response conversion runs on {@code CompletableFuture}'s
-     * default asynchronous executor (normally the common {@link java.util.concurrent.ForkJoinPool}; see the class documentation),
-     * and completing the returned future early (for example with
-     * {@code cancel(...)} or {@code orTimeout(...)}) stops the pagination: no page after the one in flight is requested.</p>
+     * <p><b>Threading note:</b> same as {@link #list(QueryRequest, Class)}: auto-paginating response conversion runs on the
+     * configured {@code pageExecutor} (by default {@code CompletableFuture}'s default asynchronous executor; see the class
+     * documentation), while a single-page request (with a non-empty {@code exclusiveStartKey}) converts on the client's response
+     * thread. Completing the returned future early (for example with {@code cancel(...)} or {@code orTimeout(...)}) cancels the
+     * in-flight page request and stops pagination so no further page is requested.</p>
      *
      * @param queryRequest the QueryRequest with all parameters configured. Must not be null.
      * @return a CompletableFuture containing the matching items materialized under the pagination
@@ -1697,11 +1737,12 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      * });
      * }</pre>
      *
-     * <p><b>Threading note:</b> response conversion runs on {@code CompletableFuture}'s default asynchronous executor
-     * (normally the common {@link java.util.concurrent.ForkJoinPool}; see the class documentation). Auto-pagination composes the
+     * <p><b>Threading note:</b> auto-paginating response conversion runs on the configured {@code pageExecutor} (by default
+     * {@code CompletableFuture}'s default asynchronous executor; see the class documentation), while a single-page request
+     * (with a non-empty {@code exclusiveStartKey}) converts directly on the client's response thread. Auto-pagination composes the
      * asynchronous page requests without blocking a worker thread. Completing the returned future early (for example with
-     * {@code cancel(...)} or {@code orTimeout(...)}) stops the pagination: no page after the one in flight is requested.
-     * Every page is converted with the same row mapper straight into the result list, exactly as the synchronous
+     * {@code cancel(...)} or {@code orTimeout(...)}) cancels the in-flight page request and stops pagination so no further page
+     * is requested. Every page is converted with the same row mapper straight into the result list, exactly as the synchronous
      * {@link DynamoDBExecutor#list(QueryRequest, Class)} converts its pages, so the two return identical rows for the
      * same responses.</p>
      *
@@ -1731,22 +1772,82 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
 
     private <R> CompletableFuture<R> queryPages(final QueryRequest request, final Consumer<List<Map<String, AttributeValue>>> addPage,
             final Supplier<R> finish) {
+        // Single-page requests (explicit exclusiveStartKey) never recurse, so compose directly on
+        // the SDK response thread without an unnecessary pageExecutor hop.
+        if (N.notEmpty(request.exclusiveStartKey())) {
+            final CompletableFuture<QueryResponse> pageFuture = dynamoDBClient.query(request);
+            final CompletableFuture<R> result = pageFuture.thenApply(page -> {
+                if (page != null) {
+                    addPage.accept(page.items());
+                }
+                return finish.get();
+            });
+            result.whenComplete((ignored, error) -> {
+                if (!pageFuture.isDone()) {
+                    pageFuture.cancel(true);
+                }
+            });
+            return result;
+        }
+
         final CompletableFuture<R> result = new CompletableFuture<>();
-        queryPage(request, N.isEmpty(request.exclusiveStartKey()), addPage, finish, result);
+        final AtomicReference<CompletableFuture<QueryResponse>> activePage = new AtomicReference<>();
+        // Propagate caller cancellation or timeout to whichever SDK page request is currently in flight.
+        result.whenComplete((ignored, error) -> {
+            final CompletableFuture<QueryResponse> inFlight = activePage.getAndSet(null);
+            if (inFlight != null && !inFlight.isDone()) {
+                inFlight.cancel(true);
+            }
+        });
+        queryPage(request, addPage, finish, result, activePage, new PageCallbacks());
         return result;
     }
 
+    // One instance per query. A page can submit just one successor, so a single pending slot suffices.
+    // An inline executor (including CallerRunsPolicy) may submit that successor before the current
+    // callback returns. Let the running callback drain it, keeping stack depth independent of page count.
+    private final class PageCallbacks implements Executor {
+        private final AtomicInteger outstanding = new AtomicInteger();
+        private Runnable pending;
+
+        @Override
+        public void execute(final Runnable task) {
+            pageExecutor.execute(() -> {
+                pending = task;
+                // The counter also publishes the pending task if a different thread took the next page.
+                if (outstanding.getAndIncrement() == 0) {
+                    do {
+                        final Runnable current = pending;
+                        pending = null;
+                        current.run();
+                    } while (outstanding.decrementAndGet() != 0);
+                }
+            });
+        }
+    }
+
     // Each callback schedules at most one successor. Keeping only the caller's future avoids a chain of
-    // dependent futures spanning the entire query and lets cancellation or timeout stop further reads.
-    private <R> void queryPage(final QueryRequest request, final boolean autoPaginate, final Consumer<List<Map<String, AttributeValue>>> addPage,
-            final Supplier<R> finish, final CompletableFuture<R> result) {
+    // dependent futures spanning the entire query and lets cancellation or timeout cancel the active page and stop further reads.
+    private <R> void queryPage(final QueryRequest request, final Consumer<List<Map<String, AttributeValue>>> addPage, final Supplier<R> finish,
+            final CompletableFuture<R> result, final AtomicReference<CompletableFuture<QueryResponse>> activePage, final Executor callbacks) {
         // Cancellation or timeout can win while the preceding page's key is read and the next
         // request is copied. Check at dispatch as well as on arrival, before starting another read.
         if (result.isDone()) {
             return;
         }
 
-        dynamoDBClient.query(request).thenAcceptAsync(page -> {
+        final CompletableFuture<QueryResponse> pageFuture = dynamoDBClient.query(request);
+        activePage.set(pageFuture);
+        // Re-check after publishing activePage so a concurrent cancel/timeout before set() cannot miss this page.
+        if (result.isDone()) {
+            if (pageFuture != null && activePage.compareAndSet(pageFuture, null)) {
+                pageFuture.cancel(true);
+            }
+            return;
+        }
+
+        pageFuture.thenAcceptAsync(page -> {
+            activePage.compareAndSet(pageFuture, null);
             if (result.isDone()) {
                 return;
             }
@@ -1758,19 +1859,18 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
                     return;
                 }
 
-                if (autoPaginate) {
-                    final Map<String, AttributeValue> next = page.lastEvaluatedKey();
-                    if (N.notEmpty(next)) {
-                        queryPage(request.copy(builder -> builder.exclusiveStartKey(next)), true, addPage, finish, result);
-                        return;
-                    }
+                final Map<String, AttributeValue> next = page.lastEvaluatedKey();
+                if (N.notEmpty(next)) {
+                    queryPage(request.copy(builder -> builder.exclusiveStartKey(next)), addPage, finish, result, activePage, callbacks);
+                    return;
                 }
             }
 
             if (!result.isDone()) {
                 result.complete(finish.get());
             }
-        }, PAGE_EXECUTOR).exceptionally(failure -> {
+        }, callbacks).exceptionally(failure -> {
+            activePage.compareAndSet(pageFuture, null);
             // Preserve the dependent stage's exception for get(), join() and failure handlers.
             result.completeExceptionally(failure);
             return null;
@@ -1820,10 +1920,12 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      *     });
      * }</pre>
      *
-     * <p><b>Threading note:</b> response conversion runs on {@code CompletableFuture}'s default asynchronous executor
-     * (normally the common {@link java.util.concurrent.ForkJoinPool}; see the class documentation). Auto-pagination composes the
+     * <p><b>Threading note:</b> auto-paginating response conversion runs on the configured {@code pageExecutor} (by default
+     * {@code CompletableFuture}'s default asynchronous executor; see the class documentation), while a single-page request
+     * (with a non-empty {@code exclusiveStartKey}) converts directly on the client's response thread. Auto-pagination composes the
      * asynchronous page requests without blocking a worker thread. Completing the returned future early (for example with
-     * {@code cancel(...)} or {@code orTimeout(...)}) stops the pagination: no page after the one in flight is requested.</p>
+     * {@code cancel(...)} or {@code orTimeout(...)}) cancels the in-flight page request and stops pagination so no further page
+     * is requested.</p>
      *
      * @param queryRequest the QueryRequest with query parameters. Must not be null.
      * @return a CompletableFuture containing a Dataset with results materialized under the same
@@ -1835,7 +1937,7 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      * @see #query(QueryRequest, Class)
      */
     public CompletableFuture<Dataset> query(final QueryRequest queryRequest) throws IllegalArgumentException {
-        return query(queryRequest, Map.class);
+        return query(queryRequest, PROP_MAP_TYPE);
     }
 
     /**
@@ -1875,10 +1977,12 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      * only the single page returned by DynamoDB is materialized. A {@code limit} set on the request is only the page size:
      * auto-pagination still fetches every matching item.</p>
      *
-     * <p><b>Threading note:</b> response conversion runs on {@code CompletableFuture}'s default asynchronous executor
-     * (normally the common {@link java.util.concurrent.ForkJoinPool}; see the class documentation). Auto-pagination composes the
+     * <p><b>Threading note:</b> auto-paginating response conversion runs on the configured {@code pageExecutor} (by default
+     * {@code CompletableFuture}'s default asynchronous executor; see the class documentation), while a single-page request
+     * (with a non-empty {@code exclusiveStartKey}) converts directly on the client's response thread. Auto-pagination composes the
      * asynchronous page requests without blocking a worker thread. Completing the returned future early (for example with
-     * {@code cancel(...)} or {@code orTimeout(...)}) stops the pagination: no page after the one in flight is requested.</p>
+     * {@code cancel(...)} or {@code orTimeout(...)}) cancels the in-flight page request and stops pagination so no further page
+     * is requested.</p>
      *
      * @param queryRequest the QueryRequest with query parameters. Must not be null.
      * @param targetClass the row type for the Dataset; must not be null. Pass a {@link Map} subtype
@@ -1938,17 +2042,20 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      *
      * // Typical: a lazy Stream; terminal ops drive page fetches and block the consuming thread
      * CompletableFuture<Stream<Map<String, Object>>> future = executor.stream(queryRequest);
-     * future.thenAccept(eventStream -> {
+     * try (Stream<Map<String, Object>> eventStream = future.join()) {
      *     long recentEvents = eventStream
      *         .filter(event -> "ERROR".equals(event.get("level")))
      *         .limit(100)  // Process only first 100 errors
      *         .peek(event -> processErrorEvent(event))
      *         .count();
      *     System.out.println("Processed " + recentEvents + " error events");
-     * });
+     * }
      *
-     * // Blocking alternative: create and consume a fresh one-shot Stream
-     * List<Map<String, Object>> all = executor.stream(queryRequest).get().toList();
+     * // Or materialize all matching rows into a list
+     * List<Map<String, Object>> all;
+     * try (Stream<Map<String, Object>> s = executor.stream(queryRequest).get()) {
+     *     all = s.toList();
+     * }
      * }</pre>
      *
      * @param queryRequest the QueryRequest with all parameters configured. Must not be null.
@@ -1994,7 +2101,7 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      * CompletableFuture<Stream<Transaction>> future =
      *     executor.stream(queryRequest, Transaction.class);
      *
-     * future.thenAccept(transactionStream -> {
+     * try (Stream<Transaction> transactionStream = future.join()) {
      *     // Process large transactions efficiently
      *     Map<String, Double> totals = transactionStream
      *         .collect(Collectors.groupingBy(
@@ -2004,26 +2111,26 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      *
      *     totals.forEach((category, total) ->
      *         System.out.println(category + ": $" + total));
-     * });
+     * }
      * }</pre>
      *
-     * <p><b>Threading note:</b> the {@code CompletableFuture} completes (almost immediately) on {@code CompletableFuture}'s
-     * default asynchronous executor (normally the common {@link java.util.concurrent.ForkJoinPool}; see the class
-     * documentation); the wrapped iterator then performs each
-     * page fetch synchronously inside the consumer's thread via a blocking
+     * <p><b>Threading note:</b> constructing the lazy {@link Stream} performs no I/O, so the returned
+     * {@code CompletableFuture} is already completed on the calling thread without scheduling a background task;
+     * the wrapped iterator then performs each page fetch synchronously inside the consumer's thread via a blocking
      * {@code dynamoDBClient.query(...).get()}, so terminal operations on the returned stream block
-     * the consuming thread. If a page request fails, the stream operation throws the request's
-     * failure (typically an {@code SdkException}) unwrapped from the page future. If that wait is
-     * interrupted, the stream operation fails with a runtime exception and the consumer thread's
-     * interrupt status is preserved. Items are converted to {@code targetClass} while the stream is consumed too, so a
-     * conversion failure (for example an {@link IllegalArgumentException} for a single-value type and an item with more than
-     * one attribute) is also thrown by the stream operation; neither kind of failure is reported through the returned
-     * {@code CompletableFuture}, which completes normally.</p>
+     * the consuming thread (do not consume the stream inside a non-blocking callback on an SDK response thread or
+     * {@link java.util.concurrent.ForkJoinPool#commonPool()}). If a page request fails, the stream operation throws the
+     * request's failure (typically an {@code SdkException}) unwrapped from the page future. If that wait is
+     * interrupted, the in-flight page future is cancelled, the consumer thread's interrupt status is preserved,
+     * and the stream operation fails with a runtime exception. Items are converted to {@code targetClass} while the
+     * stream is consumed too, so a conversion failure (for example an {@link IllegalArgumentException} for a single-value
+     * type and an item with more than one attribute) is also thrown by the stream operation; neither kind of failure is
+     * reported through the returned {@code CompletableFuture}, which completes normally.</p>
      *
      * @param <T> the type of objects in the stream
      * @param queryRequest the QueryRequest with query parameters. Must not be null.
      * @param targetClass the class to convert results to. Must not be null.
-     * @return a CompletableFuture that completes with a lazy {@link Stream} of typed objects
+     * @return an already-completed CompletableFuture holding a lazy {@link Stream} of typed objects
      * @throws IllegalArgumentException if queryRequest or targetClass is null
      */
     public <T> CompletableFuture<Stream<T>> stream(final QueryRequest queryRequest, final Class<T> targetClass) throws IllegalArgumentException {
@@ -2038,7 +2145,9 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
             }
         };
 
-        return CompletableFuture.supplyAsync(() -> pages.rows(createRowMapper(targetClass)));
+        // Constructing the lazy Stream performs no I/O; returning a completed future avoids
+        // scheduling onto ForkJoinPool.commonPool() where blocking stream consumers can starve or deadlock.
+        return CompletableFuture.completedFuture(pages.rows(createRowMapper(targetClass)));
     }
 
     /** The lazy stream's consumer waits for each page and can interrupt the wait. */
@@ -2046,6 +2155,8 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
         try {
             return page.get();
         } catch (final InterruptedException e) {
+            // Cancel the in-flight async page request so it does not keep running after the consumer stops waiting.
+            page.cancel(true);
             Thread.currentThread().interrupt();
             throw ExceptionUtil.toRuntimeException(e, true);
         } catch (final ExecutionException e) {
@@ -2070,15 +2181,18 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      *
      * // Typical: lazy Stream of projected items; terminal ops fetch pages and block the consuming thread
      * CompletableFuture<Stream<Map<String, Object>>> future = executor.scan("Users", attributes);
-     * future.thenAccept(stream -> {
-     *         long activeUsers = stream
-     *             .filter(user -> "ACTIVE".equals(user.get("status")))
-     *             .count();
-     *         System.out.println("Active users: " + activeUsers);
-     *     });
+     * try (Stream<Map<String, Object>> stream = future.join()) {
+     *     long activeUsers = stream
+     *         .filter(user -> "ACTIVE".equals(user.get("status")))
+     *         .count();
+     *     System.out.println("Active users: " + activeUsers);
+     * }
      *
-     * // Blocking alternative: create and consume a fresh one-shot Stream
-     * List<Map<String, Object>> rows = executor.scan("Users", attributes).get().toList();
+     * // Or materialize all matching rows into a list
+     * List<Map<String, Object>> rows;
+     * try (Stream<Map<String, Object>> s = executor.scan("Users", attributes).get()) {
+     *     rows = s.toList();
+     * }
      * }</pre>
      *
      * @param tableName the name of the DynamoDB table to scan; must not be {@code null} (an empty name is rejected by DynamoDB)
@@ -2111,10 +2225,9 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      *     .attributeValueList(AttributeValue.builder().s("USA").build())
      *     .build());
      *
-     * executor.scan("Users", scanFilter)
-     *     .thenAccept(stream -> {
-     *         stream.forEach(user -> processEligibleUser(user));
-     *     });
+     * try (Stream<Map<String, Object>> stream = executor.scan("Users", scanFilter).join()) {
+     *     stream.forEach(user -> processEligibleUser(user));
+     * }
      * }</pre>
      *
      * @param tableName the name of the DynamoDB table to scan; must not be {@code null} (an empty name is rejected by DynamoDB)
@@ -2146,13 +2259,12 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      *         .build()
      * );
      *
-     * executor.scan("Users", attributes, filter)
-     *     .thenAccept(stream -> {
-     *         List<String> recentUserEmails = stream
-     *             .map(user -> (String) user.get("email"))
-     *             .collect(Collectors.toList());
-     *         sendReengagementEmails(recentUserEmails);
-     *     });
+     * try (Stream<Map<String, Object>> stream = executor.scan("Users", attributes, filter).join()) {
+     *     List<String> recentUserEmails = stream
+     *         .map(user -> (String) user.get("email"))
+     *         .collect(Collectors.toList());
+     *     sendReengagementEmails(recentUserEmails);
+     * }
      * }</pre>
      *
      * @param tableName the name of the DynamoDB table to scan; must not be {@code null} (an empty name is rejected by DynamoDB)
@@ -2196,10 +2308,9 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      *     .limit(100)  // Process in batches of 100
      *     .build();
      *
-     * executor.scan(scanRequest)
-     *     .thenAccept(stream -> {
-     *         stream.forEach(product -> displayProduct(product));
-     *     });
+     * try (Stream<Map<String, Object>> stream = executor.scan(scanRequest).join()) {
+     *     stream.forEach(product -> displayProduct(product));
+     * }
      * }</pre>
      *
      * @param scanRequest the complete ScanRequest with all parameters. Must not be null.
@@ -2222,13 +2333,12 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      * <pre>{@code
      * List<String> attributes = Arrays.asList("userId", "name", "email");
      *
-     * executor.scan("Users", attributes, User.class)
-     *     .thenAccept(userStream -> {
-     *         List<User> users = userStream
-     *             .filter(user -> user.getEmail() != null)
-     *             .collect(Collectors.toList());
-     *         System.out.println("Found " + users.size() + " users with email");
-     *     });
+     * try (Stream<User> userStream = executor.scan("Users", attributes, User.class).join()) {
+     *     List<User> users = userStream
+     *         .filter(user -> user.getEmail() != null)
+     *         .collect(Collectors.toList());
+     *     System.out.println("Found " + users.size() + " users with email");
+     * }
      * }</pre>
      *
      * @param <T> the type of objects in the stream
@@ -2258,10 +2368,9 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      *     .attributeValueList(AttributeValue.builder().s("ACTIVE").build())
      *     .build());
      *
-     * executor.scan("Users", scanFilter, User.class)
-     *     .thenAccept(userStream -> {
-     *         userStream.forEach(user -> processActiveUser(user));
-     *     });
+     * try (Stream<User> userStream = executor.scan("Users", scanFilter, User.class).join()) {
+     *     userStream.forEach(user -> processActiveUser(user));
+     * }
      * }</pre>
      *
      * @param <T> the type of objects in the stream
@@ -2293,10 +2402,9 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      *     .attributeValueList(AttributeValue.builder().s("ACTIVE").build())
      *     .build());
      *
-     * executor.scan("Users", attributes, scanFilter, User.class)
-     *     .thenAccept(userStream -> {
-     *         userStream.forEach(user -> processActiveUser(user));
-     *     });
+     * try (Stream<User> userStream = executor.scan("Users", attributes, scanFilter, User.class).join()) {
+     *     userStream.forEach(user -> processActiveUser(user));
+     * }
      * }</pre>
      *
      * @param <T> the type of objects in the stream
@@ -2344,26 +2452,26 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      *     .build();
      *
      * CompletableFuture<Stream<Order>> future = executor.scan(scanRequest, Order.class);
-     * future.thenAccept(orderStream -> {
+     * try (Stream<Order> orderStream = future.join()) {
      *     orderStream.forEach(order -> processPendingOrder(order));
-     * });
+     * }
      * }</pre>
      *
-     * <p><b>Threading note:</b> identical to {@link #stream(QueryRequest, Class)} — the returned
-     * {@code CompletableFuture} completes almost immediately on {@code CompletableFuture}'s default asynchronous executor
-     * (normally the common {@link java.util.concurrent.ForkJoinPool}) with a lazy {@link Stream}; each page is fetched
-     * synchronously inside the consuming
-     * thread, so terminal operations block. If a page request fails, the stream operation throws the
-     * request's failure (typically an {@code SdkException}) unwrapped from the page future. If a page
-     * wait is interrupted, the stream operation fails with a runtime exception and the consumer
-     * thread's interrupt status is preserved. Item conversion to {@code targetClass} also runs while the stream is consumed,
-     * so its failures are thrown by the stream operation as well; neither kind of failure is reported through the returned
-     * {@code CompletableFuture}, which completes normally.</p>
+     * <p><b>Threading note:</b> identical to {@link #stream(QueryRequest, Class)} — constructing the lazy
+     * {@link Stream} performs no I/O, so the returned {@code CompletableFuture} is already completed on the calling thread
+     * without scheduling a background task; each page is fetched synchronously inside the consuming
+     * thread, so terminal operations block (do not consume the stream inside a non-blocking callback on an SDK response
+     * thread or {@link java.util.concurrent.ForkJoinPool#commonPool()}). If a page request fails, the stream operation throws
+     * the request's failure (typically an {@code SdkException}) unwrapped from the page future. If a page
+     * wait is interrupted, the in-flight page future is cancelled, the consumer thread's interrupt status is preserved,
+     * and the stream operation fails with a runtime exception. Item conversion to {@code targetClass} also runs while the
+     * stream is consumed, so its failures are thrown by the stream operation as well; neither kind of failure is reported
+     * through the returned {@code CompletableFuture}, which completes normally.</p>
      *
      * @param <T> the type of objects in the stream
      * @param scanRequest the complete ScanRequest with all parameters. Must not be null.
      * @param targetClass the class to convert results to. Must not be null.
-     * @return a CompletableFuture that completes with a lazy {@link Stream} of typed objects
+     * @return an already-completed CompletableFuture holding a lazy {@link Stream} of typed objects
      * @throws IllegalArgumentException if scanRequest or targetClass is null
      */
     public <T> CompletableFuture<Stream<T>> scan(final ScanRequest scanRequest, final Class<T> targetClass) throws IllegalArgumentException {
@@ -2378,7 +2486,9 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
             }
         };
 
-        return CompletableFuture.supplyAsync(() -> pages.rows(createRowMapper(targetClass)));
+        // Constructing the lazy Stream performs no I/O; returning a completed future avoids
+        // scheduling onto ForkJoinPool.commonPool() where blocking stream consumers can starve or deadlock.
+        return CompletableFuture.completedFuture(pages.rows(createRowMapper(targetClass)));
     }
 
     /**
@@ -2598,13 +2708,15 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
          * }</pre>
          *
          * @param key a map of attribute names to AttributeValues representing the primary key.
-         *           Must not be null and must contain all key attributes; a null or incomplete key
+         *           Must not be null and must contain all key attributes; an incomplete key
          *           fails with the SDK's validation exception through the returned future
          * @return a CompletableFuture that completes with the retrieved entity, or {@code null} if not found;
          *         result-mapping failures complete the future exceptionally
-         * @throws IllegalArgumentException if no item can be read into this mapper's entity class (see {@link Mapper})
+         * @throws IllegalArgumentException if {@code key} is null or no item can be read into this mapper's entity class (see {@link Mapper})
          */
-        public CompletableFuture<T> getItem(final Map<String, AttributeValue> key) {
+        public CompletableFuture<T> getItem(final Map<String, AttributeValue> key) throws IllegalArgumentException {
+            N.checkArgNotNull(key, cs.key);
+
             return dynamoDBExecutor.getItem(tableName, key, mapping.readTargetClass());
         }
 
@@ -2620,7 +2732,7 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * GetItemRequest request = GetItemRequest.builder()
-         *     .key(asKey("userId", "user123"))   // table name omitted -> mapper's table is substituted
+         *     .key(DynamoDBExecutor.asKey("userId", "user123"))   // table name omitted -> mapper's table is substituted
          *     .projectionExpression("userId, email, lastLogin")
          *     .build();
          *
@@ -2632,7 +2744,7 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
          *
          * // Edge: a request naming a different table is rejected before any call
          * GetItemRequest wrong = GetItemRequest.builder()
-         *     .tableName("OtherTable").key(asKey("userId", "user123")).build();
+         *     .tableName("OtherTable").key(DynamoDBExecutor.asKey("userId", "user123")).build();
          * userMapper.getItem(wrong);   // throws IllegalArgumentException (table name mismatch)
          * }</pre>
          *
@@ -2834,7 +2946,7 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * PutItemRequest request = PutItemRequest.builder()
-         *     .item(toItem(user))
+         *     .item(DynamoDBExecutor.toItem(user))
          *     .conditionExpression("attribute_not_exists(userId)")
          *     .build();
          *
@@ -2994,7 +3106,7 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * UpdateItemRequest request = UpdateItemRequest.builder()
-         *     .key(asKey("userId", "user123"))
+         *     .key(DynamoDBExecutor.asKey("userId", "user123"))
          *     .updateExpression("SET #email = :email, #count = #count + :inc")
          *     .expressionAttributeNames(Map.of("#email", "email", "#count", "loginCount"))
          *     .expressionAttributeValues(Map.of(
@@ -3088,11 +3200,14 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
          * }</pre>
          *
          * @param key a map of attribute names to AttributeValues representing the primary key.
-         *           Must not be null and must contain all key attributes; a null or incomplete key
+         *           Must not be null and must contain all key attributes; an incomplete key
          *           fails with the SDK's validation exception through the returned future
          * @return a CompletableFuture containing the DeleteItemResponse
+         * @throws IllegalArgumentException if {@code key} is null
          */
-        public CompletableFuture<DeleteItemResponse> deleteItem(final Map<String, AttributeValue> key) {
+        public CompletableFuture<DeleteItemResponse> deleteItem(final Map<String, AttributeValue> key) throws IllegalArgumentException {
+            N.checkArgNotNull(key, cs.key);
+
             return dynamoDBExecutor.deleteItem(tableName, key);
         }
 
@@ -3106,7 +3221,7 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
          * DeleteItemRequest request = DeleteItemRequest.builder()
-         *     .key(asKey("userId", "user123"))
+         *     .key(DynamoDBExecutor.asKey("userId", "user123"))
          *     .conditionExpression("attribute_exists(userId)")
          *     .returnValues("ALL_OLD")
          *     .build();
@@ -3182,12 +3297,12 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
          *
          * // Add put requests
          * writeRequests.add(WriteRequest.builder()
-         *     .putRequest(PutRequest.builder().item(toItem(newUser)).build())
+         *     .putRequest(PutRequest.builder().item(DynamoDBExecutor.toItem(newUser)).build())
          *     .build());
          *
          * // Add delete requests
          * writeRequests.add(WriteRequest.builder()
-         *     .deleteRequest(DeleteRequest.builder().key(asKey("userId", oldUser.getUserId())).build())
+         *     .deleteRequest(DeleteRequest.builder().key(DynamoDBExecutor.asKey("userId", oldUser.getUserId())).build())
          *     .build());
          *
          * requestItems.put("users-table", writeRequests);
@@ -3308,12 +3423,11 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
          *     .limit(100)  // Process in batches
          *     .build();
          *
-         * userMapper.stream(request)
-         *     .thenAccept(stream -> {
-         *         stream.filter(user -> user.getAge() > 18)
-         *               .map(User::getEmail)
-         *               .forEach(email -> sendNotification(email));
-         *     });
+         * try (Stream<User> stream = userMapper.stream(request).join()) {
+         *     stream.filter(user -> user.getAge() > 18)
+         *           .map(User::getEmail)
+         *           .forEach(email -> sendNotification(email));
+         * }
          * }</pre>
          *
          * @param queryRequest the QueryRequest specifying query parameters. Must not be null.
@@ -3339,17 +3453,16 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
          * <pre>{@code
          * List<String> attributes = Arrays.asList("userId", "email", "lastLogin");
          *
-         * userMapper.scan(attributes)
-         *     .thenAccept(stream -> {
-         *         stream.forEach(user -> System.out.println(user.getEmail()));
-         *     });
+         * try (Stream<User> stream = userMapper.scan(attributes).join()) {
+         *     stream.forEach(user -> System.out.println(user.getEmail()));
+         * }
          * }</pre>
          *
          * @param attributesToGet list of attribute names to retrieve; null or empty for all attributes
          * @return a CompletableFuture containing a Stream of all entities in the table
          * @throws IllegalArgumentException if no item can be read into this mapper's entity class (see {@link Mapper})
          */
-        public CompletableFuture<Stream<T>> scan(final List<String> attributesToGet) {
+        public CompletableFuture<Stream<T>> scan(final List<String> attributesToGet) throws IllegalArgumentException {
             return dynamoDBExecutor.scan(tableName, attributesToGet, mapping.readTargetClass());
         }
 
@@ -3368,17 +3481,16 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
          *     .attributeValueList(AttributeValue.builder().n("18").build())
          *     .build());
          *
-         * userMapper.scan(scanFilter)
-         *     .thenAccept(stream -> {
-         *         stream.forEach(user -> processAdultUser(user));
-         *     });
+         * try (Stream<User> stream = userMapper.scan(scanFilter).join()) {
+         *     stream.forEach(user -> processAdultUser(user));
+         * }
          * }</pre>
          *
          * @param scanFilter map of attribute names to filter conditions, or null for no filter
          * @return a CompletableFuture containing a Stream of entities matching the filter
          * @throws IllegalArgumentException if no item can be read into this mapper's entity class (see {@link Mapper})
          */
-        public CompletableFuture<Stream<T>> scan(final Map<String, Condition> scanFilter) {
+        public CompletableFuture<Stream<T>> scan(final Map<String, Condition> scanFilter) throws IllegalArgumentException {
             return dynamoDBExecutor.scan(tableName, scanFilter, mapping.readTargetClass());
         }
 
@@ -3394,12 +3506,11 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
          * List<String> attributes = Arrays.asList("userId", "email");
          * Map<String, Condition> filter = createAgeFilter(18);
          *
-         * userMapper.scan(attributes, filter)
-         *     .thenAccept(stream -> {
-         *         List<String> emails = stream.map(User::getEmail)
-         *                                     .collect(Collectors.toList());
-         *         sendBulkEmail(emails);
-         *     });
+         * try (Stream<User> stream = userMapper.scan(attributes, filter).join()) {
+         *     List<String> emails = stream.map(User::getEmail)
+         *                                 .collect(Collectors.toList());
+         *     sendBulkEmail(emails);
+         * }
          * }</pre>
          *
          * @param attributesToGet list of attribute names to retrieve; null or empty for all attributes
@@ -3407,7 +3518,7 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
          * @return a CompletableFuture containing a Stream of filtered entities
          * @throws IllegalArgumentException if no item can be read into this mapper's entity class (see {@link Mapper})
          */
-        public CompletableFuture<Stream<T>> scan(final List<String> attributesToGet, final Map<String, Condition> scanFilter) {
+        public CompletableFuture<Stream<T>> scan(final List<String> attributesToGet, final Map<String, Condition> scanFilter) throws IllegalArgumentException {
             return dynamoDBExecutor.scan(tableName, attributesToGet, scanFilter, mapping.readTargetClass());
         }
 
@@ -3438,8 +3549,9 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
          *     .limit(1000)
          *     .build();
          *
-         * userMapper.scan(request)
-         *     .thenAccept(stream -> processActiveAdults(stream));
+         * try (Stream<User> stream = userMapper.scan(request).join()) {
+         *     processActiveAdults(stream);
+         * }
          * }</pre>
          *
          * @param scanRequest the complete ScanRequest. Must not be null.

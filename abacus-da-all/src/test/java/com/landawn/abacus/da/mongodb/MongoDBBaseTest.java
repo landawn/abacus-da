@@ -1475,7 +1475,7 @@ public class MongoDBBaseTest extends MockitoTestBase {
 
     @Test
     public void testNullArgumentsStillAcceptedWhereDocumented() {
-        assertEquals("", MongoDBBase.toJson((BasicDBObject) null));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toJson((BasicDBObject) null));
         assertTrue(MongoDBBase.toDocument((Object[]) null).isEmpty());
         assertEquals(0, MongoDBBase.stream((MongoCursor<Document>) null).count());
         assertNull(MongoDBBase.toEntity(null, TestEntity.class));
@@ -2049,9 +2049,9 @@ public class MongoDBBaseTest extends MockitoTestBase {
     }
 
     @Test
-    public void testToJsonBasicDBObjectAcceptsNull() {
-        // N.toJson(null) returns an empty string; this overload performs no null check of its own.
-        assertEquals("", MongoDBBase.toJson((BasicDBObject) null));
+    public void testToJsonBasicDBObjectRejectsNull() {
+        // Matches toJson(Bson) and toJson(BSONObject), which reject null with IllegalArgumentException.
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toJson((BasicDBObject) null));
     }
 
     // -- 2026-09-22 review (slice H) regressions --

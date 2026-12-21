@@ -41,7 +41,7 @@ public final class ValueWrappers {
     /**
      * Tests whether a class is a supported object wrapper. Primitive optionals are adapter-specific scalars.
      *
-     * @param cls a declared or runtime class, possibly null
+     * @param cls a declared or runtime class, possibly {@code null}
      * @return whether the class is {@link java.util.Optional}, {@link u.Optional}, {@link u.Nullable} or {@link Holder}
      */
     public static boolean isObjectWrapperClass(final Class<?> cls) {

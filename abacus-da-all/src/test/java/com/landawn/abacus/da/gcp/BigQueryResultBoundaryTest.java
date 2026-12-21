@@ -6,6 +6,9 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.util.List;
@@ -21,7 +24,10 @@ import com.google.cloud.bigquery.FieldValue;
 import com.google.cloud.bigquery.FieldValueList;
 import com.google.cloud.bigquery.JobException;
 import com.google.cloud.bigquery.QueryJobConfiguration;
+import com.google.cloud.bigquery.Schema;
 import com.google.cloud.bigquery.StandardSQLTypeName;
+import com.landawn.abacus.query.Filters;
+import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.N;
 
 class BigQueryResultBoundaryTest extends BigQueryExecutorTestSupport {
@@ -87,5 +93,51 @@ class BigQueryResultBoundaryTest extends BigQueryExecutorTestSupport {
         assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toList(mockTableResult, List.class));
         assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toList(mockTableResult, TestEntity.class));
         assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.extractData(mockTableResult, TestEntity.class));
+    }
+
+    @Test
+    void singleValueOverloadsRejectNullValueClassBeforeExecutingQuery() {
+        assertThrows(IllegalArgumentException.class, () -> executor.queryForSingleValue(TestEntity.class, null, "name", Filters.eq("id", 1)));
+        assertThrows(IllegalArgumentException.class, () -> executor.queryForSingleValue(null, "SELECT value FROM items"));
+        assertThrows(IllegalArgumentException.class, () -> executor.queryForSingleNonNull(TestEntity.class, null, "name", Filters.eq("id", 1)));
+        assertThrows(IllegalArgumentException.class, () -> executor.queryForSingleNonNull(null, "SELECT value FROM items"));
+        verifyNoInteractions(mockBigQuery);
+    }
+
+    @Test
+    void extractDataShortCircuitsZeroRowResultsWithoutIterating() {
+        final FieldList fields = FieldList.of(Field.of("id", StandardSQLTypeName.INT64), Field.of("name", StandardSQLTypeName.STRING));
+        when(mockTableResult.getSchema()).thenReturn(Schema.of(fields));
+        when(mockTableResult.getTotalRows()).thenReturn(0L);
+        when(mockTableResult.getNumDmlAffectedRows()).thenReturn(null);
+
+        final Dataset dataset = BigQueryExecutor.extractData(mockTableResult, TestEntity.class);
+        assertEquals(2, dataset.columnCount());
+        assertEquals(List.of("id", "name"), dataset.columnNames());
+        assertEquals(0, dataset.size());
+        verify(mockTableResult, never()).iterateAll();
+
+        // A DML result has an unknown result-row count and still reads iterateAll().
+        when(mockTableResult.getNumDmlAffectedRows()).thenReturn(3L);
+        when(mockTableResult.iterateAll()).thenReturn(List.of());
+        final Dataset dmlDataset = BigQueryExecutor.extractData(mockTableResult, TestEntity.class);
+        assertEquals(0, dmlDataset.size());
+        verify(mockTableResult).iterateAll();
+    }
+
+    @Test
+    void schemaLessScalarStreamCachesMapperAcrossMultipleRows() throws Exception {
+        final List<FieldValueList> rows = List.of(FieldValueList.of(List.of(verifyCell("10"))), FieldValueList.of(List.of(verifyCell("20"))),
+                FieldValueList.of(List.of(verifyCell("30"))));
+        when(mockTableResult.getSchema()).thenReturn(null);
+        when(mockTableResult.iterateAll()).thenReturn(rows);
+        when(mockBigQuery.query(any(QueryJobConfiguration.class))).thenReturn(mockTableResult);
+
+        assertEquals(List.of(10L, 20L, 30L), executor.stream(Long.class, "SELECT id FROM items").toList());
+
+        final List<FieldValueList> ragged = List.of(FieldValueList.of(List.of(verifyCell("10"))),
+                FieldValueList.of(List.of(verifyCell("20"), verifyCell("extra"))));
+        when(mockTableResult.iterateAll()).thenReturn(ragged);
+        assertThrows(IllegalArgumentException.class, () -> executor.stream(Long.class, "SELECT id FROM items").toList());
     }
 }

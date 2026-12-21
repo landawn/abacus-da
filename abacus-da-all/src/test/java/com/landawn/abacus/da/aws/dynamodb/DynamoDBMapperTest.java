@@ -888,4 +888,56 @@ public class DynamoDBMapperTest extends DynamoDBExecutorTestSupport {
             this.id = id;
         }
     }
+
+    @Test
+    public void testMapper_UnreadableEntityDoesNotMutateRequestTableName() {
+        final DynamoDBExecutor.Mapper<UnreadableEntity> mapper = executor.mapper(UnreadableEntity.class, "T", NamingPolicy.CAMEL_CASE);
+
+        final GetItemRequest getReq = new GetItemRequest().withKey(DynamoDBExecutor.asKey("id", "k1"));
+        final QueryRequest listReq = new QueryRequest();
+        final QueryRequest queryReq = new QueryRequest();
+        final QueryRequest streamReq = new QueryRequest();
+        final ScanRequest scanReq = new ScanRequest();
+
+        assertThrows(IllegalArgumentException.class, () -> mapper.getItem(getReq));
+        assertThrows(IllegalArgumentException.class, () -> mapper.list(listReq));
+        assertThrows(IllegalArgumentException.class, () -> mapper.query(queryReq));
+        assertThrows(IllegalArgumentException.class, () -> mapper.stream(streamReq));
+        assertThrows(IllegalArgumentException.class, () -> mapper.scan(scanReq));
+
+        // Failed read-target checks must leave caller-supplied request objects unmutated.
+        assertNull(getReq.getTableName());
+        assertNull(listReq.getTableName());
+        assertNull(queryReq.getTableName());
+        assertNull(streamReq.getTableName());
+        assertNull(scanReq.getTableName());
+        org.mockito.Mockito.verifyNoInteractions(mockDynamoDBClient);
+    }
+
+    public static class UnreadableEntity {
+        @com.landawn.abacus.annotation.Id
+        private String id;
+        private String name;
+
+        public UnreadableEntity(final String id, final String name, final int extra) {
+            this.id = id;
+            this.name = name;
+        }
+
+        public String getId() {
+            return id;
+        }
+
+        public void setId(final String id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
 }

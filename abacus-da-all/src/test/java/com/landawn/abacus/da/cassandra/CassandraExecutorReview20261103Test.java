@@ -127,14 +127,14 @@ class CassandraExecutorReview20261103Test {
             final IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
                     () -> CassandraExecutor.toList(result(row(new String[] { "nested" }, inner)), TreeSet.class));
 
-            assertEquals("Column (nested, [Ada]) is not accepted by the row collection java.util.TreeSet", e.getMessage());
+            assertEquals("Column (nested, java.util.ArrayList) is not accepted by the row collection java.util.TreeSet", e.getMessage());
             assertInstanceOf(ClassCastException.class, e.getCause());
         }, () -> {
             final Row middle = row(new String[] { "nested" }, inner);
             final IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
                     () -> CassandraExecutor.toList(result(row(new String[] { "outer" }, middle)), TreeSet[].class));
 
-            assertEquals("Column (nested, [Ada]) is not accepted by the row collection java.util.TreeSet", e.getMessage());
+            assertEquals("Column (nested, java.util.ArrayList) is not accepted by the row collection java.util.TreeSet", e.getMessage());
             assertInstanceOf(ClassCastException.class, e.getCause());
         }, () -> {
             // A row collection that accepts the nested row's List keeps it, as before.

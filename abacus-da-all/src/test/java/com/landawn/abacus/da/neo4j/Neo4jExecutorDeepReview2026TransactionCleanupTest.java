@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -239,16 +240,21 @@ public class Neo4jExecutorDeepReview2026TransactionCleanupTest {
     private static final class FailingRollbackTx extends AbstractTransaction {
         private final AtomicInteger rollback0Calls;
         private final AtomicInteger commit0Calls;
+        private final Error rollbackError;
 
-        FailingRollbackTx(final TransactionManager manager, final AtomicInteger rollback0Calls, final AtomicInteger commit0Calls) {
+        FailingRollbackTx(final TransactionManager manager, final AtomicInteger rollback0Calls, final AtomicInteger commit0Calls, final Error rollbackError) {
             super(manager);
             this.rollback0Calls = rollback0Calls;
             this.commit0Calls = commit0Calls;
+            this.rollbackError = rollbackError;
         }
 
         @Override
         protected void rollback0() {
             rollback0Calls.incrementAndGet();
+            if (rollbackError != null) {
+                throw rollbackError;
+            }
             throw new RuntimeException("native rollback failed");
         }
 
@@ -260,14 +266,94 @@ public class Neo4jExecutorDeepReview2026TransactionCleanupTest {
 
     private static DefaultTransactionManager realTransactionManager(final Neo4jSession neo4jSession, final AtomicInteger rollback0Calls,
             final AtomicInteger commit0Calls) {
+        return realTransactionManager(neo4jSession, rollback0Calls, commit0Calls, null);
+    }
+
+    private static DefaultTransactionManager realTransactionManager(final Neo4jSession neo4jSession, final AtomicInteger rollback0Calls,
+            final AtomicInteger commit0Calls, final Error rollbackError) {
         final Driver driver = mock(Driver.class);
-        when(driver.getTransactionFactorySupplier()).thenReturn(m -> (type, bookmarks) -> new FailingRollbackTx(m, rollback0Calls, commit0Calls));
+        when(driver.getTransactionFactorySupplier())
+                .thenReturn(m -> (type, bookmarks) -> new FailingRollbackTx(m, rollback0Calls, commit0Calls, rollbackError));
         final DefaultTransactionManager txManager = new DefaultTransactionManager(driver, neo4jSession);
         when(neo4jSession.context()).thenReturn(mock(MappingContext.class));
         when(neo4jSession.getTransactionManager()).thenReturn(txManager);
         when(neo4jSession.getTransaction()).thenAnswer(i -> txManager.getCurrentTransaction());
         when(neo4jSession.beginTransaction()).thenAnswer(i -> txManager.openTransaction());
         return txManager;
+    }
+
+    @Test
+    public void nativeRollbackErrorDetachesWithoutRetryAndPreservesActionFailure() {
+        for (final boolean failAction : List.of(false, true)) {
+            final Neo4jSession borrowed = mock(Neo4jSession.class);
+            final AtomicInteger rollbacks = new AtomicInteger();
+            final AtomicInteger commits = new AtomicInteger();
+            final CleanupError rollbackError = new CleanupError("native rollback");
+            final DefaultTransactionManager manager = realTransactionManager(borrowed, rollbacks, commits, rollbackError);
+            final SessionFactory factory = mock(SessionFactory.class);
+            when(factory.openSession()).thenReturn(borrowed, mock(Session.class));
+            final Neo4jExecutor db = new Neo4jExecutor(factory);
+            final RuntimeException actionFailure = new RuntimeException("action");
+
+            try {
+                final Throwable thrown = assertThrows(Throwable.class, () -> db.run(s -> {
+                    s.beginTransaction();
+                    if (failAction) {
+                        throw actionFailure;
+                    }
+                }));
+                assertSame(failAction ? actionFailure : rollbackError, thrown);
+                if (failAction) {
+                    assertEquals(List.of(rollbackError), Arrays.asList(thrown.getSuppressed()));
+                }
+                assertNull(manager.getCurrentTransaction());
+                assertEquals(1, rollbacks.get());
+                assertEquals(0, commits.get());
+                verify(borrowed).clear();
+                db.run(s -> {
+                });
+                verify(factory, times(2)).openSession();
+            } finally {
+                // Keep the test worker clean even if a regression leaves OGM's ThreadLocal populated.
+                if (manager.getCurrentTransaction() != null) {
+                    manager.close(manager.getCurrentTransaction(), listener -> {
+                    });
+                }
+            }
+        }
+    }
+
+    @Test
+    public void initialStatusAndCloseErrorsAlsoDetachAndClear() {
+        for (final boolean failStatus : List.of(true, false)) {
+            final TransactionManager manager = mock(TransactionManager.class);
+            final Neo4jSession borrowed = neo4jSessionWithTransactionManager(manager);
+            when(manager.getCurrentTransaction()).thenReturn(transaction);
+            final CleanupError error = new CleanupError("transaction operation");
+            if (failStatus) {
+                doThrow(error).when(transaction).status();
+            } else {
+                doReturn(Transaction.Status.OPEN).when(transaction).status();
+                doThrow(error).when(transaction).close();
+            }
+            assertSame(error, assertThrows(CleanupError.class, () -> executor.run(s -> {
+            })));
+            verify(manager).close(eq(transaction), any());
+            verify(borrowed).clear();
+        }
+    }
+
+    @Test
+    public void transactionErrorKeepsSecondaryReleaseFailureSuppressed() {
+        final CleanupError rollbackError = new CleanupError("native rollback");
+        final CleanupError clearError = new CleanupError("clear");
+        when(transaction.status()).thenReturn(Transaction.Status.OPEN);
+        doThrow(rollbackError).when(transaction).rollback();
+        doThrow(clearError).when(session).clear();
+        assertSame(rollbackError, assertThrows(CleanupError.class, () -> executor.run(s -> {
+        })));
+        assertEquals(List.of(clearError), Arrays.asList(rollbackError.getSuppressed()));
+        verify(transaction, never()).close();
     }
 
     @Test
@@ -861,5 +947,123 @@ public class Neo4jExecutorDeepReview2026TransactionCleanupTest {
         });
 
         assertAll(() -> verify(transaction, never()).rollback(), () -> verify(session, times(2)).clear(), () -> verify(sessionFactory, times(2)).openSession());
+    }
+
+    // ---- 2026-12-20 deep review F7: Error from post-rollback tx.status()/tx.close() ----
+
+    @Test
+    public void testRollbackFailure_errorFromPostRollbackClosePreservesRollbackFailureDetachesClearsAndLogs() {
+        final TransactionManager txManager = mock(TransactionManager.class);
+        final Neo4jSession neo4jSession = neo4jSessionWithTransactionManager(txManager);
+        when(txManager.getCurrentTransaction()).thenReturn(transaction);
+        when(transaction.status()).thenReturn(Transaction.Status.OPEN);
+        final RuntimeException rollbackFailure = new RuntimeException("rollback failed for closeError");
+        doThrow(rollbackFailure).when(transaction).rollback();
+        final CleanupError closeError = new CleanupError("post-rollback close blew up");
+        doThrow(closeError).when(transaction).close();
+
+        final java.util.logging.Logger julLogger = java.util.logging.Logger.getLogger(Neo4jExecutor.class.getName());
+        final List<java.util.logging.LogRecord> records = new java.util.concurrent.CopyOnWriteArrayList<>();
+        final java.util.logging.Handler handler = new java.util.logging.Handler() {
+            @Override
+            public void publish(final java.util.logging.LogRecord record) {
+                records.add(record);
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+
+        julLogger.addHandler(handler);
+
+        try {
+            final CleanupError thrown = assertThrows(CleanupError.class, () -> executor.run(s -> {
+            }));
+            final String warning = lastWarning(records, "rollback failed for closeError");
+
+            // Session must have been discarded, not pooled: a subsequent call opens a fresh session.
+            final Session fresh = mock(Session.class);
+            when(sessionFactory.openSession()).thenReturn(fresh);
+            executor.run(s -> {
+            });
+
+            assertAll(() -> assertSame(closeError, thrown), () -> assertEquals(List.of(rollbackFailure), Arrays.asList(thrown.getSuppressed())),
+                    () -> verify(txManager).close(eq(transaction), any()), () -> verify(neo4jSession).clear(),
+                    () -> assertTrue(warning.contains("Failed to roll back"), warning), () -> verify(sessionFactory, times(2)).openSession());
+        } finally {
+            julLogger.removeHandler(handler);
+        }
+    }
+
+    @Test
+    public void testRollbackFailure_errorFromPostRollbackStatusPreservesRollbackFailureAndDiscardsSession() {
+        final RuntimeException rollbackFailure = new RuntimeException("rollback failed before statusError");
+        final CleanupError statusError = new CleanupError("post-rollback status blew up");
+        // First status() call is the loop terminal-state check; second is the COMMIT_PENDING guard after rollback() fails.
+        when(transaction.status()).thenReturn(Transaction.Status.OPEN).thenThrow(statusError);
+        doThrow(rollbackFailure).when(transaction).rollback();
+
+        final CleanupError thrown = assertThrows(CleanupError.class, () -> executor.run(s -> {
+        }));
+
+        assertAll(() -> assertSame(statusError, thrown), () -> assertEquals(List.of(rollbackFailure), Arrays.asList(thrown.getSuppressed())),
+                () -> verify(transaction, never()).close(), () -> verify(session).clear());
+    }
+
+    @Test
+    public void testActionFailure_errorFromPostRollbackCloseIsSuppressedOnActionFailureWithRollbackFailureAttached() {
+        when(transaction.status()).thenReturn(Transaction.Status.OPEN);
+        final RuntimeException rollbackFailure = new RuntimeException("rollback failed");
+        doThrow(rollbackFailure).when(transaction).rollback();
+        final CleanupError closeError = new CleanupError("post-rollback close blew up");
+        doThrow(closeError).when(transaction).close();
+        final RuntimeException actionFailure = new RuntimeException("action failed");
+
+        final RuntimeException thrown = assertThrows(RuntimeException.class, () -> executor.run(s -> {
+            throw actionFailure;
+        }));
+
+        assertAll(() -> assertSame(actionFailure, thrown), () -> assertEquals(List.of(closeError), Arrays.asList(thrown.getSuppressed())),
+                () -> assertEquals(List.of(rollbackFailure), Arrays.asList(closeError.getSuppressed())), () -> verify(session).clear());
+    }
+
+    @Test
+    public void testRollbackFailure_errorFromPostRollbackCloseAndReleaseErrorAttachesBothWithoutDuplicatingRollbackFailure() {
+        // Distinct release Error: both rollbackFailure and releaseError are attached to closeError.
+        when(transaction.status()).thenReturn(Transaction.Status.OPEN);
+        final RuntimeException rollbackFailure = new RuntimeException("rollback failed");
+        doThrow(rollbackFailure).when(transaction).rollback();
+        final CleanupError closeError = new CleanupError("post-rollback close blew up");
+        doThrow(closeError).when(transaction).close();
+        final CleanupError releaseError = new CleanupError("clear blew up");
+        doThrow(releaseError).when(session).clear();
+
+        final CleanupError thrownDistinct = assertThrows(CleanupError.class, () -> executor.run(s -> {
+        }));
+
+        assertAll(() -> assertSame(closeError, thrownDistinct),
+                () -> assertEquals(List.of(rollbackFailure, releaseError), Arrays.asList(thrownDistinct.getSuppressed())));
+
+        // Same Error instance thrown by both close() and clear(): rollbackFailure is attached once and closeError is not self-suppressed.
+        final Transaction tx2 = mock(Transaction.class);
+        final Session session2 = mock(Session.class);
+        when(session2.getTransaction()).thenReturn(tx2);
+        when(tx2.status()).thenReturn(Transaction.Status.OPEN);
+        final RuntimeException rollbackFailure2 = new RuntimeException("rollback failed 2");
+        doThrow(rollbackFailure2).when(tx2).rollback();
+        final CleanupError sharedError = new CleanupError("shared error");
+        doThrow(sharedError).when(tx2).close();
+        doThrow(sharedError).when(session2).clear();
+        when(sessionFactory.openSession()).thenReturn(session2);
+
+        final CleanupError thrownShared = assertThrows(CleanupError.class, () -> executor.run(s -> {
+        }));
+
+        assertAll(() -> assertSame(sharedError, thrownShared), () -> assertEquals(List.of(rollbackFailure2), Arrays.asList(thrownShared.getSuppressed())));
     }
 }

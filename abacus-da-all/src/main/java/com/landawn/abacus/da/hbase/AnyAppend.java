@@ -17,8 +17,9 @@ package com.landawn.abacus.da.hbase;
 import static com.landawn.abacus.da.hbase.HBaseExecutor.toFamilyQualifierBytes;
 import static com.landawn.abacus.da.hbase.HBaseExecutor.toNonNullRowKeyBytes;
 import static com.landawn.abacus.da.hbase.HBaseExecutor.toRawBytes;
-import static com.landawn.abacus.da.hbase.HBaseExecutor.toRowKeyBytes;
+import static com.landawn.abacus.da.hbase.HBaseExecutor.toRowKeyBytesFromUnwrapped;
 
+import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
@@ -33,6 +34,7 @@ import org.apache.hadoop.hbase.security.access.Permission;
 import org.apache.hadoop.hbase.security.visibility.CellVisibility;
 
 import com.landawn.abacus.annotation.SuppressFBWarnings;
+import com.landawn.abacus.da.ValueWrappers;
 import com.landawn.abacus.da.cs;
 import com.landawn.abacus.util.N;
 
@@ -135,7 +137,7 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
 
     /**
      * Package-private constructor: prefer {@link #of(Object)}. Wraps a new HBase {@link Append}
-     * for the given row key, which is converted to bytes via {@link HBaseExecutor#toRowKeyBytes(Object)}.
+     * for the given row key, which is converted to bytes via {@link HBaseExecutor}.
      *
      * @param rowKey the row key for the append operation
      * @throws IllegalArgumentException if {@code rowKey} is {@code null}, an HBase operation or {@code Any*} wrapper, bare or held by a
@@ -177,7 +179,7 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
     /**
      * Package-private constructor: prefer {@link #of(Object, int, int)}. Wraps a new HBase
      * {@link Append} that uses a slice of the row key's byte representation as its row key. The
-     * row key is converted to bytes via {@link HBaseExecutor#toRowKeyBytes(Object)} before slicing.
+     * row key is converted to bytes via {@link HBaseExecutor} before slicing.
      *
      * @param rowKey the row key object whose byte representation will be sliced
      * @param rowOffset the starting position within the converted row-key bytes (0-based)
@@ -193,12 +195,14 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
         super(createSlicedAppend(rowKey, rowOffset, rowLength));
     }
 
-    // A valid slice of a ByteBuffer row key copies only rowLength bytes (see slicedByteBufferRowOrNull); otherwise the row key
-    // is converted with toRowKeyBytes and that copy is sliced.
+    // Slice a ByteBuffer row key directly without materializing all remaining bytes first.
     private static Append createSlicedAppend(final Object rowKey, final int rowOffset, final int rowLength) {
-        final byte[] slice = slicedByteBufferRowOrNull(rowKey, rowOffset, rowLength);
+        final Object held = ValueWrappers.unwrap(rowKey);
+        if (held instanceof final ByteBuffer buf) {
+            return new Append(sliceByteBufferOrThrow(buf, rowOffset, rowLength), 0, rowLength);
+        }
 
-        return slice != null ? new Append(slice, 0, rowLength) : new Append(toRowKeyBytes(rowKey), rowOffset, rowLength);
+        return new Append(toRowKeyBytesFromUnwrapped(rowKey, held), rowOffset, rowLength);
     }
 
     /**
@@ -239,7 +243,7 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      * Creates a new AnyAppend instance for the specified row key.
      *
      * <p>This factory method creates an append operation for the given row key. The row key
-     * will be converted to bytes via {@link HBaseExecutor#toRowKeyBytes(Object)}. This is the
+     * will be converted to bytes via {@link HBaseExecutor}. This is the
      * most commonly used factory method for creating append operations.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -327,7 +331,7 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      *
      * <p>Mirrors {@link AnyGet#of(Object, int, int)} / {@link AnyPut#of(Object, int, int)} /
      * {@link AnyDelete#of(Object, int, int)}: the row key is first converted to bytes via
-     * {@link HBaseExecutor#toRowKeyBytes(Object)}, then the {@code [rowOffset, rowOffset + rowLength)}
+     * {@link HBaseExecutor}, then the {@code [rowOffset, rowOffset + rowLength)}
      * slice of those bytes is used as the row key. This is useful for composite or fixed-width
      * row-key schemes.</p>
      *
@@ -456,7 +460,7 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
     // relying on compiler-synthesised bridges. Binary compatible: bridges with the old erased descriptors are still emitted.
 
     @Override
-    public AnyAppend setAttribute(final String name, final Object value) throws RuntimeException {
+    public AnyAppend setAttribute(final String name, final Object value) throws IllegalArgumentException, RuntimeException {
         return super.setAttribute(name, value);
     }
 
@@ -680,12 +684,11 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      * Adds the specified column and value to this append operation using string identifiers.
      *
      * <p>This convenience method allows you to specify the column family, qualifier, and value
-     * using strings and objects rather than byte arrays. The method automatically converts the
-     * family/qualifier via {@link HBaseExecutor#toFamilyQualifierBytes(String)} and the value via
-     * {@link HBaseExecutor#toRawBytes(Object)} before delegating to the wrapped
-     * {@link Append}. The encoded bytes are then concatenated to the end of the cell's existing
-     * value on the server — they are <em>not</em> parsed or summed, so this is not a counter
-     * operation. Use {@link AnyIncrement} for atomic numeric counters.</p>
+     * using strings and objects rather than byte arrays. The method automatically encodes the
+     * family and qualifier as UTF-8 and converts the value to raw bytes (see {@link HBaseExecutor})
+     * before delegating to the wrapped {@link Append}. The encoded bytes are then concatenated to
+     * the end of the cell's existing value on the server — they are <em>not</em> parsed or summed,
+     * so this is not a counter operation. Use {@link AnyIncrement} for atomic numeric counters.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -702,10 +705,10 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      * }</pre>
      *
      * @param family the column family name, encoded as UTF-8
-     * @param qualifier the column-qualifier name; converted via {@link HBaseExecutor#toFamilyQualifierBytes(String)}
-     * @param value the value whose encoded bytes will be appended; converted via
-     *              {@link HBaseExecutor#toRawBytes(Object)}; {@code null}, or a value with no string form
-     *              such as an empty {@code Optional}, is queued like {@code null}, so no bytes are appended. A {@code byte[]}
+     * @param qualifier the column-qualifier name, encoded as UTF-8
+     * @param value the value whose encoded bytes will be appended (converted to raw bytes;
+     *              {@code null}, or a value with no string form such as an empty {@code Optional},
+     *              is queued like {@code null}, so no bytes are appended). A {@code byte[]}
      *              or {@code ByteBuffer} held by a value wrapper ({@code Optional.of(bytes)}) is appended as its raw bytes,
      *              like the bare array or buffer: the value is a fragment concatenated onto the cell, not a whole cell, so
      *              the cell escape that {@link AnyPut#addColumn(String, String, Object)} applies to a wrapped {@code byte[]}
@@ -720,11 +723,16 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      * @see AnyIncrement
      */
     public AnyAppend addColumn(final String family, final String qualifier, final Object value) throws IllegalArgumentException, RuntimeException {
+        final Append target = append();
+        final byte[] familyBytes = checkFamily(toFamilyQualifierBytes(family));
+        checkTimestamp(target.getTimestamp());
         // WHY raw, not toValueBytes: its escape of a wrapped byte[] is the form of a WHOLE cell, which the reader of a
         // wrapper-of-byte[] property decodes once. The server concatenates this value onto the existing cell, so the escape
         // corrupted the blob: appending Optional.of(new byte[0]) added the two characters "[]" instead of nothing, and a chunk
         // that happened to be the bytes "[1, 2]" was appended as the text "[91, 49, 44, 32, 50, 93]".
-        return addColumn(toFamilyQualifierBytes(family), toFamilyQualifierBytes(qualifier), toRawBytes(value));
+        target.addColumn(familyBytes, toFamilyQualifierBytes(qualifier), toRawBytes(value));
+
+        return this;
     }
 
     /**
@@ -733,9 +741,10 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      * encodes the value to append; for ordinary use prefer
      * {@link #addColumn(String, String, Object)}.
      *
-     * <p>The cell's row key must match this append's row key. Although the wrapped
-     * {@link Append#add(Cell)} logs and swallows a row-mismatch error for compatibility, this
-     * wrapper validates the row first and throws instead of silently dropping the cell.</p>
+     * <p>The cell's row key must match this append's row key and its type must be
+     * {@link Cell.Type#Put}. Although the wrapped {@link Append#add(Cell)} logs and swallows a
+     * row-mismatch error for compatibility, this wrapper validates the row first and throws
+     * instead of silently dropping the cell.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -748,10 +757,11 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      * append.add(cell);                                      // returns the same AnyAppend (for chaining); cell queued
      * }</pre>
      *
-     * @param cell the non-null {@link Cell} to add to this append operation
+     * @param cell the non-null {@link Cell.Type#Put} {@link Cell} to add to this append operation
      * @return this AnyAppend instance, to allow fluent method chaining
      * @throws IllegalArgumentException if {@code cell} is null, its row does not match this
-     *         append's row, or its family is null or empty
+     *         append's row, its timestamp is negative, its family is null, empty or longer than
+     *         127 bytes, or it is not a {@link Cell.Type#Put} cell
      * @see org.apache.hadoop.hbase.Cell
      * @see #addColumn(String, String, Object)
      */
@@ -760,6 +770,14 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
 
         final Append append = append();
         N.checkArgument(CellUtil.matchingRows(cell, append.getRow()), "The cell row does not match this append's row");
+        checkTimestamp(cell.getTimestamp());
+        // Cell.getFamilyLength() returns a signed byte; negative values represent unsigned lengths 128..255 (> Byte.MAX_VALUE).
+        if (Byte.toUnsignedInt(cell.getFamilyLength()) > Byte.MAX_VALUE) {
+            throw new IllegalArgumentException("Family > " + Byte.MAX_VALUE);
+        }
+        if (cell.getType() != Cell.Type.Put) {
+            throw new IllegalArgumentException("An append requires a Put cell");
+        }
 
         append.add(cell);
 
@@ -768,12 +786,11 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
 
     /**
      * Sets a custom attribute on this append using a raw byte-array value. This overload bypasses
-     * {@link HBaseExecutor#toRawBytes(Object)} and stores the supplied array directly on the
-     * wrapped HBase {@link Append}; a {@code null} value clears the attribute.
+     * value conversion and stores the supplied array directly on the wrapped HBase {@link Append};
+     * a {@code null} value clears the attribute.
      *
      * <p>For a {@code byte[]} argument, this is observationally equivalent to
-     * {@link #setAttribute(String, Object)} (since {@code toRawBytes}
-     * returns {@code byte[]} arguments as-is), but its presence avoids the {@code Object}-overload
+     * {@link #setAttribute(String, Object)}, but avoids the {@code Object}-overload
      * dispatch path and makes the byte-array intent explicit at the call site.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -785,16 +802,16 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      * append.setAttribute("trace_id", (byte[]) null);       // returns the same AnyAppend; clears the "trace_id" attribute
      * }</pre>
      *
-     * @param name the attribute name
+     * @param name the attribute name; must not be {@code null}
      * @param value the attribute value as a raw byte array; may be {@code null} to clear it
      * @return this AnyAppend instance, to allow fluent method chaining
+     * @throws IllegalArgumentException if {@code name} is {@code null}
      * @see #getAttribute(String)
      * @see #setAttribute(String, Object)
      */
-    public AnyAppend setAttribute(final String name, final byte[] value) {
-        append().setAttribute(name, value);
-
-        return this;
+    @Override
+    public AnyAppend setAttribute(final String name, final byte[] value) throws IllegalArgumentException {
+        return super.setAttribute(name, value);
     }
 
     /**

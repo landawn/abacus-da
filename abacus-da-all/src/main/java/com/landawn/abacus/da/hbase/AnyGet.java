@@ -16,6 +16,7 @@ package com.landawn.abacus.da.hbase;
 
 import static com.landawn.abacus.da.hbase.HBaseExecutor.toFamilyQualifierBytes;
 import static com.landawn.abacus.da.hbase.HBaseExecutor.toRowKeyBytes;
+import static com.landawn.abacus.da.hbase.HBaseExecutor.toRowKeyBytesFromUnwrapped;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -26,7 +27,6 @@ import java.util.Map;
 import java.util.NavigableSet;
 import java.util.Set;
 
-import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.client.Consistency;
 import org.apache.hadoop.hbase.client.Get;
 import org.apache.hadoop.hbase.client.IsolationLevel;
@@ -71,6 +71,8 @@ import com.landawn.abacus.util.N;
  *                          .addFamily("prefs");
  *
  * // Versioned data retrieval
+ * long endTime = System.currentTimeMillis();
+ * long startTime = endTime - 86_400_000L;
  * AnyGet versionGet = AnyGet.of("user123")
  *                           .addColumn("info", "name")
  *                           .readVersions(5)
@@ -121,14 +123,13 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
     /**
      * Constructs a new AnyGet instance for the specified row key.
      *
-     * <p>The row key is converted to its byte array form via
-     * {@link HBaseExecutor#toRowKeyBytes(Object)}. Without further {@code addFamily} /
-     * {@code addColumn} calls, executing this get will retrieve the latest version of every
-     * column in every family of the row.</p>
+     * <p>The row key is converted to its byte array form (see {@link HBaseExecutor}).
+     * Without further {@code addFamily} / {@code addColumn} calls, executing this get will
+     * retrieve the latest version of every column in every family of the row.</p>
      *
      * @param rowKey the row key object to retrieve, automatically converted to bytes
      * @throws IllegalArgumentException if {@code rowKey} is {@code null}, an empty value wrapper (which converts to no bytes), or an HBase
-     *         operation or {@code Any*} wrapper (see {@link HBaseExecutor#toRowKeyBytes(Object)}), or its byte representation is empty or
+     *         operation or {@code Any*} wrapper (see {@link HBaseExecutor}), or its byte representation is empty or
      *         exceeds 32,767 bytes
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      */
@@ -144,7 +145,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * @param rowOffset the starting position (0-based) within the row key bytes
      * @param rowLength the number of bytes to use from the row key, starting at offset
      * @throws IllegalArgumentException if {@code rowKey} converts to {@code null} or is an HBase operation or {@code Any*} wrapper
-     *         (bare or held by a present value wrapper; see {@link HBaseExecutor#toRowKeyBytes(Object)}), or {@code rowLength} is zero or exceeds 32,767 bytes
+     *         (bare or held by a present value wrapper; see {@link HBaseExecutor}), or {@code rowLength} is zero or exceeds 32,767 bytes
      * @throws NegativeArraySizeException if {@code rowLength} is negative
      * @throws ArrayIndexOutOfBoundsException if {@code rowOffset} is negative or the selected slice extends beyond the
      *         converted row bytes
@@ -158,6 +159,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
     /**
      * Constructs a new AnyGet instance from a ByteBuffer row key.
      * Useful for NIO operations or when the row key is already in ByteBuffer format.
+     * The buffer's remaining bytes are copied without moving its position.
      *
      * @param rowKey the row key as a ByteBuffer; must not be {@code null} and must have at
      *               least one remaining byte
@@ -165,7 +167,8 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      *         exceeds 32,767 bytes
      */
     AnyGet(final ByteBuffer rowKey) throws IllegalArgumentException {
-        super(new Get(rowKey));
+        // Duplicate the buffer so HBase's relative bulk read does not advance the caller's position.
+        super(new Get(rowKey == null ? null : rowKey.duplicate()));
     }
 
     /**
@@ -185,31 +188,12 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
     }
 
     private static Get createSlicedGet(final Object rowKey, final int rowOffset, final int rowLength) {
-        // Slice ByteBuffer directly without materializing all remaining bytes first, while preserving
-        // Get(byte[], int, int) exception precedence (Mutation.checkRow -> Bytes.copy).
-        if (ValueWrappers.unwrap(rowKey) instanceof final ByteBuffer buf) {
-            if (rowLength == 0) {
-                throw new IllegalArgumentException("Row length is 0");
-            }
-
-            if (rowLength > HConstants.MAX_ROW_LENGTH) {
-                throw new IllegalArgumentException("Row length " + rowLength + " is > " + HConstants.MAX_ROW_LENGTH);
-            }
-
-            final byte[] slice = new byte[rowLength];
-            final int remaining = buf.remaining();
-
-            if (rowOffset < 0 || rowOffset > remaining - rowLength) {
-                throw new ArrayIndexOutOfBoundsException(
-                        "Slice [" + rowOffset + ", " + ((long) rowOffset + rowLength) + ") out of bounds for length " + remaining);
-            }
-
-            buf.get(buf.position() + rowOffset, slice);
-
-            return new Get(slice);
+        final Object held = ValueWrappers.unwrap(rowKey);
+        if (held instanceof final ByteBuffer buf) {
+            return new Get(sliceByteBufferOrThrow(buf, rowOffset, rowLength));
         }
 
-        return new Get(toRowKeyBytes(rowKey), rowOffset, rowLength);
+        return new Get(toRowKeyBytesFromUnwrapped(rowKey, held), rowOffset, rowLength);
     }
 
     /**
@@ -243,7 +227,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * @param rowKey the row key object to retrieve, automatically converted to bytes
      * @return a new AnyGet instance configured with the specified row key
      * @throws IllegalArgumentException if {@code rowKey} is {@code null}, an empty value wrapper (which converts to no bytes), or an HBase
-     *         operation or {@code Any*} wrapper (see {@link HBaseExecutor#toRowKeyBytes(Object)}), or its byte representation is empty or
+     *         operation or {@code Any*} wrapper (see {@link HBaseExecutor}), or its byte representation is empty or
      *         exceeds 32,767 bytes
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      * @see #of(Object, int, int)
@@ -283,7 +267,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * @param rowLength the number of bytes to use from the row key
      * @return a new AnyGet instance configured with the partial row key
      * @throws IllegalArgumentException if {@code rowKey} converts to {@code null} or is an HBase operation or {@code Any*} wrapper
-     *         (bare or held by a present value wrapper; see {@link HBaseExecutor#toRowKeyBytes(Object)}), or {@code rowLength} is zero or exceeds 32,767 bytes
+     *         (bare or held by a present value wrapper; see {@link HBaseExecutor}), or {@code rowLength} is zero or exceeds 32,767 bytes
      * @throws NegativeArraySizeException if {@code rowLength} is negative
      * @throws ArrayIndexOutOfBoundsException if {@code rowOffset} is negative or the selected slice extends beyond the
      *         converted row bytes
@@ -302,10 +286,8 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * <p>This factory method creates a get operation using a ByteBuffer as the row key.
      * This is useful when working with NIO operations or when the row key is already
      * in ByteBuffer format. The ByteBuffer's current position and limit determine
-     * which bytes are used for the row key. Note that the underlying
-     * {@link org.apache.hadoop.hbase.client.Get#Get(ByteBuffer)} constructor performs a relative
-     * bulk read, so the buffer's position is advanced to its limit; duplicate the buffer first if
-     * you intend to reuse it (e.g. for a subsequent operation on the same key).</p>
+     * which bytes are copied for the row key, and its position is preserved unchanged
+     * (consistent with {@link #of(Object)} and {@link #of(Object, int, int)}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -392,7 +374,12 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
     // relying on compiler-synthesised bridges. Binary compatible: bridges with the old erased descriptors are still emitted.
 
     @Override
-    public AnyGet setAttribute(final String name, final Object value) throws RuntimeException {
+    public AnyGet setAttribute(final String name, final byte[] value) throws IllegalArgumentException {
+        return super.setAttribute(name, value);
+    }
+
+    @Override
+    public AnyGet setAttribute(final String name, final Object value) throws IllegalArgumentException, RuntimeException {
         return super.setAttribute(name, value);
     }
 
@@ -427,7 +414,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
     }
 
     @Override
-    public AnyGet setConsistency(final Consistency consistency) {
+    public AnyGet setConsistency(final Consistency consistency) throws IllegalArgumentException {
         return super.setConsistency(consistency);
     }
 
@@ -528,8 +515,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * }</pre>
      *
      * @param family the column family name, encoded as UTF-8
-     * @param qualifier the column qualifier within the family; encoded via
-     *                  {@link HBaseExecutor#toFamilyQualifierBytes(String)} (a {@code null}
+     * @param qualifier the column qualifier within the family, encoded as UTF-8 (a {@code null}
      *                  qualifier is tolerated and stored by HBase as the empty qualifier)
      * @return this AnyGet instance for method chaining
      * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes
@@ -804,8 +790,6 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * // Edge: a non-positive version count is rejected.
      * AnyGet.of("user123").readVersions(0);   // throws IllegalArgumentException
      * }</pre>
-     *
-     * <p>Unlike {@link AnyScan#readVersions(int)}, this rejects values &lt; 1 (mirrors the HBase Get client).</p>
      *
      * @param maxVersions the maximum number of versions to retrieve for each column (must be positive)
      * @return this AnyGet instance for method chaining
@@ -1139,19 +1123,18 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
     /**
      * Returns the hash code value for this AnyGet instance.
      *
-     * <p>The hash code is based on the underlying HBase Get object (which derives it from the row
-     * key only) and is consistent with the {@link #equals(Object)} method. Two AnyGet instances on
-     * the same row key will have the same hash code.</p>
+     * <p>The hash code is identity-based on the underlying HBase {@link Get} instance and is
+     * consistent with {@link #equals(Object)} (matching {@link AnyPut}, {@link AnyDelete},
+     * {@link AnyAppend}, and {@link AnyScan}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * AnyGet a = AnyGet.of("rowKey");
-     * assert a.hashCode() == a.hashCode();   // true (stable; delegates to the wrapped HBase Get)
+     * assert a.hashCode() == a.hashCode();   // true (stable; identity-based on the wrapped Get)
      *
-     * // Consistent with the value-based equals: two Gets on the same row are equal and share a hash:
+     * // Two distinct wrappers on the same row are not equal and need not share a hash code:
      * AnyGet b = AnyGet.of("rowKey");
-     * a.equals(b);                    // returns true
-     * assert a.hashCode() == b.hashCode();   // true
+     * a.equals(b);                           // returns false
      * }</pre>
      *
      * @return the hash code value for this AnyGet
@@ -1159,26 +1142,23 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      */
     @Override
     public int hashCode() {
-        return get().hashCode();
+        return System.identityHashCode(get());
     }
 
     /**
      * Compares this AnyGet instance with another object for equality.
      *
-     * <p>Two AnyGet instances are considered equal if they wrap equivalent HBase Get
-     * operations. This comparison is based on the underlying {@link Get#equals(Object)}, which
-     * compares the row key only — column specifications, time ranges, and other settings are
-     * <em>not</em> considered. Consequently two Gets on the same row are equal even if they request
-     * different columns.</p>
+     * <p>Two {@code AnyGet} instances are equal if and only if they wrap the same underlying
+     * HBase {@link Get} instance (identity-based, matching {@link AnyPut}, {@link AnyDelete},
+     * {@link AnyAppend}, and {@link AnyScan}). Two separately constructed gets on the same row
+     * are not equal, even if their row keys match.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * AnyGet get1 = AnyGet.of("user123").addFamily("info");
      * AnyGet get2 = AnyGet.of("user123").addFamily("info");
-     * boolean equal = get1.equals(get2);   // returns true
-     *
-     * // Edge: a different row key is not equal.
-     * boolean diff = get1.equals(AnyGet.of("user999").addFamily("info"));   // returns false
+     * boolean equal = get1.equals(get2);          // returns false (distinct underlying Gets)
+     * boolean same = get1.equals(AnyGet.of(get1.val()));   // returns true (wraps the same Get)
      *
      * // Edge: null and non-AnyGet objects are never equal.
      * boolean vsNull = get1.equals(null);             // returns false
@@ -1186,7 +1166,8 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * }</pre>
      *
      * @param obj the object to compare with
-     * @return {@code true} if the specified object represents an equivalent get operation, {@code false} otherwise
+     * @return {@code true} if {@code obj} is an {@code AnyGet} wrapping the same underlying
+     *         {@link Get} instance; {@code false} otherwise
      * @see #hashCode()
      */
     @SuppressFBWarnings
@@ -1197,7 +1178,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
         }
 
         if (obj instanceof final AnyGet other) {
-            return get().equals(other.get());
+            return get() == other.get();
         }
 
         return false;
@@ -1264,10 +1245,6 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      */
     public static List<Get> toGet(final Collection<AnyGet> anyGets) throws IllegalArgumentException {
         N.checkArgNotNull(anyGets, cs.anyGets);
-
-        if (N.isEmpty(anyGets)) {
-            return new ArrayList<>();
-        }
 
         final List<Get> gets = new ArrayList<>(anyGets.size());
 

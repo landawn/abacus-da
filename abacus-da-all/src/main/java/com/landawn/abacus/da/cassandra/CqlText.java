@@ -39,14 +39,23 @@ final class CqlText {
     }
 
     static int skipQuoted(final CharSequence cql, final int index, final char quoteChar) {
-        final int closingIndex = findClosingCqlQuote(cql, index, cql.length(), quoteChar);
-        return closingIndex < 0 ? cql.length() - 1 : closingIndex;
+        return skipQuoted(cql, index, cql.length(), quoteChar);
+    }
+
+    static int skipQuoted(final CharSequence cql, final int index, final int toIndex, final char quoteChar) {
+        final int closingIndex = findClosingCqlQuote(cql, index, toIndex, quoteChar);
+        return closingIndex < 0 ? toIndex - 1 : closingIndex;
     }
 
     /** Skips a CQL dollar-quoted string ({@code $$...$$}). */
     static int skipDollarQuoted(final CharSequence cql, final int index) {
-        final int closingIndex = indexOf(cql, "$$", index + 2, cql.length());
-        return closingIndex < 0 ? cql.length() - 1 : closingIndex + 1;
+        return skipDollarQuoted(cql, index, cql.length());
+    }
+
+    /** Skips a CQL dollar-quoted string ({@code $$...$$}) within the specified range. */
+    static int skipDollarQuoted(final CharSequence cql, final int index, final int toIndex) {
+        final int closingIndex = indexOf(cql, "$$", index + 2, toIndex);
+        return closingIndex < 0 ? toIndex - 1 : closingIndex + 1;
     }
 
     /**

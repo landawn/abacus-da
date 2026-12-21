@@ -19,6 +19,7 @@ import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -38,7 +39,6 @@ import org.neo4j.ogm.metadata.MetaData;
 import com.landawn.abacus.da.neo4j.MappedFilter.ClauseKey;
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
-import com.landawn.abacus.util.N;
 
 /**
  * Copies and prepares the filters used by {@link Neo4jExecutor#count(Class, Iterable)}
@@ -214,6 +214,9 @@ final class Neo4jFilters {
         final Filter.NestedPathSegment step = filter.getNestedPath().getFirst();
         filter.setNestedPropertyName(step.getPropertyName());
         filter.setNestedPropertyType(step.getPropertyType());
+        filter.setRelationshipType(step.getRelationshipType());
+        filter.setRelationshipDirection(step.getRelationshipDirection());
+        filter.setNestedEntityTypeLabel(step.getNestedEntityTypeLabel());
         filter.setNestedRelationshipEntity(step.isNestedRelationshipEntity());
         filter.getNestedPath().clear();
     }
@@ -223,22 +226,29 @@ final class Neo4jFilters {
      * from the first nested filter. Keep the start node bound to n when both ends are present.
      */
     private static Filters normalizeRelationshipFilters(final Filters copies) {
-        boolean hasPath = false;
+        boolean hasStartPath = false;
+        boolean hasEndPath = false;
         int deepCount = 0;
 
         for (final Filter copy : copies) {
             if (copy.getBooleanOperator() == BooleanOperator.OR) {
-                checkEndpointLabels(copies);
+                checkEndpointLabels(copies, true, true);
                 return orderEndpointAlternatives(copies);
             }
 
             if (copy.isDeepNested()) {
-                hasPath = true;
+                if (((MappedFilter) copy).atStart()) {
+                    hasStartPath = true;
+                } else {
+                    hasEndPath = true;
+                }
                 if (copy.getNestedPath().size() > 1) {
                     deepCount++;
                 }
             }
         }
+
+        final boolean hasPath = hasStartPath || hasEndPath;
 
         final Map<ClauseKey, MappedFilter> clauses = deepCount > 1 ? new HashMap<>() : null;
         Filter firstStart = null;
@@ -282,8 +292,10 @@ final class Neo4jFilters {
         restoreImplicitAnd(endJoin);
         if (deepCount == 0 && firstStart != null) {
             // Direct predicates use the first label per endpoint. Promoting every predicate
-            // to a path makes OGM overwrite it with the last label instead.
+            // to a path makes OGM overwrite it with the last label instead. Demoting a path
+            // on an endpoint that also carries another label would silently drop the path's label.
             if (hasPath) {
+                checkEndpointLabels(copies, hasStartPath, hasEndPath);
                 for (final Filter copy : copies) {
                     if (copy.isDeepNested()) {
                         makeDirect(copy);
@@ -291,7 +303,7 @@ final class Neo4jFilters {
                 }
             }
         } else {
-            checkEndpointLabels(copies);
+            checkEndpointLabels(copies, true, true);
             // A single incoming path binds the end node to n before MATCH (n)<-[r]-(m).
             // With both path directions OGM binds the start to n and the end to m.
             for (final Filter copy : copies) {
@@ -320,26 +332,32 @@ final class Neo4jFilters {
         return ordered;
     }
 
-    private static void checkEndpointLabels(final Filters copies) {
-        // Converting direct filters to paths or swapping OR terms can change which
-        // label OGM selects. An endpoint can have just one anchor in its generated MATCH.
+    private static void checkEndpointLabels(final Filters copies, final boolean checkStart, final boolean checkEnd) {
+        // Converting direct filters to paths, demoting paths to direct, or swapping OR terms can
+        // change which label OGM selects. An endpoint can have just one anchor in its generated MATCH.
         String start = null;
         String end = null;
 
         for (final Filter copy : copies) {
             final MappedFilter mapped = (MappedFilter) copy;
-            if (!mapped.hasRelationship() || (copy.isDeepNested() && copy.getNestedPath().size() > 1)) {
+            if (!mapped.hasRelationship()) {
                 continue;
             }
 
-            final String previous = mapped.atStart() ? start : end;
-            if (previous != null && !previous.equals(mapped.leafLabel())) {
+            final boolean atStart = mapped.atStart();
+            if (atStart ? !checkStart : !checkEnd) {
+                continue;
+            }
+
+            final String label = mapped.endpointLabel();
+            final String previous = atStart ? start : end;
+            if (previous != null && !previous.equals(label)) {
                 throw new UnsupportedOperationException("Use explicit Cypher for multiple labels on the same relationship endpoint");
             }
-            if (mapped.atStart()) {
-                start = mapped.leafLabel();
+            if (atStart) {
+                start = label;
             } else {
-                end = mapped.leafLabel();
+                end = label;
             }
         }
     }
@@ -366,7 +384,7 @@ final class Neo4jFilters {
             final boolean path = copy.isDeepNested();
             final boolean start = ((MappedFilter) copy).atStart();
             final int group = (start ? 0 : 2) + (path ? 1 : 0);
-            if (seen[group] && operator == BooleanOperator.NONE) {
+            if (operator == null || (seen[group] && operator == BooleanOperator.NONE)) {
                 throw new MissingOperatorException("BooleanOperator missing for filter with property name " + copy.getPropertyName());
             }
 
@@ -457,9 +475,18 @@ final class Neo4jFilters {
     }
 
     private static void bindEndpoint(final Filter filter) {
-        filter.setNestedPath(new Filter.NestedPathSegment(filter.getNestedPropertyName(), filter.getNestedPropertyType()));
+        final Filter.NestedPathSegment segment = new Filter.NestedPathSegment(filter.getNestedPropertyName(), filter.getNestedPropertyType());
+        segment.setRelationshipType(filter.getRelationshipType());
+        segment.setRelationshipDirection(filter.getRelationshipDirection());
+        segment.setNestedEntityTypeLabel(filter.getNestedEntityTypeLabel());
+        segment.setNestedRelationshipEntity(filter.isNestedRelationshipEntity());
+        filter.setNestedPath(segment);
         filter.setNestedPropertyName(null);
         filter.setNestedPropertyType(null);
+        filter.setRelationshipType(null);
+        filter.setRelationshipDirection(null);
+        filter.setNestedEntityTypeLabel(null);
+        filter.setNestedRelationshipEntity(false);
     }
 
     /**
@@ -598,9 +625,11 @@ final class Neo4jFilters {
     private static Field functionField() {
         try {
             if (!FILTER_FIELDS.equals(instanceFieldNames(Filter.class)) || !SEGMENT_FIELDS.equals(instanceFieldNames(Filter.NestedPathSegment.class))) {
-                logger.warn("Neo4j-OGM's Filter or Filter.NestedPathSegment class does not have the fields of Neo4j-OGM 5.0.7-5.0.11;"
-                        + " loadAll and count pass their filter arguments to Neo4j-OGM as they are, which resolves and re-indexes them in"
-                        + " place, and filters on the same property in a plain iterable share one Cypher parameter");
+                if (logger.isWarnEnabled()) {
+                    logger.warn("Neo4j-OGM's Filter or Filter.NestedPathSegment class does not have the fields of Neo4j-OGM 5.0.7-5.0.11;"
+                            + " loadAll and count pass their filter arguments to Neo4j-OGM as they are, which resolves and re-indexes them in"
+                            + " place, and filters on the same property in a plain iterable share one Cypher parameter");
+                }
 
                 return null;
             }
@@ -610,9 +639,11 @@ final class Neo4jFilters {
 
             return field;
         } catch (final NoSuchFieldException | RuntimeException e) {
-            logger.warn("Cannot read the comparison function of a Neo4j-OGM Filter; loadAll and count pass their filter arguments to"
-                    + " Neo4j-OGM as they are, which resolves and re-indexes them in place, and filters on the same property in a plain"
-                    + " iterable share one Cypher parameter", e);
+            if (logger.isWarnEnabled()) {
+                logger.warn("Cannot read the comparison function of a Neo4j-OGM Filter; loadAll and count pass their filter arguments to"
+                        + " Neo4j-OGM as they are, which resolves and re-indexes them in place, and filters on the same property in a plain"
+                        + " iterable share one Cypher parameter", e);
+            }
 
             return null;
         }
@@ -620,7 +651,7 @@ final class Neo4jFilters {
 
     private static Set<String> instanceFieldNames(final Class<?> cls) {
         final Field[] declaredFields = cls.getDeclaredFields();
-        final Set<String> names = N.newHashSet(declaredFields.length);
+        final Set<String> names = HashSet.newHashSet(declaredFields.length);
 
         for (final Field field : declaredFields) {
             if (!Modifier.isStatic(field.getModifiers()) && !field.isSynthetic()) {

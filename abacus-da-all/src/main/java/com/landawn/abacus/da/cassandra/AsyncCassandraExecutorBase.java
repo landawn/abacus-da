@@ -21,6 +21,7 @@ import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 
 import com.landawn.abacus.annotation.Beta;
 import com.landawn.abacus.da.cs;
@@ -215,7 +216,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      *
      * @param <T> the entity type
      * @param targetClass the entity class to fetch
-     * @param selectPropNames the property names to include in the SELECT clause, or {@code null}
+     * @param selectPropNames the property names to include in the SELECT clause, or {@code null} or empty
      *                       to select all mapped properties
      * @param ids positional values or one key map as described in {@link CassandraExecutorBase#get(Class, Object...)}
      * @return a future whose payload is an {@link Optional} containing the entity, or empty if no
@@ -309,7 +310,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      *
      * @param <T> the entity type
      * @param targetClass the entity class to fetch
-     * @param selectPropNames the property names to include in the SELECT clause, or {@code null}
+     * @param selectPropNames the property names to include in the SELECT clause, or {@code null} or empty
      *                       to select all mapped properties
      * @param whereClause the WHERE condition identifying at most one row
      * @return a future whose payload is an {@link Optional} containing the entity, or empty if no
@@ -401,7 +402,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      *
      * @param <T> the entity type
      * @param targetClass the entity class to fetch
-     * @param selectPropNames the property names to include in the SELECT clause, or {@code null}
+     * @param selectPropNames the property names to include in the SELECT clause, or {@code null} or empty
      *                       to select all mapped properties
      * @param ids positional values or one key map as described in {@link CassandraExecutorBase#get(Class, Object...)}
      * @return a future whose payload is the entity instance, or {@code null} if no row matches; if more than one row
@@ -492,7 +493,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      *
      * @param <T> the entity type
      * @param targetClass the entity class to fetch
-     * @param selectPropNames the property names to include in the SELECT clause, or {@code null}
+     * @param selectPropNames the property names to include in the SELECT clause, or {@code null} or empty
      *                       to select all mapped properties
      * @param whereClause the WHERE condition identifying at most one row
      * @return a future whose payload is the entity instance, or {@code null} if no row matches; if more than one row
@@ -707,7 +708,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
 
         // WHY: the same default list as the sync update(entity): for an @Entity-annotated Map subclass (a bean class to
         // Beans.isBeanClass) it is the Map's non-key entries, not the class's getters (a bogus "empty" column).
-        return update(entity, CassandraExecutorBase.defaultUpdatePropNamesOf(entity));
+        return update(entity, CassandraExecutorBase.defaultUpdatePropNamesOf(entity, cassandraExecutor.namingPolicy));
     }
 
     /**
@@ -887,11 +888,15 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
             throws IllegalArgumentException, RuntimeException, IllegalStateException {
         N.checkArgument(N.notEmpty(entities), "'entities' can't be null or empty.");
 
+        if (entities.size() > 65_535) {
+            throw new IllegalStateException("A Cassandra batch supports at most 65535 statements, got " + entities.size());
+        }
+
         final Object firstEntity = N.firstOrNullIfEmpty(entities);
         N.checkArgNotNull(firstEntity, "The first entity in the collection can't be null.");
 
         // WHY: as in update(entity), a Map entity's non-key entries (those of the first entity), as the sync batchUpdate uses.
-        return batchUpdate(entities, CassandraExecutorBase.defaultUpdatePropNamesOf(firstEntity), type);
+        return batchUpdate(entities, CassandraExecutorBase.defaultUpdatePropNamesOf(firstEntity, cassandraExecutor.namingPolicy), type);
     }
 
     /**
@@ -1602,7 +1607,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      *
      * @param <T> the entity type
      * @param targetClass the entity class to map result rows to
-     * @param selectPropNames the property names to include in the SELECT clause, or {@code null}
+     * @param selectPropNames the property names to include in the SELECT clause, or {@code null} or empty
      *                       to select all mapped properties
      * @param whereClause the WHERE condition selecting rows (may be {@code null} to select every row)
      * @return a future whose payload is a {@link List} of mapped entities (empty if no row matches)
@@ -1772,7 +1777,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      * }</pre>
      *
      * @param targetClass the entity class identifying the target table and column mappings
-     * @param selectPropNames the property names to include in the SELECT clause, or {@code null}
+     * @param selectPropNames the property names to include in the SELECT clause, or {@code null} or empty
      *                       to select all mapped properties
      * @param whereClause the WHERE condition selecting rows (may be {@code null} to select every row)
      * @return a future whose payload is a {@link Dataset} containing the result rows
@@ -1926,7 +1931,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      *
      * @param <T> the entity type
      * @param targetClass the entity class to map result rows to
-     * @param selectPropNames the property names to include in the SELECT clause, or {@code null}
+     * @param selectPropNames the property names to include in the SELECT clause, or {@code null} or empty
      *                       to select all mapped properties
      * @param whereClause the WHERE condition selecting rows (may be {@code null} to stream every row)
      * @return a future whose payload is a {@link Stream} of mapped entities; further result pages are fetched
@@ -2145,7 +2150,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      *
      * @param <T> the entity type
      * @param targetClass the entity class to map the first row to
-     * @param selectPropNames the property names to include in the SELECT clause, or {@code null}
+     * @param selectPropNames the property names to include in the SELECT clause, or {@code null} or empty
      *                       to select all mapped properties
      * @param whereClause the WHERE condition selecting rows (may be {@code null})
      * @return a future whose payload is an {@link Optional} containing the first mapped entity,
@@ -2252,7 +2257,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
         return execute(query, parameters).map(memoize(resultSet -> {
             final java.util.Iterator<RW> iter = resultSet.iterator();
 
-            return iter.hasNext() ? Optional.of(cassandraExecutor.createRowMapper(targetClass).apply(iter.next())) : Optional.empty();
+            return iter.hasNext() ? Optional.of(cassandraExecutor.readRow(targetClass, iter.next())) : Optional.empty();
         }));
     }
 
@@ -2613,10 +2618,10 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      * // Typical: read a string column from the first matching row.
      * String name = async.queryForString(User.class, "name", Filters.eq("id", 1L)).get().orElse("");
      *
-     * // Typical: distinguish "no row" from "row with SQL NULL".
+     * // Typical: distinguish "no row" from "row with CQL NULL".
      * Nullable<String> nv = async.queryForString(User.class, "name", Filters.eq("id", 1L)).get();
      * boolean rowFound = nv.isPresent();                 // true if a row matched
-     * boolean isSqlNull = nv.isPresent() && nv.isNull(); // true if the column value was SQL NULL
+     * boolean isSqlNull = nv.isPresent() && nv.isNull(); // true if the column value was CQL NULL
      *
      * // Edge: no matching row -> the future completes with an empty Nullable.
      * boolean empty = async.queryForString(User.class, "name", Filters.eq("id", -1L)).get().isEmpty(); // returns true
@@ -2630,7 +2635,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      * @param propName the property whose value is selected
      * @param whereClause the WHERE condition selecting at most one row
      * @return a future whose payload is a {@link Nullable} holding the {@code String} value, or
-     *         empty if no row matches; the value is {@code null} when the column is SQL NULL
+     *         empty if no row matches; the value is {@code null} when the column is CQL NULL
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}, {@code propName} is
      *         {@code null} or empty, the supplied condition contains a relation unsupported by CQL, or a condition value is
      *         rejected when converted to its column's type (see <i>Bind Value Conversion</i> in {@link CassandraExecutorBase})
@@ -2656,7 +2661,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      * // Typical: read a date column from the first matching row.
      * Date created = async.queryForDate(User.class, "createdDate", Filters.eq("id", 1L)).get().orElse(null);
      *
-     * // Typical: distinguish "no row" from "SQL NULL value".
+     * // Typical: distinguish "no row" from "CQL NULL value".
      * Nullable<Date> nv = async.queryForDate(User.class, "createdDate", Filters.eq("id", 1L)).get();
      * boolean rowFound = nv.isPresent();
      *
@@ -2811,7 +2816,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      * // Edge: no matching row -> the future completes with an empty Optional (no exception).
      * boolean empty = async.queryForSingleNonNull(User.class, String.class, "name", Filters.eq("id", -1L)).get().isEmpty(); // returns true
      *
-     * // Edge: a row whose column value is SQL NULL cannot be held by Optional; the mapping runs
+     * // Edge: a row whose column value is CQL NULL cannot be held by Optional; the mapping runs
      * // inside get(), which reports the failure as an ExecutionException caused by NullPointerException.
      * try {
      *     async.queryForSingleNonNull(User.class, String.class, "nullableCol", Filters.eq("id", 1L)).get(); // throws ExecutionException
@@ -3179,7 +3184,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      * // Typical: read a string from a raw single-column query.
      * String name = async.queryForString("SELECT name FROM users WHERE id = ?", 1L).get().orElse("");
      *
-     * // Typical: distinguish "no row" from "SQL NULL value".
+     * // Typical: distinguish "no row" from "CQL NULL value".
      * Nullable<String> nv = async.queryForString("SELECT name FROM users WHERE id = ?", 1L).get();
      * boolean rowFound = nv.isPresent();
      * boolean isSqlNull = nv.isPresent() && nv.isNull();
@@ -3196,7 +3201,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      * @param parameters the parameter values to bind
      * @return a future whose payload is a {@link Nullable} holding the {@code String} value, or
      *         empty if the query returned no row; the value is {@code null} when the column is
-     *         SQL NULL
+     *         CQL NULL
      * @throws IllegalArgumentException if {@code query} is {@code null}, the CQL contains malformed or mixed
      *         parameter markers, the supplied parameter count or names do not match the prepared statement, or a parameter
      *         value is rejected when converted to its column's type (see <i>Bind Value Conversion</i> in {@link CassandraExecutorBase})
@@ -3232,7 +3237,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      * @param parameters the parameter values to bind
      * @return a future whose payload is a {@link Nullable} holding the {@code Date} value, or
      *         empty if the query returned no row; the value is {@code null} when the column is
-     *         SQL NULL
+     *         CQL NULL
      * @throws IllegalArgumentException if {@code query} is {@code null}, the CQL contains malformed or mixed
      *         parameter markers, the supplied parameter count or names do not match the prepared statement, or a parameter
      *         value is rejected when converted to its column's type (see <i>Bind Value Conversion</i> in {@link CassandraExecutorBase})
@@ -3267,7 +3272,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      * @param query the parameterized CQL SELECT statement
      * @param parameters the parameter values to bind
      * @return a future whose payload is a {@link Nullable} holding the converted value, or empty
-     *         if the query returned no row; the value is {@code null} when the column is SQL NULL
+     *         if the query returned no row; the value is {@code null} when the column is CQL NULL
      * @throws IllegalArgumentException if {@code valueClass} or {@code query} is {@code null}, the CQL contains malformed or mixed
      *         parameter markers, the supplied parameter count or names do not match the prepared statement, or a parameter
      *         value is rejected when converted to its column's type (see <i>Bind Value Conversion</i> in {@link CassandraExecutorBase})
@@ -3358,7 +3363,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      * // Edge: no matching row -> the future completes with an empty Optional (no exception).
      * boolean empty = async.queryForSingleNonNull(String.class, "SELECT name FROM users WHERE id = ?", -1L).get().isEmpty(); // returns true
      *
-     * // Edge: a row whose value is SQL NULL cannot be held by Optional; the mapping runs inside
+     * // Edge: a row whose value is CQL NULL cannot be held by Optional; the mapping runs inside
      * // get(), which reports the failure as an ExecutionException caused by NullPointerException.
      * try {
      *     async.queryForSingleNonNull(String.class, "SELECT null_col FROM users WHERE id = ?", 1L).get(); // throws ExecutionException
@@ -3592,7 +3597,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
             return result;
         }
 
-        private void computeOnce(final T input) {
+        private void computeOnce(final T input) throws InterruptedException {
             final CompletableFuture<Void> waitFor;
 
             synchronized (this) {
@@ -3619,7 +3624,12 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
             // Mapping may block on more pages. Keep the monitor free while waiting or invoking user code,
             // and allocate a signal only when concurrent retrievals actually overlap.
             if (waitFor != null) {
-                waitFor.join();
+                try {
+                    waitFor.get();
+                } catch (final ExecutionException e) {
+                    // completion is only ever completed normally with null in the finally block below.
+                    throw new AssertionError(e);
+                }
                 return;
             }
 

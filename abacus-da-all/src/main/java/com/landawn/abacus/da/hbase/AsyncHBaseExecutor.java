@@ -1577,10 +1577,10 @@ public final class AsyncHBaseExecutor {
      * @param family the column family name (as String). The encoded name must contain 1 to 127 bytes
      * @param qualifier the column qualifier name (as String)
      * @param amount the amount to increment by (can be negative for decrement)
-     * @param durability the durability level for this operation
+     * @param durability the durability level for this operation; must not be {@code null}
      * @return a {@link ContinuableFuture} containing the new value after the increment. Wraps
      *         {@link HBaseExecutor#incrementColumnValue(String, Object, String, String, long, Durability)}.
-     * @throws IllegalArgumentException if {@code tableName} or {@code rowKey} is null, or {@code family} is null or empty
+     * @throws IllegalArgumentException if {@code tableName}, {@code rowKey} or {@code durability} is null, or {@code family} is null or empty
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#incrementColumnValue(String, Object, String, String, long, Durability)
@@ -1591,6 +1591,7 @@ public final class AsyncHBaseExecutor {
         N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(rowKey, cs.rowKey);
         N.checkArgNotEmpty(family, cs.family);
+        N.checkArgNotNull(durability, cs.durability);
 
         return asyncExecutor.execute(() -> hbaseExecutor.incrementColumnValue(tableName, rowKey, family, qualifier, amount, durability));
     }
@@ -1651,10 +1652,10 @@ public final class AsyncHBaseExecutor {
      * @param family the column family name as a byte array. The encoded name must contain 1 to 127 bytes
      * @param qualifier the column qualifier name as a byte array
      * @param amount the amount to increment by (can be negative for decrement)
-     * @param durability the durability level for this operation
+     * @param durability the durability level for this operation; must not be {@code null}
      * @return a {@link ContinuableFuture} containing the new value after the increment. Wraps
      *         {@link HBaseExecutor#incrementColumnValue(String, Object, byte[], byte[], long, Durability)}.
-     * @throws IllegalArgumentException if {@code tableName} or {@code rowKey} is null, or {@code family} is null or empty
+     * @throws IllegalArgumentException if {@code tableName}, {@code rowKey} or {@code durability} is null, or {@code family} is null or empty
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#incrementColumnValue(String, Object, byte[], byte[], long, Durability)
@@ -1665,6 +1666,7 @@ public final class AsyncHBaseExecutor {
         N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(rowKey, cs.rowKey);
         N.checkArgNotEmpty(family, cs.family);
+        N.checkArgNotNull(durability, cs.durability);
 
         return asyncExecutor.execute(() -> hbaseExecutor.incrementColumnValue(tableName, rowKey, family, qualifier, amount, durability));
     }
@@ -1720,14 +1722,14 @@ public final class AsyncHBaseExecutor {
      * @param <T> the coprocessor service type
      * @param <R> the return type from the coprocessor call
      * @param tableName the name of the HBase table
-     * @param service the coprocessor service class
+     * @param service the coprocessor service class; must not be {@code null}
      * @param startRowKey the start row key (inclusive; {@code null} for unbounded start)
      * @param endRowKey the end row key (inclusive; {@code null} for unbounded end)
-     * @param callable the callable to execute on each region
+     * @param callable the callable to execute on each region; must not be {@code null}
      * @return a {@link ContinuableFuture} containing a map from region name bytes to the result
      *         returned by {@code callable} for that region. Wraps
      *         {@link HBaseExecutor#coprocessorService(String, Class, Object, Object, Batch.Call)}.
-     * @throws IllegalArgumentException if {@code tableName} or {@code callable} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName}, {@code service} or {@code callable} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#coprocessorService(String, Class, Object, Object, Batch.Call)
@@ -1736,6 +1738,7 @@ public final class AsyncHBaseExecutor {
     public <T extends Service, R> ContinuableFuture<Map<byte[], R>> coprocessorService(final String tableName, final Class<T> service, final Object startRowKey,
             final Object endRowKey, final Batch.Call<T, R> callable) throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(tableName, cs.tableName);
+        N.checkArgNotNull(service, cs.service);
         N.checkArgNotNull(callable, cs.callable);
 
         return asyncExecutor.execute(() -> hbaseExecutor.coprocessorService(tableName, service, startRowKey, endRowKey, callable));
@@ -1763,14 +1766,14 @@ public final class AsyncHBaseExecutor {
      * @param <T> the coprocessor service type
      * @param <R> the return type from the coprocessor call
      * @param tableName the name of the HBase table
-     * @param service the coprocessor service class
+     * @param service the coprocessor service class; must not be {@code null}
      * @param startRowKey the start row key (inclusive; {@code null} for unbounded start)
      * @param endRowKey the end row key (inclusive; {@code null} for unbounded end)
-     * @param callable the callable to execute on each region
-     * @param callback the callback that receives each region's result
+     * @param callable the callable to execute on each region; must not be {@code null}
+     * @param callback the callback that receives each region's result; must not be {@code null}
      * @return a {@link ContinuableFuture} that completes with {@code null} when all calls finish.
      *         Wraps {@link HBaseExecutor#coprocessorService(String, Class, Object, Object, Batch.Call, Batch.Callback)}.
-     * @throws IllegalArgumentException if {@code tableName}, {@code callable} or {@code callback} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName}, {@code service}, {@code callable} or {@code callback} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#coprocessorService(String, Class, Object, Object, Batch.Call, Batch.Callback)
@@ -1781,6 +1784,7 @@ public final class AsyncHBaseExecutor {
             final Object endRowKey, final Batch.Call<T, R> callable, final Batch.Callback<R> callback)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(tableName, cs.tableName);
+        N.checkArgNotNull(service, cs.service);
         N.checkArgNotNull(callable, cs.callable);
         N.checkArgNotNull(callback, cs.callback);
 
@@ -1812,14 +1816,14 @@ public final class AsyncHBaseExecutor {
      *
      * @param <R> the response message type
      * @param tableName the name of the HBase table
-     * @param methodDescriptor the Protocol Buffer method descriptor for the coprocessor method
-     * @param request the request message to send to each region
+     * @param methodDescriptor the Protocol Buffer method descriptor for the coprocessor method; must not be {@code null}
+     * @param request the request message to send to each region; must not be {@code null}
      * @param startRowKey the start row key (inclusive; {@code null} for unbounded start)
      * @param endRowKey the end row key (inclusive; {@code null} for unbounded end)
-     * @param responsePrototype the prototype instance used to parse responses
+     * @param responsePrototype the prototype instance used to parse responses; must not be {@code null}
      * @return a {@link ContinuableFuture} containing a map of region names (byte arrays) to their
      *         corresponding response messages. Wraps {@link HBaseExecutor#batchCoprocessorService(String, Descriptors.MethodDescriptor, Message, Object, Object, Message)}.
-     * @throws IllegalArgumentException if {@code tableName} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName}, {@code methodDescriptor}, {@code request} or {@code responsePrototype} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#batchCoprocessorService(String, Descriptors.MethodDescriptor, Message, Object, Object, Message)
@@ -1829,6 +1833,9 @@ public final class AsyncHBaseExecutor {
             final Descriptors.MethodDescriptor methodDescriptor, final Message request, final Object startRowKey, final Object endRowKey,
             final R responsePrototype) throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(tableName, cs.tableName);
+        N.checkArgNotNull(methodDescriptor, cs.methodDescriptor);
+        N.checkArgNotNull(request, cs.request);
+        N.checkArgNotNull(responsePrototype, cs.responsePrototype);
 
         return asyncExecutor
                 .execute(() -> hbaseExecutor.batchCoprocessorService(tableName, methodDescriptor, request, startRowKey, endRowKey, responsePrototype));
@@ -1855,15 +1862,15 @@ public final class AsyncHBaseExecutor {
      *
      * @param <R> the response message type
      * @param tableName the name of the HBase table
-     * @param methodDescriptor the Protocol Buffer method descriptor for the coprocessor method
-     * @param request the request message to send to each region
+     * @param methodDescriptor the Protocol Buffer method descriptor for the coprocessor method; must not be {@code null}
+     * @param request the request message to send to each region; must not be {@code null}
      * @param startRowKey the start row key (inclusive; {@code null} for unbounded start)
      * @param endRowKey the end row key (inclusive; {@code null} for unbounded end)
-     * @param responsePrototype the prototype instance used to parse responses
-     * @param callback the callback that receives each region's response
+     * @param responsePrototype the prototype instance used to parse responses; must not be {@code null}
+     * @param callback the callback that receives each region's response; must not be {@code null}
      * @return a {@link ContinuableFuture} that completes with {@code null} when all calls finish.
      *         Wraps {@link HBaseExecutor#batchCoprocessorService(String, Descriptors.MethodDescriptor, Message, Object, Object, Message, Batch.Callback)}.
-     * @throws IllegalArgumentException if {@code tableName} or {@code callback} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName}, {@code methodDescriptor}, {@code request}, {@code responsePrototype} or {@code callback} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#batchCoprocessorService(String, Descriptors.MethodDescriptor, Message, Object, Object, Message, Batch.Callback)
@@ -1874,6 +1881,9 @@ public final class AsyncHBaseExecutor {
             final Message request, final Object startRowKey, final Object endRowKey, final R responsePrototype, final Batch.Callback<R> callback)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(tableName, cs.tableName);
+        N.checkArgNotNull(methodDescriptor, cs.methodDescriptor);
+        N.checkArgNotNull(request, cs.request);
+        N.checkArgNotNull(responsePrototype, cs.responsePrototype);
         N.checkArgNotNull(callback, cs.callback);
 
         return asyncExecutor.execute(() -> {

@@ -24,6 +24,7 @@ import org.apache.hadoop.hbase.client.Mutation;
 import org.apache.hadoop.hbase.client.Put;
 import org.apache.hadoop.hbase.client.Row;
 import org.apache.hadoop.hbase.client.RowMutations;
+import org.apache.hadoop.hbase.util.Bytes;
 
 import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.da.cs;
@@ -80,7 +81,7 @@ public final class AnyRowMutations implements Row {
     /**
      * Package-private constructor: prefer {@link #of(Object)}. Creates a new
      * {@link RowMutations} for the given row key, which is converted to bytes via
-     * {@link HBaseExecutor#toRowKeyBytes(Object)}.
+     * {@link HBaseExecutor}.
      *
      * @param rowKey the row key shared by all mutations in this batch
      * @throws IllegalArgumentException if {@code rowKey} is {@code null}, an HBase operation or {@code Any*} wrapper, bare or held by a
@@ -131,8 +132,19 @@ public final class AnyRowMutations implements Row {
     }
 
     /**
+     * Package-private constructor: prefer {@link #of(RowMutations)}. Wraps (does not copy) an
+     * existing {@link RowMutations} instance by reference.
+     *
+     * @param rm the existing {@link RowMutations} to wrap; must not be {@code null}
+     * @throws IllegalArgumentException if {@code rm} is {@code null}
+     */
+    AnyRowMutations(final RowMutations rm) throws IllegalArgumentException {
+        rowMutations = N.checkArgNotNull(rm, cs.rm);
+    }
+
+    /**
      * Factory: creates a new {@code AnyRowMutations} for the given row key. The row key is
-     * converted to bytes via {@link HBaseExecutor#toRowKeyBytes(Object)}.
+     * converted to bytes via {@link HBaseExecutor}.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -247,6 +259,33 @@ public final class AnyRowMutations implements Row {
     }
 
     /**
+     * Factory: wraps (does not copy) an existing HBase {@link RowMutations} instance.
+     *
+     * <p>The supplied {@link RowMutations} is retained by reference (consistent with
+     * {@link AnyGet#of(org.apache.hadoop.hbase.client.Get)} and
+     * {@link AnyScan#of(org.apache.hadoop.hbase.client.Scan)}): mutations added through the
+     * returned {@code AnyRowMutations} or directly on {@code rm} are visible through both.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * RowMutations nativeRm = new RowMutations(Bytes.toBytes("user123"));
+     * AnyRowMutations wrapped = AnyRowMutations.of(nativeRm);
+     * assert wrapped.val() == nativeRm;    // true (wraps by reference)
+     *
+     * // Edge: a null RowMutations is rejected
+     * AnyRowMutations.of((RowMutations) null); // throws IllegalArgumentException
+     * }</pre>
+     *
+     * @param rm the existing HBase {@link RowMutations} to wrap; must not be {@code null}
+     * @return a new {@code AnyRowMutations} wrapping {@code rm} by reference
+     * @throws IllegalArgumentException if {@code rm} is {@code null}
+     * @see #val()
+     */
+    public static AnyRowMutations of(final RowMutations rm) throws IllegalArgumentException {
+        return new AnyRowMutations(rm);
+    }
+
+    /**
      * Returns the underlying HBase {@link RowMutations}. Pass it directly to HBase APIs (such as
      * {@code Table.mutateRow(RowMutations)}) that expect the native type.
      *
@@ -311,6 +350,99 @@ public final class AnyRowMutations implements Row {
         N.checkArgNotNull(mutation, cs.mutation);
 
         rowMutations.add(mutation);
+
+        return this;
+    }
+
+    /**
+     * Appends an {@link AnyPut} to this row-mutations batch.
+     *
+     * <p>Delegates to {@link #add(Mutation)} with {@code put.val()}. The put's row key must match
+     * this batch's row key.</p>
+     *
+     * @param put the {@link AnyPut} to add; must not be {@code null}
+     * @return this {@code AnyRowMutations} instance, to allow fluent method chaining
+     * @throws IllegalArgumentException if {@code put} is {@code null}
+     * @throws IOException if {@code put}'s row key does not match this batch's row key
+     * @see #add(Mutation)
+     */
+    @SuppressWarnings("deprecation")
+    public AnyRowMutations add(final AnyPut put) throws IllegalArgumentException, IOException {
+        N.checkArgNotNull(put, cs.put);
+
+        rowMutations.add(put.val());
+
+        return this;
+    }
+
+    /**
+     * Appends an {@link AnyDelete} to this row-mutations batch.
+     *
+     * <p>Delegates to {@link #add(Mutation)} with {@code delete.val()}. The delete's row key must
+     * match this batch's row key.</p>
+     *
+     * @param delete the {@link AnyDelete} to add; must not be {@code null}
+     * @return this {@code AnyRowMutations} instance, to allow fluent method chaining
+     * @throws IllegalArgumentException if {@code delete} is {@code null}
+     * @throws IOException if {@code delete}'s row key does not match this batch's row key
+     * @see #add(Mutation)
+     */
+    @SuppressWarnings("deprecation")
+    public AnyRowMutations add(final AnyDelete delete) throws IllegalArgumentException, IOException {
+        N.checkArgNotNull(delete, cs.delete);
+
+        rowMutations.add(delete.val());
+
+        return this;
+    }
+
+    /**
+     * Appends an {@link AnyAppend} to this row-mutations batch.
+     *
+     * <p>Delegates to {@link #add(Mutation)} with {@code append.val()}. The append's row key must
+     * match this batch's row key.</p>
+     *
+     * @param append the {@link AnyAppend} to add; must not be {@code null}
+     * @return this {@code AnyRowMutations} instance, to allow fluent method chaining
+     * @throws IllegalArgumentException if {@code append} is {@code null}
+     * @throws IOException if {@code append}'s row key does not match this batch's row key
+     * @see #add(Mutation)
+     */
+    public AnyRowMutations add(final AnyAppend append) throws IllegalArgumentException, IOException {
+        N.checkArgNotNull(append, cs.append);
+
+        rowMutations.add(append.val());
+
+        return this;
+    }
+
+    /**
+     * Appends an {@link AnyIncrement} to this row-mutations batch.
+     *
+     * <p>Delegates to {@link #add(Mutation)} with {@code increment.val()}. The increment's row key
+     * must match this batch's row key.</p>
+     *
+     * @param increment the {@link AnyIncrement} to add; must not be {@code null}
+     * @return this {@code AnyRowMutations} instance, to allow fluent method chaining
+     * @throws IllegalArgumentException if {@code increment} is {@code null}
+     * @throws IOException if {@code increment}'s row key does not match this batch's row key
+     * @see #add(Mutation)
+     */
+    public AnyRowMutations add(final AnyIncrement increment) throws IllegalArgumentException, IOException {
+        N.checkArgNotNull(increment, cs.increment);
+
+        rowMutations.add(increment.val());
+
+        return this;
+    }
+
+    // Package-private entry point for generic AnyMutation<?> callers within this package; public
+    // callers use the concrete add(AnyPut/AnyDelete/AnyAppend/AnyIncrement) overloads so
+    // package-private AnyMutation is not exposed in the public API.
+    AnyRowMutations add(final AnyMutation<?> mutation) throws IllegalArgumentException, IOException {
+        N.checkArgNotNull(mutation, cs.mutation);
+
+        rowMutations.add(mutation.mutation());
 
         return this;
     }
@@ -395,6 +527,29 @@ public final class AnyRowMutations implements Row {
     }
 
     /**
+     * Returns an unmodifiable view of the mutations queued in this batch, in the order they were
+     * added. Delegates to {@link RowMutations#getMutations()}.
+     *
+     * @return the list of mutations in this batch; never {@code null}
+     * @see RowMutations#getMutations()
+     */
+    public List<Mutation> getMutations() {
+        return rowMutations.getMutations();
+    }
+
+    /**
+     * Returns the maximum priority across the queued mutations. An empty batch returns
+     * {@link Integer#MIN_VALUE}. A nonempty batch containing only mutations with the default
+     * priority returns {@link org.apache.hadoop.hbase.HConstants#PRIORITY_UNSET}.
+     *
+     * @return the result of {@link RowMutations#getMaxPriority()}, including its empty-batch sentinel
+     * @see RowMutations#getMaxPriority()
+     */
+    public int getMaxPriority() {
+        return rowMutations.getMaxPriority();
+    }
+
+    /**
      * Compares this batch with another {@link Row} by row key, using HBase's standard
      * lexicographic byte-array comparison. Implementation of {@link Row#compareTo(Row)}; the
      * underlying HBase method is itself deprecated in favour of {@link Row#COMPARATOR}.
@@ -427,56 +582,53 @@ public final class AnyRowMutations implements Row {
 
     /**
      * Returns a hash code value for this AnyRowMutations.
-     * <p>
-     * The hash code is based on the underlying RowMutations object,
-     * ensuring consistency with the equals method.
-     * </p>
+     *
+     * <p>The hash code is identity-based on the underlying {@link RowMutations} instance and is
+     * consistent with {@link #equals(Object)} (matching {@link AnyPut}, {@link AnyDelete},
+     * {@link AnyAppend}, {@link AnyIncrement}, {@link AnyGet}, and {@link AnyScan}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * AnyRowMutations mutations = AnyRowMutations.of("user123");
-     * mutations.hashCode();                        // returns mutations.val().hashCode()
-     *
-     * // Delegates to the wrapped RowMutations, so the values match exactly
-     * assert mutations.hashCode() == mutations.val().hashCode(); // true
+     * assert mutations.hashCode() == mutations.hashCode(); // true (stable; identity-based)
      * }</pre>
      *
      * @return a hash code value for this object
+     * @see #equals(Object)
      */
     @Override
-    @SuppressWarnings("deprecation")
     public int hashCode() {
-        return rowMutations.hashCode();
+        return System.identityHashCode(rowMutations);
     }
 
     /**
      * Indicates whether some other object is "equal to" this AnyRowMutations.
-     * <p>
-     * Two AnyRowMutations objects are considered equal if their underlying
-     * {@link RowMutations} objects are equal. HBase's {@link RowMutations#equals(Object)} compares
-     * the row key only — the contained mutations are <em>not</em> considered — so two batches on
-     * the same row are equal even when they hold different mutations.
-     * </p>
+     *
+     * <p>Two {@code AnyRowMutations} instances are equal if and only if they wrap the same
+     * underlying {@link RowMutations} instance (identity-based, matching {@link AnyPut},
+     * {@link AnyDelete}, {@link AnyAppend}, {@link AnyIncrement}, {@link AnyGet}, and
+     * {@link AnyScan}). Two separately constructed batches on the same row are not equal.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * AnyRowMutations a = AnyRowMutations.of("user123");
      * AnyRowMutations b = AnyRowMutations.of("user123");
      *
-     * a.equals(a);                         // returns true (same instance)
-     * a.equals(b);                         // returns true (the row keys are equal)
+     * a.equals(a);                                    // returns true (same instance)
+     * a.equals(b);                                    // returns false (distinct underlying RowMutations)
+     * a.equals(AnyRowMutations.of(a.val()));          // returns true (wraps the same RowMutations)
      *
      * // Edge: non-AnyRowMutations objects (including null) are never equal
-     * a.equals("user123");                 // returns false
-     * a.equals(null);                      // returns false
+     * a.equals("user123");                            // returns false
+     * a.equals(null);                                 // returns false
      * }</pre>
      *
      * @param obj the reference object with which to compare
-     * @return {@code true} if {@code obj} is an {@code AnyRowMutations} for the same row key;
-     *         {@code false} otherwise
+     * @return {@code true} if {@code obj} is an {@code AnyRowMutations} wrapping the same
+     *         underlying {@link RowMutations} instance; {@code false} otherwise
+     * @see #hashCode()
      */
     @SuppressFBWarnings
-    @SuppressWarnings("deprecation")
     @Override
     public boolean equals(final Object obj) {
         if (this == obj) {
@@ -484,34 +636,26 @@ public final class AnyRowMutations implements Row {
         }
 
         if (obj instanceof final AnyRowMutations other) {
-            return rowMutations.equals(other.rowMutations);
+            return rowMutations == other.rowMutations;
         }
 
         return false;
     }
 
     /**
-     * Returns a string representation of this AnyRowMutations.
-     * <p>
-     * Delegates to the wrapped {@code RowMutations}, which does not override
-     * {@code Object.toString()}, so the result is the default
-     * {@code className@hashCode} form and does not include the row key or
-     * the mutations in this batch.
-     * </p>
+     * Returns an informative string representation of this {@code AnyRowMutations}, including
+     * the binary-escaped row key and the queued mutations.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * AnyRowMutations mutations = AnyRowMutations.of("user123");
-     * mutations.toString();                        // returns a non-null debug string
-     *
-     * // Delegates to the wrapped RowMutations, so the strings match exactly
-     * mutations.toString().equals(mutations.val().toString()); // returns true
+     * String text = mutations.toString();   // e.g. "AnyRowMutations{row=user123, mutations=[]}"
      * }</pre>
      *
-     * @return a string representation of this AnyRowMutations; never null
+     * @return a string representation of this {@code AnyRowMutations}; never {@code null}
      */
     @Override
     public String toString() {
-        return rowMutations.toString();
+        return "AnyRowMutations{row=" + Bytes.toStringBinary(rowMutations.getRow()) + ", mutations=" + rowMutations.getMutations() + "}";
     }
 }

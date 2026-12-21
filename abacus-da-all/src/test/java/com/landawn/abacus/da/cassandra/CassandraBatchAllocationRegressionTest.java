@@ -10,6 +10,7 @@ import java.lang.reflect.Proxy;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.IntFunction;
 import java.util.function.Supplier;
 
@@ -90,6 +91,7 @@ public class CassandraBatchAllocationRegressionTest {
         });
         final CqlSession session = stub(CqlSession.class, (proxy, method, args) -> switch (method.getName()) {
             case "getContext" -> context;
+            case "getKeyspace" -> Optional.empty();
             case "prepare" -> prepared;
             case "isClosed" -> false;
             case "close" -> null;

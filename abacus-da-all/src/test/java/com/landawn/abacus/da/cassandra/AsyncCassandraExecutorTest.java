@@ -299,9 +299,7 @@ public class AsyncCassandraExecutorTest extends TestBase {
         when(mockAsyncRS.currentPage()).thenReturn(Arrays.asList(row));
         when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
         when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
-        @SuppressWarnings({ "unchecked", "rawtypes" })
-        final Function<Row, String> mapper = (Function<Row, String>) r -> "hello";
-        when(mockExecutor.createRowMapper(eq(String.class))).thenReturn(mapper);
+        when(mockExecutor.readRow(eq(String.class), eq(row))).thenReturn("hello");
 
         Optional<String> result = async.findFirst(String.class, "SELECT name FROM t WHERE id = ?", 1).get();
         assertTrue(result.isPresent());
@@ -553,9 +551,7 @@ public class AsyncCassandraExecutorTest extends TestBase {
     public void testRepeatedGet_queryForSingleValueAndFindFirst_returnSameResult() throws Exception {
         stubOneRowPerExecution();
         when(mockExecutor.readFirstColumn(any(Row.class), eq(String.class))).thenReturn("v");
-        @SuppressWarnings({ "unchecked", "rawtypes" })
-        final Function<Row, String> mapper = (Function<Row, String>) r -> "v";
-        when(mockExecutor.createRowMapper(eq(String.class))).thenReturn(mapper);
+        when(mockExecutor.readRow(eq(String.class), any(Row.class))).thenReturn("v");
 
         final ContinuableFuture<Nullable<String>> value = async.queryForSingleValue(String.class, "SELECT v FROM t WHERE id = ?", 1);
         assertEquals("v", value.get().orElseNull());

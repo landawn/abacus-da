@@ -17,6 +17,7 @@ package com.landawn.abacus.da.cassandra;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
@@ -208,7 +209,7 @@ public final class CqlMapper {
      * CqlMapper.loadFrom((String) null);                            // throws IllegalArgumentException (null path)
      * CqlMapper.loadFrom("");                                       // throws IllegalArgumentException (empty path)
      * CqlMapper.loadFrom("   ");                                    // throws IllegalArgumentException (no paths after splitting)
-     * CqlMapper.loadFrom("/no/such/file.xml");                      // throws RuntimeException (file not found)
+     * CqlMapper.loadFrom("/no/such/file.xml");                      // throws UncheckedIOException (file not found)
      * }</pre>
      *
      * @param filePath single file path or multiple file paths separated by ',' or ';'
@@ -216,13 +217,13 @@ public final class CqlMapper {
      * @throws IllegalArgumentException if {@code filePath} is null/empty, resolves to no paths after splitting,
      *         if duplicate CQL ids are found, if a {@code <cql>} element's {@code id} attribute is missing or empty,
      *         or if a CQL statement in a file cannot be parsed (see {@link ParsedCql#parse(String)})
-     * @throws RuntimeException if a file is not found, the XML parser cannot be created, or the required
-     *         {@code <cqlMapper>} root element is missing
-     * @throws UncheckedIOException if a file cannot be read
-     * @throws ParsingException if any XML file is malformed or contains a {@code DOCTYPE} declaration
+     * @throws UncheckedIOException if a file is not found or cannot be read
+     * @throws ParsingException if any XML file is malformed, contains a {@code DOCTYPE} declaration, or is missing
+     *         the required {@code <cqlMapper>} root element
+     * @throws RuntimeException if the XML parser cannot be created
      * @see #loadFrom(File...)
      */
-    public static CqlMapper loadFrom(final String filePath) throws IllegalArgumentException, RuntimeException, UncheckedIOException, ParsingException {
+    public static CqlMapper loadFrom(final String filePath) throws IllegalArgumentException, UncheckedIOException, ParsingException, RuntimeException {
         N.checkArgNotEmpty(filePath, cs.filePath);
 
         final List<String> filePaths = splitFilePaths(filePath);
@@ -236,10 +237,10 @@ public final class CqlMapper {
         for (final String subFilePath : filePaths) {
             final File file = PropertiesUtil.findFile(subFilePath);
 
-            // findFile returns null when nothing matches; fail with a descriptive message instead
-            // of the bare NPE that formatPath(null) would raise.
+            // findFile returns null when nothing matches; report a structured UncheckedIOException(FileNotFoundException)
+            // instead of the bare NPE that formatPath(null) would raise, matching loadFrom(File...).
             if (file == null) {
-                throw new RuntimeException("File not found: " + subFilePath);
+                throw new UncheckedIOException(new FileNotFoundException("File not found: " + subFilePath));
             }
 
             cqlMapper.loadFile(PropertiesUtil.formatPath(file));
@@ -263,10 +264,10 @@ public final class CqlMapper {
      * @throws IllegalArgumentException if {@code files} is null or empty, if any element is null,
      *         if duplicate CQL ids are found, if a {@code <cql>} element's {@code id} attribute is missing or empty,
      *         or if a CQL statement in a file cannot be parsed (see {@link ParsedCql#parse(String)})
-     * @throws RuntimeException if the XML parser cannot be created, or the required {@code <cqlMapper>} root element
-     *         is missing
+     * @throws RuntimeException if the XML parser cannot be created
      * @throws UncheckedIOException if a file cannot be read
-     * @throws ParsingException if any XML file is malformed or contains a {@code DOCTYPE} declaration
+     * @throws ParsingException if any XML file is malformed, contains a {@code DOCTYPE} declaration, or is missing
+     *         the required {@code <cqlMapper>} root element
      */
     public static CqlMapper loadFrom(final File... files) throws IllegalArgumentException, RuntimeException, UncheckedIOException, ParsingException {
         N.checkArgNotEmpty(files, cs.files);
@@ -302,10 +303,10 @@ public final class CqlMapper {
      * @throws IllegalArgumentException if {@code is} is null, if duplicate CQL ids are found,
      *         if a {@code <cql>} element's {@code id} attribute is missing or empty, or if a CQL
      *         statement cannot be parsed (see {@link ParsedCql#parse(String)})
-     * @throws RuntimeException if the XML parser cannot be created, or the required {@code <cqlMapper>} root element
-     *         is missing
+     * @throws RuntimeException if the XML parser cannot be created
      * @throws UncheckedIOException if an I/O error occurs reading the stream
-     * @throws ParsingException if the XML content is malformed or contains a {@code DOCTYPE} declaration
+     * @throws ParsingException if the XML content is malformed, contains a {@code DOCTYPE} declaration, or is missing
+     *         the required {@code <cqlMapper>} root element
      */
     public static CqlMapper loadFrom(final InputStream is) throws IllegalArgumentException, RuntimeException, UncheckedIOException, ParsingException {
         N.checkArgNotNull(is, cs.is);
@@ -342,8 +343,8 @@ public final class CqlMapper {
      *
      * @param file the XML file to read
      * @throws UncheckedIOException if an I/O error occurs reading the file
-     * @throws RuntimeException if the XML parser cannot be created, or the XML root element is not {@code cqlMapper}
-     * @throws ParsingException if the XML content is malformed
+     * @throws RuntimeException if the XML parser cannot be created
+     * @throws ParsingException if the XML content is malformed or the XML root element is not {@code cqlMapper}
      * @throws IllegalArgumentException if a {@code <cql>} element's {@code id} attribute is missing or empty, if a duplicate
      *         id is encountered, or if a CQL statement cannot be parsed (see {@link ParsedCql#parse(String)})
      */
@@ -365,10 +366,9 @@ public final class CqlMapper {
      *
      * @param is the input stream to read the XML CQL definitions from
      * @param sourceLabel a human-readable label identifying the source, used in error messages
-     * @throws RuntimeException if the XML parser cannot be created, or the required {@code <cqlMapper>} root element
-     *         is missing
+     * @throws RuntimeException if the XML parser cannot be created
      * @throws UncheckedIOException if an I/O error occurs while reading the stream
-     * @throws ParsingException if the XML content is malformed
+     * @throws ParsingException if the XML content is malformed or the required {@code <cqlMapper>} root element is missing
      * @throws IllegalArgumentException if a {@code <cql>} element's {@code id} attribute is missing or empty, if a duplicate
      *         id is encountered, or if a CQL statement cannot be parsed (see {@link ParsedCql#parse(String)})
      */
@@ -424,16 +424,16 @@ public final class CqlMapper {
      * @param sourceLabel a human-readable label identifying the source, used in error messages
      * @return the root element of {@code doc}
      * @throws IllegalArgumentException if {@code doc} is null
-     * @throws RuntimeException if the document has no root element, or the root element is not
+     * @throws ParsingException if the document has no root element, or the root element is not
      *         named {@code cqlMapper}
      */
-    static Element requireCqlMapperRoot(final Document doc, final String sourceLabel) throws IllegalArgumentException, RuntimeException {
+    static Element requireCqlMapperRoot(final Document doc, final String sourceLabel) throws IllegalArgumentException, ParsingException {
         N.checkArgNotNull(doc, cs.doc);
 
         final Element rootElement = doc.getDocumentElement();
 
         if (rootElement == null || !CqlMapper.CQL_MAPPER.equals(rootElement.getTagName())) {
-            throw new RuntimeException("Missing required 'cqlMapper' root element in: " + sourceLabel);
+            throw new ParsingException("Missing required 'cqlMapper' root element in: " + sourceLabel);
         }
 
         return rootElement;

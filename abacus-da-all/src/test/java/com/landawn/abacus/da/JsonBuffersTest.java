@@ -123,4 +123,22 @@ class JsonBuffersTest {
         }
         assertTrue(JsonBuffers.holdsByteBufferType(Type.of(Varied.class)));
     }
+
+    public static class Enclosing<T> {
+        public class Node {
+            public Enclosing<ByteBuffer>.Node next;
+            public T data;
+        }
+    }
+
+    @SuppressWarnings("unused")
+    private static class EnclosingDeclarations {
+        Enclosing<String>.Node stringNode;
+    }
+
+    @Test
+    void recursiveInnerClassInspectsEnclosingOwnerTypeArgumentsForByteBuffer() throws Exception {
+        final Type<?> type = com.landawn.abacus.type.TypeFactory.getType(EnclosingDeclarations.class.getDeclaredField("stringNode").getGenericType());
+        assertTrue(JsonBuffers.holdsByteBufferType(type));
+    }
 }

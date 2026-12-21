@@ -25,10 +25,9 @@ public class LuceneExecutorTest extends TestBase {
     }
 
     @Test
-    public void testInstantiateViaPackageAccess() {
-        // Direct instantiation works because this test lives in the same package
-        LuceneExecutor instance = new LuceneExecutor();
-        assertNotNull(instance);
+    public void testConstructorIsPrivate() throws Exception {
+        Constructor<LuceneExecutor> ctor = LuceneExecutor.class.getDeclaredConstructor();
+        assertTrue(Modifier.isPrivate(ctor.getModifiers()));
     }
 
     @Test

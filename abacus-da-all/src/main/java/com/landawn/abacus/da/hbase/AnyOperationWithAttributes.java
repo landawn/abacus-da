@@ -107,27 +107,49 @@ abstract class AnyOperationWithAttributes<AOWA extends AnyOperationWithAttribute
     }
 
     /**
+     * Sets or replaces an operation attribute using a raw byte-array value. This overload bypasses
+     * value conversion and stores the supplied array directly on the wrapped HBase
+     * {@link OperationWithAttributes}; a {@code null} value clears any attribute previously stored
+     * under {@code name}.
+     *
+     * @param name the attribute name; must not be {@code null}
+     * @param value the attribute value as a raw byte array; may be {@code null} to clear it
+     * @return this instance, to allow fluent method chaining
+     * @throws IllegalArgumentException if {@code name} is {@code null}
+     * @see #getAttribute(String)
+     * @see #setAttribute(String, Object)
+     */
+    public AOWA setAttribute(final String name, final byte[] value) throws IllegalArgumentException {
+        N.checkArgNotNull(name, "name");
+
+        owa().setAttribute(name, value);
+
+        return self();
+    }
+
+    /**
      * Sets or replaces an operation attribute. A {@code byte[]} is stored by reference. A
      * {@link java.nio.ByteBuffer} contributes a copy of its remaining bytes without moving its position.
      * Strings use UTF-8 and other values use their Abacus string representation. Nested value wrappers
      * are unwrapped before conversion. An empty byte array is a real attribute value, even inside
      * a wrapper. Attributes do not use the legacy text escaping of binary cell values.
      *
-     * @param name the attribute name; null/blank handling is delegated to the underlying
-     *             {@link OperationWithAttributes}, which is not validated here
-     * @param value the attribute value, converted to bytes via {@link HBaseExecutor#toRawBytes(Object)}.
+     * @param name the attribute name; must not be {@code null}
+     * @param value the attribute value, converted to raw bytes (see {@link HBaseExecutor}).
      *              A {@code null} value is forwarded as a {@code null} byte array, which per the
      *              {@link OperationWithAttributes#setAttribute(String, byte[])} contract removes
      *              any attribute previously stored under {@code name}. An empty value wrapper such as
      *              {@code Optional.empty()} or an empty {@code Nullable} converts to {@code null} bytes
      *              and so removes the attribute too.
      * @return this instance, to allow fluent method chaining
-     * @throws IllegalArgumentException if a chain of value wrappers contains a cycle
+     * @throws IllegalArgumentException if {@code name} is {@code null} or a chain of value wrappers contains a cycle
      * @throws RuntimeException if a value cannot be converted to its string representation
      * @see #getAttribute(String)
-     * @see HBaseExecutor#toRawBytes(Object)
+     * @see #setAttribute(String, byte[])
      */
-    public AOWA setAttribute(final String name, final Object value) throws RuntimeException {
+    public AOWA setAttribute(final String name, final Object value) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(name, "name");
+
         // WHY raw: an attribute is read back as its bytes (getAttribute), never through the legacy-text decoding of a cell, so
         // the cell escape of toValueBytes (a wrapped empty array as "[]", a wrapped "[]" as "[91, 93]") must not apply.
         owa().setAttribute(name, HBaseExecutor.toRawBytes(value));

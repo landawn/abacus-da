@@ -6,17 +6,22 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.nio.CharBuffer;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableMap;
 import java.util.SequencedCollection;
 import java.util.SequencedMap;
 import java.util.SequencedSet;
 import java.util.Set;
+import java.util.SortedMap;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentNavigableMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CopyOnWriteArraySet;
 
 import org.apache.hadoop.hbase.Cell;
@@ -31,7 +36,13 @@ import com.landawn.abacus.da.hbase.annotation.ColumnFamily;
 import com.landawn.abacus.util.HBaseColumn;
 import com.landawn.abacus.util.ImmutableBiMap;
 import com.landawn.abacus.util.ImmutableCollection;
+import com.landawn.abacus.util.ImmutableList;
+import com.landawn.abacus.util.ImmutableMap;
+import com.landawn.abacus.util.ImmutableNavigableMap;
+import com.landawn.abacus.util.ImmutableNavigableSet;
+import com.landawn.abacus.util.ImmutableSet;
 import com.landawn.abacus.util.ImmutableSortedMap;
+import com.landawn.abacus.util.ImmutableSortedSet;
 
 class HBaseVersionedContainerTest {
     private static final List<HBaseColumn<Integer>> EXPECTED = List.of(HBaseColumn.valueOf(70, 70), HBaseColumn.valueOf(9, 9));
@@ -287,6 +298,112 @@ class HBaseVersionedContainerTest {
         final Versions row = read(cell("copySet", 70, "1"), cell("copy_set", 70, "70"), cell("copy_set", 9, ""));
         assertInstanceOf(CopyOnWriteArraySet.class, row.copySet);
         assertEquals(List.of(EXPECTED.getFirst(), HBaseColumn.<Integer> valueOf(null, 9)), List.copyOf(row.copySet));
+    }
+
+    @Test
+    void allSevenImmutableVersionContainersAreFinishedForRecordsAndBeans() {
+        final List<Cell> cells = new ArrayList<>();
+        for (final String q : List.of("imList", "imSet", "imSortedSet", "imNavSet", "imMap", "imSortedMap", "imNavMap")) {
+            cells.add(cell(q, 10, "10"));
+            cells.add(cell(q, 2, "2"));
+        }
+        cells.sort(CellComparator.getInstance());
+        final Result result = Result.create(cells);
+
+        final AllImmutableRecord rec = HBaseExecutor.toEntity(result, AllImmutableRecord.class);
+        assertInstanceOf(ImmutableList.class, rec.imList());
+        assertInstanceOf(ImmutableSet.class, rec.imSet());
+        assertInstanceOf(ImmutableSortedSet.class, rec.imSortedSet());
+        assertInstanceOf(ImmutableNavigableSet.class, rec.imNavSet());
+        assertInstanceOf(ImmutableMap.class, rec.imMap());
+        assertInstanceOf(ImmutableSortedMap.class, rec.imSortedMap());
+        assertInstanceOf(ImmutableNavigableMap.class, rec.imNavMap());
+
+        assertEquals(List.of(HBaseColumn.valueOf(10, 10), HBaseColumn.valueOf(2, 2)), List.copyOf(rec.imList()));
+        assertEquals(2, rec.imSet().size());
+        assertEquals(2, rec.imSortedSet().size());
+        assertEquals(2, rec.imNavSet().size());
+        assertEquals(Map.of(2L, HBaseColumn.valueOf(2, 2), 10L, HBaseColumn.valueOf(10, 10)), rec.imMap());
+        assertEquals(List.of("2", "10"), List.copyOf(rec.imSortedMap().keySet()));
+        assertEquals(List.of("2", "10"), List.copyOf(rec.imNavMap().keySet()));
+
+        final AllImmutableBean bean = HBaseExecutor.toEntity(result, AllImmutableBean.class);
+        assertEquals("row", bean.getId());
+        assertInstanceOf(ImmutableList.class, bean.imList);
+        assertInstanceOf(ImmutableSet.class, bean.imSet);
+        assertInstanceOf(ImmutableSortedSet.class, bean.imSortedSet);
+        assertInstanceOf(ImmutableNavigableSet.class, bean.imNavSet);
+        assertInstanceOf(ImmutableMap.class, bean.imMap);
+        assertInstanceOf(ImmutableSortedMap.class, bean.imSortedMap);
+        assertInstanceOf(ImmutableNavigableMap.class, bean.imNavMap);
+        assertEquals(List.of("2", "10"), List.copyOf(bean.imSortedMap.keySet()));
+        assertEquals(List.of("2", "10"), List.copyOf(bean.imNavMap.keySet()));
+    }
+
+    @Test
+    void versionTextOrderSupportsCharSequenceLookupsWithoutClassCastException() {
+        final List<Cell> cells = new ArrayList<>(List.of(cell("sortedCs", 10, "10"), cell("sortedCs", 2, "2"), cell("navCs", 10, "10"), cell("navCs", 2, "2"),
+                cell("concCs", 10, "10"), cell("concCs", 2, "2"), cell("cowList", 10, "10"), cell("cowList", 2, "2"), cell("cow_list", 10, "100")));
+        cells.sort(CellComparator.getInstance());
+
+        final CharSequenceVersions row = HBaseExecutor.toEntity(Result.create(cells), CharSequenceVersions.class);
+        assertEquals(List.of("2", "10"), List.copyOf(row.sortedCs.keySet()));
+        assertEquals(List.of("2", "10"), List.copyOf(row.navCs.keySet()));
+        assertEquals(List.of("2", "10"), List.copyOf(row.concCs.keySet()));
+
+        // Lookup with non-String CharSequence implementations (StringBuilder, CharBuffer) must not throw ClassCastException.
+        assertEquals(HBaseColumn.valueOf(10, 10), row.sortedCs.get(new StringBuilder("10")));
+        assertEquals(HBaseColumn.valueOf(2, 2), row.sortedCs.get(CharBuffer.wrap("2")));
+        assertEquals(HBaseColumn.valueOf(10, 10), row.navCs.get(new StringBuilder("10")));
+        assertEquals(HBaseColumn.valueOf(2, 2), row.concCs.get(new StringBuilder("2")));
+        assertTrue(row.sortedCs.containsKey(new StringBuilder("10")));
+
+        // CopyOnWriteArrayList with needsMerge=true preserves merged versions cleanly.
+        assertEquals(List.of(HBaseColumn.valueOf(100, 10), HBaseColumn.valueOf(2, 2)), row.cowList);
+    }
+
+    @ColumnFamily("f")
+    public record AllImmutableRecord(ImmutableList<HBaseColumn<Integer>> imList, ImmutableSet<HBaseColumn<Integer>> imSet,
+            ImmutableSortedSet<HBaseColumn<Integer>> imSortedSet, ImmutableNavigableSet<HBaseColumn<Integer>> imNavSet,
+            ImmutableMap<Long, HBaseColumn<Integer>> imMap, ImmutableSortedMap<String, HBaseColumn<Integer>> imSortedMap,
+            ImmutableNavigableMap<String, HBaseColumn<Integer>> imNavMap) {
+    }
+
+    @ColumnFamily("f")
+    public static class AllImmutableBean {
+        private String id;
+        public ImmutableList<HBaseColumn<Integer>> imList;
+        public ImmutableSet<HBaseColumn<Integer>> imSet;
+        public ImmutableSortedSet<HBaseColumn<Integer>> imSortedSet;
+        public ImmutableNavigableSet<HBaseColumn<Integer>> imNavSet;
+        public ImmutableMap<Long, HBaseColumn<Integer>> imMap;
+        public ImmutableSortedMap<String, HBaseColumn<Integer>> imSortedMap;
+        public ImmutableNavigableMap<String, HBaseColumn<Integer>> imNavMap;
+
+        public String getId() {
+            return id;
+        }
+
+        public void setId(final String id) {
+            this.id = id;
+        }
+    }
+
+    @ColumnFamily("f")
+    public static class CharSequenceVersions {
+        private String id;
+        public SortedMap<CharSequence, HBaseColumn<Integer>> sortedCs;
+        public NavigableMap<CharSequence, HBaseColumn<Integer>> navCs;
+        public ConcurrentNavigableMap<CharSequence, HBaseColumn<Integer>> concCs;
+        public CopyOnWriteArrayList<HBaseColumn<Integer>> cowList;
+
+        public String getId() {
+            return id;
+        }
+
+        public void setId(final String id) {
+            this.id = id;
+        }
     }
 
     private static Versions roundTrip(final Versions row) {

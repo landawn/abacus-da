@@ -14,7 +14,6 @@
 
 package com.landawn.abacus.da.mongodb;
 
-import java.lang.reflect.Array;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.GenericArrayType;
@@ -428,7 +427,7 @@ public abstract class MongoDBBase {
 
     /**
      * Shared {@link CodecRegistry} combining the MongoDB default codecs with the bean-aware
-     * {@link GeneralCodecRegistry}. Subclasses use this registry when configuring collections so
+     * {@code GeneralCodecRegistry}. Subclasses use this registry when configuring collections so
      * arbitrary POJOs can be transparently (de)serialized to/from BSON.
      */
     protected static final CodecRegistry codecRegistry = CodecRegistries.fromRegistries(MongoClientSettings.getDefaultCodecRegistry(),
@@ -1539,20 +1538,9 @@ public abstract class MongoDBBase {
             };
         }
 
-        /** Mirrors the driver's builder helper: a Bson value is rendered directly, any other value through its codec. */
-        private static void writeEncodedValue(final BsonWriter writer, final Object value, final CodecRegistry registry) {
-            if (value == null) {
-                writer.writeNull();
-            } else if (value instanceof final Bson bson) {
-                registry.get(BsonDocument.class).encode(writer, bson.toBsonDocument(BsonDocument.class, registry), EncoderContext.builder().build());
-            } else {
-                writeCodecValue(writer, value, registry);
-            }
-        }
-
-        @SuppressWarnings({ "rawtypes", "unchecked" })
-        private static void writeCodecValue(final BsonWriter writer, final Object value, final CodecRegistry registry) {
-            ((Codec) registry.get(value.getClass())).encode(writer, value, EncoderContext.builder().build());
+        /** Mirrors the driver's builder helper by rendering a snapshotted {@link Bson} value directly. */
+        private static void writeEncodedValue(final BsonWriter writer, final Bson value, final CodecRegistry registry) {
+            registry.get(BsonDocument.class).encode(writer, value.toBsonDocument(BsonDocument.class, registry), DEFAULT_ENCODER_CONTEXT);
         }
 
         /** Keep dedicated BSON codecs on their native values. Share inputs of the driver's container and filter codecs. */
@@ -1798,7 +1786,8 @@ public abstract class MongoDBBase {
      * @throws CodecConfigurationException if a nested driver-built filter or one of its values has no usable codec
      * @see org.bson.BSONObject
      */
-    public static String toJson(final BSONObject bsonObject) throws IllegalArgumentException, ParsingException, UncheckedIOException {
+    public static String toJson(final BSONObject bsonObject)
+            throws IllegalArgumentException, CodecConfigurationException, ParsingException, UncheckedIOException {
         N.checkArgNotNull(bsonObject, cs.bsonObject);
 
         return mapToJson(bsonObject instanceof Map ? bsonObject : bsonObject.toMap());
@@ -1824,11 +1813,14 @@ public abstract class MongoDBBase {
      * dbObj.put("_id", new ObjectId("507f1f77bcf86cd799439011"));
      * MongoDB.toJson(dbObj);
      * // returns {"name": "Charlie", "age": 28, "_id": "507f1f77bcf86cd799439011"}
+     *
+     * // A null argument is rejected:
+     * MongoDB.toJson((BasicDBObject) null);              // throws IllegalArgumentException
      * }</pre>
      *
-     * @param bsonObject the BasicDBObject to convert to JSON; may be {@code null}
-     * @return the JSON string representation of the BasicDBObject, or an empty string if
-     *         {@code bsonObject} is {@code null}
+     * @param bsonObject the BasicDBObject to convert to JSON; must not be {@code null}
+     * @return the JSON string representation of the BasicDBObject
+     * @throws IllegalArgumentException if {@code bsonObject} is {@code null}
      * @throws ParsingException if a document contains a cycle, exceeds the JSON nesting limit, has duplicate map keys under
      *         equality comparison, or has an unsupported structure
      * @throws UncheckedIOException if a value serializer cannot read an underlying stream or reader while generating JSON
@@ -1836,7 +1828,10 @@ public abstract class MongoDBBase {
      * @see com.mongodb.BasicDBObject
      * @see #toJson(BSONObject)
      */
-    public static String toJson(final BasicDBObject bsonObject) throws ParsingException, UncheckedIOException {
+    public static String toJson(final BasicDBObject bsonObject)
+            throws IllegalArgumentException, CodecConfigurationException, ParsingException, UncheckedIOException {
+        N.checkArgNotNull(bsonObject, cs.bsonObject);
+
         return mapToJson(bsonObject);
     }
 
@@ -2121,7 +2116,7 @@ public abstract class MongoDBBase {
      * @see #toBSONObject(Object...)
      * @see #toDocument(Object)
      */
-    public static BasicBSONObject toBSONObject(final Object obj) throws IllegalArgumentException, RuntimeException {
+    public static BasicBSONObject toBSONObject(final Object obj) throws IllegalArgumentException, CodecConfigurationException, RuntimeException {
         return fillDocument(obj, new BasicBSONObject());
     }
 
@@ -2159,7 +2154,7 @@ public abstract class MongoDBBase {
      * @see #toBSONObject(Object)
      * @see BasicBSONObject
      */
-    public static BasicBSONObject toBSONObject(final Object... a) throws IllegalArgumentException, RuntimeException {
+    public static BasicBSONObject toBSONObject(final Object... a) throws IllegalArgumentException, CodecConfigurationException, RuntimeException {
         if (N.isEmpty(a)) {
             return new BasicBSONObject();
         }
@@ -2211,7 +2206,7 @@ public abstract class MongoDBBase {
      * @see #toDBObject(Object...)
      * @see #toBSONObject(Object)
      */
-    public static BasicDBObject toDBObject(final Object obj) throws IllegalArgumentException, RuntimeException {
+    public static BasicDBObject toDBObject(final Object obj) throws IllegalArgumentException, CodecConfigurationException, RuntimeException {
         return fillDocument(obj, new BasicDBObject());
     }
 
@@ -2252,7 +2247,7 @@ public abstract class MongoDBBase {
      * @see #toDBObject(Object)
      * @see BasicDBObject
      */
-    public static BasicDBObject toDBObject(final Object... a) throws IllegalArgumentException, RuntimeException {
+    public static BasicDBObject toDBObject(final Object... a) throws IllegalArgumentException, CodecConfigurationException, RuntimeException {
         if (N.isEmpty(a)) {
             return new BasicDBObject();
         }
@@ -2309,11 +2304,25 @@ public abstract class MongoDBBase {
                     }
                 }
             } else {
-                for (final PropInfo propInfo : ParserUtil.getBeanInfo(bean.getClass()).propInfoList) {
-                    final Object value = propInfo.getPropValue(bean);
+                // Match toDocument's getter enumeration and empty-property validation so toDocument, toBSONObject,
+                // and toDBObject inspect the exact same bean properties and reject getter-less beans consistently.
+                final Map<String, Method> getters = Beans.getPropGetters(bean.getClass());
+
+                if (getters.isEmpty()) {
+                    throw new IllegalArgumentException("No property getter/setter method found in the specified entity: " + bean.getClass().getCanonicalName());
+                }
+
+                final ParserUtil.BeanInfo beanInfo = ParserUtil.getBeanInfo(bean.getClass());
+
+                for (final Map.Entry<String, Method> entry : getters.entrySet()) {
+                    final Object value = Beans.getPropValue(bean, entry.getValue());
 
                     if (value != null) {
-                        output.put(propInfo.name, propInfo.jsonXmlType.isBean() ? deepPropertyValue(value, path, propInfo.jsonXmlType.reflectType()) : value);
+                        final PropInfo propInfo = beanInfo.getPropInfo(entry.getKey());
+                        final boolean nestedBean = propInfo != null ? propInfo.jsonXmlType.isBean() : isNestedEntity(value);
+                        final java.lang.reflect.Type propReflectType = propInfo != null ? propInfo.jsonXmlType.reflectType()
+                                : entry.getValue().getGenericReturnType();
+                        output.put(entry.getKey(), nestedBean ? deepPropertyValue(value, path, propReflectType) : value);
                     }
                 }
             }
@@ -2786,7 +2795,7 @@ public abstract class MongoDBBase {
      * @see #_ID
      * @see com.landawn.abacus.annotation.Id
      */
-    public static <T> T toEntity(final Document doc, final Class<T> rowType) throws IllegalArgumentException, RuntimeException {
+    public static <T> T toEntity(final Document doc, final Class<T> rowType) throws IllegalArgumentException, CodecConfigurationException, RuntimeException {
         N.checkArgNotNull(rowType, cs.rowType);
 
         if (doc == null) {
@@ -3029,7 +3038,7 @@ public abstract class MongoDBBase {
                 final PropertyRead rule = rules.isEmpty() ? null : rules.get(property.name);
                 if (conversions != null || rule != null && rule.inspects(value) || value instanceof Map || value instanceof Iterable
                         || value instanceof Object[] || value instanceof Binary || value instanceof ByteBuffer || value instanceof byte[]
-                        || value instanceof Date || value instanceof BsonRegularExpression || value instanceof BsonTimestamp) {
+                        || value instanceof Date || value instanceof Decimal128 || value instanceof BsonRegularExpression || value instanceof BsonTimestamp) {
                     final PropertyBinding binding = conversions == null ? null : conversions.bindings().get(property.name);
                     value = convertProperty(value, property, binding, rule, false, conversions != null && conversions.convertEveryValue(), path);
                 }
@@ -3276,12 +3285,13 @@ public abstract class MongoDBBase {
             converted = toDeclaredType(value, propType, declaredType, path);
         } else if (!(value instanceof Map || value instanceof Iterable || value instanceof Object[] || value instanceof Date
                 || value instanceof BsonRegularExpression || value instanceof BsonTimestamp)) {
+            final Object exact = exactDecimalSource(value, propInfo.clazz);
             if (propType == propInfo.jsonXmlType) {
-                return value;
+                return exact;
             }
 
             // (an Iterable<T> property: converted below as the bean mapping converts it for a List<T> property)
-            converted = value;
+            converted = exact;
         } else if (value instanceof Map && holdsBeanElements(propType)) {
             // WHY: a single embedded document stored for a List<Inner>, Set<Inner> or Inner[] property was wrapped and mapped
             // onto the bean by Beans.mapToBean, which skips the rules every other read of a document as a bean applies
@@ -3978,14 +3988,14 @@ public abstract class MongoDBBase {
 
     /** {@code key} as a collision message names it: text in double quotes, any other value as its text. */
     private static String describeStoredKey(final Object key) {
-        return key instanceof String ? "\"" + key + "\"" : String.valueOf(key);
+        return key instanceof String ? "\"" + key + "\"" : safeDescribe(key);
     }
 
     /**
      * BSON containers must be encoded by the driver. Converting each entry to a BsonValue separately
      * rejects nulls and cannot create the immutable raw document and array implementations.
      */
-    private static List<Type<?>> boundTypeArguments(final Class<?> cls) {
+    static List<Type<?>> boundTypeArguments(final Class<?> cls) {
         return BsonValue.class.isAssignableFrom(cls) ? List.of() : ContainerTypes.boundArguments(cls);
     }
 
@@ -4341,7 +4351,7 @@ public abstract class MongoDBBase {
         return binding != null && binding.declaration() != null ? binding.declaration() : rule == null ? null : rule.ownerBoundType();
     }
 
-    private static java.lang.reflect.Type boundReflectArgument(final Class<?> cls, final int index) {
+    static java.lang.reflect.Type boundReflectArgument(final Class<?> cls, final int index) {
         return BsonValue.class.isAssignableFrom(cls) ? null : ContainerTypes.boundReflectArgument(cls, index);
     }
 
@@ -4373,7 +4383,7 @@ public abstract class MongoDBBase {
      *         same collection type, as with a single value for {@code Children extends ArrayList<Children>}
      * @throws RuntimeException if a bean cannot be constructed or its property mapping fails
      */
-    private static Object toDeclaredElement(final Object element, final Type<?> type, final java.lang.reflect.Type reflectType)
+    static Object toDeclaredElement(final Object element, final Type<?> type, final java.lang.reflect.Type reflectType)
             throws IllegalArgumentException, RuntimeException {
         return toDeclaredElement(element, type, reflectType, null);
     }
@@ -4449,9 +4459,19 @@ public abstract class MongoDBBase {
         if (converted != element || cls.isInstance(element)) {
             return converted;
         } else if ((type.isCollection() || type.isObjectArray()) && !(element instanceof Collection || element instanceof Object[])) {
-            if (element instanceof final String text && holdsDateTimeElements(type) && !involvesBoundContainer(type)) {
-                // single text where a collection or array of a date-time class is declared: by one rule wherever it is declared
-                return dateTimeCollectionOfText(text, type, reflectType);
+            if (element instanceof final String text) {
+                if (isByteBufferCollectionType(type)) {
+                    // Match mutable beans: base64 text stored for a collection of ByteBuffers becomes readable buffers,
+                    // and blank text becomes null (or an empty wrapper).
+                    return buffersOfText(text, type);
+                } else if (holdsDateTimeElements(type) && !involvesBoundContainer(type)) {
+                    // single text where a collection or array of a date-time class is declared: by one rule wherever it is declared
+                    return dateTimeCollectionOfText(text, type, reflectType);
+                } else if (text.isBlank() && !acceptsStringElement(type, reflectType)) {
+                    // Match mutable bean mapping: blank text for a collection/array whose elements do not accept String
+                    // (e.g. record R(List<Integer>)) reads as null rather than [null] or a parse error.
+                    return null;
+                }
             }
 
             // a single value (a document too) where a collection or an array is declared: wrapped, then converted as type.
@@ -4514,10 +4534,25 @@ public abstract class MongoDBBase {
     private static void checkSingleValue(final Object value, final Type<?> type, final java.lang.reflect.Type declaration) {
         if (elementKind(type, declaration) == ElementKind.RECURSIVE) {
             final String description = value instanceof final StoredJson token ? "stored value " + token.source()
-                    : ClassUtil.getCanonicalClassName(value.getClass()) + " value " + value;
+                    : ClassUtil.getCanonicalClassName(value.getClass()) + " value " + safeDescribe(value);
             throw new IllegalArgumentException("Cannot convert " + description + " to " + type.name()
                     + ": a single value cannot be wrapped into a collection type whose element type is a collection type without end");
         }
+    }
+
+    /** Tests whether the element type of a collection or object-array declaration can hold a {@link String} directly. */
+    private static boolean acceptsStringElement(final Type<?> type, final java.lang.reflect.Type reflectType) {
+        final Type<?> container = isIterableType(type) ? asListType(type) : type;
+        if (container.isObjectArray()) {
+            return container.elementType().javaType().isAssignableFrom(String.class);
+        }
+        if (container.isCollection()) {
+            final ContainerTypes.OwnerArguments owner = BsonValue.class.isAssignableFrom(container.javaType()) ? null
+                    : ContainerTypes.ownerArguments(container, reflectType);
+            final List<Type<?>> args = owner != null ? owner.arguments() : containerTypeArguments(container);
+            return args.size() != 1 || args.getFirst().javaType().isAssignableFrom(String.class);
+        }
+        return false;
     }
 
     /**
@@ -4723,24 +4758,33 @@ public abstract class MongoDBBase {
 
         if (!ownKey) {
             throw new IllegalArgumentException("Cannot convert an embedded document to " + ClassUtil.getCanonicalClassName(cls) + ": it holds none of the "
-                    + cls.getSimpleName() + " properties " + beanInfo.propNameList + ": " + map);
+                    + cls.getSimpleName() + " properties " + beanInfo.propNameList + ": " + safeDescribe(map));
         }
 
-        final Object data = cls == Binary.class ? map.get("data") : null;
+        Object data = null;
+        if (cls == Binary.class) {
+            // Match bean-property name resolution (e.g. "DATA" as well as "data") so case-folded aliases cannot bypass the binary-data check.
+            final PropInfo dataProp = beanInfo.getPropInfo("data");
+            for (final Map.Entry<?, ?> entry : map.entrySet()) {
+                if (entry.getKey() instanceof final String name && DottedPaths.property(beanInfo, name) == dataProp) {
+                    data = entry.getValue();
+                }
+            }
+        }
         final Object value;
 
         try {
             value = toEntity(map, cls, propConversions(type), true);
         } catch (final NullPointerException e) {
             // a Binary document without its data ({type: 0}, {}): the Binary constructor rejected the null data
-            throw new IllegalArgumentException("Cannot convert an embedded document to " + ClassUtil.getCanonicalClassName(cls) + ": " + map, e);
+            throw new IllegalArgumentException("Cannot convert an embedded document to " + ClassUtil.getCanonicalClassName(cls) + ": " + safeDescribe(map), e);
         }
 
         if (data != null && !(data instanceof Binary || data instanceof byte[] || data instanceof ByteBuffer || data instanceof Collection
                 || data instanceof Object[])) {
             // not binary data (a String, a number, a document), which bean mapping may have read as some bytes: rejected
             throw new IllegalArgumentException(
-                    "Cannot convert an embedded document to " + ClassUtil.getCanonicalClassName(cls) + ": its data is no binary data: " + map);
+                    "Cannot convert an embedded document to " + ClassUtil.getCanonicalClassName(cls) + ": its data is no binary data: " + safeDescribe(map));
         }
 
         return value;
@@ -4797,7 +4841,7 @@ public abstract class MongoDBBase {
 
         if (subType < Byte.MIN_VALUE || subType > 0xFF) {
             throw new IllegalArgumentException("Cannot convert an embedded document to " + ClassUtil.getCanonicalClassName(targetType) + ": its type " + subType
-                    + " is no binary subtype (-128..255): " + map);
+                    + " is no binary subtype (-128..255): " + safeDescribe(map));
         }
 
         return new Binary((byte) subType, bytes);
@@ -5005,9 +5049,9 @@ public abstract class MongoDBBase {
      * it holds, and a value that is not a decimal number (an {@code ObjectId}, a {@code Boolean}, the text {@code "abc"} or
      * {@code " "}, ...) or is one a {@code Decimal128} cannot hold ({@code "1e6145"}, a {@code BigDecimal} 1E+7000) is rejected
      * with an {@link IllegalArgumentException}. Empty text ({@code ""}) is read as {@code null}, as it is for a
-     * {@code BigDecimal} or any other number class (and as {@link GeneralCodec} decodes it).
+     * {@code BigDecimal} or any other number class (and as {@code GeneralCodec} decodes it).
      * A {@link String} enclosed in {@code [...]} requested as an array type whose element type accepts text ({@code String[]},
-     * {@code Object[]}, ...) is parsed as the JSON text earlier versions of {@link GeneralCodec} wrote for an array (leniently:
+     * {@code Object[]}, ...) is parsed as the JSON text earlier versions of {@code GeneralCodec} wrote for an array (leniently:
      * unquoted elements, as in {@code [a, b]}, are read too); when it cannot be parsed as an array it becomes the array's
      * single element, like any other text. A {@link String} requested as {@link Number} itself is parsed as a number (an
      * {@code Integer}, {@code Long}, {@code BigInteger}, {@code Double}, ... as its text requires), since this class stores a
@@ -5018,12 +5062,12 @@ public abstract class MongoDBBase {
      * {@link IllegalArgumentException}, also as an element of a {@code Number[]} (a single such value requested as a
      * {@code Number[]} too). A {@link String} requested
      * as {@link OffsetTime}, {@link Period}, {@link Year}, {@link YearMonth}, {@link MonthDay}, {@link ZoneId},
-     * {@link ZoneOffset}, {@link Locale}, {@link Charset} or {@link BitSet} is parsed as the text {@link GeneralCodec} writes for
+     * {@link ZoneOffset}, {@link Locale}, {@link Charset} or {@link BitSet} is parsed as the text {@code GeneralCodec} writes for
      * one ({@code "09:00+09:00"}, {@code "2020"}, {@code "en_US"}, {@code "{2}"}, ...); other text, and a value of such a class
      * that is no text at all (a boolean, a list, a document other than the earlier {@code TimeZone} form below, an
      * {@code ObjectId}; a number only as stated below, a date only as an {@code OffsetTime}, see above), is rejected with an
      * {@link IllegalArgumentException}. A {@link String} requested as {@link TimeZone} is read as the time zone of that id
-     * ({@code "Europe/Paris"}, {@code "GMT+05:30"}; the text {@link GeneralCodec} writes for a {@code TimeZone}), text that names
+     * ({@code "Europe/Paris"}, {@code "GMT+05:30"}; the text {@code GeneralCodec} writes for a {@code TimeZone}), text that names
      * no zone being rejected with an {@link IllegalArgumentException} rather than read as GMT; the embedded document earlier
      * versions wrote for one ({@code {rawOffset, _id}} or {@code {rawOffset, ID}}, its id as text) is read as the zone its id
      * names. Only the id of a time zone is stored, so the result is the zone {@code TimeZone.getTimeZone} gives it, and a value
@@ -5045,10 +5089,10 @@ public abstract class MongoDBBase {
      * or {@link BsonArray} value too), is returned as one holding its encoded bytes. An embedded document is
      * read as {@link Binary}, {@link Code} or {@link Symbol} only when it holds non-null values of that class's own properties
      * (such as {@code {code: "x"}} for {@code Code}, or {@code {type: 0, data: <binary>}} for {@code Binary}, its data decoded
-     * as a {@code Binary} or bytes and its subtype signed or unsigned, as {@link GeneralCodec} reads it, a subtype outside
+     * as a {@code Binary} or bytes and its subtype signed or unsigned, as {@code GeneralCodec} reads it, a subtype outside
      * {@code -128..255} being rejected with an {@link IllegalArgumentException}), and is then read as the embedded document of
      * a bean property is read (a property, element or record component of one of these driver classes reads an embedded
-     * document by the rule of {@link #toBsonValueClassFromDocument(Map, Class, Type)}, which also reads the empty document of a
+     * document by the rule of {@code toBsonValueClassFromDocument}, which also reads the empty document of a
      * {@code null} state and ignores other keys); any other value requested as one of these classes (or a subclass) is
      * read as the value a {@link Document} field holding it decodes to, so only a value stored as that class converts (a
      * {@code byte[]}, {@link ByteBuffer} or {@link BsonBinary} as {@code Binary}, a {@link BsonJavaScript} as {@code Code}, a
@@ -5085,7 +5129,8 @@ public abstract class MongoDBBase {
      * @throws RuntimeException if numeric conversion overflows the target range, or a registered converter or type handler, or a
      *         bean constructor or setter, throws while converting the selected value
      */
-    protected static <T> T convertBsonValue(final Object value, final Class<T> targetType) throws IllegalArgumentException, RuntimeException {
+    protected static <T> T convertBsonValue(final Object value, final Class<T> targetType)
+            throws IllegalArgumentException, CodecConfigurationException, RuntimeException {
         return convertBsonValue(value, targetType, null);
     }
 
@@ -5120,7 +5165,7 @@ public abstract class MongoDBBase {
             // WHY: N.convert reads the text of any other value as base64, so true became a 3-byte buffer and an ObjectId one of
             // 18 bytes, silently, and a number, a date or a list failed with a misleading base64 error. Binary data (above) and
             // text, the base64 earlier versions wrote for a buffer (N.stringOf), are read; anything else is rejected.
-            throw new IllegalArgumentException("Cannot convert " + ClassUtil.getCanonicalClassName(value.getClass()) + " value " + value
+            throw new IllegalArgumentException("Cannot convert " + ClassUtil.getCanonicalClassName(value.getClass()) + " value " + safeDescribe(value)
                     + " to java.nio.ByteBuffer: only binary data or the base64 text of one is read as a ByteBuffer");
         } else if (value instanceof final String text && (targetType == ByteBuffer.class || targetType == ByteBuffer[].class)) {
             // the base64 text earlier versions wrote for a buffer (or the JSON array text of such text for a ByteBuffer[]), as
@@ -5130,7 +5175,7 @@ public abstract class MongoDBBase {
                 && !fitsEpochMillis(number)) {
             // WHY: a number is read as the epoch milliseconds of the instant (see below), and N.convert saturated one a long
             // cannot hold (1e300 became the millisecond Long.MAX_VALUE, a year near 292278994) and read NaN as the epoch.
-            throw new IllegalArgumentException("Cannot convert " + ClassUtil.getCanonicalClassName(value.getClass()) + " value " + value + " to "
+            throw new IllegalArgumentException("Cannot convert " + ClassUtil.getCanonicalClassName(value.getClass()) + " value " + safeDescribe(value) + " to "
                     + ClassUtil.getCanonicalClassName(targetType) + ": not a number of epoch milliseconds a long can hold");
         } else if (value != null && isUtcDateTimeClass(targetType)
                 && (value.getClass() == Date.class || value instanceof Number && targetType != OffsetTime.class)) {
@@ -5146,7 +5191,7 @@ public abstract class MongoDBBase {
             // than the same instant stored as a BSON date, and as another day or time of day for the local classes. It is the
             // instant N.convert reads the number as (its epoch milliseconds, a fraction dropped), in UTC like the date. (A
             // number requested as OffsetTime stays rejected, see writtenTextClassOf.)
-            final long millis = value instanceof final Date date ? date.getTime() : N.convert(value, Date.class).getTime();
+            final long millis = value instanceof final Date date ? date.getTime() : epochMillis((Number) value);
 
             if (targetType == Calendar.class || targetType == GregorianCalendar.class) {
                 final GregorianCalendar calendar = new GregorianCalendar(TimeZone.getTimeZone(ZoneOffset.UTC));
@@ -5204,15 +5249,13 @@ public abstract class MongoDBBase {
             // WHY: N.convert takes the text of any other value (a boolean, a date, a document, a list, an ObjectId) for the
             // abstract Number and failed with UnsupportedOperationException ("No public static method or constructor found in
             // java.lang.Number"), where a value that cannot be converted is documented to be rejected with this exception.
-            throw new IllegalArgumentException("Cannot convert " + ClassUtil.getCanonicalClassName(value.getClass()) + " value " + value
+            throw new IllegalArgumentException("Cannot convert " + ClassUtil.getCanonicalClassName(value.getClass()) + " value " + safeDescribe(value)
                     + " to java.lang.Number: only a number or its text is read as a Number");
         } else if (value instanceof final String text && targetType != null && isWrittenTextClass(targetType)) {
             // WHY: GeneralCodec writes such a value as its N.stringOf text ("09:00+09:00", "2020", "en_US", "{2}"), which N.convert
             // cannot read back (it returns the String itself: "Conversion returned java.lang.String"), so an entity with such a
             // property, a List<Year> element or a single value written through the codec registry could not be read back from a
             // Document. Parse it as GeneralCodec.decode does.
-            checkTimeZoneTarget(targetType);
-
             final Object parsed;
 
             try {
@@ -5246,6 +5289,9 @@ public abstract class MongoDBBase {
             // a value that cannot be converted is documented to be rejected with an IllegalArgumentException.
             throw nonTextValue(value, targetType);
         } else if (value != null && targetType != null && BsonValue.class.isAssignableFrom(targetType) && !targetType.isInstance(value)) {
+            // Guard against cyclic containers before encoding through the driver's codecs, which do not track cycles.
+            checkAcyclicBsonValue(value, targetType);
+
             // Check a native BSON value by the same rules as a Java value encoded by the driver.
             // Reflectively copying a regular expression or binary to BsonInt32 produced a spurious zero.
             final BsonValue bsonValue;
@@ -5273,7 +5319,7 @@ public abstract class MongoDBBase {
                 return N.convert(bsonValue, targetType);
             }
 
-            throw new IllegalArgumentException("Cannot convert " + ClassUtil.getCanonicalClassName(value.getClass()) + " value " + value + " to "
+            throw new IllegalArgumentException("Cannot convert " + ClassUtil.getCanonicalClassName(value.getClass()) + " value " + safeDescribe(value) + " to "
                     + ClassUtil.getCanonicalClassName(targetType) + ": it is stored as a BSON " + bsonValue.getBsonType());
         } else if (value instanceof final Map<?, ?> fields && targetType != null && !targetType.isInstance(value) && isBsonValueClass(targetType)) {
             final Map<String, Object> map = documentFields(fields);
@@ -5295,7 +5341,8 @@ public abstract class MongoDBBase {
                     return targetType.cast(subclassValue);
                 }
 
-                throw new IllegalArgumentException("Cannot convert an embedded document to " + ClassUtil.getCanonicalClassName(targetType) + ": " + value);
+                throw new IllegalArgumentException(
+                        "Cannot convert an embedded document to " + ClassUtil.getCanonicalClassName(targetType) + ": " + safeDescribe(value));
             } else if (isUserBsonValueSubclass(targetType)) {
                 // A legacy document must meet the same constructor contract as the native BSON value.
                 // Mapping it straight into the subclass lets a constructor rewrite a script, change a
@@ -5304,7 +5351,8 @@ public abstract class MongoDBBase {
                         : Symbol.class.isAssignableFrom(targetType) ? Symbol.class : Code.class;
                 return convertBsonValue(convertBsonValue(map, driverType, path), targetType, path);
             } else if (!isBsonValueBeanDocument(map, targetType)) {
-                throw new IllegalArgumentException("Cannot convert an embedded document to " + ClassUtil.getCanonicalClassName(targetType) + ": " + value);
+                throw new IllegalArgumentException(
+                        "Cannot convert an embedded document to " + ClassUtil.getCanonicalClassName(targetType) + ": " + safeDescribe(value));
             }
 
             // Read as the embedded document of a bean property is read (as a Binary, Code or Symbol element, property or record
@@ -5312,10 +5360,13 @@ public abstract class MongoDBBase {
             try {
                 return toEntity(map, targetType, propConversions(N.typeOf(targetType)), true, new ReadPath(value, path));
             } catch (final RuntimeException e) {
-                throw new IllegalArgumentException("Cannot convert an embedded document to " + ClassUtil.getCanonicalClassName(targetType) + ": " + value, e);
+                throw new IllegalArgumentException(
+                        "Cannot convert an embedded document to " + ClassUtil.getCanonicalClassName(targetType) + ": " + safeDescribe(value), e);
             }
-        } else if (value != null && targetType != null && !targetType.isInstance(value) && isBsonValueClass(targetType)
-                && !BsonValue.class.isAssignableFrom(targetType)) {
+        } else if (value != null && targetType != null && !targetType.isInstance(value) && isBsonValueClass(targetType)) {
+            // Guard against cyclic containers before encoding through DocumentCodec.
+            checkAcyclicBsonValue(value, targetType);
+
             // WHY: N.convert parses the text of any other value as the JSON of the bean-like properties of Binary, Code or Symbol:
             // an ObjectId _id or a String read as Binary (an _id-only document of a projection read into a Binary Dataset column
             // or single value) failed with the abacus ParsingException ("Can't parse: ..."), not the documented
@@ -5334,7 +5385,7 @@ public abstract class MongoDBBase {
                 return targetType.cast(subclassValue);
             }
 
-            throw new IllegalArgumentException("Cannot convert " + ClassUtil.getCanonicalClassName(value.getClass()) + " value " + value + " to "
+            throw new IllegalArgumentException("Cannot convert " + ClassUtil.getCanonicalClassName(value.getClass()) + " value " + safeDescribe(value) + " to "
                     + ClassUtil.getCanonicalClassName(targetType) + ": it is stored as a BSON " + holder.get(_ID).getBsonType());
         } else if (value instanceof final Map<?, ?> map && targetType != null && !targetType.isInstance(value) && N.typeOf(targetType).isBean()
                 && isConcreteOrHasBuilder(targetType)) {
@@ -5429,11 +5480,24 @@ public abstract class MongoDBBase {
         } else if (value != null && targetType != null && !boundTypeArguments(targetType).isEmpty()) {
             // A container class binding its element or value type (LongList extends ArrayList<Long>): N.convert kept the decoded
             // Integers, as its Type reports Object type arguments. Convert the elements as for such a bean property. A single
-            // value (the int32 field of a document read by toList as a LongList) is first wrapped by N.convert, which kept it as an
-            // Integer element. A document requested as such a collection class is a single value too: kept as the map it is, it
-            // was wrapped unconverted afterwards (a Document in a LongList).
-            final boolean ofTargetKind = Map.class.isAssignableFrom(targetType) ? value instanceof Map : value instanceof Collection;
-            final Object container = ofTargetKind ? value : N.convert(value, targetType);
+            // value (the int32 field of a document read by toList as a LongList) is first wrapped before element conversion.
+            final List<Type<?>> bound = boundTypeArguments(targetType);
+            final boolean isMap = Map.class.isAssignableFrom(targetType);
+            final boolean ofTargetKind = isMap ? value instanceof Map : value instanceof Collection || value instanceof Object[];
+            final Object container;
+            if (ofTargetKind) {
+                container = value;
+            } else if (!isMap && value instanceof final String text) {
+                // Bound collection classes (BigDecList, IntList, StrList) bind their element type via inheritance; passing
+                // text through N.convert(text, targetType) first would only see the raw collection and parse numbers
+                // generically or split on commas (losing scale on "1.00", truncating "1.1", stripping "007", splitting "1, 2").
+                if (text.isBlank() && bound.size() == 1 && !bound.getFirst().javaType().isAssignableFrom(String.class)) {
+                    return null;
+                }
+                container = Collections.singletonList(text);
+            } else {
+                container = N.convert(value, targetType);
+            }
             final Object converted = toDeclaredType(container, N.typeOf(targetType), null, path);
 
             return targetType.isInstance(converted) ? targetType.cast(converted) : N.convert(converted, targetType);
@@ -5454,13 +5518,15 @@ public abstract class MongoDBBase {
             try {
                 return number instanceof Decimal128 ? targetType.cast(number) : N.convert(number, targetType);
             } catch (final NumberFormatException e) {
-                throw new IllegalArgumentException("Cannot convert " + ClassUtil.getCanonicalClassName(value.getClass()) + " value " + value + " to "
-                        + ClassUtil.getCanonicalClassName(targetType) + ": not a decimal number a Decimal128 can hold (" + e.getMessage() + ")", e);
+                throw new IllegalArgumentException("Cannot convert " + ClassUtil.getCanonicalClassName(value.getClass()) + " value " + safeDescribe(value)
+                        + " to " + ClassUtil.getCanonicalClassName(targetType) + ": not a decimal number a Decimal128 can hold (" + e.getMessage() + ")", e);
             }
         }
 
+        final Object source = exactDecimalSource(value, targetType);
+
         try {
-            return N.convert(value, targetType);
+            return N.convert(source, targetType);
         } catch (final DateTimeException e) {
             // WHY: a value that cannot be read as a java.time class (the text "abc" as a LocalDate, true as a ZonedDateTime)
             // failed with a bare DateTimeParseException, not the documented IllegalArgumentException that the same value
@@ -5470,12 +5536,135 @@ public abstract class MongoDBBase {
     }
 
     /**
+     * Extracts epoch milliseconds (dropping any fraction) without narrowing {@link Decimal128} through its 53-bit
+     * {@code doubleValue()} or allocating a temporary {@link Date}.
+     */
+    private static long epochMillis(final Number number) {
+        if (number instanceof final Decimal128 decimal128) {
+            try {
+                return decimal128.bigDecimalValue().longValue();
+            } catch (final ArithmeticException e) {
+                // Decimal128 negative zero (-0.0) has no BigDecimal form; its epoch milliseconds are 0L.
+                return 0L;
+            }
+        } else if (number instanceof final BigDecimal bigDecimal) {
+            return bigDecimal.longValue();
+        }
+
+        return number.longValue();
+    }
+
+    /**
+     * Converts a finite {@link Decimal128} to an exact {@link BigDecimal} (mapping {@code -0.0} to {@link BigDecimal#ZERO})
+     * when targeting a non-floating, non-text scalar type so 64-bit integers and epoch instants do not lose precision
+     * through {@link Decimal128#doubleValue()}.
+     */
+    private static Object exactDecimalSource(final Object value, final Class<?> targetType) {
+        if (value instanceof final Decimal128 decimal128 && targetType != null && !targetType.isInstance(decimal128) && targetType != String.class
+                && targetType != CharSequence.class && targetType != Boolean.class && targetType != boolean.class && targetType != Double.class
+                && targetType != double.class && targetType != Float.class && targetType != float.class && !targetType.isArray()
+                && !Collection.class.isAssignableFrom(targetType) && !Map.class.isAssignableFrom(targetType) && !decimal128.isNaN()
+                && !decimal128.isInfinite()) {
+            try {
+                return decimal128.bigDecimalValue();
+            } catch (final ArithmeticException e) {
+                return BigDecimal.ZERO;
+            }
+        }
+
+        return value;
+    }
+
+    /**
+     * Rejects cyclic or excessively nested containers before handing them to a BSON codec that recurses without
+     * cycle tracking (such as {@code DocumentCodec} or {@code BsonDocumentCodec}), avoiding {@link StackOverflowError}.
+     */
+    private static void checkAcyclicBsonValue(final Object root, final Class<?> targetType) throws IllegalArgumentException {
+        if (root != null && (root instanceof Map || root instanceof Collection || root instanceof Object[] || root instanceof CodeWithScope
+                || root instanceof BsonJavaScriptWithScope) && isCyclicOrTooDeep(root, new IdentityHashMap<>(4), 0)) {
+            throw new IllegalArgumentException("Cannot convert cyclic or excessively nested " + ClassUtil.getCanonicalClassName(root.getClass()) + " to "
+                    + ClassUtil.getCanonicalClassName(targetType));
+        }
+    }
+
+    /**
+     * Formats a rejected value for an exception message without risking a {@link StackOverflowError} on cyclic
+     * containers or propagating an exception from a custom {@code toString()}. Non-cyclic values keep their normal
+     * string representation; cyclic, excessively nested, or throwing values fall back to
+     * {@link RowContainers#describeRejected(Object)}.
+     */
+    private static String safeDescribe(final Object value) {
+        if (value == null) {
+            return "null";
+        }
+
+        try {
+            if ((value instanceof Map || value instanceof Collection || value instanceof Object[] || value instanceof CodeWithScope
+                    || value instanceof BsonJavaScriptWithScope) && isCyclicOrTooDeep(value, new IdentityHashMap<>(4), 0)) {
+                return RowContainers.describeRejected(value);
+            }
+
+            return value.toString();
+        } catch (final RuntimeException | StackOverflowError e) {
+            return RowContainers.describeRejected(value);
+        }
+    }
+
+    private static boolean isCyclicOrTooDeep(final Object node, final IdentityHashMap<Object, Boolean> active, final int depth) {
+        if (node == null) {
+            return false;
+        }
+
+        final boolean container = node instanceof Map || node instanceof Collection || node instanceof Object[] || node instanceof CodeWithScope
+                || node instanceof BsonJavaScriptWithScope;
+        if (!container) {
+            return false;
+        }
+
+        if (depth > MAX_JSON_DEPTH || active.put(node, Boolean.TRUE) != null) {
+            return true;
+        }
+
+        try {
+            if (node instanceof final Map<?, ?> map) {
+                for (final Map.Entry<?, ?> entry : map.entrySet()) {
+                    if (isCyclicOrTooDeep(entry.getKey(), active, depth + 1) || isCyclicOrTooDeep(entry.getValue(), active, depth + 1)) {
+                        return true;
+                    }
+                }
+            } else if (node instanceof final Collection<?> collection) {
+                for (final Object element : collection) {
+                    if (isCyclicOrTooDeep(element, active, depth + 1)) {
+                        return true;
+                    }
+                }
+            } else if (node instanceof final Object[] array) {
+                for (final Object element : array) {
+                    if (isCyclicOrTooDeep(element, active, depth + 1)) {
+                        return true;
+                    }
+                }
+            } else if (node instanceof final CodeWithScope codeWithScope) {
+                return isCyclicOrTooDeep(codeWithScope.getScope(), active, depth + 1);
+            } else if (node instanceof final BsonJavaScriptWithScope js) {
+                return isCyclicOrTooDeep(js.getScope(), active, depth + 1);
+            }
+
+            return false;
+        } finally {
+            active.remove(node);
+        }
+    }
+
+    /**
      * Returns the {@link IllegalArgumentException} rejecting {@code value}, which cannot be read as the date-time class (or an
      * array or collection of one) {@code targetType}, with the {@link DateTimeException} of that conversion as its cause.
      */
     private static IllegalArgumentException dateTimeFailure(final Object value, final Class<?> targetType, final DateTimeException e) {
-        return new IllegalArgumentException("Cannot convert " + (value == null ? "null" : ClassUtil.getCanonicalClassName(value.getClass()) + " value " + value)
-                + " to " + ClassUtil.getCanonicalClassName(targetType) + ": " + e.getMessage(), e);
+        return new IllegalArgumentException(
+                "Cannot convert " + (value == null ? "null" : ClassUtil.getCanonicalClassName(value.getClass()) + " value " + safeDescribe(value)) + " to "
+                        + ClassUtil.getCanonicalClassName(targetType) + ": " + e.getMessage(),
+                e);
     }
 
     /**
@@ -5545,7 +5734,8 @@ public abstract class MongoDBBase {
 
         if (!(id instanceof String) || !map.containsKey("rawOffset")) {
             throw new IllegalArgumentException(
-                    "Cannot convert an embedded document to java.util.TimeZone: it is no {rawOffset, _id} or {rawOffset, ID} document of a time zone: " + map);
+                    "Cannot convert an embedded document to java.util.TimeZone: it is no {rawOffset, _id} or {rawOffset, ID} document of a time zone: "
+                            + safeDescribe(map));
         }
 
         return convertBsonValue(id, TimeZone.class);
@@ -5562,8 +5752,6 @@ public abstract class MongoDBBase {
      *         {@code targetType} is another written-text class (such as {@code YearMonth} or {@code Locale}), which is read from its text only
      */
     private static Object writtenTextClassOf(final Number number, final Class<?> targetType) throws IllegalArgumentException {
-        checkTimeZoneTarget(targetType);
-
         if ((targetType == Year.class || targetType == ZoneOffset.class)
                 && (number instanceof Integer || number instanceof Long || number instanceof Short || number instanceof Byte || number instanceof BigInteger
                         || number instanceof java.util.concurrent.atomic.AtomicInteger || number instanceof java.util.concurrent.atomic.AtomicLong)) {
@@ -5572,9 +5760,9 @@ public abstract class MongoDBBase {
 
                 return targetType == Year.class ? Year.of(n) : ZoneOffset.ofTotalSeconds(n);
             } catch (final ArithmeticException | DateTimeException e) {
-                throw new IllegalArgumentException("Cannot convert " + ClassUtil.getCanonicalClassName(number.getClass()) + " value " + number + " to "
-                        + ClassUtil.getCanonicalClassName(targetType) + ": out of the range of a " + targetType.getSimpleName() + " (" + e.getMessage() + ")",
-                        e);
+                throw new IllegalArgumentException("Cannot convert " + ClassUtil.getCanonicalClassName(number.getClass()) + " value " + safeDescribe(number)
+                        + " to " + ClassUtil.getCanonicalClassName(targetType) + ": out of the range of a " + targetType.getSimpleName() + " (" + e.getMessage()
+                        + ")", e);
             }
         }
 
@@ -5587,10 +5775,10 @@ public abstract class MongoDBBase {
      * its text (see {@link #isWrittenTextClass(Class)}).
      */
     private static IllegalArgumentException nonTextValue(final Object value, final Class<?> targetType) {
-        return new IllegalArgumentException(
-                "Cannot convert " + ClassUtil.getCanonicalClassName(value.getClass()) + " value " + value + " to " + ClassUtil.getCanonicalClassName(targetType)
-                        + ": only " + (targetType == Year.class || targetType == ZoneOffset.class ? "an integral number or text" : "text") + " is read as "
-                        + targetType.getSimpleName());
+        return new IllegalArgumentException("Cannot convert " + ClassUtil.getCanonicalClassName(value.getClass()) + " value " + safeDescribe(value) + " to "
+                + ClassUtil.getCanonicalClassName(targetType) + ": only "
+                + (targetType == Year.class || targetType == ZoneOffset.class ? "an integral number or text" : "text") + " is read as "
+                + targetType.getSimpleName());
     }
 
     /**
@@ -5721,7 +5909,7 @@ public abstract class MongoDBBase {
      * @see #toEntity(Document, Class)
      */
     public static <T> List<T> toList(final MongoIterable<?> findIterable, final Class<T> rowType)
-            throws IllegalArgumentException, IllegalStateException, MongoException, ClassCastException, RuntimeException {
+            throws IllegalArgumentException, IllegalStateException, MongoException, ClassCastException, CodecConfigurationException, RuntimeException {
         N.checkArgNotNull(findIterable, cs.findIterable);
         N.checkArgNotNull(rowType, cs.rowType);
 
@@ -5930,7 +6118,7 @@ public abstract class MongoDBBase {
                     // rowType instance (a Code for Code.class, a List for List.class), naming it reported a row of the requested
                     // type as the one that "cannot be converted" instead of the later row that is not of that type.
                     failure = new IllegalArgumentException(
-                            "Cannot convert document: " + rows.get(rows.size() - 1) + " to class: " + ClassUtil.getCanonicalClassName(rowType));
+                            "Cannot convert document: " + safeDescribe(rows.get(rows.size() - 1)) + " to class: " + ClassUtil.getCanonicalClassName(rowType));
                 } else {
                     mode = SCALAR;
                 }
@@ -6026,6 +6214,13 @@ public abstract class MongoDBBase {
         }
 
         private Object convertBeanOrMapRow(final Object row) {
+            if (rowType.isInstance(row) && !targetType.isMap()) {
+                // Preserve bean subtype instances (e.g. AdminUser for User.class) when a later row
+                // causes the collector to switch out of AS_IS mode. Map targets keep their copy-through-mapFactory
+                // contract so mixed iterables consistently use the first row's factory.
+                return row;
+            }
+
             if (!(row instanceof Map) && !isBeanRow(row)) {
                 // WHY: a BSON value row (Binary, Code, Symbol, BsonString, ...; e.g. from distinct(field, Object.class)) or
                 // another single value (ByteBuffer, TimeZone, GregorianCalendar, ...: see isBeanRow) has getters, so
@@ -6058,10 +6253,14 @@ public abstract class MongoDBBase {
         }
 
         private Object convertScalarRow(final Object row) {
+            if (rowType.isInstance(row)) {
+                return row;
+            }
+
             // Scalar rows (e.g. from a typed distinct/aggregate iterable) whose Java type differs from the requested
             // one: convert each row on its own, as MongoDB freely mixes BSON types (int32/int64) for the same field.
             if (!isScalarRow(row, rowType)) {
-                throw new IllegalArgumentException("Cannot convert document: " + row + " to class: " + ClassUtil.getCanonicalClassName(rowType));
+                throw new IllegalArgumentException("Cannot convert document: " + safeDescribe(row) + " to class: " + ClassUtil.getCanonicalClassName(rowType));
             }
 
             return convertBsonValue(row, rowType);
@@ -6076,7 +6275,8 @@ public abstract class MongoDBBase {
             // heterogeneous shapes. Silently extracting one of several projected fields loses data.
             try {
                 if (row != null && !(row instanceof Map)) {
-                    throw new IllegalArgumentException("Cannot convert document: " + row + " to class: " + ClassUtil.getCanonicalClassName(rowType));
+                    throw new IllegalArgumentException(
+                            "Cannot convert document: " + safeDescribe(row) + " to class: " + ClassUtil.getCanonicalClassName(rowType));
                 }
 
                 if (row instanceof final Map<?, ?> map) {
@@ -6205,7 +6405,8 @@ public abstract class MongoDBBase {
      * @throws RuntimeException if converting a row value overflows its target numeric range, a registered converter or type handler throws,
      *         or constructing the requested collection, map, or bean, adding row values, or invoking a bean accessor fails
      */
-    protected static <T> T readRow(final Document row, final Class<T> rowType) throws IllegalArgumentException, ArrayStoreException, RuntimeException {
+    protected static <T> T readRow(final Document row, final Class<T> rowType)
+            throws IllegalArgumentException, ArrayStoreException, CodecConfigurationException, RuntimeException {
         if (row == null) {
             return rowType == null ? null : N.defaultValueOf(rowType);
         }
@@ -6284,7 +6485,7 @@ public abstract class MongoDBBase {
             // WHY: a bare "Text '[1700000000000]' could not be parsed", "not a valid Long" or "Can't parse: 65530f..." (an
             // ObjectId _id read as a bean, an Integer as a Map) did not say that the row is read positionally, or which field did
             // not fit. An overflow (ArithmeticException) keeps its documented type.
-            throw new IllegalArgumentException("Field (" + name + ", " + value + ") cannot be converted to the component type "
+            throw new IllegalArgumentException("Field (" + name + ", " + safeDescribe(value) + ") cannot be converted to the component type "
                     + ClassUtil.getCanonicalClassName(componentType) + " of a positional array row (one element per field)", e);
         }
     }
@@ -6303,7 +6504,8 @@ public abstract class MongoDBBase {
             // WHY: a bare NullPointerException or ClassCastException does not say which field the requested row type rejected (as
             // in the Cassandra, DynamoDB and BigQuery row readers).
             throw new IllegalArgumentException(
-                    "Field (" + name + ", " + value + ") is not accepted by the row collection " + ClassUtil.getCanonicalClassName(c.getClass()), e);
+                    "Field (" + name + ", " + safeDescribe(value) + ") is not accepted by the row collection " + ClassUtil.getCanonicalClassName(c.getClass()),
+                    e);
         }
     }
 
@@ -6318,8 +6520,8 @@ public abstract class MongoDBBase {
             map.put(name, value);
         } catch (final NullPointerException e) {
             // WHY: as in addRowValue; a ClassCastException (a TreeMap row with incompatible keys) keeps its documented type.
-            throw new IllegalArgumentException(
-                    "Field (" + name + ", " + value + ") is not accepted by the row map " + ClassUtil.getCanonicalClassName(map.getClass()), e);
+            throw new IllegalArgumentException("Field (" + safeDescribe(name) + ", " + safeDescribe(value) + ") is not accepted by the row map "
+                    + ClassUtil.getCanonicalClassName(map.getClass()), e);
         }
     }
 
@@ -6389,8 +6591,8 @@ public abstract class MongoDBBase {
                 }
                 hasId = true;
             } else if (propName != NO_SINGLE_VALUE_PROP) {
-                throw new IllegalArgumentException(
-                        "Cannot convert document with multiple non-_id fields to single-value type " + ClassUtil.getCanonicalClassName(rowType) + ": " + row);
+                throw new IllegalArgumentException("Cannot convert document with multiple non-_id fields to single-value type "
+                        + ClassUtil.getCanonicalClassName(rowType) + ": " + safeDescribe(row));
             } else {
                 propName = candidate;
             }
@@ -6522,10 +6724,12 @@ public abstract class MongoDBBase {
         final Document doc = documentRow(row);
 
         if (rowType == BsonDocument.class) {
+            checkAcyclicBsonValue(doc, rowType);
             final BsonDocument result = new BsonDocument();
             DOCUMENT_CODEC.encode(new BsonDocumentWriter(result), doc, DEFAULT_ENCODER_CONTEXT);
             return result;
         } else if (rowType == RawBsonDocument.class) {
+            checkAcyclicBsonValue(doc, rowType);
             return new RawBsonDocument(doc, DOCUMENT_CODEC);
         }
 
@@ -6550,10 +6754,12 @@ public abstract class MongoDBBase {
         final Document holder = new Document(_ID, row.values());
 
         if (rowType == BsonArray.class) {
+            checkAcyclicBsonValue(row, rowType);
             final BsonDocument result = new BsonDocument();
             DOCUMENT_CODEC.encode(new BsonDocumentWriter(result), holder, DEFAULT_ENCODER_CONTEXT);
             return result.get(_ID);
         } else if (rowType == RawBsonArray.class) {
+            checkAcyclicBsonValue(row, rowType);
             // A RawBsonDocument reads an array field as a RawBsonArray over its own bytes.
             return new RawBsonDocument(holder, DOCUMENT_CODEC).get(_ID);
         }
@@ -6568,7 +6774,7 @@ public abstract class MongoDBBase {
      * one of that class's properties, such as {@code {code: "x"}} for {@code Code}.
      */
     private static boolean isBsonValueBeanDocument(final Map<?, ?> map, final Class<?> targetType) {
-        if (map.isEmpty() || BsonValue.class.isAssignableFrom(targetType)) {
+        if (map.isEmpty()) {
             return false;
         }
 
@@ -6932,7 +7138,7 @@ public abstract class MongoDBBase {
                     if (!N.equals(field, column)) {
                         throw new IllegalArgumentException("Cannot read the field " + field + " into the column " + column + " of single-value type "
                                 + ClassUtil.getCanonicalClassName(rowType) + ": every row must hold the column's field or none (select the column to read "
-                                + "it from rows holding other fields): " + row);
+                                + "it from rows holding other fields): " + safeDescribe(row));
                     }
 
                     value = map.get(field);
@@ -6994,8 +7200,8 @@ public abstract class MongoDBBase {
         }
 
         if (valueFields > 1) {
-            throw new IllegalArgumentException(
-                    "Cannot convert document with multiple non-_id fields to single-value type " + ClassUtil.getCanonicalClassName(rowType) + ": " + row);
+            throw new IllegalArgumentException("Cannot convert document with multiple non-_id fields to single-value type "
+                    + ClassUtil.getCanonicalClassName(rowType) + ": " + safeDescribe(row));
         }
 
         throw new IllegalArgumentException("Cannot read a single " + ClassUtil.getCanonicalClassName(rowType) + " value against the columns " + row.keySet()
@@ -7006,16 +7212,15 @@ public abstract class MongoDBBase {
      * Returns {@code value}, the non-null value of the column {@code column} of a Map row, converted to the single-value row
      * type {@code rowType} by {@link #convertBsonValue(Object, Class)}.
      *
-     * @throws IllegalArgumentException if the value cannot be converted, wrapping a conversion failure of another type (a
-     *         {@link ParsingException}, an {@link UnsupportedOperationException} or a {@link DateTimeException})
+     * @throws IllegalArgumentException naming the column and preserving the cause if the value cannot be converted
      */
-    private static Object toSingleValueCell(final Object value, final Class<?> rowType, final String column) throws IllegalArgumentException {
+    static Object toSingleValueCell(final Object value, final Class<?> rowType, final String column) throws IllegalArgumentException {
         try {
             return convertBsonValue(value, rowType);
-        } catch (final ParsingException | UnsupportedOperationException | DateTimeException e) {
+        } catch (final IllegalArgumentException | ParsingException | UnsupportedOperationException | DateTimeException e) {
             // WHY: every value a single-value row type cannot hold is rejected with IllegalArgumentException, as documented,
             // naming the column; the conversion's own exception type depended on the value class.
-            throw new IllegalArgumentException("Cannot convert the value " + value + " (" + ClassUtil.getCanonicalClassName(value.getClass())
+            throw new IllegalArgumentException("Cannot convert the value " + safeDescribe(value) + " (" + ClassUtil.getCanonicalClassName(value.getClass())
                     + ") of the column " + column + " to " + ClassUtil.getCanonicalClassName(rowType) + ": " + e.getMessage(), e);
         }
     }
@@ -7321,7 +7526,7 @@ public abstract class MongoDBBase {
      * @see #extractData(Collection, MongoIterable, Class)
      */
     public static Dataset extractData(final MongoIterable<?> findIterable, final Class<?> rowType)
-            throws IllegalArgumentException, IllegalStateException, MongoException, ClassCastException, RuntimeException {
+            throws IllegalArgumentException, IllegalStateException, MongoException, ClassCastException, CodecConfigurationException, RuntimeException {
         return extractData(null, findIterable, rowType);
     }
 
@@ -7376,7 +7581,7 @@ public abstract class MongoDBBase {
      * @see #extractData(MongoIterable, Class)
      */
     public static Dataset extractData(final Collection<String> selectPropNames, final MongoIterable<?> findIterable, final Class<?> rowType)
-            throws IllegalArgumentException, IllegalStateException, MongoException, ClassCastException, RuntimeException {
+            throws IllegalArgumentException, IllegalStateException, MongoException, ClassCastException, CodecConfigurationException, RuntimeException {
         N.checkArgNotNull(findIterable, cs.findIterable);
         checkResultClass(rowType);
         // before the cursor is opened: a duplicated name fails the Dataset anyway, so the query need not run
@@ -7478,7 +7683,7 @@ public abstract class MongoDBBase {
      * @see #extractData(Collection, List, Class)
      */
     public static Dataset extractData(final List<?> rowList, final Class<?> rowType)
-            throws IllegalArgumentException, ClassCastException, ArrayStoreException, RuntimeException {
+            throws IllegalArgumentException, ClassCastException, ArrayStoreException, CodecConfigurationException, RuntimeException {
         return extractData(null, rowList, rowType);
     }
 
@@ -7635,10 +7840,20 @@ public abstract class MongoDBBase {
      * @see #extractData(Collection, MongoIterable, Class)
      */
     public static Dataset extractData(final Collection<String> selectPropNames, final List<?> rowList, final Class<?> rowType)
-            throws IllegalArgumentException, ClassCastException, ArrayStoreException, RuntimeException {
+            throws IllegalArgumentException, ClassCastException, ArrayStoreException, CodecConfigurationException, RuntimeException {
         N.checkArgNotNull(rowType, cs.rowType);
 
         return toDataset(validatedColumns(selectPropNames), rowList, rowType);
+    }
+
+    private static boolean hasMapRow(final List<?> rows) {
+        for (final Object row : rows) {
+            if (row instanceof Map) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static Dataset toDataset(final List<String> selectPropNames, final List<?> rowList, final Class<?> rowType) {
@@ -7652,7 +7867,9 @@ public abstract class MongoDBBase {
                 return extractSingleValueData(selectPropNames, rowList, rowType);
             }
 
-            if (Map.class.isAssignableFrom(rowType) && first.get() instanceof Map) {
+            // Enter extractMapData whenever the Map rowType binds value types or any row is a Map, so mixed
+            // bean+Map lists produce the same result regardless of whether the Map or bean appears first.
+            if (Map.class.isAssignableFrom(rowType) && (!boundTypeArguments(rowType).isEmpty() || hasMapRow(rowList))) {
                 return extractMapData(selectPropNames, rowList, rowType, first.get());
             }
 
@@ -8477,8 +8694,8 @@ public abstract class MongoDBBase {
         }
 
         /**
-         * Returns a codec that decodes BSON binary UUID values (inside a bean document, or as the value of a non-bean type such
-         * as {@code Object}) with {@code uuidRepresentation}.
+         * Returns a codec that encodes and decodes BSON binary UUID values (inside a bean document, inside an array such
+         * as {@code UUID[]}, or as the value of a non-bean type such as {@code Object}) with {@code uuidRepresentation}.
          *
          * @param uuidRepresentation the UUID representation to use; must not be {@code null}
          * @return this codec if it already uses {@code uuidRepresentation}, otherwise a new codec for the same type
@@ -8491,7 +8708,8 @@ public abstract class MongoDBBase {
 
             final Codec<Document> codec = documentCodec.withUuidRepresentation(uuidRepresentation);
 
-            return codec == documentCodec ? this : new GeneralCodec<>(cls, registry, (DocumentCodec) codec);
+            return codec == documentCodec ? this
+                    : new GeneralCodec<>(cls, CodecRegistries.withUuidRepresentation(registry, uuidRepresentation), (DocumentCodec) codec);
         }
 
         /**
@@ -8567,13 +8785,59 @@ public abstract class MongoDBBase {
                 // (see convertBsonValue).
                 writer.writeStartArray();
 
-                for (int i = 0, len = Array.getLength(value); i < len; i++) {
-                    final Object element = Array.get(value, i);
+                // Resolve the boxed codec once per array. Direct BSON writes silently ignored client codecs
+                // and made primitive arrays differ from boxed arrays and lists of the same values.
+                if (value instanceof final int[] ints) {
+                    final Codec<Integer> codec = registry.get(Integer.class);
+                    for (final int element : ints) {
+                        codec.encode(writer, element, ELEMENT_CONTEXT);
+                    }
+                } else if (value instanceof final long[] longs) {
+                    final Codec<Long> codec = registry.get(Long.class);
+                    for (final long element : longs) {
+                        codec.encode(writer, element, ELEMENT_CONTEXT);
+                    }
+                } else if (value instanceof final double[] doubles) {
+                    final Codec<Double> codec = registry.get(Double.class);
+                    for (final double element : doubles) {
+                        codec.encode(writer, element, ELEMENT_CONTEXT);
+                    }
+                } else if (value instanceof final float[] floats) {
+                    final Codec<Float> codec = registry.get(Float.class);
+                    for (final float element : floats) {
+                        codec.encode(writer, element, ELEMENT_CONTEXT);
+                    }
+                } else if (value instanceof final short[] shorts) {
+                    final Codec<Short> codec = registry.get(Short.class);
+                    for (final short element : shorts) {
+                        codec.encode(writer, element, ELEMENT_CONTEXT);
+                    }
+                } else if (value instanceof final boolean[] booleans) {
+                    final Codec<Boolean> codec = registry.get(Boolean.class);
+                    for (final boolean element : booleans) {
+                        codec.encode(writer, element, ELEMENT_CONTEXT);
+                    }
+                } else if (value instanceof final char[] chars) {
+                    final Codec<Character> codec = registry.get(Character.class);
+                    for (final char element : chars) {
+                        codec.encode(writer, element, ELEMENT_CONTEXT);
+                    }
+                } else {
+                    // Cache the last element codec for homogeneous Object[] arrays to avoid repeated registry lookups.
+                    Class<?> lastClass = null;
+                    Codec<?> lastCodec = null;
 
-                    if (element == null) {
-                        writer.writeNull();
-                    } else {
-                        encodeElement(writer, element, element.getClass());
+                    for (final Object element : (Object[]) value) {
+                        if (element == null) {
+                            writer.writeNull();
+                        } else {
+                            final Class<?> elementClass = element.getClass();
+                            if (elementClass != lastClass) {
+                                lastClass = elementClass;
+                                lastCodec = registry.get(elementClass);
+                            }
+                            encodeWithCodec(lastCodec, writer, element);
+                        }
                     }
                 }
 
@@ -8608,6 +8872,11 @@ public abstract class MongoDBBase {
 
         private <E> void encodeElement(final BsonWriter writer, final Object value, final Class<E> type) {
             registry.get(type).encode(writer, type.cast(value), ELEMENT_CONTEXT);
+        }
+
+        @SuppressWarnings({ "rawtypes", "unchecked" })
+        private static void encodeWithCodec(final Codec codec, final BsonWriter writer, final Object value) {
+            codec.encode(writer, value, ELEMENT_CONTEXT);
         }
 
         /**
@@ -8674,6 +8943,12 @@ public abstract class MongoDBBase {
                 // so it did not round-trip its own output. Object (also a supertype of BsonNull) keeps null, as a Document field.
                 reader.readNull();
                 return cls.cast(BsonNull.VALUE);
+            } else if (bsonValueClassCodec != null && bsonType == null && (cls == BsonDocument.class || cls == RawBsonDocument.class)) {
+                // A fresh BsonDocumentReader starts at State.INITIAL with getCurrentBsonType() == null (top-level document);
+                // delegate directly to the driver's document codec just as DocumentCodec does for beans.
+                final Object decoded = bsonValueClassCodec.decode(reader, decoderContext == null ? DEFAULT_DECODER_CONTEXT : decoderContext);
+
+                return cls.isInstance(decoded) ? cls.cast(decoded) : checkDecoded(convertBsonValue(decoded, cls), BsonType.DOCUMENT);
             } else if (bsonValueClassCodec != null && bsonType != null && bsonType != BsonType.NULL) {
                 // A BSON value class with a driver codec reads its own BSON type with that codec, as encode writes it (a
                 // BsonString would otherwise be parsed from its text as a bean). Any other BSON type (an int32 for BsonInt64:
@@ -8759,7 +9034,7 @@ public abstract class MongoDBBase {
             }
 
             throw new IllegalArgumentException("Cannot convert an embedded document to " + ClassUtil.getCanonicalClassName(cls) + ": it holds none of the "
-                    + cls.getSimpleName() + " properties " + (beanInfo == null ? List.of() : beanInfo.propNameList) + ": " + document);
+                    + cls.getSimpleName() + " properties " + (beanInfo == null ? List.of() : beanInfo.propNameList) + ": " + safeDescribe(document));
         }
 
         /** Decodes {@code bsonValue} to the plain Java value a {@link Document} field holding it has, then converts it to {@link #cls}. */
@@ -9298,7 +9573,16 @@ public abstract class MongoDBBase {
          * the same.
          */
         private static void addLegacyBsonTimestampSeconds(final TimeZone zone, final LocalDateTime local, final String zoneName, final Set<Long> seconds) {
-            final ZonedDateTime zoned = ZonedDateTime.ofLocal(local, zone.toZoneId(), null);
+            final ZoneId zoneId;
+
+            try {
+                zoneId = zone.toZoneId();
+            } catch (final DateTimeException e) {
+                // A custom SimpleTimeZone with a non-standard ID has no ZoneId; skip it cleanly.
+                return;
+            }
+
+            final ZonedDateTime zoned = ZonedDateTime.ofLocal(local, zoneId, null);
 
             for (final ZonedDateTime candidate : new ZonedDateTime[] { zoned.withEarlierOffsetAtOverlap(), zoned.withLaterOffsetAtOverlap() }) {
                 final long epochSecond = candidate.toEpochSecond();
@@ -9648,7 +9932,7 @@ public abstract class MongoDBBase {
                     // JDK was unread, or read at its literal GMT offset. Its region id (America/Argentina/Buenos_Aires) is the key.
                     try {
                         otherNames = OTHER_NAMES_BY_ZONE_ID.get(zone.toZoneId().getId());
-                    } catch (final java.time.DateTimeException e) {
+                    } catch (final DateTimeException e) {
                         // a zone without a ZoneId: the running JDK's name is the only one known for it
                     }
                 }
@@ -9697,10 +9981,14 @@ public abstract class MongoDBBase {
                 tag.append('-').append(tail[0]);
             }
 
-            for (final String segment : new String[] { country, variant }) {
-                if (!segment.isEmpty()) {
-                    tag.append('-').append(segment);
-                }
+            if (!country.isEmpty()) {
+                tag.append('-').append(country);
+            }
+
+            if (!variant.isEmpty()) {
+                // Locale#toString joins multiple BCP 47 variants with '_' (e.g. "sl_SI_rozaj_biske_#Latn"),
+                // whereas Locale#forLanguageTag expects '-' separators ("sl-Latn-SI-rozaj-biske").
+                tag.append('-').append(variant.replace('_', '-'));
             }
 
             for (int i = hasScript ? 1 : 0; i < tail.length; i++) {
@@ -9937,7 +10225,7 @@ public abstract class MongoDBBase {
             final Class<T> expected = cls.isPrimitive() ? (Class<T>) ClassUtil.wrap(cls) : cls;
             if (value != null && !expected.isInstance(value)) {
                 throw new IllegalArgumentException("Cannot decode a BSON " + bsonType + " value as " + ClassUtil.getCanonicalClassName(cls) + ": "
-                        + ClassUtil.getCanonicalClassName(value.getClass()) + " value " + value);
+                        + ClassUtil.getCanonicalClassName(value.getClass()) + " value " + safeDescribe(value));
             }
 
             return expected.cast(value);

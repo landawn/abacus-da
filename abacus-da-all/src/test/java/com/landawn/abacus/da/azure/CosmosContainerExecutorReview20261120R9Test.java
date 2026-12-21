@@ -100,6 +100,17 @@ public class CosmosContainerExecutorReview20261120R9Test extends MockitoTestBase
                         select(NamingPolicy.CAMEL_CASE, "meta.home.city")));
     }
 
+    @Test
+    public void testEmbeddedQuotesInPhysicalNamesAndAliasQualifiedExpressions() {
+        // Direct predicates also look up the physical name. An alias-qualified expression
+        // goes through a different mapping, and its quoted text must stay literal.
+        assertQuery(NamingPolicy.CAMEL_CASE, ColumnItem.class, List.of("oClock", "quote"),
+                Filters.and(Filters.eq("o'clock", "noon"), Filters.eq("q\"d", "a"), Filters.expr("c.oClock = 'it''s' AND c.quote = \"o'clock\"")),
+                "SELECT VALUE { \"oClock\": c[\"o'clock\"], \"quote\": c[\"q\\\"d\"] } FROM columnItem c"
+                        + " WHERE (c[\"o'clock\"] = @p0) AND (c[\"q\\\"d\"] = @p1) AND (c[\"o'clock\"] = 'it''s' AND c[\"q\\\"d\"] = \"o'clock\")",
+                List.of("noon", "a"));
+    }
+
     /**
      * Regression: a {@code @Column} name that is not a Cosmos DB property path was emitted verbatim and then qualified as one:
      * {@code first-name} became the arithmetic {@code c.first-c.name}, {@code a b} a syntax error, and the quote of {@code o'clock}

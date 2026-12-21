@@ -22,6 +22,7 @@ import org.bson.types.ObjectId;
 import org.junit.jupiter.api.Test;
 import org.reactivestreams.Publisher;
 
+import com.landawn.abacus.da.mongodb.MongoCollectionSupport;
 import com.landawn.abacus.util.Dataset;
 import com.mongodb.client.model.CountOptions;
 import com.mongodb.client.model.EstimatedDocumentCountOptions;
@@ -750,7 +751,7 @@ public class MongoCollectionQueryTest extends MongoCollectionExecutorTestSupport
         // Regression: limit(0) is treated by the MongoDB driver as "no limit" (return ALL docs).
         // A user-supplied count of 0 must yield zero results, not the whole collection.
         Bson filter = new Document("status", "active");
-        Document alwaysFalse = new Document("$expr", false);
+        Bson alwaysFalse = MongoCollectionSupport.EMPTY_RESULT_FILTER;
         when(mockCollection.find(eq(alwaysFalse))).thenReturn(mockFindPublisher);
         stubEmits(mockFindPublisher);
 
@@ -1052,13 +1053,13 @@ public class MongoCollectionQueryTest extends MongoCollectionExecutorTestSupport
         StepVerifier.create(result).expectNextMatches(ds -> ds.size() == 1).verifyComplete();
     }
 
-    // uses an always-false {$expr: false} filter instead of limit(0).
+    // uses an always-false EMPTY_RESULT_FILTER ({_id: {$in: []}}) instead of limit(0).
     @Test
     public void testQueryWithZeroCount_ReturnsEmpty() {
         Bson filter = new Document("active", true);
         Bson sort = new Document("name", 1);
 
-        when(mockCollection.find(any(Document.class))).thenReturn(mockFindPublisher);
+        when(mockCollection.find(any(Bson.class))).thenReturn(mockFindPublisher);
         stubEmits(mockFindPublisher);
 
         Mono<Dataset> result = executor.query(Projections.include("name"), filter, sort, 0, 0, Document.class);

@@ -276,8 +276,9 @@ import com.landawn.abacus.util.stream.Stream;
  * {@code Calendar}/{@code GregorianCalendar}, {@code ZonedDateTime}, {@code OffsetDateTime} and {@code LocalDateTime} get the
  * instant of those milliseconds (in UTC where the type has a zone or none). Any other key type fails the read of such a cell
  * with {@link IllegalArgumentException} naming the property and its key type. A {@code TreeMap}, {@code SortedMap},
- * {@code NavigableMap} or {@code ConcurrentSkipListMap} property keeps its entries in version order, also with
- * {@code String} keys (ordered by the number they spell). When written ({@code AnyPut.create}, the mapper's {@code put}), the
+ * {@code NavigableMap}, {@code ConcurrentSkipListMap}, {@code ConcurrentNavigableMap}, {@code ImmutableSortedMap} or
+ * {@code ImmutableNavigableMap} property keeps its entries in version order, also with {@code String} or
+ * {@code CharSequence} keys (ordered by the number they spell). When written ({@code AnyPut.create}, the mapper's {@code put}), the
  * keys are ignored: each value is written at its own {@code version()}. The writer applies the same rule, so it never writes a
  * row it cannot read back: before anything is sent it rejects, with the same {@link IllegalArgumentException}, a value to be
  * written whose version the key type cannot hold, every value of an unsupported key type, and a value left to the server
@@ -305,8 +306,7 @@ import com.landawn.abacus.util.stream.Stream;
  * <h2>Asynchronous access</h2>
  * <p>{@link #async()} exposes an {@link AsyncHBaseExecutor} that wraps the same operations
  * in {@link com.landawn.abacus.util.ContinuableFuture} return values, submitting them to
- * the {@link AsyncExecutor} supplied at construction (or the shared
- * {@link #DEFAULT_ASYNC_EXECUTOR}).</p>
+ * the {@link AsyncExecutor} supplied at construction (or the shared default async executor).</p>
  *
  * <h2>Scan streams</h2>
  * <p>{@code scan(...)} returns a lazy {@link Stream} that opens the underlying
@@ -354,17 +354,21 @@ public final class HBaseExecutor implements AutoCloseable {
     /** The empty-string column qualifier used for properties stored directly under a column family without a qualifier. */
     static final String EMPTY_QUALIFIER = Strings.EMPTY;
 
-    /**
-     * The shared {@link AsyncExecutor} that backs {@link #async()} when no executor is supplied
-     * at construction. Its core pool is {@code max(64, IOUtil.CPU_CORES * 8)} threads, created as tasks arrive and kept
-     * when idle. The maximum pool size {@code max(128, IOUtil.CPU_CORES * 16)} and the 180-second keep-alive are passed as
-     * well, but {@link AsyncExecutor} queues tasks in an unbounded queue, so at most the core number of tasks run at once
-     * and further ones wait in that queue. It is never shut down by {@link #close()}.
-     */
-    static final AsyncExecutor DEFAULT_ASYNC_EXECUTOR = new AsyncExecutor(//
-            N.max(64, IOUtil.CPU_CORES * 8), // coreThreadPoolSize
-            N.max(128, IOUtil.CPU_CORES * 16), // maxThreadPoolSize
-            180L, TimeUnit.SECONDS);
+    // Lazily initialized on first single-argument HBaseExecutor(Connection) construction so
+    // static-helper callers and custom-AsyncExecutor callers do not allocate the default pool.
+    // Core pool is max(64, IOUtil.CPU_CORES * 8); max pool is max(128, IOUtil.CPU_CORES * 16)
+    // with 180s keep-alive (AsyncExecutor uses an unbounded queue, so core threads bound concurrency).
+    // Never shut down by close().
+    private static final class DefaultAsyncExecutorHolder {
+        static final AsyncExecutor INSTANCE = new AsyncExecutor(//
+                N.max(64, IOUtil.CPU_CORES * 8), // coreThreadPoolSize
+                N.max(128, IOUtil.CPU_CORES * 16), // maxThreadPoolSize
+                180L, TimeUnit.SECONDS);
+    }
+
+    static AsyncExecutor defaultAsyncExecutor() {
+        return DefaultAsyncExecutorHolder.INSTANCE;
+    }
 
     // This cache must not pin a class loader after its entities are unloaded.
     private static final ClassValue<EntityMapping> MAPPINGS = new ClassValue<>() {
@@ -416,7 +420,7 @@ public final class HBaseExecutor implements AutoCloseable {
                 return match;
             }
 
-            final PropInfo key = name == null ? null : entityInfo.getPropInfo(name);
+            final PropInfo key = name == null ? null : ContainerTypes.boundedProperty(entityInfo, entityInfo.getPropInfo(name));
             final RowMapperMeta<T> result = new RowMapperMeta<>(type, entityInfo, key, getRowKeyType(key), buildReadFamilies(entityInfo, setter));
             reader = result;
             return result;
@@ -464,7 +468,7 @@ public final class HBaseExecutor implements AutoCloseable {
 
     /**
      * Constructs an {@code HBaseExecutor} bound to the given HBase {@link Connection},
-     * using the shared {@link #DEFAULT_ASYNC_EXECUTOR} for async operations.
+     * using the lazily initialized shared default {@link AsyncExecutor} for async operations.
      *
      * <p>The default async executor is statically configured with:</p>
      * <ul>
@@ -493,7 +497,7 @@ public final class HBaseExecutor implements AutoCloseable {
      *         connection fails with an {@link IOException}
      */
     public HBaseExecutor(final Connection conn) throws IllegalArgumentException, UncheckedIOException {
-        this(conn, DEFAULT_ASYNC_EXECUTOR);
+        this(conn, defaultAsyncExecutor());
     }
 
     /**
@@ -593,7 +597,7 @@ public final class HBaseExecutor implements AutoCloseable {
      *
      * <p>The returned {@link AsyncHBaseExecutor} exposes the same operations as this
      * executor but submits them to the {@link AsyncExecutor} supplied at construction
-     * (or {@link #DEFAULT_ASYNC_EXECUTOR}) and returns
+     * (or the shared default async executor) and returns
      * {@link com.landawn.abacus.util.ContinuableFuture} results.</p>
      *
      * <p>The returned instance is owned by this executor and its lifetime is bound to
@@ -664,7 +668,7 @@ public final class HBaseExecutor implements AutoCloseable {
         }
 
         final BeanInfo entityInfo = ContainerTypes.beanInfo(N.typeOf(cls));
-        final PropInfo rowKeyPropInfo = entityInfo.getPropInfo(rowKeyPropertyName);
+        final PropInfo rowKeyPropInfo = ContainerTypes.boundedProperty(entityInfo, entityInfo.getPropInfo(rowKeyPropertyName));
         if (rowKeyPropInfo == null || rowKeyPropInfo.getMethod == null || rowKeyPropInfo.setMethod == null || rowKeyPropInfo.isSkippedOnWrite()) {
             throw new IllegalArgumentException("No writable row key property '" + rowKeyPropertyName + "' on " + ClassUtil.getCanonicalClassName(cls));
         }
@@ -735,7 +739,7 @@ public final class HBaseExecutor implements AutoCloseable {
         return MAPPINGS.get(entityClass).writeColumns.computeIfAbsent(namingPolicy, policy -> {
             final BeanInfo entityInfo = ParserUtil.getBeanInfo(entityClass);
             final ColumnFamily annotation = entityInfo.getAnnotation(ColumnFamily.class);
-            final String defaultFamily = hasColumnFamilyValue(annotation) ? getAnnotatedColumnFamily(annotation) : null;
+            final String defaultFamily = hasColumnFamilyValue(annotation) ? annotation.value() : null;
             final Map<String, WriteColumn> columns = HashMap.newHashMap(entityInfo.propInfoList.size());
 
             for (final PropInfo property : entityInfo.propInfoList) {
@@ -752,7 +756,7 @@ public final class HBaseExecutor implements AutoCloseable {
 
     private static Map<String, ReadFamily> buildReadFamilies(final BeanInfo entityInfo, final Method rowKeySetMethod) {
         final ColumnFamily defaultColumnFamily = entityInfo.getAnnotation(ColumnFamily.class);
-        final String defaultColumnFamilyName = hasColumnFamilyValue(defaultColumnFamily) ? getAnnotatedColumnFamily(defaultColumnFamily) : null;
+        final String defaultColumnFamilyName = hasColumnFamilyValue(defaultColumnFamily) ? defaultColumnFamily.value() : null;
         final Map<String, Map<String, ReadColumn>> byFamily = new HashMap<>();
         final Map<String, String> nestedNames = HashMap.newHashMap(entityInfo.propInfoList.size());
         final Map<String, Map<String, ReadColumn>> writers = new HashMap<>();
@@ -774,7 +778,7 @@ public final class HBaseExecutor implements AutoCloseable {
 
             final List<String> families;
             if (fixedFamily) {
-                families = List.of(hasColumnFamilyValue(annotation) ? getAnnotatedColumnFamily(annotation) : defaultColumnFamilyName);
+                families = List.of(hasColumnFamilyValue(annotation) ? annotation.value() : defaultColumnFamilyName);
             } else {
                 families = new ArrayList<>(NAMING_POLICIES.length);
                 for (final NamingPolicy policy : NAMING_POLICIES) {
@@ -1021,7 +1025,7 @@ public final class HBaseExecutor implements AutoCloseable {
         // Resolve conflicts before inserting aliases, which can change the map's iteration order.
         for (final var entry : writers.entrySet()) {
             if (entry.getValue().contested) {
-                entry.setValue(contestedOwner(fields, entry.getKey(), fallback, entry.getValue()));
+                entry.setValue(contestedOwner(fields, nested, entry.getKey(), fallback, entry.getValue()));
             }
         }
         fields.putAll(writers);
@@ -1043,28 +1047,25 @@ public final class HBaseExecutor implements AutoCloseable {
         return new ReadFamily(fields, fallback);
     }
 
-    private static ReadColumn contestedOwner(final Map<String, ReadColumn> fields, final String qualifier, final ReadColumn fallback,
-            final ReadColumn firstWriter) {
+    private static ReadColumn contestedOwner(final Map<String, ReadColumn> fields, final List<ReadColumn> nested, final String qualifier,
+            final ReadColumn fallback, final ReadColumn firstWriter) {
         final ReadColumn direct = fields.get(qualifier);
         if (direct != null && (!direct.flattened() || direct.acceptsNested(qualifier))) {
             return direct;
         }
 
         // The cell itself does not identify the writing policy. Preserve the previous reader's
-        // preference for a matching fallback bean, then the first matching family entry.
+        // preference for a matching fallback bean, then the first matching flattened bean in
+        // declaration order (not HashMap iteration order).
         if (fallback != null && fallback.acceptsNested(qualifier)) {
             return fallback;
         }
-        for (final ReadColumn candidate : fields.values()) {
+        for (final ReadColumn candidate : nested) {
             if (candidate != fallback && candidate.acceptsNested(qualifier)) {
                 return candidate;
             }
         }
         return firstWriter;
-    }
-
-    private static String getAnnotatedColumnFamily(final ColumnFamily defaultColumnFamilyAnno) {
-        return N.checkArgNotEmpty(defaultColumnFamilyAnno.value(), "Column Family can't be null or empty");
     }
 
     /**
@@ -1463,7 +1464,7 @@ public final class HBaseExecutor implements AutoCloseable {
                 if (leaf == byte[].class || leaf == ByteBuffer.class) {
                     // Keys never use the legacy binary cell escape. Retain the physical bytes for
                     // comparison even if the setter mutates its private copy of the decoded key.
-                    key = toBinaryValue(meta.rowKeyType, copyOf(cell.getRowArray(), cell.getRowOffset(), cell.getRowLength()), false);
+                    key = toBinaryValue(meta.rowKeyType, CellUtil.cloneRow(cell), false);
                 } else {
                     keyText = getRowKeyString(cell);
                     key = readText(keyText, meta.rowKeyType, leaf, true);
@@ -1669,7 +1670,6 @@ public final class HBaseExecutor implements AutoCloseable {
                 N.checkArgNotNull(result, cs.result);
                 RowMapperMeta<T> current = meta;
                 if (current == null) {
-                    N.checkArgNotNull(targetType, cs.targetType);
                     current = resolveRowMapperMeta(targetType, N.typeOf(targetType));
                     meta = current;
                 }
@@ -1726,7 +1726,9 @@ public final class HBaseExecutor implements AutoCloseable {
     private static <T> T getCellValue(final Cell cell, final Type<T> targetType) {
         final Class<?> leaf = valueClass(targetType);
         if (leaf == byte[].class || leaf == ByteBuffer.class) {
-            final byte[] bytes = copyOf(cell.getValueArray(), cell.getValueOffset(), cell.getValueLength());
+            // For off-heap cells getValueArray() already copies the payload. Clone directly from
+            // the cell so we only allocate the detached array returned to the caller.
+            final byte[] bytes = CellUtil.cloneValue(cell);
             return targetType.javaType().cast(toBinaryValue(targetType, bytes, true));
         }
         return readText(getValueString(cell), targetType, leaf, false);
@@ -1981,7 +1983,7 @@ public final class HBaseExecutor implements AutoCloseable {
     // something else would be worse than misreading a cell whose values were already lost when it was written.
     private static Object decodeVersionedCell(final Cell cell, final Type<?> valueType, final Type<?> legacyType) {
         if (legacyType != null && isWrappedByteArrayType(valueType)) {
-            final byte[] bytes = copyOf(cell.getValueArray(), cell.getValueOffset(), cell.getValueLength());
+            final byte[] bytes = CellUtil.cloneValue(cell);
             final Object legacy = parseLegacyVersionedText(bytes, legacyType);
 
             if (legacy != null) {
@@ -2351,7 +2353,7 @@ public final class HBaseExecutor implements AutoCloseable {
             if (queue || collection != null && (collection.getClass() == CopyOnWriteArrayList.class || collection.getClass() == CopyOnWriteArraySet.class)) {
                 // A legacy cell can expand to several versions and aliases can collapse to one.
                 // Buffer once to size a bounded queue exactly or avoid copying every prefix on add.
-                final List<HBaseColumn<?>> buffer = new ArrayList<>(needsMerge ? 1 : size);
+                final List<HBaseColumn<?>> buffer = new ArrayList<>(needsMerge ? Math.min(size, 64) : size);
                 collect(buffer);
                 if (queue) {
                     values = new ArrayBlockingQueue<>(Math.max(1, buffer.size()), false, buffer);
@@ -2364,8 +2366,9 @@ public final class HBaseExecutor implements AutoCloseable {
                 values = map != null ? map : collection;
             }
 
-            final boolean requiresFinish = RowContainers.needsCollectionFactory(type) || RowContainers.needsMapFactory(type);
-            property.setPropValue(owner, requiresFinish ? RowContainers.finish(values, type) : values);
+            // Finish unconditionally so all Immutable* containers (ImmutableList/Set/SortedSet/NavigableSet/Map/SortedMap/NavigableMap)
+            // are wrapped cleanly while preserving any custom comparator such as VersionTextOrder.
+            property.setPropValue(owner, RowContainers.finish(values, type));
         }
 
         private void collect(final Collection<? super HBaseColumn<?>> target) {
@@ -2673,9 +2676,9 @@ public final class HBaseExecutor implements AutoCloseable {
                         + ClassUtil.getCanonicalClassName(versionKeyClass(propInfo)) + " exactly. Declare Map<Long, ...> to hold every version");
     }
 
-    // The order of a sorted versioned Map property with String keys: the decimal texts of versions (the keys this executor
-    // makes) by version, then any other text in natural order. Consistent with equals: distinct version texts are distinct
-    // versions.
+    // The order of a sorted versioned Map property with String or CharSequence keys: the decimal texts of versions (the keys
+    // this executor makes) by version, then any other text in natural order. Consistent with equals: distinct version texts
+    // are distinct versions.
     private static final class VersionTextOrder implements Comparator<Object>, Serializable {
         private static final long serialVersionUID = 1L;
 
@@ -2683,9 +2686,9 @@ public final class HBaseExecutor implements AutoCloseable {
 
         @Override
         public int compare(final Object left, final Object right) {
-            // The row mapper accepts several key types, but only a String property uses this comparator.
-            final String a = (String) left;
-            final String b = (String) right;
+            // Both String and CharSequence versioned map properties use this comparator.
+            final String a = left instanceof final String s ? s : ((CharSequence) left).toString();
+            final String b = right instanceof final String s ? s : ((CharSequence) right).toString();
             final boolean isVersionA = isVersionText(a);
             final boolean isVersionB = isVersionText(b);
 
@@ -2791,12 +2794,6 @@ public final class HBaseExecutor implements AutoCloseable {
 
         // Keep the factory's original instance and any seeded contents. Subclasses retain their per-cell add behavior.
         return N.newCollection(collectionClass.asSubclass(Collection.class));
-    }
-
-    private static byte[] copyOf(final byte[] bytes, final int offset, final int len) {
-        final byte[] result = new byte[len];
-        System.arraycopy(bytes, offset, result, 0, len);
-        return result;
     }
 
     /**
@@ -3510,7 +3507,8 @@ public final class HBaseExecutor implements AutoCloseable {
      * @param tableName the name of the HBase table
      * @param anyGet the AnyGet operation specifying what data to retrieve; must not be {@code null}
      * @param targetType the class to convert the result to; must not be {@code null}
-     * @return the converted object of the specified type
+     * @return the converted object of the specified type, or the target type's default value
+     *         (typically {@code null} for bean classes) when no row matches
      * @throws IllegalArgumentException if {@code tableName} is {@code null}, empty or violates HBase's namespace or table-qualifier naming rules;
      *         also if {@code anyGet} is {@code null}; also if {@code targetType} is {@code null}, a result is requested as a {@link Map}, a scalar
      *         result contains more than one cell, or the target bean has invalid row-key metadata
@@ -3757,6 +3755,10 @@ public final class HBaseExecutor implements AutoCloseable {
         N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(scan, cs.scan);
 
+        return scan(null, tableName, scan);
+    }
+
+    private Stream<Result> scan(final TableName hbaseTableName, final String tableName, final Scan scan) {
         // Null means unopened. Closing installs an empty iterator so even a previously
         // obtained handle cannot acquire resources after the close handler has run.
         final ObjIteratorEx<Result> lazyIter = new ObjIteratorEx<>() {
@@ -3770,7 +3772,7 @@ public final class HBaseExecutor implements AutoCloseable {
                     return current;
                 }
 
-                final Table acquiredTable = getTable(tableName);
+                final Table acquiredTable = hbaseTableName != null ? getTable(hbaseTableName, tableName) : getTable(tableName);
                 ResultScanner acquiredScanner = null;
                 boolean attached = false;
                 try {
@@ -4609,9 +4611,8 @@ public final class HBaseExecutor implements AutoCloseable {
     /**
      * Atomically increments a single column's numeric value and returns the post-increment value.
      *
-     * <p>{@code rowKey} is converted to bytes via {@link #toRowKeyBytes(Object)} (so it may be
-     * any of the types accepted by that helper); {@code family} and {@code qualifier} are
-     * encoded via {@link #toFamilyQualifierBytes(String)}. If the cell does not
+     * <p>{@code rowKey} is converted to bytes (see {@link HBaseExecutor}); {@code family} and
+     * {@code qualifier} are encoded as UTF-8 bytes. If the cell does not
      * exist it is treated as zero before incrementing. {@code amount} may be negative to
      * decrement. The cell must hold an 8-byte long counter, not the decimal text {@code put} writes
      * for a number (see {@link #increment(String, Increment)}).</p>
@@ -4623,9 +4624,9 @@ public final class HBaseExecutor implements AutoCloseable {
      * }</pre>
      *
      * @param tableName the name of the HBase table
-     * @param rowKey the row key (converted to bytes via {@link #toRowKeyBytes(Object)})
-     * @param family the column family name (converted to bytes via {@link #toFamilyQualifierBytes(String)})
-     * @param qualifier the column qualifier name (converted to bytes via {@link #toFamilyQualifierBytes(String)})
+     * @param rowKey the row key (converted to bytes)
+     * @param family the column family name (encoded as UTF-8)
+     * @param qualifier the column qualifier name (encoded as UTF-8)
      * @param amount the amount to add (negative values decrement)
      * @return the value of the column after the increment
      * @throws IllegalArgumentException if the table name is invalid, the key is an HBase or {@code Any*} operation,
@@ -4657,15 +4658,15 @@ public final class HBaseExecutor implements AutoCloseable {
      * }</pre>
      *
      * @param tableName the name of the HBase table
-     * @param rowKey the row key (converted via {@link #toRowKeyBytes(Object)})
-     * @param family the column family name (converted via {@link #toFamilyQualifierBytes(String)})
-     * @param qualifier the column qualifier name (converted via {@link #toFamilyQualifierBytes(String)})
+     * @param rowKey the row key (converted to bytes)
+     * @param family the column family name (encoded as UTF-8)
+     * @param qualifier the column qualifier name (encoded as UTF-8)
      * @param amount the amount to add (negative values decrement)
-     * @param durability the durability level to use for the WAL write
+     * @param durability the durability level to use for the WAL write; must not be {@code null}
      * @return the value of the column after the increment
      * @throws IllegalArgumentException if the table name is invalid, the key is an HBase or {@code Any*} operation,
-     *         the encoded key is null, empty or longer than 32,767 bytes, or the encoded family name is null,
-     *         empty or longer than 127 bytes
+     *         the encoded key is null, empty or longer than 32,767 bytes, the encoded family name is null,
+     *         empty or longer than 127 bytes, or {@code durability} is {@code null}
      * @throws UncheckedIOException if acquiring the table or incrementing the column fails with an {@link IOException}
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      * @see Durability
@@ -4682,7 +4683,7 @@ public final class HBaseExecutor implements AutoCloseable {
      * Byte-array variant of {@link #incrementColumnValue(String, Object, String, String, long)}.
      *
      * <p>{@code family} and {@code qualifier} are passed through to HBase unchanged;
-     * {@code rowKey} is still converted via {@link #toRowKeyBytes(Object)}. The cell must hold an 8-byte long counter, not
+     * {@code rowKey} is still converted to bytes. The cell must hold an 8-byte long counter, not
      * the decimal text {@code put} writes for a number (see {@link #increment(String, Increment)}).</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -4692,7 +4693,7 @@ public final class HBaseExecutor implements AutoCloseable {
      * }</pre>
      *
      * @param tableName the name of the HBase table
-     * @param rowKey the row key (converted via {@link #toRowKeyBytes(Object)})
+     * @param rowKey the row key (converted to bytes)
      * @param family the column family bytes (used as-is)
      * @param qualifier the column qualifier bytes (used as-is)
      * @param amount the amount to add (negative values decrement)
@@ -4731,7 +4732,7 @@ public final class HBaseExecutor implements AutoCloseable {
      * {@link #incrementColumnValue(String, Object, String, String, long, Durability)}.
      *
      * <p>{@code family} and {@code qualifier} are passed through to HBase unchanged;
-     * {@code rowKey} is still converted via {@link #toRowKeyBytes(Object)}. The cell must hold an 8-byte long counter, not
+     * {@code rowKey} is still converted to bytes. The cell must hold an 8-byte long counter, not
      * the decimal text {@code put} writes for a number (see {@link #increment(String, Increment)}).</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -4742,15 +4743,15 @@ public final class HBaseExecutor implements AutoCloseable {
      * }</pre>
      *
      * @param tableName the name of the HBase table
-     * @param rowKey the row key (converted via {@link #toRowKeyBytes(Object)})
+     * @param rowKey the row key (converted to bytes)
      * @param family the column family bytes (used as-is)
      * @param qualifier the column qualifier bytes (used as-is)
      * @param amount the amount to add (negative values decrement)
-     * @param durability the durability level to use for the WAL write
+     * @param durability the durability level to use for the WAL write; must not be {@code null}
      * @return the value of the column after the increment
      * @throws IllegalArgumentException if the table name is invalid, the key is an HBase or {@code Any*} operation,
-     *         the encoded key is null, empty or longer than 32,767 bytes, or the encoded family name is null,
-     *         empty or longer than 127 bytes
+     *         the encoded key is null, empty or longer than 32,767 bytes, the encoded family name is null,
+     *         empty or longer than 127 bytes, or {@code durability} is {@code null}
      * @throws UncheckedIOException if acquiring the table or incrementing the column fails with an {@link IOException}
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      * @see Durability
@@ -4767,6 +4768,7 @@ public final class HBaseExecutor implements AutoCloseable {
             final long amount, final Durability durability) throws IllegalArgumentException, UncheckedIOException, RuntimeException {
         final byte[] key = AnyMutation.checkRowLength(N.checkArgNotEmpty(toNonNullRowKeyBytes(rowKey), cs.rowKey));
         AnyOperation.checkFamily(family);
+        N.checkArgNotNull(durability, cs.durability);
         final Table table = getTable(hbaseTableName, tableName);
 
         try {
@@ -4785,7 +4787,7 @@ public final class HBaseExecutor implements AutoCloseable {
      * method returns; the returned channel itself drives subsequent RPCs through the
      * shared {@link Connection}, so the closed table does not affect channel usage.</p>
      *
-     * <p>{@code rowKey} is converted to bytes via {@link #toRowKeyBytes(Object)}.</p>
+     * <p>{@code rowKey} is converted to bytes (see {@link HBaseExecutor}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4795,10 +4797,10 @@ public final class HBaseExecutor implements AutoCloseable {
      * }</pre>
      *
      * @param tableName the name of the HBase table
-     * @param rowKey the row key identifying the target region (converted via {@link #toRowKeyBytes(Object)})
+     * @param rowKey the row key identifying the target region (converted to bytes)
      * @return a CoprocessorRpcChannel pointed at the region hosting {@code rowKey}
      * @throws IllegalArgumentException if {@code tableName} is {@code null}, empty or violates HBase's namespace or table-qualifier naming rules;
-     *         also if {@code rowKey} is an HBase operation or {@code Any*} wrapper (see {@link #toRowKeyBytes(Object)})
+     *         also if {@code rowKey} is an HBase operation or {@code Any*} wrapper
      * @throws UncheckedIOException if acquiring the table fails with an {@link IOException}
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      * @see CoprocessorRpcChannel
@@ -4808,13 +4810,20 @@ public final class HBaseExecutor implements AutoCloseable {
         N.checkArgNotNull(tableName, cs.tableName);
         final TableName hbaseTableName = TableName.valueOf(tableName);
 
+        return coprocessorService(hbaseTableName, tableName, rowKey);
+    }
+
+    private CoprocessorRpcChannel coprocessorService(final TableName hbaseTableName, final String tableName, final Object rowKey)
+            throws IllegalArgumentException, UncheckedIOException, RuntimeException {
+        final byte[] rowKeyBytes = toRowKeyBytes(rowKey);
+
         // The returned CoprocessorRpcChannel uses the underlying Connection (not the Table)
         // for region lookup and RPC, so the Table can be safely closed before returning the channel.
         // Without this close, every call leaks one Table (and its associated thread-local state).
         final Table table = getTable(hbaseTableName, tableName);
 
         try {
-            return table.coprocessorService(toRowKeyBytes(rowKey));
+            return table.coprocessorService(rowKeyBytes);
         } finally {
             closeQuietly(table);
         }
@@ -4825,9 +4834,8 @@ public final class HBaseExecutor implements AutoCloseable {
      * {@code startRowKey} through the region containing {@code endRowKey}, inclusive, and
      * returns the per-region results.
      *
-     * <p>{@code startRowKey} and {@code endRowKey} are converted to bytes via
-     * {@link #toRowKeyBytes(Object)}. The underlying {@link Table} is closed in a
-     * {@code finally} block.</p>
+     * <p>{@code startRowKey} and {@code endRowKey} are converted to bytes (see {@link HBaseExecutor}).
+     * The underlying {@link Table} is closed in a {@code finally} block.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4840,14 +4848,14 @@ public final class HBaseExecutor implements AutoCloseable {
      * @param <T> the service type
      * @param <R> the result type produced by {@code callable}
      * @param tableName the name of the HBase table
-     * @param service the service interface class
+     * @param service the service interface class; must not be {@code null}
      * @param startRowKey the start row key (inclusive; {@code null} for unbounded start)
      * @param endRowKey the end row key (inclusive; {@code null} for unbounded end)
-     * @param callable the per-region callable to execute
+     * @param callable the per-region callable to execute; must not be {@code null}
      * @return a map from region name bytes to the result returned by {@code callable} for that region
      * @throws IllegalArgumentException if {@code tableName} is {@code null}, empty or violates HBase's namespace or table-qualifier naming rules;
-     *         also if {@code callable} is {@code null}, or {@code startRowKey} or {@code endRowKey} is an HBase operation or {@code Any*}
-     *         wrapper (see {@link #toRowKeyBytes(Object)})
+     *         also if {@code service} or {@code callable} is {@code null}, or {@code startRowKey} or {@code endRowKey} is an HBase operation or
+     *         {@code Any*} wrapper
      * @throws UncheckedIOException if acquiring the table or invoking the coprocessor fails with an {@link IOException}
      * @throws RuntimeException if converting a row-range boundary to bytes fails, or the coprocessor invocation throws a
      *         non-{@link IOException}, non-{@link Error} throwable (wrapped via
@@ -4861,12 +4869,21 @@ public final class HBaseExecutor implements AutoCloseable {
         N.checkArgNotNull(tableName, cs.tableName);
         final TableName hbaseTableName = TableName.valueOf(tableName);
 
+        return coprocessorService(hbaseTableName, tableName, service, startRowKey, endRowKey, callable);
+    }
+
+    private <T extends Service, R> Map<byte[], R> coprocessorService(final TableName hbaseTableName, final String tableName, final Class<T> service,
+            final Object startRowKey, final Object endRowKey, final Batch.Call<T, R> callable)
+            throws IllegalArgumentException, UncheckedIOException, RuntimeException, Error {
+        N.checkArgNotNull(service, cs.service);
         N.checkArgNotNull(callable, cs.callable);
+        final byte[] startKeyBytes = toRowKeyBytes(startRowKey);
+        final byte[] endKeyBytes = toRowKeyBytes(endRowKey);
 
         final Table table = getTable(hbaseTableName, tableName);
 
         try {
-            return table.coprocessorService(service, toRowKeyBytes(startRowKey), toRowKeyBytes(endRowKey), callable);
+            return table.coprocessorService(service, startKeyBytes, endKeyBytes, callable);
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         } catch (final Throwable e) {
@@ -4886,9 +4903,8 @@ public final class HBaseExecutor implements AutoCloseable {
      * {@code startRowKey} through the region containing {@code endRowKey}, inclusive,
      * delivering each per-region result to {@code callback} as it becomes available.
      *
-     * <p>{@code startRowKey} and {@code endRowKey} are converted to bytes via
-     * {@link #toRowKeyBytes(Object)}. The underlying {@link Table} is closed in a
-     * {@code finally} block.</p>
+     * <p>{@code startRowKey} and {@code endRowKey} are converted to bytes (see {@link HBaseExecutor}).
+     * The underlying {@link Table} is closed in a {@code finally} block.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4901,44 +4917,53 @@ public final class HBaseExecutor implements AutoCloseable {
      * @param <T> the service type
      * @param <R> the result type produced by {@code callable}
      * @param tableName the name of the HBase table
-     * @param service the service interface class
+     * @param service the service interface class; must not be {@code null}
      * @param startRowKey the start row key (inclusive; {@code null} for unbounded start)
      * @param endRowKey the end row key (inclusive; {@code null} for unbounded end)
-     * @param callable the per-region callable to execute
-     * @param callback the callback that receives each region's result
+     * @param callable the per-region callable to execute; must not be {@code null}
+     * @param callback the callback that receives each region's result; must not be {@code null}
      * @throws IllegalArgumentException if {@code tableName} is {@code null}, empty or violates HBase's namespace or table-qualifier naming rules;
-     *         also if {@code callable} or {@code callback} is {@code null}, or {@code startRowKey} or {@code endRowKey} is an HBase operation
-     *         or {@code Any*} wrapper (see {@link #toRowKeyBytes(Object)})
+     *         also if {@code service}, {@code callable} or {@code callback} is {@code null}, or {@code startRowKey} or {@code endRowKey} is an
+     *         HBase operation or {@code Any*} wrapper
      * @throws UncheckedIOException if acquiring the table or invoking the coprocessor fails with an {@link IOException}
-     * @throws Exception if converting a row-range boundary to bytes or invoking the coprocessor throws a non-{@link IOException},
-     *         non-{@link Error} throwable: it is rethrown as-is if it is already an
-     *         {@link Exception}, otherwise wrapped in a new {@link Exception} (an {@link Error} is always rethrown unchanged)
+     * @throws RuntimeException if converting a row-range boundary to bytes fails, or the coprocessor invocation throws a
+     *         non-{@link IOException}, non-{@link Error} throwable (wrapped via
+     *         {@code ExceptionUtil.toRuntimeException})
      * @throws Error if converting a row-range boundary or invoking the coprocessor throws an {@link Error}, which is propagated unchanged
      * @see Service
      * @see Batch.Call
      * @see Batch.Callback
      */
     public <T extends Service, R> void coprocessorService(final String tableName, final Class<T> service, final Object startRowKey, final Object endRowKey,
-            final Batch.Call<T, R> callable, final Batch.Callback<R> callback) throws IllegalArgumentException, UncheckedIOException, Exception, Error {
+            final Batch.Call<T, R> callable, final Batch.Callback<R> callback) throws IllegalArgumentException, UncheckedIOException, RuntimeException, Error {
         N.checkArgNotNull(tableName, cs.tableName);
         final TableName hbaseTableName = TableName.valueOf(tableName);
 
+        coprocessorService(hbaseTableName, tableName, service, startRowKey, endRowKey, callable, callback);
+    }
+
+    private <T extends Service, R> void coprocessorService(final TableName hbaseTableName, final String tableName, final Class<T> service,
+            final Object startRowKey, final Object endRowKey, final Batch.Call<T, R> callable, final Batch.Callback<R> callback)
+            throws IllegalArgumentException, UncheckedIOException, RuntimeException, Error {
+        N.checkArgNotNull(service, cs.service);
         N.checkArgNotNull(callable, cs.callable);
         N.checkArgNotNull(callback, cs.callback);
+        final byte[] startKeyBytes = toRowKeyBytes(startRowKey);
+        final byte[] endKeyBytes = toRowKeyBytes(endRowKey);
 
         final Table table = getTable(hbaseTableName, tableName);
 
         try {
-            table.coprocessorService(service, toRowKeyBytes(startRowKey), toRowKeyBytes(endRowKey), callable, callback);
+            table.coprocessorService(service, startKeyBytes, endKeyBytes, callable, callback);
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         } catch (final Throwable e) {
-            // Don't mask JVM errors or downgrade unchecked exceptions by wrapping them in a checked Exception.
+            // Don't mask JVM errors: rethrow an Error unchanged rather than wrapping it in a RuntimeException.
             if (e instanceof Error error) {
                 throw error;
             }
 
-            throw e instanceof Exception exception ? exception : new Exception(e);
+            throw ExceptionUtil.toRuntimeException(e, true);
         } finally {
             closeQuietly(table);
         }
@@ -4964,41 +4989,54 @@ public final class HBaseExecutor implements AutoCloseable {
      *
      * @param <R> the response message type
      * @param tableName the name of the HBase table
-     * @param methodDescriptor the Protocol Buffers method descriptor
-     * @param request the Protocol Buffers request message
+     * @param methodDescriptor the Protocol Buffers method descriptor; must not be {@code null}
+     * @param request the Protocol Buffers request message; must not be {@code null}
      * @param startRowKey the start row key (inclusive; {@code null} for unbounded start)
      * @param endRowKey the end row key (inclusive; {@code null} for unbounded end)
-     * @param responsePrototype the prototype for the response message
+     * @param responsePrototype the prototype for the response message; must not be {@code null}
      * @return a map of region names (byte arrays) to their corresponding response messages
      * @throws IllegalArgumentException if {@code tableName} is {@code null}, empty or violates HBase's namespace or table-qualifier naming rules;
-     *         also if {@code startRowKey} or {@code endRowKey} is an HBase operation or {@code Any*} wrapper (see {@link #toRowKeyBytes(Object)})
+     *         also if {@code methodDescriptor}, {@code request} or {@code responsePrototype} is {@code null}, or {@code startRowKey} or
+     *         {@code endRowKey} is an HBase operation or {@code Any*} wrapper
      * @throws UncheckedIOException if acquiring the table or invoking the coprocessor fails with an {@link IOException}
-     * @throws Exception if converting a row-range boundary to bytes or invoking the coprocessor throws a throwable other than
-     *         {@link IOException} or {@link Error}: it is rethrown as-is if it is
-     *         already an {@link Exception}, otherwise wrapped in a new {@link Exception} (an {@link Error} is always rethrown unchanged)
+     * @throws RuntimeException if converting a row-range boundary to bytes fails, or the coprocessor invocation throws a
+     *         non-{@link IOException}, non-{@link Error} throwable (wrapped via
+     *         {@code ExceptionUtil.toRuntimeException})
      * @throws Error if converting a row-range boundary or invoking the coprocessor throws an {@link Error}, which is propagated unchanged
      * @see Message
      * @see Descriptors.MethodDescriptor
      */
     public <R extends Message> Map<byte[], R> batchCoprocessorService(final String tableName, final Descriptors.MethodDescriptor methodDescriptor,
             final Message request, final Object startRowKey, final Object endRowKey, final R responsePrototype)
-            throws IllegalArgumentException, UncheckedIOException, Exception, Error {
+            throws IllegalArgumentException, UncheckedIOException, RuntimeException, Error {
         N.checkArgNotNull(tableName, cs.tableName);
         final TableName hbaseTableName = TableName.valueOf(tableName);
+
+        return batchCoprocessorService(hbaseTableName, tableName, methodDescriptor, request, startRowKey, endRowKey, responsePrototype);
+    }
+
+    private <R extends Message> Map<byte[], R> batchCoprocessorService(final TableName hbaseTableName, final String tableName,
+            final Descriptors.MethodDescriptor methodDescriptor, final Message request, final Object startRowKey, final Object endRowKey,
+            final R responsePrototype) throws IllegalArgumentException, UncheckedIOException, RuntimeException, Error {
+        N.checkArgNotNull(methodDescriptor, cs.methodDescriptor);
+        N.checkArgNotNull(request, cs.request);
+        N.checkArgNotNull(responsePrototype, cs.responsePrototype);
+        final byte[] startKeyBytes = toRowKeyBytes(startRowKey);
+        final byte[] endKeyBytes = toRowKeyBytes(endRowKey);
 
         final Table table = getTable(hbaseTableName, tableName);
 
         try {
-            return table.batchCoprocessorService(methodDescriptor, request, toRowKeyBytes(startRowKey), toRowKeyBytes(endRowKey), responsePrototype);
+            return table.batchCoprocessorService(methodDescriptor, request, startKeyBytes, endKeyBytes, responsePrototype);
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         } catch (final Throwable e) {
-            // Don't mask JVM errors or downgrade unchecked exceptions by wrapping them in a checked Exception.
+            // Don't mask JVM errors: rethrow an Error unchanged rather than wrapping it in a RuntimeException.
             if (e instanceof Error error) {
                 throw error;
             }
 
-            throw e instanceof Exception exception ? exception : new Exception(e);
+            throw ExceptionUtil.toRuntimeException(e, true);
         } finally {
             closeQuietly(table);
         }
@@ -5024,19 +5062,19 @@ public final class HBaseExecutor implements AutoCloseable {
      *
      * @param <R> the response message type
      * @param tableName the name of the HBase table
-     * @param methodDescriptor the Protocol Buffers method descriptor
-     * @param request the Protocol Buffers request message
+     * @param methodDescriptor the Protocol Buffers method descriptor; must not be {@code null}
+     * @param request the Protocol Buffers request message; must not be {@code null}
      * @param startRowKey the start row key (inclusive; {@code null} for unbounded start)
      * @param endRowKey the end row key (inclusive; {@code null} for unbounded end)
-     * @param responsePrototype the prototype for the response message
-     * @param callback the callback to receive response messages from each region
+     * @param responsePrototype the prototype for the response message; must not be {@code null}
+     * @param callback the callback to receive response messages from each region; must not be {@code null}
      * @throws IllegalArgumentException if {@code tableName} is {@code null}, empty or violates HBase's namespace or table-qualifier naming rules;
-     *         also if {@code callback} is {@code null}, or {@code startRowKey} or {@code endRowKey} is an HBase operation or {@code Any*}
-     *         wrapper (see {@link #toRowKeyBytes(Object)})
+     *         also if {@code methodDescriptor}, {@code request}, {@code responsePrototype} or {@code callback} is {@code null}, or
+     *         {@code startRowKey} or {@code endRowKey} is an HBase operation or {@code Any*} wrapper
      * @throws UncheckedIOException if acquiring the table or invoking the coprocessor fails with an {@link IOException}
-     * @throws Exception if converting a row-range boundary to bytes or invoking the coprocessor throws a throwable other than
-     *         {@link IOException} or {@link Error}: it is rethrown as-is if it is
-     *         already an {@link Exception}, otherwise wrapped in a new {@link Exception} (an {@link Error} is always rethrown unchanged)
+     * @throws RuntimeException if converting a row-range boundary to bytes fails, or the coprocessor invocation throws a
+     *         non-{@link IOException}, non-{@link Error} throwable (wrapped via
+     *         {@code ExceptionUtil.toRuntimeException})
      * @throws Error if converting a row-range boundary or invoking the coprocessor throws an {@link Error}, which is propagated unchanged
      * @see Message
      * @see Descriptors.MethodDescriptor
@@ -5044,25 +5082,36 @@ public final class HBaseExecutor implements AutoCloseable {
      */
     public <R extends Message> void batchCoprocessorService(final String tableName, final Descriptors.MethodDescriptor methodDescriptor, final Message request,
             final Object startRowKey, final Object endRowKey, final R responsePrototype, final Batch.Callback<R> callback)
-            throws IllegalArgumentException, UncheckedIOException, Exception, Error {
+            throws IllegalArgumentException, UncheckedIOException, RuntimeException, Error {
         N.checkArgNotNull(tableName, cs.tableName);
         final TableName hbaseTableName = TableName.valueOf(tableName);
 
+        batchCoprocessorService(hbaseTableName, tableName, methodDescriptor, request, startRowKey, endRowKey, responsePrototype, callback);
+    }
+
+    private <R extends Message> void batchCoprocessorService(final TableName hbaseTableName, final String tableName,
+            final Descriptors.MethodDescriptor methodDescriptor, final Message request, final Object startRowKey, final Object endRowKey,
+            final R responsePrototype, final Batch.Callback<R> callback) throws IllegalArgumentException, UncheckedIOException, RuntimeException, Error {
+        N.checkArgNotNull(methodDescriptor, cs.methodDescriptor);
+        N.checkArgNotNull(request, cs.request);
+        N.checkArgNotNull(responsePrototype, cs.responsePrototype);
         N.checkArgNotNull(callback, cs.callback);
+        final byte[] startKeyBytes = toRowKeyBytes(startRowKey);
+        final byte[] endKeyBytes = toRowKeyBytes(endRowKey);
 
         final Table table = getTable(hbaseTableName, tableName);
 
         try {
-            table.batchCoprocessorService(methodDescriptor, request, toRowKeyBytes(startRowKey), toRowKeyBytes(endRowKey), responsePrototype, callback);
+            table.batchCoprocessorService(methodDescriptor, request, startKeyBytes, endKeyBytes, responsePrototype, callback);
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         } catch (final Throwable e) {
-            // Don't mask JVM errors or downgrade unchecked exceptions by wrapping them in a checked Exception.
+            // Don't mask JVM errors: rethrow an Error unchanged rather than wrapping it in a RuntimeException.
             if (e instanceof Error error) {
                 throw error;
             }
 
-            throw e instanceof Exception exception ? exception : new Exception(e);
+            throw ExceptionUtil.toRuntimeException(e, true);
         } finally {
             closeQuietly(table);
         }
@@ -5113,13 +5162,15 @@ public final class HBaseExecutor implements AutoCloseable {
      * @see #toRawBytes(Object)
      */
     static byte[] toRowKeyBytes(final Object rowKey) throws IllegalArgumentException, RuntimeException {
+        return toRowKeyBytesFromUnwrapped(rowKey, ValueWrappers.unwrap(rowKey));
+    }
+
+    static byte[] toRowKeyBytesFromUnwrapped(final Object rowKey, final Object held) throws IllegalArgumentException, RuntimeException {
         // WHY: an operation passed where a row key is expected (AnyGet.of((Object) anyGet), AnyDelete.of(anyDelete) as an
         // attempted copy, a Get typed as Object) fell through to N.stringOf, whose bean JSON ({"priority": -1, ...}) does not
         // even contain the operation's row: the call silently read, wrote or deleted that garbage row. Rejected as
         // AnyPut.create rejects an operation passed as an entity. N.stringOf converts a present Optional/Nullable/Holder as the
         // value it holds, so Optional.of(anyGet) made the same garbage row: an operation inside one is rejected too.
-        final Object held = ValueWrappers.unwrap(rowKey);
-
         if (held instanceof Operation || held instanceof Row || held instanceof AnyOperation) {
             throw new IllegalArgumentException("Cannot use " + ClassUtil.getCanonicalClassName(held.getClass())
                     + (held == rowKey ? "" : " held by " + ClassUtil.getCanonicalClassName(rowKey.getClass()))
@@ -5140,7 +5191,15 @@ public final class HBaseExecutor implements AutoCloseable {
     // NavigableMap) with a bare one from its null check), while the sliced of(Object, int, int) overloads (and AnyGet/
     // AnyRowMutations) reject the same key with an IllegalArgumentException.
     static byte[] toNonNullRowKeyBytes(final Object rowKey) throws IllegalArgumentException, RuntimeException {
-        final byte[] row = toRowKeyBytes(N.checkArgNotNull(rowKey, cs.rowKey));
+        N.checkArgNotNull(rowKey, cs.rowKey);
+
+        return toNonNullRowKeyBytesFromUnwrapped(rowKey, ValueWrappers.unwrap(rowKey));
+    }
+
+    static byte[] toNonNullRowKeyBytesFromUnwrapped(final Object rowKey, final Object held) throws IllegalArgumentException, RuntimeException {
+        N.checkArgNotNull(rowKey, cs.rowKey);
+
+        final byte[] row = toRowKeyBytesFromUnwrapped(rowKey, held);
 
         if (row == null) {
             throw new IllegalArgumentException("Row key has no byte representation (an empty value wrapper converts to no bytes)");
@@ -5213,7 +5272,7 @@ public final class HBaseExecutor implements AutoCloseable {
     }
 
     /**
-     * Converts the value of one version of a versioned property of a nested bean to the bytes of its cell: like
+     * Converts the value of one version of a versioned property (top-level or nested bean) to the bytes of its cell: like
      * {@link #toValueBytes(Object, Type)}, and when the reader also looks for the one text cell earlier versions wrote for the
      * whole property ({@code legacyTextType} is not {@code null}: see {@code legacyVersionedTextType}), a wrapped array whose
      * bytes are themselves exactly such text (see {@link #parseLegacyVersionedText(byte[], Type)}) is escaped too, written
@@ -5388,8 +5447,10 @@ public final class HBaseExecutor implements AutoCloseable {
 
         try {
             final Class<?> leaf = valueClass(declaredType);
+            // Match the read path (getCellValue -> readText) so nested wrappers over abstract types
+            // such as Optional<Optional<Number>> or Holder<Holder<Number>> are not wrongly skipped.
             emptyCellValue = leaf == byte[].class || leaf == ByteBuffer.class ? toBinaryValue(declaredType, N.EMPTY_BYTE_ARRAY, true)
-                    : declaredType.valueOf(Strings.EMPTY);
+                    : readText(Strings.EMPTY, declaredType, leaf, false);
         } catch (final RuntimeException e) {
             return true; // the empty cell would not even read back
         }
@@ -5541,7 +5602,7 @@ public final class HBaseExecutor implements AutoCloseable {
         }
 
         try {
-            if (conn != null && !conn.isClosed()) {
+            if (!conn.isClosed()) {
                 conn.close();
             }
         } catch (final Throwable e) {
@@ -5591,6 +5652,7 @@ public final class HBaseExecutor implements AutoCloseable {
     public static class HBaseMapper<T, K> {
         private final HBaseExecutor hbaseExecutor;
         private final String tableName;
+        private final TableName hbaseTableName;
         private final Class<T> targetEntityClass;
         private final String rowKeyPropName;
         private final NamingPolicy namingPolicy;
@@ -5601,38 +5663,43 @@ public final class HBaseExecutor implements AutoCloseable {
          *
          * <p>Instances are normally obtained via {@link HBaseExecutor#mapper(Class)} or
          * {@link HBaseExecutor#mapper(Class, String, NamingPolicy)} rather than constructed
-         * directly. The entity class must be a JavaBean class with exactly one ID property
-         * ({@code @Id}-annotated or, when no property is annotated, a conventionally typed
-         * property named {@code id}), which is used as the row key unless another property was registered
-         * through the deprecated {@link HBaseExecutor#registerRowKeyProperty(Class, String)}.</p>
+         * directly. The entity class must be a JavaBean class with a writable row-key property
+         * (either registered through {@link HBaseExecutor#registerRowKeyProperty(Class, String)}
+         * or a single {@code @Id}-annotated or conventional {@code id} property).</p>
          *
          * @param targetEntityClass the entity class this mapper handles
          * @param hbaseExecutor the executor that performs the underlying HBase operations
-         * @param tableName the HBase table name to bind this mapper to; must not be {@code null} or empty
+         * @param tableName the HBase table name to bind this mapper to; must not be {@code null}, empty,
+         *        or violate HBase's namespace or table-qualifier naming rules
          * @param namingPolicy the naming policy for column name conversion; {@code null} maps to {@link NamingPolicy#CAMEL_CASE}
          * @throws IllegalArgumentException if {@code targetEntityClass} is {@code null}, is not a bean class (a {@link Map}, even an
-         *         {@code @Entity}-annotated {@code Map} subclass, is not one), or has no or more than one
-         *         ID property; if {@code hbaseExecutor} is {@code null}; or if {@code tableName} is {@code null} or empty
+         *         {@code @Entity}-annotated {@code Map} subclass, is not one), or has missing, multiple, or unsupported row-key
+         *         metadata; if {@code hbaseExecutor} is {@code null}; or if {@code tableName} is {@code null}, empty, or violates
+         *         HBase's table naming rules
          */
         HBaseMapper(final Class<T> targetEntityClass, final HBaseExecutor hbaseExecutor, final String tableName, final NamingPolicy namingPolicy)
                 throws IllegalArgumentException {
             N.checkArgNotNull(targetEntityClass, cs.targetEntityClass);
             checkMapperClass(targetEntityClass);
 
-            final List<String> idPropNames = QueryUtil.idPropNames(targetEntityClass);
+            // Resolve row-key metadata eagerly so invalid/unsupported row keys fail at mapper creation,
+            // while honoring properties registered through registerRowKeyProperty.
+            final RowKey rowKey = resolveRowKey(targetEntityClass);
 
-            if (idPropNames.size() != 1) {
-                throw new IllegalArgumentException(
-                        "No or multiple ids: " + idPropNames + " defined/annotated in class: " + ClassUtil.getCanonicalClassName(targetEntityClass));
+            if (rowKey.name == null) {
+                throw new IllegalArgumentException("No or multiple ids: " + QueryUtil.idPropNames(targetEntityClass) + " defined/annotated in class: "
+                        + ClassUtil.getCanonicalClassName(targetEntityClass));
             }
 
             N.checkArgNotNull(hbaseExecutor, cs.hbaseExecutor);
             N.checkArgNotEmpty(tableName, cs.tableName);
+            final TableName parsedTableName = TableName.valueOf(tableName);
 
             this.hbaseExecutor = hbaseExecutor;
             this.tableName = tableName;
+            this.hbaseTableName = parsedTableName;
             this.targetEntityClass = targetEntityClass;
-            rowKeyPropName = idPropNames.get(0);
+            rowKeyPropName = rowKey.name;
 
             this.namingPolicy = namingPolicy == null ? NamingPolicy.CAMEL_CASE : namingPolicy;
         }
@@ -5649,13 +5716,13 @@ public final class HBaseExecutor implements AutoCloseable {
          * @param rowKey the row key to check
          * @return {@code true} if an entity with the given row key exists, {@code false} otherwise
          * @throws IllegalArgumentException if a row key is an HBase operation or {@code Any*} wrapper (see
-         *         {@link HBaseExecutor#toRowKeyBytes(Object)}) or its byte representation is {@code null}, empty or exceeds 32,767 bytes; also
+         *         {@link HBaseExecutor}) or its byte representation is {@code null}, empty or exceeds 32,767 bytes; also
          *         if this mapper's table name violates HBase's namespace or table-qualifier naming rules
          * @throws RuntimeException if converting a row key to bytes invokes a failing string conversion
          * @throws UncheckedIOException if acquiring the table or checking row existence fails with an {@link IOException}
          */
         public boolean exists(final K rowKey) throws IllegalArgumentException, RuntimeException, UncheckedIOException {
-            return hbaseExecutor.exists(tableName, new Get(toRowKeyBytes(rowKey)));
+            return hbaseExecutor.exists(hbaseTableName, tableName, new Get(toRowKeyBytes(rowKey)));
         }
 
         /**
@@ -5674,13 +5741,13 @@ public final class HBaseExecutor implements AutoCloseable {
          * @return a list of Boolean values corresponding to each row key, where {@code true}
          *         indicates the entity exists
          * @throws IllegalArgumentException if a row key is an HBase operation or {@code Any*} wrapper (see
-         *         {@link HBaseExecutor#toRowKeyBytes(Object)}) or its byte representation is {@code null}, empty or exceeds 32,767 bytes; also
+         *         {@link HBaseExecutor}) or its byte representation is {@code null}, empty or exceeds 32,767 bytes; also
          *         if this mapper's table name violates HBase's namespace or table-qualifier naming rules
          * @throws RuntimeException if converting a row key to bytes invokes a failing string conversion
          * @throws UncheckedIOException if acquiring the table or checking row existence fails with an {@link IOException}
          */
         public List<Boolean> exists(final Collection<? extends K> rowKeys) throws IllegalArgumentException, RuntimeException, UncheckedIOException {
-            return hbaseExecutor.exists(tableName, getsFor(rowKeys));
+            return hbaseExecutor.exists(hbaseTableName, tableName, getsFor(rowKeys));
         }
 
         private static List<Get> getsFor(final Collection<?> rowKeys) {
@@ -5708,14 +5775,14 @@ public final class HBaseExecutor implements AutoCloseable {
          * @return the entity object, or the type's default value (typically {@code null} for bean classes)
          *         when no row matches the given key
          * @throws IllegalArgumentException if a row key is an HBase operation or {@code Any*} wrapper (see
-         *         {@link HBaseExecutor#toRowKeyBytes(Object)}) or its byte representation is {@code null}, empty or exceeds 32,767 bytes; also
+         *         {@link HBaseExecutor}) or its byte representation is {@code null}, empty or exceeds 32,767 bytes; also
          *         if this mapper's table name violates HBase's namespace or table-qualifier naming rules; or if preparing the target entity's
          *         row-key metadata finds an unsupported property type or a missing getter or setter
          * @throws RuntimeException if converting a cell or row key, creating a target bean, or reading or assigning one of its properties fails
          * @throws UncheckedIOException if acquiring the table, fetching rows, or reading result cells fails with an {@link IOException}
          */
         public T get(final K rowKey) throws IllegalArgumentException, RuntimeException, UncheckedIOException {
-            return hbaseExecutor.get(tableName, new Get(toRowKeyBytes(rowKey)), targetEntityClass);
+            return toValue(hbaseExecutor.get(hbaseTableName, tableName, new Get(toRowKeyBytes(rowKey))), targetEntityClass);
         }
 
         /**
@@ -5737,14 +5804,14 @@ public final class HBaseExecutor implements AutoCloseable {
          *        collection and yields an empty list
          * @return a list of entity objects for the row keys that were found
          * @throws IllegalArgumentException if a row key is an HBase operation or {@code Any*} wrapper (see
-         *         {@link HBaseExecutor#toRowKeyBytes(Object)}) or its byte representation is {@code null}, empty or exceeds 32,767 bytes; also
+         *         {@link HBaseExecutor}) or its byte representation is {@code null}, empty or exceeds 32,767 bytes; also
          *         if this mapper's table name violates HBase's namespace or table-qualifier naming rules; or if preparing the target entity's
          *         row-key metadata finds an unsupported property type or a missing getter or setter
          * @throws RuntimeException if converting a cell or row key, creating a target bean, or reading or assigning one of its properties fails
          * @throws UncheckedIOException if acquiring the table, fetching rows, or reading result cells fails with an {@link IOException}
          */
         public List<T> get(final Collection<? extends K> rowKeys) throws IllegalArgumentException, RuntimeException, UncheckedIOException {
-            return hbaseExecutor.get(tableName, getsFor(rowKeys), targetEntityClass);
+            return toList(hbaseExecutor.get(hbaseTableName, tableName, getsFor(rowKeys)), targetEntityClass);
         }
 
         /**
@@ -5781,7 +5848,7 @@ public final class HBaseExecutor implements AutoCloseable {
         public void put(final T entityToPut) throws IllegalArgumentException, NullPointerException, RuntimeException, UncheckedIOException {
             N.checkArgNotNull(entityToPut, cs.entityToPut);
 
-            hbaseExecutor.put(tableName, AnyPut.create(entityToPut, namingPolicy).val());
+            hbaseExecutor.put(hbaseTableName, tableName, AnyPut.create(entityToPut, namingPolicy).val());
         }
 
         /**
@@ -5817,7 +5884,7 @@ public final class HBaseExecutor implements AutoCloseable {
                 throws IllegalArgumentException, NullPointerException, RuntimeException, UncheckedIOException {
             N.checkArgNotNull(entitiesToPut, cs.entitiesToPut);
 
-            hbaseExecutor.put(tableName, AnyPut.toPut(entitiesToPut, namingPolicy));
+            hbaseExecutor.put(hbaseTableName, tableName, AnyPut.toPut(entitiesToPut, namingPolicy));
         }
 
         /**
@@ -5880,7 +5947,6 @@ public final class HBaseExecutor implements AutoCloseable {
          */
         public void delete(final Collection<? extends T> entitiesToDelete) throws IllegalArgumentException, RuntimeException, UncheckedIOException {
             if (N.isEmpty(entitiesToDelete)) {
-                hbaseExecutor.delete(tableName, N.<Delete> emptyList());
                 return;
             }
 
@@ -5901,7 +5967,7 @@ public final class HBaseExecutor implements AutoCloseable {
                 deletes.add(new Delete(toNonNullRowKeyBytes(getRowKey(entity, cachedGetter))));
             }
 
-            hbaseExecutor.delete(tableName, deletes);
+            hbaseExecutor.delete(hbaseTableName, tableName, deletes);
         }
 
         /**
@@ -5914,14 +5980,14 @@ public final class HBaseExecutor implements AutoCloseable {
          *
          * @param rowKey the row key of the entity to delete; must not be {@code null}
          * @throws IllegalArgumentException if {@code rowKey} is {@code null}, an HBase operation or {@code Any*} wrapper (see
-         *         {@link HBaseExecutor#toRowKeyBytes(Object)}) or an empty value wrapper such as {@code Optional.empty()} (which
+         *         {@link HBaseExecutor}) or an empty value wrapper such as {@code Optional.empty()} (which
          *         has no byte representation), or its byte representation is empty or exceeds 32,767 bytes; also
          *         if this mapper's table name violates HBase's namespace or table-qualifier naming rules
          * @throws RuntimeException if converting a row key to bytes invokes a failing string conversion
          * @throws UncheckedIOException if acquiring the table or applying the delete mutations fails with an {@link IOException}
          */
         public void deleteByRowKey(final K rowKey) throws IllegalArgumentException, RuntimeException, UncheckedIOException {
-            hbaseExecutor.delete(tableName, new Delete(toNonNullRowKeyBytes(rowKey)));
+            hbaseExecutor.delete(hbaseTableName, tableName, new Delete(toNonNullRowKeyBytes(rowKey)));
         }
 
         /**
@@ -5937,7 +6003,7 @@ public final class HBaseExecutor implements AutoCloseable {
          * @param rowKeys the collection of row keys to delete; {@code null} is treated as an empty
          *        collection and is a no-op
          * @throws IllegalArgumentException if a row key is {@code null}, an HBase operation or {@code Any*} wrapper (see
-         *         {@link HBaseExecutor#toRowKeyBytes(Object)}) or an empty value wrapper such as {@code Optional.empty()} (which has
+         *         {@link HBaseExecutor}) or an empty value wrapper such as {@code Optional.empty()} (which has
          *         no byte representation), or its byte representation is empty or exceeds 32,767 bytes; also
          *         if this mapper's table name violates HBase's namespace or table-qualifier naming rules
          * @throws RuntimeException if converting a row key to bytes invokes a failing string conversion
@@ -5945,7 +6011,6 @@ public final class HBaseExecutor implements AutoCloseable {
          */
         public void deleteByRowKey(final Collection<? extends K> rowKeys) throws IllegalArgumentException, RuntimeException, UncheckedIOException {
             if (N.isEmpty(rowKeys)) {
-                hbaseExecutor.delete(tableName, N.<Delete> emptyList());
                 return;
             }
 
@@ -5955,7 +6020,7 @@ public final class HBaseExecutor implements AutoCloseable {
                 deletes.add(new Delete(toNonNullRowKeyBytes(rowKey)));
             }
 
-            hbaseExecutor.delete(tableName, deletes);
+            hbaseExecutor.delete(hbaseTableName, tableName, deletes);
         }
 
         /**
@@ -5976,7 +6041,7 @@ public final class HBaseExecutor implements AutoCloseable {
         public boolean exists(final AnyGet anyGet) throws IllegalArgumentException, UncheckedIOException {
             N.checkArgNotNull(anyGet, cs.anyGet);
 
-            return hbaseExecutor.exists(tableName, anyGet.val());
+            return hbaseExecutor.exists(hbaseTableName, tableName, anyGet.val());
         }
 
         /**
@@ -5998,7 +6063,7 @@ public final class HBaseExecutor implements AutoCloseable {
          * @see AnyGet
          */
         public List<Boolean> exists(final List<AnyGet> anyGets) throws IllegalArgumentException, UncheckedIOException {
-            return hbaseExecutor.exists(tableName, AnyGet.toGet(anyGets));
+            return hbaseExecutor.exists(hbaseTableName, tableName, AnyGet.toGet(anyGets));
         }
 
         /**
@@ -6021,7 +6086,9 @@ public final class HBaseExecutor implements AutoCloseable {
          * @see AnyGet
          */
         public T get(final AnyGet anyGet) throws IllegalArgumentException, UncheckedIOException, RuntimeException {
-            return hbaseExecutor.get(tableName, anyGet, targetEntityClass);
+            N.checkArgNotNull(anyGet, cs.anyGet);
+
+            return toValue(hbaseExecutor.get(hbaseTableName, tableName, anyGet.val()), targetEntityClass);
         }
 
         /**
@@ -6049,7 +6116,7 @@ public final class HBaseExecutor implements AutoCloseable {
          * @see AnyGet
          */
         public List<T> get(final List<AnyGet> anyGets) throws IllegalArgumentException, UncheckedIOException, RuntimeException {
-            return hbaseExecutor.get(tableName, anyGets, targetEntityClass);
+            return toList(hbaseExecutor.get(hbaseTableName, tableName, AnyGet.toGet(anyGets)), targetEntityClass);
         }
 
         /**
@@ -6070,8 +6137,8 @@ public final class HBaseExecutor implements AutoCloseable {
          * @throws IllegalArgumentException if the encoded family name is null, empty or longer than 127 bytes
          * @see Stream
          */
-        public Stream<T> scan(final String family) {
-            return hbaseExecutor.scan(tableName, family, targetEntityClass);
+        public Stream<T> scan(final String family) throws IllegalArgumentException {
+            return mapResults(hbaseExecutor.scan(hbaseTableName, tableName, AnyScan.create().addFamily(family).val()), targetEntityClass);
         }
 
         /**
@@ -6090,8 +6157,8 @@ public final class HBaseExecutor implements AutoCloseable {
          * @throws IllegalArgumentException if the encoded family name is null, empty or longer than 127 bytes
          * @see Stream
          */
-        public Stream<T> scan(final String family, final String qualifier) {
-            return hbaseExecutor.scan(tableName, family, qualifier, targetEntityClass);
+        public Stream<T> scan(final String family, final String qualifier) throws IllegalArgumentException {
+            return mapResults(hbaseExecutor.scan(hbaseTableName, tableName, AnyScan.create().addColumn(family, qualifier).val()), targetEntityClass);
         }
 
         /**
@@ -6109,8 +6176,8 @@ public final class HBaseExecutor implements AutoCloseable {
          * @throws IllegalArgumentException if the encoded family name is null, empty or longer than 127 bytes
          * @see Stream
          */
-        public Stream<T> scan(final byte[] family) {
-            return hbaseExecutor.scan(tableName, family, targetEntityClass);
+        public Stream<T> scan(final byte[] family) throws IllegalArgumentException {
+            return mapResults(hbaseExecutor.scan(hbaseTableName, tableName, AnyScan.create().addFamily(family).val()), targetEntityClass);
         }
 
         /**
@@ -6129,8 +6196,8 @@ public final class HBaseExecutor implements AutoCloseable {
          * @throws IllegalArgumentException if the encoded family name is null, empty or longer than 127 bytes
          * @see Stream
          */
-        public Stream<T> scan(final byte[] family, final byte[] qualifier) {
-            return hbaseExecutor.scan(tableName, family, qualifier, targetEntityClass);
+        public Stream<T> scan(final byte[] family, final byte[] qualifier) throws IllegalArgumentException {
+            return mapResults(hbaseExecutor.scan(hbaseTableName, tableName, AnyScan.create().addColumn(family, qualifier).val()), targetEntityClass);
         }
 
         /**
@@ -6150,7 +6217,9 @@ public final class HBaseExecutor implements AutoCloseable {
          * @see Stream
          */
         public Stream<T> scan(final AnyScan anyScan) throws IllegalArgumentException {
-            return hbaseExecutor.scan(tableName, anyScan, targetEntityClass);
+            N.checkArgNotNull(anyScan, cs.anyScan);
+
+            return mapResults(hbaseExecutor.scan(hbaseTableName, tableName, anyScan.val()), targetEntityClass);
         }
 
         /**
@@ -6169,7 +6238,9 @@ public final class HBaseExecutor implements AutoCloseable {
          * @see AnyPut
          */
         public void put(final AnyPut anyPut) throws IllegalArgumentException, UncheckedIOException {
-            hbaseExecutor.put(tableName, anyPut);
+            N.checkArgNotNull(anyPut, cs.anyPut);
+
+            hbaseExecutor.put(hbaseTableName, tableName, anyPut.val());
         }
 
         /**
@@ -6191,7 +6262,7 @@ public final class HBaseExecutor implements AutoCloseable {
          * @see AnyPut
          */
         public void put(final List<AnyPut> anyPuts) throws IllegalArgumentException, UncheckedIOException {
-            hbaseExecutor.put(tableName, anyPuts);
+            hbaseExecutor.put(hbaseTableName, tableName, AnyPut.toPut(anyPuts));
         }
 
         /**
@@ -6210,7 +6281,9 @@ public final class HBaseExecutor implements AutoCloseable {
          * @see AnyDelete
          */
         public void delete(final AnyDelete anyDelete) throws IllegalArgumentException, UncheckedIOException {
-            hbaseExecutor.delete(tableName, anyDelete);
+            N.checkArgNotNull(anyDelete, cs.anyDelete);
+
+            hbaseExecutor.delete(hbaseTableName, tableName, anyDelete.val());
         }
 
         /**
@@ -6230,7 +6303,7 @@ public final class HBaseExecutor implements AutoCloseable {
          * @see AnyDelete
          */
         public void delete(final List<AnyDelete> anyDeletes) throws IllegalArgumentException, UncheckedIOException {
-            hbaseExecutor.delete(tableName, anyDeletes);
+            hbaseExecutor.delete(hbaseTableName, tableName, AnyDelete.toDelete(anyDeletes));
         }
 
         /**
@@ -6252,7 +6325,9 @@ public final class HBaseExecutor implements AutoCloseable {
          * @see AnyRowMutations
          */
         public void mutateRow(final AnyRowMutations rm) throws IllegalArgumentException, UncheckedIOException {
-            hbaseExecutor.mutateRow(tableName, rm);
+            N.checkArgNotNull(rm, cs.rm);
+
+            hbaseExecutor.mutateRow(hbaseTableName, tableName, rm.val());
         }
 
         /**
@@ -6275,7 +6350,9 @@ public final class HBaseExecutor implements AutoCloseable {
          * @see AnyAppend
          */
         public Result append(final AnyAppend append) throws IllegalArgumentException, UncheckedIOException {
-            return hbaseExecutor.append(tableName, append);
+            N.checkArgNotNull(append, cs.append);
+
+            return hbaseExecutor.append(hbaseTableName, tableName, append.val());
         }
 
         /**
@@ -6301,7 +6378,9 @@ public final class HBaseExecutor implements AutoCloseable {
          * @see AnyIncrement
          */
         public Result increment(final AnyIncrement increment) throws IllegalArgumentException, UncheckedIOException {
-            return hbaseExecutor.increment(tableName, increment);
+            N.checkArgNotNull(increment, cs.increment);
+
+            return hbaseExecutor.increment(hbaseTableName, tableName, increment.val());
         }
 
         /**
@@ -6317,9 +6396,9 @@ public final class HBaseExecutor implements AutoCloseable {
          * long newValue = mapper.incrementColumnValue("user123", "stats", "login_count", 1);
          * }</pre>
          *
-         * @param rowKey the row key (converted via {@link HBaseExecutor#toRowKeyBytes(Object)})
-         * @param family the column family name (converted via {@link HBaseExecutor#toFamilyQualifierBytes(String)})
-         * @param qualifier the column qualifier name (converted via {@link HBaseExecutor#toFamilyQualifierBytes(String)})
+         * @param rowKey the row key (converted to bytes)
+         * @param family the column family name (encoded as UTF-8)
+         * @param qualifier the column qualifier name (encoded as UTF-8)
          * @param amount the amount to add (negative values decrement)
          * @return the value of the column after the increment
          * @throws IllegalArgumentException if the table name is invalid, the key is an HBase or {@code Any*} operation,
@@ -6330,7 +6409,8 @@ public final class HBaseExecutor implements AutoCloseable {
          */
         public long incrementColumnValue(final Object rowKey, final String family, final String qualifier, final long amount)
                 throws IllegalArgumentException, UncheckedIOException, RuntimeException {
-            return hbaseExecutor.incrementColumnValue(tableName, rowKey, family, qualifier, amount);
+            return hbaseExecutor.incrementColumnValue(hbaseTableName, tableName, rowKey, toFamilyQualifierBytes(family), toFamilyQualifierBytes(qualifier),
+                    amount);
         }
 
         /**
@@ -6346,22 +6426,23 @@ public final class HBaseExecutor implements AutoCloseable {
          *         "user123", "stats", "login_count", 1, Durability.SKIP_WAL);
          * }</pre>
          *
-         * @param rowKey the row key (converted via {@link HBaseExecutor#toRowKeyBytes(Object)})
-         * @param family the column family name (converted via {@link HBaseExecutor#toFamilyQualifierBytes(String)})
-         * @param qualifier the column qualifier name (converted via {@link HBaseExecutor#toFamilyQualifierBytes(String)})
+         * @param rowKey the row key (converted to bytes)
+         * @param family the column family name (encoded as UTF-8)
+         * @param qualifier the column qualifier name (encoded as UTF-8)
          * @param amount the amount to add (negative values decrement)
-         * @param durability the durability level to use for the WAL write
+         * @param durability the durability level to use for the WAL write; must not be {@code null}
          * @return the value of the column after the increment
          * @throws IllegalArgumentException if the table name is invalid, the key is an HBase or {@code Any*} operation,
-         *         the encoded key is null, empty or longer than 32,767 bytes, or the encoded family name is null,
-         *         empty or longer than 127 bytes
+         *         the encoded key is null, empty or longer than 32,767 bytes, the encoded family name is null,
+         *         empty or longer than 127 bytes, or {@code durability} is {@code null}
          * @throws UncheckedIOException if acquiring the table or incrementing the column fails with an {@link IOException}
          * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
          * @see Durability
          */
         public long incrementColumnValue(final Object rowKey, final String family, final String qualifier, final long amount, final Durability durability)
                 throws IllegalArgumentException, UncheckedIOException, RuntimeException {
-            return hbaseExecutor.incrementColumnValue(tableName, rowKey, family, qualifier, amount, durability);
+            return hbaseExecutor.incrementColumnValue(hbaseTableName, tableName, rowKey, toFamilyQualifierBytes(family), toFamilyQualifierBytes(qualifier),
+                    amount, durability);
         }
 
         /**
@@ -6377,7 +6458,7 @@ public final class HBaseExecutor implements AutoCloseable {
          *         "user123", Bytes.toBytes("stats"), Bytes.toBytes("login_count"), 1);
          * }</pre>
          *
-         * @param rowKey the row key (converted via {@link HBaseExecutor#toRowKeyBytes(Object)})
+         * @param rowKey the row key (converted to bytes)
          * @param family the column family bytes (used as-is)
          * @param qualifier the column qualifier bytes (used as-is)
          * @param amount the amount to add (negative values decrement)
@@ -6390,7 +6471,7 @@ public final class HBaseExecutor implements AutoCloseable {
          */
         public long incrementColumnValue(final Object rowKey, final byte[] family, final byte[] qualifier, final long amount)
                 throws IllegalArgumentException, UncheckedIOException, RuntimeException {
-            return hbaseExecutor.incrementColumnValue(tableName, rowKey, family, qualifier, amount);
+            return hbaseExecutor.incrementColumnValue(hbaseTableName, tableName, rowKey, family, qualifier, amount);
         }
 
         /**
@@ -6407,22 +6488,22 @@ public final class HBaseExecutor implements AutoCloseable {
          *         1, Durability.SKIP_WAL);
          * }</pre>
          *
-         * @param rowKey the row key (converted via {@link HBaseExecutor#toRowKeyBytes(Object)})
+         * @param rowKey the row key (converted to bytes)
          * @param family the column family bytes (used as-is)
          * @param qualifier the column qualifier bytes (used as-is)
          * @param amount the amount to add (negative values decrement)
-         * @param durability the durability level to use for the WAL write
+         * @param durability the durability level to use for the WAL write; must not be {@code null}
          * @return the value of the column after the increment
          * @throws IllegalArgumentException if the table name is invalid, the key is an HBase or {@code Any*} operation,
-         *         the encoded key is null, empty or longer than 32,767 bytes, or the encoded family name is null,
-         *         empty or longer than 127 bytes
+         *         the encoded key is null, empty or longer than 32,767 bytes, the encoded family name is null,
+         *         empty or longer than 127 bytes, or {@code durability} is {@code null}
          * @throws UncheckedIOException if acquiring the table or incrementing the column fails with an {@link IOException}
          * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
          * @see Durability
          */
         public long incrementColumnValue(final Object rowKey, final byte[] family, final byte[] qualifier, final long amount, final Durability durability)
                 throws IllegalArgumentException, UncheckedIOException, RuntimeException {
-            return hbaseExecutor.incrementColumnValue(tableName, rowKey, family, qualifier, amount, durability);
+            return hbaseExecutor.incrementColumnValue(hbaseTableName, tableName, rowKey, family, qualifier, amount, durability);
         }
 
         /**
@@ -6436,17 +6517,15 @@ public final class HBaseExecutor implements AutoCloseable {
          * MyResponse response = stub.myMethod(null, request);
          * }</pre>
          *
-         * @param rowKey the row key identifying the target region (converted via {@link HBaseExecutor#toRowKeyBytes(Object)})
+         * @param rowKey the row key identifying the target region (converted to bytes)
          * @return a CoprocessorRpcChannel pointed at the region hosting {@code rowKey}
-         * @throws IllegalArgumentException if {@code rowKey} is an HBase operation or {@code Any*} wrapper (see
-         *         {@link HBaseExecutor#toRowKeyBytes(Object)}), or this mapper's table name violates HBase's namespace or table-qualifier
-         *         naming rules
+         * @throws IllegalArgumentException if {@code rowKey} is an HBase operation or {@code Any*} wrapper
          * @throws UncheckedIOException if acquiring the table fails with an {@link IOException}
          * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
          * @see CoprocessorRpcChannel
          */
         public CoprocessorRpcChannel coprocessorService(final Object rowKey) throws IllegalArgumentException, UncheckedIOException, RuntimeException {
-            return hbaseExecutor.coprocessorService(tableName, rowKey);
+            return hbaseExecutor.coprocessorService(hbaseTableName, tableName, rowKey);
         }
 
         /**
@@ -6464,14 +6543,13 @@ public final class HBaseExecutor implements AutoCloseable {
          *
          * @param <S> the service type
          * @param <R> the result type
-         * @param service the service interface class
+         * @param service the service interface class; must not be {@code null}
          * @param startRowKey the start row key (inclusive; {@code null} for unbounded start)
          * @param endRowKey the end row key (inclusive; {@code null} for unbounded end)
-         * @param callable the callable to execute on each region
+         * @param callable the callable to execute on each region; must not be {@code null}
          * @return a map from region name bytes to the result returned by {@code callable} for that region
-         * @throws IllegalArgumentException if {@code callable} is {@code null}, or {@code startRowKey} or {@code endRowKey} is an HBase operation or
-         *         {@code Any*} wrapper (see {@link HBaseExecutor#toRowKeyBytes(Object)}); also
-         *         if this mapper's table name violates HBase's namespace or table-qualifier naming rules
+         * @throws IllegalArgumentException if {@code service} or {@code callable} is {@code null}, or {@code startRowKey} or {@code endRowKey} is an
+         *         HBase operation or {@code Any*} wrapper
          * @throws UncheckedIOException if acquiring the table or invoking the coprocessor fails with an {@link IOException}
          * @throws RuntimeException if converting a row-range boundary to bytes fails, or the coprocessor invocation throws a
          *         non-{@link IOException}, non-{@link Error} throwable (wrapped via
@@ -6482,7 +6560,7 @@ public final class HBaseExecutor implements AutoCloseable {
          */
         public <S extends Service, R> Map<byte[], R> coprocessorService(final Class<S> service, final Object startRowKey, final Object endRowKey,
                 final Batch.Call<S, R> callable) throws IllegalArgumentException, UncheckedIOException, RuntimeException, Error {
-            return hbaseExecutor.coprocessorService(tableName, service, startRowKey, endRowKey, callable);
+            return hbaseExecutor.coprocessorService(hbaseTableName, tableName, service, startRowKey, endRowKey, callable);
         }
 
         /**
@@ -6500,26 +6578,26 @@ public final class HBaseExecutor implements AutoCloseable {
          *
          * @param <S> the service type
          * @param <R> the result type
-         * @param service the service interface class
+         * @param service the service interface class; must not be {@code null}
          * @param startRowKey the start row key (inclusive; {@code null} for unbounded start)
          * @param endRowKey the end row key (inclusive; {@code null} for unbounded end)
-         * @param callable the callable to execute on each region
-         * @param callback the callback to receive results from each region
-         * @throws IllegalArgumentException if {@code callable} or {@code callback} is {@code null}, or {@code startRowKey} or {@code endRowKey} is
-         *         an HBase operation or {@code Any*} wrapper (see {@link HBaseExecutor#toRowKeyBytes(Object)}); also
-         *         if this mapper's table name violates HBase's namespace or table-qualifier naming rules
+         * @param callable the callable to execute on each region; must not be {@code null}
+         * @param callback the callback to receive results from each region; must not be {@code null}
+         * @throws IllegalArgumentException if {@code service}, {@code callable} or {@code callback} is {@code null}, or {@code startRowKey} or
+         *         {@code endRowKey} is an HBase operation or {@code Any*} wrapper
          * @throws UncheckedIOException if acquiring the table or invoking the coprocessor fails with an {@link IOException}
-         * @throws Exception if converting a row-range boundary to bytes or invoking the coprocessor throws a non-{@link IOException},
-         *         non-{@link Error} throwable: it is rethrown as-is if it is
-         *         already an {@link Exception}, otherwise wrapped in a new {@link Exception} (an {@link Error} is always rethrown unchanged)
+         * @throws RuntimeException if converting a row-range boundary to bytes fails, or the coprocessor invocation throws a
+         *         non-{@link IOException}, non-{@link Error} throwable (wrapped via
+         *         {@code ExceptionUtil.toRuntimeException})
          * @throws Error if converting a row-range boundary or invoking the coprocessor throws an {@link Error}, which is propagated unchanged
          * @see Service
          * @see Batch.Call
          * @see Batch.Callback
          */
         public <S extends Service, R> void coprocessorService(final Class<S> service, final Object startRowKey, final Object endRowKey,
-                final Batch.Call<S, R> callable, final Batch.Callback<R> callback) throws IllegalArgumentException, UncheckedIOException, Exception, Error {
-            hbaseExecutor.coprocessorService(tableName, service, startRowKey, endRowKey, callable, callback);
+                final Batch.Call<S, R> callable, final Batch.Callback<R> callback)
+                throws IllegalArgumentException, UncheckedIOException, RuntimeException, Error {
+            hbaseExecutor.coprocessorService(hbaseTableName, tableName, service, startRowKey, endRowKey, callable, callback);
         }
 
         /**
@@ -6536,27 +6614,26 @@ public final class HBaseExecutor implements AutoCloseable {
          * }</pre>
          *
          * @param <R> the response message type
-         * @param methodDescriptor the Protocol Buffers method descriptor
-         * @param request the Protocol Buffers request message
+         * @param methodDescriptor the Protocol Buffers method descriptor; must not be {@code null}
+         * @param request the Protocol Buffers request message; must not be {@code null}
          * @param startRowKey the start row key (inclusive; {@code null} for unbounded start)
          * @param endRowKey the end row key (inclusive; {@code null} for unbounded end)
-         * @param responsePrototype the prototype for the response message
+         * @param responsePrototype the prototype for the response message; must not be {@code null}
          * @return a map of region names to their corresponding response messages
-         * @throws IllegalArgumentException if {@code startRowKey} or {@code endRowKey} is an HBase operation or {@code Any*} wrapper (see
-         *         {@link HBaseExecutor#toRowKeyBytes(Object)}), or this mapper's table name violates HBase's namespace or table-qualifier
-         *         naming rules
+         * @throws IllegalArgumentException if {@code methodDescriptor}, {@code request} or {@code responsePrototype} is {@code null}, or
+         *         {@code startRowKey} or {@code endRowKey} is an HBase operation or {@code Any*} wrapper
          * @throws UncheckedIOException if acquiring the table or invoking the coprocessor fails with an {@link IOException}
-         * @throws Exception if converting a row-range boundary to bytes or invoking the coprocessor throws a throwable other than
-         *         {@link IOException} or {@link Error}: it is rethrown as-is if it is
-         *         already an {@link Exception}, otherwise wrapped in a new {@link Exception} (an {@link Error} is always rethrown unchanged)
+         * @throws RuntimeException if converting a row-range boundary to bytes fails, or the coprocessor invocation throws a
+         *         non-{@link IOException}, non-{@link Error} throwable (wrapped via
+         *         {@code ExceptionUtil.toRuntimeException})
          * @throws Error if converting a row-range boundary or invoking the coprocessor throws an {@link Error}, which is propagated unchanged
          * @see Message
          * @see Descriptors.MethodDescriptor
          */
         public <R extends Message> Map<byte[], R> batchCoprocessorService(final Descriptors.MethodDescriptor methodDescriptor, final Message request,
                 final Object startRowKey, final Object endRowKey, final R responsePrototype)
-                throws IllegalArgumentException, UncheckedIOException, Exception, Error {
-            return hbaseExecutor.batchCoprocessorService(tableName, methodDescriptor, request, startRowKey, endRowKey, responsePrototype);
+                throws IllegalArgumentException, UncheckedIOException, RuntimeException, Error {
+            return hbaseExecutor.batchCoprocessorService(hbaseTableName, tableName, methodDescriptor, request, startRowKey, endRowKey, responsePrototype);
         }
 
         /**
@@ -6573,19 +6650,18 @@ public final class HBaseExecutor implements AutoCloseable {
          * }</pre>
          *
          * @param <R> the response message type
-         * @param methodDescriptor the Protocol Buffers method descriptor
-         * @param request the Protocol Buffers request message
+         * @param methodDescriptor the Protocol Buffers method descriptor; must not be {@code null}
+         * @param request the Protocol Buffers request message; must not be {@code null}
          * @param startRowKey the start row key (inclusive; {@code null} for unbounded start)
          * @param endRowKey the end row key (inclusive; {@code null} for unbounded end)
-         * @param responsePrototype the prototype for the response message
-         * @param callback the callback to receive response messages from each region
-         * @throws IllegalArgumentException if {@code callback} is {@code null}, or {@code startRowKey} or {@code endRowKey} is an HBase operation or
-         *         {@code Any*} wrapper (see {@link HBaseExecutor#toRowKeyBytes(Object)}); also
-         *         if this mapper's table name violates HBase's namespace or table-qualifier naming rules
+         * @param responsePrototype the prototype for the response message; must not be {@code null}
+         * @param callback the callback to receive response messages from each region; must not be {@code null}
+         * @throws IllegalArgumentException if {@code methodDescriptor}, {@code request}, {@code responsePrototype} or {@code callback} is {@code null},
+         *         or {@code startRowKey} or {@code endRowKey} is an HBase operation or {@code Any*} wrapper
          * @throws UncheckedIOException if acquiring the table or invoking the coprocessor fails with an {@link IOException}
-         * @throws Exception if converting a row-range boundary to bytes or invoking the coprocessor throws a throwable other than
-         *         {@link IOException} or {@link Error}: it is rethrown as-is if it is
-         *         already an {@link Exception}, otherwise wrapped in a new {@link Exception} (an {@link Error} is always rethrown unchanged)
+         * @throws RuntimeException if converting a row-range boundary to bytes fails, or the coprocessor invocation throws a
+         *         non-{@link IOException}, non-{@link Error} throwable (wrapped via
+         *         {@code ExceptionUtil.toRuntimeException})
          * @throws Error if converting a row-range boundary or invoking the coprocessor throws an {@link Error}, which is propagated unchanged
          * @see Message
          * @see Descriptors.MethodDescriptor
@@ -6593,8 +6669,8 @@ public final class HBaseExecutor implements AutoCloseable {
          */
         public <R extends Message> void batchCoprocessorService(final Descriptors.MethodDescriptor methodDescriptor, final Message request,
                 final Object startRowKey, final Object endRowKey, final R responsePrototype, final Batch.Callback<R> callback)
-                throws IllegalArgumentException, UncheckedIOException, Exception, Error {
-            hbaseExecutor.batchCoprocessorService(tableName, methodDescriptor, request, startRowKey, endRowKey, responsePrototype, callback);
+                throws IllegalArgumentException, UncheckedIOException, RuntimeException, Error {
+            hbaseExecutor.batchCoprocessorService(hbaseTableName, tableName, methodDescriptor, request, startRowKey, endRowKey, responsePrototype, callback);
         }
     }
 }

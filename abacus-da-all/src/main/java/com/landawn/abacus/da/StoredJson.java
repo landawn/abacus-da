@@ -42,6 +42,10 @@ public final class StoredJson {
     private final String decoded;
     // Object names and values alternate. Keeping names here preserves
     // the order of repeated properties, including aliases separated by another spelling.
+    // Distinct identity sentinel for an unquoted escaped token that decoded to bare null (e.g., \nnull or \u006eull),
+    // keeping decoded != null distinct from "no escape was decoded".
+    private static final String DECODED_NULL = new String();
+
     // An exact-size array: the reader collects children on a shared stack, so no list grows per container.
     private final StoredJson[] items;
 
@@ -61,7 +65,12 @@ public final class StoredJson {
         this.items = items;
         // Check escapes even when a property will later be ignored. The normal no-escape
         // case needs neither an extra string nor a parser call.
-        decoded = items == null && input.indexOf('\\', start, end) >= 0 ? parseScalar(String[].class) : null;
+        if (items == null && input.indexOf('\\', start, end) >= 0) {
+            final String parsed = parseScalar(String[].class);
+            decoded = parsed == null ? DECODED_NULL : parsed;
+        } else {
+            decoded = null;
+        }
     }
 
     /**
@@ -91,23 +100,76 @@ public final class StoredJson {
         if (!names && !extended) {
             return false;
         }
-        final Reader reader = new Reader(text);
+        final int length = text.length();
+        int position = 0;
         char previous = 0;
-        while (reader.position < text.length()) {
-            final char ch = text.charAt(reader.position++);
+        char beforeSign = 0;
+        while (position < length) {
+            final char ch = text.charAt(position++);
             if (ch == '"' || ch == '\'') {
-                reader.quoted(ch);
+                // Never throw on plain text with apostrophes (e.g., "It's NaN") or malformed quotes.
+                position = skipQuotedLenient(text, position, ch);
+                if (position < 0) {
+                    return false;
+                }
             } else if (names && ch == ':' && previous != '"' && previous != '\'') {
                 return true;
-            } else if (extended
-                    && (ch == 'N' && text.startsWith("NaN", reader.position - 1) || ch == 'I' && text.startsWith("Infinity", reader.position - 1))) {
-                return true;
-            } else if (ch <= ' ') {
-                continue;
+            } else if (extended) {
+                final int tokenStart = position - 1;
+                if (ch == 'N' && isDynamicTokenAt(text, tokenStart, "NaN", previous, beforeSign)
+                        || ch == 'I' && isDynamicTokenAt(text, tokenStart, "Infinity", previous, beforeSign)) {
+                    return true;
+                }
             }
-            previous = ch;
+            if (ch > ' ') {
+                beforeSign = previous;
+                previous = ch;
+            }
         }
         return false;
+    }
+
+    private static int skipQuotedLenient(final String text, int position, final char quote) {
+        final int close = text.indexOf(quote, position);
+        if (close >= 0 && text.indexOf('\\', position, close) < 0) {
+            return close + 1;
+        }
+        final int length = text.length();
+        while (position < length) {
+            final char ch = text.charAt(position++);
+            if (ch == quote) {
+                return position;
+            } else if (ch == '\\') {
+                if (position == length) {
+                    return -1;
+                }
+                position++;
+            }
+        }
+        return -1;
+    }
+
+    private static boolean isDynamicTokenAt(final String text, final int start, final String token, final char previous, final char beforeSign) {
+        final int end = start + token.length();
+        if (!text.startsWith(token, start)) {
+            return false;
+        }
+        // Require a structural JSON delimiter (or start of input) as the previous non-whitespace char so plain
+        // prose like "It is NaN" is not misclassified as a dynamic JSON token.
+        final boolean signed = (previous == '-' || previous == '+') && start > 0 && text.charAt(start - 1) == previous;
+        final char delimiter = signed ? beforeSign : previous;
+        if (delimiter != 0 && !isTokenDelimiterBefore(delimiter)) {
+            return false;
+        }
+        return end == text.length() || isTokenBoundaryAfter(text.charAt(end));
+    }
+
+    private static boolean isTokenDelimiterBefore(final char ch) {
+        return ch == ',' || ch == '[' || ch == '{' || ch == ':';
+    }
+
+    private static boolean isTokenBoundaryAfter(final char ch) {
+        return ch <= ' ' || ch == ',' || ch == ']' || ch == '}' || ch == ':';
     }
 
     /**
@@ -145,7 +207,7 @@ public final class StoredJson {
      */
     public boolean isNull() {
         // Most tokens fail on the length or first character before the region comparison.
-        return end - start == 4 && input.charAt(start) == 'n' && input.startsWith("null", start);
+        return decoded == DECODED_NULL || end - start == 4 && input.charAt(start) == 'n' && input.startsWith("null", start);
     }
 
     /**
@@ -193,7 +255,7 @@ public final class StoredJson {
     /**
      * Preserves the spelling used for key comparison and conversion diagnostics.
      *
-     * @return the original fragment including quotes and escapes, or {@code ""} for an omitted array element
+     * @return the original fragment including quotes and escapes, or {@code "\"\""} for an omitted array element
      */
     public String source() {
         return input.substring(start, end);

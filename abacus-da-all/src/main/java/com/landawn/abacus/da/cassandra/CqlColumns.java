@@ -22,6 +22,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.IntFunction;
+import java.util.function.Predicate;
 
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
@@ -43,6 +44,7 @@ final class CqlColumns {
     private final Map<String, String> properties;
     private final Set<String> shadowed;
     private final Set<String> ambiguous;
+    private final Map<String, Set<String>> disambiguators;
     private final Map<String, String> companions;
 
     private CqlColumns(final Class<?> type) {
@@ -51,6 +53,7 @@ final class CqlColumns {
             properties = Map.of();
             shadowed = Set.of();
             ambiguous = Set.of();
+            disambiguators = Map.of();
             companions = Map.of();
             return;
         }
@@ -65,7 +68,14 @@ final class CqlColumns {
         final Set<String> renamed = new HashSet<>();
         final Set<String> quoted = new HashSet<>();
         final Set<String> collisions = new HashSet<>();
+        final Map<String, Set<String>> conditionalCollisions = new HashMap<>();
         final Map<String, String> alternatives = new HashMap<>();
+        // Track included unquoted @Column declarations by their CQL-folded lowercase spelling so
+        // distinct-case unquoted aliases (e.g. @Column("UPC") vs @Column("Upc"), or @Column("UPC") vs field upc)
+        // are detected as collisions on physical folded column names.
+        final Map<String, Set<String>> unquotedByFolded = new HashMap<>();
+        final Map<String, String> exactLowerUnquotedOwner = new HashMap<>();
+        Map<String, String> declared = null;
         for (final PropInfo prop : props) {
             final String column = prop.columnName.orElseNull();
             if (column == null) {
@@ -78,18 +88,53 @@ final class CqlColumns {
             final String owner = columns.get(column);
             if (!prop.name.equals(owner)) {
                 // Excluded properties have no mapping. Two identical declarations have just one reverse entry.
-                if (owner != null && column.equals(QueryUtil.propToColumnNameMap(type, NamingPolicy.SNAKE_CASE).get(prop.name))) {
-                    collisions.add(column);
-                    collisions.add(isQuoted(column) ? unquote(column) : column.toLowerCase(Locale.ROOT));
+                if (owner != null) {
+                    if (declared == null) {
+                        declared = QueryUtil.propToColumnNameMap(type, NamingPolicy.SNAKE_CASE);
+                    }
+                    if (column.equals(declared.get(prop.name))) {
+                        collisions.add(column);
+                        collisions.add(isQuoted(column) ? unquote(column) : column.toLowerCase(Locale.ROOT));
+                    }
                 }
-            } else if (!column.equals(prop.name)) {
-                renamed.add(prop.name);
-                // Drivers expose internal names without the outer quotes or doubled escape quotes.
-                // A quoted "UPC" is distinct from upc and wins over its inferred upper-case alias.
-                if (isQuoted(column)) {
-                    final String internal = unquote(column);
-                    quoted.add(internal);
-                    names.put(internal, prop.name);
+            } else {
+                if (!column.equals(prop.name)) {
+                    renamed.add(prop.name);
+                    // Drivers expose internal names without the outer quotes or doubled escape quotes.
+                    // A quoted "UPC" is distinct from upc and wins over its inferred upper-case alias.
+                    if (isQuoted(column)) {
+                        final String internal = unquote(column);
+                        quoted.add(internal);
+                        names.put(internal, prop.name);
+                    }
+                }
+                if (!isQuoted(column)) {
+                    final String folded = column.toLowerCase(Locale.ROOT);
+                    unquotedByFolded.computeIfAbsent(folded, ignored -> new HashSet<>()).add(column);
+                    if (column.equals(folded)) {
+                        exactLowerUnquotedOwner.put(folded, prop.name);
+                    } else {
+                        names.putIfAbsent(folded, prop.name);
+                    }
+                }
+            }
+        }
+
+        // Unquoted @Column spellings with different casing (e.g. "UPC" and "Upc", or "UPC" and "upc") fold to
+        // the same physical CQL column. If an exact lowercase @Column exists, allow disambiguation only when
+        // every other mixed/upper-case spelling is also explicitly present in the projection (e.g. AS "UPC").
+        for (final Map.Entry<String, Set<String>> entry : unquotedByFolded.entrySet()) {
+            final Set<String> spellings = entry.getValue();
+            if (spellings.size() > 1) {
+                final String folded = entry.getKey();
+                final String exactOwner = exactLowerUnquotedOwner.get(folded);
+                if (exactOwner != null && !collisions.contains(folded)) {
+                    names.put(folded, exactOwner);
+                    final Set<String> required = new HashSet<>(spellings);
+                    required.remove(folded);
+                    conditionalCollisions.put(folded, Set.copyOf(required));
+                } else {
+                    collisions.add(folded);
                 }
             }
         }
@@ -101,12 +146,17 @@ final class CqlColumns {
                 final String snake = CqlBuilder.unmappedColumnName(prop.name, NamingPolicy.SNAKE_CASE).toLowerCase(Locale.ROOT);
                 final String camel = CqlBuilder.unmappedColumnName(prop.name, NamingPolicy.CAMEL_CASE).toLowerCase(Locale.ROOT);
                 if (snake.equals(camel)) {
-                    if (columns.containsKey(snake) || quoted.contains(snake)) {
+                    if (columns.containsKey(snake) || quoted.contains(snake) || unquotedByFolded.containsKey(snake)) {
                         // A case-folded lookup alias can still name a distinct field when a caller
-                        // supplies the internal spelling. Only an exact declaration conflicts here.
-                        final Map<String, String> declared = QueryUtil.propToColumnNameMap(type, NamingPolicy.SNAKE_CASE);
-                        if (declared.containsKey(prop.name) && (quoted.contains(snake) || snake.equals(declared.get(names.get(snake))))) {
+                        // supplies the internal spelling. Any quoted exact match or unquoted @Column
+                        // whose CQL-folded name matches this property conflicts here.
+                        if (declared == null) {
+                            declared = QueryUtil.propToColumnNameMap(type, NamingPolicy.SNAKE_CASE);
+                        }
+                        if (declared.containsKey(prop.name)
+                                && (quoted.contains(snake) || unquotedByFolded.containsKey(snake) || snake.equals(declared.get(names.get(snake))))) {
                             collisions.add(snake);
+                            conditionalCollisions.remove(snake);
                         }
                     } else {
                         // USERID has only userid. A sibling userId can also use user_id.
@@ -128,6 +178,7 @@ final class CqlColumns {
                 final String folded = column.toLowerCase(Locale.ROOT);
                 if (quoted.contains(folded) && !isQuoted(column) && prop.name.equals(columns.get(column))) {
                     collisions.add(folded);
+                    conditionalCollisions.remove(folded);
                 }
             }
         }
@@ -135,14 +186,14 @@ final class CqlColumns {
         for (final PropInfo prop : props) {
             // A quoted "firstName" can coexist with first_name. Keep the quoted column's owner
             // and omit the automatic AS "firstName" on the conventional property.
-            if (quoted.contains(prop.name) || collisions.contains(prop.name)) {
+            if (quoted.contains(prop.name) || collisions.contains(prop.name) || conditionalCollisions.containsKey(prop.name)) {
                 renamed.add(prop.name);
             } else if (!renamed.contains(prop.name)) {
                 // A genuine Java field still wins over another property's inferred alias.
                 names.remove(prop.name);
             }
         }
-        renamed.removeIf(name -> !collisions.contains(name) && name.equals(names.getOrDefault(name, name)));
+        renamed.removeIf(name -> !collisions.contains(name) && !conditionalCollisions.containsKey(name) && name.equals(names.getOrDefault(name, name)));
         // If another column already owns the physical owner's Java name, a SELECT of
         // that property alone has no safe AS alias. Its physical name must identify it.
         alternatives.entrySet().removeIf(e -> renamed.contains(names.get(e.getKey())) || !e.getKey().equals(names.get(e.getValue())));
@@ -150,6 +201,7 @@ final class CqlColumns {
         properties = Map.copyOf(names);
         shadowed = Set.copyOf(renamed);
         ambiguous = Set.copyOf(collisions);
+        disambiguators = Map.copyOf(conditionalCollisions);
     }
 
     private static void checkRecordComponents(final BeanInfo bean) {
@@ -173,10 +225,10 @@ final class CqlColumns {
      * competes with a Java field need to inspect other columns before resolving the first.
      */
     IntFunction<String> resolver(final int count, final IntFunction<String> nameAt, final boolean explicitMarkers) {
-        if (properties.isEmpty() && ambiguous.isEmpty()) {
+        if (properties.isEmpty() && ambiguous.isEmpty() && disambiguators.isEmpty()) {
             return nameAt;
         }
-        if (explicitMarkers || companions.isEmpty() || count <= 1) {
+        if (explicitMarkers || (companions.isEmpty() && disambiguators.isEmpty()) || count <= 1) {
             return i -> property(nameAt.apply(i), explicitMarkers, Set.of());
         }
 
@@ -197,6 +249,10 @@ final class CqlColumns {
         }
 
         if (ambiguous.contains(name)) {
+            throw new IllegalArgumentException("Ambiguous Cassandra column '" + name + "' maps to more than one property");
+        }
+        final Set<String> requiredSiblings = disambiguators.get(name);
+        if (requiredSiblings != null && !present.containsAll(requiredSiblings)) {
             throw new IllegalArgumentException("Ambiguous Cassandra column '" + name + "' maps to more than one property");
         }
         final String companion = companions.get(name);
@@ -263,6 +319,36 @@ final class CqlColumns {
                 throw new IllegalArgumentException("Cannot modify a primary-key column: " + column);
             }
         }
+    }
+
+    /**
+     * Returns a predicate matching any property or column spelling that targets one of {@code keys}' physical CQL
+     * columns on {@code type} under {@code namingPolicy} (resolving {@code @Column}, CQL quoting, case folding, and
+     * whitespace padding).
+     */
+    static Predicate<String> targetsKeyColumn(final Class<?> type, final NamingPolicy namingPolicy, final Set<String> keys) {
+        if (keys == null || keys.isEmpty()) {
+            return ignored -> false;
+        }
+        final NamingPolicy policy = namingPolicy == null ? NamingPolicy.SNAKE_CASE : namingPolicy;
+        final Map<String, ColumnInfo> mapping = type == null || !Beans.isBeanClass(type) ? Map.of() : QueryUtil.propToColumnInfoMap(type, policy);
+        final Set<String> keyColumns = HashSet.newHashSet(keys.size());
+        for (final String key : keys) {
+            final String column = internalName(key, mapping, policy);
+            if (column != null) {
+                keyColumns.add(column);
+            }
+        }
+        if (keyColumns.isEmpty()) {
+            return ignored -> false;
+        }
+        return property -> {
+            if (property == null) {
+                return false;
+            }
+            final String column = internalName(property, mapping, policy);
+            return column != null && keyColumns.contains(column);
+        };
     }
 
     private static String internalName(final String property, final Map<String, ColumnInfo> mapping, final NamingPolicy policy) {

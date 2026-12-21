@@ -56,7 +56,7 @@ public class CassandraExecutorReview20261103Test {
     @Test
     public void testNestedRowColumnRejectedBySortedRowCollectionNamesTheColumn() {
         final Row outer = row(new String[] { "nested" }, row(new String[] { "a" }, "x"));
-        final String message = "Column (nested, [x]) is not accepted by the row collection java.util.TreeSet";
+        final String message = "Column (nested, java.util.ArrayList) is not accepted by the row collection java.util.TreeSet";
 
         assertAll(() -> {
             final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.toList(result(outer), TreeSet.class));

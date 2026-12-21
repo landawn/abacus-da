@@ -65,8 +65,9 @@ class ParsedCqlReview20261103Test {
                 parsed("SELECT * FROM t WHERE a = 'p$$q' AND k = :k", "SELECT * FROM t WHERE a = 'p$$q' AND k = ?", "k"),
                 // An unterminated dollar quote hides every later marker, as before.
                 parsed("SELECT * FROM t WHERE k = :k AND v = $$abc {{f: :x}:1}", "SELECT * FROM t WHERE k = ? AND v = $$abc {{f: :x}:1}", "k"),
-                // A marker name glued to the dollar quote itself (":x$$v$$") is not split: the token stays literal text.
-                parsed("SELECT * FROM t WHERE k = :k AND v = :x$$v$$", "SELECT * FROM t WHERE k = ? AND v = :x$$v$$", "k"));
+                // A marker name glued to a dollar quote (":x$$v$$") is now rejected as invalid CQL.
+                () -> org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                        () -> ParsedCql.parse("SELECT * FROM t WHERE k = :k AND v = :x$$v$$")));
     }
 
     /**
@@ -88,37 +89,46 @@ class ParsedCqlReview20261103Test {
     }
 
     /**
-     * An unspaced {@code ::} followed by a dollar-quoted constant used to register a marker named after the masked placeholder
-     * ({@code $$0$$}) and put {@code ?} in place of the constant. It is now literal text, as {@code :x$$v$$} is; a marker before it
-     * in the same token is still rewritten.
+     * An unspaced {@code ::} followed by a dollar-quoted constant is rejected as an invalid named parameter
+     * (glued dollar-quoted string literal) rather than silently ignored or turning the dollar quote into a placeholder.
      */
     @Test
-    void doubleColonBeforeDollarQuoteIsNotAMarker() {
-        assertAll(parsed("UPDATE t SET m = {f::$$v$$} WHERE k = :k", "UPDATE t SET m = {f::$$v$$} WHERE k = ?", "k"),
-                parsed("UPDATE t SET m = {{f: :x}::$$v$$} WHERE k = :k", "UPDATE t SET m = {{f: ?}::$$v$$} WHERE k = ?", "x", "k"),
-                parsed("UPDATE t SET m = {-:k::$$v$$} WHERE k = :kk", "UPDATE t SET m = {-?::$$v$$} WHERE k = ?", "k", "kk"),
+    void doubleColonBeforeDollarQuoteIsRejected() {
+        assertAll(
+                () -> org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                        () -> ParsedCql.parse("UPDATE t SET m = {f::$$v$$} WHERE k = :k")),
+                () -> org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                        () -> ParsedCql.parse("UPDATE t SET m = {{f: :x}::$$v$$} WHERE k = :k")),
+                () -> org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                        () -> ParsedCql.parse("UPDATE t SET m = {-:k::$$v$$} WHERE k = :kk")),
                 // An unspaced named value is still rewritten.
                 parsed("UPDATE t SET m = {f::v, g: $$w$$} WHERE k = :k", "UPDATE t SET m = {f:?, g: $$w$$} WHERE k = ?", "v", "k"));
     }
 
     /**
-     * An unspaced {@code ::name} whose unquoted name runs into a complete dollar-quoted constant ({@code {f::v$$a$$}}) used to
-     * register a marker named after the masked placeholder ({@code v$$0$$}) and drop the constant from the CQL. As the
-     * top-level {@code :x$$v$$}, it now stays literal text, on the embedded, native-key and MyBatis-key paths alike; other
-     * markers around it are still rewritten.
+     * An unspaced {@code ::name} or top-level {@code :name} whose unquoted name runs into a dollar-quoted constant
+     * ({@code {f::v$$a$$}}, {@code :x$$v$$}) is rejected with {@link IllegalArgumentException}. A quoted marker
+     * identifier containing {@code $$} ({@code {f::"a$$b"}}) remains valid.
      */
     @Test
-    void gluedMarkerNameRunningIntoDollarQuoteIsNotAMarker() {
-        assertAll(parsed("UPDATE t SET m = {f::yf$$a$$} WHERE k = :k", "UPDATE t SET m = {f::yf$$a$$} WHERE k = ?", "k"),
-                parsed("UPDATE t SET m = {f::yf$$a$$ } WHERE k = :k", "UPDATE t SET m = {f::yf$$a$$ } WHERE k = ?", "k"),
-                parsed("UPDATE t SET m = {{f: :x}::yf$$a$$} WHERE k = :k", "UPDATE t SET m = {{f: ?}::yf$$a$$} WHERE k = ?", "x", "k"),
-                parsed("UPDATE t SET m = {-:k::v$$a$$} WHERE k = :kk", "UPDATE t SET m = {-?::v$$a$$} WHERE k = ?", "k", "kk"),
-                parsed("UPDATE t SET m = {{a::y$$q$$}::w} WHERE k = :k", "UPDATE t SET m = {{a::y$$q$$}:?} WHERE k = ?", "w", "k"),
-                // Not a native marker, so no longer a mix of parameter styles either.
-                parsed("UPDATE t SET m = {#{k}::v$$a$$} WHERE id = #{id}", "UPDATE t SET m = {?::v$$a$$} WHERE id = ?", "k", "id"),
-                // Unchanged: a quoted name is an identifier that may contain "$$"; the top-level form stays literal.
+    void gluedMarkerNameRunningIntoDollarQuoteIsRejected() {
+        assertAll(
+                () -> org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                        () -> ParsedCql.parse("UPDATE t SET m = {f::yf$$a$$} WHERE k = :k")),
+                () -> org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                        () -> ParsedCql.parse("UPDATE t SET m = {f::yf$$a$$ } WHERE k = :k")),
+                () -> org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                        () -> ParsedCql.parse("UPDATE t SET m = {{f: :x}::yf$$a$$} WHERE k = :k")),
+                () -> org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                        () -> ParsedCql.parse("UPDATE t SET m = {-:k::v$$a$$} WHERE k = :kk")),
+                () -> org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                        () -> ParsedCql.parse("UPDATE t SET m = {{a::y$$q$$}::w} WHERE k = :k")),
+                () -> org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                        () -> ParsedCql.parse("UPDATE t SET m = {#{k}::v$$a$$} WHERE id = #{id}")),
+                // Unchanged: a quoted name is an identifier that may contain "$$".
                 parsed("UPDATE t SET m = {f::\"a$$b\"} WHERE k = :k", "UPDATE t SET m = {f:?} WHERE k = ?", "\"a$$b\"", "k"),
-                parsed("SELECT * FROM t WHERE k = :k AND v = :x$$v$$", "SELECT * FROM t WHERE k = ? AND v = :x$$v$$", "k"));
+                () -> org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                        () -> ParsedCql.parse("SELECT * FROM t WHERE k = :k AND v = :x$$v$$")));
     }
 
     /**

@@ -3,6 +3,7 @@ package com.landawn.abacus.da.aws.dynamodb;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 
 import java.time.Instant;
 import java.util.ArrayList;
@@ -42,12 +43,14 @@ public class DynamoDBExecutorReview20261103Test extends DynamoDBExecutorTestSupp
                 () -> assertEquals("2023-11-14T22:13:20.123Z", DynamoDBExecutor.toAttributeValue(Instant.ofEpochMilli(MILLIS)).getS()));
     }
 
-    // The SDK's own AttributeValue is not passed through by toAttributeValue: it is written as its JSON text.
+    // An already-encoded SDK AttributeValue is passed through as-is by toAttributeValue.
     @Test
-    public void toAttributeValue_sdkAttributeValueIsWrittenAsJsonText() {
-        final AttributeValue written = DynamoDBExecutor.toAttributeValue(new AttributeValue().withS("x"));
+    public void toAttributeValue_sdkAttributeValuePassesThrough() {
+        final AttributeValue original = new AttributeValue().withS("x");
+        final AttributeValue written = DynamoDBExecutor.toAttributeValue(original);
 
-        assertAll(() -> assertEquals("{\"s\": \"x\"}", written.getS()), () -> assertNull(written.getM()), () -> assertNull(written.getN()));
+        assertAll(() -> assertSame(original, written), () -> assertEquals("x", written.getS()), () -> assertNull(written.getM()),
+                () -> assertNull(written.getN()));
     }
 
     public static class Address {

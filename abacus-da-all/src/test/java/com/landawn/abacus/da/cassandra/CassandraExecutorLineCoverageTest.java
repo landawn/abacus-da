@@ -286,12 +286,11 @@ class CassandraExecutorLineCoverageTest extends MockitoTestBase {
     }
 
     @Test
-    void readRowOfANullRowReturnsTheTargetDefault() throws Exception {
-        final Method readRow = CassandraExecutor.class.getDeclaredMethod("readRow", Class.class, Row.class);
-        readRow.setAccessible(true);
-
-        assertNull(readRow.invoke(null, String.class, null));
-        assertEquals(0, readRow.invoke(null, int.class, null));
+    void readRowOfANullRowReturnsTheTargetDefault() {
+        try (SessionFixture fixture = new SessionFixture(new CqlIdentifier[0])) {
+            assertNull(fixture.executor.readRow(String.class, null));
+            assertEquals(0, fixture.executor.readRow(int.class, null));
+        }
     }
 
     @Test

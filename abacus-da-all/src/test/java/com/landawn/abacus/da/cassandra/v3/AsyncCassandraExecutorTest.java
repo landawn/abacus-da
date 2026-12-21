@@ -459,9 +459,7 @@ public class AsyncCassandraExecutorTest extends TestBase {
         when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
         final ResultSetFuture _f = immediateFuture(mockResultSet);
         when(mockSession.executeAsync(any(Statement.class))).thenReturn(_f);
-        @SuppressWarnings({ "unchecked", "rawtypes" })
-        final Function<Row, String> mapper = (Function<Row, String>) r -> "hello";
-        when(mockExecutor.createRowMapper(eq(String.class))).thenReturn(mapper);
+        when(mockExecutor.readRow(eq(String.class), eq(row))).thenReturn("hello");
 
         Optional<String> result = async.findFirst(String.class, "SELECT name FROM t WHERE id = ?", 1).get();
 

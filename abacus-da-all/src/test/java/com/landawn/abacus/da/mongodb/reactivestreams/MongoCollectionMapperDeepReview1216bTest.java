@@ -35,6 +35,7 @@ import com.landawn.abacus.da.mongodb.MongoCollectionSupport;
 import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.InsertOneModel;
 import com.mongodb.client.model.WriteModel;
+import com.mongodb.reactivestreams.client.ChangeStreamPublisher;
 import com.mongodb.reactivestreams.client.MongoCollection;
 
 import reactor.core.publisher.Flux;
@@ -111,8 +112,10 @@ public class MongoCollectionMapperDeepReview1216bTest {
             delegatedArguments.set(invocation.getArguments());
 
             // A distinct, never-subscribed publisher, so that wrapping (or subscribing) it in the mapper is visible.
-            final Object result = Flux.class.isAssignableFrom(invocation.getMethod().getReturnType()) ? Flux.error(new AssertionError("subscribed"))
-                    : Mono.error(new AssertionError("subscribed"));
+            final Class<?> returnType = invocation.getMethod().getReturnType();
+            final Object result = Flux.class.isAssignableFrom(returnType) ? Flux.error(new AssertionError("subscribed"))
+                    : ChangeStreamPublisher.class.isAssignableFrom(returnType) ? mock(ChangeStreamPublisher.class)
+                            : Mono.error(new AssertionError("subscribed"));
             delegatedResult.set(result);
             return result;
         });
@@ -146,9 +149,9 @@ public class MongoCollectionMapperDeepReview1216bTest {
 
     @Test
     public void testOperationInventoryCoversTheWholeMapper() {
-        // 87 public methods: collectionExecutor() + the 2 distinct overloads (routed through aggregate) + 84 plain delegations.
-        Assertions.assertEquals(87, publicMethods(MongoCollectionMapper.class).size());
-        Assertions.assertEquals(84, delegatingOperations().size(), () -> delegatingOperations().toString());
+        // 92 public methods: collectionExecutor() + the 2 distinct overloads (routed through aggregate) + 89 plain delegations.
+        Assertions.assertEquals(92, publicMethods(MongoCollectionMapper.class).size());
+        Assertions.assertEquals(89, delegatingOperations().size(), () -> delegatingOperations().toString());
     }
 
     @Test
@@ -170,8 +173,8 @@ public class MongoCollectionMapperDeepReview1216bTest {
                 }
 
                 if (!"collectionExecutor".equals(syncMethod.getName()) && reactiveMethod.getReturnType() != Mono.class
-                        && reactiveMethod.getReturnType() != Flux.class) {
-                    problems.add("not a Mono/Flux: " + reactiveMethod.toGenericString());
+                        && reactiveMethod.getReturnType() != Flux.class && reactiveMethod.getReturnType() != ChangeStreamPublisher.class) {
+                    problems.add("not a Mono/Flux/ChangeStreamPublisher: " + reactiveMethod.toGenericString());
                 }
             } catch (final NoSuchMethodException e) {
                 problems.add("missing reactive twin: " + syncMethod.toGenericString());
@@ -179,6 +182,11 @@ public class MongoCollectionMapperDeepReview1216bTest {
         }
 
         for (final Method reactiveMethod : publicMethods(MongoCollectionMapper.class)) {
+            // Reactive list() is the 0-arg read-all counterpart to blocking-only stream().
+            if ("list".equals(reactiveMethod.getName()) && reactiveMethod.getParameterCount() == 0) {
+                continue;
+            }
+
             try {
                 blocking.getMethod(reactiveMethod.getName(), reactiveMethod.getParameterTypes());
             } catch (final NoSuchMethodException e) {

@@ -483,7 +483,7 @@ public class MongoCollectionQueryTest extends MongoCollectionExecutorTestSupport
 
         Assertions.assertTrue(result.isEmpty());
         verify(mockCollection).find(findCaptor.capture());
-        Assertions.assertEquals(new Document("$expr", false), findCaptor.getValue());
+        Assertions.assertEquals(MongoCollectionSupport.EMPTY_RESULT_FILTER, findCaptor.getValue());
         // limit(0) must never be applied (it would mean "no limit").
         verify(mockFindIterable, org.mockito.Mockito.never()).limit(0);
     }

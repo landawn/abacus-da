@@ -67,13 +67,16 @@ public class CosmosContainerExecutorLineCoverageTest extends MockitoTestBase {
         executor = new CosmosContainerExecutor(container);
     }
 
-    /** {@code prepareQuery(..., count)} applies LIMIT, and a FROM clause that no longer ends on the alias is left unchanged. */
+    /** A FROM clause that no longer ends on the alias (or has no source before the alias) is left unchanged. */
     @Test
-    public void testPositiveCountAddsLimitAndLeavesFromSourceWhenAliasIsNotAtTheEnd() throws Exception {
-        final SP sp = (SP) prepareQuery().invoke(executor, Item.class, null, null, 1);
+    public void testToCosmosFromSourceLeavesQueryUnchangedWhenAliasIsNotAtEnd() throws Exception {
+        final Method method = CosmosContainerExecutor.class.getDeclaredMethod("toCosmosFromSource", SP.class);
+        method.setAccessible(true);
+        final SP withLimit = new SP("SELECT * FROM item c LIMIT 1", ImmutableList.empty());
+        final SP aliasOnly = new SP("SELECT * FROM c", ImmutableList.empty());
 
-        assertEquals("SELECT * FROM item c LIMIT 1", sp.query());
-        assertEquals(0, sp.parameters().size());
+        assertSame(withLimit, method.invoke(null, withLimit));
+        assertSame(aliasOnly, method.invoke(null, aliasOnly));
     }
 
     /** A query that never contains {@code FROM} is not a Cosmos container source and is returned as-is. */
@@ -253,8 +256,9 @@ public class CosmosContainerExecutorLineCoverageTest extends MockitoTestBase {
     }
 
     @ParameterizedTest
-    @CsvSource(delimiter = '|', quoteCharacter = '~', value = { "c.address[0].city | true", "c['a\\'b'] | true", "c[\"a]b\"].x | true", "c[a[b]] | false",
-            "c[0 | false", "c[] | false", "c['unterminated] | false", "c. | false", "c.[0] | false" })
+    @CsvSource(delimiter = '|', quoteCharacter = '~', value = { "c.address[0].city | true", "c['a\\'b'] | true", "c['a''b'] | true", "c[\"a]b\"].x | true",
+            "c[a[b]] | false", "c[0 | false", "c[] | false", "c['unterminated] | false", "c['a''] | false", "c['a' 'b'] | false", "latency[ms] | false",
+            "latency[in ms] | false", "latency[0ms] | false", "c[-1] | false", "c. | false", "c.[0] | false" })
     void columnPathsRequireCompleteNonNestedSubscripts(final String path, final boolean expected) throws Exception {
         final Method check = CosmosContainerExecutor.class.getDeclaredMethod("isCosmosPathExpression", String.class);
         check.setAccessible(true);
@@ -324,14 +328,14 @@ public class CosmosContainerExecutorLineCoverageTest extends MockitoTestBase {
     }
 
     @Test
-    public void optionalSecondRenderingRejectsABlankSelectionAndKeepsTheOriginalLimit() throws Exception {
-        final Method render = CosmosContainerExecutor.class.getDeclaredMethod("asWrittenCosmosQuery", Collection.class, Condition.class, int.class);
+    public void optionalSecondRenderingRejectsABlankSelectionAndRendersQueryAsWritten() throws Exception {
+        final Method render = CosmosContainerExecutor.class.getDeclaredMethod("asWrittenCosmosQuery", Collection.class, Condition.class);
         render.setAccessible(true);
-        assertNull(render.invoke(null, List.of("id", " "), null, 1));
-        final Object result = render.invoke(null, List.of("id"), Filters.eq("name", "Ada"), 3);
+        assertNull(render.invoke(null, List.of("id", " "), null));
+        final Object result = render.invoke(null, List.of("id"), Filters.eq("name", "Ada"));
         final Method text = result.getClass().getDeclaredMethod("query");
         text.setAccessible(true);
-        assertEquals("SELECT id FROM t c WHERE name = ? LIMIT 3", text.invoke(result));
+        assertEquals("SELECT id FROM t c WHERE name = ?", text.invoke(result));
     }
 
     @Test
@@ -358,12 +362,6 @@ public class CosmosContainerExecutorLineCoverageTest extends MockitoTestBase {
     private String capture(final Condition condition, final Class<?> type) {
         executor.streamItems(condition, type).toList();
         return query.getValue().getQueryText();
-    }
-
-    private static Method prepareQuery() throws NoSuchMethodException {
-        final Method method = CosmosContainerExecutor.class.getDeclaredMethod("prepareQuery", Class.class, Collection.class, Condition.class, int.class);
-        method.setAccessible(true);
-        return method;
     }
 
     public static class Shipment {

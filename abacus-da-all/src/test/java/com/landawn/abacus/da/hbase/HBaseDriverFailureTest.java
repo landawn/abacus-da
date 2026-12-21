@@ -30,7 +30,9 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import com.google.protobuf.Descriptors;
 import com.google.protobuf.Service;
+import com.google.protobuf.StringValue;
 import com.landawn.abacus.exception.UncheckedIOException;
 
 class HBaseDriverFailureTest {
@@ -80,6 +82,9 @@ class HBaseDriverFailureTest {
         when(connection.getAdmin()).thenReturn(mock(Admin.class));
         when(connection.getTable(any(TableName.class))).thenReturn(table);
         final HBaseExecutor executor = new HBaseExecutor(connection);
+        final Descriptors.MethodDescriptor method = mock(Descriptors.MethodDescriptor.class);
+        final StringValue request = StringValue.of("req");
+        final StringValue response = StringValue.of("resp");
         try {
             final UncheckedIOException actual = assertThrows(UncheckedIOException.class, () -> {
                 switch (operation) {
@@ -103,8 +108,8 @@ class HBaseDriverFailureTest {
                     case COPROCESSOR -> executor.coprocessorService("items", Service.class, ROW, ROW, service -> null);
                     case COPROCESSOR_CALLBACK -> executor.coprocessorService("items", Service.class, ROW, ROW, service -> null, (region, row, value) -> {
                     });
-                    case BATCH_COPROCESSOR -> executor.batchCoprocessorService("items", null, null, ROW, ROW, null);
-                    case BATCH_COPROCESSOR_CALLBACK -> executor.batchCoprocessorService("items", null, null, ROW, ROW, null, (region, row, value) -> {
+                    case BATCH_COPROCESSOR -> executor.batchCoprocessorService("items", method, request, ROW, ROW, response);
+                    case BATCH_COPROCESSOR_CALLBACK -> executor.batchCoprocessorService("items", method, request, ROW, ROW, response, (region, row, value) -> {
                     });
                     case MAPPER_COPROCESSOR -> executor.mapper(HBaseMapperTest.Profile.class, "items", com.landawn.abacus.util.NamingPolicy.CAMEL_CASE)
                             .coprocessorService(Service.class, ROW, ROW, service -> null);
@@ -112,10 +117,10 @@ class HBaseDriverFailureTest {
                             .coprocessorService(Service.class, ROW, ROW, service -> null, (region, row, value) -> {
                             });
                     case MAPPER_BATCH_COPROCESSOR -> executor.mapper(HBaseMapperTest.Profile.class, "items", com.landawn.abacus.util.NamingPolicy.CAMEL_CASE)
-                            .batchCoprocessorService(null, null, ROW, ROW, null);
+                            .batchCoprocessorService(method, request, ROW, ROW, response);
                     case MAPPER_BATCH_COPROCESSOR_CALLBACK -> executor
                             .mapper(HBaseMapperTest.Profile.class, "items", com.landawn.abacus.util.NamingPolicy.CAMEL_CASE)
-                            .batchCoprocessorService(null, null, ROW, ROW, null, (region, row, value) -> {
+                            .batchCoprocessorService(method, request, ROW, ROW, response, (region, row, value) -> {
                             });
                 }
             });

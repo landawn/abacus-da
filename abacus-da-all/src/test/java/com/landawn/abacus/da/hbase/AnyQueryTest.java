@@ -37,14 +37,19 @@ public class AnyQueryTest extends TestBase {
 
     // Updates and deletes
 
-    /** A null filter clears the filter and a null consistency is stored as supplied. */
+    /** A null filter clears the filter, while a null consistency is rejected with IAE and preserves prior consistency. */
     @Test
     public void testNullTolerantSetters_preserved() {
         AnyGet get = AnyGet.of("row").setFilter(new FirstKeyOnlyFilter()).setFilter(null);
         assertNull(get.getFilter());
 
-        get.setConsistency(null);
-        assertNull(get.getConsistency());
+        get.setConsistency(Consistency.TIMELINE);
+        assertThrows(IllegalArgumentException.class, () -> get.setConsistency(null));
+        assertEquals(Consistency.TIMELINE, get.getConsistency());
+
+        AnyScan scan = AnyScan.create().setConsistency(Consistency.TIMELINE);
+        assertThrows(IllegalArgumentException.class, () -> scan.setConsistency(null));
+        assertEquals(Consistency.TIMELINE, scan.getConsistency());
     }
 
     @Test

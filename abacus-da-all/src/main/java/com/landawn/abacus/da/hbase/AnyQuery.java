@@ -325,14 +325,16 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
      *
      * <p>Combine with {@link #setReplicaId(int)} to pin a TIMELINE read to a specific replica.</p>
      *
-     * @param consistency the consistency level to apply; not validated here — a {@code null} value
-     *                    is stored as-is by the underlying {@link Query}
+     * @param consistency the consistency level to apply; must not be {@code null}
      * @return this query instance, to allow fluent method chaining
+     * @throws IllegalArgumentException if {@code consistency} is {@code null}
      * @see #getConsistency()
      * @see #setReplicaId(int)
      * @see Consistency
      */
-    public AQ setConsistency(final Consistency consistency) {
+    public AQ setConsistency(final Consistency consistency) throws IllegalArgumentException {
+        N.checkArgNotNull(consistency, cs.consistency);
+
         query().setConsistency(consistency);
 
         return self();
@@ -363,7 +365,7 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
      *      .setReplicaId(1);   // Read from replica 1 instead of primary (0)
      * }</pre>
      *
-     * @param id the replica id to read from ({@code 0} = primary; {@code 1+} = secondaries)
+     * @param id the replica id to read from ({@code -1} = unpinned / default; {@code 0} = primary; {@code 1+} = secondaries)
      * @return this query instance, to allow fluent method chaining
      * @see #getReplicaId()
      * @see #setConsistency(Consistency)

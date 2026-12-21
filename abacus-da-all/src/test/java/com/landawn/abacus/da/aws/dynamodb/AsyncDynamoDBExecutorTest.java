@@ -717,21 +717,29 @@ public class AsyncDynamoDBExecutorTest extends MockitoTestBase {
     // Additional contracts
 
     @Test
-    public void testNullRequestObjectIsReportedThroughFutureAsIAE() {
+    public void testNullRequestObjectThrowsSynchronouslyAsIAE() {
         final com.amazonaws.services.dynamodbv2.AmazonDynamoDBClient client = org.mockito.Mockito
                 .mock(com.amazonaws.services.dynamodbv2.AmazonDynamoDBClient.class);
         final AsyncDynamoDBExecutor async = new DynamoDBExecutor(client).async();
 
-        final List<ContinuableFuture<?>> futures = List.of(async.getItem((GetItemRequest) null), async.getItem((GetItemRequest) null, Map.class),
-                async.putItem((PutItemRequest) null), async.batchWriteItem((BatchWriteItemRequest) null), async.updateItem((UpdateItemRequest) null),
-                async.deleteItem((DeleteItemRequest) null));
-
-        for (final ContinuableFuture<?> future : futures) {
-            final ExecutionException e = assertThrows(ExecutionException.class, future::get);
-            assertTrue(e.getCause() instanceof IllegalArgumentException, String.valueOf(e.getCause()));
-        }
+        assertThrows(IllegalArgumentException.class, () -> async.getItem((GetItemRequest) null));
+        assertThrows(IllegalArgumentException.class, () -> async.getItem((GetItemRequest) null, Map.class));
+        assertThrows(IllegalArgumentException.class, () -> async.putItem((PutItemRequest) null));
+        assertThrows(IllegalArgumentException.class, () -> async.batchWriteItem((BatchWriteItemRequest) null));
+        assertThrows(IllegalArgumentException.class, () -> async.updateItem((UpdateItemRequest) null));
+        assertThrows(IllegalArgumentException.class, () -> async.deleteItem((DeleteItemRequest) null));
 
         org.mockito.Mockito.verifyNoInteractions(client);
+
+        // Also verify no background task is ever submitted to the backing AsyncExecutor on null requests.
+        assertThrows(IllegalArgumentException.class, () -> asyncExecutor.getItem((GetItemRequest) null));
+        assertThrows(IllegalArgumentException.class, () -> asyncExecutor.getItem((GetItemRequest) null, TestEntity.class));
+        assertThrows(IllegalArgumentException.class, () -> asyncExecutor.putItem((PutItemRequest) null));
+        assertThrows(IllegalArgumentException.class, () -> asyncExecutor.batchWriteItem((BatchWriteItemRequest) null));
+        assertThrows(IllegalArgumentException.class, () -> asyncExecutor.updateItem((UpdateItemRequest) null));
+        assertThrows(IllegalArgumentException.class, () -> asyncExecutor.deleteItem((DeleteItemRequest) null));
+
+        verify(mockAsyncExecutor, times(0)).execute(any(Callable.class));
     }
 
     @Test

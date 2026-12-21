@@ -514,6 +514,39 @@ class BigQuerySuppliedRecordTest extends BigQueryExecutorTestSupport {
     public record ByteRows(List<byte[]> rows) {
     }
 
+    public record BinarySequences(List<byte[]> bytes, List<Object> untyped, List<ByteBuffer> buffers, Optional<List<byte[]>> wrapped,
+            List<Optional<byte[]>> elements, byte[][] array) {
+    }
+
+    @Test
+    void oneSuppliedBinaryValueKeepsItsContentsAndCardinality() {
+        for (final Field.Mode mode : List.of(Field.Mode.NULLABLE, Field.Mode.REPEATED)) {
+            final FieldList fields = FieldList.of(List.of("bytes", "untyped", "buffers", "wrapped", "elements", "array")
+                    .stream()
+                    .map(name -> Field.newBuilder(name, StandardSQLTypeName.BYTES).setMode(mode).build())
+                    .toList());
+            for (final byte[] bytes : List.of(new byte[0], new byte[] { 1, 2, -1 })) {
+                final FieldValue scalar = FieldValue.of(FieldValue.Attribute.PRIMITIVE, bytes);
+                for (final FieldValue value : List.of(scalar, FieldValue.of(FieldValue.Attribute.PRIMITIVE, Optional.of(bytes)),
+                        FieldValue.of(FieldValue.Attribute.REPEATED, List.of(scalar)))) {
+                    final FieldValueList row = FieldValueList.of(Collections.nCopies(fields.size(), value), fields);
+                    final BinarySequences result = BigQueryExecutor.toEntity(fields, row, BinarySequences.class);
+                    assertEquals(1, result.bytes().size());
+                    assertArrayEquals(bytes, result.bytes().getFirst());
+                    assertEquals(1, result.untyped().size());
+                    assertArrayEquals(bytes, (byte[]) result.untyped().getFirst());
+                    assertEquals(List.of(ByteBuffer.wrap(bytes)), result.buffers());
+                    assertEquals(1, result.wrapped().orElseThrow().size());
+                    assertArrayEquals(bytes, result.wrapped().orElseThrow().getFirst());
+                    assertEquals(1, result.elements().size());
+                    assertArrayEquals(bytes, result.elements().getFirst().orElseThrow());
+                    assertEquals(1, result.array().length);
+                    assertArrayEquals(bytes, result.array()[0]);
+                }
+            }
+        }
+    }
+
     public record SingletonLists(List<List<List<Long>>> rows) {
     }
 
@@ -1072,5 +1105,120 @@ class BigQuerySuppliedRecordTest extends BigQueryExecutorTestSupport {
             final var error = assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(schema, records(item), NestedRows.class));
             assertTrue(error.getMessage().contains("rows[0]"), error.getMessage());
         }
+    }
+
+    public record RepeatedTextBean(String tags, Optional<String> numbers, StringBuilder blobs, String visits) {
+    }
+
+    public record RepeatedTextRows(List<RepeatedTextBean> rows) {
+    }
+
+    @Test
+    void repeatedSubfieldsInsideSuppliedRecordsSerializeToJsonTextProperties() {
+        final Field tags = fixBqRepeatedField("tags", StandardSQLTypeName.STRING);
+        final Field numbers = fixBqRepeatedField("numbers", StandardSQLTypeName.INT64);
+        final Field blobs = fixBqRepeatedField("blobs", StandardSQLTypeName.BYTES);
+        final Field visits = verifyRepeatedStruct("visits", FieldList.of(Field.of("city", StandardSQLTypeName.STRING)));
+        final FieldList fields = FieldList.of(verifyRepeatedStruct("rows", FieldList.of(tags, numbers, blobs, visits)));
+
+        final ByteBuffer buf = ByteBuffer.wrap(new byte[] { 9, 1, 2 });
+        buf.get(); // remaining bytes {1, 2} -> Base64 "AQI="
+        final FieldValue sdk = fixBqRecord(fixBqRepeated(verifyCell("a"), verifyCell("b")), fixBqRepeated(verifyCell("1"), verifyCell("2")),
+                fixBqRepeated(verifyCell("AQI=")), fixBqRepeated(fixBqRecord(verifyCell("SF"))));
+        final Map<String, Object> byName = Map.of("tags", List.of("a", "b"), "numbers", List.of("1", "2"), "blobs", List.of(buf), "visits",
+                List.of(Map.of("city", "SF")));
+        final List<Object> byPosition = List.of(new String[] { "a", "b" }, List.of("1", "2"), List.of(new byte[] { 1, 2 }),
+                List.of(fixBqRecord(verifyCell("SF"))));
+
+        final List<RepeatedTextBean> result = BigQueryExecutor.toEntity(fields, records(sdk, byName, byPosition), RepeatedTextRows.class).rows();
+        assertEquals(3, result.size());
+        final String expectedTags = N.toJson(List.of("a", "b"));
+        final String expectedNumbers = N.toJson(List.of("1", "2"));
+        final String expectedBlobs = N.toJson(List.of("AQI="));
+        final String expectedVisits = N.toJson(List.of(Map.of("city", "SF")));
+        for (final RepeatedTextBean item : result) {
+            assertEquals(expectedTags, item.tags());
+            assertEquals(Optional.of(expectedNumbers), item.numbers());
+            assertEquals(expectedBlobs, item.blobs().toString());
+            assertEquals(expectedVisits, item.visits());
+        }
+        assertEquals(1, buf.position(), "ByteBuffer position must remain unchanged");
+    }
+
+    @SuppressWarnings("rawtypes")
+    public record UntypedSequences(List<Object> values, List raw, List<Object> empty, List<Object> boxed, Optional<List<Object>> wrapped) {
+    }
+
+    @Test
+    void primitiveArraysKeepTheirCardinalityInUntypedCollections() {
+        final FieldList fields = FieldList.of(fixBqRepeatedField("values", StandardSQLTypeName.FLOAT64), fixBqRepeatedField("raw", StandardSQLTypeName.BOOL),
+                fixBqRepeatedField("empty", StandardSQLTypeName.FLOAT64), fixBqRepeatedField("boxed", StandardSQLTypeName.FLOAT64),
+                fixBqRepeatedField("wrapped", StandardSQLTypeName.FLOAT64));
+        final double[] values = { 1.5, 2.5 };
+        final FieldValueList row = FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, values),
+                FieldValue.of(FieldValue.Attribute.PRIMITIVE, new boolean[] { true, false }), FieldValue.of(FieldValue.Attribute.PRIMITIVE, new double[0]),
+                FieldValue.of(FieldValue.Attribute.PRIMITIVE, new Double[] { 1.5, 2.5 }), FieldValue.of(FieldValue.Attribute.PRIMITIVE, values)), fields);
+        final UntypedSequences result = BigQueryExecutor.toEntity(fields, row, UntypedSequences.class);
+        assertEquals(List.of(1.5, 2.5), result.values());
+        assertEquals(List.of(true, false), result.raw());
+        assertEquals(List.of(), result.empty());
+        assertEquals(result.boxed(), result.values());
+        assertEquals(Optional.of(result.values()), result.wrapped());
+    }
+
+    public record PrimitiveSequences(List<Double> doubles, Float[] floats, Iterable<Boolean> flags, List<Character> chars, float[] narrowFloats,
+            String doubleText) {
+    }
+
+    public record PrimitiveSequenceRows(List<PrimitiveSequences> rows) {
+    }
+
+    @Test
+    void primitiveArraysSupplyNonInt64RepeatedSubfieldsWithoutClassCastException() {
+        final Field doubles = fixBqRepeatedField("doubles", StandardSQLTypeName.FLOAT64);
+        final Field floats = fixBqRepeatedField("floats", StandardSQLTypeName.FLOAT64);
+        final Field flags = fixBqRepeatedField("flags", StandardSQLTypeName.BOOL);
+        final Field chars = fixBqRepeatedField("chars", StandardSQLTypeName.STRING);
+        final Field narrowFloats = fixBqRepeatedField("narrowFloats", StandardSQLTypeName.FLOAT64);
+        final Field doubleText = fixBqRepeatedField("doubleText", StandardSQLTypeName.FLOAT64);
+        final FieldList sub = FieldList.of(doubles, floats, flags, chars, narrowFloats, doubleText);
+        final FieldList fields = FieldList.of(verifyRepeatedStruct("rows", sub));
+
+        final Map<String, Object> byName = new LinkedHashMap<>();
+        byName.put("doubles", new double[] { 1.5, 2.5 });
+        byName.put("floats", new float[] { 0.5f, 1.5f });
+        byName.put("flags", new boolean[] { true, false });
+        byName.put("chars", new char[] { 'a', 'b' });
+        byName.put("narrowFloats", new double[] { 1.5, 2.5 });
+        byName.put("doubleText", new double[] { 1.5, 2.5 });
+
+        final List<Object> byPosition = List.of(new double[] { 1.5, 2.5 }, new float[] { 0.5f, 1.5f }, new boolean[] { true, false }, new char[] { 'a', 'b' },
+                new double[] { 1.5, 2.5 }, new double[] { 1.5, 2.5 });
+
+        final List<PrimitiveSequences> rows = BigQueryExecutor.toEntity(fields, records(byName, byPosition), PrimitiveSequenceRows.class).rows();
+        assertEquals(2, rows.size());
+        for (final PrimitiveSequences item : rows) {
+            assertEquals(List.of(1.5, 2.5), item.doubles());
+            assertArrayEquals(new Float[] { 0.5f, 1.5f }, item.floats());
+            assertEquals(List.of(true, false), item.flags());
+            assertEquals(List.of('a', 'b'), item.chars());
+            assertArrayEquals(new float[] { 1.5f, 2.5f }, item.narrowFloats());
+            assertEquals(N.toJson(List.of(1.5, 2.5)), item.doubleText());
+        }
+
+        // Also verify a top-level manual cell holding a primitive array on non-INT64 REPEATED columns.
+        final FieldValueList directRow = FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, new double[] { 1.5, 2.5 }),
+                FieldValue.of(FieldValue.Attribute.PRIMITIVE, new float[] { 0.5f, 1.5f }),
+                FieldValue.of(FieldValue.Attribute.PRIMITIVE, Optional.of(new boolean[] { true, false })),
+                FieldValue.of(FieldValue.Attribute.PRIMITIVE, new char[] { 'a', 'b' }),
+                FieldValue.of(FieldValue.Attribute.PRIMITIVE, new double[] { 1.5, 2.5 }),
+                FieldValue.of(FieldValue.Attribute.PRIMITIVE, Optional.of(new double[] { 1.5, 2.5 }))), sub);
+        final PrimitiveSequences direct = BigQueryExecutor.toEntity(sub, directRow, PrimitiveSequences.class);
+        assertEquals(List.of(1.5, 2.5), direct.doubles());
+        assertArrayEquals(new Float[] { 0.5f, 1.5f }, direct.floats());
+        assertEquals(List.of(true, false), direct.flags());
+        assertEquals(List.of('a', 'b'), direct.chars());
+        assertArrayEquals(new float[] { 1.5f, 2.5f }, direct.narrowFloats());
+        assertEquals(N.toJson(List.of(1.5, 2.5)), direct.doubleText());
     }
 }

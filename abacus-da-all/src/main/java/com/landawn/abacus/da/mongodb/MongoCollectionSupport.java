@@ -20,6 +20,7 @@ import static com.landawn.abacus.da.mongodb.MongoDBBase._ID;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -42,6 +43,7 @@ import com.landawn.abacus.util.RowDataset;
 import com.landawn.abacus.util.function.Function;
 import com.mongodb.BasicDBObject;
 import com.mongodb.client.model.Aggregates;
+import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.InsertOneModel;
 
 /**
@@ -52,6 +54,12 @@ import com.mongodb.client.model.InsertOneModel;
 public final class MongoCollectionSupport {
     private static final String EMPTY_UPDATE_MESSAGE = "The update payload is empty (no non-null updatable properties besides the immutable _id). "
             + "This executor requires at least one updatable field";
+
+    /**
+     * Always-false filter ({@code {_id: {$in: []}}}) that MongoDB compiles to an O(1) {@code EOF} plan
+     * without scanning the collection when a caller requests {@code count == 0} documents.
+     */
+    public static final Bson EMPTY_RESULT_FILTER = Filters.in(_ID, Collections.emptyList());
 
     private MongoCollectionSupport() {
     }
@@ -191,7 +199,8 @@ public final class MongoCollectionSupport {
             return bson;
         }
 
-        final int remaining = fields.size() - (fields.containsKey(_ID) ? 1 : 0);
+        final boolean hasId = fields.containsKey(_ID);
+        final int remaining = fields.size() - (hasId ? 1 : 0);
         if (remaining == 0) {
             throw new IllegalArgumentException(EMPTY_UPDATE_MESSAGE);
         }
@@ -199,22 +208,35 @@ public final class MongoCollectionSupport {
         // Never remove an immutable _id from the caller's document in place. A converted bean or map is already a private copy.
         final Bson payload;
         if (bson instanceof final Document doc) {
-            final Document values = doc == update ? new Document(doc) : doc;
-            values.remove(_ID);
-
-            if (pipelineStage && doc != update) {
-                // A pipeline evaluates "$price" as a field reference, even inside arrays and nested documents.
-                // Only caller-built BSON stages intentionally contain expressions.
-                for (final Map.Entry<String, Object> entry : values.entrySet()) {
-                    entry.setValue(new Document("$literal", entry.getValue()));
+            if (doc == update && !hasId) {
+                // Caller's Document has no _id and pipeline stages only wrap non-Bson inputs, so no copy or mutation is needed.
+                payload = doc;
+            } else {
+                final Document values = doc == update ? new Document(doc) : doc;
+                if (hasId) {
+                    values.remove(_ID);
                 }
-            }
 
-            payload = values;
+                if (pipelineStage && doc != update) {
+                    // A pipeline evaluates "$price" as a field reference, even inside arrays and nested documents.
+                    // Only caller-built BSON stages intentionally contain expressions.
+                    for (final Map.Entry<String, Object> entry : values.entrySet()) {
+                        entry.setValue(new Document("$literal", entry.getValue()));
+                    }
+                }
+
+                payload = values;
+            }
         } else if (bson instanceof final BasicDBObject dbObject) {
-            final BasicDBObject values = new BasicDBObject(dbObject);
-            values.remove(_ID);
-            payload = values;
+            if (!hasId) {
+                payload = dbObject;
+            } else {
+                final BasicDBObject values = new BasicDBObject(dbObject);
+                values.remove(_ID);
+                payload = values;
+            }
+        } else if (!hasId) {
+            payload = bson;
         } else {
             // RawBsonDocument is immutable. Build one mutable copy, omitting _id from the start.
             final BsonDocument values = new BsonDocument(Math.max(4, (int) (remaining / 0.75f) + 1));
@@ -269,6 +291,17 @@ public final class MongoCollectionSupport {
     }
 
     /**
+     * Tests whether {@code rowType} is a single-value row type that cannot directly hold a {@link Document}
+     * (excluding {@code Object}, {@link Bson}, {@link Map}, {@link Document}, beans, collections, and object arrays).
+     *
+     * @param rowType the target row type
+     * @return whether each row should be decoded as a single scalar value
+     */
+    public static boolean isSingleValueRowType(final Class<?> rowType) {
+        return !rowType.isAssignableFrom(Document.class) && isSingleValueType(rowType);
+    }
+
+    /**
      * Tests whether the projection names only one field. Repeating a name leaves the projection unchanged.
      *
      * @param names the requested projection
@@ -302,6 +335,22 @@ public final class MongoCollectionSupport {
      * @return the reusable mapper
      */
     public static <T> Function<Document, T> scalarMapper(final String propName, final Class<T> rowType) {
+        return scalarMapper(propName, rowType, false);
+    }
+
+    /**
+     * Creates a mapper for a named scalar projection that converts missing or {@code null} fields through
+     * {@code MongoDBBase.convertBsonValue(null, rowType)} when {@code convertNull} is {@code true}
+     * (producing primitive defaults such as {@code 0} for {@code int.class}, while keeping {@code null} for
+     * ordinary reference types).
+     *
+     * @param <T> the cell type
+     * @param propName the possibly dotted field name; a null name is rejected on the first non-null document
+     * @param rowType the requested cell type
+     * @param convertNull whether a missing or {@code null} field value should be converted to {@code rowType}'s default
+     * @return the reusable mapper
+     */
+    public static <T> Function<Document, T> scalarMapper(final String propName, final Class<T> rowType, final boolean convertNull) {
         if (propName == null) {
             // Keep validation deferred until a real row is read, including when a publisher is never subscribed.
             return doc -> {
@@ -321,7 +370,40 @@ public final class MongoCollectionSupport {
             }
 
             final Object value = path == null ? doc.get(propName) : doc.getEmbedded(path, Object.class);
-            return value == null ? null : MongoDBBase.convertBsonValue(value, rowType);
+            return value == null && !convertNull ? null : MongoDBBase.convertBsonValue(value, rowType);
+        };
+    }
+
+    /**
+     * Creates a mapper for a single-column Dataset projection. Missing or {@code null} fields remain {@code null}
+     * cells, while unconvertible non-null values are rejected with {@link IllegalArgumentException} naming the column.
+     *
+     * @param <T> the cell type
+     * @param propName the possibly dotted field name; a null name is rejected on the first non-null document
+     * @param rowType the requested cell type
+     * @return the reusable mapper
+     */
+    @SuppressWarnings("unchecked")
+    public static <T> Function<Document, T> singleValueCellMapper(final String propName, final Class<T> rowType) {
+        if (propName == null) {
+            return doc -> {
+                if (doc != null) {
+                    N.checkArgNotNull(propName, cs.propName);
+                }
+
+                return null;
+            };
+        }
+
+        final List<String> path = propName.indexOf('.') < 0 ? null : MongoDBBase.splitPath(propName);
+
+        return doc -> {
+            if (doc == null) {
+                return null;
+            }
+
+            final Object value = path == null ? doc.get(propName) : doc.getEmbedded(path, Object.class);
+            return value == null ? null : (T) MongoDBBase.toSingleValueCell(value, rowType, propName);
         };
     }
 
@@ -421,7 +503,19 @@ public final class MongoCollectionSupport {
             try {
                 if (paths == null) {
                     if (row == null) {
+                        if (rowCount > 0) {
+                            // A null row mixed with non-null rows is always invalid when inferring columns; fail fast
+                            // and drop buffered data instead of accumulating remaining rows.
+                            failure = new IllegalArgumentException("'row' cannot be null");
+                            columns.clear();
+                            return;
+                        }
                         sawNull = true;
+                        return;
+                    }
+                    if (sawNull) {
+                        failure = new IllegalArgumentException("'row' cannot be null");
+                        columns.clear();
                         return;
                     }
 
@@ -471,8 +565,7 @@ public final class MongoCollectionSupport {
                 }
 
                 // Match extractData's rules for inferred columns. All-null results are empty,
-                // but a null row among actual maps or a result with no fields is invalid.
-                N.checkArgument(!sawNull, "'row' cannot be null");
+                // and a result with no fields is invalid (a null row mixed with maps failed in accept).
                 N.checkArgNotEmpty(columns, "columnNames");
                 columns.values().forEach(this::fillMissing);
             }
@@ -515,6 +608,22 @@ public final class MongoCollectionSupport {
             return dataset;
         }
 
+        final Type<?> boundValueType;
+        final java.lang.reflect.Type boundValueDecl;
+        if (Map.class.isAssignableFrom(rowType)) {
+            final List<Type<?>> bound = MongoDBBase.boundTypeArguments(rowType);
+            if (bound.size() == 2 && bound.get(1).javaType() != Object.class) {
+                boundValueType = bound.get(1);
+                boundValueDecl = MongoDBBase.boundReflectArgument(rowType, 1);
+            } else {
+                boundValueType = null;
+                boundValueDecl = null;
+            }
+        } else {
+            boundValueType = null;
+            boundValueDecl = null;
+        }
+
         // MongoDB projects address.city as {address: {city: ...}}. Patch only these columns in place to avoid
         // copying the entire result, including all the regular columns.
         final List<String> columns = dataset.columnNames();
@@ -527,7 +636,9 @@ public final class MongoCollectionSupport {
 
                 for (final Document row : rows) {
                     if (row != null) {
-                        dataset.set(rowIndex, index, row.getEmbedded(path, Object.class));
+                        final Object raw = row.getEmbedded(path, Object.class);
+                        final Object cell = raw != null && boundValueType != null ? MongoDBBase.toDeclaredElement(raw, boundValueType, boundValueDecl) : raw;
+                        dataset.set(rowIndex, index, cell);
                     }
 
                     rowIndex++;
@@ -613,7 +724,7 @@ public final class MongoCollectionSupport {
         final Document group = groupStage("$" + fieldName, count);
         if (rowType == Document.class) {
             return List.of(group);
-        } else if (!count && !rowType.isAssignableFrom(Document.class) && isSingleValueType(rowType)) {
+        } else if (!count && isSingleValueRowType(rowType)) {
             return excludesNullGroupKey(rowType) ? List.of(group, nonNullGroupKeyMatch(_ID)) : List.of(group);
         }
 
@@ -657,7 +768,7 @@ public final class MongoCollectionSupport {
             return List.of(group);
         }
 
-        final boolean scalar = single && !count && !rowType.isAssignableFrom(Document.class) && isSingleValueType(rowType);
+        final boolean scalar = single && !count && isSingleValueRowType(rowType);
         if (count) {
             project.append(GROUP_COUNT_FIELD, 1);
         } else if (scalar && first.indexOf('.') >= 0) {
@@ -685,7 +796,7 @@ public final class MongoCollectionSupport {
      * @return a description of the incompatible columns, or null for normal row conversion
      */
     public static String singleValueGroupRowError(final Collection<String> fieldNames, final boolean count, final Class<?> rowType) {
-        if (rowType.isAssignableFrom(Document.class) || !isSingleValueType(rowType)) {
+        if (!isSingleValueRowType(rowType)) {
             return null;
         }
 

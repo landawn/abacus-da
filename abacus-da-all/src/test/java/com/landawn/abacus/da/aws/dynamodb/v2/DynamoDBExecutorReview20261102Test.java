@@ -67,22 +67,20 @@ public class DynamoDBExecutorReview20261102Test {
     }
 
     /**
-     * The toAttributeValue Javadoc now states that AtomicInteger/AtomicLong are written as S text (abacus-common does not type
-     * them as numbers) and that SdkBytes and AttributeValue values are written as their toString() text.
+     * AtomicInteger/AtomicLong are encoded as DynamoDB N numbers, SdkBytes as binary B, and an already-encoded
+     * AttributeValue is passed through as-is.
      */
     @Test
-    public void toAttributeValue_typesWrittenAsText() {
-        assertEquals(AttributeValue.fromS("5"), DynamoDBExecutor.toAttributeValue(new AtomicInteger(5)));
-        assertEquals(AttributeValue.fromS("7"), DynamoDBExecutor.toAttributeValue(new AtomicLong(7)));
+    public void toAttributeValue_atomicNumbersSdkBytesAndAttributeValue() {
+        assertEquals(AttributeValue.fromN("5"), DynamoDBExecutor.toAttributeValue(new AtomicInteger(5)));
+        assertEquals(AttributeValue.fromN("7"), DynamoDBExecutor.toAttributeValue(new AtomicLong(7)));
 
         final SdkBytes bytes = SdkBytes.fromUtf8String("ab");
-        assertEquals(AttributeValue.fromS(bytes.toString()), DynamoDBExecutor.toAttributeValue(bytes));
-        assertEquals(AttributeValue.fromS("SdkBytes(bytes=0x6162)"), DynamoDBExecutor.toAttributeValue(bytes));
-        // The documented alternative is binary.
+        assertEquals(AttributeValue.fromB(bytes), DynamoDBExecutor.toAttributeValue(bytes));
         assertEquals(AttributeValue.fromB(bytes), DynamoDBExecutor.toAttributeValue(bytes.asByteArray()));
 
         final AttributeValue number = AttributeValue.fromN("1");
-        assertEquals(AttributeValue.fromS(number.toString()), DynamoDBExecutor.toAttributeValue(number));
+        assertSame(number, DynamoDBExecutor.toAttributeValue(number));
     }
 
     /**

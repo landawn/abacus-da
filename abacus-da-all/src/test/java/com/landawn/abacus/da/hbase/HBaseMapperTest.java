@@ -855,4 +855,55 @@ public class HBaseMapperTest extends TestBase {
             this.id = id;
         }
     }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testMapper_eagerTableValidation_registeredRowKeyOnly_andScanFamilyValidation() throws Exception {
+        final Mocks m = new Mocks();
+
+        // Invalid HBase table name fails eagerly at mapper creation rather than on first operation.
+        assertThrows(IllegalArgumentException.class, () -> m.executor.mapper(User.class, "bad:ns:table", NamingPolicy.CAMEL_CASE));
+
+        // A bean with no @Id or conventional id property is accepted once a row key is registered.
+        HBaseExecutor.registerRowKeyProperty(RegisteredOnlyKeyEntity.class, "customKey");
+        final HBaseMapper<RegisteredOnlyKeyEntity, String> customMapper = m.executor.mapper(RegisteredOnlyKeyEntity.class, "custom_tbl",
+                NamingPolicy.CAMEL_CASE);
+        final RegisteredOnlyKeyEntity entity = new RegisteredOnlyKeyEntity();
+        entity.setCustomKey("ck-1");
+        entity.setLabel("lbl");
+        customMapper.put(entity);
+
+        final org.mockito.ArgumentCaptor<org.apache.hadoop.hbase.client.Put> putCaptor = org.mockito.ArgumentCaptor
+                .forClass(org.apache.hadoop.hbase.client.Put.class);
+        verify(m.table).put(putCaptor.capture());
+        assertEquals("ck-1", Bytes.toString(putCaptor.getValue().getRow()));
+
+        // HBaseMapper.scan overloads reject invalid families eagerly with IllegalArgumentException.
+        assertThrows(IllegalArgumentException.class, () -> m.mapper.scan((String) null));
+        assertThrows(IllegalArgumentException.class, () -> m.mapper.scan("", "q"));
+        assertThrows(IllegalArgumentException.class, () -> m.mapper.scan(new byte[0]));
+        assertThrows(IllegalArgumentException.class, () -> m.mapper.scan(new byte[128], Bytes.toBytes("q")));
+    }
+
+    @com.landawn.abacus.da.hbase.annotation.ColumnFamily("cf")
+    public static class RegisteredOnlyKeyEntity {
+        private String customKey;
+        private String label;
+
+        public String getCustomKey() {
+            return customKey;
+        }
+
+        public void setCustomKey(final String customKey) {
+            this.customKey = customKey;
+        }
+
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(final String label) {
+            this.label = label;
+        }
+    }
 }

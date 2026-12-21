@@ -57,7 +57,6 @@ import java.util.Collection;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.Iterator;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -82,6 +81,7 @@ import com.datastax.oss.driver.api.core.cql.ColumnDefinitions;
 import com.datastax.oss.driver.api.core.cql.PreparedStatement;
 import com.datastax.oss.driver.api.core.cql.ResultSet;
 import com.datastax.oss.driver.api.core.cql.Row;
+import com.datastax.oss.driver.api.core.cql.SimpleStatement;
 import com.datastax.oss.driver.api.core.cql.Statement;
 import com.datastax.oss.driver.api.core.data.CqlDuration;
 import com.datastax.oss.driver.api.core.data.CqlVector;
@@ -392,7 +392,7 @@ import lombok.experimental.Accessors;
 public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSet, Statement<?>, PreparedStatement, BatchType> implements AutoCloseable {
 
     static {
-        final BiFunction<Row, Class<?>, Object> converter = (row, rowClass) -> readRow(rowClass, row);
+        final BiFunction<Row, Class<?>, Object> converter = (row, rowClass) -> readSingleRow(rowClass, row);
 
         N.registerConverter(Row.class, converter);
         // WHY: abacus-common looks a converter up by the value's exact class and then its superclasses, never its interfaces,
@@ -422,6 +422,11 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
     }
 
     private static Class<?> javaTypeOf(final DataType type) {
+        if (type instanceof VectorType) {
+            // VectorType extends CustomType (protocol code CUSTOM), so handle it before the CUSTOM -> ByteBuffer switch case.
+            return CqlVector.class;
+        }
+
         return switch (type.getProtocolCode()) {
             case ProtocolConstants.DataType.BOOLEAN -> Boolean.class;
             case ProtocolConstants.DataType.TINYINT -> Byte.class;
@@ -451,7 +456,10 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
 
     private static final Logger logger = LoggerFactory.getLogger(CassandraExecutor.class);
 
-    private final KeyedObjectPool<String, PoolableAdapter<PreparedStatement>> preparedStatementPool;
+    private record PreparedStatementKey(CqlIdentifier keyspace, String cql) {
+    }
+
+    private final KeyedObjectPool<Object, PoolableAdapter<PreparedStatement>> preparedStatementPool;
 
     private final CqlSession session;
 
@@ -467,6 +475,9 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * <p>This constructor initializes the executor with default settings and no CQL mapper.
      * The session should be properly configured with contact points, keyspace, and other
      * connection parameters before being passed to this constructor.</p>
+     * <p>Prepared statements are scoped to the current session keyspace. Complete any
+     * {@code USE} before issuing further requests. On older protocols the session selects the
+     * server-side keyspace, so concurrent changes cannot be isolated per request.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -521,7 +532,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * CqlMapper cqlMapper = CqlMapper.loadFrom("queries/user-queries.cql");
+     * CqlMapper cqlMapper = CqlMapper.loadFrom("queries/user-queries.xml");
      * CassandraExecutor executor = new CassandraExecutor(session, settings, cqlMapper); // settings and cqlMapper may both be null
      * // Pass the mapper KEY (id) as the query; the executor resolves it via the CqlMapper:
      * ResultSet rs = executor.execute("findActiveUsers"); // "findActiveUsers" is looked up in cqlMapper
@@ -559,7 +570,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * StatementSettings settings = StatementSettings.builder().consistency(ConsistencyLevel.QUORUM).build();
-     * CqlMapper cqlMapper = CqlMapper.loadFrom("queries/user-queries.cql");
+     * CqlMapper cqlMapper = CqlMapper.loadFrom("queries/user-queries.xml");
      *
      * CassandraExecutor executor = new CassandraExecutor(
      *     session, settings, cqlMapper, NamingPolicy.SNAKE_CASE); // entity prop firstName maps to column first_name
@@ -586,7 +597,8 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         this.session = N.checkArgNotNull(session, cs.session);
         codecRegistry = this.session.getContext().getCodecRegistry();
 
-        if (settings == null) {
+        if (settings == null || (settings.consistency() == null && settings.serialConsistency() == null && settings.fetchSize() == null
+                && settings.timeout() == null && settings.traceQuery() == null)) {
             this.settings = null;
         } else {
             this.settings = new StatementSettings().consistency(settings.consistency())
@@ -671,7 +683,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * @param javaClazz the Java class for which to register a type codec
      * @throws IllegalStateException if the session exposes a read-only codec registry (checked before
      *         {@code javaClazz})
-     * @throws IllegalArgumentException if {@code javaClazz} is {@code null}
+     * @throws IllegalArgumentException if {@code javaClazz} is {@code null} or a primitive type
      * @see #registerTypeCodec(MutableCodecRegistry, Class)
      */
     public void registerTypeCodec(final Class<?> javaClazz) throws IllegalStateException, IllegalArgumentException {
@@ -703,7 +715,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      *
      * @param codecRegistry the mutable codec registry to register the codec in
      * @param javaClazz the Java class for which to register a type codec
-     * @throws IllegalArgumentException if {@code codecRegistry} or {@code javaClazz} is {@code null}
+     * @throws IllegalArgumentException if {@code codecRegistry} or {@code javaClazz} is {@code null}, or {@code javaClazz} is a primitive type
      */
     public static void registerTypeCodec(final MutableCodecRegistry codecRegistry, final Class<?> javaClazz) throws IllegalArgumentException {
         N.checkArgNotNull(codecRegistry, cs.codecRegistry);
@@ -848,7 +860,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                 final List<Object> column = columnList.get(i);
 
                 if (value instanceof final Row nested && (columnClass == null || !columnClass.isAssignableFrom(Row.class))) {
-                    column.add(readRow(columnClass, nested));
+                    column.add(readSingleRow(columnClass, nested));
                 } else if (value == null || !isEntity || columnClass == null) {
                     column.add(value);
                 } else {
@@ -1125,7 +1137,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
     // Resolve the target before decoding. An ignored column may have an expensive or failing custom codec.
     private static Object readProperty(final PropInfo prop, final Row row, final int index) {
         final Object value = row.getObject(index);
-        return value instanceof final Row nested && !prop.clazz.isInstance(nested) ? readRow(prop.clazz, nested) : toPropValue(prop, value, false);
+        return value instanceof final Row nested && !prop.clazz.isInstance(nested) ? readSingleRow(prop.clazz, nested) : toPropValue(prop, value, false);
     }
 
     /**
@@ -1383,16 +1395,21 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      */
     private static Object toBindValue(final Object value, final Class<?> javaClass, final DataType colType, final ColumnDefinitions variables,
             final Map<Integer, String> namedParameters, final int index) throws IllegalArgumentException, ArithmeticException, RuntimeException {
-        if (colType instanceof final VectorType vectorType && (value instanceof Collection || isNonByteArray(value))) {
-            // WHY: a vector column's Java type is a CqlVector, which only the driver builds; a List<Float> (the form a vector column
-            // is read into), a Float[] or a float[] bound to it was kept for the blob rule of its custom type and rejected by the
-            // driver (CodecNotFoundException), so an entity read with such a property could not be written back. It is bound as
-            // the vector of its elements, each converted to the element type as a value of a column of that type is.
-            final Object vector = toVectorBindValue(value, vectorType, variables, namedParameters, index);
+        if (colType instanceof final VectorType vectorType) {
+            if (value instanceof Collection || isNonByteArray(value)) {
+                // WHY: a vector column's Java type is a CqlVector, which only the driver builds; a List<Float> (the form a vector column
+                // is read into), a Float[] or a float[] bound to it was rejected by the driver (CodecNotFoundException), so an entity
+                // read with such a property could not be written back. It is bound as the vector of its elements, each converted to the
+                // element type as a value of a column of that type is.
+                final Object vector = toVectorBindValue(value, vectorType, variables, namedParameters, index);
 
-            if (vector != null) {
-                return vector;
+                if (vector != null) {
+                    return vector;
+                }
             }
+
+            // Never fall through to N.convert(..., CqlVector.class) or blob/base64 conversion for non-collection/unconvertible vector values.
+            return value;
         }
 
         if (javaClass == ByteBuffer.class && value instanceof final CharSequence chars && isBlobTextClass(value.getClass())) {
@@ -1416,6 +1433,12 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             // convertValue) and text (decoded above) have a blob form: bind any other one unchanged, so the driver rejects it
             // (CodecNotFoundException). A value of an application class still goes through convertValue: abacus applies a converter
             // registered for its class (N.registerConverter, which refuses built-in classes) before that text conversion.
+            return value;
+        }
+
+        if (((javaClass == List.class || javaClass == Set.class) && value instanceof Map) || (javaClass == Map.class && value instanceof Collection)) {
+            // Never coerce a Map into a 1-element List/Set or a Collection into a Map: return unchanged
+            // so the driver reports CodecNotFoundException rather than silently wrapping [map].
             return value;
         }
 
@@ -1457,7 +1480,8 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         // WHY: N.convert reads a number bound to a date or time column (javaClass LocalDate or LocalTime) the same way, as epoch
         // milliseconds in the JVM default zone, so 1.5 was bound as the day or time of day of 1 ms (1969-12-31 or 16:00:00.001
         // west of UTC), and NaN or a number beyond the long range as that of the epoch or of a saturated or wrapped value.
-        if (isLossyNumberConversion(value, converted) || (converted instanceof final Instant instant && isLossyEpochMillis(value, instant.toEpochMilli()))
+        if (isLossyNumberConversion(value, converted)
+                || (value instanceof Number && converted instanceof final Instant instant && isLossyEpochMillis(value, instant.toEpochMilli()))
                 || ((converted instanceof LocalDate || converted instanceof LocalTime) && value instanceof final Number number
                         && isLossyEpochMillis(number, number.longValue()))) {
             throw new IllegalArgumentException(
@@ -1571,7 +1595,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         // date, so it is rejected whichever codec would encode it.
         if (value == null || cqlType == null) {
             return;
-        } else if (isObjectWrapper(value)) {
+        } else if (isObjectWrapper(value) && containsDate(cqlType)) {
             // WHY: a wrapper is normally unwrapped before it gets here, but one a registered codec accepts
             // (ExtraTypeCodecs.optionalOf(TypeCodecs.DATE)) is bound as is, and that codec encodes its content with the date codec.
             checkDateRange(cqlType, ValueWrappers.unwrap(value), targetType, parameter, target);
@@ -1673,6 +1697,10 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * @throws RuntimeException if {@code value} cannot be converted to {@code targetClass}
      */
     private static <T> T decodeValue(final Object value, final Class<T> targetClass) throws RuntimeException {
+        if (value != null && targetClass.isInstance(value)) {
+            return targetClass.cast(value);
+        }
+
         final Object fromJson = readDeclaredText(targetClass, value);
         if (fromJson != NOT_A_WRAPPER) {
             return targetClass.cast(fromJson);
@@ -1737,10 +1765,16 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                 && (Collection.class.isAssignableFrom(targetClass) || targetClass.isArray())) {
             // WHY: N.convert does not iterate a vector (an Iterable, not a Collection) for a collection class: a vector column read
             // into a List.class target was a list of ONE element, the vector. It is read as the list of its elements, converted to a
-            // declared element type by the rules of a collection element (a Float[] or LocalDateTime[] target).
+            // declared element type by the rules of a collection element (a Float[] or LocalDateTime[] target), or via
+            // asDeclaredContainer for raw Collection/SequencedCollection/SequencedSet targets.
             final Type<?> type = N.typeOf(targetClass);
 
-            return isArrayContainerOf(type, value) ? targetClass.cast(toElementValue(type, value)) : convertValue(arrayElements(vector), targetClass);
+            if (isArrayContainerOf(type, value)) {
+                return targetClass.cast(toElementValue(type, value));
+            }
+
+            final List<Object> elements = arrayElements(vector);
+            return Collection.class.isAssignableFrom(targetClass) ? targetClass.cast(asDeclaredContainer(type, elements)) : convertValue(elements, targetClass);
         }
 
         // Keep null on the conversion path: it supplies the target's default (primitive default, empty Optional-like, or null).
@@ -1905,6 +1939,12 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                 // array of text or of maps: that container of the one element, the map converted (see isMapAsOneElementOf).
                 return toElementValue(propInfo.type, value, key);
             } else if (value instanceof CqlVector) {
+                if (Collection.class.isAssignableFrom(propInfo.clazz) && !propInfo.clazz.isInstance(value)) {
+                    // Unpack a CqlVector into raw Collection / SequencedCollection / SequencedSet / List / Set
+                    // properties instead of letting PropInfo.setPropValue wrap the vector as a single element.
+                    return asDeclaredContainer(propInfo.type, arrayElements(value));
+                }
+
                 // WHY: for a primitive array (an int[] for a vector<float>), the list of the elements, as a list<float> column
                 // reaches PropInfo.setPropValue's N.convert (which truncates 1.5 to 1); N.convert failed for the vector itself
                 // (NumberFormatException, "1.5" as an int). Any other property it is no container of (Object, CqlVector, Iterable)
@@ -2004,7 +2044,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * a map (for a map {@code type}) to the element types {@code type} declares, by {@link #toElementValue(Type, Object)}. Returns
      * {@code value} itself when every element already fits (or {@code type} declares no element types); otherwise a new
      * {@link ArrayList} (a {@link LinkedHashSet} for a set type, or a {@code Set} value of a type that a {@code LinkedHashSet}
-     * satisfies) or {@link LinkedHashMap} of the converted elements, in the driver's iteration order, which the caller converts to
+     * satisfies) or {@code LinkedHashMap} of the converted elements, in the driver's iteration order, which the caller converts to
      * the declared container class if it is not one already.
      * @throws RuntimeException if an element cannot be converted to its declared type
      */
@@ -2211,7 +2251,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * </ul>
      * A tuple has no field names, so a map or bean target rejects it, as the driver 3 executor does; it reads as a
      * {@code TupleValue} (or {@code Object}) or as its CQL text.
-     * @throws com.landawn.abacus.exception.ParsingException if {@code value} is a tuple and {@code type} is a map or bean type
+     * @throws ParsingException if {@code value} is a tuple and {@code type} is a map or bean type
      * @throws RuntimeException if a field value cannot be converted to its declared type
      */
     private static Object toStructValue(final Type<?> type, final Object value) throws RuntimeException {
@@ -2280,7 +2320,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                 return readUdtBean(udtValue, udtValue.getType(), ContainerTypes.boundedBeanType(type), key);
             }
         } else if (Map.class.isAssignableFrom(cls) || isStructBeanClass(cls)) {
-            throw new com.landawn.abacus.exception.ParsingException(
+            throw new ParsingException(
                     "Cannot convert the tuple value " + ((TupleValue) value).getFormattedContents() + " to " + ClassUtil.getCanonicalClassName(cls)
                             + ": a tuple has no field names (read it as a TupleValue or Object, or as its CQL text into a String)");
         }
@@ -2596,17 +2636,17 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
 
         // Object[] retains the established nested-row flattening; typed arrays require their own component type.
         if (componentType == Object.class) {
-            return readRow(Object[].class, row);
+            return readSingleRow(Object[].class, row);
         }
 
-        return readRow(componentType, row);
+        return readSingleRow(componentType, row);
     }
 
     /**
      * @throws IllegalArgumentException if {@code rowClass} is a single-value type and the row does not have exactly one column
      * @throws RuntimeException if reading or converting a column, creating the target object, or assigning a bean property fails
      */
-    private static <T> T readRow(final Class<T> rowClass, final Row row) throws IllegalArgumentException, RuntimeException {
+    private static <T> T readSingleRow(final Class<T> rowClass, final Row row) throws IllegalArgumentException, RuntimeException {
         if (row == null) {
             return rowClass == null ? null : N.defaultValueOf(rowClass);
         }
@@ -2633,7 +2673,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                 // A nested row is added as its List through addRowValue too: a sorted row class (TreeSet) rejects that List
                 // with a bare ClassCastException that did not name the column.
                 addRowValue(c, "Column", columnDefinitions.get(i).getName().asInternal(),
-                        value instanceof final Row nested ? readRow(List.class, nested) : value);
+                        value instanceof final Row nested ? readSingleRow(List.class, nested) : value);
             }
 
             return RowContainers.finish(c, rowClass);
@@ -2719,9 +2759,12 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * @throws IllegalArgumentException if {@code rowClass} is a single-value type and the result does not have exactly one column
      */
     private static <T> Function<Row, T> createRowMapper(final Class<T> rowClass, final ColumnDefinitions columnDefinitions) throws IllegalArgumentException {
-        // A raw-row class (Row.class, Object.class or another supertype of Row) maps a row to itself: see readRow.
+        // A raw-row class (Row.class, Object.class or another supertype of Row) maps a row to itself: see readSingleRow.
         if (rowClass != null && rowClass.isAssignableFrom(Row.class)) {
-            return rowClass::cast;
+            return row -> {
+                N.checkArgNotNull(row, cs.row);
+                return rowClass.cast(row);
+            };
         }
 
         final Type<?> rowType = rowClass == null ? null : N.typeOf(rowClass);
@@ -2734,11 +2777,13 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             final Class<?> componentType = rowClass == null ? Object.class : rowClass.getComponentType();
 
             return row -> {
+                N.checkArgNotNull(row, cs.row);
+
                 // WHY: columnCount comes from the first row's ColumnDefinitions; a row with other columns (see the Map branch)
                 // and fewer of them failed with IndexOutOfBoundsException, and one with more lost its trailing columns. Such a row
-                // is read by readRow from its own definitions.
+                // is read by readSingleRow from its own definitions.
                 if (!sameColumns.test(row.getColumnDefinitions())) {
-                    return readRow(rowClass, row);
+                    return readSingleRow(rowClass, row);
                 }
 
                 return readArrayRow(row, rowClass, componentType, columnCount);
@@ -2752,9 +2797,11 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             }
 
             return row -> {
+                N.checkArgNotNull(row, cs.row);
+
                 // Other columns: read by its own definitions (see the object-array branch).
                 if (!sameColumns.test(row.getColumnDefinitions())) {
-                    return readRow(rowClass, row);
+                    return readSingleRow(rowClass, row);
                 }
 
                 final Collection<Object> c = newRowCollection(rowClass, columnCount);
@@ -2762,8 +2809,8 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                 for (int i = 0; i < columnCount; i++) {
                     final Object value = row.getObject(i);
 
-                    // A nested row's List goes through addRowValue as well (see readRow).
-                    addRowValue(c, "Column", columnNames[i], value instanceof final Row nested ? readRow(List.class, nested) : value);
+                    // A nested row's List goes through addRowValue as well (see readSingleRow).
+                    addRowValue(c, "Column", columnNames[i], value instanceof final Row nested ? readSingleRow(List.class, nested) : value);
                 }
 
                 return RowContainers.finish(c, rowClass);
@@ -2793,10 +2840,12 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             };
         } else if (columnCount == 1) {
             return row -> {
-                // Other columns (see the object-array branch): readRow checks the row's own column count, so a wider row fails
+                N.checkArgNotNull(row, cs.row);
+
+                // Other columns (see the object-array branch): readSingleRow checks the row's own column count, so a wider row fails
                 // with IllegalArgumentException instead of being read as its first column.
                 if (!sameColumns.test(row.getColumnDefinitions())) {
-                    return readRow(rowClass, row);
+                    return readSingleRow(rowClass, row);
                 }
 
                 final Object value = row.getObject(0);
@@ -2910,7 +2959,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
 
         // Mapped outside the positional-SP scope (see withoutPositionalSpParameters): a codec, converter or setter calling this
         // executor binds its own parameters as usual.
-        return row == null ? Nullable.empty() : Nullable.of(withoutPositionalSpParameters(() -> decodeValue(row.getObject(0), valueClass)));
+        return row == null ? Nullable.empty() : Nullable.of(withoutPositionalSpParameters(() -> readFirstColumn(row, valueClass)));
     }
 
     /**
@@ -2976,7 +3025,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         final Row row = resultSet.one();
 
         // Mapped outside the positional-SP scope (see queryForSingleValue).
-        return row == null ? Optional.empty() : Optional.of(withoutPositionalSpParameters(() -> decodeValue(row.getObject(0), valueClass)));
+        return row == null ? Optional.empty() : Optional.of(withoutPositionalSpParameters(() -> readFirstColumn(row, valueClass)));
     }
 
     /**
@@ -3193,9 +3242,9 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * @param query the CQL statement to execute
      * @return the raw ResultSet from Cassandra
      * @throws IllegalArgumentException if {@code query} is {@code null}, the CQL contains malformed or mixed
-     *         parameter markers, or the supplied parameter count or names do not match the prepared statement
+     *         parameter markers, or the resolved query contains bind markers
      * @throws AllNodesFailedException if every node tried by the driver fails to execute the request
-     * @throws RuntimeException if the driver rejects CQL or a bound value, the session is closed, or preparing,
+     * @throws RuntimeException if the driver rejects CQL, the session is closed, or preparing,
      *         executing, or fetching the query fails
      */
     @Override
@@ -3303,7 +3352,9 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
     @Override
     public ResultSet execute(final String query, final Map<String, Object> parameters)
             throws IllegalArgumentException, AllNodesFailedException, RuntimeException {
-        return session.execute(prepareStatement(query, parameters));
+        // Do not pass a null Map into varargs prepareStatement(String, Object...) as new Object[] { null },
+        // which would bind CQL NULL to a 1-marker query instead of rejecting missing parameters.
+        return session.execute(parameters == null ? prepareStatement(query) : prepareStatement(query, (Object) parameters));
     }
 
     /**
@@ -3576,6 +3627,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         String lastQuery = null;
         PreparedStatement lastPreStmt = null;
         ColumnDefinitions lastColDefs = null;
+        Map<Integer, String> lastNamedParameters = null;
 
         // The private ArrayList holds generated statements so that a bad row fails before any driver calls.
         // Release each one as it is consumed, while the driver's bound batch is still growing.
@@ -3588,10 +3640,11 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                 final ParsedCql parseCql = parseCql(query);
                 lastPreStmt = getOrPrepareStatement(parseCql.parameterizedCql());
                 lastColDefs = lastPreStmt.getVariableDefinitions();
+                lastNamedParameters = parseCql.namedParameters();
                 lastQuery = query;
             }
 
-            stmt.addStatement(bindValues(lastPreStmt, lastColDefs, query, null, cp.parameters().toArray(), true));
+            stmt.addStatement(bindValues(lastPreStmt, lastColDefs, query, lastNamedParameters, cp.parameters().toArray(), true));
         }
 
         return configStatement(stmt.build());
@@ -3675,7 +3728,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * @throws IllegalStateException if more than 65,535 statements are added, the driver's batch-size limit
      */
     @Override
-    protected Statement<?> prepareBatchUpdateStatement(final String query, final Collection<?> parametersList, final BatchType type)
+    protected BatchStatement prepareBatchUpdateStatement(final String query, final Collection<?> parametersList, final BatchType type)
             throws IllegalArgumentException, RuntimeException, IllegalStateException {
         N.checkArgNotNull(query, cs.query);
         checkBatchRows(parametersList, "parametersList");
@@ -3686,7 +3739,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         final BatchStatementBuilder stmt = BatchStatement.builder(type == null ? BatchType.LOGGED : type);
 
         for (final Object params : parametersList) {
-            stmt.addStatement(bindStatement(query, parseCql, preStmt, columnDefinitions, params));
+            stmt.addStatement(bindStatement(query, parseCql, preStmt, columnDefinitions, false, params));
         }
 
         return configStatement(stmt.build());
@@ -3723,6 +3776,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      */
     @Override
     protected BoundStatement prepareStatement(final String query) throws IllegalArgumentException, RuntimeException {
+        consumePositionalSpParameters();
         N.checkArgNotNull(query, cs.query);
 
         final ParsedCql parseCql = parseCql(query);
@@ -3843,6 +3897,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      */
     @Override
     protected BoundStatement prepareStatement(final String query, final Object... parameters) throws IllegalArgumentException, RuntimeException {
+        final boolean positionalSp = consumePositionalSpParameters();
         N.checkArgNotNull(query, cs.query);
 
         if (N.isEmpty(parameters)) {
@@ -3852,13 +3907,13 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         final ParsedCql parseCql = parseCql(query);
         final PreparedStatement preStmt = getOrPrepareStatement(parseCql.parameterizedCql());
 
-        return bindStatement(query, parseCql, preStmt, preStmt.getVariableDefinitions(), parameters);
+        return bindStatement(query, parseCql, preStmt, preStmt.getVariableDefinitions(), positionalSp, parameters);
     }
 
     private BoundStatement bindStatement(final String query, final ParsedCql parseCql, final PreparedStatement preStmt,
-            final ColumnDefinitions columnDefinitions, final Object... parameters) throws IllegalArgumentException, RuntimeException {
+            final ColumnDefinitions columnDefinitions, final boolean positionalSp, final Object... parameters)
+            throws IllegalArgumentException, RuntimeException {
         final int parameterCount = columnDefinitions.size();
-        final boolean positionalSp = isPositionalSpParameters();
 
         if (parameterCount == 0) {
             // A single empty Map/Collection/array supplies zero parameters (e.g. execute(query, emptyMap)): it must not be
@@ -3983,10 +4038,16 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                                 || (defaultCodec != null ? acceptsMarkerValue(colType, tmp, defaultCodec, true)
                                         : (javaClass == null || javaClass.isInstance(tmp)))) {
                             return bind(preStmt, tmp == null ? null : toStructBindValue(colType, tmp, columnDefinitions, namedParameters, 0));
-                        } else if (collectionColumn && tmp instanceof Collection && collectionDepth(colType, tmp, false).reachesLeaf()) {
-                            // A nested field map or vector can prevent *both* codec matches. Unpack the positional
-                            // layer before converting the column's value, including a List supplied for a Set.
-                            return bindValues(preStmt, columnDefinitions, query, namedParameters, new Object[] { tmp }, true);
+                        } else if (collectionColumn) {
+                            final DataType elementType = ((ContainerType) colType).getElementType();
+                            if ((tmp instanceof Collection && collectionDepth(colType, tmp, false).reachesLeaf())
+                                    || ((isObjectWrapper(tmp) || (!(elementType instanceof VectorType) && isNonByteArray(tmp)))
+                                            && !acceptsBindValue(elementType, tmp))) {
+                                // A nested field map, vector, wrapper (e.g. Optional<List<T>>), or non-byte array can prevent
+                                // *both* codec matches. Unpack the positional layer before converting the column's value,
+                                // including a List supplied for a Set.
+                                return bindValues(preStmt, columnDefinitions, query, namedParameters, new Object[] { tmp }, true);
+                            }
                         }
                     }
 
@@ -4294,6 +4355,14 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         return type instanceof UserDefinedType || type instanceof VectorType || collectionType(type);
     }
 
+    private static boolean hasStructuredMember(final DataType type) {
+        if (type instanceof final MapType map) {
+            return structuredMember(map.getKeyType()) || structuredMember(map.getValueType());
+        }
+
+        return type instanceof final ContainerType container && structuredMember(container.getElementType());
+    }
+
     // Flat scalar collections with the stock registry can go straight to the driver. A nested collection
     // may need a list/set conversion even when all its leaves are already native.
     private static boolean requiresMemberCheck(final DataType type, final List<?> registered) {
@@ -4338,7 +4407,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         if (!group && !(type instanceof UserDefinedType || type instanceof VectorType || type instanceof TupleType || type instanceof CustomType)) {
             return false; // The driver tries built-in scalar codecs first.
         }
-        final Class<?> nativeType = type instanceof VectorType ? CqlVector.class : javaTypeOf(type);
+        final Class<?> nativeType = javaTypeOf(type);
         for (final Object entry : registered) {
             if (entry instanceof final TypeCodec<?> codec && codec.accepts(type)
                     && (group || codec.getJavaType() != null && codec.getJavaType().getRawType().isAssignableFrom(nativeType))) {
@@ -4434,7 +4503,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         }
 
         if (!collectionType(type)) {
-            final Class<?> nativeClass = type instanceof VectorType ? CqlVector.class : javaTypeOf(type);
+            final Class<?> nativeClass = javaTypeOf(type);
             final boolean nativeValue = nativeClass == null || nativeClass.isInstance(value);
             if (expected == null) {
                 return !nativeValue;
@@ -4488,10 +4557,13 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
     // column, or a UDT of a collection column): see toStructBindValue. An empty Map, a Map of other keys (a field name in another
     // case, a typo) and a Map that cannot hold String keys are none.
     private static boolean isUdtFieldMap(final DataType colType, final Map<?, ?> map) {
-        if (colType instanceof final UserDefinedType userType && !map.isEmpty()) {
-            final Map<?, ?> fields = exactUdtFields(map);
+        return colType instanceof final UserDefinedType userType && !map.isEmpty() && hasUdtField(userType, exactUdtFields(map));
+    }
+
+    private static boolean hasUdtField(final UserDefinedType userType, final Map<?, ?> exactFields) {
+        if (!exactFields.isEmpty()) {
             for (final CqlIdentifier fieldName : userType.getFieldNames()) {
-                if (fields.containsKey(fieldName.asInternal())) {
+                if (exactFields.containsKey(fieldName.asInternal())) {
                     return true;
                 }
             }
@@ -4921,11 +4993,14 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         // WHY: only a CLOSED cache is a miss. Swallowing every IllegalStateException hid any other cache failure (the driver 3
         // executor's getCachedStatement/cacheStatement rethrow unless the pool is closed); the two executors now agree.
         final boolean cacheable = cql.length() <= POOLABLE_LENGTH;
+        // Capture the keyspace once for both caches, even when the query bypasses our length-limited pool.
+        final CqlIdentifier keyspace = currentKeyspace();
+        final Object cacheKey = cacheable && keyspace != null ? new PreparedStatementKey(keyspace, cql) : cql;
         PreparedStatement preStmt = null;
 
         if (cacheable && !preparedStatementPool.isClosed()) {
             try {
-                final PoolableAdapter<PreparedStatement> wrapper = preparedStatementPool.get(cql);
+                final PoolableAdapter<PreparedStatement> wrapper = preparedStatementPool.get(cacheKey);
 
                 if (wrapper != null) {
                     preStmt = wrapper.value();
@@ -4940,11 +5015,11 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         }
 
         if (preStmt == null) {
-            preStmt = prepare(cql);
+            preStmt = prepare(cql, keyspace);
 
             if (cacheable && !preparedStatementPool.isClosed()) {
                 try {
-                    preparedStatementPool.put(cql, Poolable.wrap(preStmt));
+                    preparedStatementPool.put(cacheKey, Poolable.wrap(preStmt));
                 } catch (final IllegalStateException e) {
                     if (!preparedStatementPool.isClosed()) {
                         throw e;
@@ -4966,11 +5041,35 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
     protected PreparedStatement prepare(final String query) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(query, cs.query);
 
+        return prepare(query, currentKeyspace());
+    }
+
+    private CqlIdentifier currentKeyspace() {
+        final java.util.Optional<CqlIdentifier> keyspace = session.getKeyspace();
+        return keyspace == null ? null : keyspace.orElse(null);
+    }
+
+    private PreparedStatement prepare(final String query, final CqlIdentifier keyspace) {
         if (logger.isDebugEnabled()) {
             logger.debug("Preparing CQL: {}", query);
         }
 
-        return session.prepare(query);
+        if (keyspace == null) {
+            return session.prepare(query);
+        }
+
+        // The driver's own cache keys prepare(String) by query alone. Include the keyspace in the statement
+        // so a USE cannot reuse the previous keyspace's prepared id. Older protocols only support routing
+        // metadata, which also distinguishes cache entries while the session selects the server-side keyspace.
+        final ProtocolVersion version = session.getContext().getProtocolVersion();
+        final var statement = SimpleStatement.builder(query);
+        if (version == ProtocolVersion.V5 || version == ProtocolVersion.V6) {
+            statement.setKeyspace(keyspace);
+        } else {
+            statement.setRoutingKeyspace(keyspace);
+        }
+
+        return session.prepare(statement.build());
     }
 
     /**
@@ -5036,7 +5135,8 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         final BoundStatement stmt;
 
         try {
-            stmt = overrides == null ? preStmt.bind(parameters) : bindExplicit(preStmt, variables, parameters, overrides);
+            stmt = overrides == null ? (parameters == null ? preStmt.bind() : preStmt.bind(parameters))
+                    : bindExplicit(preStmt, variables, parameters, overrides);
         } catch (final ClassCastException e) {
             throw containerCodecNotFound(preStmt, parameters, overrides, e);
         }
@@ -5058,6 +5158,11 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
     // have side effects. Set the values once on a builder and apply statement settings to its immutable result.
     private BoundStatement bindExplicit(final PreparedStatement prepared, final ColumnDefinitions variables, final Object[] parameters,
             final Map<Integer, TypeCodec<Object>> overrides) {
+        if (parameters.length > variables.size()) {
+            throw new IllegalArgumentException(
+                    "Too many variables for bound statement: expected at most " + variables.size() + " but got " + parameters.length);
+        }
+
         final BoundStatementBuilder builder = prepared.boundStatementBuilder();
         for (int i = 0; i < parameters.length; i++) {
             final Object parameter = parameters[i];
@@ -5166,10 +5271,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      */
     protected <T extends Statement<T>> T configStatement(T stmt) throws IllegalArgumentException {
         if (settings != null) {
-            if (settings.consistency() != null || settings.serialConsistency() != null || settings.fetchSize() != null || settings.timeout() != null
-                    || settings.traceQuery() != null) {
-                N.checkArgNotNull(stmt, cs.stmt);
-            }
+            N.checkArgNotNull(stmt, cs.stmt);
 
             if (settings.consistency() != null) {
                 stmt = stmt.setConsistencyLevel(settings.consistency());
@@ -5217,15 +5319,23 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
     }
 
     @Override
+    protected <T> T readRow(final Class<T> targetClass, final Row row) throws IllegalArgumentException, RuntimeException {
+        return readSingleRow(targetClass, row);
+    }
+
+    @Override
     protected <T> Function<Row, T> createRowMapper(final Class<T> rowClass) {
         // A raw-row class (Row.class, Object.class or another supertype of Row) maps a row to itself, as toList returns it, so
-        // findFirst/stream/list(Object.class, ...) give the Row, not a one-column row's value (see readRow).
+        // findFirst/stream/list(Object.class, ...) give the Row, not a one-column row's value (see readSingleRow).
         if (rowClass != null && rowClass.isAssignableFrom(Row.class)) {
-            return rowClass::cast;
+            return row -> {
+                N.checkArgNotNull(row, cs.row);
+                return rowClass.cast(row);
+            };
         }
 
         return new Function<>() {
-            private Function<Row, T> mapper;
+            private volatile Function<Row, T> mapper;
 
             /**
              * @throws RuntimeException if the row does not match the target type, a column cannot be read or converted, or a mapped bean cannot
@@ -5233,11 +5343,15 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
              */
             @Override
             public T apply(final Row row) throws RuntimeException {
-                if (mapper == null) {
-                    mapper = createRowMapper(rowClass, row.getColumnDefinitions());
+                N.checkArgNotNull(row, cs.row);
+                Function<Row, T> current = mapper;
+
+                if (current == null) {
+                    current = createRowMapper(rowClass, row.getColumnDefinitions());
+                    mapper = current;
                 }
 
-                return mapper.apply(row);
+                return current.apply(row);
             }
         };
     }
@@ -5253,9 +5367,15 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * @param <T> the mapped result type
      * @param rowMapper the mapper invoked with each row's column definitions and the row
      * @return a row-only function that supplies the column definitions on the mapper's behalf
+     * @throws IllegalArgumentException if {@code rowMapper} is {@code null}
      */
-    protected <T> Function<Row, T> createRowMapper(final BiFunction<ColumnDefinitions, Row, T> rowMapper) {
-        return row -> rowMapper.apply(row.getColumnDefinitions(), row);
+    protected <T> Function<Row, T> createRowMapper(final BiFunction<ColumnDefinitions, Row, T> rowMapper) throws IllegalArgumentException {
+        N.checkArgNotNull(rowMapper, cs.rowMapper);
+
+        return row -> {
+            N.checkArgNotNull(row, cs.row);
+            return rowMapper.apply(row.getColumnDefinitions(), row);
+        };
     }
 
     /**
@@ -5415,7 +5535,8 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                 }
 
                 if ((container
-                        && (fieldType instanceof UserDefinedType || collectionType(fieldType) && requiresMemberCheck(fieldType, RegisteredCodecs.of(registry)))
+                        && (fieldType instanceof UserDefinedType || collectionType(fieldType) && requiresMemberCheck(fieldType, RegisteredCodecs.of(registry))
+                                && (hasStructuredMember(fieldType) || javaTypeOf(fieldType).isInstance(value)))
                         || (container || isNonByteArray(value)) && fieldType instanceof VectorType)
                         && tryStructuredField(cqlType, udtValue, index, fieldType, value, namePath, point)) {
                     return;
@@ -5469,7 +5590,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                         // bound to a timestamp column binds NULL, as such a field also did in earlier versions. Set the field to null.
                         udtValue.setToNull(index);
                         return;
-                    } else if (isLossyEpochMillis(value, instant.toEpochMilli())) {
+                    } else if (value instanceof Number && isLossyEpochMillis(value, instant.toEpochMilli())) {
                         throw e;
                     }
 
@@ -5512,8 +5633,6 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         final DataType fieldType = cqlType.getFieldTypes().get(index);
         try {
             return toVectorBindValue(value, vectorType, null, null, index);
-        } catch (final UdtFieldValueException rejection) {
-            throw rejection;
         } catch (final IllegalArgumentException conversionFailure) {
             throw new UdtFieldValueException("Cannot set " + valueClassName(value) + " value to UDT field '" + cqlType.getFieldNames().get(index).asInternal()
                     + "' (index " + index + ") of CQL type " + fieldType.asCql(false, true) + ": " + conversionFailure.getMessage(), conversionFailure);
@@ -5617,6 +5736,13 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         if (member == null && value != null) {
             throw new UdtFieldValueException("a collection member of type " + type.asCql(false, true) + " cannot encode to CQL NULL", null);
         }
+        // Reject a non-null UDT or vector collection member that neither a codec nor field-map/vector
+        // conversion turned into its native driver value; leaving it unencoded lets the driver infer
+        // a container codec from the first valid element and fail with a raw ClassCastException later.
+        if (member != null
+                && ((type instanceof UserDefinedType && !(member instanceof UdtValue)) || (type instanceof VectorType && !(member instanceof CqlVector)))) {
+            throw new CodecNotFoundException(type, GenericType.of(member.getClass()));
+        }
         return member;
     }
 
@@ -5678,7 +5804,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             // is left as it is, and the driver rejects it; at any other depth (a nested UDT field, a UDT element, key or value of a
             // collection field) it is rejected here. A UDT read into a Map names every field (a null one too), so it is written back.
             final Map<?, ?> fields = stableLookup(exactUdtFields(map));
-            if (!isUdtFieldMap(userType, fields)) {
+            if (!hasUdtField(userType, fields)) {
                 if (binding.owner() == null) {
                     return value;
                 }
@@ -5717,8 +5843,15 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
 
             if (converted == collection) {
                 if (setType && !(collection instanceof Set)) {
+                    // For a flat scalar UDT field (e.g. set<int>), keep wrong-kind rejection independent of unrelated registered codecs.
+                    if (binding.owner() != null && !structuredMember(elementType) && cqlType.equals(binding.owner().getFieldTypes().get(binding.index()))) {
+                        throw new CodecNotFoundException(cqlType, GenericType.of(collection.getClass()));
+                    }
                     return new LinkedHashSet<>(collection);
                 } else if (cqlType instanceof ListType && !(collection instanceof List)) {
+                    if (binding.owner() != null && !structuredMember(elementType) && cqlType.equals(binding.owner().getFieldTypes().get(binding.index()))) {
+                        throw new CodecNotFoundException(cqlType, GenericType.of(collection.getClass()));
+                    }
                     return new ArrayList<>(collection);
                 }
             }
@@ -5825,11 +5958,14 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
          *
          * @param cqlType the Cassandra User Defined Type this codec serializes against
          * @param javaClazz the Java class this codec marshals to/from {@code cqlType}
-         * @throws IllegalArgumentException if {@code cqlType} or {@code javaClazz} is {@code null}
+         * @throws IllegalArgumentException if {@code cqlType} or {@code javaClazz} is {@code null}, or {@code javaClazz} is a primitive type
          */
         protected UDTCodec(final UserDefinedType cqlType, final Class<T> javaClazz) throws IllegalArgumentException {
             N.checkArgNotNull(cqlType, cs.userType);
             N.checkArgNotNull(javaClazz, cs.javaClazz);
+            if (javaClazz.isPrimitive()) {
+                throw new IllegalArgumentException("Primitive class is not supported for UDTCodec: " + javaClazz.getName());
+            }
 
             this.cqlType = cqlType;
             javaType = GenericType.of(javaClazz);
@@ -5938,7 +6074,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
          * @param userType the Cassandra User Defined Type to map
          * @param javaClazz the Java class to map the UDT to
          * @return a new instance of {@link UDTCodec} for the specified UDT and Java class
-         * @throws IllegalArgumentException if {@code userType} or {@code javaClazz} is {@code null}
+         * @throws IllegalArgumentException if {@code userType} or {@code javaClazz} is {@code null}, or {@code javaClazz} is a primitive type
          */
         public static <T> UDTCodec<T> create(final UserDefinedType userType, final Class<T> javaClazz) throws IllegalArgumentException {
             return new UDTCodec<>(userType, javaClazz) {
@@ -6091,8 +6227,8 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
          * @param javaClazz the Java class to map the UDT to
          * @return a new instance of {@link UDTCodec} for the specified UDT and Java class
          * @throws IllegalArgumentException if {@code session}, {@code keySpace}, {@code userTypeName}, or
-         *         {@code javaClazz} is {@code null}, or {@code keySpace} or {@code userTypeName} is an unquoted CQL
-         *         identifier that requires double quotes
+         *         {@code javaClazz} is {@code null}, {@code javaClazz} is a primitive type, or {@code keySpace} or
+         *         {@code userTypeName} is an unquoted CQL identifier that requires double quotes
          * @throws NoSuchElementException if {@code keySpace} or the named user type cannot be
          *         found in the session metadata
          */
@@ -6102,6 +6238,9 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             N.checkArgNotNull(keySpace, cs.keySpace);
             N.checkArgNotNull(userTypeName, cs.userTypeName);
             N.checkArgNotNull(javaClazz, cs.javaClazz);
+            if (javaClazz.isPrimitive()) {
+                throw new IllegalArgumentException("Primitive class is not supported for UDTCodec: " + javaClazz.getName());
+            }
 
             final var keyspace = session.getMetadata().getKeyspace(keySpace).orElseThrow(() -> new NoSuchElementException("Unknown keyspace: " + keySpace));
             final var type = keyspace.getUserDefinedType(userTypeName)
@@ -6430,10 +6569,13 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
          * Cassandra {@code TEXT}.
          *
          * @param javaClazz the Java class this codec encodes/decodes
-         * @throws IllegalArgumentException if {@code javaClazz} is {@code null}
+         * @throws IllegalArgumentException if {@code javaClazz} is {@code null} or a primitive type
          */
         protected StringCodec(final Class<T> javaClazz) throws IllegalArgumentException {
             N.checkArgNotNull(javaClazz, cs.javaClazz);
+            if (javaClazz.isPrimitive()) {
+                throw new IllegalArgumentException("Primitive class is not supported for StringCodec: " + javaClazz.getName());
+            }
 
             this.javaClazz = javaClazz;
             javaType = GenericType.of(javaClazz);
@@ -6593,7 +6735,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
          * @throws ParsingException if the decoded JSON syntax or structure cannot be read as {@code T}
          * @throws UncheckedIOException if a JSON value reader or converter reports an I/O failure while materializing {@code T}
          */
-        protected T deserialize(final String value) throws ParsingException, UncheckedIOException {
+        protected T deserialize(final String value) throws IllegalArgumentException, ParsingException, UncheckedIOException {
             if (value == null) {
                 return null;
             }

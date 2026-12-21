@@ -21,7 +21,6 @@ import java.util.Map;
 import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.client.Operation;
 
-import com.landawn.abacus.da.ValueWrappers;
 import com.landawn.abacus.da.cs;
 import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.util.N;
@@ -93,16 +92,28 @@ abstract class AnyOperation<AO extends AnyOperation<AO>> {
         return families;
     }
 
-    // A short key can be a slice of a much larger buffer, including one held in a value wrapper.
-    // For invalid slices, let the original HBase constructor decide exception type, message and precedence.
-    static byte[] slicedByteBufferRowOrNull(final Object rowKey, final int rowOffset, final int rowLength) {
-        if (rowLength <= 0 || rowLength > HConstants.MAX_ROW_LENGTH || !(ValueWrappers.unwrap(rowKey) instanceof final ByteBuffer buffer) || rowOffset < 0
-                || rowOffset > buffer.remaining() - rowLength) {
-            return null; // NOSONAR
+    // Slices a ByteBuffer row key directly without materializing all remaining bytes first, while
+    // matching HBase's sliced constructor exception precedence (checkRow length checks ->
+    // NegativeArraySizeException -> ArrayIndexOutOfBoundsException) and failing before allocating
+    // the slice array on out-of-bounds offsets.
+    static byte[] sliceByteBufferOrThrow(final ByteBuffer buf, final int rowOffset, final int rowLength) {
+        if (rowLength == 0) {
+            throw new IllegalArgumentException("Row length is 0");
+        }
+        if (rowLength > HConstants.MAX_ROW_LENGTH) {
+            throw new IllegalArgumentException("Row length " + rowLength + " is > " + HConstants.MAX_ROW_LENGTH);
+        }
+        if (rowLength < 0) {
+            throw new NegativeArraySizeException(String.valueOf(rowLength));
+        }
+
+        final int remaining = buf.remaining();
+        if (rowOffset < 0 || rowOffset > remaining - rowLength) {
+            throw new ArrayIndexOutOfBoundsException("Slice [" + rowOffset + ", " + ((long) rowOffset + rowLength) + ") out of bounds for length " + remaining);
         }
 
         final byte[] slice = new byte[rowLength];
-        buffer.get(buffer.position() + rowOffset, slice);
+        buf.get(buf.position() + rowOffset, slice);
         return slice;
     }
 

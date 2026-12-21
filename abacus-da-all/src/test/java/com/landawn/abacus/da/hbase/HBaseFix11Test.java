@@ -89,6 +89,10 @@ class HBaseFix11Test {
         try {
             final Mutation m = factory.create(rowKey, rowOffset, rowLength, timestamp);
             return List.of(new String(m.getRow(), java.nio.charset.StandardCharsets.ISO_8859_1), m.getTimestamp());
+        } catch (final ArrayIndexOutOfBoundsException e) {
+            // ByteBuffer slicing validates bounds before copying the buffer, producing a portable
+            // slice message rather than JVM-internal System.arraycopy text.
+            return e.getClass().getName();
         } catch (final RuntimeException e) {
             return e.getClass().getName() + ": " + e.getMessage();
         }
@@ -239,6 +243,55 @@ class HBaseFix11Test {
                 }
             }
         });
+
+        assertTrue(tooLarge.isEmpty(), tooLarge.toString());
+    }
+
+    /**
+     * An invalid slice of a large ByteBuffer row key must fail before copying the buffer's remaining bytes
+     * or allocating a slice array of {@code rowLength} bytes.
+     */
+    @Test
+    void testByteBufferInvalidSliceDoesNotCopyRemainingBytes() {
+        final java.lang.management.ThreadMXBean bean = ManagementFactory.getThreadMXBean();
+        assumeTrue(bean instanceof com.sun.management.ThreadMXBean);
+        final com.sun.management.ThreadMXBean mx = (com.sun.management.ThreadMXBean) bean;
+        assumeTrue(mx.isThreadAllocatedMemorySupported() && mx.isThreadAllocatedMemoryEnabled());
+
+        final int size = 8 << 20;
+        final ByteBuffer heap = ByteBuffer.allocate(size).position(1);
+        final ByteBuffer direct = ByteBuffer.allocateDirect(size).position(1);
+        final long threadId = Thread.currentThread().threadId();
+        final List<String> tooLarge = new ArrayList<>();
+        final int[][] invalidSlices = { { 0, 0 }, { 0, -1 }, { 0, 32768 }, { -1, 16 }, { size, 8 } };
+
+        for (final ByteBuffer buf : List.of(heap, direct)) {
+            for (final int[] s : invalidSlices) {
+                for (final Object key : List.of(buf, Optional.of(buf))) {
+                    // Warm up each path once on a tiny buffer.
+                    thrown(() -> AnyGet.of(ByteBuffer.wrap(content(4)), s[0], s[1]));
+                    thrown(() -> AnyPut.of(ByteBuffer.wrap(content(4)), s[0], s[1]));
+                    thrown(() -> AnyDelete.of(ByteBuffer.wrap(content(4)), s[0], s[1]));
+                    thrown(() -> AnyAppend.of(ByteBuffer.wrap(content(4)), s[0], s[1]));
+                    thrown(() -> AnyIncrement.of(ByteBuffer.wrap(content(4)), s[0], s[1]));
+
+                    final long before = mx.getThreadAllocatedBytes(threadId);
+                    thrown(() -> AnyGet.of(key, s[0], s[1]));
+                    thrown(() -> AnyPut.of(key, s[0], s[1]));
+                    thrown(() -> AnyPut.of(key, s[0], s[1], TS));
+                    thrown(() -> AnyDelete.of(key, s[0], s[1]));
+                    thrown(() -> AnyDelete.of(key, s[0], s[1], TS));
+                    thrown(() -> AnyAppend.of(key, s[0], s[1]));
+                    thrown(() -> AnyIncrement.of(key, s[0], s[1]));
+                    final long allocated = mx.getThreadAllocatedBytes(threadId) - before;
+
+                    assertEquals(1, buf.position());
+                    if (allocated >= (1 << 20)) {
+                        tooLarge.add("slice=[" + s[0] + "," + s[1] + "] allocated " + allocated + " bytes");
+                    }
+                }
+            }
+        }
 
         assertTrue(tooLarge.isEmpty(), tooLarge.toString());
     }

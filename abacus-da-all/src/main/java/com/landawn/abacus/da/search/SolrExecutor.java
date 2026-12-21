@@ -17,7 +17,10 @@ package com.landawn.abacus.da.search;
 /**
  * Reserved for indexing and querying documents in Apache Solr.
  *
+ * @see ElasticsearchExecutor
  * @see LuceneExecutor
  */
 final class SolrExecutor { //NOSONAR
+    private SolrExecutor() {
+    }
 }

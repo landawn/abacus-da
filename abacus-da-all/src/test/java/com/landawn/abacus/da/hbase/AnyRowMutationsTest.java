@@ -117,10 +117,13 @@ public class AnyRowMutationsTest extends TestBase {
     }
 
     @Test
-    public void testEquals_matchesUnderlyingRowMutationsEquals() {
+    public void testEquals_identityBasedOnWrappedRowMutations() {
         AnyRowMutations a = AnyRowMutations.of("row");
         AnyRowMutations b = AnyRowMutations.of("row");
-        assertEquals(a.val().equals(b.val()), a.equals(b));
+        AnyRowMutations alias = AnyRowMutations.of(a.val());
+        assertFalse(a.equals(b));
+        assertTrue(a.equals(alias));
+        assertEquals(a.hashCode(), alias.hashCode());
     }
 
     @Test
@@ -131,9 +134,9 @@ public class AnyRowMutationsTest extends TestBase {
     }
 
     @Test
-    public void testHashCode_matchesUnderlyingRowMutations() {
+    public void testHashCode_identityBasedOnWrappedRowMutations() {
         AnyRowMutations rm = AnyRowMutations.of("row");
-        assertEquals(rm.val().hashCode(), rm.hashCode());
+        assertEquals(System.identityHashCode(rm.val()), rm.hashCode());
     }
 
     // Independence: different instances are not aliased
@@ -237,10 +240,13 @@ public class AnyRowMutationsTest extends TestBase {
     }
 
     @Test
-    public void testToString_notNull() {
-        AnyRowMutations rm = AnyRowMutations.of("row");
+    public void testToString_informativeWithRowAndMutations() throws IOException {
+        AnyRowMutations rm = AnyRowMutations.of("row-abc").add(AnyPut.of("row-abc").addColumn("cf", "q", "v"));
         String s = rm.toString();
         assertNotNull(s);
+        assertTrue(s.contains("AnyRowMutations{"));
+        assertTrue(s.contains("row=row-abc"));
+        assertTrue(s.contains("mutations="));
     }
 
     @Test
@@ -289,5 +295,48 @@ public class AnyRowMutationsTest extends TestBase {
                 () -> assertThrows(IllegalArgumentException.class, () -> AnyRowMutations.of(emptyOptional, 4)),
                 () -> assertThrows(IllegalArgumentException.class, () -> AnyRowMutations.of(com.landawn.abacus.util.Holder.of(null))),
                 () -> assertArrayEquals(Bytes.toBytes("k"), AnyRowMutations.of(java.util.Optional.of("k")).getRow()));
+    }
+
+    @Test
+    public void testMaxPriorityForEmptyAndDefaultPriorityBatches() throws IOException {
+        final AnyRowMutations batch = AnyRowMutations.of("row1");
+        assertEquals(Integer.MIN_VALUE, batch.getMaxPriority());
+
+        batch.add(AnyPut.of("row1").addColumn("cf", "q", "v"));
+        assertEquals(org.apache.hadoop.hbase.HConstants.PRIORITY_UNSET, batch.getMaxPriority());
+    }
+
+    @Test
+    public void testOfRowMutations_addAnyMutations_getMutationsAndMaxPriority() throws IOException {
+        final RowMutations nativeRm = new RowMutations(Bytes.toBytes("row1"));
+        final AnyRowMutations wrapped = AnyRowMutations.of(nativeRm);
+        assertSame(nativeRm, wrapped.val());
+        assertThrows(IllegalArgumentException.class, () -> AnyRowMutations.of((RowMutations) null));
+
+        final AnyPut put = AnyPut.of("row1").addColumn("cf", "q", "v").setPriority(5);
+        final AnyDelete del = AnyDelete.of("row1").addColumn("cf", "q2").setPriority(12);
+        final AnyAppend append = AnyAppend.of("row1").addColumn("cf", "q3", "tail").setPriority(7);
+        final AnyIncrement inc = AnyIncrement.of("row1").addColumn("cf", "q4", 1L).setPriority(3);
+
+        assertSame(wrapped, wrapped.add(put).add(del).add(append).add(inc));
+        assertEquals(4, wrapped.getMutations().size());
+        assertEquals(12, wrapped.getMaxPriority());
+        assertSame(put.val(), wrapped.getMutations().get(0));
+        assertSame(del.val(), wrapped.getMutations().get(1));
+        assertSame(append.val(), wrapped.getMutations().get(2));
+        assertSame(inc.val(), wrapped.getMutations().get(3));
+
+        // Package-private generic AnyMutation<?> overload
+        final AnyMutation<?> generic = AnyPut.of("row1").addColumn("cf", "q5", "v5");
+        assertSame(wrapped, wrapped.add(generic));
+        assertEquals(5, wrapped.getMutations().size());
+
+        // Null guards & row mismatch
+        assertThrows(IllegalArgumentException.class, () -> wrapped.add((AnyPut) null));
+        assertThrows(IllegalArgumentException.class, () -> wrapped.add((AnyDelete) null));
+        assertThrows(IllegalArgumentException.class, () -> wrapped.add((AnyAppend) null));
+        assertThrows(IllegalArgumentException.class, () -> wrapped.add((AnyIncrement) null));
+        assertThrows(IllegalArgumentException.class, () -> wrapped.add((AnyMutation<?>) null));
+        assertThrows(IOException.class, () -> wrapped.add(AnyPut.of("other").addColumn("cf", "q", "v")));
     }
 }

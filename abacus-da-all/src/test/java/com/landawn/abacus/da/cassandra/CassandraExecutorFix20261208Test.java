@@ -1475,10 +1475,10 @@ public class CassandraExecutorFix20261208Test {
         }
     }
 
-    // The driver's list codec rejects an element of the list bound as the first parameter of POSITIONAL.
+    // An invalid UDT map member in a list<frozen<udt>> column is rejected consistently with CodecNotFoundException.
     private static void assertInvalidElement(final Fixture fixture, final Object list) {
-        final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> fixture.bind(POSITIONAL, list, 1), describe(list));
-        assertTrue(e.getMessage().contains("Invalid type for element"), e.getMessage());
+        final CodecNotFoundException e = assertThrows(CodecNotFoundException.class, () -> fixture.bind(POSITIONAL, list, 1), describe(list));
+        assertEquals(ADDR, e.getCqlType(), describe(list));
     }
 
     /**

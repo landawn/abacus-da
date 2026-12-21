@@ -56,6 +56,7 @@ import com.landawn.abacus.util.stream.Stream;
  *             {@link com.landawn.abacus.da.cassandra.AsyncCassandraExecutor} for new
  *             applications (which requires Cassandra Java Driver 4.x).
  * @see CassandraExecutor
+ * @see AsyncCassandraExecutorBase
  * @see com.landawn.abacus.da.cassandra.AsyncCassandraExecutor
  */
 @Deprecated
@@ -224,8 +225,8 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
      * @param query the CQL query to execute
      * @return a future that completes with the {@link ResultSet} produced by the driver
      * @throws IllegalArgumentException if {@code query} is {@code null}, the CQL contains malformed or mixed
-     *         parameter markers, or the supplied parameter count or names do not match the prepared statement
-     * @throws RuntimeException if synchronous CQL preparation or parameter binding fails, or the driver rejects request
+     *         parameter markers, or the resolved query contains bind markers
+     * @throws RuntimeException if synchronous CQL preparation fails, the session is closed, or the driver rejects request
      *         submission; failures after submission are reported by the returned future
      */
     @Override
@@ -317,7 +318,9 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
      */
     @Override
     public ContinuableFuture<ResultSet> execute(final String query, final Map<String, Object> parameters) throws IllegalArgumentException, RuntimeException {
-        return execute(sync().prepareStatement(query, parameters));
+        // Do not pass a null Map into varargs prepareStatement(String, Object...) as new Object[] { null },
+        // which would bind CQL NULL to a 1-marker query instead of rejecting missing parameters.
+        return execute(parameters == null ? sync().prepareStatement(query) : sync().prepareStatement(query, (Object) parameters));
     }
 
     /**

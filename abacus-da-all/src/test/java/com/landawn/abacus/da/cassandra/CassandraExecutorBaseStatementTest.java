@@ -866,7 +866,7 @@ public class CassandraExecutorBaseStatementTest extends CassandraExecutorBaseTes
         org.junit.jupiter.api.Assertions.assertAll(() -> assertThrows(IllegalArgumentException.class, () -> executor.exposedPrepareInsert(map)),
                 () -> assertThrows(IllegalArgumentException.class, () -> executor.exposedPrepareInsert("bucket")),
                 () -> assertTrue(assertThrows(IllegalArgumentException.class, () -> executor.exposedPrepareInsert(new SliceFNullableKeyEntity())).getMessage()
-                        .startsWith("No insertable property value specified in entity of class: ")));
+                        .startsWith("No insertable property with a non-null value for: ")));
     }
 
     private static void assertInsert(final String expectedQuery, final List<Object> expectedParameters, final SP statement) {

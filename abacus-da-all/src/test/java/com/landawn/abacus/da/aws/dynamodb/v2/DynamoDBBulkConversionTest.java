@@ -68,16 +68,23 @@ class DynamoDBBulkConversionTest {
     }
 
     @Test
-    void loosePropertyPairsPreserveOrderAndUseStringKeys() {
-        final Map<String, Object> result = DynamoDBExecutor.asMap(7, "number", null, "null key", "name", null, 7, "replacement");
-        assertEquals(List.of("7", "null", "name"), List.copyOf(result.keySet()));
+    void loosePropertyPairsPreserveOrderAndRejectNullOrEmptyKeys() {
+        final Map<String, Object> result = DynamoDBExecutor.asMap(7, "number", "name", null, 7, "replacement");
+        assertEquals(List.of("7", "name"), List.copyOf(result.keySet()));
         assertEquals("replacement", result.get("7"));
-        assertEquals("null key", result.get("null"));
         assertTrue(result.containsKey("name"));
         assertNull(result.get("name"));
         assertNull(DynamoDBExecutor.asMap((Object[]) null));
         assertTrue(DynamoDBExecutor.asMap().isEmpty());
         assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asMap("name"));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asMap(null, "null key"));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asMap("", "empty key"));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asMap(new Object() {
+            @Override
+            public String toString() {
+                return "";
+            }
+        }, "empty toString"));
     }
 
     @Test

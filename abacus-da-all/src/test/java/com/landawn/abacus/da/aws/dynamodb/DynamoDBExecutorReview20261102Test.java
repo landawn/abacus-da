@@ -11,7 +11,9 @@ import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.nio.ByteBuffer;
 import java.util.HashMap;
+import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.LinkedHashMap;
 import java.util.Arrays;
@@ -28,6 +30,7 @@ import com.amazonaws.services.dynamodbv2.model.AttributeValue;
 import com.amazonaws.services.dynamodbv2.model.AttributeValueUpdate;
 import com.amazonaws.services.dynamodbv2.model.GetItemResult;
 import com.amazonaws.services.dynamodbv2.model.UpdateItemResult;
+import com.landawn.abacus.util.Holder;
 
 /**
  * Pins the SDK v1 behaviors that the 2026-11-02 review documented on {@link DynamoDBExecutor} (verified against DynamoDB
@@ -37,14 +40,14 @@ import com.amazonaws.services.dynamodbv2.model.UpdateItemResult;
 public class DynamoDBExecutorReview20261102Test extends DynamoDBExecutorTestSupport {
 
     @Test
-    public void testToAttributeValue_AtomicNumbersAreText() {
+    public void testToAttributeValue_AtomicNumbersAreNumbers() {
         final AttributeValue atomicInt = DynamoDBExecutor.toAttributeValue(new AtomicInteger(5));
         final AttributeValue atomicLong = DynamoDBExecutor.toAttributeValue(new AtomicLong(7));
 
-        assertEquals("5", atomicInt.getS());
-        assertNull(atomicInt.getN());
-        assertEquals("7", atomicLong.getS());
-        assertNull(atomicLong.getN());
+        assertEquals("5", atomicInt.getN());
+        assertNull(atomicInt.getS());
+        assertEquals("7", atomicLong.getN());
+        assertNull(atomicLong.getS());
     }
 
     @Test
@@ -115,5 +118,69 @@ public class DynamoDBExecutorReview20261102Test extends DynamoDBExecutorTestSupp
         assertTrue(e.getCause() instanceof NullPointerException);
 
         assertEquals(Arrays.asList("1", null), executor.getItem("t", key, ArrayList.class));
+    }
+
+    @Test
+    public void testToAttributeValue_NullTextNumberAndToValueAttributeValueFastPath() {
+        final Number nullTextNumber = new Number() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public int intValue() {
+                return 0;
+            }
+
+            @Override
+            public long longValue() {
+                return 0L;
+            }
+
+            @Override
+            public float floatValue() {
+                return 0f;
+            }
+
+            @Override
+            public double doubleValue() {
+                return 0d;
+            }
+
+            @Override
+            public String toString() {
+                return null;
+            }
+        };
+
+        final AttributeValue encoded = DynamoDBExecutor.toAttributeValue(nullTextNumber);
+        assertEquals(Boolean.TRUE, encoded.getNULL());
+        assertNull(encoded.getN());
+        assertNull(encoded.getS());
+
+        final AttributeValue existing = new AttributeValue().withN("42");
+        assertSame(existing, DynamoDBExecutor.toValue(existing, AttributeValue.class));
+        assertNull(DynamoDBExecutor.toValue(null, AttributeValue.class));
+    }
+
+    @Test
+    public void testAsKey_RejectsWrappedNonKeyValuesAndNonFiniteAttributeValue() {
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", Optional.of(List.of("a"))));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", Optional.of(Map.of("k", "v"))));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", Optional.of(new byte[] { 1 })));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", Optional.of(Boolean.TRUE)));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", Holder.of(List.of("a"))));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", new AttributeValue().withN("NaN")));
+
+        // Wrapped ByteBuffer and valid pre-built AttributeValue keys remain accepted.
+        final ByteBuffer buf = ByteBuffer.wrap(new byte[] { 1, 2 });
+        assertEquals(buf, DynamoDBExecutor.asKey("id", Optional.of(buf)).get("id").getB());
+        final AttributeValue av = new AttributeValue().withS("k1");
+        assertSame(av, DynamoDBExecutor.asKey("id", av).get("id"));
+    }
+
+    @Test
+    public void testPackagePrivateBulkConversionsValidateNullPolicyAndTargetClassWhenEmpty() {
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toItem(List.of(), null));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toUpdateItem(List.of(), null));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toEntities(Map.of(), null));
     }
 }

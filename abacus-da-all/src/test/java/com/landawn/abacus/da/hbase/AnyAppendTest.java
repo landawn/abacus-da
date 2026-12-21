@@ -415,4 +415,38 @@ public class AnyAppendTest extends TestBase {
             assertEquals(0, byBytes.numFamilies());
         });
     }
+
+    @Test
+    public void testAdd_cellRejectsDeleteMarkerAndOversizedFamily() {
+        final byte[] row = Bytes.toBytes("row");
+        final AnyAppend append = AnyAppend.of(row);
+
+        final Cell deleteMarker = new KeyValue(row, Bytes.toBytes("cf"), Bytes.toBytes("q"), 1L, KeyValue.Type.DeleteColumn);
+        assertThrows(IllegalArgumentException.class, () -> append.add(deleteMarker));
+        assertTrue(append.isEmpty());
+
+        final Cell oversizedFamily = new KeyValue(row, Bytes.toBytes("cf"), Bytes.toBytes("q"), 1L, Bytes.toBytes("v")) {
+            @Override
+            public byte getFamilyLength() {
+                return (byte) 128;
+            }
+        };
+        final IllegalArgumentException familyEx = assertThrows(IllegalArgumentException.class, () -> append.add(oversizedFamily));
+        assertEquals("Family > " + Byte.MAX_VALUE, familyEx.getMessage());
+        assertTrue(append.isEmpty());
+    }
+
+    @Test
+    public void testAddColumn_validatesFamilyBeforeConvertingValue() {
+        final Object explodingValue = new Object() {
+            @Override
+            public String toString() {
+                throw new AssertionError("value should not be converted when family is invalid");
+            }
+        };
+        final AnyAppend append = AnyAppend.of("row");
+        assertThrows(IllegalArgumentException.class, () -> append.addColumn((String) null, "q", explodingValue));
+        assertThrows(IllegalArgumentException.class, () -> append.addColumn("", "q", explodingValue));
+        assertThrows(IllegalArgumentException.class, () -> append.addColumn("f".repeat(128), "q", explodingValue));
+    }
 }

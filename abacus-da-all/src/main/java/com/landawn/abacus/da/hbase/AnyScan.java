@@ -118,10 +118,10 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * greater row. Package-private; callers should use {@link #create()} chained with
      * {@link #withStartRow(Object)}.</p>
      *
-     * @param startRow row to start scanner at or after; converted via {@link HBaseExecutor#toRowKeyBytes(Object)}
+     * @param startRow row to start scanner at or after; converted via {@link HBaseExecutor}
      *                 ({@code null} is stored as the empty, unbounded row)
      * @throws IllegalArgumentException if {@code startRow} is an HBase operation or {@code Any*} wrapper, bare or held by a
-     *         present value wrapper (see {@link HBaseExecutor#toRowKeyBytes(Object)}), or the converted {@code startRow} exceeds 32,767 bytes
+     *         present value wrapper (see {@link HBaseExecutor}), or the converted {@code startRow} exceeds 32,767 bytes
      * @throws RuntimeException if converting {@code startRow} to bytes invokes a failing string conversion
      * @deprecated Use {@code AnyScan.create().withStartRow(startRow)} instead.
      */
@@ -137,7 +137,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @param startRow row to start scanner at or after (inclusive); {@code null} is stored as the empty, unbounded row
      * @param stopRow row to stop scanner before (exclusive); {@code null} is stored as the empty, unbounded row
      * @throws IllegalArgumentException if {@code startRow} or {@code stopRow} is an HBase operation or {@code Any*} wrapper
-     *         (bare or held by a present value wrapper; see {@link HBaseExecutor#toRowKeyBytes(Object)}), or either converted row key exceeds 32,767 bytes
+     *         (bare or held by a present value wrapper; see {@link HBaseExecutor}), or either converted row key exceeds 32,767 bytes
      * @throws RuntimeException if converting {@code startRow}, {@code stopRow} to bytes invokes a failing string conversion
      * @deprecated Use {@code AnyScan.create().withStartRow(startRow).withStopRow(stopRow)} instead.
      */
@@ -154,7 +154,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @param startRow row to start scanner at or after; {@code null} is stored as the empty, unbounded row
      * @param filter the {@link Filter} to apply to the scan
      * @throws IllegalArgumentException if {@code startRow} is an HBase operation or {@code Any*} wrapper, bare or held by a
-     *         present value wrapper (see {@link HBaseExecutor#toRowKeyBytes(Object)}), or the converted {@code startRow} exceeds 32,767 bytes
+     *         present value wrapper (see {@link HBaseExecutor}), or the converted {@code startRow} exceeds 32,767 bytes
      * @throws RuntimeException if converting {@code startRow} to bytes invokes a failing string conversion
      * @deprecated Use {@code AnyScan.create().withStartRow(startRow).setFilter(filter)} instead.
      */
@@ -322,7 +322,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @param startRow row to start scanner at or after; {@code null} is stored as the empty, unbounded row
      * @return a new AnyScan instance configured with the specified start row
      * @throws IllegalArgumentException if {@code startRow} is an HBase operation or {@code Any*} wrapper, bare or held by a
-     *         present value wrapper (see {@link HBaseExecutor#toRowKeyBytes(Object)}), or the converted {@code startRow} exceeds 32,767 bytes
+     *         present value wrapper (see {@link HBaseExecutor}), or the converted {@code startRow} exceeds 32,767 bytes
      * @throws RuntimeException if converting {@code startRow} to bytes invokes a failing string conversion
      * @deprecated Use {@code AnyScan.create().withStartRow(startRow)} instead.
      */
@@ -358,7 +358,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @param stopRow row to stop scanner before (exclusive); {@code null} is stored as the empty, unbounded row
      * @return a new AnyScan instance configured with the specified start and stop rows
      * @throws IllegalArgumentException if {@code startRow} or {@code stopRow} is an HBase operation or {@code Any*} wrapper
-     *         (bare or held by a present value wrapper; see {@link HBaseExecutor#toRowKeyBytes(Object)}), or either converted row key exceeds 32,767 bytes
+     *         (bare or held by a present value wrapper; see {@link HBaseExecutor}), or either converted row key exceeds 32,767 bytes
      * @throws RuntimeException if converting {@code startRow}, {@code stopRow} to bytes invokes a failing string conversion
      * @deprecated Use {@code AnyScan.create().withStartRow(startRow).withStopRow(stopRow)} instead.
      */
@@ -383,7 +383,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @param filter the filter to apply to the scan
      * @return a new AnyScan instance configured with the specified start row and filter
      * @throws IllegalArgumentException if {@code startRow} is an HBase operation or {@code Any*} wrapper, bare or held by a
-     *         present value wrapper (see {@link HBaseExecutor#toRowKeyBytes(Object)}), or the converted {@code startRow} exceeds 32,767 bytes
+     *         present value wrapper (see {@link HBaseExecutor}), or the converted {@code startRow} exceeds 32,767 bytes
      * @throws RuntimeException if converting {@code startRow} to bytes invokes a failing string conversion
      * @deprecated Use {@code AnyScan.create().withStartRow(startRow).setFilter(filter)} instead.
      */
@@ -456,6 +456,40 @@ public final class AnyScan extends AnyQuery<AnyScan> {
     }
 
     /**
+     * Creates a new AnyScan instance from an existing {@link AnyGet} operation.
+     *
+     * <p>Converts a point lookup into a single-row scan, preserving the families, qualifiers,
+     * time range and other settings configured on {@code get}. As with {@link #of(Get)}, HBase's
+     * {@link Scan#Scan(Get)} constructor shares the underlying Get's live family map, so adding or
+     * removing families/columns through either wrapper is visible on both.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * AnyGet get = AnyGet.of("row1").addFamily("info");
+     * AnyScan scan = AnyScan.of(get);
+     * byte[] start = scan.getStartRow();   // returns the bytes of "row1"
+     * boolean getScan = scan.isGetScan();  // returns true (single-row scan)
+     *
+     * // A null AnyGet is rejected.
+     * AnyScan.of((AnyGet) null);           // throws IllegalArgumentException
+     * }</pre>
+     *
+     * @param get the {@link AnyGet} operation to convert to a Scan; must not be {@code null}
+     * @return a new AnyScan instance created from the Get operation
+     * @throws IllegalArgumentException if {@code get} is {@code null}
+     * @throws ArrayIndexOutOfBoundsException if {@code get} contains an empty isolation-level attribute or an invalid
+     *         isolation-level ordinal
+     * @throws NullPointerException if {@code get}'s column-family time-range map contains a null range
+     * @see #of(Get)
+     * @see AnyGet
+     */
+    public static AnyScan of(final AnyGet get) throws IllegalArgumentException, ArrayIndexOutOfBoundsException, NullPointerException {
+        N.checkArgNotNull(get, cs.get);
+
+        return new AnyScan(get.val());
+    }
+
+    /**
      * Returns the underlying HBase {@link Scan} object.
      *
      * <p>This method provides access to the native HBase {@link Scan} instance, which can be useful
@@ -482,7 +516,12 @@ public final class AnyScan extends AnyQuery<AnyScan> {
     // relying on compiler-synthesised bridges. Binary compatible: bridges with the old erased descriptors are still emitted.
 
     @Override
-    public AnyScan setAttribute(final String name, final Object value) throws RuntimeException {
+    public AnyScan setAttribute(final String name, final byte[] value) throws IllegalArgumentException {
+        return super.setAttribute(name, value);
+    }
+
+    @Override
+    public AnyScan setAttribute(final String name, final Object value) throws IllegalArgumentException, RuntimeException {
         return super.setAttribute(name, value);
     }
 
@@ -517,7 +556,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
     }
 
     @Override
-    public AnyScan setConsistency(final Consistency consistency) {
+    public AnyScan setConsistency(final Consistency consistency) throws IllegalArgumentException {
         return super.setConsistency(consistency);
     }
 
@@ -1068,7 +1107,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      *                 ({@link #getStartRow()} then returns an empty array)
      * @return this AnyScan instance for method chaining
      * @throws IllegalArgumentException if {@code startRow} is an HBase operation or {@code Any*} wrapper, bare or held by a
-     *         present value wrapper (see {@link HBaseExecutor#toRowKeyBytes(Object)}), or the converted {@code startRow} exceeds 32,767 bytes
+     *         present value wrapper (see {@link HBaseExecutor}), or the converted {@code startRow} exceeds 32,767 bytes
      * @throws RuntimeException if converting {@code startRow} to bytes invokes a failing string conversion
      * @see #withStartRow(Object, boolean)
      * @see #includeStartRow()
@@ -1098,7 +1137,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @param inclusive {@code true} to include the start row, {@code false} to exclude it
      * @return this AnyScan instance for method chaining
      * @throws IllegalArgumentException if {@code startRow} is an HBase operation or {@code Any*} wrapper, bare or held by a
-     *         present value wrapper (see {@link HBaseExecutor#toRowKeyBytes(Object)}), or the converted {@code startRow} exceeds 32,767 bytes
+     *         present value wrapper (see {@link HBaseExecutor}), or the converted {@code startRow} exceeds 32,767 bytes
      * @throws RuntimeException if converting {@code startRow} to bytes invokes a failing string conversion
      * @see #withStartRow(Object)
      * @see #includeStartRow()
@@ -1179,7 +1218,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      *                ({@link #getStopRow()} then returns an empty array)
      * @return this AnyScan instance for method chaining
      * @throws IllegalArgumentException if {@code stopRow} is an HBase operation or {@code Any*} wrapper, bare or held by a
-     *         present value wrapper (see {@link HBaseExecutor#toRowKeyBytes(Object)}), or the converted {@code stopRow} exceeds 32,767 bytes
+     *         present value wrapper (see {@link HBaseExecutor}), or the converted {@code stopRow} exceeds 32,767 bytes
      * @throws RuntimeException if converting {@code stopRow} to bytes invokes a failing string conversion
      * @see #withStopRow(Object, boolean)
      * @see #includeStopRow()
@@ -1209,7 +1248,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * @param inclusive {@code true} to include the stop row, {@code false} to exclude it
      * @return this AnyScan instance for method chaining
      * @throws IllegalArgumentException if {@code stopRow} is an HBase operation or {@code Any*} wrapper, bare or held by a
-     *         present value wrapper (see {@link HBaseExecutor#toRowKeyBytes(Object)}), or the converted {@code stopRow} exceeds 32,767 bytes
+     *         present value wrapper (see {@link HBaseExecutor}), or the converted {@code stopRow} exceeds 32,767 bytes
      * @throws RuntimeException if converting {@code stopRow} to bytes invokes a failing string conversion
      * @see #withStopRow(Object)
      * @see #includeStopRow()
@@ -1224,14 +1263,14 @@ public final class AnyScan extends AnyQuery<AnyScan> {
     /**
      * Alias for {@link #setStartStopRowForPrefixScan(Object)}. No server-side filter is installed.
      *
-     * @param rowPrefix the row prefix; converted to bytes via {@link HBaseExecutor#toRowKeyBytes(Object)}.
+     * @param rowPrefix the row prefix; converted to bytes via {@link HBaseExecutor}.
      *                  May be {@code null}, an empty value wrapper (such as {@code Optional.empty()},
      *                  {@code Nullable.empty()}, or {@code Holder.of(null)}), or an empty prefix
      *                  ({@code ""} / {@code new byte[0]}), in which case both start and stop rows are
      *                  reset to the empty (unbounded) row keys
      * @return this {@link AnyScan} instance for method chaining
      * @throws IllegalArgumentException if {@code rowPrefix} is an HBase operation or {@code Any*} wrapper, bare or held by a
-     *         present value wrapper (see {@link HBaseExecutor#toRowKeyBytes(Object)}), or the converted {@code rowPrefix} exceeds 32,767 bytes
+     *         present value wrapper (see {@link HBaseExecutor}), or the converted {@code rowPrefix} exceeds 32,767 bytes
      * @throws RuntimeException if converting {@code rowPrefix} to bytes invokes a failing string conversion
      * @deprecated Since HBase 2.5.0, scheduled for removal in 4.0.0. The name is misleading because
      *             no {@link Filter} is used. Use {@link #setStartStopRowForPrefixScan(Object)} instead.
@@ -1259,14 +1298,14 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * // Backward from "user`" exclusive to "user_" inclusive.
      * }</pre>
      *
-     * @param rowPrefix the row key prefix; passed through {@link HBaseExecutor#toRowKeyBytes(Object)} (a {@code byte[]} input is returned as-is).
+     * @param rowPrefix the row key prefix; passed through {@link HBaseExecutor} (a {@code byte[]} input is returned as-is).
      *                  May be {@code null}, an empty value wrapper (such as {@code Optional.empty()},
      *                  {@code Nullable.empty()}, or {@code Holder.of(null)}), or an empty prefix
      *                  ({@code ""} / {@code new byte[0]}), in which case the start and stop rows are reset to the
      *                  empty (unbounded) row keys
      * @return this AnyScan instance for method chaining
      * @throws IllegalArgumentException if {@code rowPrefix} is an HBase operation or {@code Any*} wrapper, bare or held by a
-     *         present value wrapper (see {@link HBaseExecutor#toRowKeyBytes(Object)}), or the converted {@code rowPrefix} exceeds 32,767 bytes
+     *         present value wrapper (see {@link HBaseExecutor}), or the converted {@code rowPrefix} exceeds 32,767 bytes
      * @throws RuntimeException if converting {@code rowPrefix} to bytes invokes a failing string conversion
      * @see Scan#setStartStopRowForPrefixScan(byte[])
      */
@@ -1345,19 +1384,21 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * AnyScan scan = AnyScan.create().readVersions(5);   // returns this scan (last 5 versions)
      * int max = scan.getMaxVersions();                   // returns 5
      *
-     * // Zero or negative values are stored as-is by this HBase version (no validation here).
-     * AnyScan zero = AnyScan.create().readVersions(0);
-     * int v = zero.getMaxVersions();     // returns 0
+     * // Edge: a non-positive version count is rejected.
+     * AnyScan.create().readVersions(0);                  // throws IllegalArgumentException
      * }</pre>
      *
-     * <p>Unlike {@link AnyGet#readVersions(int)}, this does not reject values &lt; 1 (mirrors the HBase Scan client).</p>
-     *
-     * @param maxVersions the maximum number of versions to retrieve per column
+     * @param maxVersions the maximum number of versions to retrieve per column (must be positive)
      * @return this AnyScan instance for method chaining
+     * @throws IllegalArgumentException if {@code maxVersions} is less than 1
      * @see #readAllVersions()
      * @see #getMaxVersions()
      */
-    public AnyScan readVersions(final int maxVersions) {
+    public AnyScan readVersions(final int maxVersions) throws IllegalArgumentException {
+        if (maxVersions <= 0) {
+            throw new IllegalArgumentException("maxVersions must be positive");
+        }
+
         scan().readVersions(maxVersions);
 
         return this;

@@ -25,10 +25,9 @@ public class ElasticsearchExecutorTest extends TestBase {
     }
 
     @Test
-    public void testInstantiateViaPackageAccess() {
-        // Direct instantiation works because this test lives in the same package
-        ElasticsearchExecutor instance = new ElasticsearchExecutor();
-        assertNotNull(instance);
+    public void testConstructorIsPrivate() throws Exception {
+        Constructor<ElasticsearchExecutor> ctor = ElasticsearchExecutor.class.getDeclaredConstructor();
+        assertTrue(Modifier.isPrivate(ctor.getModifiers()));
     }
 
     @Test

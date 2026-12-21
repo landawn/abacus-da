@@ -2,10 +2,11 @@ package com.landawn.abacus.da.aws.dynamodb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.AbstractCollection;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 
@@ -84,14 +85,16 @@ public class DynamoDBFiltersTest extends DynamoDBExecutorTestSupport {
     }
 
     @Test
-    public void testConditionBuilderBuild_NullifiesInternalState() {
-        // After build(), internal map is nulled; calling build() again returns null.
+    public void testConditionBuilderBuild_RejectsReuseAfterBuild() {
+        // After build(), the builder is single-use: both a second build() and further mutations throw IllegalStateException.
         ConditionBuilder b = new ConditionBuilder().eq("x", 1);
         Map<String, Condition> first = b.build();
         assertNotNull(first);
         assertEquals(1, first.size());
-        // Second call returns null per the implementation.
-        assertNull(b.build());
+        assertThrows(IllegalStateException.class, b::build);
+        assertThrows(IllegalStateException.class, () -> b.eq("y", 2));
+        assertThrows(IllegalStateException.class, () -> b.in("z", "a", "b"));
+        assertThrows(IllegalStateException.class, () -> b.isNull("w"));
     }
 
     @Test
@@ -335,5 +338,58 @@ public class DynamoDBFiltersTest extends DynamoDBExecutorTestSupport {
         Map<String, Condition> result = Filters.notContains("tags", "python");
         assertNotNull(result);
         assertEquals(ComparisonOperator.NOT_CONTAINS.toString(), result.get("tags").getComparisonOperator());
+    }
+
+    @Test
+    public void testFiltersInCollection_ConcurrentSizeMismatchAndEmptyDrain() {
+        // Under-reporting size (simulates concurrent growth between size() and iteration).
+        final AbstractCollection<String> growing = new AbstractCollection<>() {
+            private final List<String> backing = List.of("a", "b", "c");
+
+            @Override
+            public Iterator<String> iterator() {
+                return backing.iterator();
+            }
+
+            @Override
+            public int size() {
+                return 1;
+            }
+        };
+        final Map<String, Condition> grown = Filters.in("status", growing);
+        assertEquals(3, grown.get("status").getAttributeValueList().size());
+        assertEquals("c", grown.get("status").getAttributeValueList().get(2).getS());
+
+        // Over-reporting size (simulates concurrent shrink between size() and iteration).
+        final AbstractCollection<String> shrinking = new AbstractCollection<>() {
+            private final List<String> backing = List.of("a", "b");
+
+            @Override
+            public Iterator<String> iterator() {
+                return backing.iterator();
+            }
+
+            @Override
+            public int size() {
+                return 5;
+            }
+        };
+        final Map<String, Condition> shrunk = Filters.in("status", shrinking);
+        assertEquals(2, shrunk.get("status").getAttributeValueList().size());
+        assertEquals("b", shrunk.get("status").getAttributeValueList().get(1).getS());
+
+        // Reports non-empty size but iterator yields nothing -> rejected instead of emitting an empty IN list.
+        final AbstractCollection<String> drained = new AbstractCollection<>() {
+            @Override
+            public Iterator<String> iterator() {
+                return List.<String> of().iterator();
+            }
+
+            @Override
+            public int size() {
+                return 2;
+            }
+        };
+        assertThrows(IllegalArgumentException.class, () -> Filters.in("status", drained));
     }
 }

@@ -18,7 +18,7 @@
  * are available on the synchronous executor only.
  *
  * <p>This package also contains {@link com.landawn.abacus.da.aws.dynamodb.DynamoDBExecutorBase}, the SDK-neutral parent
- * of both this package's executor and the AWS SDK for Java 2.x executor in {@code com.landawn.abacus.da.aws.dynamodb.v2};
- * it holds the item-to-bean and value-conversion rules the two share.</p>
+ * of both this package's synchronous executor and the AWS SDK for Java 2.x executors in {@code com.landawn.abacus.da.aws.dynamodb.v2};
+ * it holds the item-to-bean and value-conversion rules they share.</p>
  */
 package com.landawn.abacus.da.aws.dynamodb;

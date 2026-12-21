@@ -1252,4 +1252,64 @@ class DottedPathsTest {
             this.text = text;
         }
     }
+
+    public static class MixedCaseShadow {
+        public String upc;
+        @Column(name = "UPC")
+        public Long upper;
+    }
+
+    public static class MixedCaseShadowReverse {
+        @Column(name = "UPC")
+        public Long upper;
+        public String upc;
+    }
+
+    public static class MixedCaseRoot {
+        public MixedCaseShadow item;
+        public MixedCaseShadowReverse reverseItem;
+    }
+
+    public static class BoundedBox<T extends Long> {
+        public T id;
+    }
+
+    public static class BoundedBoxRoot {
+        public BoundedBox<?> box;
+        public List<BoundedBox<?>> boxes;
+    }
+
+    @Test
+    void exactColumnOverridesWorkWhenShadowedByUnannotatedField() {
+        final var info = ParserUtil.getBeanInfo(MixedCaseShadow.class);
+        assertEquals("upper", DottedPaths.property(info, "UPC").name);
+        assertEquals("upc", DottedPaths.property(info, "upc").name);
+
+        final var reverseInfo = ParserUtil.getBeanInfo(MixedCaseShadowReverse.class);
+        assertEquals("upper", DottedPaths.property(reverseInfo, "UPC").name);
+        assertEquals("upc", DottedPaths.property(reverseInfo, "upc").name);
+
+        final var rootInfo = ParserUtil.getBeanInfo(MixedCaseRoot.class);
+        final var resolved = DottedPaths.resolve(rootInfo, "item.UPC");
+        assertEquals(2, resolved.size());
+        assertEquals("upper", resolved.getLast().name);
+        assertEquals(Long.class, resolved.getLast().clazz);
+
+        final var resolvedReverse = DottedPaths.resolve(rootInfo, "reverseItem.UPC");
+        assertEquals(2, resolvedReverse.size());
+        assertEquals("upper", resolvedReverse.getLast().name);
+        assertEquals(Long.class, resolvedReverse.getLast().clazz);
+    }
+
+    @Test
+    void resolveRecoversOpenBoundedTypeVariablesOnIntermediateBeans() {
+        final var rootInfo = ParserUtil.getBeanInfo(BoundedBoxRoot.class);
+        final var direct = DottedPaths.resolve(rootInfo, "box.id");
+        assertEquals(2, direct.size());
+        assertEquals(Long.class, direct.getLast().clazz);
+
+        final var throughList = DottedPaths.resolve(rootInfo, "boxes.id");
+        assertEquals(2, throughList.size());
+        assertEquals(Long.class, throughList.getLast().clazz);
+    }
 }

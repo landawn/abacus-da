@@ -56,7 +56,7 @@ public final class NumberText {
         // A double's shortest round-trip spelling has at most 17 significant digits.
         // Skip the lossy intermediate parse for longer decimals. Restrict the fast path to
         // plain decimal syntax so radix prefixes and explicit suffixes retain their meaning.
-        if (text != null && text.length() > 18 && text.indexOf('.') >= 0 && decimalPrecision(text) > 17) {
+        if (text != null && text.length() > 18 && (text.indexOf('.') >= 0 || text.indexOf('e') >= 0 || text.indexOf('E') >= 0) && decimalPrecision(text) > 17) {
             return new BigDecimal(text);
         }
 
@@ -69,8 +69,7 @@ public final class NumberText {
             if (text.length() <= 15 && Math.abs(value) >= Double.MIN_NORMAL) {
                 return value;
             }
-            final char last = text.charAt(text.length() - 1);
-            if (last == '.' || last >= '0' && last <= '9') {
+            if (isDecimalLiteral(text)) {
                 final BigDecimal exact = new BigDecimal(text);
                 if (BigDecimal.valueOf(value).compareTo(exact) != 0) {
                     return exact;
@@ -144,8 +143,8 @@ public final class NumberText {
     /**
      * Identifies the exact non-finite spellings written by the Java floating-point codecs.
      *
-     * @param text a stored token, possibly null
-     * @return true for {@code NaN}, {@code Infinity} or {@code -Infinity}
+     * @param text a stored token, possibly {@code null}
+     * @return {@code true} for {@code NaN}, {@code Infinity} or {@code -Infinity}
      */
     public static boolean isNonFiniteLiteral(final String text) {
         return "NaN".equals(text) || "Infinity".equals(text) || "-Infinity".equals(text);

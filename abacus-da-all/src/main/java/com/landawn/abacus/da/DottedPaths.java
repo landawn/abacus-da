@@ -108,7 +108,9 @@ public final class DottedPaths {
      */
     public static PropInfo property(final BeanInfo owner, final String name) {
         final PropInfo match = owner.getPropInfo(name);
-        if (match == null || match.name.equals(name) || !match.columnName.isPresent() || match.columnName.get().equals(name)) {
+        // Do not short-circuit when match has no @Column: an unannotated property (e.g. `upc`) can shadow
+        // another property's exact @Column (e.g. `@Column("UPC")`) via BeanInfo's case-folded alias registration.
+        if (match == null || match.name.equals(name) || match.columnName.isPresent() && match.columnName.get().equals(name)) {
             return match;
         }
 
@@ -148,7 +150,8 @@ public final class DottedPaths {
 
     private static List<PropInfo> resolvePath(final BeanInfo entityInfo, final String name) {
         final List<PropInfo> ordinary = entityInfo.getPropInfoChain(name);
-        if (!ordinary.isEmpty() && !ContainerTypes.hasRawBoundedParent(entityInfo.clazz) && !needsResolvedPath(ordinary)) {
+        if (!ordinary.isEmpty() && !hasColumnOverrides(entityInfo.clazz) && !ContainerTypes.hasRawBoundedParent(entityInfo.clazz)
+                && !needsResolvedPath(ordinary)) {
             return ordinary;
         }
 
@@ -187,12 +190,24 @@ public final class DottedPaths {
 
     private static boolean needsResolvedPath(final List<PropInfo> chain) {
         // A second lookup by the ordinary path setter could redirect the write to the case-folded
-        // column. Use the resolved descriptors for annotated paths and for inherited element types.
+        // column. Use the resolved descriptors for annotated paths, shadowed @Column overrides,
+        // inherited element types, and intermediate beans with open bounded type variables.
         for (int i = chain.size() - 1; i >= 0; i--) {
             final PropInfo property = chain.get(i);
-            if (property.columnName.isPresent() || i < chain.size() - 1 && (ContainerTypes.hasRawBoundedParent(property.clazz)
-                    || property.type.isCollection() && ContainerTypes.hasAdjustedArguments(property.type))) {
+            if (property.columnName.isPresent()) {
                 return true;
+            }
+            if (i < chain.size() - 1) {
+                final boolean collection = property.type.isCollection();
+                if (collection && ContainerTypes.hasAdjustedArguments(property.type)) {
+                    return true;
+                }
+                final Type<?> child = collection ? ContainerTypes.element(property.type) : property.type;
+                final Class<?> childClass = child.javaType();
+                if (hasColumnOverrides(childClass) || ContainerTypes.hasRawBoundedParent(childClass)
+                        || ContainerTypes.boundedBeanType(child) != child.reflectType()) {
+                    return true;
+                }
             }
         }
         return false;
@@ -225,7 +240,7 @@ public final class DottedPaths {
      * @param value decoded value, possibly awaiting the property's assignment conversion
      * @param builderIntermediates previous result for this row, initially {@code null} or an empty map for a builder
      * @return the per-row map, possibly {@code null} until a builder receives a bean or collection.
-     *         If it is still null at the builder's first dotted assignment, supply a mutable empty map to {@link #set}
+     *         If it is still {@code null} at the builder's first dotted assignment, supply a mutable empty map to {@link #set}
      *         or {@link #setLazy} and reuse it for subsequent assignments
      * @throws RuntimeException if the property cannot be converted or assigned
      */

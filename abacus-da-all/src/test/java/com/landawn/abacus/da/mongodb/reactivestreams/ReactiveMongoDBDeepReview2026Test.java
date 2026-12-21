@@ -47,6 +47,7 @@ import org.mockito.quality.Strictness;
 import org.reactivestreams.Publisher;
 
 import com.landawn.abacus.da.mongodb.NullGroupKeyStages;
+import com.landawn.abacus.da.mongodb.MongoCollectionSupport;
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.u.Nullable;
@@ -177,11 +178,11 @@ public class ReactiveMongoDBDeepReview2026Test extends MongoCollectionExecutorTe
         stubEmits(mockFindPublisher, dottedDoc);
         assertEquals(List.of("Berlin"), executor.list(setPropNames, filter, String.class).collectList().block());
 
-        final Document falseExprFilter = new Document("$expr", false);
-        when(mockCollection.find(falseExprFilter)).thenReturn(mockFindPublisher);
+        final Bson emptyResultFilter = MongoCollectionSupport.EMPTY_RESULT_FILTER;
+        when(mockCollection.find(emptyResultFilter)).thenReturn(mockFindPublisher);
         stubEmits(mockFindPublisher);
         assertEquals(Collections.emptyList(), executor.list(setPropNames, filter, 0, 0, String.class).collectList().block());
-        verify(mockCollection).find(falseExprFilter);
+        verify(mockCollection).find(emptyResultFilter);
     }
 
     // Guard, not a regression test: the earlier code also deferred the null-propName check to row mapping (getPropValueByPath), so the

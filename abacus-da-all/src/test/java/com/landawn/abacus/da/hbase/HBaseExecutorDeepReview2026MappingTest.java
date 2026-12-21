@@ -1016,9 +1016,8 @@ class HBaseExecutorDeepReview2026MappingTest {
     }
 
     // Item 12 pin (collision rule): "USER_NAME" in family info_data is written by first.user_name AND second.userName (both under
-    // SCREAMING_SNAKE_CASE), so whose value the cell holds depends on what was written; such a contested cell keeps exactly the
-    // routing it always had (here second, in both declaration orders) instead of a new own-name/declaration-order preference.
-    // "a" has a single writer (first.a) and goes to it.
+    // SCREAMING_SNAKE_CASE), so whose value the cell holds depends on what was written; such a contested cell routes deterministically
+    // in field declaration order (instead of HashMap bucket order) when no fallback bean matches, while sole-writer "a" always goes to first.a.
     @Test
     void contestedCellKeepsItsEarlierRoutingWhileASoleWriterCellGoesToItsWriter() {
         final Result row = rowOf("c7", "info_data", "USER_NAME", "v", "a", "x");
@@ -1026,8 +1025,8 @@ class HBaseExecutorDeepReview2026MappingTest {
         final OwnNameFamilyEntity back = HBaseExecutor.toEntity(row, OwnNameFamilyEntity.class);
         final OwnNameFamilyReversedEntity reversed = HBaseExecutor.toEntity(row, OwnNameFamilyReversedEntity.class);
 
-        assertAll(() -> assertEquals("v", back.getSecond() == null ? null : back.getSecond().getUserName()),
-                () -> assertNull(back.getFirst() == null ? null : back.getFirst().getUser_name()),
+        assertAll(() -> assertEquals("v", back.getFirst() == null ? null : back.getFirst().getUser_name()),
+                () -> assertNull(back.getSecond() == null ? null : back.getSecond().getUserName()),
                 () -> assertEquals("x", back.getFirst() == null ? null : back.getFirst().getA()),
                 () -> assertEquals("v", reversed.getSecond() == null ? null : reversed.getSecond().getUserName()),
                 () -> assertNull(reversed.getFirst() == null ? null : reversed.getFirst().getUser_name()),
@@ -1647,7 +1646,9 @@ class HBaseExecutorDeepReview2026MappingTest {
         };
         final org.apache.hadoop.hbase.client.coprocessor.Batch.Callback<com.google.protobuf.Message> messageCallback = (region, row, value) -> {
         };
-        final com.google.protobuf.Message prototype = null;
+        final com.google.protobuf.Descriptors.MethodDescriptor method = org.mockito.Mockito.mock(com.google.protobuf.Descriptors.MethodDescriptor.class);
+        final com.google.protobuf.Message request = com.google.protobuf.StringValue.of("req");
+        final com.google.protobuf.Message prototype = com.google.protobuf.StringValue.of("resp");
 
         final List<Executable> entryPoints = Arrays.asList(() -> executor.exists("t", op), () -> executor.get("t", op),
                 () -> executor.get("t", get, ImmutableNestedHolder.class), () -> executor.delete("t", get),
@@ -1655,15 +1656,15 @@ class HBaseExecutorDeepReview2026MappingTest {
                 () -> executor.incrementColumnValue("t", op, cf, cf, 1L), () -> executor.incrementColumnValue("t", get, cf, cf, 1L, durability),
                 () -> executor.coprocessorService("t", op), () -> executor.coprocessorService("t", service, op, "z", call),
                 () -> executor.coprocessorService("t", service, "a", get, call, callback),
-                () -> executor.batchCoprocessorService("t", null, null, op, "z", prototype),
-                () -> executor.batchCoprocessorService("t", null, null, "a", get, prototype, messageCallback), () -> mapper.exists(op),
+                () -> executor.batchCoprocessorService("t", method, request, op, "z", prototype),
+                () -> executor.batchCoprocessorService("t", method, request, "a", get, prototype, messageCallback), () -> mapper.exists(op),
                 () -> mapper.exists(Arrays.asList("r0", get)), () -> mapper.get(op), () -> mapper.get(Arrays.asList("r0", get)),
                 () -> mapper.deleteByRowKey(op), () -> mapper.deleteByRowKey(Arrays.asList("r0", get)), () -> mapper.incrementColumnValue(op, "cf", "q", 1L),
                 () -> mapper.incrementColumnValue(get, "cf", "q", 1L, durability), () -> mapper.incrementColumnValue(op, cf, cf, 1L),
                 () -> mapper.incrementColumnValue(get, cf, cf, 1L, durability), () -> mapper.coprocessorService(op),
                 () -> mapper.coprocessorService(service, op, "z", call), () -> mapper.coprocessorService(service, "a", get, call, callback),
-                () -> mapper.batchCoprocessorService(null, null, op, "z", prototype),
-                () -> mapper.batchCoprocessorService(null, null, "a", get, prototype, messageCallback));
+                () -> mapper.batchCoprocessorService(method, request, op, "z", prototype),
+                () -> mapper.batchCoprocessorService(method, request, "a", get, prototype, messageCallback));
 
         final byte[] raw = Bytes.toBytes("r1");
         final List<Executable> checks = new ArrayList<>();

@@ -11,6 +11,7 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -867,6 +868,18 @@ class BigQueryInt64Test extends BigQueryExecutorTestSupport {
     public record Hierarchy(Tree<Long> n) {
     }
 
+    public static final class Recursive<T extends Recursive<T>> extends ArrayList<T> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public record BoundedHierarchy(Recursive<?> n) {
+    }
+
+    @Test
+    void selfBoundedCollectionRejectsAnIntegerDuringRowMapping() {
+        assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(FieldList.of(N), row(cell(7)), BoundedHierarchy.class));
+    }
+
     @Test
     void singletonPromotionRejectsAnExpandingCollectionType() {
         final var input = row(cell(7));
@@ -890,5 +903,27 @@ class BigQueryInt64Test extends BigQueryExecutorTestSupport {
         final var values = records("{\"upc\":7,\"UPC\":" + big + "}");
         assertEquals(List.of(new TwoNames(big, BigInteger.valueOf(7))), BigQueryExecutor.toEntity(both, values, Codes.class).rows());
         assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(both, records("{\"upc\":" + big + "}"), Codes.class));
+    }
+
+    public record RepeatedBigIntegers(List<BigInteger> values) {
+    }
+
+    public record RepeatedOptionalBigIntegers(List<Optional<BigInteger>> values) {
+    }
+
+    @Test
+    void repeatedInt64BigIntegerTreatsEmptyStringLikeNullAndOptionalEmpty() {
+        final FieldList fields = FieldList.of(fixBqRepeatedField("values", StandardSQLTypeName.INT64));
+        final FieldValueList input = FieldValueList.of(List.of(fixBqRepeated(verifyCell("42"), verifyCell(""), verifyCell(null))), fields);
+
+        assertEquals(Arrays.asList(BigInteger.valueOf(42L), null, null), BigQueryExecutor.toEntity(fields, input, RepeatedBigIntegers.class).values());
+        assertEquals(List.of(Optional.of(BigInteger.valueOf(42L)), Optional.empty(), Optional.empty()),
+                BigQueryExecutor.toEntity(fields, input, RepeatedOptionalBigIntegers.class).values());
+
+        final String overflow = BigInteger.ONE.shiftLeft(63).toString();
+        assertThrows(ArithmeticException.class,
+                () -> BigQueryExecutor.toEntity(fields, FieldValueList.of(List.of(fixBqRepeated(verifyCell(overflow))), fields), RepeatedBigIntegers.class));
+        assertThrows(ArithmeticException.class,
+                () -> BigQueryExecutor.toEntity(fields, FieldValueList.of(List.of(fixBqRepeated(verifyCell("1.5"))), fields), RepeatedBigIntegers.class));
     }
 }

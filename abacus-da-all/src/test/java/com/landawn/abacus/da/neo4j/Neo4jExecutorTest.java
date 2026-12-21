@@ -77,6 +77,17 @@ public class Neo4jExecutorTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> new Neo4jExecutor(null));
     }
 
+    @Test
+    public void testConstructor_InvalidMaxTxUnwindPasses() {
+        assertThrows(IllegalArgumentException.class, () -> new Neo4jExecutor(null, 1));
+        assertThrows(IllegalArgumentException.class, () -> new Neo4jExecutor(mockSessionFactory, 0));
+        assertThrows(IllegalArgumentException.class, () -> new Neo4jExecutor(mockSessionFactory, -1));
+
+        final Neo4jExecutor customLimit = new Neo4jExecutor(mockSessionFactory, 1);
+        assertNotNull(customLimit);
+        assertSame(mockSessionFactory, customLimit.sessionFactory());
+    }
+
     // Factories and insert operations
 
     @Test
@@ -109,6 +120,21 @@ public class Neo4jExecutorTest extends TestBase {
         // a plain list reaches the session as a Filters object of copies of its filters (2026-10-24 apply-neo4j)
         when(mockSession.count(eq(Person.class), isA(Filters.class))).thenReturn(7L);
         assertEquals(7L, executor.count(Person.class, filters));
+    }
+
+    @Test
+    public void testCount_EmptyCollectionOrFiltersSkipsMetadataLookup() {
+        final List<Filter> emptyList = Collections.emptyList();
+        final Filters emptyFilters = new Filters();
+        when(mockSession.count(eq(Person.class), same(emptyList))).thenReturn(3L);
+        when(mockSession.count(eq(Person.class), same(emptyFilters))).thenReturn(4L);
+
+        assertEquals(3L, executor.count(Person.class, emptyList));
+        assertEquals(4L, executor.count(Person.class, emptyFilters));
+
+        verify(mockSession).count(eq(Person.class), same(emptyList));
+        verify(mockSession).count(eq(Person.class), same(emptyFilters));
+        verify(mockSessionFactory, never()).metaData();
     }
 
     @Test

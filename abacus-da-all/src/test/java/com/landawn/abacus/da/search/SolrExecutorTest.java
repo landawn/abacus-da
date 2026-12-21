@@ -25,10 +25,9 @@ public class SolrExecutorTest extends TestBase {
     }
 
     @Test
-    public void testInstantiateViaPackageAccess() {
-        // Direct instantiation works because this test lives in the same package
-        SolrExecutor instance = new SolrExecutor();
-        assertNotNull(instance);
+    public void testConstructorIsPrivate() throws Exception {
+        Constructor<SolrExecutor> ctor = SolrExecutor.class.getDeclaredConstructor();
+        assertTrue(Modifier.isPrivate(ctor.getModifiers()));
     }
 
     @Test

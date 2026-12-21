@@ -109,8 +109,8 @@ import reactor.core.publisher.Mono;
  *       pipeline-update overloads are read then too. A caller-supplied {@link Document} (a filter, sort, projection,
  *       document to insert or replace, or operator update) and the pipeline {@code List} of {@code aggregate}/{@code watch}
  *       are passed to the driver by reference and encoded each time the request is sent, so a change made to them
- *       before or between subscriptions is sent (a non-operator update document is wrapped in {@code $set} as a copy of
- *       its top level). A value in such a document that has no codec is therefore signalled as a
+ *       before or between subscriptions is sent (a non-operator update document is wrapped in {@code $set} directly
+ *       unless it contains {@code _id}, in which case its top level is copied without {@code _id}). A value in such a document that has no codec is therefore signalled as a
  *       {@link CodecConfigurationException} on subscription, while driver-built expressions such as
  *       {@code Filters.eq(...)} or {@code Updates.set(...)} are encoded when the driver builds the operation, so
  *       {@code exists}, {@code count} and the write methods throw it when called.</li>
@@ -152,7 +152,7 @@ import reactor.core.publisher.Mono;
  *
  * // With Project Reactor integration:
  * Flux<Document> documents = docs
- *     .filter(doc -> doc.getInteger("score") > 80)
+ *     .filter(doc -> doc.getInteger("score", 0) > 80)
  *     .take(100)
  *     .doOnNext(doc -> System.out.println(doc.toJson()));
  * 
@@ -317,11 +317,7 @@ public final class MongoCollectionExecutor {
      * @param objectId the ObjectId as a string to check for existence
      * @return a Mono that emits {@code true} if a document with the specified ObjectId exists, {@code false} otherwise
      * @throws IllegalArgumentException if {@code objectId} is null or is not a 24-character hexadecimal ObjectId
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if the collection's codec registry has no codec for {@link Document}
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @see ObjectId
      */
@@ -356,11 +352,7 @@ public final class MongoCollectionExecutor {
      * @param objectId the ObjectId to check for existence
      * @return a Mono that emits {@code true} if a document with the specified ObjectId exists, {@code false} otherwise
      * @throws IllegalArgumentException if {@code objectId} is null
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if the collection's codec registry has no codec for {@link Document}
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @see ObjectId
      */
@@ -392,16 +384,16 @@ public final class MongoCollectionExecutor {
      * @return a {@code Mono} that, on subscription, emits a single {@code Boolean} ({@code true} when
      *         at least one document matches the filter, {@code false} otherwise), then completes
      * @throws IllegalArgumentException if {@code filter} is null
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if a driver-built filter expression (such as {@code Filters.eq(...)}) holds a
+     *         value with no usable BSON codec, or the collection's codec registry has no codec for {@link Document}: the driver encodes
+     *         these while it builds the operation. A value with no codec inside a {@link Document} filter is encoded only after
+     *         subscription: the returned publisher then signals this exception instead
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @see Bson
      * @see com.mongodb.client.model.Filters
      */
     public Mono<Boolean> exists(final Bson filter) throws IllegalArgumentException, CodecConfigurationException, IllegalStateException {
+        // CountOptions is mutable. Each operation owns its limit, skip and any driver overrides.
         return count(filter, new CountOptions().limit(1)).map(c -> c > 0);
     }
 
@@ -471,11 +463,10 @@ public final class MongoCollectionExecutor {
      * @return a {@code Mono} that, on subscription, emits a single {@code Long} count of documents
      *         matching the filter, then completes
      * @throws IllegalArgumentException if {@code filter} is null
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if a driver-built filter expression (such as {@code Filters.eq(...)}) holds a
+     *         value with no usable BSON codec, or the collection's codec registry has no codec for {@link Document}: the driver encodes
+     *         these while it builds the operation. A value with no codec inside a {@link Document} filter is encoded only after
+     *         subscription: the returned publisher then signals this exception instead
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @see Bson
      * @see com.mongodb.client.model.Filters
@@ -517,11 +508,10 @@ public final class MongoCollectionExecutor {
      * @return a {@code Mono} that, on subscription, emits a single {@code Long} count of documents
      *         matching the filter with the applied options, then completes
      * @throws IllegalArgumentException if {@code filter} is null
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if a driver-built filter expression (such as {@code Filters.eq(...)}) holds a
+     *         value with no usable BSON codec, or the collection's codec registry has no codec for {@link Document}: the driver encodes
+     *         these while it builds the operation. A value with no codec inside a {@link Document} filter is encoded only after
+     *         subscription: the returned publisher then signals this exception instead
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @see Bson
      * @see CountOptions
@@ -1005,9 +995,13 @@ public final class MongoCollectionExecutor {
      * useful for complex projections like exclusions or computed fields. Results are converted
      * to the specified type. Result types that can directly hold a {@link Document} (such as
      * {@code Object} or {@link Bson}) receive the raw document, matching {@code list}. For a single-value
-     * {@code rowType}, the document's sole non-{@code _id} field is converted; a matched document that has
-     * only its {@code _id} (for example because it lacks the projected field) has its {@code _id} converted
-     * instead. Use {@link #findFirst(Collection, Bson, Bson, Class)} to complete empty in that case.</p>
+     * {@code rowType}, the document's sole non-{@code _id} field is converted; a matched document that holds
+     * an explicit BSON {@code null} for that sole field converts {@code null} for {@code rowType} (completing
+     * empty for ordinary reference types, or emitting the default such as {@code 0} or {@code Optional.empty()}
+     * for primitive and optional row types), whereas a matched document that has only its {@code _id}
+     * (for example because it lacks the projected field) has its {@code _id} converted instead. Use
+     * {@link #findFirst(Collection, Bson, Bson, Class)} to complete empty for a missing or BSON {@code null}
+     * field across all single-value row types.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1038,6 +1032,69 @@ public final class MongoCollectionExecutor {
         }
 
         return executeQuery(projection, filter, sort, 0, 1).next().mapNotNull(toEntity(rowType));
+    }
+
+    /**
+     * Lists all documents in the collection as a reactive {@link Flux} of {@link Document}.
+     *
+     * <p>Documents are returned as MongoDB {@code Document} objects without type conversion. The
+     * underlying {@link FindPublisher} is wrapped in a cold {@code Flux}; each subscriber opens
+     * an independent cursor and honours Reactive Streams backpressure.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * Flux<Document> allDocs = executor.list();
+     * allDocs.take(50).subscribe(doc -> System.out.println(doc.toJson()));
+     * }</pre>
+     *
+     * <p>After subscription, the returned publisher signals a {@link MongoException} if the MongoDB read command fails.</p>
+     *
+     * @return a cold {@code Flux} that, on subscription, emits every document in the collection, then completes;
+     *         completes empty when the collection is empty
+     * @see #list(Class)
+     * @see #list(Bson)
+     * @see com.landawn.abacus.da.mongodb.MongoCollectionExecutor#stream()
+     */
+    public Flux<Document> list() {
+        return list(Document.class);
+    }
+
+    /**
+     * Lists all documents in the collection, converted to the specified type.
+     *
+     * <p>Returns a cold {@link Flux} over every document in the collection; each subscription opens
+     * a new server-side cursor and converts each emitted document to {@code T} via the framework's
+     * Document mapping helpers ({@code toEntity}/{@link MongoDB#readRow(Document, Class)}). An object-array or
+     * {@link Collection} {@code rowType} receives each document's field values positionally, {@code _id} included,
+     * as described by {@link #list(Collection, Bson, Bson, int, int, Class)}.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * Flux<User> allUsers = executor.list(User.class);
+     * allUsers.subscribe(user -> System.out.println(user.getName()));
+     * }</pre>
+     *
+     * <p>After subscription, the returned publisher signals a {@link MongoException} if the MongoDB read command fails. Document decoding or
+     * result conversion failures are also signalled through the publisher.</p>
+     *
+     * @param <T> the type to convert documents to
+     * @param rowType the Class representing the target type for conversion; must not be null
+     * @return a cold {@code Flux} that, on subscription, emits every document in the collection converted to
+     *         {@code T}, then completes; completes empty when the collection is empty
+     * @throws IllegalArgumentException if {@code rowType} is null
+     * @see #list()
+     * @see #list(Bson, Class)
+     * @see com.landawn.abacus.da.mongodb.MongoCollectionExecutor#stream(Class)
+     */
+    @SuppressWarnings("unchecked")
+    public <T> Flux<T> list(final Class<T> rowType) throws IllegalArgumentException {
+        N.checkArgNotNull(rowType, cs.rowType);
+
+        if (rowType.isAssignableFrom(Document.class)) {
+            return (Flux<T>) Flux.from(coll.find());
+        }
+
+        return Flux.from(coll.find()).mapNotNull(toEntity(rowType));
     }
 
     /**
@@ -1308,11 +1365,13 @@ public final class MongoCollectionExecutor {
      *
      * <p>Uses a Bson projection object for complex field specifications,
      * combined with filtering and sorting. All results are converted to the target type. For a single-value
-     * {@code rowType}, each document's sole non-{@code _id} field is converted; a document that has only its
-     * {@code _id} (for example because it lacks the projected field) has its {@code _id} converted instead. An
-     * object-array or {@link Collection} {@code rowType} receives each document's field values positionally, {@code _id}
-     * included (unlike the blocking {@code list}, which converts the sole non-{@code _id} field), as described by
-     * {@link #list(Collection, Bson, Bson, int, int, Class)}.</p>
+     * {@code rowType}, each document's sole non-{@code _id} field is converted (a matched document with an explicit
+     * BSON {@code null} for that sole field converts {@code null} for {@code rowType}, skipping the row for ordinary
+     * reference types or emitting the default such as {@code 0} or {@code Optional.empty()} for primitive and optional
+     * row types); a document that has only its {@code _id} (for example because it lacks the projected field) has its
+     * {@code _id} converted instead. An object-array or {@link Collection} {@code rowType} receives each document's field
+     * values positionally, {@code _id} included (unlike the blocking {@code list}, which converts the sole non-{@code _id}
+     * field), as described by {@link #list(Collection, Bson, Bson, int, int, Class)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1341,7 +1400,9 @@ public final class MongoCollectionExecutor {
      * <p>Provides maximum flexibility with Bson projection, filtering, sorting, and pagination.
      * This method is ideal for complex queries requiring fine-grained control over all aspects
      * of the query execution. For a single-value {@code rowType}, each document's sole non-{@code _id}
-     * field is converted; a document that has only its {@code _id} (for example because it lacks the
+     * field is converted (an explicit BSON {@code null} for that sole field skips the row for ordinary
+     * reference types or emits the default such as {@code 0} or {@code Optional.empty()} for primitive and
+     * optional row types); a document that has only its {@code _id} (for example because it lacks the
      * projected field) has its {@code _id} converted instead. An object-array or {@link Collection} {@code rowType}
      * receives each document's field values positionally, as described by {@link #list(Collection, Bson, Bson, int, int, Class)}.</p>
      *
@@ -1423,7 +1484,7 @@ public final class MongoCollectionExecutor {
      * result conversion failures are also signalled through the publisher, for example an {@link IllegalArgumentException} when the stored
      * value cannot be converted to {@code Boolean} (such as an int64, double or {@code Decimal128} value, an int32 other than
      * {@code 1}/{@code 0}/{@code -1}, or text such as {@code "yes"} once its surrounding whitespace is ignored; empty or
-     * whitespace-only text emits {@code false} rather than failing; see {@link com.landawn.abacus.da.mongodb.MongoDBBase}).</p>
+     * whitespace-only text emits {@code false} rather than failing; see {@link MongoDBBase}).</p>
      *
      * @param propName the name of the property to retrieve
      * @param filter the query filter to match documents against (must not be null)
@@ -1929,6 +1990,7 @@ public final class MongoCollectionExecutor {
      * @see #queryForSingleValue(String, Bson, Class)
      * @see com.landawn.abacus.da.mongodb.MongoCollectionExecutor#queryForDate(String, Bson, Class)
      */
+    @Beta
     public <T extends Date> Mono<T> queryForDate(final String propName, final Bson filter, final Class<T> valueType) throws IllegalArgumentException {
         return queryForSingleValue(propName, filter, valueType);
     }
@@ -1944,7 +2006,7 @@ public final class MongoCollectionExecutor {
      * {@link java.time.ZonedDateTime}, {@link java.time.OffsetDateTime}, {@link java.time.OffsetTime}, {@link java.util.Calendar}
      * or {@link javax.xml.datatype.XMLGregorianCalendar} is read in UTC, and so is a number requested as one of them other than
      * {@code OffsetTime} (the instant of its epoch milliseconds), while text is read by the library's text conversion (see
-     * {@linkplain com.landawn.abacus.da.mongodb.MongoDBBase##date-time Date-Time Conversion});
+     * {@linkplain MongoDBBase##date-time Date-Time Conversion});
      * text enclosed in {@code [...]} requested as an array type whose elements accept text (such as {@code String[]} or
      * {@code Object[]}) is parsed as the JSON array text earlier versions stored for an array ({@code "[a, b]"} becomes
      * {@code {"a", "b"}} and {@code "[]"} an empty array; text that does not parse becomes the single element);
@@ -2087,7 +2149,7 @@ public final class MongoCollectionExecutor {
      *         empty) and then completes; when no document matches the Dataset is empty and has no columns (use
      *         {@link #query(Collection, Bson, Class)} to keep named columns)
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null or is not a supported row type (such as
-     *         {@code String}, {@code MutableInt} or {@code Pair})
+     *         {@code String}, {@code MutableInt}, {@code Pair}, or a {@link java.util.TimeZone} subclass such as {@code SimpleTimeZone})
      */
     public Mono<Dataset> query(final Bson filter, final Class<?> rowType) throws IllegalArgumentException {
         return query(null, filter, rowType);
@@ -2120,7 +2182,8 @@ public final class MongoCollectionExecutor {
      * @return a Mono that emits a Dataset with typed rows within the specified range; when no document matches the Dataset is
      *         empty and has no columns (use {@link #query(Collection, Bson, int, int, Class)} to keep named columns)
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if
-     *         {@code rowType} is null or is not a supported row type (such as {@code String}, {@code MutableInt} or {@code Pair})
+     *         {@code rowType} is null or is not a supported row type (such as {@code String}, {@code MutableInt}, {@code Pair}, or a
+     *         {@link java.util.TimeZone} subclass such as {@code SimpleTimeZone})
      */
     public Mono<Dataset> query(final Bson filter, final int offset, final int count, final Class<?> rowType) throws IllegalArgumentException {
         return query(null, filter, offset, count, rowType);
@@ -2155,7 +2218,7 @@ public final class MongoCollectionExecutor {
      *        is returned
      * @return a Mono that emits a Dataset with projected fields and typed rows
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null or is not a supported row type (such as
-     *         {@code String}, {@code MutableInt} or {@code Pair})
+     *         {@code String}, {@code MutableInt}, {@code Pair}, or a {@link java.util.TimeZone} subclass such as {@code SimpleTimeZone})
      */
     public Mono<Dataset> query(final Collection<String> selectPropNames, final Bson filter, final Class<?> rowType) throws IllegalArgumentException {
         return query(selectPropNames, filter, 0, Integer.MAX_VALUE, rowType);
@@ -2191,7 +2254,8 @@ public final class MongoCollectionExecutor {
      *        is returned
      * @return a Mono that emits a Dataset with projected fields and typed rows within range
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if
-     *         {@code rowType} is null or is not a supported row type (such as {@code String}, {@code MutableInt} or {@code Pair})
+     *         {@code rowType} is null or is not a supported row type (such as {@code String}, {@code MutableInt}, {@code Pair}, or a
+     *         {@link java.util.TimeZone} subclass such as {@code SimpleTimeZone})
      */
     public Mono<Dataset> query(final Collection<String> selectPropNames, final Bson filter, final int offset, final int count, final Class<?> rowType)
             throws IllegalArgumentException {
@@ -2228,7 +2292,7 @@ public final class MongoCollectionExecutor {
      *        is returned
      * @return a Mono that emits a Dataset with projected fields and sorted typed rows
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null or is not a supported row type (such as
-     *         {@code String}, {@code MutableInt} or {@code Pair})
+     *         {@code String}, {@code MutableInt}, {@code Pair}, or a {@link java.util.TimeZone} subclass such as {@code SimpleTimeZone})
      */
     public Mono<Dataset> query(final Collection<String> selectPropNames, final Bson filter, final Bson sort, final Class<?> rowType)
             throws IllegalArgumentException {
@@ -2281,7 +2345,8 @@ public final class MongoCollectionExecutor {
      *        is returned
      * @return a Mono that emits a Dataset with all specified constraints applied
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if
-     *         {@code rowType} is null or is not a supported row type (such as {@code String}, {@code MutableInt} or {@code Pair})
+     *         {@code rowType} is null or is not a supported row type (such as {@code String}, {@code MutableInt}, {@code Pair}, or a
+     *         {@link java.util.TimeZone} subclass such as {@code SimpleTimeZone})
      */
     public Mono<Dataset> query(final Collection<String> selectPropNames, final Bson filter, final Bson sort, final int offset, final int count,
             final Class<?> rowType) throws IllegalArgumentException {
@@ -2291,21 +2356,25 @@ public final class MongoCollectionExecutor {
         MongoDB.checkResultClass(rowType);
 
         if (N.isEmpty(selectPropNames)) {
-            return readDataset(query(selectPropNames, filter, sort, offset, count), null, rowType);
+            return readDataset(executeQuery(null, filter, sort, offset, count), null, rowType);
         }
 
         // Snapshot the names now: the projection is built from them when this method is called, but the Dataset columns are
         // read on every subscription, so a caller that changed its collection in between got columns that no longer matched
         // the projected fields (a changed name came back as an all-null column). Arrays.asList over a fresh String[] avoids
-        // ArrayList slack capacity while tolerating null elements (which fail on subscription when Dataset validates columns).
+        // ArrayList slack capacity while preserving any null element for the column-name validation below.
         final List<String> propNames = Arrays.asList(selectPropNames.toArray(new String[0]));
 
-        // Each name is a Dataset column, so a duplicated name always fails; signal it (on subscription, as before) without
-        // building or subscribing the find publisher (extractData would reject it too, but only after every row was fetched).
+        // Each name is a Dataset column, so a duplicated or null name always fails; signal it (on subscription, as before) without
+        // building or subscribing the find publisher (extractData / Projections would reject it too, but only after hitting the driver).
         // WHY a supplier: Mono.error(Throwable) hands one instance, built at assembly, to every subscriber, so an operator that
         // adds a suppressed exception or rewrites the stack trace of one subscriber's error changed every other subscriber's.
         if (N.containsDuplicates(propNames)) {
             return Mono.error(() -> new IllegalArgumentException("Duplicated column names found in: " + propNames));
+        }
+
+        if (propNames.contains(null)) {
+            return Mono.error(() -> new IllegalArgumentException("Null column name found in: " + propNames));
         }
 
         return readDataset(query(propNames, filter, sort, offset, count), propNames, rowType);
@@ -2317,12 +2386,12 @@ public final class MongoCollectionExecutor {
         }
 
         if (N.isEmpty(propNames)) {
-            return rows.collectList().map(list -> MongoDB.extractData(list, rowType));
+            return rows.collectList().map(list -> MongoDBBase.extractData(list, rowType));
         }
 
-        if (propNames.size() == 1 && propNames.get(0) != null && !rowType.isAssignableFrom(Document.class) && isSingleValueType(rowType)) {
+        if (propNames.size() == 1 && propNames.get(0) != null && MongoCollectionSupport.isSingleValueRowType(rowType)) {
             final String name = propNames.get(0);
-            final var mapper = MongoCollectionSupport.scalarMapper(name, rowType);
+            final var mapper = MongoCollectionSupport.singleValueCellMapper(name, rowType);
 
             // One mutable column per subscription. Retaining entire Documents here also kept their implicit _id
             // and unselected nested values alive until the last row arrived.
@@ -2358,14 +2427,14 @@ public final class MongoCollectionExecutor {
      *        {@linkplain MongoCollectionExecutor##single-value-rows Single-Value Dataset Row Types}), which needs a projection that leaves
      *        one field, so it must exclude {@code _id} unless {@code _id} is that field (for example
      *        {@code Projections.fields(Projections.include("v"), Projections.excludeId())} gives the column {@code v}); a returned document
-     *        that holds two or more fields besides {@code _id} or a field other than the one column's, returned documents none of which
+     *        that holds two or more fields (including {@code _id}) or a field other than the one column's, returned documents none of which
      *        holds a field, or a value that cannot be converted to it, make the publisher signal an {@link IllegalArgumentException} once
      *        the documents are fetched
      * @return a Mono that emits a Dataset with projected and sorted typed rows; when no document matches the Dataset is empty and
      *         has no columns, since the field names inside a {@code Bson} projection are not known (use
      *         {@link #query(Collection, Bson, Bson, Class)} to keep the selected columns)
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null or is not a supported row type (such as
-     *         {@code String}, {@code MutableInt} or {@code Pair})
+     *         {@code String}, {@code MutableInt}, {@code Pair}, or a {@link java.util.TimeZone} subclass such as {@code SimpleTimeZone})
      */
     public Mono<Dataset> query(final Bson projection, final Bson filter, final Bson sort, final Class<?> rowType) throws IllegalArgumentException {
         return query(projection, filter, sort, 0, Integer.MAX_VALUE, rowType);
@@ -2395,7 +2464,7 @@ public final class MongoCollectionExecutor {
      *        {@linkplain MongoCollectionExecutor##single-value-rows Single-Value Dataset Row Types}), which needs a projection that leaves
      *        one field, so it must exclude {@code _id} unless {@code _id} is that field (for example
      *        {@code Projections.fields(Projections.include("v"), Projections.excludeId())} gives the column {@code v}); a returned document
-     *        that holds two or more fields besides {@code _id} or a field other than the one column's, returned documents none of which
+     *        that holds two or more fields (including {@code _id}) or a field other than the one column's, returned documents none of which
      *        holds a field, or a value that cannot be converted to it, make the publisher signal an {@link IllegalArgumentException} once
      *        the documents are fetched, unlike the single-selected-field case of {@link #query(Collection, Bson, Bson, int, int, Class)},
      *        which reads only the selected field
@@ -2403,7 +2472,8 @@ public final class MongoCollectionExecutor {
      *         and has no columns, since the field names inside a {@code Bson} projection are not known (use
      *         {@link #query(Collection, Bson, Bson, int, int, Class)} to keep the selected columns)
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if
-     *         {@code rowType} is null or is not a supported row type (such as {@code String}, {@code MutableInt} or {@code Pair})
+     *         {@code rowType} is null or is not a supported row type (such as {@code String}, {@code MutableInt}, {@code Pair}, or a
+     *         {@link java.util.TimeZone} subclass such as {@code SimpleTimeZone})
      */
     public Mono<Dataset> query(final Bson projection, final Bson filter, final Bson sort, final int offset, final int count, final Class<?> rowType)
             throws IllegalArgumentException {
@@ -2419,17 +2489,17 @@ public final class MongoCollectionExecutor {
         // Same short-circuit as list/findFirst (and the sync executor's toEntity): without it, readRow's scalar
         // fallback rejects a multi-field document requested as Object/Bson (and converts the sole value of a
         // single-field one) in typed aggregate/mapReduce/findOneAndXxx.
-        if (rowType != null && rowType.isAssignableFrom(Document.class)) {
+        if (rowType.isAssignableFrom(Document.class)) {
             return rowType::cast;
         }
 
-        final boolean singleValue = rowType != null && isSingleValueType(rowType);
+        final boolean singleValue = isSingleValueType(rowType);
 
         return doc -> doc == null || (singleValue && doc.isEmpty()) ? null : MongoDB.readRow(doc, rowType);
     }
 
     private static <T> Function<Document, T> toEntity(final Class<T> rowType, final Collection<String> selectPropNames) {
-        if (!rowType.isAssignableFrom(Document.class) && isSingleValueType(rowType) && MongoCollectionSupport.hasSingleUniquePropName(selectPropNames)) {
+        if (MongoCollectionSupport.isSingleValueRowType(rowType) && MongoCollectionSupport.hasSingleUniquePropName(selectPropNames)) {
             return MongoCollectionSupport.scalarMapper(selectPropNames.iterator().next(), rowType);
         }
 
@@ -2454,7 +2524,7 @@ public final class MongoCollectionExecutor {
     private Flux<Document> query(final Collection<String> selectPropNames, final Bson filter, final Bson sort, final int offset, final int count)
             throws IllegalArgumentException {
         if (count == 0 || N.isEmpty(selectPropNames)) {
-            // count == 0 makes executeQuery send the always-false {$expr: false} query without a projection, so none is built: the
+            // count == 0 makes executeQuery send EMPTY_RESULT_FILTER ({_id: {$in: []}}) without a projection, so none is built: the
             // documented contract is that a null name is rejected (by the driver, while encoding the projection) only for a positive count.
             return executeQuery(null, filter, sort, offset, count);
         } else if (selectPropNames instanceof List) {
@@ -2483,8 +2553,8 @@ public final class MongoCollectionExecutor {
 
         if (count == 0) {
             // The MongoDB driver treats limit(0) as "no limit" (return all matching documents).
-            // A request for zero documents must yield zero documents, so use an always-false filter.
-            return Flux.from(coll.find(new Document("$expr", false)));
+            // A request for zero documents must yield zero documents; an empty $in on _id produces an O(1) EOF plan on MongoDB.
+            return Flux.from(coll.find(MongoCollectionSupport.EMPTY_RESULT_FILTER));
         }
 
         FindPublisher<Document> findIterable = coll.find(filter);
@@ -2697,11 +2767,9 @@ public final class MongoCollectionExecutor {
      * @throws IllegalArgumentException if {@code obj} is null, or if a document value cannot be converted from a Map, bean, or array of String
      *         name/value pairs
      * @throws RuntimeException if a bean accessor, BSON implementation, or codec throws while preparing the request before the publisher is returned
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if the collection's codec registry has no codec for {@link Document}. A value
+     *         with no codec inside a supplied {@link Document}, or inside a document converted from a Map, bean or name/value array,
+     *         is encoded only after subscription: the returned publisher then signals this exception instead
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @see #insertOne(Object, InsertOneOptions)
      * @see com.landawn.abacus.da.mongodb.MongoCollectionExecutor#insertOne(Object)
@@ -2734,11 +2802,9 @@ public final class MongoCollectionExecutor {
      * @throws IllegalArgumentException if {@code obj} is null, or if a document value cannot be converted from a Map, bean, or array of String
      *         name/value pairs
      * @throws RuntimeException if a bean accessor, BSON implementation, or codec throws while preparing the request before the publisher is returned
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if the collection's codec registry has no codec for {@link Document}. A value
+     *         with no codec inside a supplied {@link Document}, or inside a document converted from a Map, bean or name/value array,
+     *         is encoded only after subscription: the returned publisher then signals this exception instead
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      */
     public Mono<InsertOneResult> insertOne(final Object obj, final InsertOneOptions options)
@@ -2789,11 +2855,9 @@ public final class MongoCollectionExecutor {
      * @throws IllegalArgumentException if {@code objList} is null or empty or contains a null document, or if a document value cannot be converted
      *         from a Map, bean, or array of String name/value pairs
      * @throws RuntimeException if a bean accessor, BSON implementation, or codec throws while preparing the request before the publisher is returned
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if the collection's codec registry has no codec for {@link Document}. A value
+     *         with no codec inside a supplied {@link Document}, or inside a document converted from a Map, bean or name/value array,
+     *         is encoded only after subscription: the returned publisher then signals this exception instead
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @see #insertMany(Collection, InsertManyOptions)
      */
@@ -2828,11 +2892,9 @@ public final class MongoCollectionExecutor {
      * @throws IllegalArgumentException if {@code objList} is null or empty or contains a null document, or if a document value cannot be converted
      *         from a Map, bean, or array of String name/value pairs
      * @throws RuntimeException if a bean accessor, BSON implementation, or codec throws while preparing the request before the publisher is returned
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if the collection's codec registry has no codec for {@link Document}. A value
+     *         with no codec inside a supplied {@link Document}, or inside a document converted from a Map, bean or name/value array,
+     *         is encoded only after subscription: the returned publisher then signals this exception instead
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      */
     public Mono<InsertManyResult> insertMany(final Collection<?> objList, final InsertManyOptions options)
@@ -2885,11 +2947,11 @@ public final class MongoCollectionExecutor {
      *         if an update document has a null field name, mixes operator and ordinary field names, or has no updatable fields after removing {@code _id},
      *         or if an update value cannot be converted from a Map, bean, or array of String name/value pairs
      * @throws RuntimeException if a bean accessor, BSON implementation, or codec throws while preparing the request before the publisher is returned
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if a driver-built update expression (such as {@code Updates.set(...)}) holds a
+     *         value with no usable BSON codec, or the collection's codec registry has no codec for {@link Document}: the driver encodes
+     *         these while it builds the operation. A value with no codec inside a {@link Document} update, or inside an update converted
+     *         from a Map, bean or name/value array, is encoded only after subscription: the returned publisher then signals this
+     *         exception instead
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      */
     public Mono<UpdateResult> updateOne(final String objectId, final Object update)
@@ -2920,11 +2982,11 @@ public final class MongoCollectionExecutor {
      *         mixes operator and ordinary field names, or has no updatable fields after removing {@code _id}, or if an update value cannot be converted
      *         from a Map, bean, or array of String name/value pairs
      * @throws RuntimeException if a bean accessor, BSON implementation, or codec throws while preparing the request before the publisher is returned
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if a driver-built update expression (such as {@code Updates.set(...)}) holds a
+     *         value with no usable BSON codec, or the collection's codec registry has no codec for {@link Document}: the driver encodes
+     *         these while it builds the operation. A value with no codec inside a {@link Document} update, or inside an update converted
+     *         from a Map, bean or name/value array, is encoded only after subscription: the returned publisher then signals this
+     *         exception instead
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      */
     public Mono<UpdateResult> updateOne(final ObjectId objectId, final Object update)
@@ -3356,11 +3418,9 @@ public final class MongoCollectionExecutor {
      * @throws IllegalArgumentException if {@code objectId} is null or is not a 24-character hexadecimal ObjectId, or if {@code replacement} is
      *         null, or if a document value cannot be converted from a Map, bean, or array of String name/value pairs
      * @throws RuntimeException if a bean accessor, BSON implementation, or codec throws while preparing the request before the publisher is returned
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if the collection's codec registry has no codec for {@link Document}. A value
+     *         with no codec inside a supplied {@link Document} replacement, or inside a replacement converted from a Map, bean or
+     *         name/value array, is encoded only after subscription: the returned publisher then signals this exception instead
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @see #replaceOne(ObjectId, Object)
      */
@@ -3394,11 +3454,9 @@ public final class MongoCollectionExecutor {
      * @throws IllegalArgumentException if {@code objectId} is null, or if {@code replacement} is null, or if a document value cannot be converted
      *         from a Map, bean, or array of String name/value pairs
      * @throws RuntimeException if a bean accessor, BSON implementation, or codec throws while preparing the request before the publisher is returned
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if the collection's codec registry has no codec for {@link Document}. A value
+     *         with no codec inside a supplied {@link Document} replacement, or inside a replacement converted from a Map, bean or
+     *         name/value array, is encoded only after subscription: the returned publisher then signals this exception instead
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @see #replaceOne(Bson, Object)
      */
@@ -3434,11 +3492,11 @@ public final class MongoCollectionExecutor {
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code replacement} is null, or if a document value cannot be converted
      *         from a Map, bean, or array of String name/value pairs
      * @throws RuntimeException if a bean accessor, BSON implementation, or codec throws while preparing the request before the publisher is returned
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if a driver-built filter expression (such as {@code Filters.eq(...)}) holds a
+     *         value with no usable BSON codec, or the collection's codec registry has no codec for {@link Document}: the driver encodes
+     *         these while it builds the operation. A value with no codec inside a {@link Document} filter or replacement, or inside a
+     *         replacement converted from a Map, bean or name/value array, is encoded only after subscription: the returned publisher then
+     *         signals this exception instead
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @see #replaceOne(Bson, Object, ReplaceOptions)
      */
@@ -3478,11 +3536,11 @@ public final class MongoCollectionExecutor {
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code replacement} is null, or if a document value cannot be converted
      *         from a Map, bean, or array of String name/value pairs
      * @throws RuntimeException if a bean accessor, BSON implementation, or codec throws while preparing the request before the publisher is returned
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if a driver-built filter expression (such as {@code Filters.eq(...)}) holds a
+     *         value with no usable BSON codec, or the collection's codec registry has no codec for {@link Document}: the driver encodes
+     *         these while it builds the operation. A value with no codec inside a {@link Document} filter or replacement, or inside a
+     *         replacement converted from a Map, bean or name/value array, is encoded only after subscription: the returned publisher then
+     *         signals this exception instead
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      */
     public Mono<UpdateResult> replaceOne(final Bson filter, final Object replacement, final ReplaceOptions options)
@@ -3514,11 +3572,7 @@ public final class MongoCollectionExecutor {
      * @param objectId string representation of the ObjectId; must be a valid 24-character hex string
      * @return a Mono that emits the DeleteResult containing the count of deleted documents
      * @throws IllegalArgumentException if {@code objectId} is null or is not a 24-character hexadecimal ObjectId
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if the collection's codec registry has no codec for {@link Document}
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @see #deleteOne(ObjectId)
      */
@@ -3543,11 +3597,7 @@ public final class MongoCollectionExecutor {
      * @param objectId the ObjectId of the document to delete; must not be null
      * @return a Mono that emits the DeleteResult containing the count of deleted documents
      * @throws IllegalArgumentException if {@code objectId} is null
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if the collection's codec registry has no codec for {@link Document}
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @see #deleteOne(Bson)
      */
@@ -3587,11 +3637,10 @@ public final class MongoCollectionExecutor {
      * @param filter the query filter to identify the document to delete; must not be null
      * @return a Mono that emits the DeleteResult containing the count of deleted documents
      * @throws IllegalArgumentException if {@code filter} is null
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if a driver-built filter expression (such as {@code Filters.eq(...)}) holds a
+     *         value with no usable BSON codec, or the collection's codec registry has no codec for {@link Document}: the driver encodes
+     *         these while it builds the operation. A value with no codec inside a {@link Document} filter is encoded only after
+     *         subscription: the returned publisher then signals this exception instead
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @see #deleteOne(Bson, DeleteOptions)
      */
@@ -3623,11 +3672,10 @@ public final class MongoCollectionExecutor {
      *                may be null to use default options
      * @return a Mono that emits the DeleteResult containing the count of deleted documents
      * @throws IllegalArgumentException if {@code filter} is null
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if a driver-built filter expression (such as {@code Filters.eq(...)}) holds a
+     *         value with no usable BSON codec, or the collection's codec registry has no codec for {@link Document}: the driver encodes
+     *         these while it builds the operation. A value with no codec inside a {@link Document} filter is encoded only after
+     *         subscription: the returned publisher then signals this exception instead
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      */
     public Mono<DeleteResult> deleteOne(final Bson filter, final DeleteOptions options)
@@ -3666,11 +3714,10 @@ public final class MongoCollectionExecutor {
      * @param filter the query filter to identify documents to delete; must not be null
      * @return a Mono that emits the DeleteResult containing the count of deleted documents
      * @throws IllegalArgumentException if {@code filter} is null
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if a driver-built filter expression (such as {@code Filters.eq(...)}) holds a
+     *         value with no usable BSON codec, or the collection's codec registry has no codec for {@link Document}: the driver encodes
+     *         these while it builds the operation. A value with no codec inside a {@link Document} filter is encoded only after
+     *         subscription: the returned publisher then signals this exception instead
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @see #deleteMany(Bson, DeleteOptions)
      */
@@ -3705,11 +3752,10 @@ public final class MongoCollectionExecutor {
      *                may be null to use default options
      * @return a Mono that emits the DeleteResult containing the count of deleted documents
      * @throws IllegalArgumentException if {@code filter} is null
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if a driver-built filter expression (such as {@code Filters.eq(...)}) holds a
+     *         value with no usable BSON codec, or the collection's codec registry has no codec for {@link Document}: the driver encodes
+     *         these while it builds the operation. A value with no codec inside a {@link Document} filter is encoded only after
+     *         subscription: the returned publisher then signals this exception instead
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      */
     public Mono<DeleteResult> deleteMany(final Bson filter, final DeleteOptions options)
@@ -3764,11 +3810,9 @@ public final class MongoCollectionExecutor {
      * @throws IllegalArgumentException if {@code entities} is null or empty or contains a null document, or if a document value cannot be converted
      *         from a Map, bean, or array of String name/value pairs
      * @throws RuntimeException if a bean accessor, BSON implementation, or codec throws while preparing the request before the publisher is returned
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if the collection's codec registry has no codec for {@link Document}. A value
+     *         with no codec inside a supplied {@link Document}, or inside a document converted from a Map, bean or name/value array,
+     *         is encoded only after subscription: the returned publisher then signals this exception instead
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @see #bulkInsert(Collection, BulkWriteOptions)
      * @see #bulkWrite(List)
@@ -3807,11 +3851,9 @@ public final class MongoCollectionExecutor {
      * @throws IllegalArgumentException if {@code entities} is null or empty or contains a null document, or if a document value cannot be converted
      *         from a Map, bean, or array of String name/value pairs
      * @throws RuntimeException if a bean accessor, BSON implementation, or codec throws while preparing the request before the publisher is returned
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if the collection's codec registry has no codec for {@link Document}. A value
+     *         with no codec inside a supplied {@link Document}, or inside a document converted from a Map, bean or name/value array,
+     *         is encoded only after subscription: the returned publisher then signals this exception instead
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      */
     public Mono<BulkWriteResult> bulkInsert(final Collection<?> entities, final BulkWriteOptions options)
@@ -3860,11 +3902,11 @@ public final class MongoCollectionExecutor {
      *         completes
      * @throws IllegalArgumentException if {@code requests} is null or empty, or if it contains a null element
      * @throws UnsupportedOperationException if {@code requests} contains a WriteModel subtype that the MongoDB driver does not support
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if a driver-built filter or update expression inside a {@link WriteModel}
+     *         (such as {@code Filters.eq(...)} or {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's
+     *         codec registry has no codec for {@link Document}: the driver encodes these while it builds the operation. A value with no
+     *         codec inside a {@link Document} payload is encoded only after subscription: the returned publisher then signals this
+     *         exception instead
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @see #bulkWrite(List, BulkWriteOptions)
      */
@@ -3896,11 +3938,11 @@ public final class MongoCollectionExecutor {
      *         counts for inserted, updated, and deleted documents
      * @throws IllegalArgumentException if {@code requests} is null or empty, or if it contains a null element
      * @throws UnsupportedOperationException if {@code requests} contains a WriteModel subtype that the MongoDB driver does not support
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if a driver-built filter or update expression inside a {@link WriteModel}
+     *         (such as {@code Filters.eq(...)} or {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's
+     *         codec registry has no codec for {@link Document}: the driver encodes these while it builds the operation. A value with no
+     *         codec inside a {@link Document} payload is encoded only after subscription: the returned publisher then signals this
+     *         exception instead
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      */
     public Mono<BulkWriteResult> bulkWrite(final List<? extends WriteModel<? extends Document>> requests, final BulkWriteOptions options)
@@ -4371,11 +4413,11 @@ public final class MongoCollectionExecutor {
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code replacement} is null, or if a document value cannot be converted
      *         from a Map, bean, or array of String name/value pairs
      * @throws RuntimeException if a bean accessor, BSON implementation, or codec throws while preparing the request before the publisher is returned
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if a driver-built filter expression (such as {@code Filters.eq(...)}) holds a
+     *         value with no usable BSON codec, or the collection's codec registry has no codec for {@link Document}: the driver encodes
+     *         these while it builds the operation. A value with no codec inside a {@link Document} filter or replacement, or inside a
+     *         replacement converted from a Map, bean or name/value array, is encoded only after subscription: the returned publisher then
+     *         signals this exception instead
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @see #findOneAndReplace(Bson, Object, FindOneAndReplaceOptions)
      * @see com.landawn.abacus.da.mongodb.MongoCollectionExecutor#findOneAndReplace(Bson, Object)
@@ -4415,11 +4457,11 @@ public final class MongoCollectionExecutor {
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code replacement} is null, or if {@code rowType} is null, or if a
      *         document value cannot be converted from a Map, bean, or array of String name/value pairs
      * @throws RuntimeException if a bean accessor, BSON implementation, or codec throws while preparing the request before the publisher is returned
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if a driver-built filter expression (such as {@code Filters.eq(...)}) holds a
+     *         value with no usable BSON codec, or the collection's codec registry has no codec for {@link Document}: the driver encodes
+     *         these while it builds the operation. A value with no codec inside a {@link Document} filter or replacement, or inside a
+     *         replacement converted from a Map, bean or name/value array, is encoded only after subscription: the returned publisher then
+     *         signals this exception instead
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @see #findOneAndReplace(Bson, Object, FindOneAndReplaceOptions, Class)
      */
@@ -4459,11 +4501,11 @@ public final class MongoCollectionExecutor {
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code replacement} is null, or if a document value cannot be converted
      *         from a Map, bean, or array of String name/value pairs
      * @throws RuntimeException if a bean accessor, BSON implementation, or codec throws while preparing the request before the publisher is returned
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if a driver-built filter expression (such as {@code Filters.eq(...)}) holds a
+     *         value with no usable BSON codec, or the collection's codec registry has no codec for {@link Document}: the driver encodes
+     *         these while it builds the operation. A value with no codec inside a {@link Document} filter or replacement, or inside a
+     *         replacement converted from a Map, bean or name/value array, is encoded only after subscription: the returned publisher then
+     *         signals this exception instead
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      */
     public Mono<Document> findOneAndReplace(final Bson filter, final Object replacement, final FindOneAndReplaceOptions options)
@@ -4513,11 +4555,11 @@ public final class MongoCollectionExecutor {
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code replacement} is null, or if {@code rowType} is null, or if a
      *         document value cannot be converted from a Map, bean, or array of String name/value pairs
      * @throws RuntimeException if a bean accessor, BSON implementation, or codec throws while preparing the request before the publisher is returned
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if a driver-built filter expression (such as {@code Filters.eq(...)}) holds a
+     *         value with no usable BSON codec, or the collection's codec registry has no codec for {@link Document}: the driver encodes
+     *         these while it builds the operation. A value with no codec inside a {@link Document} filter or replacement, or inside a
+     *         replacement converted from a Map, bean or name/value array, is encoded only after subscription: the returned publisher then
+     *         signals this exception instead
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      */
     @SuppressWarnings("unchecked")
@@ -4563,11 +4605,10 @@ public final class MongoCollectionExecutor {
      * @return a {@code Mono} that emits the deleted document on subscription, or completes empty
      *         when no document matches the filter
      * @throws IllegalArgumentException if {@code filter} is null
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if a driver-built filter expression (such as {@code Filters.eq(...)}) holds a
+     *         value with no usable BSON codec, or the collection's codec registry has no codec for {@link Document}: the driver encodes
+     *         these while it builds the operation. A value with no codec inside a {@link Document} filter is encoded only after
+     *         subscription: the returned publisher then signals this exception instead
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @see #findOneAndDelete(Bson, FindOneAndDeleteOptions)
      * @see com.landawn.abacus.da.mongodb.MongoCollectionExecutor#findOneAndDelete(Bson)
@@ -4600,11 +4641,10 @@ public final class MongoCollectionExecutor {
      * @return a Mono that emits the deleted document mapped to the specified type, or completes empty
      *         when no document matches the filter
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if a driver-built filter expression (such as {@code Filters.eq(...)}) holds a
+     *         value with no usable BSON codec, or the collection's codec registry has no codec for {@link Document}: the driver encodes
+     *         these while it builds the operation. A value with no codec inside a {@link Document} filter is encoded only after
+     *         subscription: the returned publisher then signals this exception instead
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @see #findOneAndDelete(Bson, FindOneAndDeleteOptions, Class)
      */
@@ -4637,11 +4677,10 @@ public final class MongoCollectionExecutor {
      *                may be null to use default options
      * @return a Mono that emits the deleted document, or completes empty when no document matches the filter
      * @throws IllegalArgumentException if {@code filter} is null
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if a driver-built filter expression (such as {@code Filters.eq(...)}) holds a
+     *         value with no usable BSON codec, or the collection's codec registry has no codec for {@link Document}: the driver encodes
+     *         these while it builds the operation. A value with no codec inside a {@link Document} filter is encoded only after
+     *         subscription: the returned publisher then signals this exception instead
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      */
     public Mono<Document> findOneAndDelete(final Bson filter, final FindOneAndDeleteOptions options)
@@ -4684,11 +4723,10 @@ public final class MongoCollectionExecutor {
      * @return a Mono that emits the deleted document mapped to the specified type, or completes empty
      *         when no document matches the filter
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
-     * @throws CodecConfigurationException at call time, if a driver-built expression argument (such as {@code Filters.eq(...)} or
-     *         {@code Updates.set(...)}) holds a value with no usable BSON codec, or the collection's codec registry has no codec for
-     *         {@link Document}: the driver encodes these while it builds the operation. A value with no codec inside a {@link Document}
-     *         argument, or inside a document converted from a Map, bean or name/value array, is encoded only after subscription: the
-     *         returned publisher then signals this exception instead
+     * @throws CodecConfigurationException at call time, if a driver-built filter expression (such as {@code Filters.eq(...)}) holds a
+     *         value with no usable BSON codec, or the collection's codec registry has no codec for {@link Document}: the driver encodes
+     *         these while it builds the operation. A value with no codec inside a {@link Document} filter is encoded only after
+     *         subscription: the returned publisher then signals this exception instead
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      */
     @SuppressWarnings("unchecked")
@@ -4735,7 +4773,7 @@ public final class MongoCollectionExecutor {
      * that the {@link MongoDBBase} codec registry converts) makes the publisher signal that failure without emitting any value.</p>
      *
      * @param <T> the type of the distinct values
-     * @param fieldName the field name to get distinct values for; must not be null
+     * @param fieldName the field name to get distinct values for; must not be null or empty
      * @param rowType the class type of the distinct values; must not be null
      * @return a cold {@code Flux} that, on subscription, emits each distinct value of the field
      *         (deduplicated by the server), then completes
@@ -4769,7 +4807,7 @@ public final class MongoCollectionExecutor {
      * signal that failure without emitting any value.</p>
      *
      * @param <T> the type of the distinct values
-     * @param fieldName the field name to get distinct values for; must not be null
+     * @param fieldName the field name to get distinct values for; must not be null or empty
      * @param filter the query filter to apply before finding distinct values; must not be null
      * @param rowType the class type of the distinct values; must not be null
      * @return a cold {@code Flux} that, on subscription, emits each distinct value found among the
@@ -4898,7 +4936,7 @@ public final class MongoCollectionExecutor {
      * <p>After subscription, the returned publisher signals a {@link MongoException} if the MongoDB aggregate command fails.
      * Document decoding or result conversion failures are also signalled through the publisher.</p>
      *
-     * @param fieldName the field name to group by; must not be null; a dotted path such as {@code "a.b"} groups by
+     * @param fieldName the field name to group by; must not be null or empty; a dotted path such as {@code "a.b"} groups by
      *        the nested field, and each segment must be nonempty and must not start with {@code '$'}
      * @return a Flux that emits documents grouped by the specified field
      * @throws IllegalArgumentException if {@code fieldName} is null, empty, or contains an empty or {@code '$'}-prefixed path segment (such as {@code "a..b"} or {@code "$status"})
@@ -4941,7 +4979,7 @@ public final class MongoCollectionExecutor {
      * Document decoding or result conversion failures are also signalled through the publisher.</p>
      *
      * @param <T> the type of the grouped results
-     * @param fieldName the field name to group by; must not be null; a dotted path such as {@code "a.b"} groups by
+     * @param fieldName the field name to group by; must not be null or empty; a dotted path such as {@code "a.b"} groups by
      *        the nested field, and each segment must be nonempty and must not start with {@code '$'}
      * @param rowType the class to deserialize results into; must not be null
      * @return a Flux that emits grouped documents mapped to the specified type
@@ -5058,7 +5096,7 @@ public final class MongoCollectionExecutor {
      * <p>After subscription, the returned publisher signals a {@link MongoException} if the MongoDB aggregate command fails.
      * Document decoding or result conversion failures are also signalled through the publisher.</p>
      *
-     * @param fieldName the field name to group by; must not be null; a dotted path such as {@code "a.b"} groups by
+     * @param fieldName the field name to group by; must not be null or empty; a dotted path such as {@code "a.b"} groups by
      *        the nested field, and each segment must be nonempty and must not start with {@code '$'}
      * @return a Flux that emits documents with _id (group key) and count fields
      * @throws IllegalArgumentException if {@code fieldName} is null, empty, or contains an empty or {@code '$'}-prefixed path segment (such as {@code "a..b"} or {@code "$status"})
@@ -5086,7 +5124,7 @@ public final class MongoCollectionExecutor {
      * Document decoding or result conversion failures are also signalled through the publisher.</p>
      *
      * @param <T> the type of the grouped and counted results
-     * @param fieldName the field name to group by; must not be null; a dotted path such as {@code "a.b"} groups by
+     * @param fieldName the field name to group by; must not be null or empty; a dotted path such as {@code "a.b"} groups by
      *        the nested field, and each segment must be nonempty and must not start with {@code '$'}
      * @param rowType the class to deserialize results into; must not be null
      * @return a Flux that emits grouped and counted documents mapped to the specified type

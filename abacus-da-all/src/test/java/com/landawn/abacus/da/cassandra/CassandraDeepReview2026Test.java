@@ -409,7 +409,9 @@ public class CassandraDeepReview2026Test extends TestBase {
                 assertEquals(1, fixture.binds.size(), name);
                 assertEquals(1, fixture.binds.get(0).length, name);
                 assertEquals(listValue, fixture.binds.get(0)[0], name);
-                assertEquals(List.of(Boolean.TRUE), scopeAtBind, name);
+                // consumePositionalSpParameters() clears the ThreadLocal at prepareStatement entry so callbacks
+                // running during driver bind (codecs, request trackers, bean getters) never see a leaked TRUE flag.
+                assertEquals(List.of(Boolean.FALSE), scopeAtBind, name);
                 assertFalse(CassandraExecutorBase.isPositionalSpParameters(), name);
                 assertNull(positionalSpThreadLocal().get(), name);
             }

@@ -17,7 +17,10 @@ package com.landawn.abacus.da.search;
 /**
  * Reserved for Apache Lucene indexing and search.
  *
+ * @see ElasticsearchExecutor
  * @see SolrExecutor
  */
 final class LuceneExecutor { //NOSONAR
+    private LuceneExecutor() {
+    }
 }

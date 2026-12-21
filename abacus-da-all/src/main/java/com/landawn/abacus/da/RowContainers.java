@@ -23,6 +23,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableSet;
+import java.util.Queue;
 import java.util.SequencedCollection;
 import java.util.SequencedMap;
 import java.util.SequencedSet;
@@ -127,6 +128,10 @@ public final class RowContainers {
         // Unchecked, not asSubclass: the factory rejects a non-collection class with the documented
         // IllegalArgumentException, where asSubclass threw a ClassCastException.
         final Class<? extends Collection> collectionClass = (Class<? extends Collection>) rowClass;
+        // PriorityQueue, PriorityBlockingQueue, LinkedBlockingQueue and LinkedBlockingDeque reject capacity 0.
+        if (size == 0 && Queue.class.isAssignableFrom(rowClass)) {
+            return N.newCollection(collectionClass);
+        }
         return sized ? N.newCollection(collectionClass, size) : N.newCollection(collectionClass);
     }
 
@@ -135,7 +140,7 @@ public final class RowContainers {
      * of each value, including the decimal scale of an abstract number.
      *
      * @param type the requested map class
-     * @return true for mutable and immutable Abacus bidirectional maps
+     * @return {@code true} for mutable and immutable Abacus bidirectional maps
      */
     public static boolean isBiMap(final Class<?> type) {
         return type == ImmutableBiMap.class || BiMap.class.isAssignableFrom(type);

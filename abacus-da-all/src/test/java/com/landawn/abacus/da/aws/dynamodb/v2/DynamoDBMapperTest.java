@@ -672,6 +672,8 @@ public class DynamoDBMapperTest extends DynamoDBExecutorTestSupport {
         DynamoDBExecutor.Mapper<TestEntity> mapper = executor.mapper(TestEntity.class);
 
         assertThrows(IllegalArgumentException.class, () -> mapper.getItem((TestEntity) null));
+        assertThrows(IllegalArgumentException.class, () -> mapper.getItem((Map<String, AttributeValue>) null));
+        assertThrows(IllegalArgumentException.class, () -> mapper.deleteItem((Map<String, AttributeValue>) null));
         assertThrows(IllegalArgumentException.class, () -> mapper.batchGetItem((Collection<TestEntity>) null));
         assertThrows(IllegalArgumentException.class, () -> mapper.batchPutItem((Collection<TestEntity>) null));
         assertThrows(IllegalArgumentException.class, () -> mapper.batchPutItem(java.util.Arrays.asList((TestEntity) null)));
@@ -685,6 +687,7 @@ public class DynamoDBMapperTest extends DynamoDBExecutorTestSupport {
         assertThrows(IllegalArgumentException.class, () -> mapper.deleteItem((DeleteItemRequest) null));
         assertThrows(IllegalArgumentException.class, () -> mapper.list((QueryRequest) null));
         assertThrows(IllegalArgumentException.class, () -> mapper.scan((ScanRequest) null));
+        org.mockito.Mockito.verifyNoInteractions(mockDynamoDbClient);
     }
 
     // Additional contracts

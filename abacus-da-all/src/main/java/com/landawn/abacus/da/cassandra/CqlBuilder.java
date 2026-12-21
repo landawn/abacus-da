@@ -402,6 +402,8 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
 
     private boolean _renderingIfCondition;
 
+    private int _conditionDepth;
+
     private boolean _allowFilteringSpecified;
 
     private Set<String> _assignedColumns = Set.of();
@@ -1989,9 +1991,9 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
             final char ch = cql.charAt(i);
 
             if (ch == '\'' || ch == '"') {
-                i = skipQuoted(cql, i, ch);
+                i = skipQuoted(cql, i, toIndex, ch);
             } else if (ch == '$' && i + 1 < toIndex && cql.charAt(i + 1) == '$') {
-                i = skipDollarQuoted(cql, i);
+                i = skipDollarQuoted(cql, i, toIndex);
             } else if ((ch == '-' && i + 1 < toIndex && cql.charAt(i + 1) == '-') || (ch == '/' && i + 1 < toIndex && cql.charAt(i + 1) == '/')) {
                 i = skipLineComment(cql, i, toIndex);
             } else if (ch == '/' && i + 1 < toIndex && cql.charAt(i + 1) == '*') {
@@ -2365,11 +2367,12 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
     public CqlBuilder set(final String expr) {
         // The parent routes a single name through set(Collection) for subclasses. Our String
         // path already validates an immutable name and needs no separate collection snapshot.
-        if (getClass() != CqlBuilder.class || expr == null) {
+        // Check builder state before argument blankness so IllegalStateException precedes IllegalArgumentException,
+        // matching every sibling set(...) overload.
+        if (getClass() != CqlBuilder.class || expr == null || !canAppendSet()) {
             return super.set(expr);
         }
         if (expr.isBlank()) {
-            assertNotClosed();
             throw new IllegalArgumentException("SET expression must not be blank");
         }
         return set((Object) expr, null);
@@ -2535,10 +2538,13 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
                 newKeys = CqlColumns.assignmentTargets(entityClass, _namingPolicy, keys, Set.of(), Set.of());
             }
         }
-        render.run();
-        if (otherBean) {
-            // Subsequent SET and WHERE calls still refer to the table bean.
-            setEntityClass(tableClass);
+        try {
+            render.run();
+        } finally {
+            if (otherBean && _sb != null) {
+                // Subsequent SET and WHERE calls still refer to the table bean even if rendering threw.
+                setEntityClass(tableClass);
+            }
         }
 
         // The parent restores its statement on failure. Publish names only after it succeeds.
@@ -2860,6 +2866,33 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
         return false;
     }
 
+    // Some query-builder versions validate mapped names before returning the normalized name
+    // or writing the column. Apply the same CQL diagnostic as the rendered-column checks below.
+    // Inspect only the failing property, so an unused mapping cannot reject a valid statement.
+    private static IllegalArgumentException mappedColumnFailure(final Map<String, ColumnInfo> mapping, final String property,
+            final IllegalArgumentException failure) {
+        if (mapping != null && property != null) {
+            final ColumnInfo column = mapping.get(CqlColumns.stripPadding(property));
+            if (column != null) {
+                final String unclosed = unclosedConstructAtEnd(column.columnName());
+                if (unclosed != null) {
+                    return new IllegalArgumentException("Column expression must not end inside an unclosed CQL " + unclosed + ": " + column.columnName(),
+                            failure);
+                }
+            }
+        }
+        return failure;
+    }
+
+    @Override
+    protected String normalizeColumnName(final ImmutableMap<String, ColumnInfo> propColumnNameMap, final String propName) {
+        try {
+            return super.normalizeColumnName(propColumnNameMap, propName);
+        } catch (final IllegalArgumentException e) {
+            throw mappedColumnFailure(propColumnNameMap, propName, e);
+        }
+    }
+
     /**
      * Renders a column reference as the parent builder does, then quotes it if it names a reserved CQL keyword.
      *
@@ -2896,8 +2929,13 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
         // The driver's result label must still identify the selected property when a column owns its Java name.
         final boolean omitAlias = isForSelect && !withClassAlias && Strings.isEmpty(propAlias) && entityInfo != null && propName != null
                 && CqlColumns.of(entityInfo.clazz).isShadowed(CqlColumns.stripPadding(propName));
-        super.appendColumnName(entityClass, entityInfo, propColumnNameMap, tableAlias, propName, propAlias, withClassAlias, classAlias,
-                isForSelect && !omitAlias, quotePropAlias);
+        try {
+            super.appendColumnName(entityClass, entityInfo, propColumnNameMap, tableAlias, propName, propAlias, withClassAlias, classAlias,
+                    isForSelect && !omitAlias, quotePropAlias);
+        } catch (final IllegalArgumentException e) {
+            _sb.setLength(start);
+            throw mappedColumnFailure(propColumnNameMap, propName, e);
+        }
 
         if (containsCqlCommentToken(_sb, start, _sb.length())) {
             final String rendered = _sb.substring(start);
@@ -3776,19 +3814,18 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
     public CqlBuilder append(final String expr) throws IllegalStateException, IllegalArgumentException {
         assertNotClosed();
 
-        // WHY: the parent emits the fragment as written and checks only for an unclosed block comment, so
-        // append(" WHERE a = 1;") rendered "SELECT a FROM t WHERE a = 1;", whose ';' puts any later clause behind a
-        // statement terminator, and append(" WHERE a = 'x") left a quote open that swallows every clause appended after it.
-        // These are the checks applied to every other raw CQL text this builder splices in (see appendStringExpr). As in the
-        // parent's own block-comment check (left to it, with its message), they run after init, so an error init reports
-        // takes precedence, and inside a checkpoint that undoes whatever init emitted.
+        // WHY: the parent emits the fragment as written and scans with SQL lexical rules (\' escapes, backtick
+        // quotes, no $$ strings, no // comments), which would miss unclosed CQL block comments or ';' separators
+        // following CQL-specific constructs such as 'C:\', $$'$$, // ', or backticks. Run the CQL-aware scanner for
+        // every unclosed construct (including block comments) and top-level ';' inside a checkpoint after init, so an
+        // error init reports still takes precedence and whatever init emitted is undone on failure.
         if (expr != null && !Strings.isBlank(expr)) {
             final String unclosed = unclosedConstructAtEnd(expr);
             final String error;
 
-            if (unclosed != null && !UNCLOSED_BLOCK_COMMENT.equals(unclosed)) {
+            if (unclosed != null) {
                 error = "Appended CQL fragment must not end inside an unclosed CQL " + unclosed + ": " + expr;
-            } else if (unclosed == null && containsTopLevelSemicolon(expr, 0, expr.length())) {
+            } else if (containsTopLevelSemicolon(expr, 0, expr.length())) {
                 error = "Appended CQL fragment must not contain a ';' statement separator: " + expr;
             } else {
                 error = null;
@@ -3926,6 +3963,8 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
         }
 
         int depth = 0;
+        boolean hasItemToken = false;
+        boolean afterDot = false;
         boolean endsWithDirection = false;
 
         for (int i = 0, len = text.length(); i < len; i++) {
@@ -3941,20 +3980,44 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
                 i = skipBlockComment(text, i, len);
             } else if (ch == '\'' || ch == '"') {
                 i = skipQuoted(text, i, ch);
+                if (depth == 0) {
+                    hasItemToken = true;
+                    afterDot = false;
+                }
                 endsWithDirection = false;
             } else if (text.startsWith("$$", i)) {
                 i = skipDollarQuoted(text, i);
+                if (depth == 0) {
+                    hasItemToken = true;
+                    afterDot = false;
+                }
                 endsWithDirection = false;
             } else if (ch == '(') {
+                if (depth == 0) {
+                    hasItemToken = true;
+                    afterDot = false;
+                }
                 depth++;
                 endsWithDirection = false;
             } else if (ch == ')') {
-                depth--;
+                // Guard against an unmatched ')' driving depth negative and disabling checks on subsequent items.
+                if (depth > 0) {
+                    depth--;
+                }
+                if (depth == 0) {
+                    hasItemToken = true;
+                    afterDot = false;
+                }
                 endsWithDirection = false;
             } else if (depth == 0 && ch == ',') {
                 if (endsWithDirection) {
                     return true;
                 }
+                hasItemToken = false;
+                afterDot = false;
+            } else if (depth == 0 && ch == '.') {
+                afterDot = true;
+                endsWithDirection = false;
             } else if (depth == 0 && isCqlUnquotedNameChar(ch)) {
                 final int start = i;
 
@@ -3963,9 +4026,16 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
                 }
 
                 final int size = i - start + 1;
-                endsWithDirection = (size == 3 && text.regionMatches(true, start, "ASC", 0, size))
-                        || (size == 4 && text.regionMatches(true, start, "DESC", 0, size));
+                // A lone column named asc/desc (or dotted field such as addr.desc) is a valid identifier, not a sort direction.
+                endsWithDirection = hasItemToken && !afterDot
+                        && ((size == 3 && text.regionMatches(true, start, "ASC", 0, size)) || (size == 4 && text.regionMatches(true, start, "DESC", 0, size)));
+                hasItemToken = true;
+                afterDot = false;
             } else {
+                if (depth == 0) {
+                    hasItemToken = true;
+                    afterDot = false;
+                }
                 endsWithDirection = false;
             }
         }
@@ -4400,129 +4470,141 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
         assertNotClosed();
         N.checkArgNotNull(cond, cs.cond);
 
-        if (cond instanceof final Binary binary) {
-            final String propName = binary.propName();
-            final Operator operator = binary.operator();
+        _conditionDepth++;
+        try {
+            if (cond instanceof final Binary binary) {
+                final String propName = binary.propName();
+                final Operator operator = binary.operator();
 
-            if (operator != Operator.EQUAL && operator != Operator.NOT_EQUAL && operator != Operator.GREATER_THAN && operator != Operator.LIKE
-                    && operator != Operator.GREATER_THAN_OR_EQUAL && operator != Operator.LESS_THAN && operator != Operator.LESS_THAN_OR_EQUAL) {
-                throw new IllegalArgumentException("Cassandra CQL does not support binary operator: " + operator);
-            }
+                if (operator != Operator.EQUAL && operator != Operator.NOT_EQUAL && operator != Operator.GREATER_THAN && operator != Operator.LIKE
+                        && operator != Operator.GREATER_THAN_OR_EQUAL && operator != Operator.LESS_THAN && operator != Operator.LESS_THAN_OR_EQUAL) {
+                    throw new IllegalArgumentException("Cassandra CQL does not support binary operator: " + operator);
+                }
 
-            if (_renderingIfCondition && operator == Operator.LIKE) {
-                throw new IllegalArgumentException("Cassandra CQL lightweight-transaction IF conditions do not support LIKE");
-            }
+                if (_renderingIfCondition && operator == Operator.LIKE) {
+                    throw new IllegalArgumentException("Cassandra CQL lightweight-transaction IF conditions do not support LIKE");
+                }
 
-            if (binary.propValue() == null && (!_renderingIfCondition || operator != Operator.EQUAL && operator != Operator.NOT_EQUAL)) {
+                if (binary.propValue() == null && (!_renderingIfCondition || operator != Operator.EQUAL && operator != Operator.NOT_EQUAL)) {
+                    throw new IllegalArgumentException(
+                            _renderingIfCondition ? "Cassandra CQL lightweight-transaction IF conditions support null only with = or !=: " + propName
+                                    : "Cassandra CQL WHERE relations cannot compare a column to null: " + propName);
+                }
+
+                appendColumnName(propName);
+
+                _sb.append(_SPACE);
+                _sb.append(binary.operator().toString());
+                _sb.append(_SPACE);
+
+                final Object propValue = binary.propValue();
+                setParameter(propName, propValue);
+            } else if (cond instanceof Between || cond instanceof NotBetween) {
                 throw new IllegalArgumentException(
-                        _renderingIfCondition ? "Cassandra CQL lightweight-transaction IF conditions support null only with = or !=: " + propName
-                                : "Cassandra CQL WHERE relations cannot compare a column to null: " + propName);
-            }
+                        "Cassandra CQL does not support BETWEEN or NOT BETWEEN; compose >= and <= relations with Filters.and instead");
+            } else if (cond instanceof final In in) {
+                final String propName = in.propName();
+                // values(), not parameters(): parameters() splices Condition-typed elements into
+                // their flattened parameter values, silently changing the placeholder count of the IN list.
+                final List<?> params = in.values();
 
-            appendColumnName(propName);
-
-            _sb.append(_SPACE);
-            _sb.append(binary.operator().toString());
-            _sb.append(_SPACE);
-
-            final Object propValue = binary.propValue();
-            setParameter(propName, propValue);
-        } else if (cond instanceof Between || cond instanceof NotBetween) {
-            throw new IllegalArgumentException("Cassandra CQL does not support BETWEEN or NOT BETWEEN; compose >= and <= relations with Filters.and instead");
-        } else if (cond instanceof final In in) {
-            final String propName = in.propName();
-            // values(), not parameters(): parameters() splices Condition-typed elements into
-            // their flattened parameter values, silently changing the placeholder count of the IN list.
-            final List<?> params = in.values();
-
-            if (N.isEmpty(params)) {
-                throw new IllegalArgumentException("A Cassandra CQL IN relation requires at least one value");
-            }
-
-            for (final Object value : params) {
-                if (value == null) {
-                    throw new IllegalArgumentException("A Cassandra CQL IN relation cannot contain null values");
-                }
-            }
-
-            appendColumnName(propName);
-
-            _sb.append(_SPACE);
-            _sb.append(in.operator().toString());
-            _sb.append(SK.SPACE_PARENTHESIS_L);
-
-            for (int i = 0, len = params.size(); i < len; i++) {
-                if (i > 0) {
-                    _sb.append(SK.COMMA_SPACE);
+                if (N.isEmpty(params)) {
+                    throw new IllegalArgumentException("A Cassandra CQL IN relation requires at least one value");
                 }
 
-                if (_sqlPolicy == SqlPolicy.NAMED_SQL || _sqlPolicy == SqlPolicy.IBATIS_SQL) {
-                    setParameter(propName + (i + 1), params.get(i));
-                } else {
-                    setParameter(propName, params.get(i));
+                for (final Object value : params) {
+                    if (value == null) {
+                        throw new IllegalArgumentException("A Cassandra CQL IN relation cannot contain null values");
+                    }
                 }
-            }
 
-            _sb.append(SK._PARENTHESIS_R);
-        } else if (cond instanceof InSubQuery || cond instanceof NotIn || cond instanceof NotInSubQuery || cond instanceof SubQuery) {
-            // A bare SubQuery (e.g. the value of Filters.eq("a", subQuery)) has the EMPTY operator, which left the message
-            // ending in ": " with nothing after it, and "IN" alone read as if IN itself were unsupported: name the construct.
-            final String rejected = cond instanceof SubQuery ? "sub-query"
-                    : cond instanceof NotIn ? cond.operator().toString() : cond.operator() + " (sub-query)";
+                appendColumnName(propName);
 
-            throw new IllegalArgumentException("Cassandra CQL does not support NOT IN or sub-queries: " + rejected);
-        } else if (cond instanceof final Where where) {
-            if (_renderingIfCondition) {
-                // WHY: onlyIf(Filters.where(...)) rendered "... IF  WHERE b = ?", which Cassandra rejects ("no viable alternative
-                // at input 'WHERE'"); an IF clause takes relations only (junctions reject a nested Where already).
-                throw new IllegalArgumentException(
-                        "A Cassandra CQL lightweight-transaction IF condition cannot be a WHERE clause; pass the relation itself to onlyIf(...), without Filters.where(...)");
-            }
+                _sb.append(_SPACE);
+                _sb.append(in.operator().toString());
+                _sb.append(SK.SPACE_PARENTHESIS_L);
 
-            _sb.append(_SPACE);
-            _sb.append(where.operator().toString());
-            _sb.append(_SPACE);
-
-            appendCondition(where.condition());
-        } else if (cond instanceof Having || cond instanceof Cell) {
-            throw new IllegalArgumentException("Cassandra CQL does not support SQL clause condition: " + cond.operator());
-        } else if (cond instanceof final ComposableCell cell) {
-            // SQL-style unary predicates (Not / Exists / NotExists / Any / All / Some) are not
-            // part of Cassandra's WHERE grammar.
-            throw new IllegalArgumentException("Cassandra CQL does not support composable predicate: " + cell.operator());
-        } else if (cond instanceof final Junction junction) {
-            final List<Condition> conditionList = junction.conditions();
-
-            if (N.isEmpty(conditionList)) {
-                throw new IllegalArgumentException("The junction condition(" + junction.operator().toString() + ") doesn't include any element.");
-            }
-
-            if (SK.OR.equalsIgnoreCase(junction.operator().toString())) {
-                throw new IllegalArgumentException("OR conditions are not supported by Cassandra CQL WHERE clauses");
-            }
-
-            if (conditionList.size() == 1) {
-                appendCondition(conditionList.get(0));
-            } else {
-                for (int i = 0, size = conditionList.size(); i < size; i++) {
+                for (int i = 0, len = params.size(); i < len; i++) {
                     if (i > 0) {
-                        _sb.append(_SPACE);
-                        _sb.append(junction.operator().toString());
-                        _sb.append(_SPACE);
+                        _sb.append(SK.COMMA_SPACE);
                     }
 
-                    // CQL uses "relation AND relation" in both WHERE and LWT IF clauses; SQL-style
-                    // parentheses around each complete relation are not part of that grammar.
-                    appendCondition(conditionList.get(i));
+                    if (_sqlPolicy == SqlPolicy.NAMED_SQL || _sqlPolicy == SqlPolicy.IBATIS_SQL) {
+                        setParameter(propName + (i + 1), params.get(i));
+                    } else {
+                        setParameter(propName, params.get(i));
+                    }
                 }
 
+                _sb.append(SK._PARENTHESIS_R);
+            } else if (cond instanceof InSubQuery || cond instanceof NotIn || cond instanceof NotInSubQuery || cond instanceof SubQuery) {
+                // A bare SubQuery (e.g. the value of Filters.eq("a", subQuery)) has the EMPTY operator, which left the message
+                // ending in ": " with nothing after it, and "IN" alone read as if IN itself were unsupported: name the construct.
+                final String rejected = cond instanceof SubQuery ? "sub-query"
+                        : cond instanceof NotIn ? cond.operator().toString() : cond.operator() + " (sub-query)";
+
+                throw new IllegalArgumentException("Cassandra CQL does not support NOT IN or sub-queries: " + rejected);
+            } else if (cond instanceof final Where where) {
+                if (_renderingIfCondition) {
+                    // WHY: onlyIf(Filters.where(...)) rendered "... IF  WHERE b = ?", which Cassandra rejects ("no viable alternative
+                    // at input 'WHERE'"); an IF clause takes relations only (junctions reject a nested Where already).
+                    throw new IllegalArgumentException(
+                            "A Cassandra CQL lightweight-transaction IF condition cannot be a WHERE clause; pass the relation itself to onlyIf(...), without Filters.where(...)");
+                }
+                if (_conditionDepth > 1) {
+                    // WHY: a Where nested inside Binary, In, Junction, or another Where would emit an inline " WHERE ..."
+                    // clause (e.g. "WHERE a =  WHERE b = ?") instead of a relation.
+                    throw new IllegalArgumentException(
+                            "Nested WHERE clause is not supported in Cassandra CQL; pass the relation itself without Filters.where(...)");
+                }
+
+                _sb.append(_SPACE);
+                _sb.append(where.operator().toString());
+                _sb.append(_SPACE);
+
+                appendCondition(where.condition());
+            } else if (cond instanceof Having || cond instanceof Cell) {
+                throw new IllegalArgumentException("Cassandra CQL does not support SQL clause condition: " + cond.operator());
+            } else if (cond instanceof final ComposableCell cell) {
+                // SQL-style unary predicates (Not / Exists / NotExists / Any / All / Some) are not
+                // part of Cassandra's WHERE grammar.
+                throw new IllegalArgumentException("Cassandra CQL does not support composable predicate: " + cell.operator());
+            } else if (cond instanceof final Junction junction) {
+                final List<Condition> conditionList = junction.conditions();
+
+                if (N.isEmpty(conditionList)) {
+                    throw new IllegalArgumentException("The junction condition(" + junction.operator().toString() + ") doesn't include any element.");
+                }
+
+                if (SK.OR.equalsIgnoreCase(junction.operator().toString())) {
+                    throw new IllegalArgumentException("OR conditions are not supported by Cassandra CQL WHERE clauses");
+                }
+
+                if (conditionList.size() == 1) {
+                    appendCondition(conditionList.get(0));
+                } else {
+                    for (int i = 0, size = conditionList.size(); i < size; i++) {
+                        if (i > 0) {
+                            _sb.append(_SPACE);
+                            _sb.append(junction.operator().toString());
+                            _sb.append(_SPACE);
+                        }
+
+                        // CQL uses "relation AND relation" in both WHERE and LWT IF clauses; SQL-style
+                        // parentheses around each complete relation are not part of that grammar.
+                        appendCondition(conditionList.get(i));
+                    }
+
+                }
+            } else if (cond instanceof SqlExpression) {
+                // Identifier tokens in the expression ARE normalized per the naming policy (appendStringExpr);
+                // quoted string literals, numbers, and function names are kept as-is.
+                appendStringExpr(((SqlExpression) cond).literal(), false);
+            } else {
+                throw new IllegalArgumentException("Unsupported condition: " + cond.toString());
             }
-        } else if (cond instanceof SqlExpression) {
-            // Identifier tokens in the expression ARE normalized per the naming policy (appendStringExpr);
-            // quoted string literals, numbers, and function names are kept as-is.
-            appendStringExpr(((SqlExpression) cond).literal(), false);
-        } else {
-            throw new IllegalArgumentException("Unsupported condition: " + cond.toString());
+        } finally {
+            _conditionDepth--;
         }
     }
 

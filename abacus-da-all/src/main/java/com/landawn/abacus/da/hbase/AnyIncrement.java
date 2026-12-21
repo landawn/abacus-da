@@ -16,9 +16,10 @@ package com.landawn.abacus.da.hbase;
 
 import static com.landawn.abacus.da.hbase.HBaseExecutor.toFamilyQualifierBytes;
 import static com.landawn.abacus.da.hbase.HBaseExecutor.toNonNullRowKeyBytes;
-import static com.landawn.abacus.da.hbase.HBaseExecutor.toRowKeyBytes;
+import static com.landawn.abacus.da.hbase.HBaseExecutor.toRowKeyBytesFromUnwrapped;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
@@ -80,7 +81,7 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
     /**
      * Package-private constructor: prefer {@link #of(Object)}. Wraps a new HBase {@link Increment}
      * for the given row key. The row key is converted to bytes via
-     * {@link HBaseExecutor#toRowKeyBytes(Object)}.
+     * {@link HBaseExecutor}.
      *
      * @param rowKey the row key for the increment operation
      * @throws IllegalArgumentException if {@code rowKey} is {@code null}, an HBase operation or {@code Any*} wrapper, bare or held by a
@@ -122,7 +123,7 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
     /**
      * Package-private constructor: prefer {@link #of(Object, int, int)}. Wraps a new HBase
      * {@link Increment} that uses a slice of the row key's byte representation as its row key. The
-     * row key is converted to bytes via {@link HBaseExecutor#toRowKeyBytes(Object)} before slicing.
+     * row key is converted to bytes via {@link HBaseExecutor} before slicing.
      *
      * @param rowKey the row key object whose byte representation will be sliced
      * @param rowOffset the starting position within the converted row-key bytes (0-based)
@@ -138,12 +139,14 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
         super(createSlicedIncrement(rowKey, rowOffset, rowLength));
     }
 
-    // A valid slice of a ByteBuffer row key copies only rowLength bytes (see slicedByteBufferRowOrNull); otherwise the row key
-    // is converted with toRowKeyBytes and that copy is sliced.
+    // Slice a ByteBuffer row key directly without materializing all remaining bytes first.
     private static Increment createSlicedIncrement(final Object rowKey, final int rowOffset, final int rowLength) {
-        final byte[] slice = slicedByteBufferRowOrNull(rowKey, rowOffset, rowLength);
+        final Object held = ValueWrappers.unwrap(rowKey);
+        if (held instanceof final ByteBuffer buf) {
+            return new Increment(sliceByteBufferOrThrow(buf, rowOffset, rowLength), 0, rowLength);
+        }
 
-        return slice != null ? new Increment(slice, 0, rowLength) : new Increment(toRowKeyBytes(rowKey), rowOffset, rowLength);
+        return new Increment(toRowKeyBytesFromUnwrapped(rowKey, held), rowOffset, rowLength);
     }
 
     /**
@@ -294,7 +297,7 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      *
      * <p>Mirrors {@link AnyGet#of(Object, int, int)} / {@link AnyPut#of(Object, int, int)} /
      * {@link AnyDelete#of(Object, int, int)}: the row key is first converted to bytes via
-     * {@link HBaseExecutor#toRowKeyBytes(Object)}, then the {@code [rowOffset, rowOffset + rowLength)}
+     * {@link HBaseExecutor}, then the {@code [rowOffset, rowOffset + rowLength)}
      * slice of those bytes is used as the row key. This is useful for composite or fixed-width
      * row-key schemes.</p>
      *
@@ -432,7 +435,7 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
     // relying on compiler-synthesised bridges. Binary compatible: bridges with the old erased descriptors are still emitted.
 
     @Override
-    public AnyIncrement setAttribute(final String name, final Object value) throws RuntimeException {
+    public AnyIncrement setAttribute(final String name, final Object value) throws IllegalArgumentException, RuntimeException {
         return super.setAttribute(name, value);
     }
 
@@ -504,37 +507,44 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      * <p>The cell's row key must match this increment's row key; HBase's {@link Increment#add(Cell)}
      * throws an {@link IOException} otherwise.</p>
      *
-     * <p>Use {@code Bytes.toBytes(long)} to encode the amount. A matching cell of any other value length
-     * is rejected before this mutation changes.</p>
+     * <p>Use {@code Bytes.toBytes(long)} to encode the amount. The cell must be a
+     * {@link Cell.Type#Put} cell whose value is exactly eight bytes; a matching cell with any other
+     * type or value length is rejected before this mutation changes.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * AnyIncrement increment = AnyIncrement.of("row1");
-     * Cell cell = CellUtil.createCell(Bytes.toBytes("row1"), Bytes.toBytes("cf"),
-     *         Bytes.toBytes("q"), 0L, KeyValue.Type.Put.getCode(), Bytes.toBytes(1L));
+     * Cell cell = new KeyValue(Bytes.toBytes("row1"), Bytes.toBytes("cf"),
+     *         Bytes.toBytes("q"), 0L, Bytes.toBytes(1L));
      * AnyIncrement same = increment.add(cell); // succeeds: cell row matches this increment's row
      * assert same == increment;                // true (returns this for chaining)
      * increment.hasFamilies();                 // returns true
      *
      * // Edge: a cell whose row key differs from this increment's row is rejected
-     * Cell badCell = CellUtil.createCell(Bytes.toBytes("OTHER"), Bytes.toBytes("cf"),
-     *         Bytes.toBytes("q"), 0L, KeyValue.Type.Put.getCode(), Bytes.toBytes(1L));
+     * Cell badCell = new KeyValue(Bytes.toBytes("OTHER"), Bytes.toBytes("cf"),
+     *         Bytes.toBytes("q"), 0L, Bytes.toBytes(1L));
      * AnyIncrement.of("row1").add(badCell);    // throws IOException
      * }</pre>
      *
-     * @param cell the {@link Cell} to add; must not be {@code null}
+     * @param cell the {@link Cell.Type#Put} {@link Cell} to add; must not be {@code null}
      * @return this AnyIncrement instance, to allow fluent method chaining
-     * @throws IllegalArgumentException if {@code cell} is {@code null}, or a matching cell has a null or empty
-     *         column family or a value whose length differs from {@link Long#BYTES}
+     * @throws IllegalArgumentException if {@code cell} is {@code null}, or a matching cell has a negative timestamp,
+     *         a null, empty or oversized (&gt; 127 bytes) column family, is not a {@link Cell.Type#Put} cell,
+     *         or has a value whose length differs from {@link Long#BYTES}
      * @throws IOException if the cell's row key does not match this mutation's row key
      * @see Cell
      * @see #addColumn(String, String, long)
      */
     public AnyIncrement add(final Cell cell) throws IllegalArgumentException, IOException {
-        N.checkArgNotNull(cell, cs.cell);
+        checkCell(cell);
         // On a row mismatch let HBase report WrongRowIOException first, as for any other cell.
-        if (cell.getValueLength() != Long.BYTES && CellUtil.matchingRows(cell, getRow())) {
-            throw new IllegalArgumentException("An increment amount must be exactly eight bytes");
+        if (CellUtil.matchingRows(cell, getRow())) {
+            if (cell.getType() != Cell.Type.Put) {
+                throw new IllegalArgumentException("An increment requires a Put cell");
+            }
+            if (cell.getValueLength() != Long.BYTES) {
+                throw new IllegalArgumentException("An increment amount must be exactly eight bytes");
+            }
         }
         increment().add(cell);
 
@@ -619,8 +629,7 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      * }</pre>
      *
      * @param family the column family name, encoded as UTF-8
-     * @param qualifier the column-qualifier name; converted to bytes via
-     *                  {@link HBaseExecutor#toFamilyQualifierBytes(String)}; may be {@code null} to denote an empty qualifier
+     * @param qualifier the column-qualifier name, encoded as UTF-8; may be {@code null} to denote an empty qualifier
      * @param amount the long delta to apply to the existing cell value (negative for decrement)
      * @return this AnyIncrement instance, to allow fluent method chaining
      * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes,
@@ -868,12 +877,11 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
 
     /**
      * Sets a custom attribute on this increment using a raw byte-array value. This overload
-     * bypasses {@link HBaseExecutor#toRawBytes(Object)} and stores the supplied array directly
-     * on the wrapped HBase {@link Increment}; a {@code null} value clears the attribute.
+     * bypasses value conversion and stores the supplied array directly on the wrapped HBase
+     * {@link Increment}; a {@code null} value clears the attribute.
      *
      * <p>For a {@code byte[]} argument, this is observationally equivalent to
-     * {@link #setAttribute(String, Object)} (since {@code toRawBytes}
-     * returns {@code byte[]} arguments as-is), but its presence avoids the {@code Object}-overload
+     * {@link #setAttribute(String, Object)}, but avoids the {@code Object}-overload
      * dispatch path and makes the byte-array intent explicit at the call site.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -890,55 +898,52 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      * increment.getAttribute("priority"); // returns null
      * }</pre>
      *
-     * @param name the attribute name
+     * @param name the attribute name; must not be {@code null}
      * @param value the attribute value as a raw byte array; may be {@code null} to clear it
      * @return this AnyIncrement instance, to allow fluent method chaining
+     * @throws IllegalArgumentException if {@code name} is {@code null}
      * @see #getAttribute(String)
      * @see #getAttributesMap()
      * @see #setAttribute(String, Object)
      */
-    public AnyIncrement setAttribute(final String name, final byte[] value) {
-        increment().setAttribute(name, value);
-
-        return this;
+    @Override
+    public AnyIncrement setAttribute(final String name, final byte[] value) throws IllegalArgumentException {
+        return super.setAttribute(name, value);
     }
 
     /**
      * Returns the hash code value for this AnyIncrement instance.
      *
-     * <p>The hash code is derived from the underlying HBase Increment object &mdash; which HBase
-     * computes from the <b>row key only</b> &mdash; and is therefore consistent with the
-     * {@link #equals(Object)} method.</p>
+     * <p>The hash code is identity-based on the underlying HBase {@link Increment} instance and is
+     * consistent with {@link #equals(Object)} (matching {@link AnyPut}, {@link AnyDelete},
+     * {@link AnyAppend}, {@link AnyGet}, and {@link AnyScan}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * AnyIncrement increment = AnyIncrement.of("row");
-     * assert increment.hashCode() == increment.val().hashCode(); // true (delegates to the wrapped Increment)
+     * assert increment.hashCode() == increment.hashCode(); // true (stable; identity-based)
      *
-     * // Increments with the same row key share the same hash code (columns are not considered)
+     * // Two distinct increments on the same row are not equal and need not share a hash code:
      * AnyIncrement a = AnyIncrement.of("row").addColumn("cf", "q", 1L);
      * AnyIncrement b = AnyIncrement.of("row").addColumn("cf", "q", 1L);
-     * a.equals(b);                         // true
-     * assert a.hashCode() == b.hashCode(); // true
+     * a.equals(b);                         // false
      * }</pre>
      *
      * @return the hash code value for this AnyIncrement
      * @see #equals(Object)
      */
-    @SuppressWarnings("deprecation")
     @Override
     public int hashCode() {
-        return increment().hashCode();
+        return System.identityHashCode(increment());
     }
 
     /**
      * Compares this AnyIncrement instance with another object for equality.
      *
-     * <p>Two AnyIncrement instances are considered equal if their underlying {@link Increment}
-     * objects are equal. HBase's {@code Increment.equals(Object)} compares the <b>row key only</b>
-     * &mdash; the queued column families, qualifiers, and increment amounts are <em>not</em>
-     * considered &mdash; so two increments on the same row are equal even when they hold different
-     * column increments, and two on different rows are unequal even when their columns are identical.</p>
+     * <p>Two {@code AnyIncrement} instances are equal if and only if they wrap the same underlying
+     * HBase {@link Increment} instance (identity-based, matching {@link AnyPut}, {@link AnyDelete},
+     * {@link AnyAppend}, {@link AnyGet}, and {@link AnyScan}). Two separately constructed increments
+     * on the same row are not equal.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -947,7 +952,7 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      *
      * AnyIncrement a = AnyIncrement.of("row").addColumn("cf", "q", 1L);
      * AnyIncrement b = AnyIncrement.of("row").addColumn("cf", "q", 1L);
-     * a.equals(b);                                 // returns true (same row key; columns are ignored)
+     * a.equals(b);                                 // returns false (distinct underlying Increments)
      *
      * // Edge: a non-AnyIncrement object and null are never equal
      * increment.equals("not an AnyIncrement");     // returns false
@@ -955,11 +960,11 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      * }</pre>
      *
      * @param obj the object to compare with
-     * @return {@code true} if the specified object is an {@code AnyIncrement} whose underlying {@code Increment} is equal (same row key), {@code false} otherwise
+     * @return {@code true} if {@code obj} is an {@code AnyIncrement} wrapping the same underlying
+     *         {@link Increment} instance; {@code false} otherwise
      * @see #hashCode()
      */
     @SuppressFBWarnings
-    @SuppressWarnings("deprecation")
     @Override
     public boolean equals(final Object obj) {
         if (this == obj) {
@@ -967,7 +972,7 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
         }
 
         if (obj instanceof final AnyIncrement other) {
-            return increment().equals(other.increment());
+            return increment() == other.increment();
         }
 
         return false;

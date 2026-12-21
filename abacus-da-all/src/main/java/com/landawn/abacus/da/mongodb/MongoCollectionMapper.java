@@ -42,9 +42,11 @@ import com.mongodb.MongoBulkWriteException;
 import com.mongodb.MongoException;
 import com.mongodb.MongoWriteException;
 import com.mongodb.bulk.BulkWriteResult;
+import com.mongodb.client.ChangeStreamIterable;
 import com.mongodb.client.model.BulkWriteOptions;
 import com.mongodb.client.model.CountOptions;
 import com.mongodb.client.model.DeleteOptions;
+import com.mongodb.client.model.EstimatedDocumentCountOptions;
 import com.mongodb.client.model.FindOneAndDeleteOptions;
 import com.mongodb.client.model.FindOneAndReplaceOptions;
 import com.mongodb.client.model.FindOneAndUpdateOptions;
@@ -356,7 +358,7 @@ public final class MongoCollectionMapper<T> {
      * Returns the total number of entities in the collection (blocking operation).
      *
      * <p>This method counts all entities of the mapped type in the collection.
-     * For large collections, consider using {@link MongoCollectionExecutor#estimatedDocumentCount() collectionExecutor().estimatedDocumentCount()} for better performance
+     * For large collections, consider using {@link #estimatedDocumentCount()} for better performance
      * when exact counts are not required.</p>
      *
      * <p><b>Note:</b> This method performs a blocking operation. To submit it to an executor, use
@@ -435,6 +437,52 @@ public final class MongoCollectionMapper<T> {
     public long count(final Bson filter, final CountOptions options)
             throws IllegalArgumentException, CodecConfigurationException, IllegalStateException, MongoException {
         return collectionExecutor.count(filter, options);
+    }
+
+    /**
+     * Returns an estimate of the number of documents in the collection based on collection metadata.
+     *
+     * <p>This method provides a fast approximation of document count using collection statistics
+     * rather than scanning all documents. It is significantly faster than {@link #count()} for large
+     * collections but may be less accurate, especially after recent write operations.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * MongoCollectionMapper<User> userMapper = mongoDB.collectionMapper(User.class);
+     * long approxUsers = userMapper.estimatedDocumentCount();
+     * }</pre>
+     *
+     * @return an estimated count of documents in the collection
+     * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
+     * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
+     * @see #estimatedDocumentCount(EstimatedDocumentCountOptions)
+     * @see #count()
+     */
+    public long estimatedDocumentCount() throws IllegalStateException, MongoException {
+        return collectionExecutor.estimatedDocumentCount();
+    }
+
+    /**
+     * Returns an estimated document count with additional options for controlling the estimation process.
+     *
+     * <p>This method allows customization of the estimation operation through {@link EstimatedDocumentCountOptions},
+     * such as a server-side time limit ({@code maxTime}) or command comment.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * EstimatedDocumentCountOptions options = new EstimatedDocumentCountOptions().maxTime(5, TimeUnit.SECONDS);
+     * long estimate = userMapper.estimatedDocumentCount(options);
+     * }</pre>
+     *
+     * @param options configuration options for the estimation operation; may be null (default options)
+     * @return an estimated count of documents in the collection
+     * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
+     * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
+     * @see EstimatedDocumentCountOptions
+     * @see #estimatedDocumentCount()
+     */
+    public long estimatedDocumentCount(final EstimatedDocumentCountOptions options) throws IllegalStateException, MongoException {
+        return collectionExecutor.estimatedDocumentCount(options);
     }
 
     /**
@@ -1790,6 +1838,7 @@ public final class MongoCollectionMapper<T> {
      * @see Date
      * @see #queryForSingleValue(String, Bson, Class)
      */
+    @Beta
     public <V extends Date> Nullable<V> queryForDate(final String propName, final Bson filter, final Class<V> valueType)
             throws IllegalArgumentException, CodecConfigurationException, IllegalStateException, MongoException, ClassCastException, RuntimeException {
         return collectionExecutor.queryForDate(propName, filter, valueType);
@@ -2013,7 +2062,7 @@ public final class MongoCollectionMapper<T> {
 
     /**
      * Executes a paginated query with field projection and returns results as a Dataset.
-     * 
+     *
      * <p>This method performs a find operation with field projection and pagination, returning
      * a subset of matching documents as a Dataset. Pagination parameters control which portion
      * of the result set is returned, enabling efficient processing of large collections in chunks.
@@ -2052,7 +2101,7 @@ public final class MongoCollectionMapper<T> {
 
     /**
      * Executes a sorted query with field projection and returns results as a Dataset.
-     * 
+     *
      * <p>This method performs a find operation with field projection and sorting, returning
      * ordered results as a Dataset. The sort parameter determines the order of documents
      * in the result set, which is essential for consistent data processing and reporting.
@@ -2092,7 +2141,7 @@ public final class MongoCollectionMapper<T> {
 
     /**
      * Executes a paginated and sorted query with field projection returning results as a Dataset.
-     * 
+     *
      * <p>Returns one page in the requested order. Use a unique tie-breaker to order equal sort keys.
      * A dotted field name such as {@code "address.city"} becomes a column holding the nested value.</p>
      *
@@ -2132,11 +2181,11 @@ public final class MongoCollectionMapper<T> {
 
     /**
      * Executes a sorted query with BSON projection and returns results as a Dataset.
-     * 
+     *
      * <p>This method uses BSON-based projection for advanced field selection and transformation,
      * including computed fields, subdocument selection, and field exclusion. BSON projection
      * provides more flexibility than simple field name lists for complex data transformations.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Bson projection = Projections.fields(
@@ -2175,11 +2224,11 @@ public final class MongoCollectionMapper<T> {
 
     /**
      * Executes a paginated and sorted query with BSON projection returning results as a Dataset.
-     * 
+     *
      * <p>This method provides maximum query flexibility using BSON-based projection with
      * pagination and sorting. It enables sophisticated data retrieval scenarios with computed
      * fields, complex transformations, and precise data windowing in a single operation.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Bson projection = Projections.fields(
@@ -2220,12 +2269,12 @@ public final class MongoCollectionMapper<T> {
     }
 
     /**
-     * Creates a stream of entities matching the specified filter criteria.
+     * Creates a stream of all entities in the collection.
      *
-     * <p>This method performs a find operation and returns a Stream of entities of the mapped type.
-     * Streaming is memory-efficient for processing large result sets as entities are loaded and
-     * converted on-demand. The stream should be closed after use to free database resources.</p>
-     * 
+     * <p>This method streams every document in the collection and converts each to the mapped entity type
+     * on demand. The returned stream should be closed after use (for example, in a try-with-resources block)
+     * to release the underlying database cursor.</p>
+     *
      * <p>An object-array or {@link Collection} {@code T} (such as {@code Object[]}) receives each document's field values
      * positionally ({@code {_id: 7, a: 1}} as {@code [7, 1]}), whereas {@code list} reads the sole non-{@code _id} field; see
      * {@link MongoCollectionExecutor#list(Collection, Bson, Bson, int, int, Class)}.</p>
@@ -2233,7 +2282,40 @@ public final class MongoCollectionMapper<T> {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MongoCollectionMapper<User> mapper = mongoDB.collectionMapper(User.class);
-     * 
+     * try (Stream<User> allUsers = mapper.stream()) {
+     *     allUsers.forEach(user -> processUser(user));
+     * }
+     * }</pre>
+     *
+     * <p>The cursor is opened by this call. Further MongoDB, decoding, or result conversion failures can occur while consuming the returned
+     * stream.</p>
+     *
+     * @return a Stream of all entities in the collection
+     * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
+     * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
+     * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
+     * @see #stream(Bson)
+     * @see Stream
+     */
+    public Stream<T> stream() throws CodecConfigurationException, IllegalStateException, MongoException {
+        return collectionExecutor.stream(rowType);
+    }
+
+    /**
+     * Creates a stream of entities matching the specified filter criteria.
+     *
+     * <p>This method performs a find operation and returns a Stream of entities of the mapped type.
+     * Streaming is memory-efficient for processing large result sets as entities are loaded and
+     * converted on-demand. The stream should be closed after use to free database resources.</p>
+     *
+     * <p>An object-array or {@link Collection} {@code T} (such as {@code Object[]}) receives each document's field values
+     * positionally ({@code {_id: 7, a: 1}} as {@code [7, 1]}), whereas {@code list} reads the sole non-{@code _id} field; see
+     * {@link MongoCollectionExecutor#list(Collection, Bson, Bson, int, int, Class)}.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * MongoCollectionMapper<User> mapper = mongoDB.collectionMapper(User.class);
+     *
      * // Stream active users for processing (close it to free the underlying cursor):
      * try (Stream<User> userStream = mapper.stream(Filters.eq("status", "active"))) { // returns a lazy Stream
      *     userStream
@@ -2271,7 +2353,7 @@ public final class MongoCollectionMapper<T> {
      * <p>This method performs a find operation with pagination and returns a Stream of entities.
      * Streaming with pagination is useful for processing specific ranges of large result sets
      * memory-efficiently while maintaining precise control over the data window.</p>
-     * 
+     *
      * <p>An object-array or {@link Collection} {@code T} (such as {@code Object[]}) receives each document's field values
      * positionally ({@code {_id: 7, a: 1}} as {@code [7, 1]}), whereas {@code list} reads the sole non-{@code _id} field; see
      * {@link MongoCollectionExecutor#list(Collection, Bson, Bson, int, int, Class)}.</p>
@@ -2280,7 +2362,7 @@ public final class MongoCollectionMapper<T> {
      * <pre>{@code
      * MongoCollectionMapper<Order> mapper = mongoDB.collectionMapper(Order.class);
      * Bson filter = Filters.gte("orderDate", LocalDate.now().minusDays(7));
-     * 
+     *
      * // Process the second batch of recent orders (rows 101-200):
      * try (Stream<Order> orderStream = mapper.stream(filter, 100, 100)) { // returns a lazy Stream, skip 100 limit 100
      *     double avgValue = orderStream
@@ -2316,7 +2398,7 @@ public final class MongoCollectionMapper<T> {
      * <p>This method combines filtering and field projection to stream entities with only
      * the specified fields populated. This reduces memory usage and network bandwidth,
      * making it ideal for processing large datasets where only specific fields are needed.</p>
-     * 
+     *
      * <p>An object-array or {@link Collection} {@code T} (such as {@code Object[]}) receives each document's field values
      * positionally ({@code {_id: 7, a: 1}} as {@code [7, 1]}), whereas {@code list} reads the sole non-{@code _id} field; see
      * {@link MongoCollectionExecutor#list(Collection, Bson, Bson, int, int, Class)}.</p>
@@ -2326,7 +2408,7 @@ public final class MongoCollectionMapper<T> {
      * MongoCollectionMapper<User> mapper = mongoDB.collectionMapper(User.class);
      * Collection<String> fields = Arrays.asList("email", "preferences.newsletter");
      * Bson filter = Filters.eq("preferences.newsletter", true);
-     * 
+     *
      * // Stream newsletter subscribers with only the projected fields populated:
      * try (Stream<User> subscriberStream = mapper.stream(fields, filter)) { // returns a lazy Stream
      *     subscriberStream
@@ -2360,7 +2442,7 @@ public final class MongoCollectionMapper<T> {
      * <p>This method combines field projection and pagination to stream a specific range
      * of entities with only selected fields populated. This provides maximum efficiency
      * for processing bounded subsets of large collections with minimal data transfer.</p>
-     * 
+     *
      * <p>An object-array or {@link Collection} {@code T} (such as {@code Object[]}) receives each document's field values
      * positionally ({@code {_id: 7, a: 1}} as {@code [7, 1]}), whereas {@code list} reads the sole non-{@code _id} field; see
      * {@link MongoCollectionExecutor#list(Collection, Bson, Bson, int, int, Class)}.</p>
@@ -2370,7 +2452,7 @@ public final class MongoCollectionMapper<T> {
      * MongoCollectionMapper<Product> mapper = mongoDB.collectionMapper(Product.class);
      * Collection<String> fields = Arrays.asList("name", "price", "category");
      * Bson filter = Filters.lt("price", 100.0);
-     * 
+     *
      * // Process affordable products, first 500 only:
      * try (Stream<Product> productStream = mapper.stream(fields, filter, 0, 500)) { // returns a lazy Stream, limit 500
      *     Map<String, Long> categoryCount = productStream
@@ -2378,7 +2460,7 @@ public final class MongoCollectionMapper<T> {
      *             Product::getCategory,
      *             Collectors.counting()
      *         ));
-     *     categoryCount.forEach((cat, count) -> 
+     *     categoryCount.forEach((cat, count) ->
      *         System.out.println(cat + ": " + count + " affordable items"));
      * }
      * }</pre>
@@ -2409,7 +2491,7 @@ public final class MongoCollectionMapper<T> {
      * Creates a stream of entities with field projection and sorting.
      *
      * <p>Streams the selected fields in the requested order. Equal sort keys may arrive in any order.</p>
-     * 
+     *
      * <p>An object-array or {@link Collection} {@code T} (such as {@code Object[]}) receives each document's field values
      * positionally ({@code {_id: 7, a: 1}} as {@code [7, 1]}), whereas {@code list} reads the sole non-{@code _id} field; see
      * {@link MongoCollectionExecutor#list(Collection, Bson, Bson, int, int, Class)}.</p>
@@ -2420,7 +2502,7 @@ public final class MongoCollectionMapper<T> {
      * Collection<String> fields = Arrays.asList("title", "publishedAt", "viewCount");
      * Bson filter = Filters.eq("status", "published");
      * Bson sort = Sorts.descending("publishedAt");   // Latest first
-     * 
+     *
      * // Stream articles newest-first, take the top 50:
      * try (Stream<Article> articleStream = mapper.stream(fields, filter, sort)) { // returns a lazy, sorted Stream
      *     articleStream
@@ -2455,7 +2537,7 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>Opens a cursor for the requested page and converts each document as the stream is consumed.
      * Close the stream after use, including when iteration stops early.</p>
-     * 
+     *
      * <p>An object-array or {@link Collection} {@code T} (such as {@code Object[]}) receives each document's field values
      * positionally ({@code {_id: 7, a: 1}} as {@code [7, 1]}), whereas {@code list} reads the sole non-{@code _id} field; see
      * {@link MongoCollectionExecutor#list(Collection, Bson, Bson, int, int, Class)}.</p>
@@ -2466,7 +2548,7 @@ public final class MongoCollectionMapper<T> {
      * Collection<String> fields = Arrays.asList("amount", "timestamp", "accountId");
      * Bson filter = Filters.gte("amount", 1000.0);   // High-value transactions
      * Bson sort = Sorts.descending("timestamp", "_id");     // Most recent first
-     * 
+     *
      * // Process recent high-value transactions in batches:
      * int batchSize = 100;
      * for (int page = 0; page < 10; page++) {
@@ -2519,7 +2601,7 @@ public final class MongoCollectionMapper<T> {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MongoCollectionMapper<Order> mapper = mongoDB.collectionMapper(Order.class);
-     * 
+     *
      * // Complex projection with computed total:
      * Bson projection = Projections.fields(
      *     Projections.include("customerId", "items"),
@@ -2527,7 +2609,7 @@ public final class MongoCollectionMapper<T> {
      * );
      * Bson filter = Filters.gte("orderDate", LocalDate.now().minusMonths(1));
      * Bson sort = Sorts.descending("orderDate", "_id"); // Sort on stored fields before computing the total.
-     * 
+     *
      * // Stream high-value recent orders, with a computed total per order:
      * try (Stream<Order> orderStream = mapper.stream(projection, filter, sort)) { // returns a lazy, sorted Stream
      *     orderStream
@@ -2574,7 +2656,7 @@ public final class MongoCollectionMapper<T> {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MongoCollectionMapper<Analytics> mapper = mongoDB.collectionMapper(Analytics.class);
-     * 
+     *
      * // Compute a total for each of the 100 most recently active users.
      * Bson projection = Projections.fields(
      *     Projections.include("userId", "events"),
@@ -2608,6 +2690,57 @@ public final class MongoCollectionMapper<T> {
     public Stream<T> stream(final Bson projection, final Bson filter, final Bson sort, final int offset, final int count)
             throws IllegalArgumentException, CodecConfigurationException, IllegalStateException, MongoException {
         return collectionExecutor.stream(projection, filter, sort, offset, count, rowType);
+    }
+
+    /**
+     * Creates a change stream to monitor collection changes, decoding each change event's full document as the mapped entity type.
+     *
+     * <p>The iterated elements are {@code ChangeStreamDocument<T>} change events whose {@code fullDocument}
+     * is decoded as {@code T}. Requires a MongoDB replica set or sharded cluster.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * MongoCollectionMapper<User> mapper = mongoDB.collectionMapper(User.class);
+     * mapper.watch().forEach(change -> processUserChange(change));
+     * }</pre>
+     *
+     * <p>The returned change-stream iterable executes when its cursor is opened or consumed. A {@link MongoException} from that operation is
+     * raised by cursor creation or iteration.</p>
+     *
+     * @return a typed {@link ChangeStreamIterable} for monitoring collection changes
+     * @throws CodecConfigurationException if the codec registry of the underlying collection has no codec for the mapped entity type
+     * @see #watch(List)
+     * @see ChangeStreamIterable
+     */
+    public ChangeStreamIterable<T> watch() throws CodecConfigurationException {
+        return collectionExecutor.watch(rowType);
+    }
+
+    /**
+     * Creates a change stream with an aggregation pipeline, decoding each change event's full document as the mapped entity type.
+     *
+     * <p>The iterated elements are {@code ChangeStreamDocument<T>} change events whose {@code fullDocument}
+     * is decoded as {@code T}. Allows filtering and transforming change events using an aggregation pipeline.</p>
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * List<Bson> pipeline = Arrays.asList(Aggregates.match(Filters.eq("fullDocument.status", "active")));
+     * mapper.watch(pipeline).forEach(change -> processUserChange(change));
+     * }</pre>
+     *
+     * <p>The returned change-stream iterable executes when its cursor is opened or consumed. A {@link MongoException} from that operation is
+     * raised by cursor creation or iteration. A {@code null} stage in {@code pipeline} is not rejected by this call: the driver throws an
+     * {@link IllegalArgumentException} when the cursor is opened, before contacting a server.</p>
+     *
+     * @param pipeline aggregation pipeline to apply to change events (must not be null)
+     * @return a filtered and typed {@link ChangeStreamIterable} for monitoring collection changes
+     * @throws IllegalArgumentException if {@code pipeline} is null
+     * @throws CodecConfigurationException if the codec registry of the underlying collection has no codec for the mapped entity type
+     * @see #watch()
+     * @see ChangeStreamIterable
+     */
+    public ChangeStreamIterable<T> watch(final List<? extends Bson> pipeline) throws IllegalArgumentException, CodecConfigurationException {
+        return collectionExecutor.watch(pipeline, rowType);
     }
 
     /**
@@ -2733,14 +2866,14 @@ public final class MongoCollectionMapper<T> {
 
     /**
      * Inserts multiple entities into the collection with additional options.
-     * 
+     *
      * <p>This method inserts multiple entities in a batch operation with fine-grained control
      * through InsertManyOptions. Options allow configuration of ordered/unordered inserts and
      * bypass document validation. Write concern is configured on the underlying collection, not
      * on InsertManyOptions. As with {@link #insertMany(Collection)}, {@link Document} entities are passed
      * through and receive generated {@code _id}s in place; bean (and other non-{@code Document}) entities
      * are converted to new documents and do not.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * List<Product> products = loadProductsFromFile();
@@ -2820,12 +2953,12 @@ public final class MongoCollectionMapper<T> {
 
     /**
      * Updates a single entity identified by ObjectId with the specified update operations.
-     * 
+     *
      * <p>This method updates a single entity matching the provided ObjectId. The update entity
      * contains the fields to modify; the entity is converted to a {@code $set} update (null-valued
      * properties are dropped); see {@link #updateOne(String, Object)}.
      * This is the most direct way to update a known entity by its database identifier.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ObjectId id = new ObjectId("507f1f77bcf86cd799439011");
@@ -2856,13 +2989,13 @@ public final class MongoCollectionMapper<T> {
 
     /**
      * Updates a single entity matching the filter with the specified update operations.
-     * 
+     *
      * <p>This method updates the first entity matching the provided filter. The update entity
      * specifies which fields to modify. If multiple documents match the filter, only the first
      * one found will be updated. Use updateMany for updating multiple documents. The update
      * payload undergoes the same {@code $set}-wrapping conversion documented by
      * {@link #updateOne(String, Object)}.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * User updates = new User();
@@ -2893,12 +3026,12 @@ public final class MongoCollectionMapper<T> {
 
     /**
      * Updates a single entity matching the filter with additional update options.
-     * 
+     *
      * <p>This method provides fine-grained control over single entity updates through UpdateOptions.
      * Options enable upsert operations (insert if not found), array filters for nested updates,
      * and collation for language-specific matching. Write concern is configured on the underlying
      * collection, not on UpdateOptions.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * UpdateOptions options = new UpdateOptions()
@@ -2934,7 +3067,7 @@ public final class MongoCollectionMapper<T> {
 
     /**
      * Updates a single entity using multiple update entities as a pipeline.
-     * 
+     *
      * <p>This method applies multiple mapped entities in sequence as an aggregation-update
      * pipeline. Each ordinary entity is written as a literal {@code $set} stage: every value is wrapped in
      * {@code $literal} and stored as given, as by {@link #updateOne(Bson, Object)}, so text such as {@code "$other"}
@@ -2948,7 +3081,7 @@ public final class MongoCollectionMapper<T> {
      * {@code $replaceRoot}/{@code $replaceWith} stages are permitted. A plain entity is converted
      * to a {@code $set} stage. Classic update operators such as {@code $inc}, {@code $push}, and
      * {@code $currentDate} are not valid pipeline stages.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * User processedUpdate = new User();
@@ -2980,14 +3113,14 @@ public final class MongoCollectionMapper<T> {
 
     /**
      * Updates a single entity using multiple update entities with additional options.
-     * 
+     *
      * <p>This method combines pipeline-based updates with UpdateOptions for maximum flexibility.
      * Pipeline updates allow complex transformations while options provide control over upsert
      * behavior, validation, and other advanced update features.</p>
      *
      * <p>This overload uses the same aggregation-update pipeline, literal entity values and permitted-stage
      * restrictions documented by {@link #updateOne(Bson, Collection)}.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * UpdateOptions options = new UpdateOptions().upsert(true);
@@ -3059,11 +3192,11 @@ public final class MongoCollectionMapper<T> {
 
     /**
      * Updates all entities matching the filter with additional update options.
-     * 
+     *
      * <p>This method provides fine-grained control over bulk updates through UpdateOptions.
      * Options enable upsert operations, array filters for nested updates, validation bypass, and
      * collation. Write concern is configured on the underlying collection, not on UpdateOptions.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * UpdateOptions options = new UpdateOptions()
@@ -3096,7 +3229,7 @@ public final class MongoCollectionMapper<T> {
 
     /**
      * Updates all entities matching the filter using multiple update entities as a pipeline.
-     * 
+     *
      * <p>This method applies a pipeline of mapped entities to all matching documents. Each ordinary
      * entity is written as a literal {@code $set} stage, its values stored as given (as by
      * {@link #updateMany(Bson, Object)}), exactly as described for {@link #updateOne(Bson, Collection)}. If the mapper's
@@ -3108,7 +3241,7 @@ public final class MongoCollectionMapper<T> {
      * {@code $replaceRoot}/{@code $replaceWith} stages are permitted. A plain entity is converted
      * to a {@code $set} stage. Classic update operators such as {@code $inc}, {@code $push}, and
      * {@code $currentDate} are not valid pipeline stages.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Order processedUpdate = new Order();
@@ -3140,14 +3273,14 @@ public final class MongoCollectionMapper<T> {
 
     /**
      * Updates all entities matching the filter using a pipeline with additional options.
-     * 
+     *
      * <p>This method combines pipeline-based bulk updates with UpdateOptions for maximum control.
      * It enables complex multi-stage transformations across multiple documents with fine-grained
      * control over the update behavior.</p>
      *
      * <p>This overload uses the same aggregation-update pipeline, literal entity values and permitted-stage
      * restrictions documented by {@link #updateMany(Bson, Collection)}.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * UpdateOptions options = new UpdateOptions()
@@ -3179,13 +3312,13 @@ public final class MongoCollectionMapper<T> {
 
     /**
      * Replaces a single entity identified by ObjectId string with a new entity.
-     * 
+     *
      * <p>This method completely replaces an existing entity with a new one, removing all
      * existing fields and replacing them with the fields from the replacement entity. MongoDB retains
      * the matched document's {@code _id} when the replacement omits it; a supplied id must equal the
      * existing value or the server rejects the replacement. This differs from update operations which
      * modify specific fields.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * String userId = "507f1f77bcf86cd799439011";
@@ -3218,11 +3351,11 @@ public final class MongoCollectionMapper<T> {
 
     /**
      * Replaces a single entity identified by ObjectId with a new entity.
-     * 
+     *
      * <p>This method completely replaces an existing entity identified by its ObjectId.
      * All existing fields except _id are removed and replaced with fields from the
      * replacement entity. Use update operations to modify specific fields instead.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ObjectId id = new ObjectId("507f1f77bcf86cd799439011");
@@ -3252,11 +3385,11 @@ public final class MongoCollectionMapper<T> {
 
     /**
      * Replaces a single entity matching the filter with a new entity.
-     * 
+     *
      * <p>This method finds the first entity matching the filter and completely replaces it
      * with the replacement entity. All existing fields except _id are removed. If multiple
      * documents match, only the first one found is replaced.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Customer newCustomer = createCustomerFromForm();
@@ -3286,11 +3419,11 @@ public final class MongoCollectionMapper<T> {
 
     /**
      * Replaces a single entity matching the filter with additional replace options.
-     * 
+     *
      * <p>This method provides fine-grained control over replacement operations through ReplaceOptions.
      * Options enable upsert behavior (insert if not found), bypass validation, and specify
      * collation for language-specific matching.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ReplaceOptions options = new ReplaceOptions()
@@ -3325,9 +3458,9 @@ public final class MongoCollectionMapper<T> {
 
     /**
      * Deletes a single entity identified by ObjectId string.
-     * 
+     *
      * <p>Deletes the document with this identifier using the collection's configured write concern.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * String userId = "507f1f77bcf86cd799439011";
@@ -3354,11 +3487,11 @@ public final class MongoCollectionMapper<T> {
 
     /**
      * Deletes a single entity identified by ObjectId.
-     * 
+     *
      * <p>This method deletes a single entity from the collection using its ObjectId.
      * This provides type-safe deletion when working directly with ObjectId instances
      * rather than string representations.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ObjectId id = new ObjectId("507f1f77bcf86cd799439011");
@@ -3383,11 +3516,11 @@ public final class MongoCollectionMapper<T> {
 
     /**
      * Deletes a single entity matching the specified filter.
-     * 
+     *
      * <p>This method deletes the first entity that matches the provided filter criteria.
      * If multiple documents match the filter, only the first one found is deleted.
      * Use deleteMany to delete all matching documents.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Only the FIRST matching document is deleted, even if many match:
@@ -3416,11 +3549,11 @@ public final class MongoCollectionMapper<T> {
 
     /**
      * Deletes a single entity matching the filter with additional delete options.
-     * 
+     *
      * <p>This method provides fine-grained control over single entity deletion through DeleteOptions.
      * Options allow specification of collation for language-specific matching and hints for
      * index usage optimization.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DeleteOptions options = new DeleteOptions()
@@ -3482,11 +3615,11 @@ public final class MongoCollectionMapper<T> {
 
     /**
      * Deletes all entities matching the filter with additional delete options.
-     * 
+     *
      * <p>This method provides fine-grained control over bulk deletion through DeleteOptions.
      * Options enable collation for language-specific matching and index hints for
      * performance optimization when deleting large numbers of documents.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * DeleteOptions options = new DeleteOptions()
@@ -3554,13 +3687,13 @@ public final class MongoCollectionMapper<T> {
 
     /**
      * Performs a bulk insert of entities with additional bulk write options.
-     * 
+     *
      * <p>This method provides fine-grained control over bulk insert operations through
      * BulkWriteOptions. Options enable ordered/unordered execution and validation bypass. Write
      * concern is configured on the underlying collection, not on BulkWriteOptions. Generated {@code _id}s are
      * handled as in {@link #bulkInsert(Collection)}: {@link Document} entities receive them in place, converted
      * bean (and other non-{@code Document}) entities do not.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BulkWriteOptions options = new BulkWriteOptions()
@@ -3590,11 +3723,11 @@ public final class MongoCollectionMapper<T> {
 
     /**
      * Executes a bulk write operation with mixed write models.
-     * 
+     *
      * <p>This method performs multiple write operations (insert, update, replace, delete)
      * in a single bulk operation. It provides maximum flexibility for complex batch
      * operations that involve different types of modifications.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * List<WriteModel<Document>> operations = Arrays.asList(
@@ -3624,12 +3757,12 @@ public final class MongoCollectionMapper<T> {
 
     /**
      * Executes a bulk write operation with mixed write models and additional options.
-     * 
+     *
      * <p>This method combines the flexibility of mixed bulk operations with fine-grained
      * control through BulkWriteOptions. It enables complex batch processing with custom ordering
      * and validation bypass. Write concern is configured on the underlying collection, not on
      * BulkWriteOptions.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BulkWriteOptions options = new BulkWriteOptions()
@@ -4052,13 +4185,11 @@ public final class MongoCollectionMapper<T> {
      * @see Stream
      */
     public Stream<T> distinct(final String fieldName) throws IllegalArgumentException, CodecConfigurationException, IllegalStateException, MongoException {
-        N.checkArgNotEmpty(fieldName, cs.fieldName);
-
         return collectionExecutor.aggregate(MongoCollectionSupport.distinctPipeline(fieldName, null, singleValueRowType, excludeNullDistinctGroup), rowType);
     }
 
     private static boolean isSingleValueRowType(final Class<?> rowType) {
-        return !rowType.isAssignableFrom(Document.class) && MongoCollectionSupport.isSingleValueType(rowType);
+        return MongoCollectionSupport.isSingleValueRowType(rowType);
     }
 
     /**

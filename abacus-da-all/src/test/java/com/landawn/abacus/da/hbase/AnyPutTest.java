@@ -581,20 +581,20 @@ public class AnyPutTest extends TestBase {
 
     @Test
     public void testOf_byteBufferRowKey() {
-        ByteBuffer rowBuf = ByteBuffer.wrap(Bytes.toBytes("row-bb"));
+        ByteBuffer rowBuf = ByteBuffer.wrap(Bytes.toBytes("xxrow-bb")).position(2);
         AnyPut put = AnyPut.of(rowBuf);
         assertArrayEquals(Bytes.toBytes("row-bb"), put.getRow());
-        assertEquals(rowBuf.limit(), rowBuf.position());
+        assertEquals(2, rowBuf.position(), "ByteBuffer.position() must be preserved");
     }
 
     @Test
     public void testOf_byteBufferRowKeyWithTimestamp() {
-        ByteBuffer rowBuf = ByteBuffer.wrap(Bytes.toBytes("row-bb-ts"));
+        ByteBuffer rowBuf = ByteBuffer.wrap(Bytes.toBytes("yyrow-bb-ts")).position(2);
         long ts = 555L;
         AnyPut put = AnyPut.of(rowBuf, ts);
         assertArrayEquals(Bytes.toBytes("row-bb-ts"), put.getRow());
         assertEquals(ts, put.getTimestamp());
-        assertEquals(rowBuf.limit(), rowBuf.position());
+        assertEquals(2, rowBuf.position(), "ByteBuffer.position() must be preserved");
     }
 
     @Test
@@ -1536,5 +1536,157 @@ public class AnyPutTest extends TestBase {
         public String getOwn() {
             return own;
         }
+    }
+
+    @Test
+    public void testAdd_cellRejectsDeleteMarkerAndOversizedFamilyWhilePreservingWrongRowPrecedence() {
+        final byte[] row = Bytes.toBytes("row");
+        final Cell deleteMarker = new KeyValue(row, Bytes.toBytes("cf"), Bytes.toBytes("q"), 1L, KeyValue.Type.DeleteColumn);
+        final Cell wrongRowDelete = new KeyValue(Bytes.toBytes("other"), Bytes.toBytes("cf"), Bytes.toBytes("q"), 1L, KeyValue.Type.DeleteFamily);
+
+        final AnyPut put = AnyPut.of(row);
+        assertThrows(IllegalArgumentException.class, () -> put.add(deleteMarker));
+        assertTrue(put.isEmpty());
+        assertThrows(org.apache.hadoop.hbase.client.WrongRowIOException.class, () -> put.add(wrongRowDelete));
+
+        // Signed byte (byte) 128 == -128 represents unsigned family length 128 (> Byte.MAX_VALUE).
+        final Cell oversizedFamily = new org.apache.hadoop.hbase.KeyValue(row, Bytes.toBytes("cf"), Bytes.toBytes("q"), 1L, Bytes.toBytes("v")) {
+            @Override
+            public byte getFamilyLength() {
+                return (byte) 128;
+            }
+        };
+        final IllegalArgumentException familyEx = assertThrows(IllegalArgumentException.class, () -> put.add(oversizedFamily));
+        assertEquals("Family > " + Byte.MAX_VALUE, familyEx.getMessage());
+
+        final Cell wrongRowOversized = new org.apache.hadoop.hbase.KeyValue(Bytes.toBytes("other"), Bytes.toBytes("cf"), Bytes.toBytes("q"), 1L,
+                Bytes.toBytes("v")) {
+            @Override
+            public byte getFamilyLength() {
+                return (byte) 128;
+            }
+        };
+        assertThrows(org.apache.hadoop.hbase.client.WrongRowIOException.class, () -> put.add(wrongRowOversized));
+    }
+
+    @Test
+    public void testAddColumn_validatesFamilyAndTimestampBeforeConvertingValue() {
+        final Object explodingValue = new Object() {
+            @Override
+            public String toString() {
+                throw new AssertionError("value should not be converted when family or timestamp is invalid");
+            }
+        };
+        final AnyPut put = AnyPut.of("row");
+        assertThrows(IllegalArgumentException.class, () -> put.addColumn((String) null, "q", explodingValue));
+        assertThrows(IllegalArgumentException.class, () -> put.addColumn("", "q", explodingValue));
+        assertThrows(IllegalArgumentException.class, () -> put.addColumn("f".repeat(128), "q", explodingValue));
+        assertThrows(IllegalArgumentException.class, () -> put.addColumn((String) null, "q", 1L, explodingValue));
+        assertThrows(IllegalArgumentException.class, () -> put.addColumn("cf", "q", -1L, explodingValue));
+    }
+
+    @Test
+    public void testOf_byteArrayStillDefensivelyCopiedAndNonByteArrayKeysWork() {
+        final byte[] raw = Bytes.toBytes("mutable-key");
+        final AnyPut fromRaw = AnyPut.of(raw);
+        final AnyPut fromWrapped = AnyPut.of(java.util.Optional.of(raw));
+        final AnyPut fromRawTs = AnyPut.of(raw, 10L);
+        raw[0] = (byte) 'X';
+
+        assertArrayEquals(Bytes.toBytes("mutable-key"), fromRaw.getRow());
+        assertArrayEquals(Bytes.toBytes("mutable-key"), fromWrapped.getRow());
+        assertArrayEquals(Bytes.toBytes("mutable-key"), fromRawTs.getRow());
+
+        final java.util.UUID uuid = java.util.UUID.randomUUID();
+        assertArrayEquals(Bytes.toBytes("12345"), AnyPut.of(12345L).getRow());
+        assertArrayEquals(Bytes.toBytes(uuid.toString()), AnyPut.of(uuid, 20L).getRow());
+        assertArrayEquals(Bytes.toBytes("12345"), AnyPut.of(12345L, false).getRow());
+    }
+
+    @Test
+    public void testCreate_distinctVersionRunsDetectsDuplicateAcrossNonAdjacentRuns() {
+        final MultiVersionRunEntity valid = new MultiVersionRunEntity();
+        valid.setId("r1");
+        valid.setA(Arrays.asList(com.landawn.abacus.util.HBaseColumn.valueOf("a1", 1L), com.landawn.abacus.util.HBaseColumn.valueOf("a2", 2L),
+                com.landawn.abacus.util.HBaseColumn.valueOf("a3", 3L), com.landawn.abacus.util.HBaseColumn.valueOf("a4", 4L),
+                com.landawn.abacus.util.HBaseColumn.valueOf("a5", 5L)));
+        valid.setB(Arrays.asList(com.landawn.abacus.util.HBaseColumn.valueOf("b1", 1L), com.landawn.abacus.util.HBaseColumn.valueOf("b2", 2L),
+                com.landawn.abacus.util.HBaseColumn.valueOf("b3", 3L), com.landawn.abacus.util.HBaseColumn.valueOf("b4", 4L),
+                com.landawn.abacus.util.HBaseColumn.valueOf("b5", 5L)));
+        valid.setC(com.landawn.abacus.util.HBaseColumn.valueOf("c1", 99L));
+
+        final AnyPut ok = AnyPut.create(valid);
+        assertEquals(11, ok.size());
+
+        // Non-adjacent recurrence of qualifier "a" with a distinct timestamp succeeds via fallback check.
+        valid.setZ(com.landawn.abacus.util.HBaseColumn.valueOf("a99", 99L));
+        assertEquals(12, AnyPut.create(valid).size());
+
+        // Non-adjacent recurrence of qualifier "a" with a duplicate timestamp must be rejected.
+        final MultiVersionRunEntity duplicate = new MultiVersionRunEntity();
+        duplicate.setId("r2");
+        duplicate.setA(valid.getA());
+        duplicate.setB(valid.getB());
+        duplicate.setC(valid.getC());
+        duplicate.setZ(com.landawn.abacus.util.HBaseColumn.valueOf("dup", 3L));
+        assertThrows(IllegalArgumentException.class, () -> AnyPut.create(duplicate));
+    }
+
+    @ColumnFamily("cf")
+    public static class MultiVersionRunEntity {
+        @Id
+        private String id;
+        private List<com.landawn.abacus.util.HBaseColumn<String>> a;
+        private List<com.landawn.abacus.util.HBaseColumn<String>> b;
+        private com.landawn.abacus.util.HBaseColumn<String> c;
+        @Column(name = "a")
+        private com.landawn.abacus.util.HBaseColumn<String> z;
+
+        public String getId() {
+            return id;
+        }
+
+        public void setId(final String id) {
+            this.id = id;
+        }
+
+        public List<com.landawn.abacus.util.HBaseColumn<String>> getA() {
+            return a;
+        }
+
+        public void setA(final List<com.landawn.abacus.util.HBaseColumn<String>> a) {
+            this.a = a;
+        }
+
+        public List<com.landawn.abacus.util.HBaseColumn<String>> getB() {
+            return b;
+        }
+
+        public void setB(final List<com.landawn.abacus.util.HBaseColumn<String>> b) {
+            this.b = b;
+        }
+
+        public com.landawn.abacus.util.HBaseColumn<String> getC() {
+            return c;
+        }
+
+        public void setC(final com.landawn.abacus.util.HBaseColumn<String> c) {
+            this.c = c;
+        }
+
+        public com.landawn.abacus.util.HBaseColumn<String> getZ() {
+            return z;
+        }
+
+        public void setZ(final com.landawn.abacus.util.HBaseColumn<String> z) {
+            this.z = z;
+        }
+    }
+
+    @Test
+    public void testSetAttribute_nullNameThrowsIae() {
+        final AnyPut put = AnyPut.of("row");
+        assertThrows(IllegalArgumentException.class, () -> put.setAttribute(null, Bytes.toBytes("v")));
+        assertThrows(IllegalArgumentException.class, () -> put.setAttribute(null, (Object) "v"));
     }
 }

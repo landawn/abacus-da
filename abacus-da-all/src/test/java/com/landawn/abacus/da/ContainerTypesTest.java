@@ -37,7 +37,7 @@ class ContainerTypesTest {
             final var type = (Type<?>) Proxy.newProxyInstance(Type.class.getClassLoader(), new Class<?>[] { Type.class }, (proxy, method, args) -> {
                 throw new AssertionError("Unexpected call to " + method);
             });
-            final int slot = System.identityHashCode(type) & (slots.length - 1);
+            final int slot = ContainerTypes.Cache.slot(type);
             if (slots[slot] != null) {
                 final Type<?> first = slots[slot];
                 final Object a = new Object();
@@ -384,6 +384,62 @@ class ContainerTypesTest {
         Values<Long, ?> dependentList;
         Growing<Long> growing;
         Growing<List<Long>> next;
+        GenericFields<?>.Items openItems;
+        BoundToInner<?> openBoundToInner;
+        GenericFields<Long>.Rows[] ownerRowsArray;
+        List<? extends Iterable<Long>> wildcardIterables;
+    }
+
+    static class BoundToInner<R extends GenericFields<Long>.Rows> extends ArrayList<R> {
+    }
+
+    static class BadOwnerRows extends ArrayList<ByName<Long>> {
+    }
+
+    @Test
+    void ownerArgumentsNormalizeOpenObjectArgumentsAndBoundedOwnerVariables() throws Exception {
+        final var openItemsDecl = Declarations.class.getDeclaredField("openItems").getGenericType();
+        final var openItemsArgs = ContainerTypes.ownerArguments(N.typeOf(GenericFields.Items.class), openItemsDecl);
+        assertEquals(1, openItemsArgs.arguments().size());
+        assertEquals(1, openItemsArgs.declarations().size());
+        assertEquals(N.typeOf(Object.class), openItemsArgs.arguments().getFirst());
+
+        final var expectedRow = ConcreteFields.class.getDeclaredField("rows").getGenericType();
+        final var rawBound = ContainerTypes.ownerArguments(N.typeOf(BoundToInner.class), null);
+        assertEquals(List.of(expectedRow), rawBound.declarations());
+        assertEquals(expectedRow, ContainerTypes.boundReflectArgument(BoundToInner.class, 0));
+
+        final var openBound = ContainerTypes.ownerArguments(field("openBoundToInner"),
+                Declarations.class.getDeclaredField("openBoundToInner").getGenericType());
+        assertEquals(List.of(expectedRow), openBound.declarations());
+    }
+
+    @Test
+    void ownerTypeVerifiesExactArrayComponentClassAndDimensions() throws Exception {
+        final var rowsArray = Declarations.class.getDeclaredField("ownerRowsArray").getGenericType();
+        assertEquals(rowsArray, ContainerTypes.ownerType(rowsArray, GenericFields.Rows[].class));
+        assertNull(ContainerTypes.ownerType(rowsArray, String[].class));
+        assertNull(ContainerTypes.ownerType(rowsArray, int[].class));
+        assertNull(ContainerTypes.ownerType(rowsArray, GenericFields.Rows[][].class));
+    }
+
+    @Test
+    void iterableAsListNormalizesEnclosingOwnerTypeAndWildcardBounds() throws Exception {
+        final var iterableOwnerDecl = Declarations.class.getDeclaredField("iterableOwner").getGenericType();
+        final var expectedOwner = Declarations.class.getDeclaredField("listOwner").getGenericType();
+        assertEquals(expectedOwner, ContainerTypes.iterableAsList(iterableOwnerDecl));
+
+        final var wildcardField = Declarations.class.getDeclaredField("wildcardIterables").getGenericType();
+        final Type<?> normalized = TypeFactory.getType(ContainerTypes.iterableAsList(wildcardField));
+        assertEquals(List.class, ContainerTypes.element(normalized).javaType());
+        assertEquals(Long.class, ContainerTypes.element(ContainerTypes.element(normalized)).javaType());
+    }
+
+    @Test
+    void hasRawBoundedParentHandlesInterfacesAndPrimitivesSafely() {
+        assertFalse(ContainerTypes.hasRawBoundedParent(List.class));
+        assertFalse(ContainerTypes.hasRawBoundedParent(int.class));
+        assertFalse(ContainerTypes.hasRawBoundedParent(void.class));
     }
 
     private static class GenericFields<T> {

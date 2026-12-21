@@ -168,6 +168,7 @@ public class HBaseFluentSubclassChainingTest extends TestBase {
 
         for (final Class<?> cls : queryClasses) {
             assertConcreteReturnType(cls, "setId", String.class);
+            assertConcreteReturnType(cls, "setAttribute", String.class, byte[].class);
             assertConcreteReturnType(cls, "setAttribute", String.class, Object.class);
             assertConcreteReturnType(cls, "setPriority", int.class);
             assertConcreteReturnType(cls, "setACL", String.class, Permission.class);
@@ -186,6 +187,7 @@ public class HBaseFluentSubclassChainingTest extends TestBase {
 
         for (final Class<?> cls : mutationClasses) {
             assertConcreteReturnType(cls, "setId", String.class);
+            assertConcreteReturnType(cls, "setAttribute", String.class, byte[].class);
             assertConcreteReturnType(cls, "setAttribute", String.class, Object.class);
             assertConcreteReturnType(cls, "setPriority", int.class);
             assertConcreteReturnType(cls, "setACL", String.class, Permission.class);

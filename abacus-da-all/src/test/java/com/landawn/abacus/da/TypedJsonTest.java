@@ -1198,6 +1198,19 @@ class TypedJsonTest {
         assertEquals(List.of(List.of(7)), TypedJson.readStored("[7]", nested));
     }
 
+    public static class BoundedTree<T extends BoundedTree<T>> extends ArrayList<T> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    @Test
+    void selfBoundedElementsAcceptFiniteArraysButCannotConsumeAScalar() {
+        final Type<?> tree = Type.of(BoundedTree.class);
+        assertNull(TypedJson.singletonTarget(tree));
+        assertThrows(IllegalArgumentException.class, () -> TypedJson.readStored("[7]", tree));
+        final var result = (BoundedTree<?>) TypedJson.readStored("[[[]],[]]", tree);
+        assertEquals(List.of(List.of(List.of()), List.of()), result);
+    }
+
     public static class Expanding<T> extends ArrayList<Expanding<List<T>>> {
         private static final long serialVersionUID = 1L;
     }
@@ -1335,5 +1348,54 @@ class TypedJsonTest {
         assertEquals(new Codes(List.of("AB", "CD"), List.of(1, 2)), reader.decode("{\"codes\":[\"ab\",\"cd\"],\"counts\":[1,2]}", Type.of(Codes.class)));
         assertEquals(List.of("ab", "cd"), seen);
         assertEquals(new Codes(List.of("ab", "cd"), List.of(1, 2)), TypedJson.readStored("{\"codes\":[\"ab\",\"cd\"],\"counts\":[1,2]}", Type.of(Codes.class)));
+    }
+
+    public enum Status {
+        OPEN, CLOSED
+    }
+
+    public static class ComputedGetterBean {
+        private String name;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public Number getComputed() {
+            return 0;
+        }
+    }
+
+    @Test
+    void nullLiteralDoesNotWrapIntoSingletonCollectionOrPresentOptional() {
+        assertNull(TypedJson.read("null", Type.of("TreeSet<Number>")));
+        assertNull(TypedJson.read("null", Type.of("List<Number>")));
+        assertEquals(Optional.empty(), TypedJson.read("null", Type.of("java.util.Optional<List<Number>>")));
+        assertNull(TypedJson.readStored("null", Type.of("TreeSet<String>")));
+    }
+
+    @Test
+    void readExactHandlesTopLevelObjectAndPlainTextConsistentlyWithReadStored() {
+        assertEquals("[hello", TypedJson.readExact("[hello", Type.of(Object.class)));
+        assertEquals("[1.00]", TypedJson.readExact("[1.00]", Type.of(Object.class)));
+        assertEquals(Optional.of("[hello"), TypedJson.readExact("[hello", Type.of("java.util.Optional<Object>")));
+        assertEquals("It's NaN", TypedJson.readStored("It's NaN", Type.of(Object.class)));
+        assertFalse(TypedJson.requiresStoredRead(Type.of("List<String>"), "It's NaN"));
+    }
+
+    @Test
+    void iterableNormalizationAndBareNullOptionalKeysAndEnumNullKeys() {
+        assertEquals(List.of(1, 2), TypedJson.convertContainer(List.of(1, 2), Type.of("Iterable<Number>"), false, (v, t) -> v));
+        assertEquals(N.typeOf(Object.class), TypedJson.singletonTarget(Type.of(Iterable.class)));
+        assertEquals(Map.of(Optional.empty(), 1), TypedJson.readStored("{null: 1}", Type.of("Map<java.util.Optional<Long>, Integer>")));
+        assertEquals(Collections.singletonMap((Status) null, 1),
+                TypedJson.readStored("{\"null\": 1}", Type.of("Map<" + Status.class.getName() + ", Integer>")));
+        assertEquals(Map.of(Optional.empty(), 1),
+                TypedJson.readStored("{\"null\": 1}", Type.of("Map<java.util.Optional<" + Status.class.getName() + ">, Integer>")));
+        assertFalse(TypedJson.requiresTypedRead(Type.of(ComputedGetterBean.class)));
     }
 }

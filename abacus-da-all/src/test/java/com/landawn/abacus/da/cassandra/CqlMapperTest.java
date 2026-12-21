@@ -564,9 +564,10 @@ public class CqlMapperTest extends TestBase {
 
     @Test
     public void testLoad_String_MissingFileThrows() {
-        // A missing file now fails with a descriptive RuntimeException (was a bare NPE from
-        // formatPath(null)).
-        RuntimeException ex = assertThrows(RuntimeException.class, () -> CqlMapper.loadFrom("/definitely/not/an/existing/path/cql-mapper-load-missing.xml"));
+        // A missing file fails with UncheckedIOException wrapping FileNotFoundException.
+        com.landawn.abacus.exception.UncheckedIOException ex = assertThrows(com.landawn.abacus.exception.UncheckedIOException.class,
+                () -> CqlMapper.loadFrom("/definitely/not/an/existing/path/cql-mapper-load-missing.xml"));
+        assertTrue(ex.getCause() instanceof java.io.FileNotFoundException);
         assertTrue(ex.getMessage().contains("File not found"));
     }
 
@@ -576,7 +577,8 @@ public class CqlMapperTest extends TestBase {
         final InputStream input = new ByteArrayInputStream(xml.getBytes(StandardCharsets.UTF_8));
         final Document document = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(input);
 
-        final RuntimeException ex = assertThrows(RuntimeException.class, () -> CqlMapper.requireCqlMapperRoot(document, "test input"));
+        final com.landawn.abacus.exception.ParsingException ex = assertThrows(com.landawn.abacus.exception.ParsingException.class,
+                () -> CqlMapper.requireCqlMapperRoot(document, "test input"));
         assertTrue(ex.getMessage().contains("Missing required 'cqlMapper' root element"), ex.getMessage());
     }
 

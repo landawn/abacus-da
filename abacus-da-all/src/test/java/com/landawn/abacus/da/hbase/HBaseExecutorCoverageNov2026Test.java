@@ -123,7 +123,7 @@ class HBaseExecutorCoverageNov2026Test {
                 throw boom;
             }).when(table).coprocessorService(eq(Service.class), any(byte[].class), any(byte[].class), eq(callable), eq(callback));
 
-            final Exception wrapped = assertThrows(Exception.class,
+            final RuntimeException wrapped = assertThrows(RuntimeException.class,
                     () -> executor.coprocessorService("coproc-tbl", Service.class, "s", "e", callable, callback));
             assertSame(boom, wrapped.getCause());
 
@@ -157,7 +157,8 @@ class HBaseExecutorCoverageNov2026Test {
                 throw boom;
             }).when(table).batchCoprocessorService(eq(method), eq(request), any(byte[].class), any(byte[].class), eq(response));
 
-            final Exception wrapped = assertThrows(Exception.class, () -> executor.batchCoprocessorService("coproc-tbl", method, request, "s", "e", response));
+            final RuntimeException wrapped = assertThrows(RuntimeException.class,
+                    () -> executor.batchCoprocessorService("coproc-tbl", method, request, "s", "e", response));
             assertSame(boom, wrapped.getCause());
 
             final RuntimeException rt = new IllegalStateException("batch call blew up");
@@ -192,7 +193,7 @@ class HBaseExecutorCoverageNov2026Test {
                 throw boom;
             }).when(table).batchCoprocessorService(eq(method), eq(request), any(byte[].class), any(byte[].class), eq(response), eq(callback));
 
-            final Exception wrapped = assertThrows(Exception.class,
+            final RuntimeException wrapped = assertThrows(RuntimeException.class,
                     () -> executor.batchCoprocessorService("coproc-tbl", method, request, "s", "e", response, callback));
             assertSame(boom, wrapped.getCause());
 
@@ -330,10 +331,9 @@ class HBaseExecutorCoverageNov2026Test {
 
     @Test
     void anyPutCreateRejectsNonBeanEntity() {
-        // the public factory rejects the non-bean through bean introspection before the executor's
-        // own checkEntityClass runs, so that inner message is unreachable (see the class javadoc)
+        // HBaseExecutor.checkEntityClass runs at the start of resolvePutEntityMeta, before bean introspection.
         final IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class, () -> AnyPut.create(new Object()));
-        assertTrue(thrown.getMessage().contains("Not a bean class"));
+        assertTrue(thrown.getMessage().contains("Unsupported type"));
     }
 
     // ========================================================================================================
@@ -570,9 +570,10 @@ class HBaseExecutorCoverageNov2026Test {
         assertNotNull(restored.getBeanA());
         assertEquals("av", restored.getBeanA().getA());
 
-        final boolean routedToB = restored.getBeanB() != null && "shared".equals(restored.getBeanB().getQ());
-        final boolean routedToC = restored.getBeanC() != null && "shared".equals(restored.getBeanC().getQ());
-        assertTrue(routedToB ^ routedToC);
+        // Declaration order determines the contested owner deterministically: beanB precedes beanC.
+        assertNotNull(restored.getBeanB());
+        assertEquals("shared", restored.getBeanB().getQ());
+        assertNull(restored.getBeanC());
     }
 
     // ========================================================================================================

@@ -2,6 +2,7 @@ package com.landawn.abacus.da.gcp;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -161,5 +162,42 @@ public class BigQueryParameterTest extends BigQueryExecutorTestSupport {
         assertEquals(1, values.size());
         assertEquals(StandardSQLTypeName.RANGE, values.get(0).getType());
         assertEquals(QueryParameterValue.range(range).getValue(), values.get(0).getValue());
+    }
+
+    @Test
+    public void testBuildQueryParameterValue_UnwrapsWrappedQueryParameterValue() {
+        final QueryParameterValue intParam = QueryParameterValue.int64(42L);
+        final QueryParameterValue strParam = QueryParameterValue.string("hello");
+        final QueryParameterValue typedNull = QueryParameterValue.int64((Long) null);
+
+        final List<QueryParameterValue> values = BigQueryExecutor.buildQueryParameterValue(java.util.Optional.of(intParam),
+                com.landawn.abacus.util.u.Optional.of(strParam), com.landawn.abacus.util.u.Nullable.of(intParam), com.landawn.abacus.util.Holder.of(strParam),
+                java.util.Optional.of(com.landawn.abacus.util.Holder.of(typedNull)));
+
+        assertEquals(5, values.size());
+        assertSame(intParam, values.get(0));
+        assertSame(strParam, values.get(1));
+        assertSame(intParam, values.get(2));
+        assertSame(strParam, values.get(3));
+        assertSame(typedNull, values.get(4));
+    }
+
+    @Test
+    public void testBuildQueryParameterValue_ExactNumericParameterValues() {
+        final List<QueryParameterValue> values = BigQueryExecutor.buildQueryParameterValue((byte) 1, (short) 2, 3, 4L, 5.5f, 6.25d);
+
+        assertEquals(6, values.size());
+        assertEquals(StandardSQLTypeName.INT64, values.get(0).getType());
+        assertEquals("1", values.get(0).getValue());
+        assertEquals(StandardSQLTypeName.INT64, values.get(1).getType());
+        assertEquals("2", values.get(1).getValue());
+        assertEquals(StandardSQLTypeName.INT64, values.get(2).getType());
+        assertEquals("3", values.get(2).getValue());
+        assertEquals(StandardSQLTypeName.INT64, values.get(3).getType());
+        assertEquals("4", values.get(3).getValue());
+        assertEquals(StandardSQLTypeName.FLOAT64, values.get(4).getType());
+        assertEquals("5.5", values.get(4).getValue());
+        assertEquals(StandardSQLTypeName.FLOAT64, values.get(5).getType());
+        assertEquals("6.25", values.get(5).getValue());
     }
 }

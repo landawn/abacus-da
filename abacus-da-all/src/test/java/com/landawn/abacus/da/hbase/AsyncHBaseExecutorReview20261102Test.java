@@ -112,7 +112,7 @@ class AsyncHBaseExecutorReview20261102Test {
     // tasks in an unbounded LinkedBlockingQueue (a ThreadPoolExecutor only grows past its core size when the queue is full).
     @Test
     void defaultAsyncExecutorRunsAtMostCoreSizeTasksAndQueuesTheRest() {
-        final ThreadPoolExecutor pool = assertInstanceOf(ThreadPoolExecutor.class, HBaseExecutor.DEFAULT_ASYNC_EXECUTOR.getExecutor());
+        final ThreadPoolExecutor pool = assertInstanceOf(ThreadPoolExecutor.class, HBaseExecutor.defaultAsyncExecutor().getExecutor());
 
         assertEquals(Math.max(64, IOUtil.CPU_CORES * 8), pool.getCorePoolSize());
         assertInstanceOf(LinkedBlockingQueue.class, pool.getQueue());

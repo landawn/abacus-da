@@ -106,7 +106,7 @@ import com.landawn.abacus.util.Strings;
  *
  * <ul>
  * <li><strong>Cache Size:</strong> Up to 1,000 parsed statements</li>
- * <li><strong>Admission:</strong> inputs whose {@link String#length()} exceeds {@value #MAX_CACHEABLE_CQL_LENGTH}
+ * <li><strong>Admission:</strong> inputs whose {@link String#length()} exceeds 4,096
  *     UTF-16 code units are parsed without a cache lookup or insertion; surrounding whitespace counts toward this limit</li>
  * <li><strong>Eviction Sweep:</strong> an expiration sweep is scheduled every 60 seconds</li>
  * <li><strong>Max Live Time:</strong> 24 hours absolute TTL</li>
@@ -441,7 +441,7 @@ public final class ParsedCql {
             return start + 1;
         }
 
-        /** Returns the exclusive end of a native marker, or the start if it runs into a dollar-quoted constant. */
+        /** Returns the exclusive end of a native marker. */
         private int nativeNameEnd(final int start, final boolean mapKey) {
             int end = start + 1;
 
@@ -451,6 +451,10 @@ public final class ParsedCql {
                 final int closingQuote = findClosingCqlQuote(cql, end, length, cql.charAt(end));
                 if (closingQuote < 0) {
                     throw new IllegalArgumentException("Invalid named parameter: unclosed quoted parameter name at index " + start);
+                }
+                if (closingQuote == end + 1) {
+                    throw new IllegalArgumentException(
+                            "Invalid named parameter: " + cql.substring(start, closingQuote + 1) + ". Parameter name cannot be empty.");
                 }
                 end = closingQuote + 1;
             } else {
@@ -469,7 +473,9 @@ public final class ParsedCql {
                     }
 
                     if (cql.startsWith("$$", end)) {
-                        return start;
+                        final int dollarEnd = skipDollarQuoted(cql, end) + 1;
+                        throw new IllegalArgumentException("Invalid named parameter: " + cql.substring(start, dollarEnd)
+                                + ". A dollar-quoted string literal glued to a named parameter is not valid CQL.");
                     }
 
                     end++;
@@ -484,6 +490,11 @@ public final class ParsedCql {
             if (end == start + 1) {
                 throw new IllegalArgumentException(
                         "Invalid named parameter: :. Parameter name cannot be empty; write the name right after the ':' (as in :id), with no space between.");
+            }
+
+            if (cql.charAt(start + 1) == ':') {
+                throw new IllegalArgumentException("Invalid named parameter: " + cql.substring(start, end)
+                        + ". Parameter name cannot start with ':'; write the name right after a single ':' (as in :id).");
             }
 
             return end;
@@ -560,7 +571,7 @@ public final class ParsedCql {
     /**
      * Parses a CQL statement, reusing a cached result when available.
      *
-     * <p>Inputs of at most {@value #MAX_CACHEABLE_CQL_LENGTH} UTF-16 code units are eligible for the
+     * <p>Inputs of at most 4,096 UTF-16 code units are eligible for the
      * 1,000-entry cache. The length check and cache lookup use the raw input, including surrounding
      * whitespace. Longer inputs are parsed directly without a cache lookup or insertion.</p>
      *
@@ -589,11 +600,13 @@ public final class ParsedCql {
      * @param cql the non-null CQL text; the untrimmed string is used as the cache key when eligible
      * @return an immutable parsed result, newly created or retrieved from the cache
      * @throws IllegalArgumentException if {@code cql} is null; if a recognized data operation contains an empty
-     *         named placeholder, a native named placeholder that is backtick-quoted or whose name runs into a backtick
-     *         ({@code :`x`}, {@code :x`y`}, {@code {f::`x`}}) or, unquoted, into a string literal or quoted identifier
-     *         ({@code :x'a'}, {@code :x"a"}), mixed parameter styles (markers between backticks count,
-     *         since a backtick is ordinary text in CQL), an unclosed quoted parameter name or block comment, or a
-     *         MyBatis placeholder missing its closing brace
+     *         named placeholder (including {@code :""} or {@code :''}), a native named placeholder whose name starts
+     *         with {@code ':'} ({@code ::}, {@code ::foo}, {@code {f:::}}), a native named placeholder that is
+     *         backtick-quoted or whose name runs into a backtick ({@code :`x`}, {@code :x`y`}, {@code {f::`x`}}) or,
+     *         unquoted, into a string literal, dollar-quoted string literal, or quoted identifier
+     *         ({@code :x'a'}, {@code :x"a"}, {@code :x$$a$$}, {@code :$$a$$}), mixed parameter styles (markers between
+     *         backticks count, since a backtick is ordinary text in CQL), an unclosed quoted parameter name or block
+     *         comment, or a MyBatis placeholder missing its closing brace
      */
     public static ParsedCql parse(final String cql) throws IllegalArgumentException {
         N.checkArgNotNull(cql, cs.cql);
@@ -724,10 +737,11 @@ public final class ParsedCql {
      * whitespace ({@code :x `y`}) is not. Inside a MyBatis
      * marker, backticks are part of the property name: {@code #{a`b}} and {@code #{`x`}} contribute the names
      * {@code a`b} and {@code `x`} (the whole marker is replaced by {@code ?}, so no backtick reaches Cassandra).
-     * Likewise, a native named marker whose unquoted name runs into a string literal or quoted identifier glued to it
-     * ({@code :x'a'}, {@code :x"a"}, {@code {f: :x'a'}}, {@code {f::x'a'}}) is rejected with an
-     * {@link IllegalArgumentException} instead of taking the literal into its name; a quoted name such as {@code :"x"} is
-     * not affected.</p>
+     * Likewise, a native named marker whose unquoted name runs into a string literal, dollar-quoted string literal, or
+     * quoted identifier glued to it ({@code :x'a'}, {@code :x"a"}, {@code :x$$a$$}, {@code :$$a$$}, {@code {f: :x'a'}},
+     * {@code {f::x'a'}}), starts with {@code ':'} ({@code ::}, {@code ::foo}, {@code {f:::}}), or has an empty quoted
+     * name ({@code :""}, {@code :''}) is rejected with an {@link IllegalArgumentException} instead of taking the
+     * literal or stray colon into its name; a non-empty quoted name such as {@code :"x"} is not affected.</p>
      * <p>Statements whose first keyword is not a recognized data operation are not scanned for
      * placeholders; only surrounding whitespace and trailing semicolons are removed.</p>
      *
@@ -923,7 +937,7 @@ public final class ParsedCql {
         }
 
         if (obj instanceof final ParsedCql other) {
-            return N.equals(cql, other.cql);
+            return cql.equals(other.cql);
         }
 
         return false;

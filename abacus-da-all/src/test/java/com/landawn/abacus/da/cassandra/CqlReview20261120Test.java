@@ -132,6 +132,26 @@ public class CqlReview20261120Test {
                         PSC.select(CqlReview20261118Test.AllExcludedEntity.class).from("t").build().query()));
     }
 
+    public static class OpenIdentifierEntity {
+        public String id;
+        @Column("\"open")
+        public String broken;
+    }
+
+    @Test
+    public void test_mappedQuoteFailureIsLocalToTheRequestedColumn() {
+        final IllegalArgumentException full = assertThrows(IllegalArgumentException.class, () -> PSC.selectFrom(OpenIdentifierEntity.class).build());
+        assertTrue(full.getMessage().contains("unclosed CQL quoted identifier"), full.getMessage());
+
+        // An invalid unused column must not prevent a valid projection or leave a partial WHERE clause behind.
+        final CqlBuilder select = PSC.select("id").from(OpenIdentifierEntity.class);
+        final IllegalArgumentException predicate = assertThrows(IllegalArgumentException.class, () -> select.where(Filters.eq("broken", "bad")));
+        assertTrue(predicate.getMessage().contains("unclosed CQL quoted identifier"), predicate.getMessage());
+        final var result = select.where(Filters.eq("id", "ok")).build();
+        assertEquals("SELECT id AS \"id\" FROM open_identifier_entity WHERE id = ?", result.query());
+        assertEquals(List.of("ok"), result.parameters());
+    }
+
     // Before the fix: a raw expression's unclosed '/*' was let through on the assumption that abacus-query's tokenizer drops it.
     // It does not after a quote preceded by a backslash ('C:\', a complete CQL literal the tokenizer reads as an escape):
     // "SELECT a FROM t WHERE a = 'C:\' /* x LIMIT 1", "... IF a = 'C:\' /* x", and in where(and(expr, eq("z", 1))) the

@@ -162,10 +162,13 @@ public class AnyGetTest extends TestBase {
     // Queries and results
 
     @Test
-    public void testEquals_matchesUnderlyingGetEquals() {
+    public void testEquals_identityBasedOnWrappedGet() {
         AnyGet g1 = AnyGet.of("row");
         AnyGet g2 = AnyGet.of("row");
-        assertEquals(g1.val().equals(g2.val()), g1.equals(g2));
+        AnyGet alias = AnyGet.of(g1.val());
+        assertFalse(g1.equals(g2));
+        assertTrue(g1.equals(alias));
+        assertEquals(g1.hashCode(), alias.hashCode());
     }
 
     @Test
@@ -193,9 +196,10 @@ public class AnyGetTest extends TestBase {
     }
 
     @Test
-    public void testHashCode_matchesUnderlyingGet() {
+    public void testHashCode_identityBasedOnWrappedGet() {
         AnyGet get = AnyGet.of("row");
-        assertEquals(get.val().hashCode(), get.hashCode());
+        assertEquals(System.identityHashCode(get.val()), get.hashCode());
+        assertEquals(get.hashCode(), AnyGet.of(get.val()).hashCode());
     }
 
     @Test
@@ -351,9 +355,16 @@ public class AnyGetTest extends TestBase {
 
     @Test
     public void testOf_byteBufferRowKey() {
-        ByteBuffer buf = ByteBuffer.wrap(Bytes.toBytes("row-bb"));
+        ByteBuffer buf = ByteBuffer.wrap(Bytes.toBytes("xxrow-bb")).position(2);
         AnyGet get = AnyGet.of(buf);
         assertArrayEquals(Bytes.toBytes("row-bb"), get.getRow());
+        assertEquals(2, buf.position(), "ByteBuffer.position() must be preserved");
+
+        ByteBuffer direct = ByteBuffer.allocateDirect(10);
+        direct.put(Bytes.toBytes("abrow-dir")).flip().position(2);
+        AnyGet directGet = AnyGet.of(direct);
+        assertArrayEquals(Bytes.toBytes("row-dir"), directGet.getRow());
+        assertEquals(2, direct.position(), "Direct ByteBuffer.position() must be preserved");
     }
 
     // Factory methods: of(...) variants
@@ -451,5 +462,18 @@ public class AnyGetTest extends TestBase {
         org.junit.jupiter.api.Assertions.assertAll(() -> assertThrows(IllegalArgumentException.class, () -> AnyGet.of(get)),
                 () -> assertThrows(IllegalArgumentException.class, () -> AnyGet.of(get, 0, 1)),
                 () -> assertThrows(IllegalArgumentException.class, () -> AnyGet.of(anyPut, 0, 1)));
+    }
+
+    @Test
+    public void testSetAttribute_byteArrayAndNullNameValidation() {
+        final AnyGet get = AnyGet.of("row");
+        final byte[] raw = Bytes.toBytes("raw-val");
+        assertSame(get, get.setAttribute("trace", raw));
+        assertSame(raw, get.getAttribute("trace"));
+        assertSame(get, get.setAttribute("trace", (byte[]) null));
+        assertEquals(null, get.getAttribute("trace"));
+
+        assertThrows(IllegalArgumentException.class, () -> get.setAttribute(null, raw));
+        assertThrows(IllegalArgumentException.class, () -> get.setAttribute(null, (Object) "v"));
     }
 }

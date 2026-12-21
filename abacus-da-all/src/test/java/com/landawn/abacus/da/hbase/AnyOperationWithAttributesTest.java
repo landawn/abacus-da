@@ -216,6 +216,23 @@ public class AnyOperationWithAttributesTest extends TestBase {
         assertNull(get.getId());
     }
 
+    @Test
+    public void testSetAttribute_nullNameThrowsIae_andByteArrayOverloadInherited() {
+        final AnyGet get = AnyGet.of("row");
+        final byte[] raw = Bytes.toBytes("payload");
+        assertSame(get, get.setAttribute("bin", raw));
+        assertSame(raw, get.getAttribute("bin"));
+        assertSame(get, get.setAttribute("bin", (byte[]) null));
+        assertNull(get.getAttribute("bin"));
+
+        assertThrows(IllegalArgumentException.class, () -> get.setAttribute(null, raw));
+        assertThrows(IllegalArgumentException.class, () -> get.setAttribute(null, (Object) "value"));
+        assertThrows(IllegalArgumentException.class, () -> AnyScan.create().setAttribute(null, raw));
+        assertThrows(IllegalArgumentException.class, () -> AnyDelete.of("row").setAttribute(null, raw));
+        assertThrows(IllegalArgumentException.class, () -> AnyAppend.of("row").setAttribute(null, raw));
+        assertThrows(IllegalArgumentException.class, () -> AnyIncrement.of("row").setAttribute(null, raw));
+    }
+
     // Minimal concrete subclass to drive the constructor null-guard directly.
     private static final class TestOwa extends AnyOperationWithAttributes<TestOwa> {
         protected TestOwa(final org.apache.hadoop.hbase.client.OperationWithAttributes owa) {

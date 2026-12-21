@@ -96,9 +96,9 @@ public class ExceptionContractTest extends TestBase {
         final var builder = com.landawn.abacus.da.aws.dynamodb.DynamoDBExecutor.Filters.builder();
         builder.build();
 
-        assertThrows(NullPointerException.class, () -> builder.eq(null, Double.NaN));
-        assertThrows(NullPointerException.class, () -> builder.in(null, (Object[]) null));
-        assertNull(builder.build());
+        assertThrows(IllegalStateException.class, () -> builder.eq(null, Double.NaN));
+        assertThrows(IllegalStateException.class, () -> builder.in(null, (Object[]) null));
+        assertThrows(IllegalStateException.class, builder::build);
     }
 
     @Test
@@ -106,9 +106,9 @@ public class ExceptionContractTest extends TestBase {
         final var builder = com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.Filters.builder();
         builder.build();
 
-        assertThrows(NullPointerException.class, () -> builder.eq(null, Double.NaN));
-        assertThrows(NullPointerException.class, () -> builder.in(null, (Object[]) null));
-        assertNull(builder.build());
+        assertThrows(IllegalStateException.class, () -> builder.eq(null, Double.NaN));
+        assertThrows(IllegalStateException.class, () -> builder.in(null, (Object[]) null));
+        assertThrows(IllegalStateException.class, builder::build);
     }
 
     @Test

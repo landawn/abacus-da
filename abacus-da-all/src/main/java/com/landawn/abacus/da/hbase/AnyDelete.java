@@ -16,9 +16,10 @@ package com.landawn.abacus.da.hbase;
 
 import static com.landawn.abacus.da.hbase.HBaseExecutor.toFamilyQualifierBytes;
 import static com.landawn.abacus.da.hbase.HBaseExecutor.toNonNullRowKeyBytes;
-import static com.landawn.abacus.da.hbase.HBaseExecutor.toRowKeyBytes;
+import static com.landawn.abacus.da.hbase.HBaseExecutor.toRowKeyBytesFromUnwrapped;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -35,6 +36,7 @@ import org.apache.hadoop.hbase.security.access.Permission;
 import org.apache.hadoop.hbase.security.visibility.CellVisibility;
 
 import com.landawn.abacus.annotation.SuppressFBWarnings;
+import com.landawn.abacus.da.ValueWrappers;
 import com.landawn.abacus.da.cs;
 import com.landawn.abacus.util.N;
 
@@ -44,7 +46,7 @@ import com.landawn.abacus.util.N;
  * This class eliminates the complexity of manual byte array conversions and provides both
  * fine-grained column deletion and bulk family deletion capabilities.
  *
- * <p>AnyDelete supports multiple deletion patterns:
+ * <p>AnyDelete supports multiple deletion patterns:</p>
  * <ul>
  * <li><strong>Row Deletion</strong>: Complete row removal with timestamp control</li>
  * <li><strong>Family Deletion</strong>: Remove entire column families or specific versions</li>
@@ -156,14 +158,14 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * Constructs a new AnyDelete instance for the specified row key.
      *
      * <p>The row key is automatically converted to its byte array representation via
-     * {@link HBaseExecutor#toRowKeyBytes(Object)}. If no further {@code addFamily}/{@code addColumn}
+     * {@link HBaseExecutor}. If no further {@code addFamily}/{@code addColumn}
      * calls are made, executing this delete will remove every version of every column in every
      * family of the row (using {@code HConstants.LATEST_TIMESTAMP} as the upper bound). Cells
      * whose timestamp is in the future relative to the server clock are not affected.</p>
      *
      * @param rowKey the row key object to delete, automatically converted to bytes
      * @throws IllegalArgumentException if {@code rowKey} is {@code null}, an empty value wrapper (which converts to no bytes), or an HBase
-     *         operation or {@code Any*} wrapper (see {@link HBaseExecutor#toRowKeyBytes(Object)}), or its byte representation is empty or
+     *         operation or {@code Any*} wrapper (see {@link HBaseExecutor}), or its byte representation is empty or
      *         exceeds 32,767 bytes
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      */
@@ -183,7 +185,7 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * @param rowKey the row key object to delete, automatically converted to bytes
      * @param timestamp the maximum timestamp for versions to delete (inclusive)
      * @throws IllegalArgumentException if {@code rowKey} is {@code null}, an empty value wrapper (which converts to no bytes), or an HBase
-     *         operation or {@code Any*} wrapper (see {@link HBaseExecutor#toRowKeyBytes(Object)}), or its byte representation is empty or
+     *         operation or {@code Any*} wrapper (see {@link HBaseExecutor}), or its byte representation is empty or
      *         exceeds 32,767 bytes, or {@code timestamp} is negative
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      */
@@ -199,7 +201,7 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * @param rowOffset the starting position (0-based) within the row key bytes
      * @param rowLength the number of bytes to use from the row key, starting at offset
      * @throws IllegalArgumentException if {@code rowKey} converts to {@code null} or is an HBase operation or {@code Any*} wrapper, bare or held by a
-     *         present value wrapper (see {@link HBaseExecutor#toRowKeyBytes(Object)}), or {@code rowLength} is zero or exceeds 32,767 bytes
+     *         present value wrapper (see {@link HBaseExecutor}), or {@code rowLength} is zero or exceeds 32,767 bytes
      * @throws NegativeArraySizeException if {@code rowLength} is negative
      * @throws ArrayIndexOutOfBoundsException if {@code rowOffset} is negative or the selected slice extends beyond the converted row bytes
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
@@ -218,7 +220,7 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * @param rowLength the number of bytes to use from the row key, starting at offset
      * @param timestamp the maximum timestamp for versions to delete (inclusive)
      * @throws IllegalArgumentException if {@code rowKey} converts to {@code null} or is an HBase operation or {@code Any*} wrapper, bare or held by a
-     *         present value wrapper (see {@link HBaseExecutor#toRowKeyBytes(Object)}), {@code rowLength} is zero or exceeds 32,767 bytes,
+     *         present value wrapper (see {@link HBaseExecutor}), {@code rowLength} is zero or exceeds 32,767 bytes,
      *         or {@code timestamp} is negative
      * @throws NegativeArraySizeException if {@code rowLength} is negative
      * @throws ArrayIndexOutOfBoundsException if {@code rowOffset} is negative or the selected slice extends beyond the converted row bytes
@@ -229,18 +231,23 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
         super(createSlicedDelete(rowKey, rowOffset, rowLength, timestamp));
     }
 
-    // A valid slice of a ByteBuffer row key copies only rowLength bytes (see slicedByteBufferRowOrNull); otherwise the row key
-    // is converted with toRowKeyBytes and that copy is sliced.
+    // Slice a ByteBuffer row key directly without materializing all remaining bytes first.
     private static Delete createSlicedDelete(final Object rowKey, final int rowOffset, final int rowLength) {
-        final byte[] slice = slicedByteBufferRowOrNull(rowKey, rowOffset, rowLength);
+        final Object held = ValueWrappers.unwrap(rowKey);
+        if (held instanceof final ByteBuffer buf) {
+            return new Delete(sliceByteBufferOrThrow(buf, rowOffset, rowLength), 0, rowLength);
+        }
 
-        return slice != null ? new Delete(slice, 0, rowLength) : new Delete(toRowKeyBytes(rowKey), rowOffset, rowLength);
+        return new Delete(toRowKeyBytesFromUnwrapped(rowKey, held), rowOffset, rowLength);
     }
 
     private static Delete createSlicedDelete(final Object rowKey, final int rowOffset, final int rowLength, final long timestamp) {
-        final byte[] slice = slicedByteBufferRowOrNull(rowKey, rowOffset, rowLength);
+        final Object held = ValueWrappers.unwrap(rowKey);
+        if (held instanceof final ByteBuffer buf) {
+            return new Delete(sliceByteBufferOrThrow(buf, rowOffset, rowLength), 0, rowLength, timestamp);
+        }
 
-        return slice != null ? new Delete(slice, 0, rowLength, timestamp) : new Delete(toRowKeyBytes(rowKey), rowOffset, rowLength, timestamp);
+        return new Delete(toRowKeyBytesFromUnwrapped(rowKey, held), rowOffset, rowLength, timestamp);
     }
 
     /**
@@ -257,7 +264,7 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * @throws IllegalArgumentException if the timestamp is negative, a family key is null, empty or longer than 127 bytes,
      *         {@code rowKey} or {@code familyMap} is {@code null}, or {@code rowKey} is an empty value wrapper (which
      *         converts to no bytes), an HBase operation or {@code Any*} wrapper, bare or held by a present value wrapper
-     *         (see {@link HBaseExecutor#toRowKeyBytes(Object)}), or converts to an empty byte array or one longer than 32,767 bytes
+     *         (see {@link HBaseExecutor}), or converts to an empty byte array or one longer than 32,767 bytes
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      */
     AnyDelete(final Object rowKey, final long timestamp, final NavigableMap<byte[], List<Cell>> familyMap) throws IllegalArgumentException, RuntimeException {
@@ -308,7 +315,7 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * @param rowKey the row key object to delete, automatically converted to bytes
      * @return a new AnyDelete instance configured for the specified row
      * @throws IllegalArgumentException if {@code rowKey} is {@code null}, an empty value wrapper (which converts to no bytes), or an HBase
-     *         operation or {@code Any*} wrapper (see {@link HBaseExecutor#toRowKeyBytes(Object)}), or its byte representation is empty or
+     *         operation or {@code Any*} wrapper (see {@link HBaseExecutor}), or its byte representation is empty or
      *         exceeds 32,767 bytes
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      * @see #of(Object, long)
@@ -348,7 +355,7 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      *                  as an inclusive upper bound by no-timestamp {@code addColumns}/{@code addFamily}
      * @return a new AnyDelete instance configured for timestamp-based deletion
      * @throws IllegalArgumentException if {@code rowKey} is {@code null}, an empty value wrapper (which converts to no bytes), or an HBase
-     *         operation or {@code Any*} wrapper (see {@link HBaseExecutor#toRowKeyBytes(Object)}), or its byte representation is empty or
+     *         operation or {@code Any*} wrapper (see {@link HBaseExecutor}), or its byte representation is empty or
      *         exceeds 32,767 bytes, or {@code timestamp} is negative
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      * @see #of(Object)
@@ -387,7 +394,7 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * @param rowLength the number of bytes to use from the row key, starting at offset
      * @return a new AnyDelete instance configured with the partial row key
      * @throws IllegalArgumentException if {@code rowKey} converts to {@code null} or is an HBase operation or {@code Any*} wrapper, bare or held by a
-     *         present value wrapper (see {@link HBaseExecutor#toRowKeyBytes(Object)}), or {@code rowLength} is zero or exceeds 32,767 bytes
+     *         present value wrapper (see {@link HBaseExecutor}), or {@code rowLength} is zero or exceeds 32,767 bytes
      * @throws NegativeArraySizeException if {@code rowLength} is negative
      * @throws ArrayIndexOutOfBoundsException if {@code rowOffset} is negative or the selected slice extends beyond the converted row bytes
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
@@ -430,7 +437,7 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * @param timestamp the maximum timestamp for versions to delete (inclusive)
      * @return a new AnyDelete instance configured with partial row key and timestamp control
      * @throws IllegalArgumentException if {@code rowKey} converts to {@code null} or is an HBase operation or {@code Any*} wrapper, bare or held by a
-     *         present value wrapper (see {@link HBaseExecutor#toRowKeyBytes(Object)}), {@code rowLength} is zero or exceeds 32,767 bytes,
+     *         present value wrapper (see {@link HBaseExecutor}), {@code rowLength} is zero or exceeds 32,767 bytes,
      *         or {@code timestamp} is negative
      * @throws NegativeArraySizeException if {@code rowLength} is negative
      * @throws ArrayIndexOutOfBoundsException if {@code rowOffset} is negative or the selected slice extends beyond the converted row bytes
@@ -479,7 +486,7 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * @throws IllegalArgumentException if the timestamp is negative, a family key is null, empty or longer than 127 bytes,
      *         {@code rowKey} or {@code familyMap} is {@code null}, or {@code rowKey} is an empty value wrapper (which
      *         converts to no bytes), an HBase operation or {@code Any*} wrapper, bare or held by a present value wrapper
-     *         (see {@link HBaseExecutor#toRowKeyBytes(Object)}), or converts to an empty byte array or one longer than 32,767 bytes
+     *         (see {@link HBaseExecutor}), or converts to an empty byte array or one longer than 32,767 bytes
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      * @see #of(Object)
      * @see #of(Delete)
@@ -560,7 +567,7 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
     // relying on compiler-synthesised bridges. Binary compatible: bridges with the old erased descriptors are still emitted.
 
     @Override
-    public AnyDelete setAttribute(final String name, final Object value) throws RuntimeException {
+    public AnyDelete setAttribute(final String name, final Object value) throws IllegalArgumentException, RuntimeException {
         return super.setAttribute(name, value);
     }
 
@@ -604,6 +611,15 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
         return super.setACL(perms);
     }
 
+    /**
+     * Unsupported on deletes: HBase's {@link Delete#setTTL(long)} always throws
+     * {@link UnsupportedOperationException} because HBase does not support per-mutation TTL on
+     * delete operations.
+     *
+     * @param ttl ignored; always rejected
+     * @return never returns normally
+     * @throws UnsupportedOperationException always thrown by HBase {@link Delete}
+     */
     @Override
     public AnyDelete setTTL(final long ttl) throws UnsupportedOperationException {
         return super.setTTL(ttl);
@@ -632,14 +648,14 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      *
      * @param cell the delete marker for this row
      * @return this AnyDelete instance for method chaining
-     * @throws IllegalArgumentException if the cell is null or a matching cell has an empty or null family
-     *         or is not a delete marker
+     * @throws IllegalArgumentException if the cell is null or a matching cell has a negative timestamp,
+     *         has a null, empty or oversized (&gt; 127 bytes) family, or is not a delete marker
      * @throws IOException if the cell's row key does not match this mutation's row key
      * @see Cell
      * @see Delete#add(Cell)
      */
     public AnyDelete add(final Cell cell) throws IllegalArgumentException, IOException {
-        N.checkArgNotNull(cell, cs.cell);
+        checkCell(cell);
         // Preserve HBase's WrongRowIOException even when the supplied cell is also the wrong type.
         if (!CellUtil.isDelete(cell) && CellUtil.matchingRows(cell, getRow())) {
             throw new IllegalArgumentException("A delete requires a delete marker");
@@ -650,15 +666,12 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
 
     /**
      * Sets a custom attribute on this delete using a raw byte-array value. This overload bypasses
-     * {@link HBaseExecutor#toRawBytes(Object)} and stores the supplied array directly on the
-     * wrapped HBase {@link Delete}; a {@code null} value clears the attribute.
+     * value conversion and stores the supplied array directly on the wrapped HBase {@link Delete};
+     * a {@code null} value clears the attribute.
      *
      * <p>For a {@code byte[]} argument, this is observationally equivalent to
-     * {@link #setAttribute(String, Object)} (since {@code toRawBytes}
-     * returns {@code byte[]} arguments as-is), but its presence avoids the {@code Object}-overload
-     * dispatch path and makes the byte-array intent explicit at the call site. It also keeps the
-     * {@code setAttribute} surface uniform with {@link AnyAppend#setAttribute(String, byte[])} and
-     * {@link AnyIncrement#setAttribute(String, byte[])}.</p>
+     * {@link #setAttribute(String, Object)}, but avoids the {@code Object}-overload
+     * dispatch path and makes the byte-array intent explicit at the call site.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -669,16 +682,16 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * delete.setAttribute("trace_id", (byte[]) null);      // returns the same AnyDelete; clears the "trace_id" attribute
      * }</pre>
      *
-     * @param name the attribute name
+     * @param name the attribute name; must not be {@code null}
      * @param value the attribute value as a raw byte array; may be {@code null} to clear it
      * @return this AnyDelete instance, to allow fluent method chaining
+     * @throws IllegalArgumentException if {@code name} is {@code null}
      * @see #getAttribute(String)
      * @see #setAttribute(String, Object)
      */
-    public AnyDelete setAttribute(final String name, final byte[] value) {
-        delete().setAttribute(name, value);
-
-        return this;
+    @Override
+    public AnyDelete setAttribute(final String name, final byte[] value) throws IllegalArgumentException {
+        return super.setAttribute(name, value);
     }
 
     /**
@@ -704,7 +717,7 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * // A later addFamily on a family already targeted by addColumns overrides that column entry
      * AnyDelete d = AnyDelete.of("user123")
      *                       .addColumns("info", "email")
-     *                       .addFamily("info");                // numFamilies() == 1 (family-level tombstone wins)
+     *                       .addFamily("info");                // size() == 1 (family-level tombstone replaces the column marker)
      * }</pre>
      *
      * @param family the column family name, encoded as UTF-8
@@ -930,8 +943,7 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * }</pre>
      *
      * @param family the column family name, encoded as UTF-8
-     * @param qualifier the column qualifier name; encoded via
-     *                  {@link HBaseExecutor#toFamilyQualifierBytes(String)}
+     * @param qualifier the column qualifier name, encoded as UTF-8
      * @return this AnyDelete instance for method chaining
      * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes,
      *         the default timestamp is negative or the cell exceeds HBase's size limit
@@ -960,8 +972,7 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * }</pre>
      *
      * @param family the column family name, encoded as UTF-8
-     * @param qualifier the column qualifier name; encoded via
-     *                  {@link HBaseExecutor#toFamilyQualifierBytes(String)}
+     * @param qualifier the column qualifier name, encoded as UTF-8
      * @param timestamp the exact timestamp of the version to delete; must be non-negative
      * @return this AnyDelete instance for method chaining
      * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes,
@@ -1058,8 +1069,7 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * }</pre>
      *
      * @param family the column family name, encoded as UTF-8
-     * @param qualifier the column qualifier name; encoded via
-     *                  {@link HBaseExecutor#toFamilyQualifierBytes(String)}
+     * @param qualifier the column qualifier name, encoded as UTF-8
      * @return this AnyDelete instance for method chaining
      * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes,
      *         the default timestamp is negative or the cell exceeds HBase's size limit
@@ -1088,8 +1098,7 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * }</pre>
      *
      * @param family the column family name, encoded as UTF-8
-     * @param qualifier the column qualifier name; encoded via
-     *                  {@link HBaseExecutor#toFamilyQualifierBytes(String)}
+     * @param qualifier the column qualifier name, encoded as UTF-8
      * @param timestamp the maximum timestamp for versions to delete (inclusive); must be non-negative
      * @return this AnyDelete instance for method chaining
      * @throws IllegalArgumentException if {@code family} is null, empty or longer than 127 bytes,

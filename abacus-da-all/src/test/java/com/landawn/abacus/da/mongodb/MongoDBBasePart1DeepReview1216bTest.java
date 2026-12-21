@@ -196,7 +196,7 @@ public class MongoDBBasePart1DeepReview1216bTest {
 
         assertAll(() -> assertEquals("{\"f\": {\"a\": 1}, \"v\": 3}", MongoDBBase.toJson(db)),
                 () -> assertEquals("{\"f\": [{\"a\": 1}]}", MongoDBBase.toJson((org.bson.BSONObject) bson)),
-                () -> assertEquals("", MongoDBBase.toJson((BasicDBObject) null)));
+                () -> assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toJson((BasicDBObject) null)));
     }
 
     @Test

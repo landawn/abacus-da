@@ -2,6 +2,7 @@ package com.landawn.abacus.da.neo4j;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -56,6 +57,7 @@ import org.neo4j.ogm.cypher.function.DistanceFromNativePoint;
 import org.neo4j.ogm.cypher.function.DistanceFromPoint;
 import org.neo4j.ogm.cypher.function.FilterFunction;
 import org.neo4j.ogm.cypher.function.NativeDistanceComparison;
+import org.neo4j.ogm.cypher.function.PropertyComparison;
 import org.neo4j.ogm.cypher.query.Pagination;
 import org.neo4j.ogm.cypher.query.SortOrder;
 import org.neo4j.ogm.driver.Driver;
@@ -2492,5 +2494,244 @@ public class Neo4jExecutorDeepReview2026OgmContractTest {
     public void testDeletePrimitiveArrayThrowsClassCastExceptionBeforeAnyQuery() {
         final Neo4jExecutor executor = nativeExecutor();
         assertAll(() -> assertThrows(ClassCastException.class, () -> executor.delete(new long[] { 1L, 2L })), () -> verifyNoInteractions(request));
+    }
+
+    // ---- 2026-12-20 deep review fixes (F2, F4, F5, F6) and guards (F1, F3) ----
+
+    @Test
+    public void conflictingEndpointLabelsWithMultiHopOrOneStepPathsOnSameEndpointFailBeforeDispatch() {
+        final Neo4jExecutor mixed = new Neo4jExecutor(
+                new SessionFactory(driver, Owner.class.getName(), Pet.class.getName(), Vet.class.getName(), MixedAdoption.class.getName()));
+
+        final Supplier<Filter> ownerPets = () -> {
+            final Filter filter = new Filter("name", ComparisonOperator.EQUALS, "rex");
+            filter.setNestedPath(new Filter.NestedPathSegment("owner", Owner.class), new Filter.NestedPathSegment("pets", Pet.class));
+            return filter;
+        };
+        final Supplier<Filter> ownerPath = () -> {
+            final Filter filter = new Filter("name", ComparisonOperator.EQUALS, "bob");
+            filter.setNestedPath(new Filter.NestedPathSegment("owner", Owner.class));
+            return filter;
+        };
+        final Supplier<Filter> ownerDirect = () -> nested("owner", Owner.class, new Filter("name", ComparisonOperator.EQUALS, "bob"));
+        final Supplier<Filter> referrerDirect = () -> nested("referrer", Vet.class, new Filter("age", ComparisonOperator.EQUALS, 50));
+        final Supplier<Filter> referrerPath = () -> {
+            final Filter filter = new Filter("age", ComparisonOperator.EQUALS, 50);
+            filter.setNestedPath(new Filter.NestedPathSegment("referrer", Vet.class));
+            return filter;
+        };
+
+        final List<Filters> conflicting = List.of(
+                // 2-hop start path (endpointLabel=Owner) + direct start filter (endpointLabel=Vet)
+                new Filters().add(ownerPets.get()).and(referrerDirect.get()),
+                // 2-hop start path (endpointLabel=Owner) + 1-step start path (endpointLabel=Vet)
+                new Filters().add(ownerPets.get()).and(referrerPath.get()),
+                // direct start filter (Owner) + 1-step start path (Vet) before makeDirect demotion
+                new Filters().add(ownerDirect.get()).and(referrerPath.get()),
+                // two 1-step start paths with different labels (Owner vs Vet) before makeDirect demotion
+                new Filters().add(ownerPath.get()).and(referrerPath.get()));
+
+        for (final Filters filters : conflicting) {
+            assertThrows(UnsupportedOperationException.class, () -> mixed.count(MixedAdoption.class, filters));
+            assertThrows(UnsupportedOperationException.class, () -> mixed.loadAll(MixedAdoption.class, filters, 1));
+        }
+        verifyNoInteractions(request);
+
+        // Positive case: 2-hop start path and direct start filter sharing the same endpoint label (Owner) succeed.
+        captureCountQueries();
+        captureRelationshipLoads();
+        final Filters sameEndpoint = new Filters().add(ownerPets.get()).and(ownerDirect.get());
+        countCaptured(mixed, MixedAdoption.class, sameEndpoint);
+        assertThrows(StopException.class, () -> mixed.loadAll(MixedAdoption.class, sameEndpoint, 1));
+        for (final String query : List.of(countStatements.getLast(), loadStatements.getLast())) {
+            assertTrue(query.contains("$Owner`) WHERE n.`name` = $`name_1`") && query.contains("MATCH (n)-[:`OWNS`]->(m0)")
+                    && query.contains("MATCH (n)-[r0:`MIXED`]->(m)"), query);
+        }
+        assertEquals(Map.of("name_0", "rex", "name_1", "bob"), countParameters.getLast());
+    }
+
+    @Test
+    public void nullBooleanOperatorInEndpointDisjunctionThrowsMissingOperatorException() {
+        final String prefix = Neo4jExecutorDeepReview2026OgmContractTest.class.getName() + "$";
+        final Neo4jExecutor knows = new Neo4jExecutor(new SessionFactory(driver, prefix + "KnowsPerson", prefix + "Knows"));
+
+        // Same endpoint group with null operator followed by OR
+        final Filter nullInSameGroup = personName("from", "b", false);
+        nullInSameGroup.setBooleanOperator(null);
+        final Filters sameGroup = new Filters().add(personName("from", "a", false));
+        sameGroup.add(nullInSameGroup);
+        sameGroup.or(personName("from", "c", false));
+        assertThrows(MissingOperatorException.class, () -> knows.count(Knows.class, sameGroup));
+        assertThrows(MissingOperatorException.class, () -> knows.loadAll(Knows.class, sameGroup, 1));
+
+        // Second endpoint group with null operator followed by OR
+        final Filter nullInOtherGroup = personName("from", "b", false);
+        nullInOtherGroup.setBooleanOperator(null);
+        final Filters otherGroup = new Filters().add(personName("to", "a", false));
+        otherGroup.add(nullInOtherGroup);
+        otherGroup.or(personName("from", "c", false));
+        assertThrows(MissingOperatorException.class, () -> knows.count(Knows.class, otherGroup));
+        assertThrows(MissingOperatorException.class, () -> knows.loadAll(Knows.class, otherGroup, 1));
+
+        verifyNoInteractions(request);
+    }
+
+    @Test
+    public void nullCandidatesAndContainsAnyPreserveNullForConvertedProperties() {
+        captureCountQueries();
+        captureLoadQueries();
+        final Neo4jExecutor pets = petExecutor();
+
+        // Negated IN null on a converted scalar property must keep null (not []), preserving Cypher 3-valued logic.
+        final Filter negatedInNull = new Filter("status", new PropertyComparison(ComparisonOperator.IN, null));
+        negatedInNull.setNegated(true);
+        countCaptured(pets, Pet.class, List.of(negatedInNull));
+        pets.loadAll(Pet.class, negatedInNull, 0);
+        for (final Map<String, Object> params : List.of(countParameters.getLast(), loadParameters.getLast())) {
+            assertEquals(1, params.size());
+            assertTrue(params.containsKey("status_0"), params::toString);
+            assertNull(params.get("status_0"));
+        }
+
+        // ContainsAnyComparison(null) on a converted scalar property also preserves null.
+        final Filter scalarContainsNull = new Filter("tag", new ContainsAnyComparison(null));
+        countCaptured(pets, Pet.class, List.of(scalarContainsNull));
+        pets.loadAll(Pet.class, scalarContainsNull, 0);
+        for (final Map<String, Object> params : List.of(countParameters.getLast(), loadParameters.getLast())) {
+            assertEquals(1, params.size());
+            assertTrue(params.containsKey("stored_tag_0"), params::toString);
+            assertNull(params.get("stored_tag_0"));
+        }
+
+        // ContainsAnyComparison(null) on converted collection/array properties returns null instead of throwing IAE.
+        for (final String property : List.of("states", "history")) {
+            final Filter collectionContainsNull = new Filter(property, new ContainsAnyComparison(null));
+            countCaptured(pets, Pet.class, List.of(collectionContainsNull));
+            pets.loadAll(Pet.class, collectionContainsNull, 0);
+            final String key = property + "_0";
+            for (final Map<String, Object> params : List.of(countParameters.getLast(), loadParameters.getLast())) {
+                assertEquals(1, params.size());
+                assertTrue(params.containsKey(key), params::toString);
+                assertNull(params.get(key));
+            }
+        }
+
+        // Single-pass iterable input (non-Collection, non-array) for IN on a converted property still converts every element.
+        final Iterable<String> singleUse = () -> List.of("ready", "waiting").iterator();
+        final Filter iterableIn = new Filter("status", ComparisonOperator.IN, singleUse);
+        countCaptured(pets, Pet.class, List.of(iterableIn));
+        assertEquals(Map.of("status_0", List.of("db-ready", "db-waiting")), countParameters.getLast());
+    }
+
+    @Test
+    public void pathNormalizationAndEndpointConversionsPreserveSegmentMetadata() {
+        final SessionFactory factory = mock(SessionFactory.class);
+        final Session session = mock(Session.class);
+        final var petMetaData = petExecutor().sessionFactory().metaData();
+        when(factory.openSession()).thenReturn(session);
+        when(factory.metaData()).thenReturn(petMetaData);
+        final List<Filter> capturedCount = new ArrayList<>();
+        when(session.count(any(), any())).thenAnswer(invocation -> {
+            final Iterable<Filter> passed = invocation.getArgument(1);
+            capturedCount.clear();
+            passed.forEach(capturedCount::add);
+            return 0L;
+        });
+        final List<Filter> capturedLoad = new ArrayList<>();
+        when(session.loadAll(eq(Adoption.class), any(Filter.class))).thenAnswer(invocation -> {
+            capturedLoad.clear();
+            capturedLoad.add(invocation.getArgument(1));
+            return List.of();
+        });
+        final Neo4jExecutor customExecutor = new Neo4jExecutor(factory);
+
+        // 1) Case normalization in MappedFilter.resolve preserves segment metadata.
+        final Filter.NestedPathSegment petsSeg = new Filter.NestedPathSegment("PETS", Pet.class);
+        petsSeg.setRelationshipType("CUSTOM_OWNS");
+        petsSeg.setRelationshipDirection(Relationship.Direction.OUTGOING);
+        petsSeg.setNestedEntityTypeLabel("CustomPet");
+        final Filter.NestedPathSegment vetSeg = new Filter.NestedPathSegment("VET", Vet.class);
+        vetSeg.setRelationshipType("CUSTOM_VET");
+        vetSeg.setRelationshipDirection(Relationship.Direction.OUTGOING);
+        vetSeg.setNestedEntityTypeLabel("CustomVet");
+        final Filter deep = new Filter("age", ComparisonOperator.EQUALS, 5);
+        deep.setNestedPath(petsSeg, vetSeg);
+
+        customExecutor.count(Owner.class, List.of(deep));
+        assertEquals(1, capturedCount.size());
+        final List<Filter.NestedPathSegment> normalized = capturedCount.getFirst().getNestedPath();
+        assertAll(() -> assertEquals(2, normalized.size()), () -> assertEquals("pets", normalized.get(0).getPropertyName()),
+                () -> assertEquals("CUSTOM_OWNS", normalized.get(0).getRelationshipType()),
+                () -> assertEquals(Relationship.Direction.OUTGOING, normalized.get(0).getRelationshipDirection()),
+                () -> assertEquals("CustomPet", normalized.get(0).getNestedEntityTypeLabel()), () -> assertEquals("vet", normalized.get(1).getPropertyName()),
+                () -> assertEquals("CUSTOM_VET", normalized.get(1).getRelationshipType()),
+                () -> assertEquals(Relationship.Direction.OUTGOING, normalized.get(1).getRelationshipDirection()),
+                () -> assertEquals("CustomVet", normalized.get(1).getNestedEntityTypeLabel()));
+
+        // 2) makeDirect preserves relationshipType, relationshipDirection, and nestedEntityTypeLabel from the 1-step segment.
+        final Filter direct = nested("pets", Pet.class, new Filter("name", ComparisonOperator.EQUALS, "rex"));
+        final Filter.NestedPathSegment oneStepSeg = new Filter.NestedPathSegment("PETS", Pet.class);
+        oneStepSeg.setRelationshipType("CUSTOM_OWNS");
+        oneStepSeg.setRelationshipDirection(Relationship.Direction.OUTGOING);
+        oneStepSeg.setNestedEntityTypeLabel("CustomPet");
+        final Filter oneStep = new Filter("age", ComparisonOperator.EQUALS, 2);
+        oneStep.setNestedPath(oneStepSeg);
+
+        customExecutor.count(Owner.class, direct.and(oneStep));
+        assertEquals(2, capturedCount.size());
+        final Filter demoted = capturedCount.get(1);
+        assertAll(() -> assertTrue(demoted.isNested()), () -> assertFalse(demoted.isDeepNested()), () -> assertEquals("pets", demoted.getNestedPropertyName()),
+                () -> assertEquals(Pet.class, demoted.getNestedPropertyType()), () -> assertEquals("CUSTOM_OWNS", demoted.getRelationshipType()),
+                () -> assertEquals(Relationship.Direction.OUTGOING, demoted.getRelationshipDirection()),
+                () -> assertEquals("CustomPet", demoted.getNestedEntityTypeLabel()));
+
+        // 3) bindEndpoint copies relationship metadata onto the new NestedPathSegment and clears the moved fields on the Filter.
+        final Filter endDirect = nested("pet", Pet.class, new Filter("name", ComparisonOperator.EQUALS, "rex"));
+        endDirect.setRelationshipType("ADOPTED");
+        endDirect.setRelationshipDirection(Relationship.Direction.INCOMING);
+        endDirect.setNestedEntityTypeLabel("CustomPet");
+
+        customExecutor.loadAll(Adoption.class, endDirect);
+        customExecutor.count(Adoption.class, List.of(endDirect));
+        for (final Filter bound : List.of(capturedLoad.getFirst(), capturedCount.getFirst())) {
+            assertAll(() -> assertFalse(bound.isNested()), () -> assertTrue(bound.isDeepNested()), () -> assertNull(bound.getNestedPropertyName()),
+                    () -> assertNull(bound.getNestedPropertyType()), () -> assertNull(bound.getRelationshipType()),
+                    () -> assertNull(bound.getRelationshipDirection()), () -> assertNull(bound.getNestedEntityTypeLabel()),
+                    () -> assertFalse(bound.isNestedRelationshipEntity()), () -> assertEquals(1, bound.getNestedPath().size()),
+                    () -> assertEquals("pet", bound.getNestedPath().getFirst().getPropertyName()),
+                    () -> assertEquals(Pet.class, bound.getNestedPath().getFirst().getPropertyType()),
+                    () -> assertEquals("ADOPTED", bound.getNestedPath().getFirst().getRelationshipType()),
+                    () -> assertEquals(Relationship.Direction.INCOMING, bound.getNestedPath().getFirst().getRelationshipDirection()),
+                    () -> assertEquals("CustomPet", bound.getNestedPath().getFirst().getNestedEntityTypeLabel()),
+                    () -> assertFalse(bound.getNestedPath().getFirst().isNestedRelationshipEntity()));
+        }
+        // Original filter stays untouched.
+        assertEquals("pet", endDirect.getNestedPropertyName());
+        assertEquals("ADOPTED", endDirect.getRelationshipType());
+        assertNull(endDirect.getNestedPath());
+    }
+
+    @Test
+    public void relationshipStartDeepPathFollowedByDirectStartFilterRendersValidCypherAndNodeMissingOperatorFails() {
+        captureCountQueries();
+        final Neo4jExecutor pets = petExecutor();
+
+        // Guard for F1: relationship property + 2-hop start path + direct start filter all go through NodeQueryBuilder,
+        // where the first 1-hop filter after a 2-hop filter keeps AND and still emits a valid WHERE clause.
+        final Filter ownerPets = new Filter("name", ComparisonOperator.EQUALS, "rex");
+        ownerPets.setNestedPath(new Filter.NestedPathSegment("owner", Owner.class), new Filter.NestedPathSegment("pets", Pet.class));
+        final Filter ownerDirect = nested("owner", Owner.class, new Filter("name", ComparisonOperator.EQUALS, "bob"));
+        final Filters filters = new Filters().add(new Filter("years", ComparisonOperator.GREATER_THAN, 1)).and(ownerPets).and(ownerDirect);
+        countCaptured(pets, Adoption.class, filters);
+        final String query = countStatements.getLast();
+        assertTrue(query.contains("$Owner`) WHERE n.`name` = $`name_2`") && query.contains("MATCH (n)-[:`OWNS`]->(m0)")
+                && query.contains("WHERE r0.`years` > $`years_0`"), query);
+
+        // Guard for F3: node queries require an operator on every filter after the first, even when mixing direct and 1-step path.
+        final Filter directPet = nested("pets", Pet.class, new Filter("name", ComparisonOperator.EQUALS, "rex"));
+        final Filter oneStepPet = new Filter("age", ComparisonOperator.EQUALS, 2);
+        oneStepPet.setNestedPath(new Filter.NestedPathSegment("pets", Pet.class));
+        assertThrows(MissingOperatorException.class, () -> pets.count(Owner.class, new Filters(directPet, oneStepPet)));
+        assertThrows(MissingOperatorException.class, () -> pets.count(Owner.class, new Filters(oneStepPet, directPet)));
     }
 }

@@ -15,6 +15,7 @@
 package com.landawn.abacus.da.mongodb.reactivestreams;
 
 import org.bson.Document;
+import org.bson.codecs.configuration.CodecConfigurationException;
 
 import com.landawn.abacus.da.cs;
 import com.landawn.abacus.da.mongodb.MongoDBBase;
@@ -489,7 +490,8 @@ public final class MongoDB extends MongoDBBase {
      *         or constructing the requested collection, map, or bean, adding row values, or invoking a bean accessor fails
      * @see MongoDBBase#readRow(Document, Class)
      */
-    protected static <T> T readRow(final Document row, final Class<T> rowType) throws IllegalArgumentException, ArrayStoreException, RuntimeException {
+    protected static <T> T readRow(final Document row, final Class<T> rowType)
+            throws IllegalArgumentException, ArrayStoreException, CodecConfigurationException, RuntimeException {
         return MongoDBBase.readRow(row, rowType);
     }
 
@@ -516,15 +518,17 @@ public final class MongoDB extends MongoDBBase {
      * @return the converted field value
      * @throws IllegalArgumentException if {@code targetType} is null or the value cannot be converted to the requested type (also an
      *         embedded document requested as a BSON value type such as {@link org.bson.types.Binary} or {@link org.bson.types.Code} that does
-     *         not describe it, or a value whose BSON form is not of a requested {@link org.bson.BsonValue} class, such as an {@code Integer}
-     *         requested as {@code BsonString})
-     * @throws org.bson.codecs.configuration.CodecConfigurationException if a value requested as a {@link org.bson.BsonValue} class has no
-     *         usable codec
+     *         not describe it, or a value whose BSON form is not of a requested {@link org.bson.BsonValue}, {@code Binary}, {@code Code} or
+     *         {@link org.bson.types.Symbol} class, such as an {@code Integer} requested as {@code BsonString} or an {@code ObjectId}
+     *         requested as {@code Binary})
+     * @throws CodecConfigurationException if a value requested as a {@link org.bson.BsonValue}, {@code Binary}, {@code Code} or
+     *         {@link org.bson.types.Symbol} class has no usable codec
      * @throws RuntimeException if numeric conversion overflows the target range ({@link ArithmeticException}), or a registered
      *         converter or type handler, or a bean constructor or setter, throws while converting the selected value
      * @see MongoDBBase#convertBsonValue(Object, Class)
      */
-    protected static <T> T convertBsonValue(final Object value, final Class<T> targetType) throws IllegalArgumentException, RuntimeException {
+    protected static <T> T convertBsonValue(final Object value, final Class<T> targetType)
+            throws IllegalArgumentException, CodecConfigurationException, RuntimeException {
         return MongoDBBase.convertBsonValue(value, targetType);
     }
 

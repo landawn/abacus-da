@@ -143,8 +143,10 @@ final class ResultSets {
                     final Future<AsyncResultSet> fetch = interruptedFetch != null ? interruptedFetch : currentResultSet.fetchNextPage().toCompletableFuture();
                     interruptedFetch = null;
 
+                    final AsyncResultSet nextPage;
+
                     try {
-                        currentResultSet = fetch.get();
+                        nextPage = fetch.get();
                     } catch (final InterruptedException e) {
                         // Interrupting get() stops this wait, but the driver request continues. Reuse it if iteration resumes.
                         interruptedFetch = fetch;
@@ -157,8 +159,13 @@ final class ResultSets {
                         throw ExceptionUtil.toRuntimeException(e, true, true);
                     }
 
-                    executionInfos.add(currentResultSet.getExecutionInfo());
-                    currentRows = N.iterate(currentResultSet.currentPage());
+                    if (nextPage == null) {
+                        throw new IllegalStateException("AsyncResultSet.fetchNextPage() completed with null");
+                    }
+
+                    currentResultSet = nextPage;
+                    executionInfos.add(nextPage.getExecutionInfo());
+                    currentRows = N.iterate(nextPage.currentPage());
                 }
 
                 return true;
@@ -221,7 +228,7 @@ final class ResultSets {
             // Must not throw: the driver's default PagingIterable.all() (inherited by rs.map(f)) sizes its list with this
             // count. The current page's rows are consumed through currentPage(), whose iterator remaining() counts down,
             // exactly as the driver's own synchronous MultiPageResultSet reports it.
-            return currentResultSet.remaining();
+            return Math.max(0, currentResultSet.remaining());
         }
 
         /**

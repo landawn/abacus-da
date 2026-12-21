@@ -21,4 +21,6 @@ package com.landawn.abacus.da.search;
  * @see LuceneExecutor
  */
 final class ElasticsearchExecutor { //NOSONAR
+    private ElasticsearchExecutor() {
+    }
 }

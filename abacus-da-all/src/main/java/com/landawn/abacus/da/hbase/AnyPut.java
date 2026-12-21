@@ -15,8 +15,8 @@
 package com.landawn.abacus.da.hbase;
 
 import static com.landawn.abacus.da.hbase.HBaseExecutor.toFamilyQualifierBytes;
-import static com.landawn.abacus.da.hbase.HBaseExecutor.toNonNullRowKeyBytes;
-import static com.landawn.abacus.da.hbase.HBaseExecutor.toRowKeyBytes;
+import static com.landawn.abacus.da.hbase.HBaseExecutor.toNonNullRowKeyBytesFromUnwrapped;
+import static com.landawn.abacus.da.hbase.HBaseExecutor.toRowKeyBytesFromUnwrapped;
 import static com.landawn.abacus.da.hbase.HBaseExecutor.toValueBytes;
 
 import java.io.IOException;
@@ -34,6 +34,7 @@ import java.util.function.Function;
 
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.CellUtil;
+import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.client.Durability;
 import org.apache.hadoop.hbase.client.Operation;
 import org.apache.hadoop.hbase.client.Put;
@@ -43,6 +44,7 @@ import org.apache.hadoop.hbase.security.visibility.CellVisibility;
 
 import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.da.ContainerTypes;
+import com.landawn.abacus.da.ValueWrappers;
 import com.landawn.abacus.da.cs;
 import com.landawn.abacus.da.hbase.HBaseExecutor.WriteColumn;
 import com.landawn.abacus.da.hbase.annotation.ColumnFamily;
@@ -89,7 +91,7 @@ import com.landawn.abacus.util.NamingPolicy;
  * share its timestamp placeholder and also conflict. The check runs separately for each generated
  * row and does not inspect existing {@link Put} or {@code AnyPut} instances passed through.</p>
  *
- * <p>AnyPut supports multiple construction patterns:
+ * <p>AnyPut supports multiple construction patterns:</p>
  * <ul>
  * <li><strong>Programmatic Construction</strong>: Manual column-by-column specification</li>
  * <li><strong>Entity Mapping</strong>: Automatic conversion from Java objects using annotations</li>
@@ -253,14 +255,14 @@ public final class AnyPut extends AnyMutation<AnyPut> {
     /**
      * Package-private constructor backing {@link #of(Object)}.
      *
-     * @param rowKey the row key, converted to bytes via {@link HBaseExecutor#toRowKeyBytes(Object)}
+     * @param rowKey the row key, converted to bytes (see {@link HBaseExecutor})
      * @throws IllegalArgumentException if {@code rowKey} is {@code null}, an HBase operation or {@code Any*} wrapper, bare or held by a
      *         present value wrapper (not a row-key value), or an empty value wrapper (which converts to no bytes), or its byte
      *         representation is empty or exceeds 32,767 bytes
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      */
     AnyPut(final Object rowKey) throws IllegalArgumentException, RuntimeException {
-        super(new Put(toNonNullRowKeyBytes(rowKey)));
+        super(createNonNullPut(rowKey, HConstants.LATEST_TIMESTAMP));
     }
 
     /**
@@ -274,7 +276,21 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      */
     AnyPut(final Object rowKey, final long timestamp) throws IllegalArgumentException, RuntimeException {
-        super(new Put(toNonNullRowKeyBytes(rowKey), timestamp));
+        super(createNonNullPut(rowKey, timestamp));
+    }
+
+    private static Put createNonNullPut(final Object rowKey, final long timestamp) {
+        final Object held = ValueWrappers.unwrap(rowKey);
+        final byte[] row = toNonNullRowKeyBytesFromUnwrapped(rowKey, held);
+        // Freshly encoded non-byte[] row keys cannot be mutated by the caller, so HBase can retain the array directly.
+        return new Put(row, timestamp, !(held instanceof byte[]));
+    }
+
+    private static Put createPut(final Object rowKey, final long timestamp, final boolean rowIsImmutable) {
+        final Object held = ValueWrappers.unwrap(rowKey);
+        final byte[] row = toRowKeyBytesFromUnwrapped(rowKey, held);
+        // Freshly encoded non-byte[] row keys cannot be mutated by the caller, so HBase can retain the array directly.
+        return new Put(row, timestamp, rowIsImmutable || !(held instanceof byte[]));
     }
 
     /**
@@ -294,19 +310,24 @@ public final class AnyPut extends AnyMutation<AnyPut> {
         super(createSlicedPut(rowKey, rowOffset, rowLength));
     }
 
-    // A valid slice of a ByteBuffer row key copies only rowLength bytes (see slicedByteBufferRowOrNull); otherwise the row key
-    // is converted with toRowKeyBytes and that copy is sliced.
+    // Slice a ByteBuffer row key directly without materializing all remaining bytes first.
     private static Put createSlicedPut(final Object rowKey, final int rowOffset, final int rowLength) {
-        final byte[] slice = slicedByteBufferRowOrNull(rowKey, rowOffset, rowLength);
+        final Object held = ValueWrappers.unwrap(rowKey);
+        if (held instanceof final ByteBuffer buf) {
+            // The slice is a fresh, private array. HBase can retain it without a second copy.
+            return new Put(sliceByteBufferOrThrow(buf, rowOffset, rowLength), true);
+        }
 
-        // The slice is a fresh, private array. HBase can retain it without a second copy.
-        return slice != null ? new Put(slice, true) : new Put(toRowKeyBytes(rowKey), rowOffset, rowLength);
+        return new Put(toRowKeyBytesFromUnwrapped(rowKey, held), rowOffset, rowLength);
     }
 
     private static Put createSlicedPut(final Object rowKey, final int rowOffset, final int rowLength, final long timestamp) {
-        final byte[] slice = slicedByteBufferRowOrNull(rowKey, rowOffset, rowLength);
+        final Object held = ValueWrappers.unwrap(rowKey);
+        if (held instanceof final ByteBuffer buf) {
+            return new Put(sliceByteBufferOrThrow(buf, rowOffset, rowLength), timestamp, true);
+        }
 
-        return slice != null ? new Put(slice, timestamp, true) : new Put(toRowKeyBytes(rowKey), rowOffset, rowLength, timestamp);
+        return new Put(toRowKeyBytesFromUnwrapped(rowKey, held), rowOffset, rowLength, timestamp);
     }
 
     /**
@@ -339,7 +360,7 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      */
     AnyPut(final Object rowKey, final boolean rowIsImmutable) throws IllegalArgumentException, RuntimeException {
-        super(new Put(toRowKeyBytes(rowKey), rowIsImmutable));
+        super(createPut(rowKey, HConstants.LATEST_TIMESTAMP, rowIsImmutable));
     }
 
     /**
@@ -354,31 +375,31 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      */
     AnyPut(final Object rowKey, final long timestamp, final boolean rowIsImmutable) throws IllegalArgumentException, RuntimeException {
-        super(new Put(toRowKeyBytes(rowKey), timestamp, rowIsImmutable));
+        super(createPut(rowKey, timestamp, rowIsImmutable));
     }
 
     /**
      * Package-private constructor backing {@link #of(ByteBuffer)}.
      *
-     * @param rowKey the row key as a ByteBuffer; remaining bytes are copied and its position is
-     *               advanced to the limit
+     * @param rowKey the row key as a ByteBuffer; remaining bytes are copied without moving its position
      * @throws IllegalArgumentException if {@code rowKey} is {@code null}, or its byte representation is empty or exceeds 32,767 bytes
      */
     AnyPut(final ByteBuffer rowKey) throws IllegalArgumentException {
-        super(new Put(rowKey));
+        // Duplicate the buffer so HBase's relative bulk read does not advance the caller's position.
+        super(new Put(rowKey == null ? null : rowKey.duplicate()));
     }
 
     /**
      * Package-private constructor backing {@link #of(ByteBuffer, long)}.
      *
-     * @param rowKey the row key as a ByteBuffer; remaining bytes are copied and its position is
-     *               advanced to the limit
+     * @param rowKey the row key as a ByteBuffer; remaining bytes are copied without moving its position
      * @param timestamp the default timestamp for columns added without an explicit timestamp
      * @throws IllegalArgumentException if {@code rowKey} is {@code null}, or its byte representation is empty or exceeds 32,767 bytes, or
      *         {@code timestamp} is negative
      */
     AnyPut(final ByteBuffer rowKey, final long timestamp) throws IllegalArgumentException {
-        super(new Put(rowKey, timestamp));
+        // Duplicate the buffer so HBase's relative bulk read does not advance the caller's position.
+        super(new Put(rowKey == null ? null : rowKey.duplicate(), timestamp));
     }
 
     /**
@@ -659,9 +680,9 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      *
      * <p>This factory method creates a put operation using a ByteBuffer as the row key, which is
      * useful for NIO-based operations or when the row key is already in ByteBuffer format. The
-     * ByteBuffer's current position and limit determine which bytes are copied for the row key.
-     * The relative bulk read advances the input buffer's position to its limit; pass
-     * {@code rowKey.duplicate()} if the original position must be preserved.</p>
+     * ByteBuffer's current position and limit determine which bytes are copied for the row key,
+     * and its position is preserved unchanged (consistent with {@link #of(Object)} and
+     * {@link #of(Object, int, int)}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -669,14 +690,14 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * AnyPut bufferPut = AnyPut.of(keyBuffer)
      *                          .addColumn("data", "value", "sample");
      * byte[] row = bufferPut.getRow();   // bytes of "user123"
-     * int position = keyBuffer.position(); // equals keyBuffer.limit()
+     * int position = keyBuffer.position(); // 0 (unchanged)
      *
      * // Edge: a null ByteBuffer is rejected (the row buffer is null).
      * AnyPut.of((ByteBuffer) null);      // throws IllegalArgumentException
      * }</pre>
      *
      * @param rowKey the row key as a ByteBuffer; must not be {@code null} and must have at least
-     *               one remaining byte; its position is advanced to its limit
+     *               one remaining byte; its position is preserved unchanged
      * @return a new AnyPut instance configured for the ByteBuffer row key
      * @throws IllegalArgumentException if {@code rowKey} is {@code null}, or its byte representation is empty or exceeds 32,767 bytes
      * @see #of(ByteBuffer, long)
@@ -691,7 +712,7 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      *
      * <p>This factory method creates a put operation using a ByteBuffer as the row key with a
      * default timestamp for columns added without an explicit timestamp. The remaining row bytes are copied,
-     * including from a direct buffer, and the input buffer's position is advanced to its limit.</p>
+     * including from a direct buffer, and the input buffer's position is preserved unchanged.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -702,7 +723,7 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * AnyPut timestampedBufferPut = AnyPut.of(keyBuffer, timestamp)
      *                                     .addColumn("events", "action", "login");
      * long ts = timestampedBufferPut.getTimestamp();   // 1609459200000L
-     * int position = keyBuffer.position();             // equals keyBuffer.limit()
+     * int position = keyBuffer.position();             // 0 (unchanged)
      *
      * // Edge: a null ByteBuffer is rejected (the row buffer is null).
      * AnyPut.of((ByteBuffer) null, timestamp);         // throws IllegalArgumentException
@@ -712,7 +733,7 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * }</pre>
      *
      * @param rowKey the row key as a ByteBuffer; must not be {@code null} and must have at least
-     *               one remaining byte; its position is advanced to its limit
+     *               one remaining byte; its position is preserved unchanged
      * @param timestamp the default timestamp for columns added without an explicit timestamp (milliseconds since epoch)
      * @return a new AnyPut instance with ByteBuffer row key and timestamp control
      * @throws IllegalArgumentException if {@code rowKey} is {@code null}, or its byte representation is empty or exceeds 32,767 bytes, or
@@ -1193,6 +1214,8 @@ public final class AnyPut extends AnyMutation<AnyPut> {
 
     private static PutEntityMeta resolvePutEntityMeta(final Class<?> cls, final Collection<String> selectPropNames, final NamingPolicy namingPolicy)
             throws IllegalArgumentException {
+        HBaseExecutor.checkEntityClass(cls);
+
         // The reader expands a bounded list of HBaseColumn values into versions. Erasing the bound here would
         // instead store the entire list as one JSON cell at the put's timestamp.
         final BeanInfo entityInfo = ContainerTypes.beanInfo(N.typeOf(cls));
@@ -1219,8 +1242,6 @@ public final class AnyPut extends AnyMutation<AnyPut> {
 
             selectPropInfos = selected;
         }
-
-        HBaseExecutor.checkEntityClass(cls);
 
         final Map<String, WriteColumn> columns = HBaseExecutor.getClassFamilyColumnNameMap(cls, namingPolicy);
         final Method rowKeyGetMethod = HBaseExecutor.getRowKeyGetMethod(cls);
@@ -1258,8 +1279,9 @@ public final class AnyPut extends AnyMutation<AnyPut> {
                             + ClassUtil.getCanonicalClassName(meta.entityInfo.clazz));
         }
 
-        // String keys are freshly encoded here. Arrays supplied by callers, including wrapped ones, still need a defensive copy.
-        final Put put = new Put(toNonNullRowKeyBytes(rowKeyValue), rowKeyValue instanceof String);
+        final Object heldRowKey = ValueWrappers.unwrap(rowKeyValue);
+        // Freshly encoded non-byte[] row keys cannot be mutated by the caller; bare or wrapped byte[] still need a defensive copy.
+        final Put put = new Put(toNonNullRowKeyBytesFromUnwrapped(rowKeyValue, heldRowKey), !(heldRowKey instanceof byte[]));
         String family = null;
         byte[] familyBytes = null;
 
@@ -1332,20 +1354,22 @@ public final class AnyPut extends AnyMutation<AnyPut> {
     // A property normally emits one contiguous run. Fall back to the full key check
     // if a qualifier recurs, or if we cannot prove that its timestamps are distinct.
     private static boolean distinctVersionRuns(final List<Cell> cells) {
+        final Cell[] runHeads = new Cell[8];
         int runs = 0;
-        int previousStart = 0;
         for (int start = 0, size = cells.size(); start < size;) {
-            if (++runs > 8) {
+            if (runs == runHeads.length) {
                 return false; // Bound the work of checking earlier qualifiers.
             }
 
             final Cell first = cells.get(start);
-            // We already know this qualifier differs from the immediately preceding run.
-            for (int i = 0; i < previousStart; i++) {
-                if (CellUtil.matchingQualifier(first, cells.get(i))) {
+            // We already know this qualifier differs from the immediately preceding run (runHeads[runs - 1]).
+            // Compare only against representative head cells of earlier runs (O(runs^2) <= 21 instead of O(runs * N)).
+            for (int i = 0; i < runs - 1; i++) {
+                if (CellUtil.matchingQualifier(first, runHeads[i])) {
                     return false;
                 }
             }
+            runHeads[runs++] = first;
 
             long min = first.getTimestamp();
             long max = min;
@@ -1367,7 +1391,6 @@ public final class AnyPut extends AnyMutation<AnyPut> {
                 seen |= bit;
                 end++;
             }
-            previousStart = start;
             start = end;
         }
         return true;
@@ -1484,7 +1507,7 @@ public final class AnyPut extends AnyMutation<AnyPut> {
     // relying on compiler-synthesised bridges. Binary compatible: bridges with the old erased descriptors are still emitted.
 
     @Override
-    public AnyPut setAttribute(final String name, final Object value) throws RuntimeException {
+    public AnyPut setAttribute(final String name, final Object value) throws IllegalArgumentException, RuntimeException {
         return super.setAttribute(name, value);
     }
 
@@ -1578,7 +1601,12 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @see #addColumn(byte[], byte[], byte[])
      */
     public AnyPut addColumn(final String family, final String qualifier, final Object value) throws IllegalArgumentException, RuntimeException {
-        return addColumn(toFamilyQualifierBytes(family), toFamilyQualifierBytes(qualifier), toValueBytes(value));
+        final Put target = put();
+        final byte[] familyBytes = checkFamily(toFamilyQualifierBytes(family));
+        final long ts = checkTimestamp(target.getTimestamp());
+        target.addColumn(familyBytes, toFamilyQualifierBytes(qualifier), ts, toValueBytes(value));
+
+        return this;
     }
 
     /**
@@ -1619,7 +1647,11 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @see #of(Object, long)
      */
     public AnyPut addColumn(final String family, final String qualifier, final long ts, final Object value) throws IllegalArgumentException, RuntimeException {
-        return addColumn(toFamilyQualifierBytes(family), toFamilyQualifierBytes(qualifier), ts, toValueBytes(value));
+        final byte[] familyBytes = checkFamily(toFamilyQualifierBytes(family));
+        checkTimestamp(ts);
+        put().addColumn(familyBytes, toFamilyQualifierBytes(qualifier), ts, toValueBytes(value));
+
+        return this;
     }
 
     /**
@@ -1780,16 +1812,21 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * AnyPut.of("user123").add(wrongRow);            // throws IOException
      * }</pre>
      *
-     * @param cell the Cell to add; must not be null and must have the same row key as this put
+     * @param cell the Cell to add; must not be null, must be a {@code Put} cell, and must have the same row key as this put
      * @return this {@code AnyPut} instance, to allow fluent method chaining
-     * @throws IllegalArgumentException if {@code cell} is {@code null}, or the matching cell has a null or empty column family
+     * @throws IllegalArgumentException if {@code cell} is {@code null}, or a matching cell has a negative timestamp,
+     *         a null, empty or oversized (&gt; 127 bytes) column family, or is not a {@link Cell.Type#Put} cell
      * @throws IOException if the cell's row key does not match this mutation's row key
      * @see Cell
      * @see Put#add(Cell)
      * @see #addColumn(String, String, Object)
      */
     public AnyPut add(final Cell cell) throws IllegalArgumentException, IOException {
-        N.checkArgNotNull(cell, cs.cell);
+        checkCell(cell);
+        // Preserve HBase's WrongRowIOException even when the supplied cell is also not a Put cell.
+        if (cell.getType() != Cell.Type.Put && CellUtil.matchingRows(cell, getRow())) {
+            throw new IllegalArgumentException("A put requires a Put cell");
+        }
 
         put().add(cell);
 
@@ -1798,15 +1835,12 @@ public final class AnyPut extends AnyMutation<AnyPut> {
 
     /**
      * Sets a custom attribute on this put using a raw byte-array value. This overload bypasses
-     * {@link HBaseExecutor#toRawBytes(Object)} and stores the supplied array directly on the
-     * wrapped HBase {@link Put}; a {@code null} value clears the attribute.
+     * value conversion and stores the supplied array directly on the wrapped HBase {@link Put};
+     * a {@code null} value clears the attribute.
      *
      * <p>For a {@code byte[]} argument, this is observationally equivalent to
-     * {@link #setAttribute(String, Object)} (since {@code toRawBytes}
-     * returns {@code byte[]} arguments as-is), but its presence avoids the {@code Object}-overload
-     * dispatch path and makes the byte-array intent explicit at the call site. It also keeps the
-     * {@code setAttribute} surface uniform with {@link AnyAppend#setAttribute(String, byte[])} and
-     * {@link AnyIncrement#setAttribute(String, byte[])}.</p>
+     * {@link #setAttribute(String, Object)}, but avoids the {@code Object}-overload
+     * dispatch path and makes the byte-array intent explicit at the call site.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1817,16 +1851,16 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * put.setAttribute("trace_id", (byte[]) null);       // returns the same AnyPut; clears the "trace_id" attribute
      * }</pre>
      *
-     * @param name the attribute name
+     * @param name the attribute name; must not be {@code null}
      * @param value the attribute value as a raw byte array; may be {@code null} to clear it
      * @return this AnyPut instance, to allow fluent method chaining
+     * @throws IllegalArgumentException if {@code name} is {@code null}
      * @see #getAttribute(String)
      * @see #setAttribute(String, Object)
      */
-    public AnyPut setAttribute(final String name, final byte[] value) {
-        put().setAttribute(name, value);
-
-        return this;
+    @Override
+    public AnyPut setAttribute(final String name, final byte[] value) throws IllegalArgumentException {
+        return super.setAttribute(name, value);
     }
 
     /**

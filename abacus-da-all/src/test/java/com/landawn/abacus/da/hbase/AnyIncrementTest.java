@@ -110,9 +110,12 @@ public class AnyIncrementTest extends TestBase {
     }
 
     @Test
-    public void testHashCode_matchesUnderlyingIncrement() {
-        AnyIncrement inc = AnyIncrement.of("row");
-        assertEquals(inc.val().hashCode(), inc.hashCode());
+    public void testHashCode_andEquals_identityBasedOnWrappedIncrement() {
+        AnyIncrement inc1 = AnyIncrement.of("row");
+        AnyIncrement inc2 = AnyIncrement.of("row");
+        assertEquals(System.identityHashCode(inc1.val()), inc1.hashCode());
+        assertFalse(inc1.equals(inc2));
+        assertTrue(inc1.equals(inc1));
     }
 
     @Test
@@ -497,5 +500,28 @@ public class AnyIncrementTest extends TestBase {
                     assertEquals(1, skipList.addColumn("cf", "q", 1L).size());
                     assertEquals(1, skipList.numFamilies());
                 });
+    }
+
+    @Test
+    public void testAdd_cellRejectsDeleteMarkerAndOversizedFamilyWhilePreservingWrongRowPrecedence() {
+        final byte[] row = Bytes.toBytes("row");
+        final AnyIncrement inc = AnyIncrement.of(row);
+
+        final Cell deleteMarker = new KeyValue(row, Bytes.toBytes("cf"), Bytes.toBytes("q"), 1L, KeyValue.Type.DeleteColumn, Bytes.toBytes(1L));
+        assertThrows(IllegalArgumentException.class, () -> inc.add(deleteMarker));
+        assertTrue(inc.isEmpty());
+
+        final Cell wrongRowDelete = new KeyValue(Bytes.toBytes("other"), Bytes.toBytes("cf"), Bytes.toBytes("q"), 1L, KeyValue.Type.DeleteColumn,
+                Bytes.toBytes(1L));
+        assertThrows(org.apache.hadoop.hbase.client.WrongRowIOException.class, () -> inc.add(wrongRowDelete));
+
+        final Cell oversizedFamily = new KeyValue(row, Bytes.toBytes("cf"), Bytes.toBytes("q"), 1L, Bytes.toBytes(1L)) {
+            @Override
+            public byte getFamilyLength() {
+                return (byte) 128;
+            }
+        };
+        final IllegalArgumentException familyEx = assertThrows(IllegalArgumentException.class, () -> inc.add(oversizedFamily));
+        assertEquals("Family > " + Byte.MAX_VALUE, familyEx.getMessage());
     }
 }

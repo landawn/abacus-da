@@ -1,8 +1,10 @@
 package com.landawn.abacus.da.gcp;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -11,10 +13,15 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -34,12 +41,18 @@ import com.google.cloud.bigquery.FieldValueList;
 import com.google.cloud.bigquery.QueryJobConfiguration;
 import com.google.cloud.bigquery.QueryParameterValue;
 import com.google.cloud.bigquery.Range;
+import com.google.cloud.bigquery.Schema;
 import com.google.cloud.bigquery.StandardSQLTypeName;
 import com.google.cloud.bigquery.TableResult;
 import com.landawn.abacus.annotation.AccessFieldByMethod;
 import com.landawn.abacus.annotation.Column;
+import com.landawn.abacus.annotation.Entity;
 import com.landawn.abacus.annotation.Id;
+import com.landawn.abacus.annotation.JsonXmlField;
 import com.landawn.abacus.annotation.ReadOnly;
+import com.landawn.abacus.util.Holder;
+import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.u.Nullable;
 
 class BigQueryExecutorConsistencyTest extends BigQueryExecutorTestSupport {
 
@@ -483,5 +496,297 @@ class BigQueryExecutorConsistencyTest extends BigQueryExecutorTestSupport {
         assertEquals(42L, executor.queryForSingleValue(Long.class, "SELECT n FROM t").orElseThrow());
         assertEquals(42L, executor.queryForSingleNonNull(Long.class, "SELECT n FROM t").orElseThrow());
         verify(next, org.mockito.Mockito.never()).getNextPage();
+    }
+
+    @Entity
+    public static class CustomerEntityMap extends LinkedHashMap<String, Object> {
+        private static final long serialVersionUID = 1L;
+        private String label;
+
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(final String label) {
+            this.label = label;
+        }
+    }
+
+    @Entity
+    public static class TypedEntityMap<K, V> extends LinkedHashMap<K, V> {
+        private static final long serialVersionUID = 1L;
+        private String label;
+
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(final String label) {
+            this.label = label;
+        }
+    }
+
+    public record EntityMapHolder(CustomerEntityMap raw, TypedEntityMap<String, Long> counts, TypedEntityMap<String, Instant> times,
+            TypedEntityMap<String, Boolean> flags, List<CustomerEntityMap> rawList, List<TypedEntityMap<String, Long>> countList,
+            List<TypedEntityMap<String, Boolean>> flagList, CustomerEntityMap jsonRaw, TypedEntityMap<String, Long> jsonCounts) {
+    }
+
+    @Test
+    void annotatedMapSubclassesPopulateAsMapsInNestedStructsRepeatedSuppliedAndJsonPaths() throws Exception {
+        final FieldList rawSub = FieldList.of(Field.of("label", StandardSQLTypeName.STRING), Field.of("code", StandardSQLTypeName.INT64));
+        final FieldList countSub = FieldList.of(Field.of("a", StandardSQLTypeName.INT64), Field.of("b", StandardSQLTypeName.INT64));
+        final FieldList timeSub = FieldList.of(Field.of("at", StandardSQLTypeName.TIMESTAMP));
+        final FieldList flagSub = FieldList.of(Field.of("ok", StandardSQLTypeName.BOOL));
+        final FieldList fields = FieldList.of(Field.of("raw", StandardSQLTypeName.STRUCT, rawSub), Field.of("counts", StandardSQLTypeName.STRUCT, countSub),
+                Field.of("times", StandardSQLTypeName.STRUCT, timeSub), Field.of("flags", StandardSQLTypeName.STRUCT, flagSub),
+                verifyRepeatedStruct("rawList", rawSub), verifyRepeatedStruct("countList", countSub), verifyRepeatedStruct("flagList", flagSub),
+                Field.of("jsonRaw", StandardSQLTypeName.JSON), Field.of("jsonCounts", StandardSQLTypeName.JSON));
+
+        final Instant instant = Instant.ofEpochSecond(1_718_900_000L, 500_000_000L);
+        final FieldValue rawCell = fixBqRecord(verifyCell("v"), verifyCell("7"));
+        final FieldValue countCell = fixBqRecord(verifyCell("1"), verifyCell("2"));
+        final FieldValue timeCell = fixBqRecord(verifyCell("1718900000.5"));
+        final FieldValue flagCell = fixBqRecord(verifyCell("true"));
+        final FieldValue rawListCell = FieldValue.of(FieldValue.Attribute.REPEATED,
+                List.of(rawCell, Map.of("label", "m", "code", "8"), "{\"label\":\"j\",\"code\":9}"));
+        final FieldValue countListCell = FieldValue.of(FieldValue.Attribute.REPEATED, List.of(countCell, Map.of("a", "3", "b", "4"), "{\"a\":5,\"b\":6}"));
+        final FieldValue flagListCell = FieldValue.of(FieldValue.Attribute.REPEATED, List.of(flagCell, Map.of("ok", "false"), "{\"ok\":true}"));
+        final FieldValue jsonRawCell = FieldValue.of(FieldValue.Attribute.PRIMITIVE, Map.of("label", "s", "k", 1));
+        final FieldValue jsonCountsCell = verifyCell("{\"a\":10,\"b\":20}");
+
+        final FieldValueList row = FieldValueList
+                .of(List.of(rawCell, countCell, timeCell, flagCell, rawListCell, countListCell, flagListCell, jsonRawCell, jsonCountsCell), fields);
+        final EntityMapHolder holder = BigQueryExecutor.toEntity(fields, row, EntityMapHolder.class);
+
+        assertEquals(Map.of("label", "v", "code", "7"), holder.raw());
+        assertNull(holder.raw().getLabel(), "bean property must not be populated instead of map entries");
+        assertEquals(Map.of("a", 1L, "b", 2L), holder.counts());
+        assertEquals(Map.of("at", instant), holder.times());
+        assertEquals(Map.of("ok", Boolean.TRUE), holder.flags());
+        assertEquals(List.of(Map.of("label", "v", "code", "7"), Map.of("label", "m", "code", "8"), Map.of("label", "j", "code", 9)), holder.rawList());
+        assertEquals(List.of(Map.of("a", 1L, "b", 2L), Map.of("a", 3L, "b", 4L), Map.of("a", 5L, "b", 6L)), holder.countList());
+        assertEquals(List.of(Map.of("ok", Boolean.TRUE), Map.of("ok", Boolean.FALSE), Map.of("ok", Boolean.TRUE)), holder.flagList());
+        assertEquals(Map.of("label", "s", "k", 1), holder.jsonRaw());
+        assertEquals(Map.of("a", 10L, "b", 20L), holder.jsonCounts());
+
+        fixBqStubResult(fields, row);
+        assertEquals(holder.counts(), BigQueryExecutor.extractData(mockTableResult, EntityMapHolder.class).get(0, 1));
+    }
+
+    public record StructBigIntegers(Map<String, BigInteger> byName, List<BigInteger> ordered, Map<String, List<BigInteger>> grouped) {
+    }
+
+    @Test
+    void nonRepeatedStructEnforcesSignedInt64RangeForBigIntegerContainers() {
+        final Field n = Field.of("n", StandardSQLTypeName.INT64);
+        final FieldList fields = FieldList.of(Field.of("byName", StandardSQLTypeName.STRUCT, n), Field.of("ordered", StandardSQLTypeName.STRUCT, n),
+                Field.of("grouped", StandardSQLTypeName.STRUCT, n));
+        final String max = String.valueOf(Long.MAX_VALUE);
+        final FieldValueList valid = FieldValueList.of(List.of(fixBqRecord(verifyCell(max)), fixBqRecord(verifyCell(max)), fixBqRecord(verifyCell(max))),
+                fields);
+        final StructBigIntegers decoded = BigQueryExecutor.toEntity(fields, valid, StructBigIntegers.class);
+        assertEquals(Map.of("n", BigInteger.valueOf(Long.MAX_VALUE)), decoded.byName());
+        assertEquals(List.of(BigInteger.valueOf(Long.MAX_VALUE)), decoded.ordered());
+        assertEquals(Map.of("n", List.of(BigInteger.valueOf(Long.MAX_VALUE))), decoded.grouped());
+
+        final String overflow = BigInteger.valueOf(Long.MAX_VALUE).add(BigInteger.ONE).toString();
+        assertThrows(ArithmeticException.class,
+                () -> BigQueryExecutor.toEntity(fields,
+                        FieldValueList.of(List.of(fixBqRecord(verifyCell(overflow)), fixBqRecord(verifyCell("1")), fixBqRecord(verifyCell("1"))), fields),
+                        StructBigIntegers.class));
+        assertThrows(ArithmeticException.class,
+                () -> BigQueryExecutor.toEntity(fields,
+                        FieldValueList.of(List.of(fixBqRecord(verifyCell("1")), fixBqRecord(verifyCell(overflow)), fixBqRecord(verifyCell("1"))), fields),
+                        StructBigIntegers.class));
+        assertThrows(ArithmeticException.class,
+                () -> BigQueryExecutor.toEntity(
+                        fields, FieldValueList
+                                .of(List.of(fixBqRecord(verifyCell("1")), fixBqRecord(verifyCell("1")), fixBqRecord(verifyCell("[" + overflow + "]"))), fields),
+                        StructBigIntegers.class));
+    }
+
+    public record NormalizedNestedText(Map<String, String> asMap, List<String> asList) {
+    }
+
+    @Test
+    void nestedRangeAndBinaryCellsNormalizeWhenSerializedToJsonForStringContainers() {
+        final FieldElementType date = FieldElementType.newBuilder().setType("DATE").build();
+        final Field span = Field.newBuilder("span", StandardSQLTypeName.RANGE).setRangeElementType(date).build();
+        final Field data = Field.of("data", StandardSQLTypeName.BYTES);
+        final Field raw = Field.of("raw", StandardSQLTypeName.BYTES);
+        final Field nestedStruct = Field.of("nested", StandardSQLTypeName.STRUCT, span, data, raw);
+        final Field repeatedRanges = Field.newBuilder("ranges", StandardSQLTypeName.RANGE).setRangeElementType(date).setMode(Field.Mode.REPEATED).build();
+        final Field repeatedBytes = fixBqRepeatedField("blobs", StandardSQLTypeName.BYTES);
+        final FieldList fields = FieldList.of(Field.of("asMap", StandardSQLTypeName.STRUCT, nestedStruct, repeatedRanges, repeatedBytes),
+                Field.of("asList", StandardSQLTypeName.STRUCT, nestedStruct, repeatedRanges, repeatedBytes));
+
+        final Range openRange = Range.of("[2026-01-15, NULL)", date);
+        final ByteBuffer buf = ByteBuffer.wrap(new byte[] { 9, 1, 2, 3 });
+        buf.get(); // position 1 -> remaining bytes {1, 2, 3} -> Base64 "AQID"
+        final byte[] bytes = new byte[] { 1, 2, 3 };
+
+        final FieldValue nestedCell = fixBqRecord(FieldValue.of(FieldValue.Attribute.RANGE, openRange), FieldValue.of(FieldValue.Attribute.PRIMITIVE, buf),
+                FieldValue.of(FieldValue.Attribute.PRIMITIVE, bytes));
+        final FieldValue rangesCell = fixBqRepeated(verifyCell("[2026-01-15, NULL)"), FieldValue.of(FieldValue.Attribute.RANGE, openRange));
+        final FieldValue blobsCell = FieldValue.of(FieldValue.Attribute.REPEATED, List.of(buf, bytes));
+        final FieldValue outerCell = fixBqRecord(nestedCell, rangesCell, blobsCell);
+
+        final NormalizedNestedText result = BigQueryExecutor.toEntity(fields, FieldValueList.of(List.of(outerCell, outerCell), fields),
+                NormalizedNestedText.class);
+
+        final Map<String, Object> expectedNestedMap = new LinkedHashMap<>();
+        expectedNestedMap.put("span", "[2026-01-15, UNBOUNDED)");
+        expectedNestedMap.put("data", "AQID");
+        expectedNestedMap.put("raw", "AQID");
+        assertEquals(N.toJson(expectedNestedMap), result.asMap().get("nested"));
+        assertEquals(N.toJson(List.of("[2026-01-15, UNBOUNDED)", "[2026-01-15, UNBOUNDED)")), result.asMap().get("ranges"));
+        assertEquals(N.toJson(List.of("AQID", "AQID")), result.asMap().get("blobs"));
+
+        assertEquals(N.toJson(List.of("[2026-01-15, UNBOUNDED)", "AQID", "AQID")), result.asList().get(0));
+        assertEquals(N.toJson(List.of("[2026-01-15, UNBOUNDED)", "[2026-01-15, UNBOUNDED)")), result.asList().get(1));
+        assertEquals(N.toJson(List.of("AQID", "AQID")), result.asList().get(2));
+        assertEquals(1, buf.position(), "ByteBuffer position must remain unchanged");
+    }
+
+    public record StructPrimitiveArrays(long[] longs, int[] ints, double[] doubles, boolean[] flags, byte[] numericBytes, byte[] binaryBytes) {
+    }
+
+    @Test
+    void nonRepeatedStructSupportsPositionalPrimitiveArraysWhilePreservingSingleBytesFieldBase64() {
+        final FieldList twoInts = FieldList.of(Field.of("a", StandardSQLTypeName.INT64), Field.of("b", StandardSQLTypeName.INT64));
+        final FieldList twoFloats = FieldList.of(Field.of("a", StandardSQLTypeName.FLOAT64), Field.of("b", StandardSQLTypeName.FLOAT64));
+        final FieldList twoBools = FieldList.of(Field.of("a", StandardSQLTypeName.BOOL), Field.of("b", StandardSQLTypeName.BOOL));
+        final FieldList oneBytes = FieldList.of(Field.of("payload", StandardSQLTypeName.BYTES));
+        final FieldList fields = FieldList.of(Field.of("longs", StandardSQLTypeName.STRUCT, twoInts), Field.of("ints", StandardSQLTypeName.STRUCT, twoInts),
+                Field.of("doubles", StandardSQLTypeName.STRUCT, twoFloats), Field.of("flags", StandardSQLTypeName.STRUCT, twoBools),
+                Field.of("numericBytes", StandardSQLTypeName.STRUCT, twoInts), Field.of("binaryBytes", StandardSQLTypeName.STRUCT, oneBytes));
+
+        final FieldValueList row = FieldValueList.of(List.of(fixBqRecord(verifyCell("10"), verifyCell("20")), fixBqRecord(verifyCell("3"), verifyCell("4")),
+                fixBqRecord(verifyCell("1.5"), verifyCell("2.5")), fixBqRecord(verifyCell("true"), verifyCell("false")),
+                fixBqRecord(verifyCell("1"), verifyCell("127")), fixBqRecord(verifyCell("AQID"))), fields);
+        final StructPrimitiveArrays result = BigQueryExecutor.toEntity(fields, row, StructPrimitiveArrays.class);
+
+        assertArrayEquals(new long[] { 10L, 20L }, result.longs());
+        assertArrayEquals(new int[] { 3, 4 }, result.ints());
+        assertArrayEquals(new double[] { 1.5, 2.5 }, result.doubles());
+        assertArrayEquals(new boolean[] { true, false }, result.flags());
+        assertArrayEquals(new byte[] { 1, 127 }, result.numericBytes());
+        assertArrayEquals(new byte[] { 1, 2, 3 }, result.binaryBytes());
+
+        final FieldList singleLongField = FieldList.of(Field.of("longs", StandardSQLTypeName.STRUCT, twoInts));
+        assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(singleLongField,
+                FieldValueList.of(List.of(fixBqRecord(verifyCell("10"))), singleLongField), StructPrimitiveArrays.class));
+        final FieldList byteRangeField = FieldList.of(Field.of("numericBytes", StandardSQLTypeName.STRUCT, twoInts));
+        assertThrows(ArithmeticException.class, () -> BigQueryExecutor.toEntity(byteRangeField,
+                FieldValueList.of(List.of(fixBqRecord(verifyCell("1"), verifyCell("128"))), byteRangeField), StructPrimitiveArrays.class));
+    }
+
+    @Test
+    void untypedQueryParameterValueRejectedAsMissingKeyAndWrappedQueryParameterValueUnwrapsCleanly() throws Exception {
+        final QueryParameterValue untyped = mock(QueryParameterValue.class);
+        assertThrows(IllegalArgumentException.class, () -> executor.delete(TestEntity.class, untyped));
+        assertThrows(IllegalArgumentException.class, () -> executor.exists(TestEntity.class, Optional.of(untyped)));
+        assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.idsToCondition(TestEntity.class, untyped));
+        assertThrows(IllegalArgumentException.class,
+                () -> BigQueryExecutor.idsToCondition(TestEntity.class, QueryParameterValue.of((String) null, StandardSQLTypeName.STRING)));
+        verifyNoInteractions(mockBigQuery);
+
+        final QueryParameterValue typedId = QueryParameterValue.int64(42L);
+        when(mockBigQuery.query(any(QueryJobConfiguration.class))).thenReturn(mockTableResult);
+        when(mockTableResult.getTotalRows()).thenReturn(1L);
+
+        assertTrue(executor.exists(TestEntity.class, Optional.of(typedId)));
+        final ArgumentCaptor<QueryJobConfiguration> captor = ArgumentCaptor.forClass(QueryJobConfiguration.class);
+        verify(mockBigQuery).query(captor.capture());
+        assertEquals(List.of(typedId), captor.getValue().getPositionalParameters());
+
+        final QueryParameterValue textParam = QueryParameterValue.string("abc");
+        assertEquals(List.of(typedId, textParam), BigQueryExecutor.buildQueryParameterValue(Optional.of(typedId), Nullable.of(Holder.of(textParam))));
+    }
+
+    public record ParallelBean(long id, Visit primary, List<Visit> history) {
+    }
+
+    @Test
+    void parallelStreamReadsNestedStructAndRepeatedStructPlansSafely() throws Exception {
+        final FieldList visitFields = verifyVisitFields();
+        final FieldList fields = FieldList.of(Field.of("id", StandardSQLTypeName.INT64), Field.of("primary", StandardSQLTypeName.STRUCT, visitFields),
+                verifyRepeatedStruct("history", visitFields));
+        final List<FieldValueList> rows = new ArrayList<>();
+        for (int i = 0; i < 64; i++) {
+            final FieldValue v1 = fixBqRecord(verifyCell("city-" + i), verifyCell(String.valueOf(1000 + i)), verifyCell("1718900000.0"));
+            final FieldValue v2 = fixBqRecord(verifyCell("hist-" + i), verifyCell(String.valueOf(2000 + i)), verifyCell("1718900001.0"));
+            rows.add(FieldValueList.of(List.of(verifyCell(String.valueOf(i)), v1, fixBqRepeated(v1, v2)), fields));
+        }
+
+        when(mockTableResult.getSchema()).thenReturn(Schema.of(fields));
+        when(mockTableResult.getTotalRows()).thenReturn((long) rows.size());
+        when(mockTableResult.iterateAll()).thenReturn(rows);
+        when(mockBigQuery.query(any(QueryJobConfiguration.class))).thenReturn(mockTableResult);
+
+        final List<ParallelBean> result = executor.stream(ParallelBean.class, "SELECT id, primary, history FROM t").parallel().toList();
+        assertEquals(64, result.size());
+        final List<Long> ids = result.stream().map(ParallelBean::id).sorted().toList();
+        for (int i = 0; i < 64; i++) {
+            assertEquals(Long.valueOf(i), ids.get(i));
+        }
+        for (final ParallelBean bean : result) {
+            assertEquals("city-" + bean.id(), bean.primary().getCity());
+            assertEquals(1000L + bean.id(), bean.primary().getZip());
+            assertEquals(2, bean.history().size());
+            assertEquals("hist-" + bean.id(), bean.history().get(1).getCity());
+        }
+    }
+
+    public record MixedFormatRow(long plainId, Long boxedId, BigInteger bigId, Optional<Long> optionalId, @JsonXmlField(numberFormat = "#,##0") long groupedId,
+            @JsonXmlField(numberFormat = "#,##0") BigInteger groupedBig, @JsonXmlField(numberFormat = "0%") long pctId, Number dynamicNumber) {
+    }
+
+    @Test
+    void precomputedFormatAndPlainReadFlagsMatchFormattedAndUnformattedInt64Properties() throws Exception {
+        final FieldList fields = FieldList.of(Field.of("plainId", StandardSQLTypeName.INT64), Field.of("boxedId", StandardSQLTypeName.INT64),
+                Field.of("bigId", StandardSQLTypeName.INT64), Field.of("optionalId", StandardSQLTypeName.INT64),
+                Field.of("groupedId", StandardSQLTypeName.INT64), Field.of("groupedBig", StandardSQLTypeName.INT64),
+                Field.of("pctId", StandardSQLTypeName.INT64), Field.of("dynamicNumber", StandardSQLTypeName.NUMERIC));
+        final FieldValueList row1 = FieldValueList.of(List.of(verifyCell("42"), verifyCell("43"), verifyCell("44"), verifyCell("45"), verifyCell("1,234"),
+                verifyCell("5,678"), verifyCell("100%"), verifyCell("0.12345678901234567890")), fields);
+        final FieldValueList row2 = FieldValueList.of(List.of(verifyCell("100"), verifyCell(null), verifyCell(""), verifyCell(null), verifyCell("9,000"),
+                verifyCell("10,000"), verifyCell("200%"), verifyCell("7")), fields);
+        when(mockTableResult.getSchema()).thenReturn(Schema.of(fields));
+        when(mockTableResult.getTotalRows()).thenReturn(2L);
+        when(mockTableResult.iterateAll()).thenReturn(List.of(row1, row2));
+
+        final List<MixedFormatRow> rows = BigQueryExecutor.toList(mockTableResult, MixedFormatRow.class);
+        assertEquals(2, rows.size());
+        assertEquals(42L, rows.get(0).plainId());
+        assertEquals(43L, rows.get(0).boxedId());
+        assertEquals(BigInteger.valueOf(44L), rows.get(0).bigId());
+        assertEquals(Optional.of(45L), rows.get(0).optionalId());
+        assertEquals(1234L, rows.get(0).groupedId());
+        assertEquals(BigInteger.valueOf(5678L), rows.get(0).groupedBig());
+        assertEquals(1L, rows.get(0).pctId());
+        assertEquals(new java.math.BigDecimal("0.12345678901234567890"), rows.get(0).dynamicNumber());
+
+        assertEquals(100L, rows.get(1).plainId());
+        assertNull(rows.get(1).boxedId());
+        assertNull(rows.get(1).bigId());
+        assertEquals(Optional.empty(), rows.get(1).optionalId());
+        assertEquals(9000L, rows.get(1).groupedId());
+        assertEquals(BigInteger.valueOf(10000L), rows.get(1).groupedBig());
+        assertEquals(2L, rows.get(1).pctId());
+
+        final FieldValueList fractionalPct = FieldValueList.of(List.of(verifyCell("1"), verifyCell("2"), verifyCell("3"), verifyCell("4"), verifyCell("5"),
+                verifyCell("6"), verifyCell("25%"), verifyCell("7")), fields);
+        assertThrows(ArithmeticException.class, () -> BigQueryExecutor.toEntity(fields, fractionalPct, MixedFormatRow.class));
+    }
+
+    @Test
+    void publicInstanceMethodsAreConsistentlyNonFinal() {
+        for (final Method method : BigQueryExecutor.class.getDeclaredMethods()) {
+            final int modifiers = method.getModifiers();
+            if (Modifier.isPublic(modifiers) && !Modifier.isStatic(modifiers)) {
+                assertFalse(Modifier.isFinal(modifiers), () -> "Public instance method should not be final: " + method);
+            }
+        }
     }
 }

@@ -290,4 +290,28 @@ class StoredJsonTest {
         assertTrue(StoredJson.hasDynamicTokens("{\"a\\\"\":1, b:2}"));
         assertFalse(StoredJson.hasDynamicTokens("{\"a\\\":b\":1}"));
     }
+
+    @Test
+    void hasDynamicTokensIgnoresPlainApostrophesAndSubstringNaN() {
+        assertFalse(StoredJson.hasDynamicTokens("It's NaN"));
+        assertFalse(StoredJson.hasDynamicTokens("NaNcy"));
+        assertFalse(StoredJson.hasDynamicTokens("It is NaN"));
+        assertFalse(StoredJson.hasDynamicTokens("InfinityPool"));
+        assertFalse(StoredJson.hasDynamicTokens("{\"text\":\"unclosed"));
+        assertTrue(StoredJson.hasDynamicTokens("[NaN]"));
+        assertTrue(StoredJson.hasDynamicTokens("[-Infinity]"));
+        assertTrue(StoredJson.hasDynamicTokens("{a:NaN}"));
+        assertTrue(StoredJson.hasDynamicTokens("NaN"));
+        assertTrue(StoredJson.hasDynamicTokens("-Infinity"));
+    }
+
+    @Test
+    void unquotedEscapedNullDecodesAsNullConsistently() {
+        final StoredJson parsed = StoredJson.parse("[\\nnull,\"\\u006eull\"]");
+        assertTrue(parsed.get(0).isNull());
+        assertNull(parsed.get(0).text());
+        assertNull(parsed.get(0).scalar());
+        assertFalse(parsed.get(1).isNull());
+        assertEquals("null", parsed.get(1).text());
+    }
 }

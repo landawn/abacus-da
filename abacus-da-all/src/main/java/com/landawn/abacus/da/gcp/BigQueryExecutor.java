@@ -38,6 +38,8 @@ import java.util.TreeSet;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.concurrent.atomic.DoubleAccumulator;
 import java.util.concurrent.atomic.DoubleAdder;
 import java.util.function.BiFunction;
@@ -131,10 +133,13 @@ import com.landawn.abacus.util.stream.Stream;
  * </ul>
  * <p>This executor <b>does not</b> wrap the BigQuery <i>streaming insert</i> API
  * ({@code tabledata.insertAll}), the load-job API, the dataset/table administrative API, or
- * dry-run cost estimation. For those, obtain the underlying client via {@link #bigQuery()} and
- * build the appropriate {@code JobConfiguration} (e.g.
- * {@code QueryJobConfiguration.newBuilder(sql).setDryRun(true).build()}) yourself, then submit it
- * with {@code bigQuery.query(...)} or {@code bigQuery.create(JobInfo.of(...))}.</p>
+ * dry-run cost estimation. For those, obtain the underlying client via {@link #bigQuery()}: call
+ * direct client APIs such as {@code bigQuery.insertAll(...)} or the dataset/table administrative
+ * methods, or build the appropriate {@code JobConfiguration} (for example a {@code LoadJobConfiguration}
+ * or {@code QueryJobConfiguration.newBuilder(sql).setDryRun(true).build()}) and submit it via
+ * {@code bigQuery.create(JobInfo.of(...))} (do <b>not</b> pass a dry-run
+ * {@code QueryJobConfiguration} to {@code bigQuery.query(...)}, which rejects dry-run
+ * configurations with {@link UnsupportedOperationException}).</p>
  *
  * <h2>Dataset and Table Naming</h2>
  * <p>The {@link SqlBuilder}-driven helpers derive the BigQuery table name from the target Java
@@ -157,7 +162,7 @@ import com.landawn.abacus.util.stream.Stream;
  *
  * <h2>Parameter Binding</h2>
  * <p>Custom SQL methods use positional ({@code ?}) parameters; each value is converted to a
- * {@link QueryParameterValue} (a {@code QueryParameterValue} itself is bound as is, and an untyped {@code null} is rejected with
+ * {@link QueryParameterValue} (a {@code QueryParameterValue} itself, including one carried inside a value wrapper, is bound as is, and an untyped {@code null} is rejected with
  * {@link IllegalArgumentException}, since BigQuery must know the SQL type of a {@code NULL} parameter) by these rules (e.g. {@code String},
  * {@code Boolean}, integer/floating-point primitives and their boxed equivalents,
  * {@link BigDecimal}, {@code java.util.Date}/{@code java.sql.*}, {@code com.google.cloud.Date},
@@ -174,9 +179,7 @@ import com.landawn.abacus.util.stream.Stream;
  * implicitly coerce to {@code NUMERIC}: it compares with a {@code NUMERIC} column, but inserting it into or assigning it to
  * one (including a {@code BigDecimal} property written by {@link #insert(Object)} or {@link #update(Object)}) is rejected;
  * for such a column bind {@code QueryParameterValue.numeric(value)}, write {@code CAST(? AS NUMERIC)}, or declare the
- * column {@code BIGNUMERIC}.
- * {@code null} parameters must be wrapped in a {@link QueryParameterValue} so the SQL type is
- * known.</p>
+ * column {@code BIGNUMERIC}.</p>
  *
  * <h2>Result Value Conversion</h2>
  * <p>BigQuery returns every scalar cell as text. When a row is mapped to a bean property or a single-value
@@ -261,6 +264,9 @@ import com.landawn.abacus.util.stream.Stream;
  * represent an integer from -128 through 127. Fractional and out-of-range numbers throw
  * {@link ArithmeticException}. An invalid byte in a manually supplied record causes an
  * {@link IllegalArgumentException} with the arithmetic exception as its cause.
+ * A primitive array supplied to a collection property contributes one element per array entry,
+     * even for a raw collection or {@code List<Object>}. A single binary {@code byte[]} supplies one
+     * binary or untyped element, even when the payload is empty or the collection is wrapped.
  * An already decoded array, including a binary {@code byte[]}, keeps its contents. A {@link ByteBuffer}
  * can wrap a supplied {@code byte[]} directly. A {@code byte[]} target reads only a buffer's remaining
  * bytes without changing its position. In a supplied collection or map, an {@code Object} element receives the value of
@@ -586,8 +592,8 @@ public class BigQueryExecutor {
      * <p>
      * Use this to reach BigQuery features not surfaced by this executor &mdash; for example
      * streaming inserts via {@code bigQuery().insertAll(...)}, dry-run cost estimation via a
-     * custom {@link QueryJobConfiguration} with {@code setDryRun(true)}, or dataset/table
-     * administration.
+     * custom {@link QueryJobConfiguration} with {@code setDryRun(true)} submitted through
+     * {@code bigQuery().create(JobInfo.of(...))}, or dataset/table administration.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -824,23 +830,31 @@ public class BigQueryExecutor {
                     propInfos[i] = propInfo;
                     final Type<?> type = propInfo.jsonXmlType;
                     final Type<?> wrappedType = wrappedValueTypeOf(type);
+                    final Type<?> contentType = wrappedType == null ? type : wrappedType;
                     final boolean bareIterable = holdsBareIterable(type);
                     final boolean rawJsonText = isTextType(type) && isRawJsonText(propInfo);
+                    // A class-level format on a dotted leaf belongs to its enclosing bean, which may be the
+                    // element of a collection. Resolve it once per column while the generic types are available.
+                    BeanInfo owner = entityInfo;
+                    if (propInfoChain != null) {
+                        final Type<?> parent = propInfoChain.get(propInfoChain.size() - 2).type;
+                        owner = ContainerTypes.beanInfo(parent.isCollection() ? ContainerTypes.element(parent) : parent);
+                    }
+                    // Precompute format and plain-read flags once per schema column so unformatted
+                    // scalar cells (especially INT64) skip per-cell TypedJson format and type-cache lookups.
+                    final boolean hasFormat = TypedJson.hasFormat(owner, propInfo);
+                    final boolean plainPropertyRead = !JsonBuffers.holdsByteBufferType(type) && !TypedJson.requiresTypedRead(type)
+                            && contentType.javaType() != Number.class
+                            && (!hasFormat || wrappedType == null || !Number.class.isAssignableFrom(contentType.javaType())) && !isEntityMapType(contentType);
 
-                    if (propInfoChain != null || wrappedType != null || bareIterable || rawJsonText) {
+                    if (propInfoChain != null || wrappedType != null || bareIterable || rawJsonText || hasFormat || !plainPropertyRead) {
                         if (columnOptions == null) {
                             columnOptions = new ColumnOptions[fieldCount];
                         }
 
                         final Type<?> containerType = wrappedType != null && isRepeatedContentType(wrappedType) ? wrappedType : null;
-                        // A class-level format on a dotted leaf belongs to its enclosing bean, which may be the
-                        // element of a collection. Resolve it once per column while the generic types are available.
-                        BeanInfo owner = entityInfo;
-                        if (propInfoChain != null) {
-                            final Type<?> parent = propInfoChain.get(propInfoChain.size() - 2).type;
-                            owner = ContainerTypes.beanInfo(parent.isCollection() ? ContainerTypes.element(parent) : parent);
-                        }
-                        columnOptions[i] = new ColumnOptions(propName, propInfoChain, wrappedType, containerType, bareIterable, rawJsonText, owner);
+                        columnOptions[i] = new ColumnOptions(propName, propInfoChain, wrappedType, containerType, bareIterable, rawJsonText, hasFormat,
+                                plainPropertyRead, owner);
                     }
                 }
             }
@@ -895,7 +909,7 @@ public class BigQueryExecutor {
                     final String text = input.text();
                     if (input.isQuoted() || !LegacySQLTypeName.INTEGER.equals(member.getType()) || !isIntegralTarget(content.javaType())
                             || !NumberText.isDecimalLiteral(text)) {
-                        return readPropertyText(member, entityInfo, property, wrapped, text);
+                        return readPropertyText(member, entityInfo, property, wrapped, text, true, false);
                     }
                 }
                 return readEncodedMember(member, input, declared, content, false);
@@ -935,7 +949,9 @@ public class BigQueryExecutor {
                         return wrappedType == null ? decoded : wrapValue(prop.jsonXmlType, decoded);
                     }
                 }
-                value = decodePropertyValue(field, cell, option == null ? entityInfo : option.owner, prop, wrappedType);
+                final boolean hasFormat = option != null && option.hasFormat;
+                final boolean plainPropertyRead = option == null || option.plainPropertyRead;
+                value = decodePropertyValue(field, cell, option == null ? entityInfo : option.owner, prop, wrappedType, hasFormat, plainPropertyRead);
             }
 
             if (option != null && option.rawJsonText && value != null && !prop.clazz.isInstance(value)) {
@@ -963,7 +979,21 @@ public class BigQueryExecutor {
     }
 
     private record ColumnOptions(String name, List<PropInfo> path, Type<?> wrappedType, Type<?> wrappedContainerType, boolean bareIterable, boolean rawJsonText,
-            BeanInfo owner) {
+            boolean hasFormat, boolean plainPropertyRead, BeanInfo owner) {
+    }
+
+    // An @Entity-annotated Map subclass reports isBean() == true and isMap() == false,
+    // even though it is populated from its map entries rather than its bean properties.
+    private static boolean isMapType(final Type<?> type) {
+        return type.isMap() || Map.class.isAssignableFrom(type.javaType());
+    }
+
+    private static boolean isEntityBeanType(final Type<?> type) {
+        return type.isBean() && !Map.class.isAssignableFrom(type.javaType());
+    }
+
+    private static boolean isEntityMapType(final Type<?> type) {
+        return !type.isMap() && Map.class.isAssignableFrom(type.javaType());
     }
 
     // The type library exposes CharSequence itself as ObjectType, even though
@@ -1006,50 +1036,47 @@ public class BigQueryExecutor {
      * value and the plan of a {@code REPEATED STRUCT} column's bean elements. Its owner (a {@link BeanRowPlan}, or extractData
      * for its bean-class Dataset) fixes each column's field and property, and so the bean type, so a plan built on a column's
      * first such value is valid for all its later values; it is returned only for the sub-schema ({@link FieldList} instance)
-     * it was built with. The arrays are allocated on first use; a race at most builds an equal plan twice (a plan's mapping
-     * fields are final).
+     * it was built with. The arrays are allocated atomically on first use and published with volatile semantics for safe
+     * concurrent or parallel stream reads.
      */
     private static final class NestedPlans {
         private final int columnCount;
-        private BeanRowPlan[] structPlans;
-        private BeanRowPlan[] elementPlans;
+        private final AtomicReference<AtomicReferenceArray<BeanRowPlan>> structPlans = new AtomicReference<>();
+        private final AtomicReference<AtomicReferenceArray<BeanRowPlan>> elementPlans = new AtomicReference<>();
 
         NestedPlans(final int columnCount) {
             this.columnCount = columnCount;
         }
 
         BeanRowPlan structPlan(final int column, final FieldList subFields) {
-            return planOf(structPlans, column, subFields);
+            return planOf(structPlans.get(), column, subFields);
         }
 
         void setStructPlan(final int column, final BeanRowPlan plan) {
-            BeanRowPlan[] plans = structPlans;
-
-            if (plans == null) {
-                plans = new BeanRowPlan[columnCount];
-                structPlans = plans;
-            }
-
-            plans[column] = plan;
+            plansOf(structPlans).set(column, plan);
         }
 
         BeanRowPlan elementPlan(final int column, final FieldList subFields) {
-            return planOf(elementPlans, column, subFields);
+            return planOf(elementPlans.get(), column, subFields);
         }
 
         void setElementPlan(final int column, final BeanRowPlan plan) {
-            BeanRowPlan[] plans = elementPlans;
-
-            if (plans == null) {
-                plans = new BeanRowPlan[columnCount];
-                elementPlans = plans;
-            }
-
-            plans[column] = plan;
+            plansOf(elementPlans).set(column, plan);
         }
 
-        private static BeanRowPlan planOf(final BeanRowPlan[] plans, final int column, final FieldList subFields) {
-            final BeanRowPlan plan = plans == null ? null : plans[column];
+        private AtomicReferenceArray<BeanRowPlan> plansOf(final AtomicReference<AtomicReferenceArray<BeanRowPlan>> ref) {
+            AtomicReferenceArray<BeanRowPlan> plans = ref.get();
+
+            if (plans == null) {
+                final AtomicReferenceArray<BeanRowPlan> created = new AtomicReferenceArray<>(columnCount);
+                plans = ref.compareAndSet(null, created) ? created : ref.get();
+            }
+
+            return plans;
+        }
+
+        private static BeanRowPlan planOf(final AtomicReferenceArray<BeanRowPlan> plans, final int column, final FieldList subFields) {
+            final BeanRowPlan plan = plans == null ? null : plans.get(column);
 
             return plan != null && plan.fields == subFields ? plan : null;
         }
@@ -1128,7 +1155,7 @@ public class BigQueryExecutor {
             // Constructor argument slots accept any object. Do not reconvert an already decoded container.
             // N.convert treats the first type argument of Reversed<V, K> as the key and can swap the types back.
             final Type<?> type = prop.jsonXmlType;
-            final boolean typedContainer = (isRepeatedCell(cell) || type.isMap() || type.isCollection() || type.isObjectArray())
+            final boolean typedContainer = (isRepeatedCell(cell) || isMapType(type) || type.isCollection() || type.isObjectArray())
                     && isInstanceOf(type.javaType(), decoded);
             final boolean typedWrapper = option != null && option.wrappedType != null && prop.clazz.isInstance(decoded);
 
@@ -1225,9 +1252,11 @@ public class BigQueryExecutor {
 
         final FieldList subFields = subFieldsOf(field);
 
-        if (subFields != null && field.getMode() == Field.Mode.REPEATED && propClass.isArray() && !propType.isObjectArray()) {
-            // In a repeated STRUCT each array is a positional row, even when this
-            // record is a member of a manually supplied list inside another row.
+        if (subFields != null && propClass.isArray() && !propType.isObjectArray() && (field.getMode() == Field.Mode.REPEATED || propClass != byte[].class
+                || subFields.size() != 1 || !LegacySQLTypeName.BYTES.equals(subFields.get(0).getType()))) {
+            // Decode a STRUCT as a positional primitive array (for both REPEATED and non-REPEATED
+            // STRUCT columns), preserving single-field Base64 decoding only for byte[] on a
+            // non-REPEATED 1-field BYTES STRUCT.
             checkFieldCount(subFields, struct);
             return propClass == byte[].class ? numericBytes(struct)
                     : readSuppliedSequence(field, subFields, propType, new SuppliedPath(struct, null), false, true);
@@ -1248,14 +1277,23 @@ public class BigQueryExecutor {
                 }
             }
 
-            final Object container = readTypedStructContainer(subFields, struct, propType, typedStructElementType(propType, subFields, struct));
+            final Type<?> structElementType = typedStructElementType(propType, subFields, struct);
+            // TypedJson.decode treats an @Entity Map subclass as a bean (isBean() == true, isMap() == false).
+            // Decode typed map values directly here and populate the map via convertFieldMap instead of valueOfJson.
+            final Type<?> effectiveElementType = structElementType != null ? structElementType
+                    : isEntityMapType(propType) && ContainerTypes.element(propType).javaType() != Object.class ? ContainerTypes.element(propType) : null;
+            final Object container = readTypedStructContainer(subFields, struct, propType, effectiveElementType);
             if (container != null) {
                 return container;
             }
 
             // The codec cannot recover schema order after an intermediate HashMap has reordered the fields.
-            final Object plain = !propType.isMap() ? readRow(subFields, struct, List.class)
+            final Object plain = !isMapType(propType) ? readRow(subFields, struct, List.class)
                     : subFields == null ? readRow(struct, LinkedHashMap.class) : toMap(subFields, struct, IntFunctions.ofLinkedHashMap());
+
+            if (isEntityMapType(propType)) {
+                return convertFieldMap((Map<?, ?>) plain, propType);
+            }
 
             // A container property that rejects a field (a NULL one in an ArrayBlockingQueue, ArrayDeque, TreeSet or
             // ConcurrentHashMap, an uncomparable one in a TreeSet) names that sub-field, as a STRUCT read into a row map does.
@@ -1265,7 +1303,7 @@ public class BigQueryExecutor {
         // WHY the plan: readBean and readRow (through toEntity(FieldList, FieldValueList, Class)) built a new column-to-property
         // plan, a property lookup per sub-field, for the STRUCT value of every row. The same values are produced: the plan is
         // the one they build (same bean info, same sub-schema), taken only where readRow would map the class as a bean.
-        if (propType.isBean() && propType.isParameterizedType()) {
+        if (isEntityBeanType(propType) && propType.isParameterizedType()) {
             return nestedPlans == null || subFields == null ? readBean(subFields, struct, propType)
                     : readPlannedBean(subFields, struct, nestedPlans, column, propType, null);
         }
@@ -1287,7 +1325,7 @@ public class BigQueryExecutor {
 
     /** The declared element or map value type when STRUCT fields need their native decoding. */
     private static Type<?> typedStructElementType(final Type<?> type, final FieldList subFields, final FieldValueList struct) {
-        if (subFields == null || !type.isMap() && !type.isCollection() && !type.isObjectArray()) {
+        if (subFields == null || !isMapType(type) && !type.isCollection() && !type.isObjectArray()) {
             return null;
         }
 
@@ -1301,7 +1339,8 @@ public class BigQueryExecutor {
         }
 
         // A nested STRUCT or REPEATED field needs its own schema to decode the next level. This includes
-        // fields of beans inside containers, where a JSON round trip would lose TIMESTAMP units and BYTES.
+        // fields of beans (and @Entity Map subclasses) inside containers, where a JSON round trip would
+        // lose TIMESTAMP units, BYTES, or map entries.
         final boolean nested = cls.isArray() || isTypedContainer(content) || content.isBean();
         final boolean manual = struct != null && struct.size() == subFields.size() && cls != Object.class;
         final boolean text = isTextType(content);
@@ -1309,9 +1348,12 @@ public class BigQueryExecutor {
             final Field field = subFields.get(i);
             // Rebuilding a STRUCT as a JSON object quotes each JSON field a second
             // time. In particular, an unquoted JSON null could become Base64 text.
+            // INT64 fields read into BigInteger or an integral sequence also need the
+            // signed 64-bit source range check before any wider codec runs.
             if (LegacySQLTypeName.JSON.equals(field.getType()) && isTypedJsonTarget(cls)
                     || nested && (field.getMode() == Field.Mode.REPEATED || LegacySQLTypeName.RECORD.equals(field.getType()))
-                    || text && LegacySQLTypeName.RANGE.equals(field.getType()) || cls == Number.class && LegacySQLTypeName.FLOAT.equals(field.getType())) {
+                    || text && LegacySQLTypeName.RANGE.equals(field.getType()) || cls == Number.class && LegacySQLTypeName.FLOAT.equals(field.getType())
+                    || LegacySQLTypeName.INTEGER.equals(field.getType()) && (cls == BigInteger.class || isIntegralSequence(content))) {
                 return valueType;
             }
             if (manual) {
@@ -1406,8 +1448,8 @@ public class BigQueryExecutor {
     // Find the actual integer slot before narrowing. Converting to the raw outer
     // type first can silently round a decimal or bypass a signed range check.
     private static Object integerSingleton(final Number number, final Type<?> type) {
-        // Only an inherited collection binding can expand, e.g. Tree<List<T>>.
-        if (type.isCollection() && !ContainerTypes.usesDeclaredArguments(type.javaType())) {
+        // A recursive bound on a raw element can expand just like an inherited Tree<List<T>>.
+        if (type.isCollection() && ContainerTypes.hasAdjustedArguments(type)) {
             TypedJson.checkSingletonTarget(type);
         }
         final Type<?> element = arrayOrContainerElement(type);
@@ -1452,27 +1494,28 @@ public class BigQueryExecutor {
      * Returns {@code null} when the ordinary codec must handle the input.
      */
     private static Object readTypedStructContainer(final FieldList subFields, final FieldValueList struct, final Type<?> type, final Type<?> valueType) {
-        if (valueType == null || subFields == null || subFields.size() != struct.size()) {
+        final FieldList fields = subFields != null ? subFields : tryGetSchema(struct);
+        if (valueType == null || fields == null || fields.size() != struct.size()) {
             return null;
         }
 
         if (type.isObjectArray()) {
-            return readTypedArray(struct, subFields, valueType, true);
+            return readTypedArray(struct, fields, valueType, true);
         }
 
         if (type.isCollection()) {
             final Collection<Object> elements = RowContainers.newCollection(type.javaType(), struct.size());
-            for (int i = 0, size = subFields.size(); i < size; i++) {
-                final Field field = subFields.get(i);
+            for (int i = 0, size = fields.size(); i < size; i++) {
+                final Field field = fields.get(i);
                 addRowValue(elements, field.getName(), readContainerElement(field, struct.get(i), valueType, false), "property");
             }
             return finishCollection(elements, type.javaType());
         }
 
-        final Map<String, Object> entries = N.newLinkedHashMap(subFields.size());
+        final Map<String, Object> entries = N.newLinkedHashMap(fields.size());
 
-        for (int i = 0, size = subFields.size(); i < size; i++) {
-            final Field field = subFields.get(i);
+        for (int i = 0, size = fields.size(); i < size; i++) {
+            final Field field = fields.get(i);
             entries.put(field.getName(), readContainerElement(field, struct.get(i), valueType, true));
         }
 
@@ -1496,18 +1539,108 @@ public class BigQueryExecutor {
             final Type<?> content = wrapped == null ? type : wrapped;
 
             // A scalar RANGE needs native decoding even for a text target. Keep the other structured fields
-            // in that same map or collection as JSON, with the shape used for an ordinary map or collection row.
+            // in that same map or collection as JSON, normalizing nested Range, ByteBuffer and BYTES values.
             if (isTextType(content)) {
-                final Class<?> shape = map ? LinkedHashMap.class : List.class;
-                final Object value = isRecordCell(cell) ? readRow(subFieldsOf(field), (FieldValueList) cell.getValue(), shape)
-                        : unwrapRepeatedValue(field, (List<?>) cell.getValue(), false, map ? IntFunctions.ofLinkedHashMap() : IntFunctions.ofMap(), content);
-                final String json = jsonText(value);
+                final String json = jsonText(structuredJsonValue(field, cell, map, null));
                 final Object text = content.javaType().isInstance(json) ? json : N.convert(json, content);
                 return wrapped == null ? text : wrapValue(type, text);
             }
         }
 
         return readElementValue(field, cell, type);
+    }
+
+    // Normalizes nested STRUCT and REPEATED values before serializing them to JSON text for a
+    // CharSequence slot (e.g. Map<String, String> or List<String>). Raw Range objects, REPEATED
+    // RANGE literals with NULL bounds, ByteBuffers, and BYTES byte[] arrays would otherwise lose
+    // their canonical BigQuery representation in N.toJson.
+    // Check each input container before descending. jsonText checks the normalized output, which is too late
+    // for a repeated cell containing itself. Siblings may safely share the same list or record.
+    private static Object structuredJsonValue(final Field field, final FieldValue supplied, final boolean map, final SuppliedPath ancestors) {
+        final FieldValue cell = typedCell(supplied, String.class);
+        final Object value = cell.getValue();
+
+        if (isRecordCell(cell)) {
+            final FieldValueList record = (FieldValueList) value;
+            final SuppliedPath path = new SuppliedPath(record, ancestors);
+            final FieldList subFields = subFieldsOf(field);
+            final FieldList fields = subFields == null ? getSchema(record) : subFields;
+            checkFieldCount(fields, record);
+
+            if (map) {
+                final Map<String, Object> entries = N.newLinkedHashMap(fields.size());
+                for (int i = 0, size = fields.size(); i < size; i++) {
+                    entries.put(fields.get(i).getName(), structuredJsonValue(fields.get(i), record.get(i), true, path));
+                }
+                return entries;
+            }
+
+            final List<Object> items = new ArrayList<>(fields.size());
+            for (int i = 0, size = fields.size(); i < size; i++) {
+                items.add(structuredJsonValue(fields.get(i), record.get(i), false, path));
+            }
+            return items;
+        }
+
+        if (isRepeatedCell(cell)) {
+            final List<?> values = (List<?>) value;
+            final SuppliedPath path = new SuppliedPath(values, ancestors);
+            final List<Object> list = new ArrayList<>(values.size());
+            for (final Object element : values) {
+                final Object unwrapped = ValueWrappers.unwrap(element);
+                final FieldValue candidate = repeatedCell(unwrapped);
+                if (candidate != null) {
+                    // Inside a REPEATED value, a RECORD element becomes a Map (matching toMap/unwrapRepeatedValue).
+                    list.add(structuredJsonValue(field, candidate, true, path));
+                } else {
+                    list.add(structuredJsonScalar(field, unwrapped));
+                }
+            }
+            return list;
+        }
+
+        return structuredJsonScalar(field, value);
+    }
+
+    private static Object structuredJsonScalar(final Field field, final Object value) {
+        final Object raw = ValueWrappers.unwrap(value);
+        if (raw == null) {
+            return null;
+        }
+        if (raw instanceof final Range range) {
+            return rangeLiteral(range);
+        }
+        if (raw instanceof final String text && field != null && LegacySQLTypeName.RANGE.equals(field.getType())) {
+            return rangeLiteral(Range.of(text, field.getRangeElementType()));
+        }
+        return binaryText(field, raw);
+    }
+
+    // TypedJson treats an @Entity-annotated Map subclass as a bean (type.isBean() is true and
+    // type.isMap() is false). Decode JSON object text entry-by-entry and populate the map via convertFieldMap.
+    private static Object decodeEntityMapJson(final String text, final Type<?> type) {
+        final String trimmed = text.strip();
+        if (trimmed.isEmpty() || "null".equals(trimmed)) {
+            return null;
+        }
+        return readEntityMapToken(StoredJson.parse(trimmed), type);
+    }
+
+    private static Object readEntityMapToken(final StoredJson input, final Type<?> type) {
+        if (input.isNull()) {
+            return null;
+        }
+        if (!input.isObject()) {
+            throw new IllegalArgumentException("Expected a JSON object for " + type.name());
+        }
+        final Type<?> valueType = ContainerTypes.element(type);
+        final Map<Object, Object> entries = N.newLinkedHashMap(input.size());
+        for (int i = 0; i < input.size(); i++) {
+            final StoredJson val = input.get(i);
+            final Object decoded = isEntityMapType(valueType) ? readEntityMapToken(val, valueType) : JSON_READER.readToken(val, valueType);
+            entries.put(input.key(i).text(), decoded);
+        }
+        return convertFieldMap(entries, type);
     }
 
     // The component type of an object array type whose components need their full declared type to be read from the fields of
@@ -1531,7 +1664,7 @@ public class BigQueryExecutor {
         }
 
         return isTypedContainer(componentType)
-                || (componentType.isParameterizedType() && (componentType.isBean() || isBareIterableClass(componentType.javaType())))
+                || (componentType.isParameterizedType() && (isEntityBeanType(componentType) || isBareIterableClass(componentType.javaType())))
                 || typedComponentTypeOf(componentType) != null ? componentType : null;
     }
 
@@ -1618,7 +1751,9 @@ public class BigQueryExecutor {
                 : isRepeatedCell(cell) ? convertRepeatedValue(field, (List<?>) value, type) : decodeTypedValue(field, cell, cls, type);
 
         final Object converted = element == null || isInstanceOf(cls, element) ? element
-                : element instanceof final String text && !isTextType(type) ? JSON_READER.decode(text, type) : convertSupplied(element, type);
+                : element instanceof final String text && !isTextType(type)
+                        ? isEntityMapType(type) ? decodeEntityMapJson(text, type) : JSON_READER.decode(text, type)
+                        : convertSupplied(element, type);
 
         // Fail during conversion if a codec left text in place of an unsupported class.
         // An array assignment would otherwise fail later with ArrayStoreException.
@@ -1657,6 +1792,10 @@ public class BigQueryExecutor {
         if (element == null) {
             return wrapperType.isOptionalOrNullable() ? wrapperType.defaultValue() : null;
         }
+        if (element instanceof final String text && isEntityMapType(contentType)) {
+            final Object decoded = decodeEntityMapJson(text, contentType);
+            return decoded == null ? (wrapperType.isOptionalOrNullable() ? wrapperType.defaultValue() : null) : wrapValue(wrapperType, decoded);
+        }
 
         // Text is parsed by the wrapper type's reader, as a property without a configured format parses it (readPropValue).
         return wrapperType.javaType().isInstance(element) ? element
@@ -1692,8 +1831,7 @@ public class BigQueryExecutor {
     private static boolean isPlainBeanRowClass(final Class<?> rowClass) {
         final Type<?> rowType = N.typeOf(rowClass);
 
-        return rowType.isBean() && !rowType.isObjectArray() && !rowType.isCollection() && !rowType.isMap() && !Map.class.isAssignableFrom(rowClass)
-                && Beans.isBeanClass(rowClass);
+        return isEntityBeanType(rowType) && !rowType.isObjectArray() && !rowType.isCollection() && !rowType.isMap() && Beans.isBeanClass(rowClass);
     }
 
     // A STRUCT value mapped to a bean type, which may be parameterized (Box<Long>, GenericValue<Instant>): the bean's
@@ -1854,7 +1992,8 @@ public class BigQueryExecutor {
     // Object elements keep structured values as is. String elements still need conversion: a nested STRUCT or REPEATED
     // value must become JSON text, not remain a Map/List inside a string-typed container. STRUCT map keys already are Strings.
     private static boolean isTypedContainer(final Type<?> type) {
-        if (!(type.isMap() || type.isCollection())) {
+        final boolean map = isMapType(type);
+        if (!(map || type.isCollection())) {
             return false;
         }
 
@@ -1863,7 +2002,7 @@ public class BigQueryExecutor {
         for (int i = 0; i < parameterTypes.size(); i++) {
             final Class<?> parameterClass = parameterTypes.get(i).javaType();
 
-            if (parameterClass != Object.class && !(type.isMap() && i == 0 && parameterClass == String.class)) {
+            if (parameterClass != Object.class && !(map && i == 0 && parameterClass == String.class)) {
                 return true;
             }
         }
@@ -1911,20 +2050,25 @@ public class BigQueryExecutor {
             final FieldValue cell = candidate == null ? null : typedCell(candidate, elementClass);
             final Object value = cell == null ? supplied : cell.getValue();
             if (cell != null && isRecordCell(cell)) {
-                final FieldValueList record = (FieldValueList) value;
-                list.add(recordsAsValueLists ? readRow(subFields, record, List.class)
-                        : subFields == null ? readRow(record, Object[].class) : toMap(subFields, record, mapFactory));
+                if (text) {
+                    list.add(structuredJsonValue(field, cell, !recordsAsValueLists, null));
+                } else {
+                    final FieldValueList record = (FieldValueList) value;
+                    list.add(recordsAsValueLists ? readRow(subFields, record, List.class)
+                            : subFields == null ? readRow(record, Object[].class) : toMap(subFields, record, mapFactory));
+                }
             } else if ((integral || singleton) && value instanceof final Number number) {
                 final Object converted = integral ? exactInt64(number) : integerSingleton(number, elementType);
                 list.add(converted == null ? number : converted);
             } else if (integralSequence && value instanceof final String literal) {
                 // Repeated cells can each supply a nested singleton or an encoded sequence.
                 list.add(readEncodedMember(field, StoredJson.parse(literal), elementType, elementType, true));
-            } else if (integral && elementClass == BigInteger.class && value instanceof final String literal) {
+            } else if (integral && elementClass == BigInteger.class && value instanceof final String literal && !literal.isEmpty()) {
                 // BigInteger's reader alone cannot enforce the narrower source range.
+                // Leave empty text to the nullable/optional element codecs, matching scalar BigInteger and List<Long>.
                 list.add(new BigDecimal(literal).longValueExact());
             } else if (text) {
-                list.add(binaryText(field, value));
+                list.add(structuredJsonScalar(field, value));
             } else {
                 list.add(decodeJsonNull && isJsonNull(value) ? null : value);
             }
@@ -2172,7 +2316,7 @@ public class BigQueryExecutor {
             member = isTextType(targetType) ? targetType : null;
         }
         final List<Object> unwrapped = unwrapRepeatedValue(field, values, recordsAsValueLists,
-                elementType != null && elementType.isMap() ? IntFunctions.ofLinkedHashMap() : IntFunctions.ofMap(), member);
+                elementType != null && isMapType(elementType) ? IntFunctions.ofLinkedHashMap() : IntFunctions.ofMap(), member);
         if (elementClass == Object.class && targetType.javaType().isInstance(unwrapped)) {
             // The fresh list already has the requested shape. A JSON round trip would lose
             // opaque values, including client Range objects inside a supplied record.
@@ -2195,7 +2339,7 @@ public class BigQueryExecutor {
     private static Object readRepeatedTypedStructs(final Field field, final List<?> values, final Type<?> targetType, final Class<?> elementClass,
             final Type<?> wrapperElementType, final Type<?> elementType) {
         if (field == null || elementType == null || values.isEmpty() || !LegacySQLTypeName.RECORD.equals(field.getType()) || field.getSubFields() == null
-                || (!elementType.isCollection() && !elementType.javaType().isArray() && !elementType.isMap())) {
+                || (!elementType.isCollection() && !elementType.javaType().isArray() && !isMapType(elementType))) {
             return null;
         }
 
@@ -2258,7 +2402,7 @@ public class BigQueryExecutor {
         try {
             final Object content = ValueWrappers.unwrap(raw);
             final boolean array = content != null && content.getClass().isArray();
-            final boolean record = type.isMap() ? content instanceof Map
+            final boolean record = isMapType(type) ? content instanceof Map
                     : array || content instanceof Iterable || type.javaType() == byte[].class && content instanceof ByteBuffer;
             if (!record) {
                 final Object decoded = readEncodedRecord(field.getSubFields(), content, type);
@@ -2316,7 +2460,7 @@ public class BigQueryExecutor {
     // ordinary JSON codec can truncate 1.25 to 1 or reject even 1.0 for an array.
     private static Object readEncodedRecord(final FieldList fields, final Object value, final Type<?> type) {
         final boolean positional = type.isCollection() || type.javaType().isArray();
-        if (!positional && !type.isMap() && !type.isBean() || value == null || isJsonNull(value)) {
+        if (!positional && !isMapType(type) && !isEntityBeanType(type) || value == null || isJsonNull(value)) {
             return null;
         }
 
@@ -2333,7 +2477,7 @@ public class BigQueryExecutor {
         if (!positional && !encoded && (token == null || !token.isObject())) {
             return null;
         }
-        if (!positional && type.isBean()) {
+        if (!positional && isEntityBeanType(type)) {
             final BeanRowPlan plan = new BeanRowPlan(ContainerTypes.beanInfo(type), fields);
             return plan.readEncodedBean(encoded ? StoredJson.parse(text) : token, type);
         }
@@ -2342,7 +2486,8 @@ public class BigQueryExecutor {
         final Type<?> wrapped = wrappedValueTypeOf(element);
         final Type<?> content = wrapped == null ? element : wrapped;
         // An ordinary map has no width constraint. Let its codec parse it once.
-        if (!positional && !needsEncodedMembers(fields, content)) {
+        // An @Entity Map subclass must stay here so it is populated as a map via convertFieldMap.
+        if (!positional && !isEntityMapType(type) && !needsEncodedMembers(fields, content)) {
             return null;
         }
 
@@ -2389,7 +2534,7 @@ public class BigQueryExecutor {
             return true;
         }
         final boolean integral = isIntegralTarget(content.javaType());
-        final boolean nested = content.isBean() || content.isMap() || isSequenceTarget(content) || content.javaType().isArray();
+        final boolean nested = content.isBean() || isMapType(content) || isSequenceTarget(content) || content.javaType().isArray();
         if (!integral && !nested) {
             return false;
         }
@@ -2533,12 +2678,13 @@ public class BigQueryExecutor {
         if (ValueWrappers.isObjectWrapper(value)) {
             // The erased class of Optional<Map> can match Optional<Child>.
             // Check the contained fields before a property can retain that map.
-            return type.isMap() || isSequenceTarget(type) || type.javaType().isArray() || type.isBean();
+            return isMapType(type) || isSequenceTarget(type) || type.javaType().isArray() || isEntityBeanType(type);
         }
         if (value instanceof Map) {
             // A hand-built JSON object may already contain native buffers. Serializing
             // them to JSON would retain the written prefix and lose the readable bytes.
-            return (field == null || LegacySQLTypeName.JSON.equals(field.getType()) || field.getSubFields() != null) && (type.isMap() || type.isBean());
+            return (field == null || LegacySQLTypeName.JSON.equals(field.getType()) || field.getSubFields() != null)
+                    && (isMapType(type) || isEntityBeanType(type));
         }
         if (field != null && LegacySQLTypeName.INTEGER.equals(field.getType())
                 && (value instanceof Object[] || value instanceof Iterable || isNumericArray(value)) && isIntegralSequence(type)) {
@@ -2546,7 +2692,23 @@ public class BigQueryExecutor {
         }
         // A manually supplied array or iterable can also occupy a scalar cell.
         // Decode its members before erasure lets Optional<FieldValue> pass as Optional<Long>.
-        return (value instanceof Object[] || value instanceof Iterable<?>) && isSequenceTarget(type);
+        return isSuppliedSequence(value) && isSequenceTarget(type) || value instanceof byte[] && acceptsBinaryElement(type);
+    }
+
+    // A BYTES payload carries no sequence dimension. Do not change numeric byte-by-byte conversions.
+    private static boolean acceptsBinaryElement(final Type<?> type) {
+        if (!isSequenceTarget(type)) {
+            return false;
+        }
+        final Type<?> element = type.javaType() == Iterable.class ? ContainerTypes.element(listTypeOf(type)) : ContainerTypes.element(type);
+        final Type<?> content = wrappedValueTypeOf(element);
+        final Class<?> cls = (content == null ? element : content).javaType();
+        return cls == Object.class || cls == byte[].class || cls == ByteBuffer.class;
+    }
+
+    // Primitive arrays also carry a sequence dimension. Only byte[] represents a single binary value.
+    private static boolean isSuppliedSequence(final Object value) {
+        return value instanceof Iterable<?> || value != null && value.getClass().isArray() && !(value instanceof byte[]);
     }
 
     // SDK values are text, a Range, a list of cells (including FieldValueList), or null.
@@ -2559,7 +2721,7 @@ public class BigQueryExecutor {
             // A scalar wrapper or map that is itself the declared collection element
             // represents a singleton. A sequence already has its own dimension.
             final Object content = type.isCollection() ? ValueWrappers.unwrap(value) : value;
-            final boolean singleton = type.isCollection() && !(content instanceof Iterable || content instanceof Object[])
+            final boolean singleton = type.isCollection() && !(content instanceof byte[]) && !isSuppliedSequence(content)
                     && ContainerTypes.element(type).javaType().isInstance(value);
             return readSuppliedValue(field, singleton ? List.of(value) : value, type, SuppliedPosition.PROPERTY, null, null);
         } catch (final ClassCastException e) {
@@ -2630,6 +2792,12 @@ public class BigQueryExecutor {
             return readSuppliedValue(field, ValueWrappers.unwrap(value), type, position, ancestors, elementPlan);
         }
 
+        // Group the entire payload after unwrapping both sides. Otherwise the generic array
+        // conversion splits it into separate bytes and drops an empty payload altogether.
+        if (value instanceof byte[] && acceptsBinaryElement(type)) {
+            return readSuppliedValue(field, List.of(value), type, position, ancestors, elementPlan);
+        }
+
         // A compatible wrapped list can keep both its identity and its wrapper
         // when the member-by-member conversion below leaves every value intact.
         if (suppliedSequence && ancestors == null && position == SuppliedPosition.PROPERTY && isSequenceTarget(type)
@@ -2673,15 +2841,16 @@ public class BigQueryExecutor {
             return binary;
         }
 
-        if (position.isMember() && isTextType(type) && (fields != null || repeatedField)) {
-            // A structural field of a text-valued row is JSON. Match the SDK row shape,
-            // including named children in a map and positional children in a list or array.
+        if (isTextType(type) && (repeatedField || position.isMember() && fields != null)) {
+            // A structural field of a text-valued row (or a REPEATED subfield of a supplied bean)
+            // is JSON. Match the SDK row shape, including named children in a map and positional
+            // children in a list or array.
             final FieldValue cell = value instanceof final FieldValueList row ? listCell(field, row) : value instanceof final FieldValue fv ? fv : null;
             if (cell != null) {
                 return readContainerElement(field, cell, type, position == SuppliedPosition.MAP_VALUE);
             }
-            if (repeatedField && field.getSubFields() == null && (value instanceof Iterable || value instanceof Object[])) {
-                // Native buffers inside a supplied list must reach the same binary
+            if (repeatedField && field.getSubFields() == null && (value instanceof Iterable || value.getClass().isArray())) {
+                // Native buffers and primitive arrays inside a supplied list must reach the same
                 // decoder as their equivalents inside an SDK repeated field.
                 final FieldValue repeated = FieldValue.of(FieldValue.Attribute.REPEATED, repeatedItems(value));
                 return readContainerElement(field, repeated, type, position == SuppliedPosition.MAP_VALUE);
@@ -2737,7 +2906,7 @@ public class BigQueryExecutor {
             return decoded == null ? readTypedElement(field, FieldValue.of(FieldValue.Attribute.PRIMITIVE, value), type) : decoded;
         }
 
-        if (value instanceof final Map<?, ?> map && (field == null || LegacySQLTypeName.JSON.equals(field.getType())) && type.isBean()
+        if (value instanceof final Map<?, ?> map && (field == null || LegacySQLTypeName.JSON.equals(field.getType())) && isEntityBeanType(type)
                 && !cls.isInstance(value)) {
             final SuppliedPath path = new SuppliedPath(value, ancestors);
             return JSON_READER.convertObject(map, type,
@@ -2745,7 +2914,7 @@ public class BigQueryExecutor {
         }
         final boolean sequence = isSequenceTarget(type);
         if (field == null && !cls.isInstance(value) && !(sequence && (value instanceof Iterable || value instanceof Object[]))
-                && !(type.isMap() && value instanceof Map)) {
+                && !(isMapType(type) && value instanceof Map)) {
             return readJsonElement(value, type);
         }
 
@@ -2776,12 +2945,12 @@ public class BigQueryExecutor {
             }
         }
 
-        final boolean bean = fields != null && type.isBean() && !cls.isInstance(value) && isSuppliedRecord(value);
+        final boolean bean = fields != null && isEntityBeanType(type) && !cls.isInstance(value) && isSuppliedRecord(value);
         // Primitive arrays have no Object[] view. Unwrap their REPEATED elements before
         // the same final array conversion as an SDK cell. A BYTES scalar stays atomic.
         final boolean primitiveArray = cls.isArray() && cls.componentType().isPrimitive() && !cls.isInstance(value)
                 && (repeatedField || int64 && isIntegralTarget(cls.componentType()) && (value instanceof Object[] || value instanceof Iterable));
-        if (!bean && !type.isMap() && !sequence && !primitiveArray) {
+        if (!bean && !isMapType(type) && !sequence && !primitiveArray) {
             return cls.isPrimitive() ? convertSupplied(value, type) : cls.cast(value);
         }
 
@@ -2790,7 +2959,7 @@ public class BigQueryExecutor {
             final BeanRowPlan plan = elementPlan != null ? elementPlan : new BeanRowPlan(ContainerTypes.beanInfo(type), fields);
             return readSuppliedBean(plan, value, path);
         }
-        if (type.isMap()) {
+        if (isMapType(type)) {
             return readSuppliedMap(fields, (Map<?, ?>) value, type, path, false);
         }
 
@@ -2809,7 +2978,9 @@ public class BigQueryExecutor {
         boolean changed = !untyped && !cls.isInstance(value);
         // Iterable is not a Collection, so its Abacus type has arguments but no elementType.
         final Type<?> memberType = cls == Iterable.class && !type.parameterTypes().isEmpty() ? type.parameterTypes().getFirst() : ContainerTypes.element(type);
-        final Iterable<?> elements = value instanceof final Object[] array ? Arrays.asList(array) : (Iterable<?>) value;
+        // Primitive arrays (double[], boolean[], etc.) cannot be cast to Iterable; box via repeatedItems.
+        final Iterable<?> elements = value instanceof final Object[] array ? Arrays.asList(array)
+                : value.getClass().isArray() ? repeatedItems(value) : (Iterable<?>) value;
         // An overlong positional input needs at most the schema width of scratch space.
         final int capacity = fields != null ? fields.size() : elements instanceof final Collection<?> c ? c.size() : 0;
         final List<Object> decoded = new ArrayList<>(capacity);
@@ -3021,6 +3192,13 @@ public class BigQueryExecutor {
             return list;
         } else if (value instanceof final Object[] array) {
             return Arrays.asList(array);
+        } else if (value.getClass().isArray()) {
+            final int length = Array.getLength(value);
+            final List<Object> items = new ArrayList<>(length);
+            for (int i = 0; i < length; i++) {
+                items.add(Array.get(value, i));
+            }
+            return items;
         }
 
         final List<Object> items = new ArrayList<>(value instanceof final Collection<?> c ? c.size() : 0);
@@ -3270,14 +3448,14 @@ public class BigQueryExecutor {
      */
     private static RuntimeException nameRejectedElement(final Type<?> targetType, final String json, final IntFunction<String> elementFieldName,
             final RuntimeException e) {
-        if (!(targetType.isCollection() || targetType.isMap())) {
+        if (!(targetType.isCollection() || isMapType(targetType))) {
             return e;
         }
 
         final List<Type<?>> parameterTypes = ContainerTypes.arguments(targetType);
 
         try {
-            if (targetType.isMap()) {
+            if (isMapType(targetType)) {
                 final Type<?> entryType = N.typeOf("java.util.LinkedHashMap<" + parameterTypes.get(0).name() + ", " + parameterTypes.get(1).name() + ">");
                 final Map<?, ?> entries = (Map<?, ?>) JSON_READER.decode(json, entryType);
                 final Map<Object, Object> map = RowContainers.mapFactory(targetType.javaType()).apply(entries.size());
@@ -3327,7 +3505,7 @@ public class BigQueryExecutor {
         final LegacySQLTypeName fieldType = field == null ? null : field.getType();
 
         if (LegacySQLTypeName.RECORD.equals(fieldType)) {
-            return elementType.isBean();
+            return isEntityBeanType(elementType);
         }
 
         // A hand-built column can mix native buffers and numeric arrays, even without
@@ -3554,11 +3732,11 @@ public class BigQueryExecutor {
      * @throws RuntimeException if BigQuery decoding or the property's configured conversion fails
      */
     private static Object decodePropertyValue(final Field field, final FieldValue cell, final BeanInfo owner, final PropInfo propInfo,
-            final Type<?> wrappedType) throws RuntimeException {
-        if ((wrappedType == null ? propInfo.clazz : wrappedType.javaType()) == BigInteger.class && cell.getValue() instanceof final String text && field != null
-                && LegacySQLTypeName.INTEGER.equals(field.getType()) && TypedJson.hasFormat(owner, propInfo)) {
+            final Type<?> wrappedType, final boolean hasFormat, final boolean plainPropertyRead) throws RuntimeException {
+        if (hasFormat && (wrappedType == null ? propInfo.clazz : wrappedType.javaType()) == BigInteger.class && cell.getValue() instanceof final String text
+                && field != null && LegacySQLTypeName.INTEGER.equals(field.getType())) {
             // Apply a configured scale before the range check, just as for Long.
-            return readPropertyText(field, owner, propInfo, wrappedType, text);
+            return readPropertyText(field, owner, propInfo, wrappedType, text, true, plainPropertyRead);
         }
         final Object decoded = decodeTypedValue(field, cell, wrappedType == null ? propInfo.clazz : wrappedType.javaType(),
                 wrappedType == null ? propInfo.jsonXmlType : wrappedType);
@@ -3568,7 +3746,7 @@ public class BigQueryExecutor {
         // repeated beans, after native BigQuery decoding. Text properties use the
         // row plan's raw JSON rule. Object properties continue to keep raw text.
         return value instanceof String && !isTextType(propInfo.jsonXmlType) && !isInstanceOf(propInfo.clazz, value)
-                ? readPropertyText(field, owner, propInfo, wrappedType, (String) value)
+                ? readPropertyText(field, owner, propInfo, wrappedType, (String) value, hasFormat, plainPropertyRead)
                 : value;
     }
 
@@ -3590,9 +3768,10 @@ public class BigQueryExecutor {
         return !(decoded instanceof String) && contentClass != Object.class && contentClass.isInstance(decoded) ? wrapValue(wrapperType, decoded) : decoded;
     }
 
-    private static Object readPropertyText(final Field field, final BeanInfo owner, final PropInfo property, final Type<?> wrappedType, final String text) {
+    private static Object readPropertyText(final Field field, final BeanInfo owner, final PropInfo property, final Type<?> wrappedType, final String text,
+            final boolean hasFormat, final boolean plainPropertyRead) {
         final Type<?> type = wrappedType == null ? property.jsonXmlType : wrappedType;
-        if (LegacySQLTypeName.INTEGER.equals(field.getType()) && isIntegralTarget(type.javaType())) {
+        if (hasFormat && LegacySQLTypeName.INTEGER.equals(field.getType()) && isIntegralTarget(type.javaType())) {
             // PropInfo can truncate a fractional result. Check the decimal value
             // before it becomes an integer, including after percent scaling.
             final Number parsed = TypedJson.parseNumberProperty(owner, property, text);
@@ -3601,7 +3780,11 @@ public class BigQueryExecutor {
                 return wrappedType == null ? value : wrapValue(property.jsonXmlType, value);
             }
         }
-        return JSON_READER.decodeProperty(owner, property, text);
+        if (isEntityMapType(type)) {
+            final Object decoded = decodeEntityMapJson(text, type);
+            return wrappedType == null ? decoded : wrapValue(property.jsonXmlType, decoded);
+        }
+        return plainPropertyRead ? property.readPropValue(text) : JSON_READER.decodeProperty(owner, property, text);
     }
 
     private static boolean isDateTimeClass(final Class<?> cls) {
@@ -4030,15 +4213,17 @@ public class BigQueryExecutor {
             return arrayClass.cast(readArrayRow(fields, row, arrayClass.getComponentType()));
         } else if (rowType.isCollection()) {
             return readCollectionRow(fields, row, rowClass);
-        } else if (rowType.isMap()) {
+        } else if (isMapType(rowType)) {
             return rowClass.cast(readRowMap(fields, row, RowContainers.mapFactory(rowClass), rowClass));
-        } else if (rowType.isBean()) {
+        } else if (isEntityBeanType(rowType)) {
             return toEntity(fields, row, rowClass);
         }
 
         checkScalarWidth(fields, row, rowClass);
         final Field field = fields.get(0);
-        final FieldValue cell = row.get(0);
+        // Unwrap wrapped manual cells before testing RECORD/REPEATED attributes so a wrapped
+        // STRUCT or REPEATED cell keeps its sub-schema and element decoding.
+        final FieldValue cell = typedCell(row.get(0), rowClass);
         // Unlike a top-level single-value query, a nested row keeps a null scalar as null.
         if (isRepeatedCell(cell)) {
             return readRepeatedCell(field, (List<?>) cell.getValue(), rowClass);
@@ -4139,9 +4324,10 @@ public class BigQueryExecutor {
      * @throws RuntimeException if the cell cannot be decoded or converted to {@code componentType}
      */
     private static Object toArrayElement(final Field field, final FieldValue fieldValue, final Class<?> componentType) throws RuntimeException {
-        final Object value = fieldValue.getValue();
+        final FieldValue cell = typedCell(fieldValue, componentType);
+        final Object value = cell.getValue();
 
-        if (isRecordCell(fieldValue)) {
+        if (isRecordCell(cell)) {
             // WHY: a FieldValueList[] row (or element type) asks for the client's raw record, which the cell already is;
             // readRow cannot rebuild one (FieldValueList has no public constructor and is not a supported row type), so the
             // record is returned unchanged, as readRepeatedCell does for a REPEATED payload.
@@ -4152,7 +4338,7 @@ public class BigQueryExecutor {
             final Class<?> nestedRowClass = componentType.isAssignableFrom(Object[].class) ? Object[].class : componentType;
             // An Iterable[] / Path[] row (or element type) is rejected as a STRUCT cell of that type is (see checkStructTarget).
             return readRecordCell(field, (FieldValueList) value, nestedRowClass);
-        } else if (isRepeatedCell(fieldValue)) {
+        } else if (isRepeatedCell(cell)) {
             // A REPEATED BYTES/TIMESTAMP cell holds base64 / epoch-seconds text per element: decode the elements by schema
             // (as for bean properties) so an array component such as Instant[] or byte[][] doesn't get the raw text.
             // Other component types (including Object) receive the unwrapped List, as before.
@@ -4161,7 +4347,7 @@ public class BigQueryExecutor {
             return value;
         }
 
-        final Object decoded = decodeClassValue(field, fieldValue, componentType);
+        final Object decoded = decodeClassValue(field, cell, componentType);
         return componentType.isInstance(decoded) ? decoded : convertSupplied(decoded, componentType);
     }
 
@@ -4273,8 +4459,8 @@ public class BigQueryExecutor {
             if (isBareIterableClass(cls)) {
                 return true;
             }
-            if ((type.isCollection() || type.isMap()) && !ContainerTypes.usesDeclaredArguments(cls)) {
-                // An inherited argument can lead back to the same class, even with growing type arguments.
+            if ((type.isCollection() || isMapType(type)) && ContainerTypes.hasAdjustedArguments(type)) {
+                // An inherited argument or a variable's bound can lead back to the same class.
                 // Defer that case to matchesIterableTypes, which descends only as far as the actual stored values.
                 if (expanded == null) {
                     expanded = new HashSet<>();
@@ -4307,7 +4493,7 @@ public class BigQueryExecutor {
             return type.elementType();
         }
 
-        return type.isObjectArray() || type.isCollection() || type.isMap() ? ContainerTypes.element(type) : null;
+        return type.isObjectArray() || type.isCollection() || isMapType(type) ? ContainerTypes.element(type) : null;
     }
 
     // A JSON reader can leave text inside a nested wrapper or collection if the declared
@@ -4327,11 +4513,11 @@ public class BigQueryExecutor {
         if (isObjectWrapperClass(cls)) {
             return matchesIterableTypes(type.elementType(), ValueWrappers.contentOf(value), supplied);
         }
-        if (supplied && (type.isMap() || type.isCollection()) && !ContainerTypes.usesDeclaredArguments(cls)) {
+        if (supplied && (isMapType(type) || type.isCollection()) && !ContainerTypes.usesDeclaredArguments(cls)) {
             return false;
         }
 
-        if (type.isMap()) {
+        if (isMapType(type)) {
             final List<Type<?>> arguments = ContainerTypes.arguments(type);
             for (final var entry : ((Map<?, ?>) value).entrySet()) {
                 if (!matchesIterableTypes(arguments.getFirst(), entry.getKey(), supplied)
@@ -4388,13 +4574,12 @@ public class BigQueryExecutor {
                     Function<FieldValueList, T> mapper = resolved;
                     if (mapper == null) {
                         final FieldList schema = scalar ? tryGetSchema(row) : getSchema(row);
-                        if (schema == null) {
+                        // Cache the schema-less scalar mapper too so tryGetSchema does not re-run reflectively on every row.
+                        mapper = schema == null ? r -> {
                             // With no type information scalar reads retain the cell's raw representation.
-                            checkScalarWidth(null, row, rowClass);
-                            return readSingleValue(null, row.get(0), rowClass);
-                        }
-
-                        mapper = createRowMapper(rowClass, schema);
+                            checkScalarWidth(null, r, rowClass);
+                            return readSingleValue(null, r.get(0), rowClass);
+                        } : createRowMapper(rowClass, schema);
                         resolved = mapper;
                     }
 
@@ -4433,7 +4618,7 @@ public class BigQueryExecutor {
                 public T apply(final FieldValueList row) {
                     BeanRowPlan current = plan;
                     if (current == null) {
-                        current = new BeanRowPlan(ContainerTypes.beanInfo(N.typeOf(rowClass)), fields);
+                        current = new BeanRowPlan(ContainerTypes.beanInfo(type), fields);
                         plan = current;
                     }
 
@@ -4642,11 +4827,23 @@ public class BigQueryExecutor {
 
         final FieldList fields = schema.getFields();
         final int fieldCount = fields.size();
-        // A row estimate bounds the initial allocation for the whole Dataset, not each individual
-        // column. A wide but short result would otherwise preallocate thousands of large arrays.
-        final int capacity = Math.min(initialRowCapacity(resultRowCountOf(tableResult)), MAX_PRESIZED_CELL_COUNT / Math.max(fieldCount, 1));
+        final int rowCount = resultRowCountOf(tableResult);
         final List<String> columnNameList = new ArrayList<>(fieldCount);
         final List<List<Object>> columnList = new ArrayList<>(fieldCount);
+
+        if (rowCount == 0) {
+            // Short-circuit empty results without building a BeanRowPlan or calling iterateAll().
+            for (int i = 0; i < fieldCount; i++) {
+                columnNameList.add(fields.get(i).getName());
+                columnList.add(new ArrayList<>(0));
+            }
+
+            return RowDataset.fromOwnedColumns(columnNameList, columnList);
+        }
+
+        // A row estimate bounds the initial allocation for the whole Dataset, not each individual
+        // column. A wide but short result would otherwise preallocate thousands of large arrays.
+        final int capacity = Math.min(initialRowCapacity(rowCount), MAX_PRESIZED_CELL_COUNT / Math.max(fieldCount, 1));
         final boolean isMap = targetClass != null && Map.class.isAssignableFrom(targetClass);
         final Type<?> targetType = targetClass == null || isMap ? null : N.typeOf(targetClass);
         final BeanRowPlan plan = targetType != null && targetType.isBean() ? new BeanRowPlan(ContainerTypes.beanInfo(targetType), fields) : null;
@@ -5153,7 +5350,7 @@ public class BigQueryExecutor {
      *         while waiting for the job
      * @see #delete(Class, Condition)
      */
-    public final TableResult delete(final Class<?> targetClass, final Object... ids) throws IllegalArgumentException, RuntimeException {
+    public TableResult delete(final Class<?> targetClass, final Object... ids) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
         return delete(targetClass, idsToCondition(targetClass, ids));
@@ -5245,7 +5442,7 @@ public class BigQueryExecutor {
      *         while waiting for the job
      * @see #exists(Class, Condition)
      */
-    public final boolean exists(final Class<?> targetClass, final Object... ids) throws IllegalArgumentException, RuntimeException {
+    public boolean exists(final Class<?> targetClass, final Object... ids) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
         return exists(targetClass, idsToCondition(targetClass, ids));
@@ -5330,8 +5527,8 @@ public class BigQueryExecutor {
      *
      * @param entity the entity instance containing primary key values, must not be {@code null}
      * @return a Condition suitable for WHERE clauses based on the entity's key values
-     * @throws IllegalArgumentException if entity is null, its class declares no key property, or any key property value is null or an
-     *         empty {@code CharSequence} after unwrapping
+     * @throws IllegalArgumentException if entity is null, its class declares no key property, or any key property value is null, a typed SQL null or
+     *         untyped {@link QueryParameterValue}, an empty wrapper or primitive optional, or an empty {@code CharSequence} after unwrapping
      * @throws RuntimeException if reading an entity's primary-key property fails
      * @see #idsToCondition(Class, Object...)
      */
@@ -5371,6 +5568,7 @@ public class BigQueryExecutor {
         } else if (key instanceof final QueryParameterValue parameter) {
             // SQL null cannot match an equality predicate. Composite values use separate storage from scalar text.
             return switch (parameter.getType()) {
+                case null -> true;
                 case ARRAY -> parameter.getArrayValues() == null;
                 case STRUCT -> parameter.getStructValues() == null;
                 case RANGE -> parameter.getRangeValues() == null;
@@ -5474,15 +5672,15 @@ public class BigQueryExecutor {
      *
      * @param <V> the expected value type
      * @param targetClass the class representing the target BigQuery table
-     * @param valueClass the expected class of the returned value, used for type conversion
+     * @param valueClass the expected class of the returned value, used for type conversion; must not be {@code null}
      * @param propName the property/column name to select
      * @param whereClause the condition to filter records, or {@code null} to omit the WHERE clause
      * @return a <i>present</i> {@code Nullable<V>} holding the column value (possibly {@code null} for
      *         a BigQuery {@code NULL}) when at least one row is returned; {@code Nullable.empty()} when
      *         the query returns no rows
-     * @throws IllegalArgumentException if {@code targetClass} is {@code null}; if {@code propName} is null, empty, or blank; if
+     * @throws IllegalArgumentException if {@code targetClass} or {@code valueClass} is {@code null}; if {@code propName} is null, empty, or blank; if
      *         {@code whereClause} has a null operator or is or contains a {@code Criteria}, SQL clause, JOIN, or other non-predicate condition
-     *         rejected by the SQL builder; or if a row is returned and {@code valueClass} is null or the column value cannot be converted to it
+     *         rejected by the SQL builder; or if a row is returned and the column value cannot be converted to {@code valueClass}
      * @throws RuntimeException if parameter conversion fails, BigQuery rejects the query or fetching a result page fails, the waiting thread is
      *         interrupted, or a returned value cannot be decoded or mapped to the requested Java type
      * @throws ArithmeticException if a row is returned and the column value overflows an integral {@code valueClass}
@@ -5492,6 +5690,9 @@ public class BigQueryExecutor {
      */
     public <V> Nullable<V> queryForSingleValue(final Class<?> targetClass, final Class<V> valueClass, final String propName, final Condition whereClause)
             throws IllegalArgumentException, RuntimeException, ArithmeticException {
+        N.checkArgNotNull(targetClass, cs.targetClass);
+        N.checkArgNotNull(valueClass, cs.valueClass);
+
         final SP sp = prepareQuery(targetClass, N.asList(propName), whereClause, 1);
 
         return queryForSingleValue(execute(sp), valueClass);
@@ -5530,15 +5731,15 @@ public class BigQueryExecutor {
      * }</pre>
      *
      * @param <V> the expected value type
-     * @param valueClass the expected class of the returned value, used for type conversion
+     * @param valueClass the expected class of the returned value, used for type conversion; must not be {@code null}
      * @param query the BigQuery SQL query string with {@code ?} positional parameter placeholders
      * @param parameters the parameter values to bind to the query, in positional order
      * @return a <i>present</i> {@code Nullable<V>} holding the column value converted to
      *         {@code valueClass} (possibly {@code null} for a BigQuery {@code NULL}) when at least one
      *         row is returned; {@code Nullable.empty()} when the query returns no rows
-     * @throws IllegalArgumentException if {@code query} is null or empty, if any positional parameter is an untyped null (wrap SQL nulls in a
-     *         typed {@code QueryParameterValue}), or if a row is returned and {@code valueClass} is null or the column value cannot be
-     *         converted to it
+     * @throws IllegalArgumentException if {@code valueClass} is {@code null}, if {@code query} is null or empty, if any positional parameter is an
+     *         untyped null (wrap SQL nulls in a typed {@code QueryParameterValue}), or if a row is returned and the column value cannot be
+     *         converted to {@code valueClass}
      * @throws RuntimeException if parameter conversion fails, BigQuery rejects the query or fetching a result page fails, the waiting thread is
      *         interrupted, or a returned value cannot be decoded or mapped to the requested Java type
      * @throws ArithmeticException if a row is returned and the column value overflows an integral {@code valueClass}
@@ -5546,8 +5747,10 @@ public class BigQueryExecutor {
      * @see #queryForSingleNonNull(Class, String, Object...)
      * @see #execute(String, Object...)
      */
-    public final <V> Nullable<V> queryForSingleValue(final Class<V> valueClass, final String query, final Object... parameters)
+    public <V> Nullable<V> queryForSingleValue(final Class<V> valueClass, final String query, final Object... parameters)
             throws IllegalArgumentException, RuntimeException, ArithmeticException {
+        N.checkArgNotNull(valueClass, cs.valueClass);
+
         return queryForSingleValue(execute(query, parameters), valueClass);
     }
 
@@ -5591,14 +5794,14 @@ public class BigQueryExecutor {
      *
      * @param <V> the expected value type
      * @param targetClass the class representing the target BigQuery table
-     * @param valueClass the expected class of the returned value, used for type conversion
+     * @param valueClass the expected class of the returned value, used for type conversion; must not be {@code null}
      * @param propName the property/column name to select
      * @param whereClause the condition to filter records, or {@code null} to omit the WHERE clause
      * @return a <i>present</i> {@code Optional<V>} holding the (non-null) column value when at least one
      *         row is returned with a non-null value; {@code Optional.empty()} when the query returns no rows
-     * @throws IllegalArgumentException if {@code targetClass} is {@code null}; if {@code propName} is null, empty, or blank; if
+     * @throws IllegalArgumentException if {@code targetClass} or {@code valueClass} is {@code null}; if {@code propName} is null, empty, or blank; if
      *         {@code whereClause} has a null operator or is or contains a {@code Criteria}, SQL clause, JOIN, or other non-predicate condition
-     *         rejected by the SQL builder; or if a row is returned and {@code valueClass} is null or the column value cannot be converted to it
+     *         rejected by the SQL builder; or if a row is returned and the column value cannot be converted to {@code valueClass}
      * @throws RuntimeException if parameter conversion fails, BigQuery rejects the query or fetching a result page fails, the waiting thread is
      *         interrupted, or a returned value cannot be decoded or mapped to the requested Java type
      * @throws ArithmeticException if a row is returned and the column value overflows an integral {@code valueClass}
@@ -5610,6 +5813,9 @@ public class BigQueryExecutor {
      */
     public <V> Optional<V> queryForSingleNonNull(final Class<?> targetClass, final Class<V> valueClass, final String propName, final Condition whereClause)
             throws IllegalArgumentException, RuntimeException, ArithmeticException, NullPointerException {
+        N.checkArgNotNull(targetClass, cs.targetClass);
+        N.checkArgNotNull(valueClass, cs.valueClass);
+
         final SP sp = prepareQuery(targetClass, N.asList(propName), whereClause, 1);
 
         return queryForSingleNonNull(execute(sp), valueClass);
@@ -5650,15 +5856,15 @@ public class BigQueryExecutor {
      * }</pre>
      *
      * @param <V> the expected value type
-     * @param valueClass the expected class of the returned value, used for type conversion
+     * @param valueClass the expected class of the returned value, used for type conversion; must not be {@code null}
      * @param query the BigQuery SQL query string with {@code ?} positional parameter placeholders
      * @param parameters the parameter values to bind to the query, in positional order
      * @return a <i>present</i> {@code Optional<V>} holding the (non-null) column value converted to
      *         {@code valueClass} when at least one row is returned with a non-null value;
      *         {@code Optional.empty()} when the query returns no rows
-     * @throws IllegalArgumentException if {@code query} is null or empty, if any positional parameter is an untyped null (wrap SQL nulls in a
-     *         typed {@code QueryParameterValue}), or if a row is returned and {@code valueClass} is null or the column value cannot be
-     *         converted to it
+     * @throws IllegalArgumentException if {@code valueClass} is {@code null}, if {@code query} is null or empty, if any positional parameter is an
+     *         untyped null (wrap SQL nulls in a typed {@code QueryParameterValue}), or if a row is returned and the column value cannot be
+     *         converted to {@code valueClass}
      * @throws RuntimeException if parameter conversion fails, BigQuery rejects the query or fetching a result page fails, the waiting thread is
      *         interrupted, or a returned value cannot be decoded or mapped to the requested Java type
      * @throws ArithmeticException if a row is returned and the column value overflows an integral {@code valueClass}
@@ -5668,8 +5874,10 @@ public class BigQueryExecutor {
      * @see #queryForSingleValue(Class, String, Object...)
      * @see #execute(String, Object...)
      */
-    public final <V> Optional<V> queryForSingleNonNull(final Class<V> valueClass, final String query, final Object... parameters)
+    public <V> Optional<V> queryForSingleNonNull(final Class<V> valueClass, final String query, final Object... parameters)
             throws IllegalArgumentException, RuntimeException, ArithmeticException, NullPointerException {
+        N.checkArgNotNull(valueClass, cs.valueClass);
+
         return queryForSingleNonNull(execute(query, parameters), valueClass);
     }
 
@@ -5711,15 +5919,17 @@ public class BigQueryExecutor {
     // List/Collection/Iterable target would receive the raw FieldValue wrappers. A STRUCT is therefore read directly (with the
     // column's sub-schema) whenever keepsRawRecord is false; Object, Serializable and FieldValueList keep the record.
     private static <V> V readSingleValue(final Field field, final FieldValue fieldValue, final Class<V> valueClass) {
+        final FieldValue cell = typedCell(fieldValue, valueClass);
+
         if (valueClass != null) {
-            if (isRepeatedCell(fieldValue)) {
-                return readRepeatedCell(field, (List<?>) fieldValue.getValue(), valueClass);
-            } else if (isRecordCell(fieldValue) && !keepsRawRecord(valueClass, fieldValue.getValue())) {
-                return readRecordValue(field, (FieldValueList) fieldValue.getValue(), valueClass);
+            if (isRepeatedCell(cell)) {
+                return readRepeatedCell(field, (List<?>) cell.getValue(), valueClass);
+            } else if (isRecordCell(cell) && !keepsRawRecord(valueClass, cell.getValue())) {
+                return readRecordValue(field, (FieldValueList) cell.getValue(), valueClass);
             }
         }
 
-        final Object decoded = decodeClassValue(field, fieldValue, valueClass);
+        final Object decoded = decodeClassValue(field, cell, valueClass);
         return valueClass != null && valueClass.isInstance(decoded) ? valueClass.cast(decoded) : convertSupplied(decoded, valueClass);
     }
 
@@ -5845,8 +6055,8 @@ public class BigQueryExecutor {
      *     java.sql.Date.valueOf(LocalDate.now().minusMonths(1)));   // returns a Dataset
      * }</pre>
      *
-     * @param targetClass the target class for result conversion (entity class with getter/setter methods or Map.class)
-     *                   used for type information and conversion
+     * @param targetClass type hint used to choose per-column conversion (an entity bean class, a {@link Map} class, any other class,
+     *                    or {@code null}; see {@link #extractData(TableResult, Class)})
      * @param query the SQL query string with ? parameter placeholders
      * @param parameters the parameter values to bind to the query
      * @return a Dataset containing query results in columnar format
@@ -5859,7 +6069,7 @@ public class BigQueryExecutor {
      * @see #execute(String, Object...)
      * @see Dataset
      */
-    public final Dataset query(final Class<?> targetClass, final String query, final Object... parameters)
+    public Dataset query(final Class<?> targetClass, final String query, final Object... parameters)
             throws IllegalArgumentException, RuntimeException, ArithmeticException {
         return extractData(execute(query, parameters), targetClass);
     }
@@ -5984,8 +6194,9 @@ public class BigQueryExecutor {
      * }</pre>
      *
      * @param <T> the target type for list elements
-     * @param targetClass the target class for result conversion (entity class with getter/setter methods, Map.class,
-     *                   or supported basic types)
+     * @param targetClass selects the per-row mapping strategy (an entity bean class, a {@link Map} or {@link Collection} class, an object-array
+     *                    class, {@link FieldValueList}, a single-column scalar class, or {@code null} for {@code Object[]} rows;
+     *                    see {@link #toList(TableResult, Class)})
      * @param query the SQL query string with ? parameter placeholders
      * @param parameters the parameter values to bind to the query
      * @return a List containing all query results converted to the target type, empty list if no results
@@ -5999,7 +6210,7 @@ public class BigQueryExecutor {
      * @see #execute(String, Object...)
      * @see #toList(TableResult, Class)
      */
-    public final <T> List<T> list(final Class<T> targetClass, final String query, final Object... parameters)
+    public <T> List<T> list(final Class<T> targetClass, final String query, final Object... parameters)
             throws IllegalArgumentException, RuntimeException, ArithmeticException {
         return toList(execute(query, parameters), targetClass);
     }
@@ -6040,7 +6251,7 @@ public class BigQueryExecutor {
      * @return a Stream containing all matching records converted to the target type; later page-fetch and row-conversion failures are raised during stream traversal (including an {@link IllegalArgumentException} for a row whose value count differs from the result schema's field count)
      * @throws IllegalArgumentException if {@code targetClass} is null or declares no selectable property, or if {@code whereClause} has a
      *         null operator or is or contains a {@code Criteria}, SQL clause, JOIN, or other non-predicate condition rejected by the SQL builder
-     * @throws RuntimeException if BigQuery rejects the SQL or query job, or the calling thread is interrupted while waiting for the job
+     * @throws RuntimeException if parameter conversion fails, BigQuery rejects the SQL or query job, or the calling thread is interrupted while waiting for the job
      * @see com.landawn.abacus.query.Filters
      * @see #stream(Class, Collection, Condition)
      */
@@ -6082,7 +6293,7 @@ public class BigQueryExecutor {
      *         if {@code selectPropNames} is null or empty and {@code targetClass} declares no selectable property; or if {@code whereClause}
      *         has a null operator or is or contains a {@code Criteria}, SQL clause, JOIN, or other non-predicate condition rejected by the SQL
      *         builder
-     * @throws RuntimeException if BigQuery rejects the SQL or query job, or the calling thread is interrupted while waiting for the job
+     * @throws RuntimeException if parameter conversion fails, BigQuery rejects the SQL or query job, or the calling thread is interrupted while waiting for the job
      * @see com.landawn.abacus.query.Filters
      * @see #stream(Class, String, Object...)
      */
@@ -6121,19 +6332,19 @@ public class BigQueryExecutor {
      * }</pre>
      *
      * @param <T> the target type for stream elements
-     * @param targetClass the target class for result conversion (entity class with getter/setter methods, Map.class,
-     *                   or supported basic types)
+     * @param targetClass selects the per-row mapping strategy (an entity bean class, a {@link Map} or {@link Collection} class, an object-array
+     *                    class, {@link FieldValueList}, a single-column scalar class, or {@code null} for {@code Object[]} rows;
+     *                    see {@link #toList(TableResult, Class)})
      * @param query the SQL query string with ? parameter placeholders
      * @param parameters the parameter values to bind to the query
      * @return a Stream containing all query results converted to the target type; later page-fetch and row-conversion failures are raised during stream traversal (including an {@link IllegalArgumentException} for a row whose value count differs from the result schema's field count, except for {@code FieldValueList} rows)
      * @throws IllegalArgumentException if {@code query} is null or empty, or any positional parameter is an untyped null (wrap SQL nulls in a
      *         typed {@code QueryParameterValue})
-     * @throws RuntimeException if BigQuery rejects the SQL or query job, or the calling thread is interrupted while waiting for the job
+     * @throws RuntimeException if parameter conversion fails, BigQuery rejects the SQL or query job, or the calling thread is interrupted while waiting for the job
      * @see #execute(String, Object...)
      * @see Stream
      */
-    public final <T> Stream<T> stream(final Class<T> targetClass, final String query, final Object... parameters)
-            throws IllegalArgumentException, RuntimeException {
+    public <T> Stream<T> stream(final Class<T> targetClass, final String query, final Object... parameters) throws IllegalArgumentException, RuntimeException {
         return streamTableResult(execute(query, parameters), targetClass);
     }
 
@@ -6179,8 +6390,9 @@ public class BigQueryExecutor {
      * }</pre>
      *
      * @param <T> the target type for stream elements
-     * @param targetClass the target class for result conversion (entity class with getter/setter methods, Map.class,
-     *                   or basic single value types)
+     * @param targetClass selects the per-row mapping strategy (an entity bean class, a {@link Map} or {@link Collection} class, an object-array
+     *                    class, {@link FieldValueList}, a single-column scalar class, or {@code null} for {@code Object[]} rows;
+     *                    see {@link #toList(TableResult, Class)})
      * @param queryConfig the BigQuery QueryJobConfiguration with query and job settings; must not be {@code null}
      * @return a Stream containing all query results converted to the target type; later page-fetch and row-conversion failures are raised during stream traversal (including an {@link IllegalArgumentException} for a row whose value count differs from the result schema's field count, except for {@code FieldValueList} rows)
      * @throws IllegalArgumentException if {@code queryConfig} is {@code null}
@@ -6189,7 +6401,7 @@ public class BigQueryExecutor {
      * @see QueryJobConfiguration
      * @see #stream(QueryJobConfiguration)
      */
-    public final <T> Stream<T> stream(final Class<T> targetClass, final QueryJobConfiguration queryConfig) throws IllegalArgumentException, RuntimeException {
+    public <T> Stream<T> stream(final Class<T> targetClass, final QueryJobConfiguration queryConfig) throws IllegalArgumentException, RuntimeException {
         return streamTableResult(executeQuery(queryConfig), targetClass);
     }
 
@@ -6229,7 +6441,7 @@ public class BigQueryExecutor {
      * }</pre>
      *
      * @param queryConfig the BigQuery QueryJobConfiguration with query and job settings; must not be {@code null}
-     * @return a Stream containing raw FieldValueList objects from the query results; later page-fetch and row-conversion failures are raised during stream traversal
+     * @return a Stream containing raw FieldValueList objects from the query results; later page-fetch failures are raised during stream traversal
      * @throws IllegalArgumentException if {@code queryConfig} is {@code null}
      * @throws RuntimeException if BigQuery rejects {@code queryConfig} or its query job, the job fails or is cancelled, or the calling thread
      *         is interrupted while waiting for the job
@@ -6237,7 +6449,7 @@ public class BigQueryExecutor {
      * @see FieldValueList
      * @see #stream(Class, QueryJobConfiguration)
      */
-    public final Stream<FieldValueList> stream(final QueryJobConfiguration queryConfig) throws IllegalArgumentException, RuntimeException {
+    public Stream<FieldValueList> stream(final QueryJobConfiguration queryConfig) throws IllegalArgumentException, RuntimeException {
         return Stream.of(executeQuery(queryConfig).iterateAll());
     }
 
@@ -6249,6 +6461,7 @@ public class BigQueryExecutor {
      *         is interrupted while waiting for its result
      */
     private TableResult execute(final SP sp) throws IllegalArgumentException, RuntimeException {
+        N.checkArgument(Strings.isNotEmpty(sp.query()), "Provided query is null or empty");
         return executeQuery(sp.query(), buildQueryParameterValue(sp.parameters()));
     }
 
@@ -6296,14 +6509,12 @@ public class BigQueryExecutor {
      * @see #stream(Class, String, Object...)
      * @see #list(Class, String, Object...)
      */
-    public final TableResult execute(final String query, final Object... parameters) throws IllegalArgumentException, RuntimeException {
+    public TableResult execute(final String query, final Object... parameters) throws IllegalArgumentException, RuntimeException {
         N.checkArgument(Strings.isNotEmpty(query), "Provided query is null or empty");
         return executeQuery(query, buildQueryParameterValue(parameters));
     }
 
     private TableResult executeQuery(final String query, final List<QueryParameterValue> values) throws IllegalArgumentException, RuntimeException {
-        N.checkArgument(Strings.isNotEmpty(query), "Provided query is null or empty");
-
         return executeQuery(QueryJobConfiguration.newBuilder(query).setPositionalParameters(values).build());
     }
 
@@ -6409,10 +6620,10 @@ public class BigQueryExecutor {
         queryParameterMap.put(Character.class, value -> QueryParameterValue.string(value.toString()));
         queryParameterMap.put(Byte.class, value -> QueryParameterValue.int64(((Number) value).intValue()));
         queryParameterMap.put(Short.class, value -> QueryParameterValue.int64(((Number) value).intValue()));
-        queryParameterMap.put(Integer.class, value -> QueryParameterValue.int64(((Number) value).intValue()));
-        queryParameterMap.put(Long.class, value -> QueryParameterValue.int64(((Number) value).longValue()));
-        queryParameterMap.put(Float.class, value -> QueryParameterValue.float64(Numbers.toFloat(value)));
-        queryParameterMap.put(Double.class, value -> QueryParameterValue.float64(Numbers.toDouble(value)));
+        queryParameterMap.put(Integer.class, value -> QueryParameterValue.int64((Integer) value));
+        queryParameterMap.put(Long.class, value -> QueryParameterValue.int64((Long) value));
+        queryParameterMap.put(Float.class, value -> QueryParameterValue.float64((Float) value));
+        queryParameterMap.put(Double.class, value -> QueryParameterValue.float64((Double) value));
         queryParameterMap.put(BigDecimal.class, value -> QueryParameterValue.bigNumeric((BigDecimal) value));
 
         queryParameterMap.put(java.util.Date.class, value -> QueryParameterValue.timestamp(TimeUnit.MILLISECONDS.toMicros(((java.util.Date) value).getTime())));
@@ -6498,17 +6709,7 @@ public class BigQueryExecutor {
             return N.emptyList();
         }
 
-        for (final Object param : parameters) {
-            N.checkArgument(param != null, "Null query parameters must be wrapped in QueryParameterValue so the SQL type is known");
-        }
-
-        final List<QueryParameterValue> queryParameterValues = new ArrayList<>(parameters.length);
-
-        for (final Object param : parameters) {
-            queryParameterValues.add(toQueryParameterValue(param));
-        }
-
-        return queryParameterValues;
+        return buildQueryParameterValue(Arrays.asList(parameters));
     }
 
     private static List<QueryParameterValue> buildQueryParameterValue(final Collection<?> parameters) throws IllegalArgumentException, RuntimeException {
@@ -6537,6 +6738,10 @@ public class BigQueryExecutor {
 
     private static QueryParameterValue toQueryParameterValue(final Object param) {
         if (param instanceof final QueryParameterValue qpv) {
+            return qpv;
+        } else if (ValueWrappers.isObjectWrapper(param) && ValueWrappers.unwrap(param) instanceof final QueryParameterValue qpv) {
+            // Unwrap a QueryParameterValue carried inside a value wrapper (matching missingKey)
+            // instead of falling through to N.stringOf and binding AutoValue's debug toString().
             return qpv;
         } else if (param instanceof final ByteBuffer buffer) {
             // Bind the remaining bytes without moving the caller's position. (A ByteBuffer is not a

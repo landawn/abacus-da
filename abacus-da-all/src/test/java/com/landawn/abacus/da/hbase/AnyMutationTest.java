@@ -514,6 +514,45 @@ public class AnyMutationTest extends TestBase {
                 () -> assertTrue(stamped.has("stats", "visits", c)));
     }
 
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testGetAndHas_nullFamilyOnNonEmptyMutation_returnsEmptyOrFalse_andNullFamilyMapThrowsNpe() {
+        final byte[] q = Bytes.toBytes("q");
+        final byte[] v = Bytes.toBytes("v");
+        final AnyPut nonEmpty = AnyPut.of("row").addColumn("cf", "q", 10L, "v");
+
+        // All 10 get/has overloads must not throw NPE when family is null on a non-empty TreeMap(BYTES_COMPARATOR).
+        assertTrue(nonEmpty.get((String) null, "q").isEmpty());
+        assertTrue(nonEmpty.get((byte[]) null, q).isEmpty());
+        assertFalse(nonEmpty.has((String) null, "q"));
+        assertFalse(nonEmpty.has((String) null, "q", 10L));
+        assertFalse(nonEmpty.has((String) null, "q", "v"));
+        assertFalse(nonEmpty.has((String) null, "q", 10L, "v"));
+        assertFalse(nonEmpty.has((byte[]) null, q));
+        assertFalse(nonEmpty.has((byte[]) null, q, 10L));
+        assertFalse(nonEmpty.has((byte[]) null, q, v));
+        assertFalse(nonEmpty.has((byte[]) null, q, 10L, v));
+
+        // Preserves NPE when the underlying familyCellMap itself is null (even if family is null).
+        final AnyPut nullMap = AnyPut.of("row");
+        nullMap.val().setFamilyCellMap(null);
+        assertThrows(NullPointerException.class, () -> nullMap.get((String) null, "q"));
+        assertThrows(NullPointerException.class, () -> nullMap.get((byte[]) null, q));
+        assertThrows(NullPointerException.class, () -> nullMap.has((String) null, "q"));
+        assertThrows(NullPointerException.class, () -> nullMap.has((String) null, "q", 10L));
+        assertThrows(NullPointerException.class, () -> nullMap.has((String) null, "q", "v"));
+        assertThrows(NullPointerException.class, () -> nullMap.has((String) null, "q", 10L, "v"));
+        assertThrows(NullPointerException.class, () -> nullMap.has((byte[]) null, q));
+        assertThrows(NullPointerException.class, () -> nullMap.has((byte[]) null, q, 10L));
+        assertThrows(NullPointerException.class, () -> nullMap.has((byte[]) null, q, v));
+        assertThrows(NullPointerException.class, () -> nullMap.has((byte[]) null, q, 10L, v));
+    }
+
+    @Test
+    public void testColumnFamilyAnnotationIsDocumented() {
+        assertTrue(com.landawn.abacus.da.hbase.annotation.ColumnFamily.class.isAnnotationPresent(java.lang.annotation.Documented.class));
+    }
+
     private static final class TestMutation extends AnyMutation<TestMutation> {
         protected TestMutation(final org.apache.hadoop.hbase.client.Mutation mutation) {
             super(mutation);

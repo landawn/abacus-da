@@ -73,16 +73,14 @@ import com.landawn.abacus.util.stream.Stream;
  * </ul>
  *
  * <p><strong>Arguments are not copied:</strong> on the calling thread a method only checks what its {@code @throws}
- * clauses name (a {@code null} {@code targetClass}, {@code tableName}, query or scan request, or
- * {@code BatchGetItemRequest}, and the row type of {@link #query(QueryRequest, Class)}). Every other use of an argument
- * happens in the submitted task, on the caller's own objects: the task builds the SDK request from the table name, key,
- * item, update and filter maps, converts an entity, rejects a {@code null} {@code GetItemRequest}, {@code PutItemRequest},
- * {@code UpdateItemRequest}, {@code DeleteItemRequest} or {@code BatchWriteItemRequest}, and sends the request objects
- * as they are then. A key, item, map, list, entity or request changed after the call but before the task runs changes
- * what is sent; an {@code attributesToGet} list emptied in that window projects every attribute. A {@code stream} or
- * {@code scan} fetches its pages on the thread that consumes the stream, from a request built or shallow-cloned in the
- * task whose maps (key conditions, filters, expression attribute values) are still the caller's. Keep these arguments
- * unchanged until the future completes (for a stream, until it is consumed), or pass copies.</p>
+ * clauses name (a {@code null} {@code targetClass}, {@code tableName}, or SDK {@code *Request} object, and the row type
+ * of {@link #query(QueryRequest, Class)}). Every other use of an argument happens in the submitted task, on the caller's
+ * own objects: the task builds the SDK request from the table name, key, item, update and filter maps, converts an entity,
+ * and sends the request objects as they are then. A key, item, map, list, entity or request changed after the call but
+ * before the task runs changes what is sent; an {@code attributesToGet} list emptied in that window projects every
+ * attribute. A {@code stream} or {@code scan} fetches its pages on the thread that consumes the stream, from a request
+ * built or shallow-cloned in the task whose maps (key conditions, filters, expression attribute values) are still the
+ * caller's. Keep these arguments unchanged until the future completes (for a stream, until it is consumed), or pass copies.</p>
  *
  * <p>The synchronous executor owns the client. Wait for outstanding work and finish consuming any
  * lazy streams before closing it. Entity mappers are available through {@link #sync()}.</p>
@@ -290,18 +288,21 @@ public final class AsyncDynamoDBExecutor {
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the SDK cannot send the getItem request, DynamoDB rejects its table, key, conditions, or
-     *         service limits, or a returned item cannot be converted to the requested Java representation. A null {@code getItemRequest} is also
-     *         rejected, with an {@code IllegalArgumentException}, inside the submitted task and reported through the future.</p>
+     *         service limits, or a returned item cannot be converted to the requested Java representation.</p>
      *
      * @param getItemRequest the complete GetItemRequest with all parameters configured, must not be {@code null}
      * @return a ContinuableFuture containing the item as a Map of attribute names to values,
      *         or {@code null} if the item doesn't exist
+     * @throws IllegalArgumentException if {@code getItemRequest} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task because its queue is full or it has shut down
      * @see GetItemRequest
      * @see #getItem(GetItemRequest, Class)
      */
-    public ContinuableFuture<Map<String, Object>> getItem(final GetItemRequest getItemRequest) throws IllegalStateException, RejectedExecutionException {
+    public ContinuableFuture<Map<String, Object>> getItem(final GetItemRequest getItemRequest)
+            throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(getItemRequest, cs.getItemRequest);
+
         return asyncExecutor.execute(() -> dbExecutor.getItem(getItemRequest));
     }
 
@@ -463,8 +464,7 @@ public final class AsyncDynamoDBExecutor {
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the SDK cannot send the getItem request, DynamoDB rejects its table, key, conditions, or
-     *         service limits, or a returned item cannot be converted to the requested Java representation. A null {@code getItemRequest} is also
-     *         rejected, with an {@code IllegalArgumentException}, inside the submitted task and reported through the future.</p>
+     *         service limits, or a returned item cannot be converted to the requested Java representation.</p>
      *
      * @param <T> the type to convert the item to
      * @param getItemRequest the complete GetItemRequest with all parameters configured, must not be {@code null}
@@ -480,12 +480,13 @@ public final class AsyncDynamoDBExecutor {
      *         default (e.g. {@code 0} or {@code false}) for a primitive, an empty {@code Optional}, {@code OptionalInt} (and the
      *         like) or {@code Nullable} for those wrapper types, and a {@code Holder} of {@code null} for
      *         {@link com.landawn.abacus.util.Holder}
-     * @throws IllegalArgumentException if {@code targetClass} is null
+     * @throws IllegalArgumentException if {@code getItemRequest} or {@code targetClass} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task because its queue is full or it has shut down
      */
     public <T> ContinuableFuture<T> getItem(final GetItemRequest getItemRequest, final Class<T> targetClass)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(getItemRequest, cs.getItemRequest);
         N.checkArgNotNull(targetClass, cs.targetClass);
 
         return asyncExecutor.execute(() -> dbExecutor.getItem(getItemRequest, targetClass));
@@ -984,17 +985,20 @@ public final class AsyncDynamoDBExecutor {
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the SDK cannot send the putItem request or DynamoDB rejects it (for example an invalid
-     *         table or item, a failed condition, or an exceeded service limit); the result is returned as-is, without item conversion. A null {@code putItemRequest} is also
-     *         rejected, with an {@code IllegalArgumentException}, inside the submitted task and reported through the future.</p>
+     *         table or item, a failed condition, or an exceeded service limit); the result is returned as-is, without item conversion.</p>
      *
      * @param putItemRequest the complete PutItemRequest with all parameters configured, must not be {@code null}
      * @return a ContinuableFuture containing the PutItemResult with operation results
+     * @throws IllegalArgumentException if {@code putItemRequest} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task because its queue is full or it has shut down
      * @see PutItemRequest
      * @see PutItemResult
      */
-    public ContinuableFuture<PutItemResult> putItem(final PutItemRequest putItemRequest) throws IllegalStateException, RejectedExecutionException {
+    public ContinuableFuture<PutItemResult> putItem(final PutItemRequest putItemRequest)
+            throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(putItemRequest, cs.putItemRequest);
+
         return asyncExecutor.execute(() -> dbExecutor.putItem(putItemRequest));
     }
 
@@ -1003,11 +1007,10 @@ public final class AsyncDynamoDBExecutor {
      *
      * <p>The entity is converted to a map of {@link AttributeValue}s by the underlying
      * {@link DynamoDBExecutor} before being written. This method is package-private
-     * because a public {@code Object} overload would let {@code Map}-typed arguments
-     * silently bind to the more specific {@link #putItem(String, Map)} entry point,
-     * bypassing entity conversion; public callers should serialize their
-     * entity to a {@code Map<String, AttributeValue>} and use the public overload, or
-     * obtain the wrapper through other API entry points.</p>
+     * because a public {@code Object} overload would be ambiguous with {@link #putItem(String, Map)}
+     * for raw or untyped {@code Map} arguments (which expect pre-encoded {@code Map<String, AttributeValue>}
+     * items); public callers should convert entities with {@link DynamoDBExecutor#toItem(Object)} and call
+     * {@link #putItem(String, Map)}, or use {@link DynamoDBExecutor#mapper(Class)}.</p>
      *
      * <p>Entity conversion and DynamoDB request failures complete the returned future exceptionally.</p>
      *
@@ -1172,13 +1175,12 @@ public final class AsyncDynamoDBExecutor {
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the SDK cannot send the batchWriteItem request or DynamoDB rejects it (for example an
-     *         invalid table or item, or an exceeded batch/service limit); the result is returned as-is, without item conversion. A null {@code
-     *         batchWriteItemRequest} is also rejected, with an {@code IllegalArgumentException}, inside the submitted task and reported
-     *         through the future.</p>
+     *         invalid table or item, or an exceeded batch/service limit); the result is returned as-is, without item conversion.</p>
      *
      * @param batchWriteItemRequest the complete BatchWriteItemRequest with all parameters configured, must not be {@code null}
      * @return a ContinuableFuture containing the BatchWriteItemResult with consumed capacity,
      *         item collection metrics, and any unprocessed items
+     * @throws IllegalArgumentException if {@code batchWriteItemRequest} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task because its queue is full or it has shut down
      * @see BatchWriteItemRequest
@@ -1186,7 +1188,9 @@ public final class AsyncDynamoDBExecutor {
      * @see #batchWriteItem(Map)
      */
     public ContinuableFuture<BatchWriteItemResult> batchWriteItem(final BatchWriteItemRequest batchWriteItemRequest)
-            throws IllegalStateException, RejectedExecutionException {
+            throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(batchWriteItemRequest, cs.batchWriteItemRequest);
+
         return asyncExecutor.execute(() -> dbExecutor.batchWriteItem(batchWriteItemRequest));
     }
 
@@ -1363,17 +1367,20 @@ public final class AsyncDynamoDBExecutor {
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the SDK cannot send the updateItem request or DynamoDB rejects it (for example an invalid
-     *         table or key, a failed condition, or an exceeded service limit); the result is returned as-is, without item conversion. A null {@code updateItemRequest}
-     *         is also rejected, with an {@code IllegalArgumentException}, inside the submitted task and reported through the future.</p>
+     *         table or key, a failed condition, or an exceeded service limit); the result is returned as-is, without item conversion.</p>
      *
      * @param updateItemRequest the complete UpdateItemRequest with all parameters configured, must not be {@code null}
      * @return a ContinuableFuture containing the UpdateItemResult with operation results
+     * @throws IllegalArgumentException if {@code updateItemRequest} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task because its queue is full or it has shut down
      * @see UpdateItemRequest
      * @see UpdateItemResult
      */
-    public ContinuableFuture<UpdateItemResult> updateItem(final UpdateItemRequest updateItemRequest) throws IllegalStateException, RejectedExecutionException {
+    public ContinuableFuture<UpdateItemResult> updateItem(final UpdateItemRequest updateItemRequest)
+            throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(updateItemRequest, cs.updateItemRequest);
+
         return asyncExecutor.execute(() -> dbExecutor.updateItem(updateItemRequest));
     }
 
@@ -1528,17 +1535,20 @@ public final class AsyncDynamoDBExecutor {
      * }</pre>
      *
      * <p>The returned future completes exceptionally if the SDK cannot send the deleteItem request or DynamoDB rejects it (for example an invalid
-     *         table or key, a failed condition, or an exceeded service limit); the result is returned as-is, without item conversion. A null {@code deleteItemRequest}
-     *         is also rejected, with an {@code IllegalArgumentException}, inside the submitted task and reported through the future.</p>
+     *         table or key, a failed condition, or an exceeded service limit); the result is returned as-is, without item conversion.</p>
      *
      * @param deleteItemRequest the complete DeleteItemRequest with all parameters configured, must not be {@code null}
      * @return a ContinuableFuture containing the DeleteItemResult with operation results
+     * @throws IllegalArgumentException if {@code deleteItemRequest} is null
      * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
      * @throws RejectedExecutionException if the backing executor refuses the submitted task because its queue is full or it has shut down
      * @see DeleteItemRequest
      * @see DeleteItemResult
      */
-    public ContinuableFuture<DeleteItemResult> deleteItem(final DeleteItemRequest deleteItemRequest) throws IllegalStateException, RejectedExecutionException {
+    public ContinuableFuture<DeleteItemResult> deleteItem(final DeleteItemRequest deleteItemRequest)
+            throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
+        N.checkArgNotNull(deleteItemRequest, cs.deleteItemRequest);
+
         return asyncExecutor.execute(() -> dbExecutor.deleteItem(deleteItemRequest));
     }
 

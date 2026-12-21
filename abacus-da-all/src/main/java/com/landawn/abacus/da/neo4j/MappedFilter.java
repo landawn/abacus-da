@@ -14,7 +14,9 @@
 
 package com.landawn.abacus.da.neo4j;
 
+import java.lang.reflect.Array;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.function.UnaryOperator;
@@ -47,6 +49,7 @@ final class MappedFilter extends Filter {
     private ClassInfo owner;
     private boolean start;
     private FieldInfo lastField;
+    private String endpointLabel;
     private String leafLabel;
     private boolean relationshipLeaf;
 
@@ -63,8 +66,8 @@ final class MappedFilter extends Filter {
         return start;
     }
 
-    String leafLabel() {
-        return leafLabel;
+    String endpointLabel() {
+        return endpointLabel;
     }
 
     boolean hasRelationship() {
@@ -87,6 +90,7 @@ final class MappedFilter extends Filter {
             lastField = relationshipField(owner, getNestedPropertyName());
             start = direction(lastField) == Direction.OUTGOING;
             leaf = nestedTarget(metadata, getNestedPropertyName(), getNestedPropertyType());
+            endpointLabel = entityLabel(leaf, metadata);
             setNestedRelationshipEntity(leaf.isRelationshipEntity());
             if (!target.isRelationshipEntity()) {
                 setNestedPropertyName(lastField.getName());
@@ -100,14 +104,19 @@ final class MappedFilter extends Filter {
                 if (i > 0 && leaf.isRelationshipEntity()) {
                     validateEndpoint(previous, lastField);
                 }
+                leaf = nestedTarget(metadata, step.getPropertyName(), step.getPropertyType());
                 if (i == 0) {
                     start = direction(lastField) == Direction.OUTGOING;
+                    endpointLabel = entityLabel(leaf, metadata);
                 }
-                leaf = nestedTarget(metadata, step.getPropertyName(), step.getPropertyType());
 
                 // Lookup ignores case, while OGM groups paths using exact field names.
                 if (!lastField.getName().equals(step.getPropertyName())) {
-                    step = new NestedPathSegment(lastField.getName(), step.getPropertyType());
+                    final NestedPathSegment canonical = new NestedPathSegment(lastField.getName(), step.getPropertyType());
+                    canonical.setRelationshipType(step.getRelationshipType());
+                    canonical.setRelationshipDirection(step.getRelationshipDirection());
+                    canonical.setNestedEntityTypeLabel(step.getNestedEntityTypeLabel());
+                    step = canonical;
                     path.set(i, step);
                 }
                 step.setNestedRelationshipEntity(leaf.isRelationshipEntity());
@@ -116,7 +125,7 @@ final class MappedFilter extends Filter {
 
         if (hasRelationship()) {
             relationshipLeaf = leaf.isRelationshipEntity();
-            leafLabel = relationshipLeaf ? metadata.entityType(leaf.name()) : leaf.neo4jName();
+            leafLabel = entityLabel(leaf, metadata);
             // A deep path repeats the relationship alias in a second MATCH. Both
             // occurrences must require the same type for any result to be possible.
             if (relationshipLeaf && isDeepNested() && !leafLabel.equals(lastField.relationship())) {
@@ -244,6 +253,10 @@ final class MappedFilter extends Filter {
         }
 
         return mapped;
+    }
+
+    private static String entityLabel(final ClassInfo info, final MetaData metadata) {
+        return info.isRelationshipEntity() ? metadata.entityType(info.name()) : info.neo4jName();
     }
 
     // SessionDelegate gives @EndNode precedence over @StartNode, then uses the
@@ -391,6 +404,9 @@ final class MappedFilter extends Filter {
         }
 
         private Object collectionCandidates(final Object values) {
+            if (values == null) {
+                return null;
+            }
             // A collection converter expects the declared container, even if
             // ContainsAnyComparison received an array or a single-use iterable.
             final Object input = collectionType.isInstance(values) ? values : N.convert(CollectionUtils.materializeIterableIf(values), collectionType);
@@ -404,7 +420,21 @@ final class MappedFilter extends Filter {
         }
 
         private List<Object> candidates(final Object values) {
-            final List<Object> candidates = new ArrayList<>();
+            // Preserve null for IN / ANY ... IN: turning null into [] would invert negated
+            // predicates under Cypher's three-valued logic (NOT (x IN null) vs NOT (x IN [])).
+            if (values == null) {
+                return null;
+            }
+
+            final List<Object> candidates;
+            if (values instanceof final Collection<?> collection) {
+                candidates = new ArrayList<>(collection.size());
+            } else if (values.getClass().isArray()) {
+                candidates = new ArrayList<>(Array.getLength(values));
+            } else {
+                candidates = new ArrayList<>();
+            }
+
             for (final Object value : CollectionUtils.iterableOf(values)) {
                 candidates.add(converter.toGraphProperty(value));
             }

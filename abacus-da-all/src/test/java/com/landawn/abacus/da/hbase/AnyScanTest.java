@@ -613,11 +613,12 @@ public class AnyScanTest extends TestBase {
     }
 
     @Test
-    public void testReadVersions_lessThanOne_storedAsIs() {
-        // Documented divergence from AnyGet.readVersions, which throws IAE for versions < 1:
-        // AnyScan mirrors the HBase client and stores the value unchanged.
-        assertEquals(0, AnyScan.create().readVersions(0).getMaxVersions());
-        assertEquals(-1, AnyScan.create().readVersions(-1).getMaxVersions());
+    public void testReadVersions_lessThanOne_throwsIae() {
+        // Aligned with AnyGet.readVersions: non-positive maxVersions is rejected with IAE.
+        final AnyScan scan = AnyScan.create().readVersions(3);
+        assertThrows(IllegalArgumentException.class, () -> scan.readVersions(0));
+        assertThrows(IllegalArgumentException.class, () -> scan.readVersions(-1));
+        assertEquals(3, scan.getMaxVersions());
     }
 
     // readVersions / readAllVersions / getMaxVersions
@@ -1079,5 +1080,31 @@ public class AnyScanTest extends TestBase {
                 () -> assertThrows(IllegalArgumentException.class, () -> AnyScan.create().setRowPrefixFilter(scan)),
                 () -> assertThrows(IllegalArgumentException.class, () -> AnyScan.create().setStartStopRowForPrefixScan(anyGet)),
                 () -> assertEquals(0, AnyScan.create().withStopRow((Object) null, true).getStopRow().length));
+    }
+
+    @Test
+    public void testOf_anyGet_preservesRowFamiliesAndRejectsNull() {
+        final AnyGet get = AnyGet.of("row-get").addColumn("cf", "q").readVersions(4);
+        final AnyScan scan = AnyScan.of(get);
+
+        assertTrue(scan.isGetScan());
+        assertArrayEquals(Bytes.toBytes("row-get"), scan.getStartRow());
+        assertArrayEquals(Bytes.toBytes("row-get"), scan.getStopRow());
+        assertEquals(4, scan.getMaxVersions());
+        assertEquals(1, scan.numFamilies());
+        assertThrows(IllegalArgumentException.class, () -> AnyScan.of((AnyGet) null));
+    }
+
+    @Test
+    public void testSetAttribute_byteArrayAndNullNameValidation() {
+        final AnyScan scan = AnyScan.create();
+        final byte[] raw = Bytes.toBytes("raw-val");
+        assertSame(scan, scan.setAttribute("trace", raw));
+        assertSame(raw, scan.getAttribute("trace"));
+        assertSame(scan, scan.setAttribute("trace", (byte[]) null));
+        assertNull(scan.getAttribute("trace"));
+
+        assertThrows(IllegalArgumentException.class, () -> scan.setAttribute(null, raw));
+        assertThrows(IllegalArgumentException.class, () -> scan.setAttribute(null, (Object) "v"));
     }
 }

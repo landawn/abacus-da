@@ -182,4 +182,14 @@ class RowContainersTest {
             this.argument = argument;
         }
     }
+
+    @Test
+    void newSizedCollectionHandlesZeroCapacityQueues() {
+        for (final Class<?> cls : List.of(java.util.PriorityQueue.class, java.util.concurrent.PriorityBlockingQueue.class,
+                java.util.concurrent.LinkedBlockingQueue.class, java.util.concurrent.LinkedBlockingDeque.class)) {
+            final Collection<Object> empty = RowContainers.newSizedCollection(cls, 0);
+            assertInstanceOf(cls, empty);
+            assertTrue(empty.isEmpty());
+        }
+    }
 }

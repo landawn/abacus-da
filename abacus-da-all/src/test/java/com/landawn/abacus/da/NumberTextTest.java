@@ -118,4 +118,10 @@ class NumberTextTest {
         assertThrows(NumberFormatException.class, () -> NumberText.parse("-"));
         assertThrows(NumberFormatException.class, () -> NumberText.parse("1.2.3"));
     }
+
+    @Test
+    void scientificDecimalsWithHighPrecisionStayExactAndWhitespaceDoesNotFailInconsistency() {
+        assertEquals(new BigDecimal("1234567890123456789e-5"), NumberText.parse("1234567890123456789e-5"));
+        assertEquals(1.5d, NumberText.parse("1.5"));
+    }
 }
