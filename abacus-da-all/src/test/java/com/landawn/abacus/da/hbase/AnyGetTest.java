@@ -474,6 +474,6 @@ public class AnyGetTest extends TestBase {
         assertEquals(null, get.getAttribute("trace"));
 
         assertThrows(IllegalArgumentException.class, () -> get.setAttribute(null, raw));
-        assertThrows(IllegalArgumentException.class, () -> get.setAttribute(null, (Object) "v"));
+        assertThrows(IllegalArgumentException.class, () -> get.setAttribute(null, "v"));
     }
 }

@@ -351,27 +351,7 @@ public final class MongoCollectionSupport {
      * @return the reusable mapper
      */
     public static <T> Function<Document, T> scalarMapper(final String propName, final Class<T> rowType, final boolean convertNull) {
-        if (propName == null) {
-            // Keep validation deferred until a real row is read, including when a publisher is never subscribed.
-            return doc -> {
-                if (doc != null) {
-                    N.checkArgNotNull(propName, cs.propName);
-                }
-
-                return null;
-            };
-        }
-
-        final List<String> path = propName.indexOf('.') < 0 ? null : MongoDBBase.splitPath(propName);
-
-        return doc -> {
-            if (doc == null) {
-                return null;
-            }
-
-            final Object value = path == null ? doc.get(propName) : doc.getEmbedded(path, Object.class);
-            return value == null && !convertNull ? null : MongoDBBase.convertBsonValue(value, rowType);
-        };
+        return fieldMapper(propName, value -> value == null && !convertNull ? null : MongoDBBase.convertBsonValue(value, rowType));
     }
 
     /**
@@ -385,25 +365,22 @@ public final class MongoCollectionSupport {
      */
     @SuppressWarnings("unchecked")
     public static <T> Function<Document, T> singleValueCellMapper(final String propName, final Class<T> rowType) {
-        if (propName == null) {
-            return doc -> {
-                if (doc != null) {
-                    N.checkArgNotNull(propName, cs.propName);
-                }
+        return fieldMapper(propName, value -> value == null ? null : (T) MongoDBBase.toSingleValueCell(value, rowType, propName));
+    }
 
-                return null;
-            };
-        }
-
-        final List<String> path = propName.indexOf('.') < 0 ? null : MongoDBBase.splitPath(propName);
+    /** Splits a dotted name once per mapper, not once per row. */
+    private static <T> Function<Document, T> fieldMapper(final String propName, final Function<Object, T> converter) {
+        final List<String> path = propName == null || propName.indexOf('.') < 0 ? null : MongoDBBase.splitPath(propName);
 
         return doc -> {
             if (doc == null) {
                 return null;
             }
 
-            final Object value = path == null ? doc.get(propName) : doc.getEmbedded(path, Object.class);
-            return value == null ? null : (T) MongoDBBase.toSingleValueCell(value, rowType, propName);
+            // Deferred until a real row is read: an empty result, or a publisher never subscribed to, accepts a null name.
+            N.checkArgNotNull(propName, cs.propName);
+
+            return converter.apply(path == null ? doc.get(propName) : doc.getEmbedded(path, Object.class));
         };
     }
 
@@ -502,20 +479,13 @@ public final class MongoCollectionSupport {
 
             try {
                 if (paths == null) {
-                    if (row == null) {
-                        if (rowCount > 0) {
-                            // A null row mixed with non-null rows is always invalid when inferring columns; fail fast
-                            // and drop buffered data instead of accumulating remaining rows.
-                            failure = new IllegalArgumentException("'row' cannot be null");
-                            columns.clear();
-                            return;
-                        }
-                        sawNull = true;
-                        return;
+                    // A null row mixed with non-null rows is always invalid when inferring columns.
+                    if (row == null ? rowCount > 0 : sawNull) {
+                        throw new IllegalArgumentException("'row' cannot be null");
                     }
-                    if (sawNull) {
-                        failure = new IllegalArgumentException("'row' cannot be null");
-                        columns.clear();
+
+                    if (row == null) {
+                        sawNull = true;
                         return;
                     }
 
@@ -537,7 +507,7 @@ public final class MongoCollectionSupport {
 
                 rowCount++;
             } catch (final RuntimeException e) {
-                // Defer mapping failures until the read succeeds, as for a scalar projection.
+                // Defer mapping failures until the read succeeds, as for a scalar projection, but drop the buffered cells now.
                 failure = e;
                 columns.clear();
             }
@@ -608,21 +578,10 @@ public final class MongoCollectionSupport {
             return dataset;
         }
 
-        final Type<?> boundValueType;
-        final java.lang.reflect.Type boundValueDecl;
-        if (Map.class.isAssignableFrom(rowType)) {
-            final List<Type<?>> bound = MongoDBBase.boundTypeArguments(rowType);
-            if (bound.size() == 2 && bound.get(1).javaType() != Object.class) {
-                boundValueType = bound.get(1);
-                boundValueDecl = MongoDBBase.boundReflectArgument(rowType, 1);
-            } else {
-                boundValueType = null;
-                boundValueDecl = null;
-            }
-        } else {
-            boundValueType = null;
-            boundValueDecl = null;
-        }
+        final List<Type<?>> bound = Map.class.isAssignableFrom(rowType) ? MongoDBBase.boundTypeArguments(rowType) : List.of();
+        final boolean typedValues = bound.size() == 2 && bound.get(1).javaType() != Object.class;
+        final Type<?> boundValueType = typedValues ? bound.get(1) : null;
+        final java.lang.reflect.Type boundValueDecl = typedValues ? MongoDBBase.boundReflectArgument(rowType, 1) : null;
 
         // MongoDB projects address.city as {address: {city: ...}}. Patch only these columns in place to avoid
         // copying the entire result, including all the regular columns.
@@ -637,7 +596,7 @@ public final class MongoCollectionSupport {
                 for (final Document row : rows) {
                     if (row != null) {
                         final Object raw = row.getEmbedded(path, Object.class);
-                        final Object cell = raw != null && boundValueType != null ? MongoDBBase.toDeclaredElement(raw, boundValueType, boundValueDecl) : raw;
+                        final Object cell = raw != null && typedValues ? MongoDBBase.toDeclaredElement(raw, boundValueType, boundValueDecl) : raw;
                         dataset.set(rowIndex, index, cell);
                     }
 

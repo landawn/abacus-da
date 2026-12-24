@@ -163,22 +163,6 @@ public enum JsonBuffers implements TypedJson.Adapter {
         }
 
         // Non-static inner classes can receive ByteBuffer arguments from their parameterized enclosing type.
-        java.lang.reflect.Type owner = type.reflectType() instanceof final java.lang.reflect.ParameterizedType parameterized ? parameterized.getOwnerType()
-                : null;
-        while (owner instanceof final java.lang.reflect.ParameterizedType parameterizedOwner) {
-            for (final java.lang.reflect.Type argument : parameterizedOwner.getActualTypeArguments()) {
-                final Type<?> argType;
-                try {
-                    argType = Type.of(argument);
-                } catch (final RuntimeException e) {
-                    return true;
-                }
-                if (containsBuffer(argType, active, examined)) {
-                    return true;
-                }
-            }
-            owner = parameterizedOwner.getOwnerType();
-        }
-        return false;
+        return TypedJson.anyOwnerArgument(type, argument -> containsBuffer(argument, active, examined));
     }
 }

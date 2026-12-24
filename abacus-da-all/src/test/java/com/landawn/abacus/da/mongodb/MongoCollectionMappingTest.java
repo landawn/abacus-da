@@ -4,9 +4,6 @@ import static com.landawn.abacus.da.mongodb.MongoMappingFixtures.DAY;
 import static com.landawn.abacus.da.mongodb.MongoMappingFixtures.LOCAL_AT;
 import static com.landawn.abacus.da.mongodb.MongoMappingFixtures.LOCAL_DAY;
 import static com.landawn.abacus.da.mongodb.MongoMappingFixtures.LOCAL_TIME;
-import static com.landawn.abacus.da.mongodb.MongoMappingFixtures.LongBox;
-import static com.landawn.abacus.da.mongodb.MongoMappingFixtures.MappedEntity;
-import static com.landawn.abacus.da.mongodb.MongoMappingFixtures.MappedRecord;
 import static com.landawn.abacus.da.mongodb.MongoMappingFixtures.OID_HEX;
 import static com.landawn.abacus.da.mongodb.MongoMappingFixtures.assertEntity;
 import static com.landawn.abacus.da.mongodb.MongoMappingFixtures.assertEntityDataset;
@@ -22,7 +19,6 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.when;
 
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.Date;
 import java.util.List;
 
@@ -32,7 +28,9 @@ import org.bson.types.ObjectId;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
-import com.landawn.abacus.util.Dataset;
+import com.landawn.abacus.da.mongodb.MongoMappingFixtures.LongBox;
+import com.landawn.abacus.da.mongodb.MongoMappingFixtures.MappedEntity;
+import com.landawn.abacus.da.mongodb.MongoMappingFixtures.MappedRecord;
 
 public class MongoCollectionMappingTest extends MongoCollectionExecutorTestSupport {
 

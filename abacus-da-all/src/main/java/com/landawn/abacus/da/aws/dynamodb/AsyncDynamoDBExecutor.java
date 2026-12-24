@@ -78,9 +78,8 @@ import com.landawn.abacus.util.stream.Stream;
  * own objects: the task builds the SDK request from the table name, key, item, update and filter maps, converts an entity,
  * and sends the request objects as they are then. A key, item, map, list, entity or request changed after the call but
  * before the task runs changes what is sent; an {@code attributesToGet} list emptied in that window projects every
- * attribute. A {@code stream} or {@code scan} fetches its pages on the thread that consumes the stream, from a request
- * built or shallow-cloned in the task whose maps (key conditions, filters, expression attribute values) are still the
- * caller's. Keep these arguments unchanged until the future completes (for a stream, until it is consumed), or pass copies.</p>
+ * attribute. A {@code stream} or {@code scan} fetches its pages on the thread that consumes the stream, from a copy of the
+ * request and its collections that the task makes. Keep these arguments unchanged until the future completes, or pass copies.</p>
  *
  * <p>The synchronous executor owns the client. Wait for outstanding work and finish consuming any
  * lazy streams before closing it. Entity mappers are available through {@link #sync()}.</p>
@@ -500,9 +499,9 @@ public final class AsyncDynamoDBExecutor {
      * results. The operation performs eventually consistent reads by default.</p>
      *
      * <p><b>Unprocessed keys are silently dropped:</b> when DynamoDB leaves some keys unprocessed
-     * (throttling or response-size limits), this method does not auto-retry them; because it
-     * returns only the responses map — as does every {@code batchGetItem} overload on this
-     * executor — any unprocessed keys are lost. Call
+     * (throttling or response-size limits), this method does not auto-retry them. It returns only the
+     * responses map, as does every {@code batchGetItem} overload on this executor, so any unprocessed
+     * keys are lost. Call
      * {@code sync().dynamoDBClient().batchGetItem(request)} to detect and retry them.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -1000,53 +999,6 @@ public final class AsyncDynamoDBExecutor {
         N.checkArgNotNull(putItemRequest, cs.putItemRequest);
 
         return asyncExecutor.execute(() -> dbExecutor.putItem(putItemRequest));
-    }
-
-    /**
-     * Asynchronously puts an entity (POJO) into the specified table.
-     *
-     * <p>The entity is converted to a map of {@link AttributeValue}s by the underlying
-     * {@link DynamoDBExecutor} before being written. This method is package-private
-     * because a public {@code Object} overload would be ambiguous with {@link #putItem(String, Map)}
-     * for raw or untyped {@code Map} arguments (which expect pre-encoded {@code Map<String, AttributeValue>}
-     * items); public callers should convert entities with {@link DynamoDBExecutor#toItem(Object)} and call
-     * {@link #putItem(String, Map)}, or use {@link DynamoDBExecutor#mapper(Class)}.</p>
-     *
-     * <p>Entity conversion and DynamoDB request failures complete the returned future exceptionally.</p>
-     *
-     * @param tableName the name of the table to put the entity into; not checked locally: DynamoDB rejects a {@code null} or empty name
-     * @param entity the entity object to put (must not be {@code null})
-     * @return a {@link ContinuableFuture} whose payload is the {@link PutItemResult}
-     *         returned by the underlying synchronous operation
-     * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
-     * @throws RejectedExecutionException if the backing executor refuses the submitted task
-     */
-    ContinuableFuture<PutItemResult> putItem(final String tableName, final Object entity) throws IllegalStateException, RejectedExecutionException {
-        return asyncExecutor.execute(() -> dbExecutor.putItem(tableName, entity));
-    }
-
-    /**
-     * Asynchronously puts an entity (POJO) into the specified table with return value specification.
-     *
-     * <p>The entity is converted to a map of {@link AttributeValue}s by the underlying
-     * {@link DynamoDBExecutor} before being written. This method is package-private for the
-     * same reason as {@link #putItem(String, Object)} — the {@code Object} parameter would
-     * overload-clash with the {@code Map}-accepting public entry point.</p>
-     *
-     * <p>Entity conversion and DynamoDB request failures complete the returned future exceptionally.</p>
-     *
-     * @param tableName the name of the table to put the entity into; not checked locally: DynamoDB rejects a {@code null} or empty name
-     * @param entity the entity object to put (must not be {@code null})
-     * @param returnValues specifies what values to return: "NONE" (default) or "ALL_OLD" for PutItem operations
-     * @return a {@link ContinuableFuture} whose payload is the {@link PutItemResult}
-     *         returned by the underlying synchronous operation; when {@code returnValues}
-     *         is {@code "ALL_OLD"} the result's {@code getAttributes()} contains the previous item
-     * @throws IllegalStateException if the backing AsyncExecutor has been shut down before task submission
-     * @throws RejectedExecutionException if the backing executor refuses the submitted task
-     */
-    ContinuableFuture<PutItemResult> putItem(final String tableName, final Object entity, final String returnValues)
-            throws IllegalStateException, RejectedExecutionException {
-        return asyncExecutor.execute(() -> dbExecutor.putItem(tableName, entity, returnValues));
     }
 
     /**

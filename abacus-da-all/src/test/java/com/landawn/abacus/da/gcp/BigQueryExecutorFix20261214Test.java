@@ -443,7 +443,7 @@ public class BigQueryExecutorFix20261214Test extends BigQueryExecutorTestSupport
             assertArrayEquals(new Object[] { List.of(7L), List.of(1L, 2L) }, bean.getLists());
             assertArrayEquals(new Object[] { Set.of(1L), Set.of(2L) }, bean.getSets());
             assertArrayEquals(new Object[] { Map.of("a", 1L, "b", 2L) }, bean.getMaps());
-            assertEquals(7L, assertInstanceOf(Long.class, (Object) bean.getBoxes()[0].getA()));
+            assertEquals(7L, assertInstanceOf(Long.class, bean.getBoxes()[0].getA()));
             assertEquals(List.of(7L), bean.getNested()[0][0]);
             assertArrayEquals(new Long[] { 1L, 2L }, bean.getPlain());
         }
@@ -451,7 +451,7 @@ public class BigQueryExecutorFix20261214Test extends BigQueryExecutorTestSupport
         final ParameterizedArrayRecord record = BigQueryExecutor.toEntity(FieldList.of(fields.get(0), fields.get(3)),
                 FieldValueList.of(List.of(lists, boxStruct), FieldList.of(fields.get(0), fields.get(3))), ParameterizedArrayRecord.class);
         assertArrayEquals(new Object[] { List.of(7L), List.of(1L, 2L) }, record.lists());
-        assertEquals(7L, assertInstanceOf(Long.class, (Object) record.boxes()[0].getA()));
+        assertEquals(7L, assertInstanceOf(Long.class, record.boxes()[0].getA()));
 
         final Dataset dataset = BigQueryExecutor.extractData(result(fields, row), ParameterizedArrays.class);
         assertArrayEquals(new Object[] { List.of(7L), List.of(1L, 2L) }, (Object[]) dataset.getColumn("lists").get(0));

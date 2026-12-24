@@ -588,7 +588,7 @@ class CassandraV3DeepReview2026BindBlobRowConversionTest {
 
         assertAll(() -> {
             assertEquals(1, c.blobs.size());
-            assertArrayEquals(BYTES, assertInstanceOf(byte[].class, (Object) c.blobs.get(0)));
+            assertArrayEquals(BYTES, assertInstanceOf(byte[].class, c.blobs.get(0)));
         }, () -> assertEquals(List.of(BASE64), c.blobText), () -> {
             assertEquals(1, c.blobArray.length);
             assertArrayEquals(BYTES, c.blobArray[0]);
@@ -616,7 +616,7 @@ class CassandraV3DeepReview2026BindBlobRowConversionTest {
 
         assertAll(() -> assertEquals(java.util.Set.of("127.0.0.1"), holder.inner.hosts), () -> {
             assertEquals(1, decoded.v.size());
-            assertArrayEquals(BYTES, assertInstanceOf(byte[].class, (Object) decoded.v.get(0)));
+            assertArrayEquals(BYTES, assertInstanceOf(byte[].class, decoded.v.get(0)));
         });
     }
 
@@ -644,6 +644,28 @@ class CassandraV3DeepReview2026BindBlobRowConversionTest {
                 .toEntity(rows(new String[] { "numbers" }, DataType.text(), new Object[][] { { new ArrayList<>(List.of("abc")) } }).one(), NumberHolder.class));
 
         assertEquals(topLevel.getClass(), element.getClass());
+    }
+
+    public static class ComparableList<T> extends ArrayList<T> implements Comparable<ComparableList<T>> {
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        public int compareTo(final ComparableList<T> other) {
+            return Integer.compare(size(), other.size());
+        }
+    }
+
+    public static class ComparableListRow {
+        public ComparableList<Long> v;
+    }
+
+    @Test
+    void aComparableListFromACustomCodecStillConvertsItsElements() {
+        final ComparableList<Integer> source = new ComparableList<>();
+        source.add(3);
+        final ComparableListRow mapped = CassandraExecutor.toEntity(rows(DataType.list(DataType.cint()), source).one(), ComparableListRow.class);
+        assertEquals(Long.valueOf(3), mapped.v.getFirst());
+        assertEquals(Integer.valueOf(3), source.getFirst());
     }
 
     public static class Containers {
@@ -1570,7 +1592,7 @@ class CassandraV3DeepReview2026BindBlobRowConversionTest {
     @SuppressWarnings({ "rawtypes", "unchecked" })
     void wrapcodec_aCodecRegisteredForTheWrapperItselfStillTakesPrecedence() {
         final CodecRegistry registry = payloadRegistry(DataType.custom("com.example.PayloadType"));
-        registry.register(new TypeCodec<java.util.Optional>(DataType.text(), java.util.Optional.class) {
+        registry.register(new TypeCodec<>(DataType.text(), java.util.Optional.class) {
             @Override
             public ByteBuffer serialize(final java.util.Optional value, final ProtocolVersion protocolVersion) {
                 return value == null ? null : TypeCodec.varchar().serialize("OPT:" + value.orElse(null), protocolVersion);

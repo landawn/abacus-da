@@ -18,6 +18,7 @@ import static com.landawn.abacus.da.cassandra.CassandraExecutorBase.getKeyNames;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Date;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -64,7 +65,8 @@ import com.landawn.abacus.util.stream.Stream;
  * <p>{@code get(timeout, unit)} bounds only the wait for the statement's first result page. The result mapping that
  * follows runs inside that call and is not limited by the timeout (for example, a {@code list} or {@code query} result
  * blocks while any further result pages are fetched), and a concurrent {@code get} on the same future waits until that
- * first mapping has finished.</p>
+ * first mapping has finished. A thread interrupted during that wait gets an {@code ExecutionException} caused by an
+ * {@link InterruptedException}, with its interrupt status still set; a later {@code get} returns the mapping's outcome.</p>
  *
  * <p>Reads into {@code Boolean}/{@code boolean} targets follow the strict rule described under <i>Boolean Conversion</i>
  * in {@link CassandraExecutorBase}: only an {@code int}/{@code smallint}/{@code tinyint} {@code 1} (true), {@code 0} or
@@ -232,8 +234,6 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      */
     public final <T> ContinuableFuture<Optional<T>> get(final Class<T> targetClass, final Collection<String> selectPropNames, final Object... ids)
             throws IllegalArgumentException, RuntimeException {
-        N.checkArgNotNull(targetClass, cs.targetClass);
-
         return get(targetClass, selectPropNames, CassandraExecutorBase.idsToCondition(targetClass, ids));
     }
 
@@ -418,8 +418,6 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      */
     public final <T> ContinuableFuture<T> gett(final Class<T> targetClass, final Collection<String> selectPropNames, final Object... ids)
             throws IllegalArgumentException, RuntimeException {
-        N.checkArgNotNull(targetClass, cs.targetClass);
-
         return gett(targetClass, selectPropNames, CassandraExecutorBase.idsToCondition(targetClass, ids));
     }
 
@@ -706,8 +704,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
     public ContinuableFuture<RS> update(final Object entity) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(entity, cs.entity);
 
-        // WHY: the same default list as the sync update(entity): for an @Entity-annotated Map subclass (a bean class to
-        // Beans.isBeanClass) it is the Map's non-key entries, not the class's getters (a bogus "empty" column).
+        // An @Entity-annotated Map subclass is also a bean class: its columns are its non-key entries, not its getters (isEmpty()).
         return update(entity, CassandraExecutorBase.defaultUpdatePropNamesOf(entity, cassandraExecutor.namingPolicy));
     }
 
@@ -888,14 +885,12 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
             throws IllegalArgumentException, RuntimeException, IllegalStateException {
         N.checkArgument(N.notEmpty(entities), "'entities' can't be null or empty.");
 
-        if (entities.size() > 65_535) {
-            throw new IllegalStateException("A Cassandra batch supports at most 65535 statements, got " + entities.size());
-        }
+        CassandraExecutorBase.checkBatchSize(entities.size());
 
         final Object firstEntity = N.firstOrNullIfEmpty(entities);
         N.checkArgNotNull(firstEntity, "The first entity in the collection can't be null.");
 
-        // WHY: as in update(entity), a Map entity's non-key entries (those of the first entity), as the sync batchUpdate uses.
+        // As in update(entity): for a Map entity, the non-key entries of the first one.
         return batchUpdate(entities, CassandraExecutorBase.defaultUpdatePropNamesOf(firstEntity, cassandraExecutor.namingPolicy), type);
     }
 
@@ -1387,8 +1382,6 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      *         submission; failures after submission are reported by the returned future
      */
     public final ContinuableFuture<Boolean> exists(final Class<?> targetClass, final Object... ids) throws IllegalArgumentException, RuntimeException {
-        N.checkArgNotNull(targetClass, cs.targetClass);
-
         return exists(targetClass, CassandraExecutorBase.idsToCondition(targetClass, ids));
     }
 
@@ -1711,9 +1704,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
         return execute(query, parameters).map(memoize(resultSet -> {
             final List<T> result = cassandraExecutor.toList(targetClass, resultSet);
 
-            // WHY: as in the sync list(Class, String, ...): for Row.class toList returns the
-            // driver's ResultSet.all(), which driver 3 returns as the immutable Collections.emptyList() when there is no row
-            // (driver 4's result arrives through ResultSets.wrap, whose all() is an ArrayList). A non-empty list is mutable.
+            // For Row.class the result is the driver's ResultSet.all(), which driver 3 returns as an immutable list when there is no row.
             return result.isEmpty() ? new ArrayList<>() : result;
         }));
     }
@@ -2255,7 +2246,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
         N.checkArgNotNull(targetClass, cs.targetClass);
 
         return execute(query, parameters).map(memoize(resultSet -> {
-            final java.util.Iterator<RW> iter = resultSet.iterator();
+            final Iterator<RW> iter = resultSet.iterator();
 
             return iter.hasNext() ? Optional.of(cassandraExecutor.readRow(targetClass, iter.next())) : Optional.empty();
         }));
@@ -3333,7 +3324,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
         N.checkArgNotNull(valueClass, cs.valueClass);
 
         return execute(query, parameters).map(memoize(resultSet -> {
-            final java.util.Iterator<RW> iter = resultSet.iterator();
+            final Iterator<RW> iter = resultSet.iterator();
 
             return iter.hasNext() ? Nullable.of(cassandraExecutor.readFirstColumn(iter.next(), valueClass)) : Nullable.empty();
         }));
@@ -3391,7 +3382,7 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
         N.checkArgNotNull(valueClass, cs.valueClass);
 
         return execute(query, parameters).map(memoize(resultSet -> {
-            final java.util.Iterator<RW> iter = resultSet.iterator();
+            final Iterator<RW> iter = resultSet.iterator();
 
             return iter.hasNext() ? Optional.of(cassandraExecutor.readFirstColumn(iter.next(), valueClass)) : Optional.empty();
         }));
@@ -3626,6 +3617,11 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
             if (waitFor != null) {
                 try {
                     waitFor.get();
+                } catch (final InterruptedException e) {
+                    // ContinuableFuture.map wraps every failure of its function in an ExecutionException. Keep the status set,
+                    // or a caller that handles only InterruptedException would never learn that it was interrupted.
+                    Thread.currentThread().interrupt();
+                    throw e;
                 } catch (final ExecutionException e) {
                     // completion is only ever completed normally with null in the finally block below.
                     throw new AssertionError(e);

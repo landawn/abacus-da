@@ -19,8 +19,10 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -145,6 +147,83 @@ public class AsyncMongoCollectionExecutorDeepReview2026StreamCancellationTest {
         Assertions.assertThrows(CancellationException.class, future::get);
         Assertions.assertFalse(future.cancel(mayInterrupt));
         verify(expected).close();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testStreamOpenedByAnInlineSubmissionThatThenFailsIsClosed() {
+        final Stream<Document> opened = mock(Stream.class);
+        final MongoCollectionExecutor sync = mock(MongoCollectionExecutor.class, invocation -> opened);
+        final RejectedExecutionException failure = new RejectedExecutionException("failed after running the task");
+        final AsyncMongoCollectionExecutor async = new AsyncMongoCollectionExecutor(sync, new AsyncExecutor(command -> {
+            command.run();
+            throw failure;
+        }));
+
+        // The caller gets no future, so nothing else could close the cursor behind the opened stream.
+        Assertions.assertSame(failure, Assertions.assertThrows(RejectedExecutionException.class, () -> async.stream(new Document())));
+        verify(opened).close();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testStreamOpenedLateByATaskWhoseSubmissionFailedIsClosed() throws Exception {
+        final CountDownLatch syncCallStarted = new CountDownLatch(1);
+        final CountDownLatch allowSyncCallToReturn = new CountDownLatch(1);
+        final Stream<Document> late = mock(Stream.class);
+        final MongoCollectionExecutor sync = mock(MongoCollectionExecutor.class, invocation -> {
+            syncCallStarted.countDown();
+            Assertions.assertTrue(allowSyncCallToReturn.await(5, TimeUnit.SECONDS));
+            return late;
+        });
+        final RejectedExecutionException failure = new RejectedExecutionException("failed while the task was running");
+        final AtomicReference<Thread> worker = new AtomicReference<>();
+        final AtomicReference<Boolean> started = new AtomicReference<>();
+        final AsyncMongoCollectionExecutor async = new AsyncMongoCollectionExecutor(sync, new AsyncExecutor(command -> {
+            worker.set(new Thread(command, "async-mongo-failed-submission-test"));
+            worker.get().setDaemon(true);
+            worker.get().start();
+
+            try {
+                started.set(syncCallStarted.await(5, TimeUnit.SECONDS));
+            } catch (final InterruptedException e) {
+                throw new AssertionError(e);
+            }
+
+            throw failure;
+        }));
+
+        try {
+            Assertions.assertSame(failure, Assertions.assertThrows(RejectedExecutionException.class, () -> async.stream(new Document())));
+            Assertions.assertEquals(Boolean.TRUE, started.get(), "Synchronous stream call did not start");
+            verify(late, never()).close();
+        } finally {
+            allowSyncCallToReturn.countDown();
+        }
+
+        // There was no delegate to cancel, so the running task still opens its cursor after the call has failed.
+        worker.get().join(5000);
+        Assertions.assertFalse(worker.get().isAlive(), "Submitted stream task did not finish");
+        verify(late).close();
+    }
+
+    @Test
+    public void testFailedSubmissionIsThrownByTheCallWhileAFailedOperationCompletesTheFuture() {
+        final RejectedExecutionException refused = new RejectedExecutionException("queue is full");
+        final AsyncMongoCollectionExecutor full = new AsyncMongoCollectionExecutor(mock(MongoCollectionExecutor.class), new AsyncExecutor(command -> {
+            throw refused;
+        }));
+
+        Assertions.assertSame(refused, Assertions.assertThrows(RejectedExecutionException.class, full::count));
+        Assertions.assertSame(refused, Assertions.assertThrows(RejectedExecutionException.class, full::stream));
+
+        final IllegalStateException failure = new IllegalStateException("client is closed");
+        final AsyncMongoCollectionExecutor failing = new AsyncMongoCollectionExecutor(mock(MongoCollectionExecutor.class, invocation -> {
+            throw failure;
+        }), new AsyncExecutor(Runnable::run));
+
+        Assertions.assertSame(failure, Assertions.assertThrows(ExecutionException.class, failing.count()::get).getCause());
+        Assertions.assertSame(failure, Assertions.assertThrows(ExecutionException.class, failing.stream()::get).getCause());
     }
 
     private static List<Method> streamingMethods() {

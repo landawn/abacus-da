@@ -164,7 +164,7 @@ public final class ParsedCql {
     private static final String[] DATA_OPERATIONS = { SK.SELECT, SK.INSERT, SK.UPDATE, SK.DELETE, SK.MERGE, "BEGIN" };
 
     // CQL tokenizes punctuation separately from a preceding keyword, e.g. IN:ids or TTL#{seconds}.
-    private static final String[] VALUE_KEYWORDS = { "IN", "TTL", "LIMIT", "TIMESTAMP", "SELECT", "JSON", "LIKE", "CONTAINS", "KEY", "OF" };
+    private static final String[] VALUE_KEYWORDS = { "IN", "TTL", "LIMIT", "TIMESTAMP", "SELECT", "JSON", "LIKE", "CONTAINS", "KEY", "OF", "BETWEEN", "AND" };
 
     // Retention is bounded by entry count and by MAX_CACHEABLE_CQL_LENGTH; no byte-measure budget is installed.
     // get() and put() are individually thread-safe, but a miss is not published atomically: concurrent misses for the
@@ -178,11 +178,9 @@ public final class ParsedCql {
     private final String parameterizedCql;
     private final ImmutableMap<Integer, String> namedParameters;
     private final int parameterCount;
-    private final int hashCode;
 
     private ParsedCql(final String cql) {
         this.cql = cql.trim();
-        hashCode = 31 + this.cql.hashCode();
 
         final int start = skipTrivia(this.cql, 0, false);
 
@@ -290,7 +288,11 @@ public final class ParsedCql {
             while (index < length) {
                 final char ch = cql.charAt(index);
 
-                if (Character.isWhitespace(ch) || startsLineComment(cql, index) || (!keepComments && cql.startsWith("/*", index))) {
+                // Most of a statement is names, keywords and numbers. None of them can start a token handled below.
+                if (isAsciiWordChar(ch)) {
+                    previous = ch;
+                    index++;
+                } else if (Character.isWhitespace(ch) || startsLineComment(cql, index) || (!keepComments && cql.startsWith("/*", index))) {
                     final int end = skipTrivia(cql, index, keepComments);
 
                     // Treat removed comments as whitespace, so adjacent words and operators cannot merge.
@@ -327,6 +329,10 @@ public final class ParsedCql {
 
             final String text = output == null ? cql.substring(copyFrom) : output.append(cql, copyFrom, length).toString();
             return stripTrailingSemicolons(text);
+        }
+
+        private static boolean isAsciiWordChar(final char ch) {
+            return ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '_';
         }
 
         private void replace(final int start, final int end, final String replacement) {
@@ -401,12 +407,21 @@ public final class ParsedCql {
         private boolean followsValueKeyword(final int index) {
             for (final String keyword : VALUE_KEYWORDS) {
                 final int start = index - keyword.length();
-                if (start >= 0 && cql.regionMatches(true, start, keyword, 0, keyword.length())
-                        && (start == 0 || isSeparator(cql.charAt(start - 1)) || cql.charAt(start - 1) == '"')) {
+                if (start >= 0 && cql.regionMatches(true, start, keyword, 0, keyword.length()) && startsWord(start)) {
                     return true;
                 }
             }
             return false;
+        }
+
+        /** Whether a word can start at {@code index}. A literal or quoted name can touch it, as in BETWEEN 'a'AND:b. */
+        private boolean startsWord(final int index) {
+            if (index == 0) {
+                return true;
+            }
+
+            final char before = cql.charAt(index - 1);
+            return isSeparator(before) || before == '"' || before == '\'' || (before == '$' && index > 1 && cql.charAt(index - 2) == '$');
         }
 
         private int colon(final int start) {
@@ -746,7 +761,7 @@ public final class ParsedCql {
      * placeholders; only surrounding whitespace and trailing semicolons are removed.</p>
      *
      * <p>Markers may follow a keyword that introduces a value without a space, for example {@code IN:ids},
-     * {@code LIMIT:count} or {@code TTL#{seconds}}. Such markers participate in the same mixed-style checks
+     * {@code LIMIT:count}, {@code BETWEEN:low AND:high} or {@code TTL#{seconds}}. Such markers participate in the same mixed-style checks
      * as space-separated markers.</p>
      *
      * <p>Markers inside list literals and subscripts are handled like any other marker: for example
@@ -904,7 +919,7 @@ public final class ParsedCql {
      */
     @Override
     public int hashCode() {
-        return hashCode;
+        return cql.hashCode();
     }
 
     /**

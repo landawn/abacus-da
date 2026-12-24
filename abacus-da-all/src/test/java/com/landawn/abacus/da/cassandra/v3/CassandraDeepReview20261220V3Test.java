@@ -275,7 +275,7 @@ class CassandraDeepReview20261220V3Test {
 
         // Late-registered element codec for list<text> accepts singleton List.of(CustomTag) directly.
         final CodecRegistry registry = new CodecRegistry();
-        registry.register(new TypeCodec<CustomTag>(DataType.text(), CustomTag.class) {
+        registry.register(new TypeCodec<>(DataType.text(), CustomTag.class) {
             @Override
             public ByteBuffer serialize(final CustomTag value, final ProtocolVersion protocolVersion) throws InvalidTypeException {
                 return value == null ? null : TypeCodec.varchar().serialize(value.text, protocolVersion);

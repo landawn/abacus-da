@@ -41,7 +41,6 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
-import org.w3c.dom.DOMException;
 
 import com.datastax.oss.driver.api.core.CqlIdentifier;
 import com.datastax.oss.driver.api.core.CqlSession;
@@ -77,8 +76,8 @@ import com.landawn.abacus.util.ImmutableMap;
 import com.landawn.abacus.util.ImmutableSet;
 import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.Tuple;
-import com.landawn.abacus.util.stream.Stream;
 import com.landawn.abacus.util.u.Nullable;
+import com.landawn.abacus.util.stream.Stream;
 
 public class CassandraDeepReview2026Test extends TestBase {
 
@@ -113,7 +112,7 @@ public class CassandraDeepReview2026Test extends TestBase {
 
     @Test
     @SuppressWarnings("unchecked")
-    public void testCqlMapperOmitsEmptyAttributesRejectsNullAttributeNameAndRoundTripsXml() throws Exception {
+    public void testCqlMapperOmitsEmptyAttributesAndRoundTripsXml() throws Exception {
         final CqlMapper mapper = new CqlMapper();
         mapper.add("qNullAttrs", "SELECT * FROM users WHERE id = ?", null);
         mapper.add("qEmptyAttrs", "SELECT * FROM users WHERE name = ?", Collections.emptyMap());
@@ -135,12 +134,6 @@ public class CassandraDeepReview2026Test extends TestBase {
         assertEquals(mapper, reloaded);
         assertEquals("1500", reloaded.getAttributes("qWithAttrs").get("timeout"));
         assertTrue(reloaded.getAttributes("qEmptyAttrs").isEmpty());
-
-        final Map<String, String> corruptAttrs = new HashMap<>();
-        corruptAttrs.put(null, "bad");
-        internalAttrs.put("qEmptyAttrs", corruptAttrs);
-        final DOMException domEx = assertThrows(DOMException.class, () -> mapper.saveTo(new ByteArrayOutputStream()));
-        assertEquals(DOMException.INVALID_CHARACTER_ERR, domEx.code);
     }
 
     @Test

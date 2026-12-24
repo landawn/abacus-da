@@ -40,13 +40,13 @@ public final class StoredJson {
     private final int start;
     private final int end;
     private final String decoded;
-    // Object names and values alternate. Keeping names here preserves
-    // the order of repeated properties, including aliases separated by another spelling.
     // Distinct identity sentinel for an unquoted escaped token that decoded to bare null (e.g., \nnull or \u006eull),
     // keeping decoded != null distinct from "no escape was decoded".
     private static final String DECODED_NULL = new String();
 
-    // An exact-size array: the reader collects children on a shared stack, so no list grows per container.
+    // Object names and values alternate. Keeping names here preserves
+    // the order of repeated properties, including aliases separated by another spelling.
+    // The array has the exact size: the reader collects children on a shared stack, so no list grows per container.
     private final StoredJson[] items;
 
     // Only a repeated quoted name justifies keeping its decoded text with the token.

@@ -21,7 +21,6 @@ import static com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.createRowMa
 import static com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.forTable;
 import static com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.readRow;
 import static com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toEntities;
-import static com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toItem;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -101,6 +100,13 @@ import software.amazon.awssdk.services.dynamodb.model.WriteRequest;
  * if the future is already complete. Push CPU-heavy or blocking work onto your own executor with the {@code *Async} variants (e.g.
  * {@code thenApplyAsync(fn, myExecutor)}) to avoid tying up the SDK's response threads or the common pool.</p>
  *
+ * <h2>Cancellation</h2>
+ * <p>If you cancel the returned future or fail it early with {@code orTimeout(...)}, the executor requests cancellation
+ * of the SDK future in flight. Write methods return a separate future for this purpose. The service may still apply a
+ * write that was already sent. {@code list} and {@code query} also stop requesting pages. Cancelling a derived stage
+ * such as the result of {@code thenApply(...)} does not reach the request. The futures for {@code stream} and {@code scan}
+ * are complete when returned. Close the stream or stop consuming it to stop fetching pages.</p>
+ *
  * <p>{@link #close()} closes the supplied client. Wait for outstanding futures and finish consuming
  * streams before closing it.</p>
  *
@@ -152,12 +158,13 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
 
     private final DynamoDbAsyncClient dynamoDBClient;
     private final Executor pageExecutor;
+    private final Map<Class<?>, Mapper<?>> mapperPool = new ConcurrentHashMap<>();
 
     /**
      * Constructs a new {@code AsyncDynamoDBExecutor} wrapping the specified AWS SDK v2 async client.
      *
      * <p>The executor uses the provided client for all DynamoDB operations and inherits its
-     * configuration — region, credentials provider, retry strategy, HTTP/connection settings, and
+     * configuration: region, credentials provider, retry strategy, HTTP/connection settings, and
      * the async-execution {@code Executor} attached via
      * {@code DynamoDbAsyncClientBuilder.asyncConfiguration(...)}. Configure the client fully before
      * passing it here. Auto-paginating {@code list}/{@code query} page callbacks run on
@@ -204,7 +211,7 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      *
      * <p>Supplying a dedicated {@code pageExecutor} isolates multi-page decoding and continuation
      * dispatch from {@link java.util.concurrent.ForkJoinPool#commonPool()} (and avoids per-task thread
-     * creation on 1–2 vCPU hosts). Single-item, batch, and single-page ({@code exclusiveStartKey})
+     * creation on 1-2 vCPU hosts). Single-item, batch, and single-page ({@code exclusiveStartKey})
      * queries still complete on the client's response thread, and {@code stream}/{@code scan} return
      * an already-completed future on the calling thread.</p>
      *
@@ -250,14 +257,14 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
     }
 
     /**
-     * Creates a synchronous executor backed by the given sync client — the v2 counterpart of the
+     * Creates a synchronous executor backed by the given sync client, the v2 counterpart of the
      * v1 {@code AsyncDynamoDBExecutor.sync()} bridge.
      *
      * <p>Unlike the v1 SDK, where the async wrapper holds the synchronous executor it delegates to
      * (so the v1 bridge takes no arguments), this executor calls {@link DynamoDbAsyncClient}
      * directly and holds no synchronous sibling. The {@link DynamoDbClient} to back the synchronous
      * executor must therefore be supplied, and a new {@link DynamoDBExecutor} is created on every
-     * call — cache it if you bridge frequently.</p>
+     * call; cache it if you bridge frequently.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -276,8 +283,6 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
 
         return new DynamoDBExecutor(dynamoDBSyncClient);
     }
-
-    private final Map<Class<?>, Mapper<?>> mapperPool = new ConcurrentHashMap<>();
 
     /**
      * Creates a type-safe async mapper for the specified entity class with automatic table name detection.
@@ -342,11 +347,11 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      *
      * <p>The naming policy controls how Java property names are converted to DynamoDB attribute names:</p>
      * <ul>
-     * <li>CAMEL_CASE - "userName" → "userName"</li>
-     * <li>UPPER_CAMEL_CASE - "userName" → "UserName"</li>
-     * <li>SNAKE_CASE - "userName" → "user_name"</li>
-     * <li>SCREAMING_SNAKE_CASE - "userName" → "USER_NAME"</li>
-     * <li>KEBAB_CASE - "userName" → "user-name"</li>
+     * <li>CAMEL_CASE - "userName" becomes "userName"</li>
+     * <li>UPPER_CAMEL_CASE - "userName" becomes "UserName"</li>
+     * <li>SNAKE_CASE - "userName" becomes "user_name"</li>
+     * <li>SCREAMING_SNAKE_CASE - "userName" becomes "USER_NAME"</li>
+     * <li>KEBAB_CASE - "userName" becomes "user-name"</li>
      * <li>NO_CHANGE - keeps property names exactly as declared</li>
      * </ul>
      *
@@ -525,7 +530,7 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      * @param getItemRequest the complete GetItemRequest with all parameters configured. Must not be null.
      * @return a CompletableFuture that completes with the item as a Map of attribute names to values,
      *         or {@code null} if not found
-     * @throws IllegalArgumentException if {@code getItemRequest} is null — it is rejected before the request is sent, so this is thrown
+     * @throws IllegalArgumentException if {@code getItemRequest} is null; it is rejected before the request is sent, so this is thrown
      *         synchronously instead of being reported through the returned {@code CompletableFuture}
      */
     public CompletableFuture<Map<String, Object>> getItem(final GetItemRequest getItemRequest) throws IllegalArgumentException {
@@ -684,14 +689,14 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      *         {@code Optional}, {@code Nullable} or {@code Holder} class an empty wrapper),
      *         or completes exceptionally with the underlying SDK or result-conversion exception wrapped in
      *         {@link java.util.concurrent.CompletionException}
-     * @throws IllegalArgumentException if {@code getItemRequest} or {@code targetClass} is null — the null argument is rejected before
+     * @throws IllegalArgumentException if {@code getItemRequest} or {@code targetClass} is null; the null argument is rejected before
      *         the request is sent, so this is thrown synchronously instead of being reported through the returned {@code CompletableFuture}
      */
     public <T> CompletableFuture<T> getItem(final GetItemRequest getItemRequest, final Class<T> targetClass) throws IllegalArgumentException {
         N.checkArgNotNull(getItemRequest, cs.getItemRequest);
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        return dynamoDBClient.getItem(getItemRequest).thenApply(getItemResponse -> readRow(getItemResponse, targetClass));
+        return mapResponse(dynamoDBClient.getItem(getItemRequest), getItemResponse -> readRow(getItemResponse, targetClass));
     }
 
     /**
@@ -740,7 +745,7 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      *         where each item is represented as a Map of attribute names to values; completes
      *         exceptionally (wrapped in {@link java.util.concurrent.CompletionException}) with a
      *         {@link software.amazon.awssdk.services.dynamodb.model.DynamoDbException} if DynamoDB
-     *         rejects the request — a null {@code requestItems} or a batch exceeding DynamoDB's
+     *         rejects the request: a null {@code requestItems} or a batch exceeding DynamoDB's
      *         limits fails with a service {@code ValidationException}
      * @see #batchGetItem(Map, String)
      */
@@ -999,7 +1004,19 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
         N.checkArgNotNull(batchGetItemRequest, cs.batchGetItemRequest);
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        return dynamoDBClient.batchGetItem(batchGetItemRequest).thenApply(batchGetItemResponse -> toEntities(batchGetItemResponse, targetClass));
+        return mapResponse(dynamoDBClient.batchGetItem(batchGetItemRequest), batchGetItemResponse -> toEntities(batchGetItemResponse, targetClass));
+    }
+
+    /** Converts a response on the completing thread. Completing the returned future early cancels {@code request}. */
+    private static <P, R> CompletableFuture<R> mapResponse(final CompletableFuture<P> request, final Function<? super P, ? extends R> mapper) {
+        final CompletableFuture<R> result = request.thenApply(mapper);
+        // Cancellation or a timeout of a dependent future does not reach the future it depends on.
+        result.whenComplete((ignored, error) -> {
+            if (!request.isDone()) {
+                request.cancel(true);
+            }
+        });
+        return result;
     }
 
     /**
@@ -1151,9 +1168,9 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      * @param putItemRequest the complete PutItemRequest with all parameters configured. Must not be null.
      * @return a {@code CompletableFuture} that completes with the {@link PutItemResponse}, or
      *         completes exceptionally (wrapped in {@link java.util.concurrent.CompletionException})
-     *         on SDK error — common causes include
+     *         on SDK error; common causes include
      *         {@link software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException}
-     * @throws IllegalArgumentException if {@code putItemRequest} is null — it is rejected before the request is sent, so this is thrown
+     * @throws IllegalArgumentException if {@code putItemRequest} is null; it is rejected before the request is sent, so this is thrown
      *         synchronously instead of being reported through the returned {@code CompletableFuture}
      * @see PutItemRequest
      * @see PutItemResponse
@@ -1161,59 +1178,7 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
     public CompletableFuture<PutItemResponse> putItem(final PutItemRequest putItemRequest) throws IllegalArgumentException {
         N.checkArgNotNull(putItemRequest, cs.putItemRequest);
 
-        return dynamoDBClient.putItem(putItemRequest);
-    }
-
-    /**
-     * Package-private overload that converts a Java entity object to a DynamoDB item via
-     * {@link com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor#toItem(Object)} and then puts it
-     * into {@code tableName}.
-     *
-     * <p>This overload is not exposed publicly because the {@code Object} parameter would clash with
-     * {@link #putItem(String, Map)} and create overload-resolution ambiguity for callers passing a
-     * {@code Map}-typed entity. Public callers should serialize their entity to a
-     * {@code Map<String, AttributeValue>} via {@code DynamoDBExecutor.toItem(...)} and use
-     * {@link #putItem(String, Map)} directly, or go through {@link Mapper}.</p>
-     *
-     * @param tableName the name of the DynamoDB table to put the item into; not checked locally: DynamoDB rejects a {@code null} or empty name
-     * @param entity the entity object to convert and store; must not be null
-     * @return a CompletableFuture containing the PutItemResponse with operation metadata
-     * @throws IllegalArgumentException if {@code entity} is {@code null}, is not an Entity, Map, or Object[], is an Object[] with an odd length or a
-     *         non-String or empty name (or a {@code Map} entity has a {@code null} or empty key), or if a value being converted is {@code Float.NaN},
-     *         {@code Double.NaN}, or a floating-point infinity
-     * @throws RuntimeException if an entity property accessor or value converter fails while constructing the request
-     * @see #putItem(String, Object, String)
-     * @see #putItem(String, Map)
-     */
-    CompletableFuture<PutItemResponse> putItem(final String tableName, final Object entity) throws IllegalArgumentException, RuntimeException {
-        return putItem(tableName, toItem(entity));
-    }
-
-    /**
-     * Package-private overload that converts a Java entity object to a DynamoDB item via
-     * {@link com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor#toItem(Object)}, puts it into
-     * {@code tableName}, and applies {@code returnValues}.
-     *
-     * <p>This overload is not exposed publicly for the same reason as
-     * {@link #putItem(String, Object)} — the {@code Object} parameter would clash with the
-     * {@code Map}-accepting public entry point. For DynamoDB v2 the valid values for
-     * {@code returnValues} on a {@code PutItem} are only {@code "NONE"} and {@code "ALL_OLD"} (the
-     * {@code UPDATED_*}/{@code ALL_NEW} forms apply to {@code UpdateItem}).</p>
-     *
-     * @param tableName the name of the DynamoDB table to put the item into; not checked locally: DynamoDB rejects a {@code null} or empty name
-     * @param entity the entity object to convert and store; must not be null
-     * @param returnValues {@code "NONE"} (default) or {@code "ALL_OLD"} to retrieve the previous item
-     * @return a CompletableFuture containing the PutItemResponse with requested return values
-     * @throws IllegalArgumentException if {@code entity} is {@code null}, is not an Entity, Map, or Object[], is an Object[] with an odd length or a
-     *         non-String or empty name (or a {@code Map} entity has a {@code null} or empty key), or if a value being converted is {@code Float.NaN},
-     *         {@code Double.NaN}, or a floating-point infinity
-     * @throws RuntimeException if an entity property accessor or value converter fails while constructing the request
-     * @see #putItem(String, Object)
-     * @see #putItem(String, Map, String)
-     */
-    CompletableFuture<PutItemResponse> putItem(final String tableName, final Object entity, final String returnValues)
-            throws IllegalArgumentException, RuntimeException {
-        return putItem(tableName, toItem(entity), returnValues);
+        return mapResponse(dynamoDBClient.putItem(putItemRequest), response -> response);
     }
 
     /**
@@ -1319,13 +1284,13 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      *
      * @param batchWriteItemRequest the complete BatchWriteItemRequest. Must not be null.
      * @return a CompletableFuture containing BatchWriteItemResponse with operation results
-     * @throws IllegalArgumentException if {@code batchWriteItemRequest} is null — it is rejected before the request is sent, so this is thrown
+     * @throws IllegalArgumentException if {@code batchWriteItemRequest} is null; it is rejected before the request is sent, so this is thrown
      *         synchronously instead of being reported through the returned {@code CompletableFuture}
      */
     public CompletableFuture<BatchWriteItemResponse> batchWriteItem(final BatchWriteItemRequest batchWriteItemRequest) throws IllegalArgumentException {
         N.checkArgNotNull(batchWriteItemRequest, cs.batchWriteItemRequest);
 
-        return dynamoDBClient.batchWriteItem(batchWriteItemRequest);
+        return mapResponse(dynamoDBClient.batchWriteItem(batchWriteItemRequest), response -> response);
     }
 
     /**
@@ -1492,7 +1457,7 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      *
      * @param updateItemRequest the complete UpdateItemRequest with all parameters configured. Must not be null.
      * @return a CompletableFuture containing the UpdateItemResponse with operation results
-     * @throws IllegalArgumentException if {@code updateItemRequest} is null — it is rejected before the request is sent, so this is thrown
+     * @throws IllegalArgumentException if {@code updateItemRequest} is null; it is rejected before the request is sent, so this is thrown
      *         synchronously instead of being reported through the returned {@code CompletableFuture}
      * @see UpdateItemRequest
      * @see UpdateItemResponse
@@ -1500,14 +1465,14 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
     public CompletableFuture<UpdateItemResponse> updateItem(final UpdateItemRequest updateItemRequest) throws IllegalArgumentException {
         N.checkArgNotNull(updateItemRequest, cs.updateItemRequest);
 
-        return dynamoDBClient.updateItem(updateItemRequest);
+        return mapResponse(dynamoDBClient.updateItem(updateItemRequest), response -> response);
     }
 
     /**
      * Asynchronously deletes an item from DynamoDB table.
      *
      * <p>This method removes an item from the specified table using its primary key.
-     * DynamoDB's {@code DeleteItem} is idempotent — deleting a non-existent item completes
+     * DynamoDB's {@code DeleteItem} is idempotent: deleting a non-existent item completes
      * successfully without error. By default, no information about the deleted item is returned;
      * use {@link #deleteItem(String, Map, String)} with {@code "ALL_OLD"} to recover it.</p>
      *
@@ -1627,13 +1592,13 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      *
      * @param deleteItemRequest the complete DeleteItemRequest. Must not be null.
      * @return a CompletableFuture containing DeleteItemResponse with operation results
-     * @throws IllegalArgumentException if {@code deleteItemRequest} is null — it is rejected before the request is sent, so this is thrown
+     * @throws IllegalArgumentException if {@code deleteItemRequest} is null; it is rejected before the request is sent, so this is thrown
      *         synchronously instead of being reported through the returned {@code CompletableFuture}
      */
     public CompletableFuture<DeleteItemResponse> deleteItem(final DeleteItemRequest deleteItemRequest) throws IllegalArgumentException {
         N.checkArgNotNull(deleteItemRequest, cs.deleteItemRequest);
 
-        return dynamoDBClient.deleteItem(deleteItemRequest);
+        return mapResponse(dynamoDBClient.deleteItem(deleteItemRequest), response -> response);
     }
 
     /**
@@ -1679,11 +1644,8 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      * });
      * }</pre>
      *
-     * <p><b>Threading note:</b> same as {@link #list(QueryRequest, Class)}: auto-paginating response conversion runs on the
-     * configured {@code pageExecutor} (by default {@code CompletableFuture}'s default asynchronous executor; see the class
-     * documentation), while a single-page request (with a non-empty {@code exclusiveStartKey}) converts on the client's response
-     * thread. Completing the returned future early (for example with {@code cancel(...)} or {@code orTimeout(...)}) cancels the
-     * in-flight page request and stops pagination so no further page is requested.</p>
+     * <p><b>Threading note:</b> auto-paginating calls convert each page on the configured {@code pageExecutor}, a single-page
+     * request on the client's response thread. See the class documentation, also for cancellation and timeouts.</p>
      *
      * @param queryRequest the QueryRequest with all parameters configured. Must not be null.
      * @return a CompletableFuture containing the matching items materialized under the pagination
@@ -1737,14 +1699,8 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      * });
      * }</pre>
      *
-     * <p><b>Threading note:</b> auto-paginating response conversion runs on the configured {@code pageExecutor} (by default
-     * {@code CompletableFuture}'s default asynchronous executor; see the class documentation), while a single-page request
-     * (with a non-empty {@code exclusiveStartKey}) converts directly on the client's response thread. Auto-pagination composes the
-     * asynchronous page requests without blocking a worker thread. Completing the returned future early (for example with
-     * {@code cancel(...)} or {@code orTimeout(...)}) cancels the in-flight page request and stops pagination so no further page
-     * is requested. Every page is converted with the same row mapper straight into the result list, exactly as the synchronous
-     * {@link DynamoDBExecutor#list(QueryRequest, Class)} converts its pages, so the two return identical rows for the
-     * same responses.</p>
+     * <p><b>Threading note:</b> auto-paginating calls convert each page on the configured {@code pageExecutor}, a single-page
+     * request on the client's response thread. See the class documentation, also for cancellation and timeouts.</p>
      *
      * @param <T> the type of objects to return
      * @param queryRequest the QueryRequest with query parameters. Must not be null.
@@ -1775,19 +1731,12 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
         // Single-page requests (explicit exclusiveStartKey) never recurse, so compose directly on
         // the SDK response thread without an unnecessary pageExecutor hop.
         if (N.notEmpty(request.exclusiveStartKey())) {
-            final CompletableFuture<QueryResponse> pageFuture = dynamoDBClient.query(request);
-            final CompletableFuture<R> result = pageFuture.thenApply(page -> {
+            return mapResponse(dynamoDBClient.query(request), page -> {
                 if (page != null) {
                     addPage.accept(page.items());
                 }
                 return finish.get();
             });
-            result.whenComplete((ignored, error) -> {
-                if (!pageFuture.isDone()) {
-                    pageFuture.cancel(true);
-                }
-            });
-            return result;
         }
 
         final CompletableFuture<R> result = new CompletableFuture<>();
@@ -1920,12 +1869,8 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      *     });
      * }</pre>
      *
-     * <p><b>Threading note:</b> auto-paginating response conversion runs on the configured {@code pageExecutor} (by default
-     * {@code CompletableFuture}'s default asynchronous executor; see the class documentation), while a single-page request
-     * (with a non-empty {@code exclusiveStartKey}) converts directly on the client's response thread. Auto-pagination composes the
-     * asynchronous page requests without blocking a worker thread. Completing the returned future early (for example with
-     * {@code cancel(...)} or {@code orTimeout(...)}) cancels the in-flight page request and stops pagination so no further page
-     * is requested.</p>
+     * <p><b>Threading note:</b> auto-paginating calls convert each page on the configured {@code pageExecutor}, a single-page
+     * request on the client's response thread. See the class documentation, also for cancellation and timeouts.</p>
      *
      * @param queryRequest the QueryRequest with query parameters. Must not be null.
      * @return a CompletableFuture containing a Dataset with results materialized under the same
@@ -1977,16 +1922,12 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      * only the single page returned by DynamoDB is materialized. A {@code limit} set on the request is only the page size:
      * auto-pagination still fetches every matching item.</p>
      *
-     * <p><b>Threading note:</b> auto-paginating response conversion runs on the configured {@code pageExecutor} (by default
-     * {@code CompletableFuture}'s default asynchronous executor; see the class documentation), while a single-page request
-     * (with a non-empty {@code exclusiveStartKey}) converts directly on the client's response thread. Auto-pagination composes the
-     * asynchronous page requests without blocking a worker thread. Completing the returned future early (for example with
-     * {@code cancel(...)} or {@code orTimeout(...)}) cancels the in-flight page request and stops pagination so no further page
-     * is requested.</p>
+     * <p><b>Threading note:</b> auto-paginating calls convert each page on the configured {@code pageExecutor}, a single-page
+     * request on the client's response thread. See the class documentation, also for cancellation and timeouts.</p>
      *
      * @param queryRequest the QueryRequest with query parameters. Must not be null.
      * @param targetClass the row type for the Dataset; must not be null. Pass a {@link Map} subtype
-     *                    (e.g. {@code Map.class}) to keep rows as raw maps of attribute name → value, or a bean class to map
+     *                    (e.g. {@code Map.class}) to keep rows as raw maps of attribute names to values, or a bean class to map
      *                    each item to an entity whose properties are the columns. No other row type (an array, a collection
      *                    or a single-value type) can be turned into a Dataset, so this method throws for it before any request
      *                    is sent
@@ -2457,7 +2398,7 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      * }
      * }</pre>
      *
-     * <p><b>Threading note:</b> identical to {@link #stream(QueryRequest, Class)} — constructing the lazy
+     * <p><b>Threading note:</b> identical to {@link #stream(QueryRequest, Class)}: constructing the lazy
      * {@link Stream} performs no I/O, so the returned {@code CompletableFuture} is already completed on the calling thread
      * without scheduling a background task; each page is fetched synchronously inside the consuming
      * thread, so terminal operations block (do not consume the stream inside a non-blocking callback on an SDK response
@@ -2497,7 +2438,7 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      * <p>This method calls {@link DynamoDbAsyncClient#close()} on the wrapped client, which closes
      * HTTP connections, shuts down internal async resources, and releases any other system resources
      * held by the SDK. After calling this method, no further operations should be performed on this
-     * executor — they will fail because the underlying client is closed (with the default Netty HTTP client, the returned
+     * executor; they will fail because the underlying client is closed (with the default Netty HTTP client, the returned
      * future fails with an {@code SdkClientException} wrapped in a {@code CompletionException}; the {@code stream} and
      * {@code scan} futures still complete normally, and consuming their stream throws the {@code SdkClientException}).</p>
      *
@@ -2535,7 +2476,7 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      *   <li>Entity-to-DynamoDB item conversion using configurable naming policies</li>
      *   <li>Primary key extraction from entities using {@code @Id} annotations</li>
      *   <li>Type conversions between Java objects and DynamoDB {@link AttributeValue}s</li>
-     *   <li>Batch operation request construction (subject to DynamoDB's batch limits — 25 items per
+     *   <li>Batch operation request construction (subject to DynamoDB's batch limits: 25 items per
      *       batch-write, 100 items per batch-get)</li>
      * </ul>
      *
@@ -2803,8 +2744,8 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
          * @throws RuntimeException if an entity property accessor or value converter fails while constructing the request
          */
         public CompletableFuture<List<T>> batchGetItem(final Collection<? extends T> entities) throws IllegalArgumentException, RuntimeException {
-            return dynamoDBExecutor.batchGetItem(batchKeys(tableName, entities, mapping), mapping.readTargetClass())
-                    .thenApply(response -> tableRows(response, tableName));
+            return mapResponse(dynamoDBExecutor.batchGetItem(batchKeys(tableName, entities, mapping), mapping.readTargetClass()),
+                    response -> tableRows(response, tableName));
         }
 
         /**
@@ -2837,8 +2778,8 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
          */
         public CompletableFuture<List<T>> batchGetItem(final Collection<? extends T> entities, final String returnConsumedCapacity)
                 throws IllegalArgumentException, RuntimeException {
-            return dynamoDBExecutor.batchGetItem(batchKeys(tableName, entities, mapping), returnConsumedCapacity, mapping.readTargetClass())
-                    .thenApply(response -> tableRows(response, tableName));
+            return mapResponse(dynamoDBExecutor.batchGetItem(batchKeys(tableName, entities, mapping), returnConsumedCapacity, mapping.readTargetClass()),
+                    response -> tableRows(response, tableName));
         }
 
         /**
@@ -2869,8 +2810,8 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
          *         item can be read into this mapper's entity class (see {@link Mapper})
          */
         public CompletableFuture<List<T>> batchGetItem(final BatchGetItemRequest batchGetItemRequest) throws IllegalArgumentException {
-            return dynamoDBExecutor.batchGetItem(forTable(tableName, batchGetItemRequest), mapping.readTargetClass())
-                    .thenApply(response -> tableRows(response, tableName));
+            return mapResponse(dynamoDBExecutor.batchGetItem(forTable(tableName, batchGetItemRequest), mapping.readTargetClass()),
+                    response -> tableRows(response, tableName));
         }
 
         /**
@@ -3018,7 +2959,7 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
          * Asynchronously updates an item using an entity instance.
          *
          * <p>This method extracts the primary key from the entity and creates update operations
-         * for all non-null, non-key properties (no change tracking is performed — every non-null
+         * for all non-null, non-key properties (no change tracking is performed; every non-null
          * property is written), making it suitable for partial updates. The key attributes are used to identify the item.
          * As with DynamoDB's UpdateItem, no condition is sent: when no item has the entity's key, a new item holding the key
          * and these attributes is created (use {@link #updateItem(UpdateItemRequest)} with a condition expression to update

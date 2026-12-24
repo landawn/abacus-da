@@ -85,7 +85,7 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      *
      * @param rowKey the row key for the increment operation
      * @throws IllegalArgumentException if {@code rowKey} is {@code null}, an HBase operation or {@code Any*} wrapper, bare or held by a
-     *         present value wrapper (not a row-key value), or an empty value wrapper (which converts to no bytes), or its byte
+     *         present value wrapper, collection or array (not a row-key value), or an empty value wrapper (which converts to no bytes), or its byte
      *         representation is empty or exceeds 32,767 bytes
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      */
@@ -129,7 +129,7 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      * @param rowOffset the starting position within the converted row-key bytes (0-based)
      * @param rowLength the number of bytes to use from the converted row-key bytes
      * @throws IllegalArgumentException if {@code rowKey} converts to {@code null} or is an HBase operation or {@code Any*}
-     *         wrapper (bare or held by a present value wrapper), or {@code rowLength} is zero or exceeds 32,767 bytes
+     *         wrapper (bare or held by a present value wrapper, collection or array), or {@code rowLength} is zero or exceeds 32,767 bytes
      * @throws NegativeArraySizeException if {@code rowLength} is negative
      * @throws ArrayIndexOutOfBoundsException if {@code rowOffset} is negative or the selected slice extends beyond the converted row bytes
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
@@ -164,7 +164,7 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      *         32,767 bytes
      */
     AnyIncrement(final byte[] rowKey, final long timestamp, final NavigableMap<byte[], List<Cell>> familyMap) throws IllegalArgumentException {
-        super(new Increment(checkRowLength(N.checkArgNotNull(rowKey, cs.rowKey)), checkTimestamp(timestamp), checkFamilyMap(familyMap)));
+        super(new Increment(copyRow(N.checkArgNotNull(rowKey, cs.rowKey)), checkTimestamp(timestamp), checkFamilyMap(familyMap)));
     }
 
     /**
@@ -214,7 +214,7 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      * @param rowKey the row key for the increment operation; automatically converted to bytes
      * @return a new AnyIncrement instance configured for the specified row
      * @throws IllegalArgumentException if {@code rowKey} is {@code null}, an HBase operation or {@code Any*} wrapper, bare or held by a
-     *         present value wrapper (not a row-key value), or an empty value wrapper (such as an empty {@code Optional}, which
+     *         present value wrapper, collection or array (not a row-key value), or an empty value wrapper (such as an empty {@code Optional}, which
      *         converts to no bytes), or its byte representation is empty or exceeds 32,767 bytes
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      * @see #of(byte[])
@@ -317,7 +317,7 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      * @param rowLength the number of bytes to use for the row key
      * @return a new AnyIncrement instance configured for the partial row key
      * @throws IllegalArgumentException if {@code rowKey} converts to {@code null} or is an HBase operation or {@code Any*}
-     *         wrapper (bare or held by a present value wrapper), or {@code rowLength} is zero or exceeds 32,767 bytes
+     *         wrapper (bare or held by a present value wrapper, collection or array), or {@code rowLength} is zero or exceeds 32,767 bytes
      * @throws NegativeArraySizeException if {@code rowLength} is negative
      * @throws ArrayIndexOutOfBoundsException if {@code rowOffset} is negative or the selected slice extends beyond the converted row bytes
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
@@ -335,7 +335,7 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
      * existing data or for scenarios where you need precise control over the increment
      * structure and timing. The family map should contain the column families and their
      * respective Cell objects with the increment values. The map is retained by reference,
-     * and its existing cells retain their own timestamps.
+     * and its existing cells retain their own timestamps. The row key is copied.
      * </p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -429,10 +429,8 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
         return increment();
     }
 
-    // Covariant overrides for fluent setters inherited from package-private AnyOperationWithAttributes / AnyMutation.
-    // Chaining already worked without them (javac synthesises public bridge methods on this public subclass); declaring
-    // them gives these setters public, non-erased return types of this class for Javadoc, IDEs and reflection, without
-    // relying on compiler-synthesised bridges. Binary compatible: bridges with the old erased descriptors are still emitted.
+    // Covariant overrides: the declaring base classes are package-private, so these give the inherited fluent setters a
+    // public, non-erased return type for Javadoc, IDEs and reflection.
 
     @Override
     public AnyIncrement setAttribute(final String name, final Object value) throws IllegalArgumentException, RuntimeException {
@@ -539,7 +537,7 @@ public final class AnyIncrement extends AnyMutation<AnyIncrement> {
         checkCell(cell);
         // On a row mismatch let HBase report WrongRowIOException first, as for any other cell.
         if (CellUtil.matchingRows(cell, getRow())) {
-            if (cell.getType() != Cell.Type.Put) {
+            if (!CellUtil.isPut(cell)) {
                 throw new IllegalArgumentException("An increment requires a Put cell");
             }
             if (cell.getValueLength() != Long.BYTES) {

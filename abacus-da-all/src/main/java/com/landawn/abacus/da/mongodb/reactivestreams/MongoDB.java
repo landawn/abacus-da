@@ -50,7 +50,7 @@ import com.mongodb.reactivestreams.client.MongoDatabase;
  * // Basic reactive setup:
  * MongoDB reactiveMongoDB = new MongoDB(reactiveDatabase);
  * MongoCollectionExecutor executor = reactiveMongoDB.collectionExecutor("users");
- * 
+ *
  * // With Project Reactor:
  * Flux<String> flux = executor.list(Filters.gt("age", 18))
  *     .mapNotNull(doc -> doc.getString("name"))
@@ -493,43 +493,6 @@ public final class MongoDB extends MongoDBBase {
     protected static <T> T readRow(final Document row, final Class<T> rowType)
             throws IllegalArgumentException, ArrayStoreException, CodecConfigurationException, RuntimeException {
         return MongoDBBase.readRow(row, rowType);
-    }
-
-    /**
-     * Converts a decoded field value for reactive result mapping. This bridge delegates to
-     * {@link MongoDBBase#convertBsonValue(Object, Class)}, so binary data becomes readable {@code byte[]} or
-     * {@code ByteBuffer} values, a {@link java.util.Date} requested as {@link java.time.LocalDate},
-     * {@link java.time.LocalDateTime} or {@link java.time.LocalTime} is read in UTC, as the driver's codecs write those types,
-     * one requested as {@link java.time.ZonedDateTime}, {@link java.time.OffsetDateTime}, {@link java.time.OffsetTime},
-     * {@link java.util.Calendar} or {@link javax.xml.datatype.XMLGregorianCalendar} is read in UTC as well, and so is a number
-     * requested as one of these classes other than {@code OffsetTime} (the instant of its epoch milliseconds), while text is
-     * read by the library's text conversion (see {@linkplain MongoDBBase##date-time Date-Time Conversion}),
-     * a {@link org.bson.BsonRegularExpression} requested as {@link java.util.regex.Pattern} is compiled with its options as flags,
-     * stored JSON array literals for string-element array types and text stored for {@link Number} itself are parsed back,
-     * {@link org.bson.BsonDocument} / {@link org.bson.BsonArray} and Java containers/documents requested as
-     * {@link org.bson.RawBsonDocument} or {@link org.bson.RawBsonArray} are encoded into their raw forms,
-     * a decoded Java value requested as a {@link org.bson.BsonValue} class is encoded into it, an embedded document requested
-     * as a bean class (a record too) is read as an embedded bean document is, and a collection or array requested as an
-     * object-array type has each element converted to its component type by the same rules.
-     *
-     * @param <T> the requested value type
-     * @param value the decoded field value, possibly null
-     * @param targetType the requested Java type
-     * @return the converted field value
-     * @throws IllegalArgumentException if {@code targetType} is null or the value cannot be converted to the requested type (also an
-     *         embedded document requested as a BSON value type such as {@link org.bson.types.Binary} or {@link org.bson.types.Code} that does
-     *         not describe it, or a value whose BSON form is not of a requested {@link org.bson.BsonValue}, {@code Binary}, {@code Code} or
-     *         {@link org.bson.types.Symbol} class, such as an {@code Integer} requested as {@code BsonString} or an {@code ObjectId}
-     *         requested as {@code Binary})
-     * @throws CodecConfigurationException if a value requested as a {@link org.bson.BsonValue}, {@code Binary}, {@code Code} or
-     *         {@link org.bson.types.Symbol} class has no usable codec
-     * @throws RuntimeException if numeric conversion overflows the target range ({@link ArithmeticException}), or a registered
-     *         converter or type handler, or a bean constructor or setter, throws while converting the selected value
-     * @see MongoDBBase#convertBsonValue(Object, Class)
-     */
-    protected static <T> T convertBsonValue(final Object value, final Class<T> targetType)
-            throws IllegalArgumentException, CodecConfigurationException, RuntimeException {
-        return MongoDBBase.convertBsonValue(value, targetType);
     }
 
     /**

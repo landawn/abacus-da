@@ -48,7 +48,7 @@ class DynamoDBPagedInputTest {
     // Use the real SDK iterator. Even its eager variant rejects listIterator, while ITERATION_ONLY
     // also rejects size, isEmpty and a second attempt to acquire the iterator.
     private static <T> List<T> page(final PaginationLoadingStrategy strategy, final List<T> items, final boolean more) {
-        return new PaginatedList<T>(null, null, null, strategy) {
+        return new PaginatedList<>(null, null, null, strategy) {
             {
                 allResults.addAll(items);
             }

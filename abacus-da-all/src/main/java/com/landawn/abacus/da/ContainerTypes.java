@@ -35,8 +35,10 @@ import com.landawn.abacus.annotation.Internal;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
+import com.landawn.abacus.type.JSONType;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.type.TypeFactory;
+import com.landawn.abacus.type.XMLType;
 import com.landawn.abacus.util.N;
 
 /**
@@ -89,7 +91,7 @@ public final class ContainerTypes {
                     }
                 }
             } catch (final RuntimeException | LinkageError e) {
-                // a declaration reflection cannot resolve keeps its reflection type, as before
+                // a declaration reflection cannot resolve keeps its reflection type
             }
 
             return Boolean.FALSE;
@@ -162,7 +164,7 @@ public final class ContainerTypes {
             // For an open List<T> the factory names the erased slot "T". Resolving it to Object
             // does not change conversion. Treating it as a new binding makes a recursive bean
             // such as Node<List<T>> reparse every subtree just to recover the same values.
-            if (actual.javaType() == Object.class && original.javaType() == Object.class) {
+            if (!isExplicitBinding(actual) && !isExplicitBinding(original)) {
                 continue;
             }
             if (!actual.equals(original)) {
@@ -423,7 +425,7 @@ public final class ContainerTypes {
         final Map<TypeVariable<?>, java.lang.reflect.Type> bindings = HashMap.newHashMap(variables.length);
         for (int i = 0; i < variables.length; i++) {
             // An open position such as a wildcard uses the type variable's bound.
-            if (actual.get(i).javaType() != Object.class) {
+            if (isExplicitBinding(actual.get(i))) {
                 bindings.put(variables[i], toReflectType(actual.get(i)));
             }
         }
@@ -552,10 +554,8 @@ public final class ContainerTypes {
         boolean hasBinding = false;
         boolean needsSubstitution = arguments.layout() == Layout.INHERITED;
 
-        for (int i = 0, size = actual.size(); i < size; i++) {
-            final Type<?> argument = actual.get(i);
-
-            if (argument.javaType() != Object.class) {
+        for (final Type<?> argument : actual) {
+            if (isExplicitBinding(argument)) {
                 hasBinding = true;
             } else if (arguments.layout() == Layout.BOUNDED || argument != OBJECT_TYPE) {
                 // For Map<K, V extends K>, the V of Map<Long, ?> is Long, even though the raw class
@@ -590,11 +590,62 @@ public final class ContainerTypes {
         for (int i = 0; i < variables.length; i++) {
             // Leave open arguments unbound so Pair<String, ?> still honors B extends Number.
             final Type<?> argument = actual.get(i);
-            if (argument.javaType() != Object.class) {
+            if (isExplicitBinding(argument)) {
                 bindings.put(variables[i], toReflectType(argument));
             }
         }
-        return toContainerTypes(arguments.template(), bindings);
+
+        // Reflection sees only Object for JSON<Object> and XML<Object>. Keep the slots even if they all
+        // erased to Object, so the declared codecs can be restored in their inherited positions.
+        final List<Type<?>> resolved = normalizeContainerArguments(toContainerTypes(arguments.template(), bindings), arguments.template().length);
+        List<Type<?>> exact = null;
+        for (int i = 0; i < resolved.size(); i++) {
+            // The reflection types used for the substitution cannot carry a codec, so take such an argument as it is.
+            final int index = Arrays.asList(variables).indexOf(arguments.template()[i]);
+            if (index >= 0 && hasNamedCodec(actual.get(index))) {
+                if (exact == null) {
+                    exact = new ArrayList<>(resolved);
+                }
+                exact.set(i, actual.get(index));
+            }
+        }
+        return exact == null ? resolved : List.copyOf(exact);
+    }
+
+    /**
+     * Tells whether {@code type} is or contains, as a type argument or array component, a codec selected by name, such as
+     * {@code Base64Encoded}, {@code JSON<List<Long>>} or an enum stored by ordinal. Its reflection type denotes only the
+     * Java class, whose default codec reads another format.
+     */
+    private static boolean hasNamedCodec(final Type<?> type) {
+        if (isTextCodec(type)) {
+            return true;
+        } else if (type.isObjectArray()) {
+            return hasNamedCodec(type.elementType());
+        }
+
+        final List<Type<?>> arguments = type.parameterTypes();
+        if (arguments.isEmpty()) {
+            // An open position is an Object type with the name of its variable, a bean Type can keep its enclosing type, and the
+            // Type of a wildcard such as "? extends Number" reads like its bound.
+            return type.javaType() != Object.class && !type.isBean() && !type.name().startsWith("? ") && !N.typeOf(type.javaType()).equals(type);
+        }
+
+        for (final Type<?> argument : arguments) {
+            if (hasNamedCodec(argument)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isExplicitBinding(final Type<?> type) {
+        return type.javaType() != Object.class || isTextCodec(type);
+    }
+
+    /** {@code JSON<List<Long>>} and {@code XML<List<Long>>} report {@code List} as their class but {@code List<Long>} as their argument. */
+    static boolean isTextCodec(final Type<?> type) {
+        return type instanceof JSONType || type instanceof XMLType;
     }
 
     /**
@@ -604,10 +655,9 @@ public final class ContainerTypes {
      * unresolved, its values are kept as decoded, inside the containers declared around it.
      *
      * <p><b>WHY never an exception:</b> this runs once per class for every bean that has a property of the class, whether a
-     * document holds the property or not. A map class with one type parameter ({@code Attrs<Long>} of
-     * {@code Attrs<V> extends HashMap<String, V>}; a map Type takes two type arguments or none), named as the element type of
-     * a container class ({@code AttrRows extends ArrayList<Attrs<Long>>}), made every bean with an {@code AttrRows} property
-     * unreadable ("Incorrect type parameters").</p>
+     * document holds the property or not. The type factory rejects a map class with one type parameter ({@code Attrs<Long>} of
+     * {@code Attrs<V> extends HashMap<String, V>}, as a map Type takes two type arguments or none). A failure would make every
+     * bean with an {@code AttrRows extends ArrayList<Attrs<Long>>} property unreadable.</p>
      */
     private static List<Type<?>> toContainerTypes(final java.lang.reflect.Type[] template, final Map<TypeVariable<?>, java.lang.reflect.Type> bindings) {
         final List<Type<?>> types = new ArrayList<>(template.length);
@@ -620,10 +670,9 @@ public final class ContainerTypes {
             try {
                 type = TypeFactory.getType(substituted);
             } catch (final RuntimeException e) {
-                // WHY not Object for the whole position: only the part no Type expresses is unresolved. The shape declared
-                // around it still holds: the List<Enum> values of a raw Enums<E extends Enum<E>> extends HashMap<String, List<E>>
-                // (no Type is made of the class Enum itself) were taken as Object, so a single value stored where the list is
-                // declared was kept unwrapped.
+                // Only the part no Type expresses is unresolved, and the shape declared around it still holds. The values of a
+                // raw Enums<E extends Enum<E>> extends HashMap<String, List<E>> are a List<Object> (no Type is made of the
+                // class Enum itself), so a single value stored in place of the list is still wrapped.
                 final java.lang.reflect.Type expressible = toExpressibleType(substituted);
 
                 type = expressible == Object.class ? OBJECT_TYPE : TypeFactory.getType(expressible);
@@ -687,6 +736,10 @@ public final class ContainerTypes {
      * declaration also keeps its parameterized enclosing type ({@code Outer<Long>.Rows}), with unbound variables erased.
      */
     private static java.lang.reflect.Type toReflectType(final Type<?> type) {
+        if (isTextCodec(type)) {
+            return toReflectType(type.parameterTypes().getFirst());
+        }
+
         final Class<?> cls = type.javaType();
 
         if (type.isObjectArray() && cls.isArray()) {
@@ -696,8 +749,8 @@ public final class ContainerTypes {
         }
 
         // WHY the declared owner: a bean Type of an inner class keeps its declaration (Outer<Long>.Rows), but its parameter
-        // types lack the enclosing arguments. Rebuilt from them alone, the List<T> of the Rows elements of an
-        // Iterable<Outer<Long>.Rows> (made List<Rows> by iterableAsList) or of a Flip<String, Outer<Long>.Rows> lost its Long.
+        // types lack the enclosing arguments. The List<T> property of the Rows in an Iterable<Outer<Long>.Rows> or a
+        // Flip<String, Outer<Long>.Rows> needs that Long.
         final java.lang.reflect.Type declared = type.reflectType();
         final java.lang.reflect.Type owner = declared instanceof final ParameterizedType parameterized && parameterized.getRawType() == cls
                 && parameterized.getOwnerType() instanceof ParameterizedType ? substituteTypeVariables(parameterized.getOwnerType(), Map.of(), true) : null;
@@ -711,7 +764,7 @@ public final class ContainerTypes {
         boolean stated = owner != null;
 
         for (final Type<?> argument : actual) {
-            stated |= argument.javaType() != Object.class;
+            stated |= isExplicitBinding(argument);
             arguments.add(toReflectType(argument));
         }
 
@@ -738,8 +791,8 @@ public final class ContainerTypes {
                 return bound != null ? bound : type;
             }
 
-            // WHY its bound, not Object: the List<T> elements of a raw GNum<T extends Number> extends ArrayList<List<T>> kept
-            // the text "7" as a String, where the class bound to its bound (NumGNum extends GNum<Number>) reads the number.
+            // Its bound, not Object: the List<T> elements of a raw GNum<T extends Number> extends ArrayList<List<T>> read the
+            // text "7" as a number, just as those of NumGNum extends GNum<Number> do.
             final java.lang.reflect.Type[] bounds = variable.getBounds();
             final java.lang.reflect.Type first = bounds.length == 0 ? Object.class : bounds[0];
 
@@ -770,9 +823,8 @@ public final class ContainerTypes {
                 arguments[i] = argument;
             }
 
-            // WHY the owner type: it binds the type variables an inner class takes from its enclosing classes (Outer<T>.Rows),
-            // which were left unresolved there: the Rows elements of a LongTable extends Outer<Long>.Table (Table extends
-            // ArrayList<Rows>) stayed Outer<T>.Rows, their inner lists the decoded Integers.
+            // The owner type binds the variables an inner class takes from its enclosing classes. The elements of a
+            // LongTable extends Outer<Long>.Table, where Table extends ArrayList<Rows>, are Outer<Long>.Rows.
             final java.lang.reflect.Type owner = parameterized.getOwnerType();
             final java.lang.reflect.Type resolvedOwner = owner instanceof ParameterizedType ? substituteTypeVariables(owner, bindings, eraseUnbound) : owner;
 
@@ -920,9 +972,8 @@ public final class ContainerTypes {
             source = rebuilt;
         }
 
-        // WHY resolveBindings: it binds the enclosing arguments too (Outer<Address>.In<?>) and resolves each open position
-        // (an Object, as a wildcard is reported) by its bound with every supplied argument in scope. Only the class's own
-        // arguments were bound, so the B of Outer<T>.In<B extends T> fell back to the bound of T, Object.
+        // Also bind the enclosing arguments and resolve each open position with all of them in scope: the B of an
+        // Outer<Address>.In<?>, declared as Outer<T>.In<B extends T>, is an Address rather than the bound of T.
         final Map<TypeVariable<?>, java.lang.reflect.Type> found = source == null ? null : resolveBindings(source, raw, Map.of());
         final Map<TypeVariable<?>, java.lang.reflect.Type> bindings = found == null ? Map.of() : found;
         final List<java.lang.reflect.Type> arguments = new ArrayList<>(variables.length);
@@ -1114,15 +1165,12 @@ public final class ContainerTypes {
             own = HashMap.newHashMap(variables.length);
 
             for (int i = 0; i < variables.length && i < actual.length; i++) {
-                // WHY at any depth: only a bare type variable was replaced, so the T of the List<T> a Nested<T> gives ArrayList
-                // stayed unresolved and a LongLists extends Nested<Long> bound no element type at all.
+                // At any depth: a LongLists extends Nested<Long>, where Nested<T> extends ArrayList<List<T>>, binds List<Long>.
                 own.put(variables[i], substituteTypeVariables(actual[i], bindings, false));
             }
 
-            // WHY the owner types: an inner class also uses the type variables of its enclosing classes, which a parameterized
-            // type binds in its owner type (the Long of Outer<Long>.Rows, of class Outer<T> { class Rows extends
-            // ArrayList<List<T>> }; A<String>.B<Long>.C has two such owners). Only the class's own parameters were bound, so
-            // the T of a LongRows extends Outer<Long>.Rows stayed unresolved and its inner lists kept their decoded Integers.
+            // An inner class also uses the type variables of its enclosing classes, which a parameterized type binds in its
+            // owner types: Long in Outer<Long>.Rows, and both String and Long in A<String>.B<Long>.C.
             for (java.lang.reflect.Type owner = parameterized.getOwnerType(); owner instanceof final ParameterizedType enclosing
                     && enclosing.getRawType() instanceof final Class<?> enclosingClass; owner = enclosing.getOwnerType()) {
                 final TypeVariable<?>[] enclosingVariables = enclosingClass.getTypeParameters();
@@ -1184,7 +1232,7 @@ public final class ContainerTypes {
 
     /**
      * Creates a list declaration for one level of an iterable or collection. The element keeps
-     * its own type arguments, including any nested iterables the reader must handle separately.
+     * its own type arguments and codec, including any nested iterables the reader must handle separately.
      *
      * @param elementType type of one list element
      * @return the matching {@code List} type
@@ -1193,7 +1241,8 @@ public final class ContainerTypes {
         return listTypePool.resolve(elementType, type -> {
             try {
                 // Build from reflection type so isolated ClassLoaders and enclosing owner bindings are preserved.
-                return TypeFactory.getType(new ResolvedParameterizedType(List.class, List.of(toReflectType(type)), null));
+                return listType(new ResolvedParameterizedType(List.class, List.of(toReflectType(type)), null),
+                        hasNamedCodec(type) ? "java.util.List<" + type.name() + ">" : null);
             } catch (final RuntimeException e) {
                 return N.typeOf("java.util.List<" + type.name() + ">");
             }
@@ -1204,7 +1253,7 @@ public final class ContainerTypes {
      * Replaces {@code Iterable<T>} with {@code List<T>} throughout a declaration, including nested types.
      *
      * @param type the declaration
-     * @return a type with the same element bindings, or the original if no replacement applies
+     * @return a type with the same element bindings and codecs, or the original if no replacement applies
      */
     public static Type<?> iterableAsList(final Type<?> type) {
         if (!namesIterable(type)) {
@@ -1213,12 +1262,58 @@ public final class ContainerTypes {
 
         return iterableListTypePool.resolve(type, k -> {
             try {
-                return TypeFactory.getType(iterableAsList(toReflectType(k)));
+                return listType(iterableAsList(toReflectType(k)), hasNamedCodec(k) ? listName(k) : null);
             } catch (final RuntimeException e) {
                 // per-type data never fails a read: such a type keeps its own Type
                 return k;
             }
         });
+    }
+
+    /**
+     * Returns the Type of {@code declaration}, or of the {@code name} that adds the codecs of its arguments if it has any.
+     *
+     * <p>Only a type name can express a codec such as {@code Base64Encoded}. The Type of the declaration alone would read
+     * the text of its {@code byte[]} as numbers. A name can also denote a class of another class loader, so the result must
+     * match the declaration.</p>
+     */
+    private static Type<?> listType(final java.lang.reflect.Type declaration, final String name) {
+        if (name != null) {
+            try {
+                final Type<?> named = N.typeOf(name);
+
+                if (toReflectType(named).equals(declaration)) {
+                    return named;
+                }
+            } catch (final RuntimeException e) {
+                // a class that is not visible here, use the declaration
+            }
+        }
+
+        return TypeFactory.getType(declaration);
+    }
+
+    /** Returns the name of {@code type} with each {@code Iterable} replaced by {@code List}, and every codec name kept. */
+    private static String listName(final Type<?> type) {
+        final List<Type<?>> arguments = type.parameterTypes();
+        // For JSON<Iterable<T>> the codec owns the outer name. Rewrite only its Iterable<T> argument.
+        final boolean iterable = type.javaType() == Iterable.class && !isTextCodec(type);
+
+        if (!namesIterable(type)) {
+            return type.name();
+        } else if (type.isObjectArray()) {
+            return listName(type.elementType()) + "[]";
+        } else if (arguments.isEmpty()) {
+            return iterable ? "java.util.List" : type.name();
+        }
+
+        final StringBuilder sb = new StringBuilder(iterable ? "java.util.List" : type.name().substring(0, type.name().indexOf('<')));
+
+        for (int i = 0; i < arguments.size(); i++) {
+            sb.append(i == 0 ? "<" : ", ").append(listName(arguments.get(i)));
+        }
+
+        return sb.append('>').toString();
     }
 
     /** Tells whether {@code type} is or holds, as a type argument, owner argument, or array component at any depth, an {@code Iterable<T>}. */
@@ -1250,10 +1345,8 @@ public final class ContainerTypes {
         } else if (type instanceof final Class<?> cls && cls.isArray()) {
             return namesIterableReflect(cls.getComponentType());
         } else if (type instanceof final ParameterizedType parameterized) {
-            if (parameterized.getRawType() == Iterable.class) {
-                return true;
-            }
-            if (parameterized.getOwnerType() instanceof final ParameterizedType owner && namesIterableReflect(owner)) {
+            if ((parameterized.getRawType() == Iterable.class)
+                    || (parameterized.getOwnerType() instanceof final ParameterizedType owner && namesIterableReflect(owner))) {
                 return true;
             }
             for (final java.lang.reflect.Type argument : parameterized.getActualTypeArguments()) {

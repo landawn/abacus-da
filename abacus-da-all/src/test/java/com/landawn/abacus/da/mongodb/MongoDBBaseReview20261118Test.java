@@ -786,8 +786,7 @@ class MongoDBBaseReview20261118Test {
             assertAll(() -> assertTrue(e.getMessage().contains("Field (t, ") && e.getMessage().contains("positional"), e.getMessage()),
                     () -> assertArrayEquals(new Object[] { List.of(date) }, MongoDBBase.readRow(row, Object[].class)),
                     () -> assertArrayEquals(new List<?>[] { List.of(date) }, MongoDBBase.readRow(row, List[].class)),
-                    () -> assertArrayEquals(new ZonedDateTime[] { UTC.toZonedDateTime() },
-                            (ZonedDateTime[]) MongoDBBase.toList(iterable, ZonedDateTime[].class).get(0)));
+                    () -> assertArrayEquals(new ZonedDateTime[] { UTC.toZonedDateTime() }, MongoDBBase.toList(iterable, ZonedDateTime[].class).get(0)));
         });
     }
 
@@ -814,7 +813,7 @@ class MongoDBBaseReview20261118Test {
     void stream_dateIntoZonedArrayRow_convertsInUtc() {
         inLosAngeles(() -> {
             final List<ZonedDateTime[]> rows = MongoDBBase
-                    .stream(new MongoIterableStubs.ListCursor<Document>(List.of(new Document("t", new Date(MILLIS)))), ZonedDateTime[].class)
+                    .stream(new MongoIterableStubs.ListCursor<>(List.of(new Document("t", new Date(MILLIS)))), ZonedDateTime[].class)
                     .toList();
 
             assertEquals(1, rows.size());

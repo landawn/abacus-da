@@ -21,12 +21,12 @@ class MongoRecursiveConversionTest {
             final var failure = assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(7, type));
             assertTrue(failure.getMessage().contains("without end"), failure::getMessage);
         }
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(new Document("values", 7), WrappedRoot.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("values", 7), WrappedRoot.class));
     }
 
     @Test
     void finiteDataTerminatesAtAnEmptyContainerEvenWhenItsDeclaredTypeRepeats() {
-        final var root = MongoDB.toEntity(new Document("values", List.of(List.of(List.of()))), WrappedRoot.class);
+        final var root = MongoDBBase.toEntity(new Document("values", List.of(List.of(List.of()))), WrappedRoot.class);
         final var child = root.values().getFirst().orElseThrow().iterator().next();
         assertTrue(child.isEmpty());
         assertEquals(List.of(List.of(List.of())), MongoDBBase.convertBsonValue(List.of(List.of(List.of())), IterableBranch.class));
@@ -37,13 +37,13 @@ class MongoRecursiveConversionTest {
         final Document first = new Document("name", "a");
         final Document second = new Document("name", "b").append("child", first);
         first.put("child", second);
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(first, Node.class));
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(first, MutableNode.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(first, Node.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(first, MutableNode.class));
         assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(first, Node.class));
 
         first.remove("child");
-        assertEquals("a", MongoDB.toEntity(second, Node.class).child().name());
-        assertNull(MongoDB.toEntity(first, MutableNode.class).getChild());
+        assertEquals("a", MongoDBBase.toEntity(second, Node.class).child().name());
+        assertNull(MongoDBBase.toEntity(first, MutableNode.class).getChild());
     }
 
     @Test
@@ -57,18 +57,18 @@ class MongoRecursiveConversionTest {
         assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(list, RecursiveList.class));
         final Object[] array = new Object[1];
         array[0] = array;
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(new Document("values", array), ListRoot.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("values", array), ListRoot.class));
 
         final Document node = new Document();
         node.put("byName", Map.of("loop", List.of(node)));
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(node, Index.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(node, Index.class));
     }
 
     @Test
     void aChildCanBeSharedAcrossSiblingsAndWrappedAsASingleElement() {
         final Document child = new Document("name", "item");
         final Document fields = new Document("left", child).append("right", child).append("children", List.of(child, child)).append("one", child);
-        final Pair pair = MongoDB.toEntity(fields, Pair.class);
+        final Pair pair = MongoDBBase.toEntity(fields, Pair.class);
         final Node expected = new Node("item", null);
         assertEquals(expected, pair.left());
         assertEquals(expected, pair.right());
@@ -80,14 +80,14 @@ class MongoRecursiveConversionTest {
     void aSingleDocumentWrappedIntoAnArrayCannotRestartACycle() {
         final Document row = new Document();
         row.put("children", row);
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(row, ArrayNode.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(row, ArrayNode.class));
         assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(row, ArrayNode[].class));
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(row, OptionalNode.class));
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(row, CollectionNode.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(row, OptionalNode.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(row, CollectionNode.class));
 
         row.put("children", new Document("name", "child"));
-        assertEquals("child", MongoDB.toEntity(row, ArrayNode.class).children()[0].name());
-        assertEquals("child", MongoDB.toEntity(row, CollectionNode.class).children().getFirst().name());
+        assertEquals("child", MongoDBBase.toEntity(row, ArrayNode.class).children()[0].name());
+        assertEquals("child", MongoDBBase.toEntity(row, CollectionNode.class).children().getFirst().name());
     }
 
     public record ArrayNode(String name, ArrayNode[] children) {
@@ -107,7 +107,7 @@ class MongoRecursiveConversionTest {
     // cutoff incorrectly rejected this finite chain just before its terminal Long.
     @Test
     void growingArgumentsOnDistinctCollectionClassesTerminateAtTheDeclaredLeaf() {
-        Object level = MongoDB.toEntity(new Document("chain", 7), Finite.class).chain();
+        Object level = MongoDBBase.toEntity(new Document("chain", 7), Finite.class).chain();
         for (int i = 0; i < 17; i++) {
             level = ((List<?>) level).getFirst();
         }

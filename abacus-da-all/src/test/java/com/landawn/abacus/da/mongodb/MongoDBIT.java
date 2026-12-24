@@ -1538,7 +1538,7 @@ public class MongoDBIT extends TestBase {
         final Account first = new Account("account-1").setFirstName("Alice").setStatus(3);
         final Account second = new Account("64b7f2886f284f4f41234567").setFirstName("Bob").setStatus(8);
 
-        final var result = executor.bulkInsert(List.of(first, MongoDB.toDocument(second)));
+        final var result = executor.bulkInsert(List.of(first, MongoDBBase.toDocument(second)));
         assertEquals(2, result.getInsertedCount());
         assertEquals(List.of(first), executor.list(Filters.eq(_ID, first.getId()), Account.class));
         assertEquals(List.of(second), executor.list(Filters.eq(_ID, new ObjectId(second.getId())), Account.class));

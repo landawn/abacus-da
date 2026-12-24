@@ -72,7 +72,8 @@ import com.landawn.abacus.util.stream.Stream;
  *       fails, or whose cache cannot be emptied, is discarded instead of pooled). An
  *       operation therefore knows nothing of the state an entity was loaded with by an earlier operation; see
  *       {@link #save(Object)} for what a save of such an entity writes.
- *       If the queue is full the session is silently dropped
+ *       If the queue is full, or the operation left more than 1024 nodes or more than 1024 relationships in the session's
+ *       mapping context, the session is silently dropped
  *       (no {@code close()} call is made; the OGM {@link Session} has no {@code close} operation).
  *       A runtime failure while inspecting, rolling back, clearing, or resetting the bookmark of a returned session is logged
  *       and the session is discarded. A session is also discarded, without a further rollback attempt, when its
@@ -227,6 +228,12 @@ import com.landawn.abacus.util.stream.Stream;
  *       executor needs to reorder alternatives. With direct conjunctions OGM uses
  *       the label of the first filter for each endpoint.</li>
  *   <li>Distinct paths from one endpoint that OGM groups under the same terminal alias.</li>
+ *   <li>A path of more than one step whose first step names a type narrower than the endpoint field's own type (such as
+ *       {@code Employee} for a {@code Person} field), if another mapped type of that field lacks the label of the step but
+ *       can have the relationship of the second step, in the same direction and to a node with the second step's label. OGM
+ *       drops the label of the first step, so these other types would match too. This is accepted when another filter on the
+ *       same endpoint, joined by {@code AND}, supplies the label: a direct or one-step filter, or a longer path that only
+ *       types with that label can have.</li>
  * </ul>
  *
  * <h3>Copying limits</h3>
@@ -330,6 +337,14 @@ public final class Neo4jExecutor {
      * session return looping forever; such a session is discarded after a few seconds of unwinding.
      */
     private static final int MAX_TX_UNWIND_PASSES = 1 << 24;
+
+    /**
+     * The most nodes, and the most relationships, a mapping context may hold for its session to be pooled again. Neo4j-OGM keeps
+     * these in several hash maps, and {@code HashMap.clear()} keeps a table at the size it has grown to: it stays allocated,
+     * and every later {@code clear()} walks all of it (more than a millisecond per operation after one load of 100,000
+     * nodes). Above roughly this size opening a new session is cheaper than clearing the old one again and again.
+     */
+    private static final int MAX_POOLED_CONTEXT_SIZE = 1024;
 
     private final LinkedBlockingQueue<Session> sessionPool = new LinkedBlockingQueue<>(8192);
 
@@ -2960,18 +2975,11 @@ public final class Neo4jExecutor {
      * {@link #withSession(Function)} for a {@code body} that produces no value.
      */
     private void runWithSession(final Consumer<? super Session> body) {
-        final Session session = getSession();
-        Throwable primary = null;
-
-        try {
+        withSession(session -> {
             body.accept(session);
-        } catch (final Throwable e) {
-            primary = e;
 
-            throw e;
-        } finally {
-            closeSession(session, primary);
-        }
+            return null;
+        });
     }
 
     /**
@@ -3121,6 +3129,9 @@ public final class Neo4jExecutor {
                 previousTx = tx;
             }
 
+            // Read before clear(), which empties the context but keeps its grown tables.
+            final boolean oversized = ContextMaps.isOversized(session);
+
             try {
                 session.clear();
             } catch (final RuntimeException e) {
@@ -3146,7 +3157,7 @@ public final class Neo4jExecutor {
                 return;
             }
 
-            if (!PrimaryIdCache.clear(session)) {
+            if (oversized || !ContextMaps.clearPrimaryIds(session)) {
                 return;
             }
 
@@ -3255,9 +3266,10 @@ public final class Neo4jExecutor {
     }
 
     /**
-     * Empties the primary-index-to-graph-ID cache of a returned {@link Neo4jSession}, which {@link Session#clear()} keeps.
+     * Reflective access to the maps of a returned {@link Neo4jSession}'s {@link MappingContext} that decide whether the session
+     * may be pooled.
      */
-    private static final class PrimaryIdCache {
+    private static final class ContextMaps {
         // WHY: MappingContext.clear() (Neo4j-OGM 5.0.7-5.0.11) empties every register except primaryIdToNativeId, which maps
         // an entity's label and primary-index value to its native graph ID. On a pooled, never-discarded session it grows with
         // every primary-indexed entity loaded or saved, and it outlives the nodes. For a class without a native-ID field
@@ -3268,15 +3280,39 @@ public final class Neo4jExecutor {
         // cleared is not pooled, so every operation then runs on a fresh session. Either way a later call behaves like a
         // fresh OGM session: a save of such an entity is a MERGE on its primary-index value and all its labels (documented
         // on save(Object), including the duplicate node after a label was added since the load).
-        private static final Field PRIMARY_ID_TO_NATIVE_ID_FIELD = primaryIdToNativeIdField();
+        private static final Field PRIMARY_ID_TO_NATIVE_ID_FIELD = mapField("primaryIdToNativeId", "sessions are not pooled");
 
-        private PrimaryIdCache() {
+        // Nodes by graph ID. OGM exposes the relationship register, but not the size of this one.
+        private static final Field NODE_REGISTER_FIELD = mapField("nodeEntityRegister", "sessions that loaded many nodes stay pooled");
+
+        private ContextMaps() {
         }
 
         /**
-         * Returns {@code true} if {@code session} may be pooled: its cache was cleared, or it is not a {@link Neo4jSession}.
+         * Returns {@code true} if the last operation left more than {@link #MAX_POOLED_CONTEXT_SIZE} nodes or relationships in
+         * the mapping context of {@code session}, so that pooling it would cost more than opening a new session.
          */
-        static boolean clear(final Session session) {
+        static boolean isOversized(final Session session) {
+            if (!(session instanceof final Neo4jSession neo4jSession)) {
+                return false;
+            }
+
+            try {
+                final MappingContext context = neo4jSession.context();
+
+                return context.getRelationships().size() > MAX_POOLED_CONTEXT_SIZE
+                        || (NODE_REGISTER_FIELD != null && ((Map<?, ?>) NODE_REGISTER_FIELD.get(context)).size() > MAX_POOLED_CONTEXT_SIZE);
+            } catch (final IllegalAccessException | RuntimeException e) {
+                // Only an optimization: clearPrimaryIds() reports a context that cannot be read.
+                return false;
+            }
+        }
+
+        /**
+         * Empties the primary-index-to-graph-ID cache of {@code session}, which {@link Session#clear()} keeps. Returns
+         * {@code true} if {@code session} may be pooled: its cache was cleared, or it is not a {@link Neo4jSession}.
+         */
+        static boolean clearPrimaryIds(final Session session) {
             if (!(session instanceof final Neo4jSession neo4jSession)) {
                 return true;
             }
@@ -3298,9 +3334,9 @@ public final class Neo4jExecutor {
             }
         }
 
-        private static Field primaryIdToNativeIdField() {
+        private static Field mapField(final String name, final String consequence) {
             try {
-                final Field field = MappingContext.class.getDeclaredField("primaryIdToNativeId");
+                final Field field = MappingContext.class.getDeclaredField(name);
 
                 if (Map.class.isAssignableFrom(field.getType()) && !Modifier.isStatic(field.getModifiers())) {
                     field.setAccessible(true);
@@ -3309,14 +3345,14 @@ public final class Neo4jExecutor {
                 }
             } catch (final NoSuchFieldException | RuntimeException e) {
                 if (logger.isWarnEnabled()) {
-                    logger.warn("Cannot access the primary-index cache of a Neo4j-OGM MappingContext; sessions are not pooled", e);
+                    logger.warn("Cannot access " + name + " of a Neo4j-OGM MappingContext; " + consequence, e);
                 }
 
                 return null;
             }
 
             if (logger.isWarnEnabled()) {
-                logger.warn("Neo4j-OGM's MappingContext.primaryIdToNativeId is not an instance Map; sessions are not pooled");
+                logger.warn("Neo4j-OGM's MappingContext." + name + " is not an instance Map; " + consequence);
             }
 
             return null;

@@ -37,7 +37,7 @@ class MongoBsonScalarRowsTest {
         @SuppressWarnings("unchecked")
         final MongoIterable<Object> source = mock(MongoIterable.class);
         MongoIterableStubs.stubRows(source, Arrays.asList(rows));
-        return MongoDB.toList(source, target);
+        return MongoDBBase.toList(source, target);
     }
 
     @Test
@@ -50,10 +50,10 @@ class MongoBsonScalarRowsTest {
     @Test
     void multipleColumnsAcceptPositionalRowsButRejectAnActualScalar() {
         final var names = List.of("a", "b");
-        final var result = MongoDB.extractData(names, Arrays.asList(null, List.of("x", "y")), Code.class);
+        final var result = MongoDBBase.extractData(names, Arrays.asList(null, List.of("x", "y")), Code.class);
         assertEquals(Arrays.asList(null, "x"), result.getColumn("a"));
         assertEquals(Arrays.asList(null, "y"), result.getColumn("b"));
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.extractData(names, Arrays.asList(null, new Code("x")), Code.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.extractData(names, Arrays.asList(null, new Code("x")), Code.class));
     }
 
     @Test
@@ -79,12 +79,12 @@ class MongoBsonScalarRowsTest {
         assertEquals(List.of(longer, longer), read(BsonInt64.class, integer, longer));
         assertEquals(List.of(longer, longer), read(BsonInt64.class, longer, integer));
         assertThrows(ArithmeticException.class, () -> read(BsonInt32.class, integer, new BsonInt64(Long.MAX_VALUE)));
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.convertBsonValue(integer, BsonString.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(integer, BsonString.class));
 
         for (final var value : List.of(new BsonBinary(new byte[] { 5 }), new BsonRegularExpression("x"), new BsonString("42"))) {
             // Reflective bean conversion used to manufacture zero from an unrelated value with no "value" property.
-            assertThrows(IllegalArgumentException.class, () -> MongoDB.convertBsonValue(value, BsonInt32.class));
-            assertThrows(IllegalArgumentException.class, () -> MongoDB.readRow(new Document("n", value), BsonInt32.class));
+            assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(value, BsonInt32.class));
+            assertThrows(IllegalArgumentException.class, () -> MongoDBBase.readRow(new Document("n", value), BsonInt32.class));
             assertThrows(IllegalArgumentException.class, () -> read(BsonInt32.class, new BsonDocument("n", value)));
             assertThrows(IllegalArgumentException.class, () -> read(BsonInt32.class, integer, value));
         }

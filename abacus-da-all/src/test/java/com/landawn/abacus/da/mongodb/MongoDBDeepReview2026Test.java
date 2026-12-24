@@ -63,7 +63,6 @@ import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.stream.Stream;
 import com.mongodb.BasicDBObject;
 import com.mongodb.client.AggregateIterable;
-import com.mongodb.client.MongoCollection;
 import com.mongodb.client.result.UpdateResult;
 
 public class MongoDBDeepReview2026Test extends MongoCollectionExecutorTestSupport {
@@ -121,7 +120,7 @@ public class MongoDBDeepReview2026Test extends MongoCollectionExecutorTestSuppor
 
         // As documented, the Bson-projection overload has no selected names and still rejects a BSON value rowType.
         stubFindRows(List.of(presentRow));
-        assertThrows(IllegalArgumentException.class, () -> executor.query((Bson) new Document("payload", 1), new Document(), null, 0, 10, Binary.class));
+        assertThrows(IllegalArgumentException.class, () -> executor.query(new Document("payload", 1), new Document(), null, 0, 10, Binary.class));
     }
 
     /**
@@ -304,7 +303,7 @@ public class MongoDBDeepReview2026Test extends MongoCollectionExecutorTestSuppor
     @Test
     public void testToEntityAndExtractDataHandleAnnotatedMapAndNonDocumentMaps() {
         final Document src = new Document("_id", "id-1").append("alpha", 42);
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(src, AnnotatedMap.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(src, AnnotatedMap.class));
 
         stubFindRows(List.of(src));
         final AnnotatedMap entityMap = executor.list(new Document(), AnnotatedMap.class).get(0);
@@ -314,7 +313,7 @@ public class MongoDBDeepReview2026Test extends MongoCollectionExecutorTestSuppor
         final Map<String, Object> plainMapRow = new LinkedHashMap<>();
         plainMapRow.put("id", "507f1f77bcf86cd799439011");
         plainMapRow.put("name", "Bob");
-        final Dataset beanDs = MongoDB.extractData(List.of("id", "name"), List.of(plainMapRow), TestEntity.class);
+        final Dataset beanDs = MongoDBBase.extractData(List.of("id", "name"), List.of(plainMapRow), TestEntity.class);
         assertEquals(1, beanDs.size());
         assertEquals("Bob", beanDs.get(0, 1));
     }

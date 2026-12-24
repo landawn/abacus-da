@@ -17,7 +17,6 @@ package com.landawn.abacus.da.aws.dynamodb;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collection;
 import java.util.LinkedHashMap;
@@ -460,11 +459,11 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      *
      * <p>The naming policy controls how Java property names are converted to DynamoDB attribute names:</p>
      * <ul>
-     * <li>CAMEL_CASE - "userName" → "userName"</li>
-     * <li>UPPER_CAMEL_CASE - "userName" → "UserName"</li>
-     * <li>SNAKE_CASE - "userName" → "user_name"</li>
-     * <li>SCREAMING_SNAKE_CASE - "userName" → "USER_NAME"</li>
-     * <li>KEBAB_CASE - "userName" → "user-name"</li>
+     * <li>CAMEL_CASE - "userName" &rarr; "userName"</li>
+     * <li>UPPER_CAMEL_CASE - "userName" &rarr; "UserName"</li>
+     * <li>SNAKE_CASE - "userName" &rarr; "user_name"</li>
+     * <li>SCREAMING_SNAKE_CASE - "userName" &rarr; "USER_NAME"</li>
+     * <li>KEBAB_CASE - "userName" &rarr; "user-name"</li>
      * <li>NO_CHANGE - keeps each property name unchanged</li>
      * </ul>
      *
@@ -985,7 +984,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      * <li><b>{@link AttributeValue}</b>, including one held by {@code Optional}, {@code Nullable} or {@link Holder},
      *     is returned as-is.</li>
      * <li><b>Number types</b> (Integer, Long, Double, BigDecimal, {@code AtomicInteger}, {@code AtomicLong}, etc.) &rarr; {@code N}
-     *     (DynamoDB's number type — stored as the value's stringified form). A finite number whose text is not a decimal number, such
+     *     (DynamoDB's number type - stored as the value's stringified form). A finite number whose text is not a decimal number, such
      *     as an abacus {@code Fraction} ({@code "3/4"}), &rarr; {@code S} holding that text, from which a {@code Fraction}
      *     or {@code Number} property, element or value reads back as that {@code Fraction}. This also works for a
      *     {@code Number} in JSON text, including {@code List<Number>}, {@code Map<String, Number>} and nested beans.
@@ -1006,11 +1005,19 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      *
      * <p><b>Scope:</b> this helper produces only scalar AttributeValues (unless a ready-made {@link AttributeValue}
      * is passed directly or through a wrapper, in which case it is returned as-is). It does not build {@code SS},
-     * {@code NS}, {@code BS}, {@code L}, or {@code M} (set / list / map) AttributeValues — instead
+     * {@code NS}, {@code BS}, {@code L}, or {@code M} (set / list / map) AttributeValues - instead
      * collections and maps are serialised to their string form via {@code S}. If you need typed
      * list/map AttributeValues, build them manually using {@code new AttributeValue().withL(...)} or
-     * {@code .withM(...)}. A list or array of {@link AttributeValue} objects is stored as a JSON array of
-     * tagged attributes. Binary attributes in this array use the buffer's remaining bytes without advancing it.
+     * {@code .withM(...)}. In the JSON text of a collection, map or array, each {@link AttributeValue} it holds, nested or in
+     * {@code Optional}, {@code Nullable} or {@link Holder} wrappers included, is written as one tagged object, such as
+     * {@code {"id": "a", "data": {"n": "1"}}}, from which a container declared to hold that type reads every kind back. All
+     * other values keep their ordinary JSON form. Binary attributes use the buffer's remaining bytes without advancing it.
+     * Maps containing tagged values require distinct JSON field names. A malformed tagged value,
+     * such as a non-decimal number or a null list or set member, is rejected before writing.
+     * An ordinary array such as {@code Character[]} keeps its original text representation.
+     * A collection is read in one pass, including when the same collection appears in multiple positions.
+     * An {@link AttributeValue} in a pair, tuple, multiset or map key, or in a property of a nested bean, is not tagged this
+     * way: only its {@code S}, {@code N}, {@code BOOL}, {@code NULL} and {@code M} kinds are kept.
      * In ordinary bean or collection JSON a nested {@link ByteBuffer} is rendered from the bytes before its
      * position: a read-mode buffer (position {@code 0}) becomes an empty string, so its bytes are lost, while a
      * write-mode buffer contributes the Base64 text of its content; build a {@code BS}/{@code L} value instead. A
@@ -1029,97 +1036,69 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      *
      * @param value the Java object to convert; may be {@code null}
      * @return a new {@link AttributeValue} representing {@code value} (or {@code value} itself if it is already an {@link AttributeValue}); never {@code null}
-     * @throws IllegalArgumentException if {@code value} is a non-finite floating-point number or contains a cyclic wrapper chain
+     * @throws IllegalArgumentException if {@code value} is a non-finite floating-point number or contains a cyclic wrapper or container,
+     *         a malformed nested SDK value or duplicate JSON names in a map containing SDK values
+     * @throws ParsingException if the JSON nesting limit is exceeded
      * @throws RuntimeException if a value converter or an entity property accessor fails while encoding an attribute value
      */
     public static AttributeValue toAttributeValue(final Object value) throws IllegalArgumentException, RuntimeException {
-        if (value instanceof final AttributeValue av) {
-            return av;
-        }
-
-        final AttributeValue attrVal = new AttributeValue();
-
         if (value == null) {
-            attrVal.withNULL(Boolean.TRUE);
-        } else {
-            // Only the value that supplied this class token is passed to Type.stringOf.
-            @SuppressWarnings("unchecked")
-            final Type<Object> type = N.typeOf((Class<Object>) value.getClass());
+            return new AttributeValue().withNULL(Boolean.TRUE);
+        } else if (value instanceof final AttributeValue av) {
+            return av;
+        } else if (value instanceof final String text) {
+            // The most common attribute needs no type lookup.
+            return new AttributeValue(text);
+        }
 
-            if (type.isNumber() || value instanceof Number) {
-                final String text = type.stringOf(value);
+        // Only the value that supplied this class token is passed to Type.stringOf.
+        @SuppressWarnings("unchecked")
+        final Type<Object> type = N.typeOf((Class<Object>) value.getClass());
 
-                if (text == null) {
-                    // Guard against custom Number implementations whose text form is null so we never emit an untyped AttributeValue.
-                    attrVal.withNULL(Boolean.TRUE);
-                } else {
-                    // Check the rendered text, not only Double/Float: MutableDouble, MutableFloat, DoubleAdder, etc. also render
-                    // NaN/Infinity, which DynamoDB rejects as an N value only after the request is sent.
-                    N.checkArgument(!isNonFiniteNumberText(text), "DynamoDB numbers must be finite: %s", value);
+        if (type.isNumber() || value instanceof Number) {
+            final String text = type.stringOf(value);
 
-                    if (isDecimalNumberText(text)) {
-                        attrVal.setN(text);
-                    } else {
-                        // A number type whose text is not a decimal literal (abacus Fraction renders "3/4") would be an N value that
-                        // DynamoDB rejects. Keep the text as S: lossless, and it reads back through the type's own valueOf.
-                        attrVal.setS(text);
-                    }
-                }
-            } else if (type.isBoolean()) {
-                attrVal.setBOOL((Boolean) value);
-            } else if (type.isByteBuffer()) {
-                attrVal.setB((ByteBuffer) value);
-            } else {
-                // A read-modify-write of Optional<AttributeValue> must preserve the stored kind.
-                final Object unwrapped = ValueWrappers.unwrap(value);
-                if (unwrapped instanceof final AttributeValue attribute) {
-                    return attribute;
-                }
-                if (unwrapped instanceof final AttributeValue[] array) {
-                    return attrVal.withS(N.toJson(storedSequence(Arrays.asList(array), null)));
-                } else if (unwrapped instanceof final List<?> list && isAttributeSequence(list)) {
-                    return attrVal.withS(N.toJson(storedSequence(list, null)));
-                }
-                // A wrapped byte[] stays text, like a bare byte[].
-                final ByteBuffer wrappedBuffer = unwrapped instanceof final ByteBuffer buffer ? buffer : null;
-                final String text = wrappedBuffer == null ? type.stringOf(value) : null;
-
-                if (wrappedBuffer != null) {
-                    // The wrapper's text form encodes only the bytes before the buffer's position, so a readable buffer
-                    // was stored as empty text. Store the buffer as binary, as for a bare ByteBuffer.
-                    attrVal.setB(wrappedBuffer);
-                } else if (text == null) {
-                    // An empty Optional/Nullable/Holder has no text form; S(null) would leave no attribute type set.
-                    attrVal.withNULL(Boolean.TRUE);
-                } else {
-                    attrVal.setS(text);
-                }
+            if (text == null) {
+                // Guard against custom Number implementations whose text form is null so we never emit an untyped AttributeValue.
+                return new AttributeValue().withNULL(Boolean.TRUE);
             }
+
+            // Check the rendered text, not only Double/Float: MutableDouble, MutableFloat, DoubleAdder, etc. also render
+            // NaN/Infinity, which DynamoDB rejects as an N value only after the request is sent.
+            N.checkArgument(!isNonFiniteNumberText(text), "DynamoDB numbers must be finite: %s", value);
+
+            // A number type whose text is not a decimal literal (abacus Fraction renders "3/4") would be an N value that
+            // DynamoDB rejects. Keep the text as S: lossless, and it reads back through the type's own valueOf.
+            return isDecimalNumberText(text) ? new AttributeValue().withN(text) : new AttributeValue(text);
+        } else if (type.isBoolean()) {
+            return new AttributeValue().withBOOL((Boolean) value);
+        } else if (type.isByteBuffer()) {
+            return new AttributeValue().withB((ByteBuffer) value);
         }
 
-        return attrVal;
-    }
+        final Object unwrapped = ValueWrappers.unwrap(value);
 
-    private static boolean isAttributeSequence(final List<?> values) {
-        // Avoid opening a second iterator on ordinary lists or probing one-shot collections.
-        if (values.isEmpty()) {
-            return false;
+        if (unwrapped instanceof final AttributeValue attribute) {
+            // A read-modify-write of Optional<AttributeValue> must preserve the stored kind.
+            return attribute;
+        } else if (unwrapped instanceof final ByteBuffer buffer) {
+            // The wrapper's text form encodes only the bytes before the buffer's position, so a readable buffer
+            // was stored as empty text. Store the buffer as binary, as for a bare ByteBuffer. A wrapped byte[] stays text,
+            // like a bare byte[].
+            return new AttributeValue().withB(buffer);
         }
-        final Object first = values.getFirst();
-        return (first == null || first instanceof AttributeValue) && values.stream().allMatch(value -> value == null || value instanceof AttributeValue);
+
+        // The bean serializer misses v1's overloaded list/set setters (it writes an L, SS, NS or BS attribute as {}) and
+        // serializes a ByteBuffer's written prefix, which is empty for a readable buffer.
+        final String storedText = storedContainerText(unwrapped, AttributeValue.class::isInstance,
+                (attribute, child) -> storedForm((AttributeValue) attribute, child));
+        final String text = storedText == null ? type.stringOf(value) : storedText;
+
+        // An empty Optional/Nullable/Holder has no text form; S(null) would leave no attribute type set.
+        return text == null ? new AttributeValue().withNULL(Boolean.TRUE) : new AttributeValue(text);
     }
 
-    // The bean serializer misses v1's overloaded list/set setters and serializes a
-    // ByteBuffer's written prefix. Keep the existing S format with explicit kind tags.
-    private static List<Object> storedSequence(final List<?> values, final AttributePath parent) {
-        final List<Object> result = new ArrayList<>(values.size());
-        for (final Object value : values) {
-            result.add(value == null ? null : storedForm((AttributeValue) value, parent));
-        }
-        return result;
-    }
-
-    private static Map<String, ?> storedForm(final AttributeValue value, final AttributePath parent) {
+    private static Map<String, ?> storedForm(final AttributeValue value, final Function<Object, Object> storeChild) {
         // Never pick one tag and silently lose another on a malformed mutable SDK value.
         final int kinds = (value.getS() == null ? 0 : 1) + (value.getN() == null ? 0 : 1) + (value.getB() == null ? 0 : 1) + (value.getBOOL() == null ? 0 : 1)
                 + (value.getNULL() == null ? 0 : 1) + (value.getSS() == null ? 0 : 1) + (value.getNS() == null ? 0 : 1) + (value.getBS() == null ? 0 : 1)
@@ -1130,7 +1109,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
         if (value.getS() != null) {
             return Map.of("s", value.getS());
         } else if (value.getN() != null) {
-            return Map.of("n", value.getN());
+            return Map.of("n", checkedStoredNumber(value.getN()));
         } else if (value.getB() != null) {
             return Map.of("b", encodeBytes(value.getB()));
         } else if (value.getBOOL() != null) {
@@ -1138,18 +1117,17 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
         } else if (value.getNULL() != null) {
             return Map.of("null", value.getNULL());
         } else if (value.getSS() != null) {
-            return Map.of("ss", value.getSS());
+            return Map.of("ss", storedMembers(value.getSS(), member -> member));
         } else if (value.getNS() != null) {
-            return Map.of("ns", value.getNS());
+            return Map.of("ns", storedMembers(value.getNS(), DynamoDBExecutorBase::checkedStoredNumber));
         } else if (value.getBS() != null) {
-            return Map.of("bs", decodeSetMembers(value.getBS(), DynamoDBExecutor::encodeBytes));
+            return Map.of("bs", storedMembers(value.getBS(), DynamoDBExecutor::encodeBytes));
         } else if (value.getL() != null) {
-            return Map.of("l", storedSequence(value.getL(), new AttributePath(value, parent)));
+            return Map.of("l", storedMembers(value.getL(), storeChild));
         }
-        final AttributePath path = new AttributePath(value, parent);
         final Map<String, Object> entries = LinkedHashMap.newLinkedHashMap(value.getM().size());
         value.getM().forEach((name, child) -> {
-            if (name == null || child == null || entries.put(name, storedForm(child, path)) != null) {
+            if (name == null || child == null || entries.put(name, storeChild.apply(child)) != null) {
                 throw new IllegalArgumentException("Invalid or duplicate DynamoDB attribute name or value: " + name);
             }
         });
@@ -1260,22 +1238,30 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      *
      * @param value the value for the update operation, can be null for DELETE actions; for DELETE, a null value or an empty
      *        {@code Optional}, {@code Nullable}, or {@link Holder} sends no value, which removes the attribute
-     * @param action the update action to perform; must not be {@code null}
+     * @param action the update action to perform; may be {@code null}, which leaves {@code Action} unset so DynamoDB applies its
+     *        default ({@code PUT})
      * @return an AttributeValueUpdate with the specified action and converted value, never null
-     * @throws IllegalArgumentException if {@code action} is {@code null}, or if a value being converted is {@code Float.NaN},
-     *         {@code Double.NaN}, or a floating-point infinity
+     * @throws IllegalArgumentException if a value being converted is {@code Float.NaN}, {@code Double.NaN}, or a floating-point infinity
      * @throws RuntimeException if a value converter or an entity property accessor fails while encoding an attribute value
      * @see #toAttributeValue(Object)
      */
     public static AttributeValueUpdate toAttributeValueUpdate(final Object value, final AttributeAction action)
             throws IllegalArgumentException, RuntimeException {
-        N.checkArgNotNull(action, cs.action);
-
+        final AttributeValueUpdate update = new AttributeValueUpdate();
         final AttributeValue attrVal = toAttributeValue(value);
+
+        // The SDK's enum setters fail with a NullPointerException for null.
+        if (action != null) {
+            update.setAction(action.toString());
+        }
 
         // DELETE without a value removes the attribute. DynamoDB rejects NULL as a DELETE value, so a null value and an empty
         // Optional, Nullable, or Holder (both converted to NULL) request that removal instead.
-        return new AttributeValueUpdate(AttributeAction.DELETE.equals(action) && Boolean.TRUE.equals(attrVal.getNULL()) ? null : attrVal, action);
+        if (action != AttributeAction.DELETE || !Boolean.TRUE.equals(attrVal.getNULL())) {
+            update.setValue(attrVal);
+        }
+
+        return update;
     }
 
     /**
@@ -1323,9 +1309,9 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      *
      * <p><b>Naming Policy Examples:</b></p>
      * <ul>
-     * <li>CAMEL_CASE: userName → userName</li>
-     * <li>UPPER_CAMEL_CASE: userName → UserName</li>
-     * <li>SNAKE_CASE: userName → user_name</li>
+     * <li>CAMEL_CASE: userName &rarr; userName</li>
+     * <li>UPPER_CAMEL_CASE: userName &rarr; UserName</li>
+     * <li>SNAKE_CASE: userName &rarr; user_name</li>
      * </ul>
      *
      * <p><b>Usage Examples:</b></p>
@@ -1417,86 +1403,6 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
     public static Map<String, AttributeValueUpdate> toUpdateItem(final Object entity, final NamingPolicy namingPolicy)
             throws IllegalArgumentException, ClassCastException, RuntimeException {
         return encodeAttributes(entity, namingPolicy, DynamoDBExecutor::toAttributeValueUpdate);
-    }
-
-    /**
-     * Converts a collection of Java objects (entities or maps) into a list of DynamoDB item maps
-     * using the default {@link NamingPolicy#CAMEL_CASE} naming policy.
-     *
-     * @param entities the entities, maps, or {@code Object[]} property pairs to convert
-     * @return a list of item maps in iteration order; never {@code null}
-     * @throws IllegalArgumentException if {@code entities} is null, or an element is null or cannot be converted by
-     *         {@link #toItem(Object, NamingPolicy)}
-     * @throws RuntimeException if a value converter or an entity property accessor fails while encoding an attribute value
-     */
-    static List<Map<String, AttributeValue>> toItem(final Collection<?> entities) throws IllegalArgumentException, RuntimeException {
-        return toItem(entities, NamingPolicy.CAMEL_CASE);
-    }
-
-    /**
-     * Converts a collection of Java objects (entities or maps) into a list of DynamoDB item maps
-     * using the supplied naming policy.
-     *
-     * @param entities the entities, maps, or {@code Object[]} property pairs to convert
-     * @param namingPolicy naming policy applied to attribute names; must not be {@code null}
-     * @return a list of item maps in iteration order; never {@code null}
-     * @throws IllegalArgumentException if {@code entities} or {@code namingPolicy} is null, or
-     *         if an element is null or cannot be converted by {@link #toItem(Object, NamingPolicy)}
-     * @throws RuntimeException if a value converter or an entity property accessor fails while encoding an attribute value
-     */
-    static List<Map<String, AttributeValue>> toItem(final Collection<?> entities, final NamingPolicy namingPolicy)
-            throws IllegalArgumentException, RuntimeException {
-        N.checkArgNotNull(entities, cs.entities);
-        N.checkArgNotNull(namingPolicy, cs.namingPolicy);
-
-        final List<Map<String, AttributeValue>> attrsList = batchBuffer(entities);
-
-        for (final Object entity : entities) {
-            attrsList.add(toItem(entity, namingPolicy));
-        }
-
-        return attrsList;
-    }
-
-    /**
-     * Converts a collection of Java objects (entities or maps) into a list of DynamoDB update-item maps
-     * (each value wrapped in an {@link AttributeValueUpdate} with PUT action) using the default
-     * {@link NamingPolicy#CAMEL_CASE} naming policy.
-     *
-     * @param entities the entities, maps, or {@code Object[]} property pairs to convert
-     * @return a list of update-item maps in iteration order; never {@code null}
-     * @throws IllegalArgumentException if {@code entities} is null, or an element is null or cannot be converted by
-     *         {@link #toUpdateItem(Object, NamingPolicy)}
-     * @throws RuntimeException if a value converter or an entity property accessor fails while encoding an attribute value
-     */
-    static List<Map<String, AttributeValueUpdate>> toUpdateItem(final Collection<?> entities) throws IllegalArgumentException, RuntimeException {
-        return toUpdateItem(entities, NamingPolicy.CAMEL_CASE);
-    }
-
-    /**
-     * Converts a collection of Java objects (entities or maps) into a list of DynamoDB update-item maps
-     * (each value wrapped in an {@link AttributeValueUpdate} with PUT action) using the supplied
-     * naming policy.
-     *
-     * @param entities the entities, maps, or {@code Object[]} property pairs to convert
-     * @param namingPolicy naming policy applied to attribute names; must not be {@code null}
-     * @return a list of update-item maps in iteration order; never {@code null}
-     * @throws IllegalArgumentException if {@code entities} or {@code namingPolicy} is null, or
-     *         if an element is null or cannot be converted by {@link #toUpdateItem(Object, NamingPolicy)}
-     * @throws RuntimeException if a value converter or an entity property accessor fails while encoding an attribute value
-     */
-    static List<Map<String, AttributeValueUpdate>> toUpdateItem(final Collection<?> entities, final NamingPolicy namingPolicy)
-            throws IllegalArgumentException, RuntimeException {
-        N.checkArgNotNull(entities, cs.entities);
-        N.checkArgNotNull(namingPolicy, cs.namingPolicy);
-
-        final List<Map<String, AttributeValueUpdate>> attrsList = batchBuffer(entities);
-
-        for (final Object entity : entities) {
-            attrsList.add(toUpdateItem(entity, namingPolicy));
-        }
-
-        return attrsList;
     }
 
     /**
@@ -1629,14 +1535,16 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      *       {@code @Entity} class or a subclass of one, where {@link #toItem(Object)} writes its value: it is such a read-only
      *       property when no field of the same name backs it (a computed value) or it is marked {@code @AccessFieldByMethod},
      *       and is otherwise assigned through that field. In another mutable bean (a plain or {@code @Table} class) it is not a
-     *       property at all, so it is neither written nor read. In a record, a public no-argument instance method named like a getter ({@code getX()}, {@code isX()} or {@code hasX()}) is a property
-     *       too: {@link #toItem(Object)} writes it, and reading an item into the record ignores that attribute, since the canonical
-     *       constructor builds the record from its components alone. A computed getter (one no field backs) of an immutable
-     *       {@code @Entity} bean that is built through a constructor over its field-backed properties only (a constructor that
-     *       also takes the computed property receives the stored value) is treated the same way, as is a property of a builder-based
-     *       bean that its builder has no setter for: written by {@link #toItem(Object)}, ignored on read. An ignored attribute is not decoded or converted, so a stored value that does not fit the getter's
-     *       type cannot fail the item; a dotted attribute whose path starts at such a property of {@code targetClass}, or ends at
-     *       such a property of a nested immutable bean, is ignored the same way.</li>
+     *       property at all, so it is neither written nor read. In a record, a public no-argument instance method named like a
+     *       getter ({@code getX()}, {@code isX()} or {@code hasX()}) is a property too: {@link #toItem(Object)} writes it,
+     *       and reading an item into the record ignores that attribute, since the canonical constructor builds the record
+     *       from its components alone. A computed getter (one no field backs) of an immutable {@code @Entity} bean that is
+     *       built through a constructor over its field-backed properties only (a constructor that also takes the computed
+     *       property receives the stored value) is treated the same way, as is a property of a builder-based bean that its
+     *       builder has no setter for: written by {@link #toItem(Object)}, ignored on read. An ignored attribute is not
+     *       decoded or converted, so a stored value that does not fit the getter's type cannot fail the item; a dotted
+     *       attribute whose path starts at such a property of {@code targetClass}, or ends at such a property of a nested
+     *       immutable bean, is ignored the same way.</li>
      * </ul>
      *
      * <p>An item property declared as {@link AttributeValue} receives the original mutable attribute, including
@@ -1801,18 +1709,6 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
         return decodeAttribute(x, false);
     }
 
-    // The v1 SDK model is mutable. Track only current ancestors by identity, since a shared
-    // value can safely occur in two sibling positions and equals itself traverses the model.
-    private record AttributePath(AttributeValue value, AttributePath parent) {
-        AttributePath {
-            for (AttributePath ancestor = parent; ancestor != null; ancestor = ancestor.parent) {
-                if (ancestor.value == value) {
-                    throw new IllegalArgumentException("Cyclic DynamoDB attribute value");
-                }
-            }
-        }
-    }
-
     private static Object decodeAttribute(final AttributeValue x, final boolean typed) {
         return decodeAttribute(x, typed, null, null);
     }
@@ -1838,7 +1734,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
 
     // Carry the typed-read flag through native lists and maps. Once decoded, S and N are
     // both Strings and an invalid N would be indistinguishable from a wrapper's stored text.
-    private static Object decodeAttribute(final AttributeValue x, final boolean typed, final AttributePath parent, final Type<?> target) {
+    private static Object decodeAttribute(final AttributeValue x, final boolean typed, final ContainerPath parent, final Type<?> target) {
         // A declared SDK slot retains the entire attribute, including an explicit NULL member.
         if (target != null && target.javaType() == AttributeValue.class) {
             return x;
@@ -1883,7 +1779,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
         } else if (N.notEmpty(x.getBS())) {
             return new ArrayList<>(x.getBS());
         } else if (N.notEmpty(x.getL())) {
-            final AttributePath path = new AttributePath(x, parent);
+            final ContainerPath path = new ContainerPath(x, parent);
             final List<AttributeValue> attrVals = x.getL();
             final List<Object> tmp = new ArrayList<>(attrVals.size());
 
@@ -1896,7 +1792,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
             if (elementType != null && isSingletonMapTarget(elementType)) {
                 return singletonList(decodeAttribute(x, typed, parent, elementType));
             }
-            final AttributePath path = new AttributePath(x, parent);
+            final ContainerPath path = new ContainerPath(x, parent);
             final Map<String, AttributeValue> attrMap = x.getM();
             if (target != null && target.isBean() && !target.isMap()) {
                 // Keep the v1 ancestor path and duplicate-name check while deferring property decoding.
@@ -2007,7 +1903,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      * Converts a QueryResult to a list of entities of the specified type.
      *
      * <p>This method extracts items only from the supplied {@code queryResult} and converts
-     * them to {@code targetClass}. It does <i>not</i> follow {@code LastEvaluatedKey} —
+     * them to {@code targetClass}. It does <i>not</i> follow {@code LastEvaluatedKey} -
      * for transparent pagination across pages use {@link #list(QueryRequest, Class)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -2078,7 +1974,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      * Converts a ScanResult to a list of entities of the specified type.
      *
      * <p>This method extracts items only from the supplied {@code scanResult} and converts
-     * them to {@code targetClass}. It does <i>not</i> follow {@code LastEvaluatedKey} —
+     * them to {@code targetClass}. It does <i>not</i> follow {@code LastEvaluatedKey} -
      * use the streaming {@code scan(...)} overloads when you need every matching item.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -2190,7 +2086,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      *
      * <p><b>Single page only:</b> This method operates exclusively on the items already in the
      * supplied {@code queryResult}. It does <i>not</i> follow {@code LastEvaluatedKey} or fetch
-     * subsequent pages — use {@link #query(QueryRequest)} for transparent pagination.</p>
+     * subsequent pages - use {@link #query(QueryRequest)} for transparent pagination.</p>
      *
      * <p>The columns are the attribute names of the items in order of first appearance; an item lacking an attribute gets
      * {@code null} there, so an item without any attribute becomes a row of {@code null}s ({@link #toList(QueryResult, Class)}
@@ -2246,7 +2142,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      *
      * <p><b>Single page only:</b> This method operates exclusively on the items already in the
      * supplied {@code scanResult}. It does <i>not</i> follow {@code LastEvaluatedKey} or fetch
-     * subsequent pages — use {@link #scan(ScanRequest)} (which streams with automatic pagination)
+     * subsequent pages - use {@link #scan(ScanRequest)} (which streams with automatic pagination)
      * if you need every matching item.</p>
      *
      * <p>The columns are the attribute names of the items in order of first appearance; an item lacking an attribute gets
@@ -2364,7 +2260,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      * Strong consistent reads ensure you get the most up-to-date data but consume more
      * read capacity and have higher latency than eventually consistent reads.</p>
      *
-     * <p><b>Read Consistency Options ({@code Boolean} — three-valued):</b></p>
+     * <p><b>Read Consistency Options ({@code Boolean} - three-valued):</b></p>
      * <ul>
      * <li>{@code null} &mdash; <em>not set</em> on the request; DynamoDB applies its default
      *     (eventually consistent reads)</li>
@@ -2557,7 +2453,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      * <p><b>Unprocessed items:</b> If DynamoDB cannot process every key (for example due to size
      * limits or throughput throttling) the remaining keys are reported by
      * {@code BatchGetItemResult.getUnprocessedKeys()}. <em>This method does not auto-retry them</em>;
-     * because it returns only the responses map, any unprocessed keys are silently dropped — as does
+     * because it returns only the responses map, any unprocessed keys are silently dropped - as does
      * every {@code batchGetItem} overload on this executor. Call the underlying client directly
      * ({@code dynamoDBClient().batchGetItem(request)}) when you need to detect and re-issue
      * unprocessed keys with exponential back-off.</p>
@@ -2860,51 +2756,6 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
         N.checkArgNotNull(putItemRequest, cs.putItemRequest);
 
         return dynamoDBClient.putItem(putItemRequest);
-    }
-
-    /**
-     * Package-private overload that converts the supplied entity to a DynamoDB item via
-     * {@link #toItem(Object)} and performs a {@code PutItem}.
-     *
-     * <p>This is intentionally not exposed publicly because the {@code Object} parameter would clash
-     * with {@link #putItem(String, Map)} and create overload-resolution ambiguity for callers
-     * passing a {@code Map}-typed entity. Public callers should serialize their entity via
-     * {@link #toItem(Object)} and use {@link #putItem(String, Map)}, or go through {@link Mapper}.</p>
-     *
-     * @param tableName the name of the DynamoDB table to put the item into; not checked locally: DynamoDB rejects a {@code null} or empty name
-     * @param entity the entity to put; a bean with getter/setter methods, a {@code Map}, or an
-     *               {@code Object[]} of alternating name/value pairs; must not be null
-     * @return the {@link PutItemResult} from the PutItem operation, containing metadata about the operation
-     * @throws IllegalArgumentException if {@code entity} is null or cannot be converted by {@link #toItem(Object)}
-     * @throws RuntimeException if an entity property accessor or value converter fails while constructing the request
-     * @throws AmazonClientException if the SDK cannot send the putItem request or DynamoDB rejects it
-     */
-    PutItemResult putItem(final String tableName, final Object entity) throws IllegalArgumentException, RuntimeException, AmazonClientException {
-        return putItem(tableName, toItem(entity));
-    }
-
-    /**
-     * Package-private overload that converts the supplied entity to a DynamoDB item via
-     * {@link #toItem(Object)}, performs a {@code PutItem}, and applies {@code returnValues}.
-     *
-     * <p>This is intentionally not exposed publicly for the same reason as
-     * {@link #putItem(String, Object)} — the {@code Object} parameter would clash with the
-     * {@code Map}-accepting public entry point. For DynamoDB {@code PutItem} the only valid
-     * {@code returnValues} are {@code "NONE"} (default) and {@code "ALL_OLD"}; the {@code UPDATED_*}
-     * and {@code ALL_NEW} forms apply to {@code UpdateItem}.</p>
-     *
-     * @param tableName the name of the DynamoDB table to put the item into; not checked locally: DynamoDB rejects a {@code null} or empty name
-     * @param entity the entity to put; a bean with getter/setter methods, a {@code Map}, or an
-     *               {@code Object[]} of alternating name/value pairs; must not be null
-     * @param returnValues {@code "NONE"} (default) or {@code "ALL_OLD"} to retrieve the previous item
-     * @return the {@link PutItemResult} from the PutItem operation, containing metadata and optionally the old item
-     * @throws IllegalArgumentException if {@code entity} is null or cannot be converted by {@link #toItem(Object)}
-     * @throws RuntimeException if an entity property accessor or value converter fails while constructing the request
-     * @throws AmazonClientException if the SDK cannot send the putItem request or DynamoDB rejects it
-     */
-    PutItemResult putItem(final String tableName, final Object entity, final String returnValues)
-            throws IllegalArgumentException, RuntimeException, AmazonClientException {
-        return putItem(tableName, toItem(entity), returnValues);
     }
 
     /**
@@ -3276,8 +3127,8 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      * request, this method transparently issues follow-up queries (cloning the request and
      * advancing {@code exclusiveStartKey}) until every page has been read, and returns the
      * concatenated results. If the caller did set a non-empty {@code exclusiveStartKey}, only the single
-     * page is returned — pagination is deferred to the caller. Note that a {@code Limit} set on
-     * the request acts as a page size only — auto-pagination still fetches ALL matching rows.</p>
+     * page is returned - pagination is deferred to the caller. Note that a {@code Limit} set on
+     * the request acts as a page size only - auto-pagination still fetches ALL matching rows.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3499,7 +3350,8 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      * }
      * }</pre>
      *
-     * @param queryRequest the query parameters. Must not be {@code null}.
+     * @param queryRequest the query parameters. Must not be {@code null}. Copied as described in
+     *                     {@link #stream(QueryRequest, Class)}.
      * @return a {@link Stream} of maps representing query results with automatic pagination; fetching or converting items can fail during stream traversal
      * @throws IllegalArgumentException if queryRequest is null
      * @see #stream(QueryRequest, Class)
@@ -3545,7 +3397,9 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      * }</pre>
      *
      * @param <T> the target type for conversion
-     * @param queryRequest the query parameters. Must not be {@code null}.
+     * @param queryRequest the query parameters. Must not be {@code null}. The request and its collections are copied,
+     *                     so they can be reused before the stream is consumed; the {@code Condition} and
+     *                     {@code AttributeValue} objects in them are shared, so do not modify those until then.
      * @param targetClass the class to convert retrieved items to. Must not be {@code null}.
      * @return a {@link Stream} of converted objects with automatic pagination; fetching or converting items can fail during stream traversal
      * @throws IllegalArgumentException if queryRequest is null, or if targetClass is null
@@ -3554,9 +3408,17 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
         N.checkArgNotNull(queryRequest, cs.queryRequest);
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        final PageIterator<QueryResult, AttributeValue> pages = new PageIterator<>(QueryResult::getLastEvaluatedKey, QueryResult::getItems) {
-            private final QueryRequest request = queryRequest.clone();
+        // The pages are requested while the stream is consumed, and clone() shares the caller's maps: a map reused for another
+        // request would change what this stream returns, even between pages. The list setter copies its argument.
+        final QueryRequest request = queryRequest.clone();
+        request.setAttributesToGet(request.getAttributesToGet());
+        request.setKeyConditions(copyOf(request.getKeyConditions()));
+        request.setQueryFilter(copyOf(request.getQueryFilter()));
+        request.setExpressionAttributeNames(copyOf(request.getExpressionAttributeNames()));
+        request.setExpressionAttributeValues(copyOf(request.getExpressionAttributeValues()));
+        request.setExclusiveStartKey(copyOf(request.getExclusiveStartKey()));
 
+        final PageIterator<QueryResult, AttributeValue> pages = new PageIterator<>(QueryResult::getLastEvaluatedKey, QueryResult::getItems) {
             @Override
             protected QueryResult fetchPage(final Map<String, AttributeValue> continuation) {
                 if (continuation != null) {
@@ -3696,7 +3558,8 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      * }   // prints up to 10 item maps; pages are fetched lazily as the stream is consumed
      * }</pre>
      *
-     * @param scanRequest the scan parameters. Must not be {@code null}.
+     * @param scanRequest the scan parameters. Must not be {@code null}. Copied as described in
+     *                    {@link #scan(ScanRequest, Class)}.
      * @return a {@link Stream} of maps representing scan results with automatic pagination; fetching or converting items can fail during stream traversal
      * @throws IllegalArgumentException if scanRequest is null
      */
@@ -3867,7 +3730,9 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      * }</pre>
      *
      * @param <T> the target type for conversion
-     * @param scanRequest the complete scan request with all parameters. Must not be {@code null}.
+     * @param scanRequest the complete scan request with all parameters. Must not be {@code null}. The request and its
+     *                    collections are copied, so they can be reused before the stream is consumed; the {@code Condition}
+     *                    and {@code AttributeValue} objects in them are shared, so do not modify those until then.
      * @param targetClass the class to convert retrieved items to. Must not be {@code null}.
      * @return a {@link Stream} of converted objects with automatic pagination; fetching or converting items can fail during stream traversal
      * @throws IllegalArgumentException if scanRequest or targetClass is null
@@ -3881,6 +3746,13 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
     }
 
     private <T> Stream<T> scanOwned(final ScanRequest ownedRequest, final Class<T> targetClass) {
+        // The request object is ours, but its collections can be the caller's. Copy them, as in stream(QueryRequest, Class).
+        ownedRequest.setAttributesToGet(ownedRequest.getAttributesToGet());
+        ownedRequest.setScanFilter(copyOf(ownedRequest.getScanFilter()));
+        ownedRequest.setExpressionAttributeNames(copyOf(ownedRequest.getExpressionAttributeNames()));
+        ownedRequest.setExpressionAttributeValues(copyOf(ownedRequest.getExpressionAttributeValues()));
+        ownedRequest.setExclusiveStartKey(copyOf(ownedRequest.getExclusiveStartKey()));
+
         final PageIterator<ScanResult, AttributeValue> pages = new PageIterator<>(ScanResult::getLastEvaluatedKey, ScanResult::getItems) {
             @Override
             protected ScanResult fetchPage(final Map<String, AttributeValue> continuation) {
@@ -3895,11 +3767,15 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
         return pages.rows(createRowMapper(targetClass));
     }
 
+    private static <V> Map<String, V> copyOf(final Map<String, V> map) {
+        return map == null ? null : new LinkedHashMap<>(map);
+    }
+
     /**
      * Closes the underlying DynamoDB client and releases its network resources.
      *
      * <p>This delegates to {@link AmazonDynamoDBClient#shutdown()}. Call this method when this
-     * executor — and the {@code AmazonDynamoDBClient} passed into its constructor — is no longer
+     * executor - and the {@code AmazonDynamoDBClient} passed into its constructor - is no longer
      * needed so that HTTP connections, idle thread pools, and socket resources held by the SDK can
      * be released. After calling {@code close()}, the underlying client and any
      * {@link AsyncDynamoDBExecutor} returned by {@link #async()} can no longer be used to make
@@ -3943,7 +3819,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      * on the caller's request object itself, so a request once filled by one mapper names that table afterwards: passing
      * it to a mapper of another table is rejected.
      * For the batch request types ({@link BatchGetItemRequest}, {@link BatchWriteItemRequest}) the
-     * table name is the request-items map key, so those requests are validated only — the mapper
+     * table name is the request-items map key, so those requests are validated only - the mapper
      * rejects entries naming a different table but does not fill anything in.</p>
      *
      * <p>Entity-based key operations validate every ID before contacting DynamoDB. Each ID must
@@ -4122,7 +3998,9 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
         public T getItem(final GetItemRequest getItemRequest) throws IllegalArgumentException, AmazonClientException, RuntimeException {
             N.checkArgNotNull(getItemRequest, cs.getItemRequest);
             final Class<T> targetClass = mapping.readTargetClass();
-            return dynamoDBExecutor.getItem(checkItem(getItemRequest), targetClass);
+            bindTable(getItemRequest.getTableName(), getItemRequest::setTableName);
+
+            return dynamoDBExecutor.getItem(getItemRequest, targetClass);
         }
 
         /**
@@ -4133,7 +4011,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          * more efficient than making individual getItem calls for each entity.</p>
          *
          * <p>DynamoDB limits batch get operations to 100 items per request; this method does NOT split
-         * larger collections automatically — the caller is responsible for batching to stay within the
+         * larger collections automatically - the caller is responsible for batching to stay within the
          * service limit.</p>
          *
          * <p><b>Unprocessed keys:</b> keys that DynamoDB leaves unprocessed (for example under throttling or the 16 MB
@@ -4213,7 +4091,10 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          *         constructed or populated
          */
         public List<T> batchGetItem(final BatchGetItemRequest batchGetItemRequest) throws IllegalArgumentException, AmazonClientException, RuntimeException {
-            return tableRows(dynamoDBExecutor.batchGetItem(checkItem(batchGetItemRequest), mapping.readTargetClass()), tableName);
+            N.checkArgNotNull(batchGetItemRequest, cs.batchGetItemRequest);
+            checkBatchTables(tableName, batchGetItemRequest.getRequestItems());
+
+            return tableRows(dynamoDBExecutor.batchGetItem(batchGetItemRequest, mapping.readTargetClass()), tableName);
         }
 
         /**
@@ -4288,7 +4169,10 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          *         data, conditions, or service limits
          */
         public PutItemResult putItem(final PutItemRequest putItemRequest) throws IllegalArgumentException, AmazonClientException {
-            return dynamoDBExecutor.putItem(checkItem(putItemRequest));
+            N.checkArgNotNull(putItemRequest, cs.putItemRequest);
+            bindTable(putItemRequest.getTableName(), putItemRequest::setTableName);
+
+            return dynamoDBExecutor.putItem(putItemRequest);
         }
 
         /**
@@ -4396,7 +4280,10 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          *         data, conditions, or service limits
          */
         public UpdateItemResult updateItem(final UpdateItemRequest updateItemRequest) throws IllegalArgumentException, AmazonClientException {
-            return dynamoDBExecutor.updateItem(checkItem(updateItemRequest));
+            N.checkArgNotNull(updateItemRequest, cs.updateItemRequest);
+            bindTable(updateItemRequest.getTableName(), updateItemRequest::setTableName);
+
+            return dynamoDBExecutor.updateItem(updateItemRequest);
         }
 
         /**
@@ -4514,7 +4401,10 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          *         data, conditions, or service limits
          */
         public DeleteItemResult deleteItem(final DeleteItemRequest deleteItemRequest) throws IllegalArgumentException, AmazonClientException {
-            return dynamoDBExecutor.deleteItem(checkItem(deleteItemRequest));
+            N.checkArgNotNull(deleteItemRequest, cs.deleteItemRequest);
+            bindTable(deleteItemRequest.getTableName(), deleteItemRequest::setTableName);
+
+            return dynamoDBExecutor.deleteItem(deleteItemRequest);
         }
 
         /**
@@ -4534,7 +4424,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          * <p><b>Unprocessed items:</b> When DynamoDB cannot perform every requested delete (typically
          * due to provisioned throughput throttling or item-size limits) the remaining
          * {@link WriteRequest}s are returned via {@code BatchWriteItemResult.getUnprocessedItems()}.
-         * This method does <em>not</em> retry them automatically — the caller is responsible for
+         * This method does <em>not</em> retry them automatically - the caller is responsible for
          * inspecting the result and re-issuing the unprocessed requests (usually with exponential
          * back-off).</p>
          *
@@ -4574,7 +4464,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          *
          * <p>This method provides complete flexibility by accepting a fully configured BatchWriteItemRequest,
          * allowing you to specify return consumed capacity, item collection metrics, and other advanced
-         * parameters. The request's table entries are validated only — entries naming a different table
+         * parameters. The request's table entries are validated only - entries naming a different table
          * than this mapper's are rejected; the table name is not filled in.</p>
          *
          * <p><b>Usage Examples:</b></p>
@@ -4600,7 +4490,10 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          *         table/key data, conditions, or service limits
          */
         public BatchWriteItemResult batchWriteItem(final BatchWriteItemRequest batchWriteItemRequest) throws IllegalArgumentException, AmazonClientException {
-            return dynamoDBExecutor.batchWriteItem(checkItem(batchWriteItemRequest));
+            N.checkArgNotNull(batchWriteItemRequest, cs.batchWriteItemRequest);
+            checkBatchTables(tableName, batchWriteItemRequest.getRequestItems());
+
+            return dynamoDBExecutor.batchWriteItem(batchWriteItemRequest);
         }
 
         /**
@@ -4642,7 +4535,9 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
         public List<T> list(final QueryRequest queryRequest) throws IllegalArgumentException, AmazonClientException, RuntimeException {
             N.checkArgNotNull(queryRequest, cs.queryRequest);
             final Class<T> targetClass = mapping.readTargetClass();
-            return dynamoDBExecutor.list(checkQueryRequest(queryRequest), targetClass);
+            bindTable(queryRequest.getTableName(), queryRequest::setTableName);
+
+            return dynamoDBExecutor.list(queryRequest, targetClass);
         }
 
         /**
@@ -4693,7 +4588,9 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
         public Dataset query(final QueryRequest queryRequest) throws IllegalArgumentException, AmazonClientException, RuntimeException {
             N.checkArgNotNull(queryRequest, cs.queryRequest);
             final Class<T> targetClass = mapping.readTargetClass();
-            return dynamoDBExecutor.query(checkQueryRequest(queryRequest), targetClass);
+            bindTable(queryRequest.getTableName(), queryRequest::setTableName);
+
+            return dynamoDBExecutor.query(queryRequest, targetClass);
         }
 
         /**
@@ -4740,7 +4637,9 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
         public Stream<T> stream(final QueryRequest queryRequest) throws IllegalArgumentException {
             N.checkArgNotNull(queryRequest, cs.queryRequest);
             final Class<T> targetClass = mapping.readTargetClass();
-            return dynamoDBExecutor.stream(checkQueryRequest(queryRequest), targetClass);
+            bindTable(queryRequest.getTableName(), queryRequest::setTableName);
+
+            return dynamoDBExecutor.stream(queryRequest, targetClass);
         }
 
         /**
@@ -4885,7 +4784,9 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
         public Stream<T> scan(final ScanRequest scanRequest) throws IllegalArgumentException {
             N.checkArgNotNull(scanRequest, cs.scanRequest);
             final Class<T> targetClass = mapping.readTargetClass();
-            return dynamoDBExecutor.scan(checkScanRequest(scanRequest), targetClass);
+            bindTable(scanRequest.getTableName(), scanRequest::setTableName);
+
+            return dynamoDBExecutor.scan(scanRequest, targetClass);
         }
 
         /**
@@ -4979,129 +4880,16 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
         }
 
         /**
-         * Checks the request and applies this mapper's table name when none is specified.
+         * Applies this mapper's table name to a request that names no table, or checks the table it names.
          *
-         * @throws IllegalArgumentException if the request is null or specifies a table name different from this mapper's table
+         * @throws IllegalArgumentException if the request names a table different from this mapper's table
          */
-        private GetItemRequest checkItem(final GetItemRequest getItemRequest) throws IllegalArgumentException {
-            N.checkArgNotNull(getItemRequest, cs.getItemRequest);
-
-            if (Strings.isEmpty(getItemRequest.getTableName())) {
-                getItemRequest.setTableName(tableName);
+        private void bindTable(final String requestedName, final Consumer<String> tableNameSetter) throws IllegalArgumentException {
+            if (Strings.isEmpty(requestedName)) {
+                tableNameSetter.accept(tableName);
             } else {
-                checkTableName(tableName, getItemRequest.getTableName());
+                checkTableName(tableName, requestedName);
             }
-
-            return getItemRequest;
-        }
-
-        /**
-         * Checks the request, validating that every table name in the request-items map matches this
-         * mapper's table; nothing is filled in.
-         *
-         * @throws IllegalArgumentException if the request is null or specifies a table name different from this mapper's table
-         */
-        private BatchGetItemRequest checkItem(final BatchGetItemRequest batchGetItemRequest) throws IllegalArgumentException {
-            N.checkArgNotNull(batchGetItemRequest, cs.batchGetItemRequest);
-            checkBatchTables(tableName, batchGetItemRequest.getRequestItems());
-            return batchGetItemRequest;
-        }
-
-        /**
-         * Checks the request, validating that every table name in the request-items map matches this
-         * mapper's table; nothing is filled in.
-         *
-         * @throws IllegalArgumentException if the request is null or specifies a table name different from this mapper's table
-         */
-        private BatchWriteItemRequest checkItem(final BatchWriteItemRequest batchWriteItemRequest) throws IllegalArgumentException {
-            N.checkArgNotNull(batchWriteItemRequest, cs.batchWriteItemRequest);
-            checkBatchTables(tableName, batchWriteItemRequest.getRequestItems());
-            return batchWriteItemRequest;
-        }
-
-        /**
-         * Checks the request and applies this mapper's table name when none is specified.
-         *
-         * @throws IllegalArgumentException if the request is null or specifies a table name different from this mapper's table
-         */
-        private PutItemRequest checkItem(final PutItemRequest putItemRequest) throws IllegalArgumentException {
-            N.checkArgNotNull(putItemRequest, cs.putItemRequest);
-
-            if (Strings.isEmpty(putItemRequest.getTableName())) {
-                putItemRequest.setTableName(tableName);
-            } else {
-                checkTableName(tableName, putItemRequest.getTableName());
-            }
-
-            return putItemRequest;
-        }
-
-        /**
-         * Checks the request and applies this mapper's table name when none is specified.
-         *
-         * @throws IllegalArgumentException if the request is null or specifies a table name different from this mapper's table
-         */
-        private UpdateItemRequest checkItem(final UpdateItemRequest updateItemRequest) throws IllegalArgumentException {
-            N.checkArgNotNull(updateItemRequest, cs.updateItemRequest);
-
-            if (Strings.isEmpty(updateItemRequest.getTableName())) {
-                updateItemRequest.setTableName(tableName);
-            } else {
-                checkTableName(tableName, updateItemRequest.getTableName());
-            }
-
-            return updateItemRequest;
-        }
-
-        /**
-         * Checks the request and applies this mapper's table name when none is specified.
-         *
-         * @throws IllegalArgumentException if the request is null or specifies a table name different from this mapper's table
-         */
-        private DeleteItemRequest checkItem(final DeleteItemRequest deleteItemRequest) throws IllegalArgumentException {
-            N.checkArgNotNull(deleteItemRequest, cs.deleteItemRequest);
-
-            if (Strings.isEmpty(deleteItemRequest.getTableName())) {
-                deleteItemRequest.setTableName(tableName);
-            } else {
-                checkTableName(tableName, deleteItemRequest.getTableName());
-            }
-
-            return deleteItemRequest;
-        }
-
-        /**
-         * Checks the request and applies this mapper's table name when none is specified.
-         *
-         * @throws IllegalArgumentException if the request is null or specifies a table name different from this mapper's table
-         */
-        private QueryRequest checkQueryRequest(final QueryRequest queryRequest) throws IllegalArgumentException {
-            N.checkArgNotNull(queryRequest, cs.queryRequest);
-
-            if (Strings.isEmpty(queryRequest.getTableName())) {
-                queryRequest.setTableName(tableName);
-            } else {
-                checkTableName(tableName, queryRequest.getTableName());
-            }
-
-            return queryRequest;
-        }
-
-        /**
-         * Checks the request and applies this mapper's table name when none is specified.
-         *
-         * @throws IllegalArgumentException if the request is null or specifies a table name different from this mapper's table
-         */
-        private ScanRequest checkScanRequest(final ScanRequest scanRequest) throws IllegalArgumentException {
-            N.checkArgNotNull(scanRequest, cs.scanRequest);
-
-            if (Strings.isEmpty(scanRequest.getTableName())) {
-                scanRequest.setTableName(tableName);
-            } else {
-                checkTableName(tableName, scanRequest.getTableName());
-            }
-
-            return scanRequest;
         }
     }
 
@@ -5109,7 +4897,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      * Static factory helpers that build single-attribute {@link Condition} maps consumable by the
      * legacy v1 {@code ScanRequest.withScanFilter(...)} and {@code QueryRequest.withQueryFilter(...)} APIs.
      *
-     * <p>Each method returns a {@code Map<String, Condition>} containing exactly one entry — the
+     * <p>Each method returns a {@code Map<String, Condition>} containing exactly one entry - the
      * attribute name and a {@code Condition} carrying the chosen {@link ComparisonOperator} and the
      * supplied operand(s) converted via {@link #toAttributeValue(Object)}. The map is intended to be
      * passed directly to the scan/query overloads on {@link DynamoDBExecutor}.</p>
@@ -5122,13 +4910,32 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      */
     public static final class Filters {
         private Filters() {
-            // utility class — not instantiable
+            // utility class - not instantiable
         }
 
-        private static Map<String, Condition> singleConditionMap(final String attrName, final Condition condition) {
+        private static Map<String, Condition> single(final String attrName, final ComparisonOperator operator, final Object... operands) {
             final Map<String, Condition> map = N.newLinkedHashMap(1);
-            map.put(attrName, condition);
+            put(map, attrName, operator, operands);
             return map;
+        }
+
+        // NULL and NOT_NULL take no operand. Their value list stays null instead of being sent empty.
+        private static void put(final Map<String, Condition> output, final String attrName, final ComparisonOperator operator, final Object... operands) {
+            N.checkArgNotEmpty(attrName, cs.attrName);
+
+            final Condition condition = new Condition().withComparisonOperator(operator);
+
+            if (operands.length > 0) {
+                final List<AttributeValue> values = new ArrayList<>(operands.length);
+
+                for (final Object operand : operands) {
+                    values.add(toAttributeValue(operand));
+                }
+
+                condition.setAttributeValueList(values);
+            }
+
+            output.put(attrName, condition);
         }
 
         /**
@@ -5149,10 +4956,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          * @throws RuntimeException if a value converter or an entity property accessor fails while encoding an attribute value
          */
         public static Map<String, Condition> eq(final String attrName, final Object attrValue) throws IllegalArgumentException, RuntimeException {
-            N.checkArgNotEmpty(attrName, cs.attrName);
-
-            return singleConditionMap(attrName,
-                    new Condition().withComparisonOperator(ComparisonOperator.EQ).withAttributeValueList(toAttributeValue(attrValue)));
+            return single(attrName, ComparisonOperator.EQ, attrValue);
         }
 
         /**
@@ -5173,10 +4977,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          * @throws RuntimeException if a value converter or an entity property accessor fails while encoding an attribute value
          */
         public static Map<String, Condition> ne(final String attrName, final Object attrValue) throws IllegalArgumentException, RuntimeException {
-            N.checkArgNotEmpty(attrName, cs.attrName);
-
-            return singleConditionMap(attrName,
-                    new Condition().withComparisonOperator(ComparisonOperator.NE).withAttributeValueList(toAttributeValue(attrValue)));
+            return single(attrName, ComparisonOperator.NE, attrValue);
         }
 
         /**
@@ -5197,10 +4998,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          * @throws RuntimeException if a value converter or an entity property accessor fails while encoding an attribute value
          */
         public static Map<String, Condition> gt(final String attrName, final Object attrValue) throws IllegalArgumentException, RuntimeException {
-            N.checkArgNotEmpty(attrName, cs.attrName);
-
-            return singleConditionMap(attrName,
-                    new Condition().withComparisonOperator(ComparisonOperator.GT).withAttributeValueList(toAttributeValue(attrValue)));
+            return single(attrName, ComparisonOperator.GT, attrValue);
         }
 
         /**
@@ -5221,10 +5019,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          * @throws RuntimeException if a value converter or an entity property accessor fails while encoding an attribute value
          */
         public static Map<String, Condition> ge(final String attrName, final Object attrValue) throws IllegalArgumentException, RuntimeException {
-            N.checkArgNotEmpty(attrName, cs.attrName);
-
-            return singleConditionMap(attrName,
-                    new Condition().withComparisonOperator(ComparisonOperator.GE).withAttributeValueList(toAttributeValue(attrValue)));
+            return single(attrName, ComparisonOperator.GE, attrValue);
         }
 
         /**
@@ -5245,10 +5040,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          * @throws RuntimeException if a value converter or an entity property accessor fails while encoding an attribute value
          */
         public static Map<String, Condition> lt(final String attrName, final Object attrValue) throws IllegalArgumentException, RuntimeException {
-            N.checkArgNotEmpty(attrName, cs.attrName);
-
-            return singleConditionMap(attrName,
-                    new Condition().withComparisonOperator(ComparisonOperator.LT).withAttributeValueList(toAttributeValue(attrValue)));
+            return single(attrName, ComparisonOperator.LT, attrValue);
         }
 
         /**
@@ -5269,10 +5061,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          * @throws RuntimeException if a value converter or an entity property accessor fails while encoding an attribute value
          */
         public static Map<String, Condition> le(final String attrName, final Object attrValue) throws IllegalArgumentException, RuntimeException {
-            N.checkArgNotEmpty(attrName, cs.attrName);
-
-            return singleConditionMap(attrName,
-                    new Condition().withComparisonOperator(ComparisonOperator.LE).withAttributeValueList(toAttributeValue(attrValue)));
+            return single(attrName, ComparisonOperator.LE, attrValue);
         }
 
         /**
@@ -5295,10 +5084,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          */
         public static Map<String, Condition> bt(final String attrName, final Object minAttrValue, final Object maxAttrValue)
                 throws IllegalArgumentException, RuntimeException {
-            N.checkArgNotEmpty(attrName, cs.attrName);
-
-            return singleConditionMap(attrName, new Condition().withComparisonOperator(ComparisonOperator.BETWEEN)
-                    .withAttributeValueList(toAttributeValue(minAttrValue), toAttributeValue(maxAttrValue)));
+            return single(attrName, ComparisonOperator.BETWEEN, minAttrValue, maxAttrValue);
         }
 
         /**
@@ -5319,9 +5105,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          * @throws IllegalArgumentException if {@code attrName} is null or empty
          */
         public static Map<String, Condition> isNull(final String attrName) throws IllegalArgumentException {
-            N.checkArgNotEmpty(attrName, cs.attrName);
-
-            return singleConditionMap(attrName, new Condition().withComparisonOperator(ComparisonOperator.NULL));
+            return single(attrName, ComparisonOperator.NULL);
         }
 
         /**
@@ -5340,9 +5124,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          * @throws IllegalArgumentException if {@code attrName} is null or empty
          */
         public static Map<String, Condition> notNull(final String attrName) throws IllegalArgumentException {
-            N.checkArgNotEmpty(attrName, cs.attrName);
-
-            return singleConditionMap(attrName, new Condition().withComparisonOperator(ComparisonOperator.NOT_NULL));
+            return single(attrName, ComparisonOperator.NOT_NULL);
         }
 
         /**
@@ -5364,10 +5146,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          * @throws RuntimeException if a value converter or an entity property accessor fails while encoding an attribute value
          */
         public static Map<String, Condition> contains(final String attrName, final Object attrValue) throws IllegalArgumentException, RuntimeException {
-            N.checkArgNotEmpty(attrName, cs.attrName);
-
-            return singleConditionMap(attrName,
-                    new Condition().withComparisonOperator(ComparisonOperator.CONTAINS).withAttributeValueList(toAttributeValue(attrValue)));
+            return single(attrName, ComparisonOperator.CONTAINS, attrValue);
         }
 
         /**
@@ -5389,10 +5168,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          * @throws RuntimeException if a value converter or an entity property accessor fails while encoding an attribute value
          */
         public static Map<String, Condition> notContains(final String attrName, final Object attrValue) throws IllegalArgumentException, RuntimeException {
-            N.checkArgNotEmpty(attrName, cs.attrName);
-
-            return singleConditionMap(attrName,
-                    new Condition().withComparisonOperator(ComparisonOperator.NOT_CONTAINS).withAttributeValueList(toAttributeValue(attrValue)));
+            return single(attrName, ComparisonOperator.NOT_CONTAINS, attrValue);
         }
 
         /**
@@ -5414,10 +5190,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          * @throws RuntimeException if a value converter or an entity property accessor fails while encoding an attribute value
          */
         public static Map<String, Condition> beginsWith(final String attrName, final Object attrValue) throws IllegalArgumentException, RuntimeException {
-            N.checkArgNotEmpty(attrName, cs.attrName);
-
-            return singleConditionMap(attrName,
-                    new Condition().withComparisonOperator(ComparisonOperator.BEGINS_WITH).withAttributeValueList(toAttributeValue(attrValue)));
+            return single(attrName, ComparisonOperator.BEGINS_WITH, attrValue);
         }
 
         /**
@@ -5485,15 +5258,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
             N.checkArgNotEmpty(attrName, cs.attrName);
             N.checkArgNotEmpty(attrValues, cs.attrValues);
 
-            final AttributeValue[] attributeValueList = new AttributeValue[attrValues.length];
-
-            for (int i = 0, len = attrValues.length; i < len; i++) {
-                attributeValueList[i] = toAttributeValue(attrValues[i]);
-            }
-
-            final Condition cond = new Condition().withComparisonOperator(ComparisonOperator.IN).withAttributeValueList(attributeValueList);
-
-            output.put(attrName, cond);
+            put(output, attrName, ComparisonOperator.IN, attrValues);
         }
 
         /**
@@ -5552,7 +5317,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      *
      * <p>Because the underlying map is keyed by attribute name, adding a second condition for the
      * same attribute will overwrite the first. Instances are <em>not</em> thread-safe and are
-     * single-use — see {@link #build()} for the drain-on-build contract.</p>
+     * single-use - see {@link #build()} for the drain-on-build contract.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -5576,6 +5341,13 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
             if (condMap == null) {
                 throw new IllegalStateException("This condition builder has already been built");
             }
+        }
+
+        private ConditionBuilder add(final String attrName, final ComparisonOperator operator, final Object... operands) {
+            assertNotBuilt();
+            Filters.put(condMap, attrName, operator, operands);
+
+            return this;
         }
 
         /**
@@ -5624,12 +5396,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          * @throws RuntimeException if a value converter or an entity property accessor fails while encoding an attribute value
          */
         public ConditionBuilder eq(final String attrName, final Object attrValue) throws IllegalStateException, IllegalArgumentException, RuntimeException {
-            assertNotBuilt();
-            N.checkArgNotEmpty(attrName, cs.attrName);
-
-            condMap.put(attrName, new Condition().withComparisonOperator(ComparisonOperator.EQ).withAttributeValueList(toAttributeValue(attrValue)));
-
-            return this;
+            return add(attrName, ComparisonOperator.EQ, attrValue);
         }
 
         /**
@@ -5654,12 +5421,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          * @throws RuntimeException if a value converter or an entity property accessor fails while encoding an attribute value
          */
         public ConditionBuilder ne(final String attrName, final Object attrValue) throws IllegalStateException, IllegalArgumentException, RuntimeException {
-            assertNotBuilt();
-            N.checkArgNotEmpty(attrName, cs.attrName);
-
-            condMap.put(attrName, new Condition().withComparisonOperator(ComparisonOperator.NE).withAttributeValueList(toAttributeValue(attrValue)));
-
-            return this;
+            return add(attrName, ComparisonOperator.NE, attrValue);
         }
 
         /**
@@ -5680,12 +5442,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          * @throws RuntimeException if a value converter or an entity property accessor fails while encoding an attribute value
          */
         public ConditionBuilder gt(final String attrName, final Object attrValue) throws IllegalStateException, IllegalArgumentException, RuntimeException {
-            assertNotBuilt();
-            N.checkArgNotEmpty(attrName, cs.attrName);
-
-            condMap.put(attrName, new Condition().withComparisonOperator(ComparisonOperator.GT).withAttributeValueList(toAttributeValue(attrValue)));
-
-            return this;
+            return add(attrName, ComparisonOperator.GT, attrValue);
         }
 
         /**
@@ -5706,12 +5463,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          * @throws RuntimeException if a value converter or an entity property accessor fails while encoding an attribute value
          */
         public ConditionBuilder ge(final String attrName, final Object attrValue) throws IllegalStateException, IllegalArgumentException, RuntimeException {
-            assertNotBuilt();
-            N.checkArgNotEmpty(attrName, cs.attrName);
-
-            condMap.put(attrName, new Condition().withComparisonOperator(ComparisonOperator.GE).withAttributeValueList(toAttributeValue(attrValue)));
-
-            return this;
+            return add(attrName, ComparisonOperator.GE, attrValue);
         }
 
         /**
@@ -5732,12 +5484,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          * @throws RuntimeException if a value converter or an entity property accessor fails while encoding an attribute value
          */
         public ConditionBuilder lt(final String attrName, final Object attrValue) throws IllegalStateException, IllegalArgumentException, RuntimeException {
-            assertNotBuilt();
-            N.checkArgNotEmpty(attrName, cs.attrName);
-
-            condMap.put(attrName, new Condition().withComparisonOperator(ComparisonOperator.LT).withAttributeValueList(toAttributeValue(attrValue)));
-
-            return this;
+            return add(attrName, ComparisonOperator.LT, attrValue);
         }
 
         /**
@@ -5758,12 +5505,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          * @throws RuntimeException if a value converter or an entity property accessor fails while encoding an attribute value
          */
         public ConditionBuilder le(final String attrName, final Object attrValue) throws IllegalStateException, IllegalArgumentException, RuntimeException {
-            assertNotBuilt();
-            N.checkArgNotEmpty(attrName, cs.attrName);
-
-            condMap.put(attrName, new Condition().withComparisonOperator(ComparisonOperator.LE).withAttributeValueList(toAttributeValue(attrValue)));
-
-            return this;
+            return add(attrName, ComparisonOperator.LE, attrValue);
         }
 
         /**
@@ -5786,13 +5528,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          */
         public ConditionBuilder bt(final String attrName, final Object minAttrValue, final Object maxAttrValue)
                 throws IllegalStateException, IllegalArgumentException, RuntimeException {
-            assertNotBuilt();
-            N.checkArgNotEmpty(attrName, cs.attrName);
-
-            condMap.put(attrName, new Condition().withComparisonOperator(ComparisonOperator.BETWEEN)
-                    .withAttributeValueList(toAttributeValue(minAttrValue), toAttributeValue(maxAttrValue)));
-
-            return this;
+            return add(attrName, ComparisonOperator.BETWEEN, minAttrValue, maxAttrValue);
         }
 
         /**
@@ -5812,12 +5548,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          * @throws IllegalArgumentException if {@code attrName} is null or empty
          */
         public ConditionBuilder isNull(final String attrName) throws IllegalStateException, IllegalArgumentException {
-            assertNotBuilt();
-            N.checkArgNotEmpty(attrName, cs.attrName);
-
-            condMap.put(attrName, new Condition().withComparisonOperator(ComparisonOperator.NULL));
-
-            return this;
+            return add(attrName, ComparisonOperator.NULL);
         }
 
         /**
@@ -5836,12 +5567,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          * @throws IllegalArgumentException if {@code attrName} is null or empty
          */
         public ConditionBuilder notNull(final String attrName) throws IllegalStateException, IllegalArgumentException {
-            assertNotBuilt();
-            N.checkArgNotEmpty(attrName, cs.attrName);
-
-            condMap.put(attrName, new Condition().withComparisonOperator(ComparisonOperator.NOT_NULL));
-
-            return this;
+            return add(attrName, ComparisonOperator.NOT_NULL);
         }
 
         /**
@@ -5864,12 +5590,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          */
         public ConditionBuilder contains(final String attrName, final Object attrValue)
                 throws IllegalStateException, IllegalArgumentException, RuntimeException {
-            assertNotBuilt();
-            N.checkArgNotEmpty(attrName, cs.attrName);
-
-            condMap.put(attrName, new Condition().withComparisonOperator(ComparisonOperator.CONTAINS).withAttributeValueList(toAttributeValue(attrValue)));
-
-            return this;
+            return add(attrName, ComparisonOperator.CONTAINS, attrValue);
         }
 
         /**
@@ -5892,12 +5613,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          */
         public ConditionBuilder notContains(final String attrName, final Object attrValue)
                 throws IllegalStateException, IllegalArgumentException, RuntimeException {
-            assertNotBuilt();
-            N.checkArgNotEmpty(attrName, cs.attrName);
-
-            condMap.put(attrName, new Condition().withComparisonOperator(ComparisonOperator.NOT_CONTAINS).withAttributeValueList(toAttributeValue(attrValue)));
-
-            return this;
+            return add(attrName, ComparisonOperator.NOT_CONTAINS, attrValue);
         }
 
         /**
@@ -5920,12 +5636,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          */
         public ConditionBuilder beginsWith(final String attrName, final Object attrValue)
                 throws IllegalStateException, IllegalArgumentException, RuntimeException {
-            assertNotBuilt();
-            N.checkArgNotEmpty(attrName, cs.attrName);
-
-            condMap.put(attrName, new Condition().withComparisonOperator(ComparisonOperator.BEGINS_WITH).withAttributeValueList(toAttributeValue(attrValue)));
-
-            return this;
+            return add(attrName, ComparisonOperator.BEGINS_WITH, attrValue);
         }
 
         /**

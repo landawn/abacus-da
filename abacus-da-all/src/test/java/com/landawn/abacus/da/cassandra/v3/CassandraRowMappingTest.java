@@ -9,6 +9,11 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.time.DateTimeException;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalTime;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -26,6 +31,7 @@ import com.datastax.driver.core.ResultSetFuture;
 import com.datastax.driver.core.Row;
 import com.datastax.driver.core.SimpleStatement;
 import com.datastax.driver.core.Statement;
+import com.datastax.driver.core.UserType;
 import com.landawn.abacus.query.Filters;
 
 class CassandraRowMappingTest {
@@ -132,6 +138,51 @@ class CassandraRowMappingTest {
         }
     }
 
+    @Test
+    void primitivePropertiesKeepBoxedValuesAndConvertOtherTypes() {
+        final String[] names = { "count", "ratio", "active" };
+        final ResultSet rows = result(row(names, 7L, 1.5, true), row(names, 5, 2, "true"), row(names, "9", "0.5", 0), row(names, null, null, null));
+        final var data = CassandraExecutor.extractData(rows, Primitives.class);
+        // The cells hold the wrapper of the property type whether or not the decoded value needed a conversion.
+        assertEquals(Arrays.asList(7L, 5L, 9L, null), data.getColumn("count"));
+        assertEquals(Arrays.asList(1.5, 2.0, 0.5, null), data.getColumn("ratio"));
+        assertEquals(Arrays.asList(true, true, false, null), data.getColumn("active"));
+
+        final List<Primitives> beans = CassandraExecutor.toList(rows, Primitives.class);
+        assertEquals(List.of(7L, 5L, 9L, 0L), beans.stream().map(Primitives::getCount).toList());
+        assertEquals(List.of(1.5, 2.0, 0.5, 0.0), beans.stream().map(Primitives::getRatio).toList());
+        assertEquals(List.of(true, true, false, false), beans.stream().map(Primitives::isActive).toList());
+    }
+
+    @Test
+    void timeIsNoDate() {
+        final Row row = mock(Row.class);
+        final ColumnDefinitions columns = mock(ColumnDefinitions.class);
+        when(row.getColumnDefinitions()).thenReturn(columns);
+        when(columns.size()).thenReturn(1);
+        when(columns.getName(0)).thenReturn("day");
+        final LocalTime time = LocalTime.of(1, 2, 3, 456);
+        final UserType type = CassandraBindingTestSupport.userType(CassandraBindingTestSupport.REGISTRY, "event", "day", DataType.time());
+
+        // The Long nanoseconds must not be read as epoch milliseconds: 01:02:03 would become a day in 2087.
+        when(columns.getType(0)).thenReturn(DataType.time());
+        when(row.getObject(0)).thenReturn(time.toNanoOfDay());
+        assertThrows(DateTimeException.class, () -> CassandraExecutor.toEntity(row, Day.class));
+        assertThrows(DateTimeException.class, () -> CassandraExecutor.toList(result(row), Day.class));
+        assertThrows(DateTimeException.class, () -> CassandraExecutor.extractData(result(row), Day.class));
+        assertThrows(DateTimeException.class, () -> CassandraExecutor.toList(result(row), LocalDate.class));
+
+        when(columns.getType(0)).thenReturn(type);
+        when(row.getObject(0)).thenReturn(type.newValue().setTime(0, time.toNanoOfDay()));
+        assertThrows(DateTimeException.class, () -> CassandraExecutor.toList(result(row), Day.class));
+
+        // A bigint keeps its reading as epoch milliseconds.
+        when(columns.getType(0)).thenReturn(DataType.bigint());
+        when(row.getObject(0)).thenReturn(time.toNanoOfDay());
+        assertEquals(Instant.ofEpochMilli(time.toNanoOfDay()).atZone(ZoneId.systemDefault()).toLocalDate(),
+                CassandraExecutor.toEntity(row, Day.class).getDay());
+    }
+
     private static Row row(final String[] names, final Object... values) {
         final Row row = mock(Row.class);
         final ColumnDefinitions columns = mock(ColumnDefinitions.class);
@@ -155,6 +206,48 @@ class CassandraRowMappingTest {
         when(result.one()).thenReturn(rows[0]);
         when(result.isExhausted()).thenReturn(rows.length == 1);
         return result;
+    }
+
+    public static class Primitives {
+        private long count;
+        private double ratio;
+        private boolean active;
+
+        public long getCount() {
+            return count;
+        }
+
+        public void setCount(final long count) {
+            this.count = count;
+        }
+
+        public double getRatio() {
+            return ratio;
+        }
+
+        public void setRatio(final double ratio) {
+            this.ratio = ratio;
+        }
+
+        public boolean isActive() {
+            return active;
+        }
+
+        public void setActive(final boolean active) {
+            this.active = active;
+        }
+    }
+
+    public static class Day {
+        private LocalDate day;
+
+        public LocalDate getDay() {
+            return day;
+        }
+
+        public void setDay(final LocalDate day) {
+            this.day = day;
+        }
     }
 
     public static class Child {
@@ -364,7 +457,7 @@ class CassandraRowMappingTest {
         final List<com.datastax.driver.core.UserType.Field> fields = new ArrayList<>();
 
         for (int i = 0; i < fieldNamesAndTypes.length; i += 2) {
-            fields.add(fieldConstructor.newInstance((String) fieldNamesAndTypes[i], (DataType) fieldNamesAndTypes[i + 1]));
+            fields.add(fieldConstructor.newInstance(fieldNamesAndTypes[i], fieldNamesAndTypes[i + 1]));
         }
 
         final var typeConstructor = com.datastax.driver.core.UserType.class.getDeclaredConstructor(String.class, String.class, boolean.class,

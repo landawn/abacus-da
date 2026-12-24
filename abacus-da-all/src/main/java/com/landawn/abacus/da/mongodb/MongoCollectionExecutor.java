@@ -1027,9 +1027,7 @@ public final class MongoCollectionExecutor {
         N.checkArgNotNull(filter, cs.filter);
         N.checkArgNotNull(rowType, cs.rowType);
 
-        final FindIterable<Document> findIterable = query(selectPropNames, filter, sort, 0, 1);
-
-        return findIterable == null ? Optional.empty() : Optional.ofNullable(toEntity(findIterable.first(), rowType, selectPropNames));
+        return Optional.ofNullable(toEntity(rowType, selectPropNames).apply(query(selectPropNames, filter, sort, 0, 1).first()));
     }
 
     /**
@@ -1079,9 +1077,7 @@ public final class MongoCollectionExecutor {
         N.checkArgNotNull(filter, cs.filter);
         N.checkArgNotNull(rowType, cs.rowType);
 
-        final FindIterable<Document> findIterable = executeQuery(projection, filter, sort, 0, 1);
-
-        return findIterable == null ? Optional.empty() : Optional.ofNullable(toEntity(findIterable.first(), rowType));
+        return Optional.ofNullable(toEntity(executeQuery(projection, filter, sort, 0, 1).first(), rowType));
     }
 
     /**
@@ -1382,7 +1378,7 @@ public final class MongoCollectionExecutor {
      * that has only its {@code _id} (for example because it lacks the projected field) yields {@code null} (the
      * primitive default, such as {@code 0}, for a primitive class token such as {@code int.class}) when another
      * returned document has the projected field, but its converted {@code _id} when none does. Use
-     * {@link #list(Collection, Bson, Bson, Class)} to always get {@code null} for a missing field of a single-value
+     * {@link #list(Collection, Bson, Bson, Class)} to always get that {@code null} or default for a missing field of a single-value
      * {@code rowType}. An object-array or {@link Collection} {@code rowType} is read the same way, from the sole
      * non-{@code _id} field (unlike {@code findFirst} and {@code stream}, which return each document's field values
      * positionally for such a type), but that advice does not apply to it: every {@code list} overload, the
@@ -1428,7 +1424,7 @@ public final class MongoCollectionExecutor {
      * that has only its {@code _id} (for example because it lacks the projected field) yields {@code null} (the
      * primitive default, such as {@code 0}, for a primitive class token such as {@code int.class}) when another
      * returned document has the projected field, but its converted {@code _id} when none does. Use
-     * {@link #list(Collection, Bson, Bson, int, int, Class)} to always get {@code null} for a missing field of a single-value
+     * {@link #list(Collection, Bson, Bson, int, int, Class)} to always get that {@code null} or default for a missing field of a single-value
      * {@code rowType}. An object-array or {@link Collection} {@code rowType} is read the same way, from the sole
      * non-{@code _id} field (unlike {@code findFirst} and {@code stream}, which return each document's field values
      * positionally for such a type), but that advice does not apply to it: every {@code list} overload, the
@@ -1821,7 +1817,7 @@ public final class MongoCollectionExecutor {
      *
      * <p><b>Empty vs. present semantics:</b> {@code Nullable.empty()} is returned when no nonempty
      * document matches the filter. When a nonempty document matches, the returned {@code Nullable} is
-     * <i>present</i> and holds the converted value — which itself may be {@code null} if the field is
+     * <i>present</i> and holds the converted value, which itself may be {@code null} if the field is
      * absent on the matched document or the stored field value is null ({@code Nullable.of(null)}).
      * {@link Nullable} preserves the distinction between "no nonempty document matched" and "document matched but
      * value is null"; callers can use {@link Nullable#isPresent()} and {@link Nullable#isNotNull()}
@@ -1862,7 +1858,7 @@ public final class MongoCollectionExecutor {
      *
      * <p><b>Empty vs. present semantics:</b> {@code Nullable.empty()} is returned when no nonempty
      * document matches the filter. When a nonempty document matches, the returned {@code Nullable} is
-     * <i>present</i> and holds the converted value — which itself may be {@code null} if the field is
+     * <i>present</i> and holds the converted value, which itself may be {@code null} if the field is
      * absent on the matched document or the stored field value is null ({@code Nullable.of(null)}),
      * preserving the distinction between "no nonempty document matched" and "document matched but value is null".</p>
      *
@@ -1903,7 +1899,7 @@ public final class MongoCollectionExecutor {
      *
      * <p><b>Empty vs. present semantics:</b> {@code Nullable.empty()} is returned when no nonempty
      * document matches the filter. When a nonempty document matches, the returned {@code Nullable} is
-     * <i>present</i> and holds the converted value — which itself may be {@code null} if the field is
+     * <i>present</i> and holds the converted value, which itself may be {@code null} if the field is
      * absent on the matched document or the stored field value is null ({@code Nullable.of(null)}),
      * preserving the distinction between "no nonempty document matched" and "document matched but value is null".</p>
      *
@@ -1992,30 +1988,9 @@ public final class MongoCollectionExecutor {
         N.checkArgNotNull(filter, cs.filter);
         N.checkArgNotNull(valueType, cs.valueType);
 
-        final FindIterable<Document> findIterable = query(Collections.singletonList(propName), filter, null, 0, 1);
+        final Document doc = query(Collections.singletonList(propName), filter, null, 0, 1).first();
 
-        final Document doc = findIterable.first();
-
-        return N.isEmpty(doc) ? Nullable.empty() : Nullable.of(MongoDBBase.convertBsonValue(getPropValueByPath(doc, propName), valueType));
-    }
-
-    // Document.get does a flat key lookup, but a dotted path like "address.city" is a valid projection:
-    // the server returns {address: {city: ...}}, so the nested value must be resolved via getEmbedded.
-    /**
-     * Reads a property directly or follows its dotted path through embedded Documents.
-     *
-     * @param doc the source document
-     * @param propName the property name or dotted path
-     * @return the selected value, or null if the path is absent
-     * @throws IllegalArgumentException if {@code propName} is null
-     * @throws NullPointerException if {@code doc} is null (callers only pass returned documents)
-     * @throws ClassCastException if a dotted property path traverses a non-null value that is not a Document
-     */
-    private static Object getPropValueByPath(final Document doc, final String propName)
-            throws IllegalArgumentException, NullPointerException, ClassCastException {
-        N.checkArgNotNull(propName, cs.propName);
-
-        return propName.indexOf('.') < 0 ? doc.get(propName) : doc.getEmbedded(MongoDBBase.splitPath(propName), Object.class);
+        return N.isEmpty(doc) ? Nullable.empty() : Nullable.of(singleFieldScalarMapper(propName, valueType).apply(doc));
     }
 
     /**
@@ -2447,16 +2422,14 @@ public final class MongoCollectionExecutor {
 
         if (N.isEmpty(selectPropNames)) {
             return MongoDBBase.extractData(findIterable, rowType);
-        } else if (MongoCollectionSupport.isSingleValueRowType(rowType) && selectPropNames.size() == 1) {
-            final String firstProp = selectPropNames.iterator().next();
+        } else if (selectPropNames.size() == 1 && MongoCollectionSupport.isSingleValueRowType(rowType)) {
+            // A single-value row type such as Binary can pass the bean check despite representing one cell.
+            // Reading its named field directly also prevents an implicit _id from replacing a missing value,
+            // while singleValueCellMapper preserves null cells and wraps conversion failures as IllegalArgumentException.
+            final String propName = selectPropNames.iterator().next();
 
-            if (firstProp != null) {
-                // A single-value row type such as Binary can pass the bean check despite representing one cell.
-                // Reading its named field directly also prevents an implicit _id from replacing a missing value,
-                // while singleValueCellMapper preserves null cells and wraps conversion failures as IllegalArgumentException.
-                return MongoDBBase.collectRows(findIterable, new ProjectedColumn<>(MongoCollectionSupport.singleValueCellMapper(firstProp, rowType)))
-                        .toDataset(firstProp);
-            }
+            return MongoDBBase.collectRows(findIterable, new ProjectedColumn<>(MongoCollectionSupport.singleValueCellMapper(propName, rowType)))
+                    .toDataset(propName);
         }
 
         if (!MongoCollectionSupport.hasDottedName(selectPropNames)) {
@@ -3101,7 +3074,7 @@ public final class MongoCollectionExecutor {
             return rowType.cast(doc);
         }
 
-        return shouldReturnNullForEmptyDocument(doc, rowType) ? null : MongoDBBase.readRow(doc, rowType);
+        return doc == null || doc.isEmpty() && isSingleValueType(rowType) ? null : MongoDBBase.readRow(doc, rowType);
     }
 
     /**
@@ -3119,6 +3092,8 @@ public final class MongoCollectionExecutor {
     }
 
     private static <T> Function<Document, T> toEntity(final Class<T> rowType, final Collection<String> selectPropNames) {
+        // With one named field, a missing value is not the document's _id. The generic scalar conversion cannot know
+        // which field was requested and would return the implicitly projected _id instead.
         if (MongoCollectionSupport.isSingleValueRowType(rowType) && MongoCollectionSupport.hasSingleUniquePropName(selectPropNames)) {
             return singleFieldScalarMapper(selectPropNames.iterator().next(), rowType);
         }
@@ -3132,69 +3107,24 @@ public final class MongoCollectionExecutor {
         return MongoCollectionSupport.scalarMapper(propName, rowType, true);
     }
 
-    /**
-     * Converts a returned document, honoring an explicit single-property projection.
-     *
-     * @param <T> the requested result type
-     * @param doc the source document
-     * @param rowType the requested result type
-     * @param selectPropNames the selected property names, or null to include all properties
-     * @return the converted result, or null when no result value is available
-     * @throws IllegalArgumentException if a returned value cannot be converted to {@code rowType}, or a scalar result has multiple
-     *         non-{@code _id} fields, or if a single selected property name is null and a scalar value is extracted from a returned
-     *         document
-     * @throws ClassCastException if a dotted property path traverses a non-null value that is not a Document
-     * @throws ArrayStoreException if the result type is a reference-array type and a returned document value converted to its component
-     *         type is still not an instance of it (a value that cannot be converted to it fails with {@link IllegalArgumentException})
-     * @throws RuntimeException if converting a result value overflows its target numeric range, a registered converter or type handler throws,
-     *         or constructing or populating the requested map, collection, or bean, or invoking a bean accessor, fails
-     */
-    private static <T> T toEntity(final Document doc, final Class<T> rowType, final Collection<String> selectPropNames)
-            throws IllegalArgumentException, ClassCastException, ArrayStoreException, RuntimeException {
-        if (doc == null) {
-            return null;
-        }
-
-        // With a single named projection, a missing value is not the document's _id. readRow's
-        // generic scalar fallback cannot know which field was requested and otherwise converts _id,
-        // producing a fabricated result for findFirst/stream when the projected field is absent.
-        if (MongoCollectionSupport.isSingleValueRowType(rowType) && MongoCollectionSupport.hasSingleUniquePropName(selectPropNames)) {
-            final Object value = getPropValueByPath(doc, selectPropNames.iterator().next());
-
-            return MongoDBBase.convertBsonValue(value, rowType);
-        }
-
-        return toEntity(doc, rowType);
-    }
-
     private static boolean isSingleValueType(final Class<?> rowType) {
         return MongoCollectionSupport.isSingleValueType(rowType);
-    }
-
-    private static boolean shouldReturnNullForEmptyDocument(final Document doc, final Class<?> rowType) {
-        return doc == null || doc.isEmpty() && isSingleValueType(rowType);
     }
 
     /**
      * Executes a query with field projection.
      *
      * <p>Internal method that constructs and executes a MongoDB query with
-     * the specified field projection, filter, sort, and pagination.</p>
+     * the specified field projection, filter, sort, and pagination. The callers validate the arguments.</p>
      *
-     * @param selectPropNames BSON field names to include in projection
+     * @param selectPropNames field names to include in projection, null or empty for all fields
      * @param filter query filter
      * @param sort sort criteria
      * @param offset number of documents to skip
      * @param count maximum number of documents
      * @return FindIterable for the query results
-     * @throws IllegalArgumentException if {@code filter} is null, or {@code offset} or {@code count} is negative
      */
-    private FindIterable<Document> query(final Collection<String> selectPropNames, final Bson filter, final Bson sort, final int offset, final int count)
-            throws IllegalArgumentException {
-        N.checkArgNotNull(filter, cs.filter);
-        N.checkArgNotNegative(offset, cs.offset);
-        N.checkArgNotNegative(count, cs.count);
-
+    private FindIterable<Document> query(final Collection<String> selectPropNames, final Bson filter, final Bson sort, final int offset, final int count) {
         if (count == 0 || N.isEmpty(selectPropNames)) {
             // count == 0 makes executeQuery send an always-false EOF filter without a projection, so none is built: the
             // documented contract is that a null name is rejected (by the driver, while encoding the projection) only for a positive count.
@@ -3210,7 +3140,7 @@ public final class MongoCollectionExecutor {
      * Executes a MongoDB query with all options.
      *
      * <p>Core internal method that executes the actual MongoDB query with
-     * projection, filtering, sorting, and pagination options.</p>
+     * projection, filtering, sorting, and pagination options. The callers validate the arguments.</p>
      *
      * @param projection BSON projection
      * @param filter query filter
@@ -3218,14 +3148,8 @@ public final class MongoCollectionExecutor {
      * @param offset number of documents to skip
      * @param count maximum number of documents
      * @return FindIterable for the query results
-     * @throws IllegalArgumentException if {@code filter} is null, or {@code offset} or {@code count} is negative
      */
-    private FindIterable<Document> executeQuery(final Bson projection, final Bson filter, final Bson sort, final int offset, final int count)
-            throws IllegalArgumentException {
-        N.checkArgNotNull(filter, cs.filter);
-        N.checkArgNotNegative(offset, cs.offset);
-        N.checkArgNotNegative(count, cs.count);
-
+    private FindIterable<Document> executeQuery(final Bson projection, final Bson filter, final Bson sort, final int offset, final int count) {
         if (logger.isDebugEnabled()) {
             final var namespace = coll.getNamespace();
             logger.debug("Querying collection {} with filter: {}", namespace == null ? null : namespace.getFullName(), filter);
@@ -3382,7 +3306,7 @@ public final class MongoCollectionExecutor {
      *
      * <p>This method inserts a single document into the collection. The object can be a {@link Document},
      * a {@link java.util.Map}, or any bean class with getter/setter methods. Non-{@code Document} inputs
-     * are converted via {@link MongoDBBase#toDocument(Object)} — for entity beans this flattens readable
+     * are converted via {@link MongoDBBase#toDocument(Object)}: for entity beans this flattens readable
      * properties into a {@code Document}, <i>dropping properties whose getter returns {@code null}</i>
      * (so absent fields are simply not written rather than written as null); {@link java.util.Map}
      * inputs are copied entry-for-entry, including null values.</p>
@@ -3567,7 +3491,7 @@ public final class MongoCollectionExecutor {
      *   <li>The immutable {@code _id} field is stripped from the converted document, and the result is
      *       wrapped in a {@code {$set: doc}} envelope. If the payload is empty after conversion (no
      *       non-null updatable properties besides {@code _id}), an {@link IllegalArgumentException} is
-     *       thrown — this executor requires at least one updatable field.</li>
+     *       thrown: this executor requires at least one updatable field.</li>
      * </ul>
      *
      * <p><b>Note:</b> This method performs a blocking operation. To submit it to an executor, use {@link #async()}.</p>
@@ -3611,7 +3535,7 @@ public final class MongoCollectionExecutor {
      * Updates a single document identified by ObjectId.
      *
      * <p>Updates the document with the specified ObjectId. See {@link #updateOne(String, Object)} for the
-     * full description of how the {@code update} argument is converted — in particular, entity bean
+     * full description of how the {@code update} argument is converted; in particular, entity bean
      * properties whose getter returns {@code null} are <i>dropped</i> during conversion, while
      * {@link java.util.Map} entries with {@code null} values are preserved (and would be sent as
      * {@code $set: {field: null}}).</p>
@@ -3802,7 +3726,7 @@ public final class MongoCollectionExecutor {
      * {@code $set}, removing the immutable {@code _id}, and handling null values.</p>
      *
      * <p><b>Note:</b> This is an update of many documents in a single server call but it is <i>not</i>
-     * an atomic operation across documents — MongoDB applies the update to each matching document in
+     * an atomic operation across documents: MongoDB applies the update to each matching document in
      * turn, and other clients can observe partially-updated state mid-operation. Each individual
      * document update is atomic.</p>
      *
@@ -4279,7 +4203,7 @@ public final class MongoCollectionExecutor {
      * <p>Efficiently inserts a collection of entities using MongoDB's bulk write API by wrapping each
      * element in an {@link InsertOneModel}. Entries that are already {@link Document}s are inserted
      * as-is; other entries are converted via {@link MongoDBBase#toDocument(Object)} (Map/bean
-     * flattening — entity getters returning {@code null} are dropped). More efficient than individual
+     * flattening; entity getters returning {@code null} are dropped). More efficient than individual
      * inserts for large datasets.</p>
      *
      * <p><b>Generated {@code _id}:</b> the driver populates a generated {@code _id} in place on caller-supplied
@@ -4288,7 +4212,7 @@ public final class MongoCollectionExecutor {
      * {@link BulkWriteResult#getInserts()} instead.</p>
      *
      * <p><b>Atomicity:</b> The batch is executed as a single bulk-write call, but it is <i>not</i> a
-     * multi-document transaction — see {@link #bulkWrite(List)} for details.</p>
+     * multi-document transaction; see {@link #bulkWrite(List)} for details.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4391,7 +4315,7 @@ public final class MongoCollectionExecutor {
      * <p>Provides control over bulk write execution including ordered/unordered processing and
      * validation bypass. Write concern is configured on the underlying collection, not on
      * BulkWriteOptions. See {@link #bulkWrite(List)} for the atomicity
-     * semantics — individual operations are atomic against a single document but the
+     * semantics: individual operations are atomic against a single document but the
      * batch as a whole is not a multi-document transaction.</p>
      *
      * <p><b>Usage Examples:</b></p>

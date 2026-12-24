@@ -49,6 +49,7 @@ import com.landawn.abacus.annotation.JsonXmlField;
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.parser.JsonDeserConfig;
 import com.landawn.abacus.parser.ParserUtil;
+import com.landawn.abacus.type.AbstractType;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.Fraction;
 import com.landawn.abacus.util.HBaseColumn;
@@ -1276,14 +1277,18 @@ class TypedJsonTest {
 
     @Test
     void plainScalarTokensMatchTheJsonArrayReaderForEveryReader() {
-        // Without an adapter, primitives, wrappers, text, big numbers and dates bypass the container checks and the
-        // array-slot reparse. Each value must still equal what that reparse produced, or fail with the same exception.
+        // Unless an adapter claims them, primitives, wrappers, text, big numbers and dates bypass the container checks and
+        // the array-slot reparse. Each value must still equal what that reparse produced, or fail with the same exception.
         final List<String> bare = List.of("0", "-0", "7", "-7", "00007", "+5", "65", "127", "128", "-129", "32767", "32768", "2147483647", "2147483648",
                 "-2147483649", "1700000000000", "999999999999999999", "9223372036854775808", "1.5", "-1.5", "12.50", "-0.0", "1e3", "1L", "true", "false",
-                "null");
+                "null", "0x10", "1.5f", "16777217.0", "1.00000017881393432617187501", "9223372036854775807", "123456789012345678901.50", "1e400",
+                "1e99999999999", "-1e99999999999", "1e-99999999999", "NaN");
         final List<String> quoted = List.of("\"x\"", "\"\"", "\"null\"", "'single'", "\"a\\\"b\"", "\"\\u0041\"", "\"7\"", "\"1.5\"", "\"true\"",
-                "\"2020-01-02\"", "\" sp \"");
-        final List<BiFunction<String, Type<?>, Object>> readers = List.of(TypedJson::readStored, TypedJson::readExact, TypedJson::read);
+                "\"2020-01-02\"", "\" sp \"", "\" 5 \"", "\"1.50\"", "\"1700000000000\"", "\"2020-01-02T03:04:05Z\"");
+        final TypedJson cells = TypedJson.forCells(JsonBuffers.READABLE);
+        final TypedJson stored = TypedJson.withAdapter(JsonBuffers.WRITTEN);
+        final List<BiFunction<String, Type<?>, Object>> readers = List.of(TypedJson::readStored, TypedJson::readExact, TypedJson::read,
+                (json, type) -> cells.decode(json, type, true), (json, type) -> stored.decode(json, type, true));
         final List<String> mismatches = new ArrayList<>();
         final var scalars = ParserUtil.getBeanInfo(Scalars.class);
         for (final var prop : scalars.propInfoList) {
@@ -1309,11 +1314,6 @@ class TypedJsonTest {
 
     private static void checkSameAsArraySlot(final List<BiFunction<String, Type<?>, Object>> readers, final Type<?> type, final String token, final String json,
             final Class<?> owner, final String property, final boolean element, final List<String> mismatches) {
-        if ("-0".equals(token) && type.javaType() == java.util.Date.class) {
-            // Known difference that predates these fast paths: the integral epoch path reads -0 as Date(0),
-            // while the array reader rejects it. Kept as is; it is outside this equivalence check.
-            return;
-        }
         Object expected;
         try {
             expected = N.fromJson("[" + token + "]", JsonDeserConfig.create().setElementType(type), List.class).getFirst();
@@ -1334,6 +1334,79 @@ class TypedJsonTest {
                     : java.util.Objects.equals(expected, actual);
             if (!same) {
                 mismatches.add(json + " as " + type.name() + ": expected " + expected + " but was " + actual);
+            }
+        }
+    }
+
+    @Test
+    void anotherCodecOfTextOrDateReadsItsOwnTokens() {
+        final TypedJson reader = TypedJson.withAdapter(JsonBuffers.READABLE);
+        for (final Type<?> type : List.of(new EpochSeconds(), new Bracketed(), Type.of("JSON<String>"))) {
+            for (final String token : List.of("150", "\"150\"", "\"\"", "null", "\"null\"", "1.5")) {
+                Object expected;
+                try {
+                    expected = N.fromJson("[" + token + "]", JsonDeserConfig.create().setElementType(type), List.class).getFirst();
+                } catch (final RuntimeException e) {
+                    assertThrows(e.getClass(), () -> reader.readToken(StoredJson.parse(token), type), token);
+                    continue;
+                }
+                assertEquals(expected, reader.readToken(StoredJson.parse(token), type), type.name() + " " + token);
+            }
+        }
+        assertEquals(new java.util.Date(150_000), reader.readToken(StoredJson.parse("150"), new EpochSeconds()));
+        assertEquals("<150>", reader.readToken(StoredJson.parse("\"150\""), new Bracketed()));
+    }
+
+    static final class EpochSeconds extends AbstractType<java.util.Date> {
+        EpochSeconds() {
+            super("EpochSeconds");
+        }
+
+        @Override
+        public Class<java.util.Date> javaType() {
+            return java.util.Date.class;
+        }
+
+        @Override
+        public String stringOf(final java.util.Date value) {
+            return value == null ? null : String.valueOf(value.getTime() / 1000);
+        }
+
+        @Override
+        public java.util.Date valueOf(final String text) {
+            return text == null ? null : new java.util.Date(Long.parseLong(text) * 1000);
+        }
+    }
+
+    static final class Bracketed extends AbstractType<String> {
+        Bracketed() {
+            super("Bracketed");
+        }
+
+        @Override
+        public Class<String> javaType() {
+            return String.class;
+        }
+
+        @Override
+        public String stringOf(final String value) {
+            return value;
+        }
+
+        @Override
+        public String valueOf(final String text) {
+            return text == null ? null : "<" + text + ">";
+        }
+    }
+
+    @Test
+    void exponentsBeyondTheIntRangeOverflowLikeTheCodec() {
+        // The untyped number inference rejects these exponents. A double or float never needed that step.
+        for (final String name : List.of("Double", "Float")) {
+            final Type<?> element = Type.of(name);
+            for (final String token : List.of("1e99999999999", "-1e99999999999", "1e-99999999999", "0e99999999999")) {
+                final Object expected = N.fromJson("[" + token + "]", JsonDeserConfig.create().setElementType(element), List.class).getFirst();
+                assertEquals(Map.of(1L, List.of(expected)), TypedJson.readStored("{\"1\":[" + token + "]}", Type.of("Map<Long,List<" + name + ">>")), token);
             }
         }
     }

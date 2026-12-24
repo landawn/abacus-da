@@ -52,16 +52,16 @@ public class MongoOpenReview1217Test {
         final BsonDocument expected = Document.parse("{\"nested\": {\"box\": {\"value\": \"value\"}}}")
                 .toBsonDocument(Document.class, MongoDBBase.codecRegistry);
 
-        assertEquals(expected, new Document(MongoDB.toDBObject(root)).toBsonDocument(Document.class, MongoDBBase.codecRegistry));
-        assertEquals(expected, new Document(MongoDB.toBSONObject(root)).toBsonDocument(Document.class, MongoDBBase.codecRegistry));
-        assertEquals("{\"nested\": {\"box\": {\"value\": \"value\"}}}", MongoDB.toJson(MongoDB.toDBObject(root)));
-        assertEquals("{\"nested\": {\"box\": {\"value\": \"value\"}}}", MongoDB.toJson(MongoDB.toBSONObject(root)));
+        assertEquals(expected, new Document(MongoDBBase.toDBObject(root)).toBsonDocument(Document.class, MongoDBBase.codecRegistry));
+        assertEquals(expected, new Document(MongoDBBase.toBSONObject(root)).toBsonDocument(Document.class, MongoDBBase.codecRegistry));
+        assertEquals("{\"nested\": {\"box\": {\"value\": \"value\"}}}", MongoDBBase.toJson(MongoDBBase.toDBObject(root)));
+        assertEquals("{\"nested\": {\"box\": {\"value\": \"value\"}}}", MongoDBBase.toJson(MongoDBBase.toBSONObject(root)));
 
         final Wrap wrap = new Wrap(new Outer<>(new Box<>("value")));
         final BsonDocument expectedWrap = Document.parse("{\"outer\": {\"box\": {\"value\": \"value\"}}}")
                 .toBsonDocument(Document.class, MongoDBBase.codecRegistry);
-        assertEquals(expectedWrap, new Document(MongoDB.toDBObject(wrap)).toBsonDocument(Document.class, MongoDBBase.codecRegistry));
-        assertEquals(expectedWrap, new Document(MongoDB.toBSONObject(wrap)).toBsonDocument(Document.class, MongoDBBase.codecRegistry));
+        assertEquals(expectedWrap, new Document(MongoDBBase.toDBObject(wrap)).toBsonDocument(Document.class, MongoDBBase.codecRegistry));
+        assertEquals(expectedWrap, new Document(MongoDBBase.toBSONObject(wrap)).toBsonDocument(Document.class, MongoDBBase.codecRegistry));
     }
 
     private static List<Object> onePassList() {
@@ -79,8 +79,8 @@ public class MongoOpenReview1217Test {
     }
 
     private static void assertSharedInput(final Function<List<Object>, Document> build) {
-        final String expected = MongoDB.toJson(build.apply(new ArrayList<>(List.of(1, 2, 3))));
-        assertEquals(expected, MongoDB.toJson(build.apply(onePassList())));
+        final String expected = MongoDBBase.toJson(build.apply(new ArrayList<>(List.of(1, 2, 3))));
+        assertEquals(expected, MongoDBBase.toJson(build.apply(onePassList())));
     }
 
     @Test
@@ -104,17 +104,17 @@ public class MongoOpenReview1217Test {
         duplicates.put("k", 1);
         duplicates.put(new String("k"), 2);
 
-        assertThrows(ParsingException.class, () -> MongoDB.toJson(Filters.eq("x", duplicates)));
-        assertThrows(ParsingException.class, () -> MongoDB.toJson(new Document("f", Filters.eq("x", duplicates))));
-        assertThrows(ParsingException.class, () -> MongoDB.toJson(Filters.elemMatch("f", Filters.eq("x", duplicates))));
+        assertThrows(ParsingException.class, () -> MongoDBBase.toJson(Filters.eq("x", duplicates)));
+        assertThrows(ParsingException.class, () -> MongoDBBase.toJson(new Document("f", Filters.eq("x", duplicates))));
+        assertThrows(ParsingException.class, () -> MongoDBBase.toJson(Filters.elemMatch("f", Filters.eq("x", duplicates))));
 
         final List<Object> cyclicKey = new ArrayList<>();
         cyclicKey.add(cyclicKey);
         final IdentityHashMap<Object, Object> cyclic = new IdentityHashMap<>();
         cyclic.put(cyclicKey, 1);
 
-        assertThrows(ParsingException.class, () -> MongoDB.toJson(Filters.eq("x", cyclic)));
-        assertThrows(ParsingException.class, () -> MongoDB.toJson(new Document("f", Filters.eq("x", cyclic))));
+        assertThrows(ParsingException.class, () -> MongoDBBase.toJson(Filters.eq("x", cyclic)));
+        assertThrows(ParsingException.class, () -> MongoDBBase.toJson(new Document("f", Filters.eq("x", cyclic))));
     }
 
     private static boolean hasCause(final Throwable error, final Class<? extends Throwable> type) {
@@ -131,17 +131,17 @@ public class MongoOpenReview1217Test {
     void nonStringBsonMapKeysAreRejectedWhereverTheDriverEncodesTheFilter() {
         final Map<BsonString, Object> map = Map.of(new BsonString("key"), 1);
 
-        final RuntimeException direct = assertThrows(RuntimeException.class, () -> MongoDB.toJson(Filters.eq("a", map)));
+        final RuntimeException direct = assertThrows(RuntimeException.class, () -> MongoDBBase.toJson(Filters.eq("a", map)));
         assertTrue(hasCause(direct, ClassCastException.class), direct.toString());
 
-        final RuntimeException nested = assertThrows(RuntimeException.class, () -> MongoDB.toJson(new Document("f", Filters.eq("a", map))));
+        final RuntimeException nested = assertThrows(RuntimeException.class, () -> MongoDBBase.toJson(new Document("f", Filters.eq("a", map))));
         assertTrue(hasCause(nested, ClassCastException.class), nested.toString());
 
         assertThrows(ClassCastException.class,
                 () -> Filters.eq("a", map).toBsonDocument(BsonDocument.class, com.mongodb.MongoClientSettings.getDefaultCodecRegistry()));
 
         // Plain JSON map rendering still turns keys into JSON field names.
-        assertEquals("{\"a\": {\"key\": 1}}", MongoDB.toJson(new Document("a", map)));
+        assertEquals("{\"a\": {\"key\": 1}}", MongoDBBase.toJson(new Document("a", map)));
     }
 
     @Entity
@@ -159,10 +159,10 @@ public class MongoOpenReview1217Test {
     @Test
     void entityCollectionRowsRemainPositionalDatasetRows() {
         final EntityLongs row = new EntityLongs(List.of(1L, 2L));
-        final Dataset result = MongoDB.extractData(List.of("first", "second"), List.of(row), EntityLongs.class);
+        final Dataset result = MongoDBBase.extractData(List.of("first", "second"), List.of(row), EntityLongs.class);
 
         assertEquals(List.of(1L), result.getColumn("first"));
         assertEquals(List.of(2L), result.getColumn("second"));
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.extractData(List.of("first"), List.of(row), EntityLongs.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.extractData(List.of("first"), List.of(row), EntityLongs.class));
     }
 }

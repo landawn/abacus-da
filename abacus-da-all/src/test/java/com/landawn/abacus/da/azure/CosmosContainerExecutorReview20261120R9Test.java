@@ -44,7 +44,7 @@ public class CosmosContainerExecutorReview20261120R9Test extends MockitoTestBase
         final CosmosPagedIterable<Object> rows = mock(CosmosPagedIterable.class);
         query = ArgumentCaptor.forClass(SqlQuerySpec.class);
         when(rows.streamByPage()).thenAnswer(CosmosPagedTestSupport.noPages());
-        when(container.queryItems(query.capture(), any(), any())).thenReturn((CosmosPagedIterable) rows);
+        when(container.queryItems(query.capture(), any(), any())).thenReturn(rows);
     }
 
     /**
@@ -207,7 +207,7 @@ public class CosmosContainerExecutorReview20261120R9Test extends MockitoTestBase
      */
     @Test
     public void testSubqueryInsideSelectedExpression() {
-        final String selected = "ARRAY(SELECT VALUE t FROM t IN tags WHERE t = 'a')";
+        final String selected = "ARRAY(SELECT VALUE t FROM t IN c.tags WHERE t = 'a')";
 
         assertAll(
                 () -> assertQuery(NamingPolicy.CAMEL_CASE, SpacedItem.class, List.of(selected, "id"), Filters.eq("id", "x"),

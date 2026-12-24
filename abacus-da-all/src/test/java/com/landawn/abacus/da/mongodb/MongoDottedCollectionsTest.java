@@ -38,7 +38,7 @@ import lombok.Data;
 class MongoDottedCollectionsTest {
     @Test
     void nullDottedValueStillCreatesTheInheritedElement() {
-        final Directory directory = MongoDB.toEntity(new Document("branches.name", null), Directory.class);
+        final Directory directory = MongoDBBase.toEntity(new Document("branches.name", null), Directory.class);
 
         assertEquals(1, directory.branches.size());
         assertNull(directory.branches.getFirst().name);
@@ -58,7 +58,7 @@ class MongoDottedCollectionsTest {
 
         final CountedDocument row = new CountedDocument();
         row.append("branches.name", "Ada").append("members.name", "Lin");
-        final Directory directory = MongoDB.toEntity(row, Directory.class);
+        final Directory directory = MongoDBBase.toEntity(row, Directory.class);
 
         assertEquals("Ada", directory.branches.getFirst().name);
         assertEquals("Lin", directory.members.getFirst().name);
@@ -68,7 +68,7 @@ class MongoDottedCollectionsTest {
     @Test
     void siblingFieldsUpdateOneMemberAndPreserveItsHashLookup() {
         final Document values = new Document("members.name", "Ada").append("members.count", 7).append("members.bytes", new Binary(new byte[] { 3, 4 }));
-        final Directory directory = MongoDB.toEntity(values, Directory.class);
+        final Directory directory = MongoDBBase.toEntity(values, Directory.class);
 
         assertEquals(1, directory.members.size());
         final Detail member = directory.members.getFirst();
@@ -109,7 +109,7 @@ class MongoDottedCollectionsTest {
                 .append("list.samples", List.of("1.00"))
                 .append("existing.amount", "1.00")
                 .append("readOnly.amount", "1.00");
-        final Measurements row = MongoDB.toEntity(fields, Measurements.class);
+        final Measurements row = MongoDBBase.toEntity(fields, Measurements.class);
         final BigDecimal exact = new BigDecimal("1.00");
         final Measurement value = row.getValues().iterator().next();
         assertEquals(exact, value.getAmount());
@@ -122,7 +122,7 @@ class MongoDottedCollectionsTest {
 
     @Test
     void changingTheFirstPriorityRestoresQueueOrder() {
-        final Inbox inbox = MongoDB.toEntity(new Document("tasks.count", 9), Inbox.class);
+        final Inbox inbox = MongoDBBase.toEntity(new Document("tasks.count", 9), Inbox.class);
 
         assertEquals(2, inbox.tasks.remove().count);
         assertEquals(9, inbox.tasks.remove().count);
@@ -143,7 +143,7 @@ class MongoDottedCollectionsTest {
 
     @Test
     void anExistingCustomSetIsUpdatedThroughTheResolvedElement() {
-        final Existing directory = MongoDB.toEntity(new Document("members.count", 9).append("members.name", "Lin"), Existing.class);
+        final Existing directory = MongoDBBase.toEntity(new Document("members.count", 9).append("members.name", "Lin"), Existing.class);
 
         assertEquals(1, directory.members.size());
         final Detail member = directory.members.getFirst();
@@ -154,7 +154,7 @@ class MongoDottedCollectionsTest {
 
     @Test
     void nestedInheritedSetsReindexTheChangedChildAndItsParent() {
-        final Directory directory = MongoDB.toEntity(new Document("groups.members.count", 3).append("groups.members.name", "Ada"), Directory.class);
+        final Directory directory = MongoDBBase.toEntity(new Document("groups.members.count", 3).append("groups.members.name", "Ada"), Directory.class);
         assertEquals(1, directory.groups.size());
         final Group group = directory.groups.getFirst();
         assertEquals(1, group.members.size());
@@ -186,17 +186,17 @@ class MongoDottedCollectionsTest {
         assertEquals("group-" + second, directory.index.get(IndexedDirectory.group(second)));
 
         final var input = new Document("groups.members.count", second);
-        final var collision = assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(input, IndexedDirectory.class));
+        final var collision = assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(input, IndexedDirectory.class));
         assertTrue(collision.getMessage().contains("existing map key"), collision::getMessage);
 
-        final IndexedDirectory updated = MongoDB.toEntity(new Document("groups.members.count", 3), IndexedDirectory.class);
+        final IndexedDirectory updated = MongoDBBase.toEntity(new Document("groups.members.count", 3), IndexedDirectory.class);
         assertEquals("group-" + first, updated.index.get(IndexedDirectory.group(3)));
         assertEquals("group-" + second, updated.index.get(IndexedDirectory.group(second)));
     }
 
     @Test
     void writableImmutableSetPropertiesCanReplaceTheirCollectionAfterAnUpdate() {
-        final Existing directory = MongoDB.toEntity(new Document("history.count", 3).append("history.name", "Ada"), Existing.class);
+        final Existing directory = MongoDBBase.toEntity(new Document("history.count", 3).append("history.name", "Ada"), Existing.class);
         assertEquals(1, directory.history.size());
         final Detail member = directory.history.iterator().next();
         assertEquals(3, member.count);
@@ -206,7 +206,7 @@ class MongoDottedCollectionsTest {
 
     @Test
     void inheritedListElementsRetainTheirGenericLeafTypes() {
-        final Directory directory = MongoDB.toEntity(new Document("branches.numbers", List.of(1, 2)).append("prices.amount", 8), Directory.class);
+        final Directory directory = MongoDBBase.toEntity(new Document("branches.numbers", List.of(1, 2)).append("prices.amount", 8), Directory.class);
 
         assertEquals(List.of(1L, 2L), directory.branches.getFirst().numbers);
         assertEquals(8L, directory.prices.getFirst().amount);
@@ -214,13 +214,13 @@ class MongoDottedCollectionsTest {
 
     @Test
     void aCollectionParameterDoesNotNecessarilyNameTheElementClass() {
-        final Directory directory = MongoDB.toEntity(new Document("tagged.count", 4), Directory.class);
+        final Directory directory = MongoDBBase.toEntity(new Document("tagged.count", 4), Directory.class);
         assertEquals(4, directory.tagged.getFirst().count);
     }
 
     @Test
     void anInheritedImmutableElementIsRejectedBeforeConstruction() {
-        final var error = assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(new Document("frozen.count", 7), Directory.class));
+        final var error = assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("frozen.count", 7), Directory.class));
 
         assertTrue(error.getMessage().contains("frozen.count"), error::getMessage);
         assertTrue(error.getMessage().contains("immutable class"), error::getMessage);
@@ -234,7 +234,7 @@ class MongoDottedCollectionsTest {
             row.append(name + ".name", "Ada").append(name + ".count", 2);
         }
 
-        final Directory directory = MongoDB.toEntity(row, Directory.class);
+        final Directory directory = MongoDBBase.toEntity(row, Directory.class);
         for (final Collection<Detail> values : List.of(directory.collection, directory.set, directory.immutable)) {
             assertEquals(1, values.size());
             final Detail first = values.iterator().next();
@@ -246,7 +246,7 @@ class MongoDottedCollectionsTest {
 
     @Test
     void aDirectDottedAliasWinsWhileOtherPathsUseTheCollectionAlias() {
-        final Aliases aliases = MongoDB.toEntity(new Document("people.name", "summary").append("people.count", 5), Aliases.class);
+        final Aliases aliases = MongoDBBase.toEntity(new Document("people.name", "summary").append("people.count", 5), Aliases.class);
 
         assertEquals("summary", aliases.summary);
         assertEquals(5, aliases.members.getFirst().count);

@@ -91,7 +91,7 @@ class MongoDocumentBoundaryTest {
     @Test
     void aSingleBooleanPairUsesTheSameOverloadAsOtherFieldValues() {
         assertEquals(new Document("enabled", true), MongoDBBase.toDocument("enabled", true));
-        assertEquals(new Document("enabled", false), MongoDB.toDocument("enabled", false));
+        assertEquals(new Document("enabled", false), MongoDBBase.toDocument("enabled", false));
     }
 
     @Test
@@ -460,7 +460,7 @@ class MongoDocumentBoundaryTest {
         assertEquals(7L, executor.findFirst(projection, filter, null, Long.class).get());
         assertFalse(executor.findFirst(projection, filter, null, Long.class).isPresent());
         assertFalse(executor.findFirst(projection, filter, null, Long.class).isPresent());
-        when(found.limit(1)).thenReturn(null);
+        // the stub keeps returning its last answer, the empty document
         assertFalse(executor.findFirst(List.of("value"), filter, null, Long.class).isPresent());
     }
 

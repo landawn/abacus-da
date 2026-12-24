@@ -1,10 +1,10 @@
 package com.landawn.abacus.da.aws.dynamodb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
@@ -12,15 +12,15 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.nio.ByteBuffer;
-import java.util.HashMap;
-import java.util.List;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.LinkedHashMap;
-import java.util.Arrays;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -178,9 +178,7 @@ public class DynamoDBExecutorReview20261102Test extends DynamoDBExecutorTestSupp
     }
 
     @Test
-    public void testPackagePrivateBulkConversionsValidateNullPolicyAndTargetClassWhenEmpty() {
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toItem(List.of(), null));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toUpdateItem(List.of(), null));
+    public void testBatchConversionValidatesNullTargetClassWhenEmpty() {
         assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toEntities(Map.of(), null));
     }
 }

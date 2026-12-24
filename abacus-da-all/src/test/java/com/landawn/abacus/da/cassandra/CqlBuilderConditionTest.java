@@ -1,14 +1,24 @@
 package com.landawn.abacus.da.cassandra;
 
+import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.NAC;
+import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.NLC;
+import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.NSB;
 import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.NSC;
+import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.PAC;
+import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.PLC;
+import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.PSB;
 import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.PSC;
 import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.SCCB;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.List;
+import java.util.Set;
 
 import org.junit.jupiter.api.Test;
 
@@ -286,5 +296,117 @@ public class CqlBuilderConditionTest extends TestBase {
         public void setScore(final int score) {
             this.score = score;
         }
+    }
+
+    @Test
+    public void test_multiColumnInRendersTuples() {
+        final Condition in = Filters.in(List.of("firstName", "order"), List.of(List.of("a", 1), List.of("b", 2)));
+
+        final SP positional = PSC.select("id").from("t").where(Filters.and(Filters.eq("id", 9), in)).limit(3).build();
+        assertEquals("SELECT id FROM t WHERE id = ? AND (first_name, \"order\") IN ((?, ?), (?, ?)) LIMIT 3", positional.query());
+        assertEquals(List.of(9, "a", 1, "b", 2), positional.parameters());
+
+        final SP named = NSC.select("id").from("t").where(in).build();
+        assertEquals("SELECT id FROM t WHERE (first_name, \"order\") IN ((:firstName1, :order1), (:firstName2, :order2))", named.query());
+        assertEquals(List.of("a", 1, "b", 2), named.parameters());
+        assertEquals("SELECT id FROM t WHERE (first_name, \"order\") IN ((?, ?), (?, ?))", ParsedCql.parse(named.query()).parameterizedCql());
+
+        assertEquals("SELECT id FROM t WHERE (first_name, \"order\") IN (('a', 1), ('b', 2))", SCCB.select("id").from("t").where(in).build().query());
+    }
+
+    /** Cassandra accepts a tuple relation for clustering columns only, so rows over one column render as a plain IN of their values. */
+    @Test
+    public void test_oneColumnRowsRenderAPlainIn() {
+        final Condition in = Filters.in(List.of("ck"), List.of(List.of(1), new Object[] { List.of(2, 3) }));
+
+        final SP positional = PSC.select("id").from("t").where(in).build();
+        assertEquals("SELECT id FROM t WHERE ck IN (?, ?)", positional.query());
+        assertEquals(List.of(1, List.of(2, 3)), positional.parameters());
+
+        final SP named = NSC.deleteFrom("t").where("id = 1").onlyIf(Filters.in(List.of("ck"), List.of(List.of(1), List.of(2)))).build();
+        assertEquals("DELETE FROM t WHERE id = 1 IF ck IN (:ck1, :ck2)", named.query());
+        assertEquals(List.of(1, 2), named.parameters());
+    }
+
+    @Test
+    public void test_multiColumnInNamedMarkersStayUnique() {
+        final List<List<Integer>> rows = new ArrayList<>();
+        for (int i = 0; i < 11; i++) {
+            rows.add(List.of(i, i * 10));
+        }
+
+        // "c" + 11 and "c1" + 1 would both be :c11
+        final SP sp = NSC.select("id").from("t").where(Filters.in(List.of("c", "c1"), rows)).build();
+        final ParsedCql parsed = ParsedCql.parse(sp.query());
+        assertEquals(22, sp.parameters().size());
+        assertEquals(22, Set.copyOf(parsed.namedParameters().values()).size(), sp.query());
+    }
+
+    @Test
+    public void test_multiColumnInIsRejectedInIfClause() {
+        final CqlBuilder update = PSC.update("t").set("a").where(Filters.eq("id", 1));
+
+        assertThrows(IllegalArgumentException.class, () -> update.onlyIf(Filters.in(List.of("c1", "c2"), List.of(List.of(1, 2)))));
+        assertEquals("UPDATE t SET a = ? WHERE id = ? IF c1 IN (?)", update.onlyIf(Filters.in("c1", List.of(1))).build().query());
+    }
+
+    @Test
+    public void test_rowInFollowsEveryNamingPolicyAndMarkerStyle() {
+        final Condition in = Filters.in(List.of("firstName", "\"Q\""), List.of(List.of("a", 1), new Object[] { "b", 2 }));
+        final Condition one = Filters.in(List.of("firstName"), List.of(List.of("a"), new int[] { 5 }));
+        final String[] columns = { "firstName", "first_name", "FIRST_NAME", "firstName" };
+        final CqlBuilder.Dsl[] positional = { PSB, PSC, PAC, PLC };
+        final CqlBuilder.Dsl[] named = { NSB, NSC, NAC, NLC };
+
+        for (int i = 0; i < columns.length; i++) {
+            assertEquals("DELETE FROM t WHERE (" + columns[i] + ", \"Q\") IN ((?, ?), (?, ?))", positional[i].deleteFrom("t").where(in).build().query());
+            assertEquals("DELETE FROM t WHERE " + columns[i] + " IN (?, ?)", positional[i].deleteFrom("t").where(one).build().query());
+
+            final SP sp = named[i].deleteFrom("t").where(in).build();
+            assertEquals("DELETE FROM t WHERE (" + columns[i] + ", \"Q\") IN ((:firstName1, :Q_1), (:firstName2, :Q_2))", sp.query());
+            assertEquals(List.of("a", 1, "b", 2), sp.parameters());
+
+            assertEquals("DELETE FROM t WHERE " + columns[i] + " IN (:firstName1, :firstName2)", named[i].deleteFrom("t").where(one).build().query());
+        }
+    }
+
+    /** Arrays and dates are bound from the condition's copies, and an expression takes a cell without a marker. */
+    @Test
+    public void test_rowInKeepsMutableValuesAndExpressions() {
+        final byte[] bytes = { 1, 2 };
+        final Date date = new Date(0);
+        final Condition in = Filters.in(List.of("a", "b"), List.of(List.of(bytes, date), List.of(Filters.expr("now()"), 3)));
+        bytes[0] = 9;
+        date.setTime(5);
+
+        final SP sp = NSC.select("id").from("t").where(in).build();
+        assertEquals("SELECT id FROM t WHERE (a, b) IN ((:a1, :b1), (now(), :b2))", sp.query());
+        assertEquals(3, sp.parameters().size());
+        assertArrayEquals(new byte[] { 1, 2 }, (byte[]) sp.parameters().get(0));
+        assertEquals(new Date(0), sp.parameters().get(1));
+        assertEquals(3, sp.parameters().get(2));
+
+        assertEquals("SELECT id FROM t WHERE (a, b) IN ((0x0102, '1970-01-01T00:00:00Z'), (now(), 3))", SCCB.select("id").from("t").where(in).build().query());
+    }
+
+    @Test
+    public void test_rejectedRowInLeavesTheBuilderUnchanged() {
+        final List<List<Integer>> rows = List.of(List.of(1, 2));
+        final List<Condition> rejected = List.of(Filters.not(Filters.in(List.of("a", "b"), rows)), Filters.notIn(List.of("a", "b"), rows),
+                Filters.or(Filters.in(List.of("a", "b"), rows)), Filters.in(List.of("a", "b--"), rows), Filters.in(List.of("a", "b;"), rows),
+                Filters.in(List.of("a", "b"), List.of(List.of(1, Filters.subQuery("SELECT x FROM y")))));
+
+        for (final Condition condition : rejected) {
+            final CqlBuilder select = PSC.select("id").from("t");
+            assertThrows(IllegalArgumentException.class, () -> select.where(Filters.and(Filters.eq("id", 1), condition)), condition::toString);
+
+            final SP sp = select.where(Filters.eq("id", 7)).build();
+            assertEquals("SELECT id FROM t WHERE id = ?", sp.query());
+            assertEquals(List.of(7), sp.parameters());
+        }
+
+        final CqlBuilder update = NSC.update("t").set("a").where("id = 1");
+        assertThrows(IllegalArgumentException.class, () -> update.onlyIf(Filters.and(Filters.eq("c", 1), Filters.in(List.of("a", "b"), rows))));
+        assertEquals("UPDATE t SET a = :a WHERE id = 1 IF EXISTS", update.ifExists().build().query());
     }
 }

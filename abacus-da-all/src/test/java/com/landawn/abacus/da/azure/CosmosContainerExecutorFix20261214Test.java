@@ -48,7 +48,7 @@ public class CosmosContainerExecutorFix20261214Test extends MockitoTestBase {
         final CosmosPagedIterable<Object> rows = mock(CosmosPagedIterable.class);
         query = ArgumentCaptor.forClass(SqlQuerySpec.class);
         when(rows.streamByPage()).thenAnswer(CosmosPagedTestSupport.noPages());
-        when(container.queryItems(query.capture(), any(), any())).thenReturn((CosmosPagedIterable) rows);
+        when(container.queryItems(query.capture(), any(), any())).thenReturn(rows);
     }
 
     // ---- a path through a property with a @Column name ---------------------------------------------------------------------------
@@ -149,8 +149,8 @@ public class CosmosContainerExecutorFix20261214Test extends MockitoTestBase {
      * Regression: inside a sub-query written in a raw expression the SQL builder mapped a clause keyword spelled like a key of its
      * mapping as that property: {@code SELECT value t} became {@code SELECT c["value"] t} for an entity with a property
      * {@code value}, which Cosmos DB runs as a projection with an alias, so {@code ARRAY_CONTAINS(ARRAY(SELECT value t ...), 'a')}
-     * silently matched nothing. The keyword is written back in clause position, in conditions and selections, under every naming
-     * policy, while the same word as an operand stays the property.
+     * silently matched nothing. The keyword stays a keyword in conditions and selections, under every naming policy, while the
+     * qualified name {@code c.value} is the property.
      */
     @Test
     public void testClauseKeywordsOfRawSubQueryStayKeywords() {
@@ -161,16 +161,16 @@ public class CosmosContainerExecutorFix20261214Test extends MockitoTestBase {
                         where(SNAKE, ValP.class, Filters.expr("ARRAY_CONTAINS(ARRAY(SELECT value t FROM t IN c.tags), 'a')"))),
                 () -> assertEquals("SELECT * FROM VAL_P c WHERE ARRAY_CONTAINS(ARRAY(SELECT VALUE T FROM T IN c.TAGS), 'a')",
                         where(SCREAMING, ValP.class, Filters.expr("ARRAY_CONTAINS(ARRAY(SELECT VALUE t FROM t IN c.tags), 'a')"))),
-                // an operand named so stays the property
+                // an operand named so is the property if it is qualified
                 () -> assertEquals("SELECT * FROM valP c WHERE EXISTS(SELECT value t FROM t IN c.tags WHERE t = c[\"value\"])",
-                        where(CAMEL, ValP.class, Filters.expr("EXISTS(SELECT value t FROM t IN c.tags WHERE t = value)"))),
+                        where(CAMEL, ValP.class, Filters.expr("EXISTS(SELECT value t FROM t IN c.tags WHERE t = c.value)"))),
                 () -> assertEquals(
                         "SELECT VALUE { \"id\": c.id, \"ARRAY(SELECT value t FROM t IN c.tags)\": ARRAY(SELECT value t FROM t IN c.tags) } FROM valP c",
                         select(CAMEL, ValP.class, "id", "ARRAY(SELECT value t FROM t IN c.tags)")),
                 // a @Column named like a keyword, under every naming policy, with TOP and a scalar sub-query
-                () -> assertEquals("SELECT * FROM kwColV c WHERE EXISTS(SELECT VALUE t FROM t IN c.tags) AND (SELECT VALUE COUNT(1) FROM t IN c.tags) > 1",
+                () -> assertEquals("SELECT * FROM kwColV c WHERE EXISTS(SELECT value t FROM t IN c.tags) AND (SELECT value COUNT(1) FROM t IN c.tags) > 1",
                         where(CAMEL, KwColV.class, Filters.expr("EXISTS(SELECT VALUE t FROM t IN c.tags) AND (SELECT VALUE COUNT(1) FROM t IN c.tags) > 1"))),
-                () -> assertEquals("SELECT * FROM kw_col_v c WHERE ARRAY_LENGTH(ARRAY(SELECT TOP 1 VALUE t FROM t IN c.tags)) = 1",
+                () -> assertEquals("SELECT * FROM kw_col_v c WHERE ARRAY_LENGTH(ARRAY(SELECT TOP 1 value t FROM t IN c.tags)) = 1",
                         where(SNAKE, KwColV.class, Filters.expr("ARRAY_LENGTH(ARRAY(SELECT TOP 1 VALUE t FROM t IN c.tags)) = 1"))),
                 () -> assertEquals("SELECT * FROM KW_COL_V c WHERE EXISTS(SELECT VALUE T FROM T IN c.TAGS)",
                         where(SCREAMING, KwColV.class, Filters.expr("EXISTS(SELECT VALUE t FROM t IN c.tags)"))),
@@ -180,57 +180,43 @@ public class CosmosContainerExecutorFix20261214Test extends MockitoTestBase {
     }
 
     /**
-     * Where the generated query cannot be read side by side with the query as written (here: a column name holding a quote), a
-     * sub-query whose clause keyword the SQL builder may have mapped is rejected rather than sent silently wrong.
+     * Where the generated query cannot be read side by side with the query as written (here: a column name holding a quote), the
+     * keywords of a sub-query stay keywords too. Such a query was rejected while the SQL builder mapped them as properties.
      */
     @Test
-    public void testSubQueryWithMappedKeywordThatCannotBeRestoredIsRejected() {
-        final String message = assertThrows(IllegalArgumentException.class,
-                () -> where(CAMEL, ValClock.class, Filters.expr("[o'clock] = tags AND ARRAY_CONTAINS(ARRAY(SELECT value t FROM t IN c.tags), 'a')")))
-                        .getMessage();
-
-        assertTrue(message
-                .startsWith("Cannot send the sub-query '(SELECT value t FROM t IN c.tags)' as written: ValClock has a property or column spelled" + " 'value'")
-                && message.endsWith("Supply the sub-query through Filters.subQuery(...), whose text the SQL builder sends as written"), message);
+    public void testKeywordOfSubQueryStaysKeywordWhereQueryCannotBeReadSideBySide() {
+        assertAll(
+                () -> assertEquals("SELECT * FROM valClock c WHERE [c[\"o'clock\"]] = c.tags AND ARRAY_CONTAINS(ARRAY(SELECT value t FROM t IN c.tags), 'a')",
+                        where(CAMEL, ValClock.class, Filters.expr("[o'clock] = tags AND ARRAY_CONTAINS(ARRAY(SELECT value t FROM t IN c.tags), 'a')"))),
+                () -> assertEquals("SELECT * FROM vk c WHERE [c[\"o'clock\"]] = c.tags AND EXISTS(SELECT value t FROM t IN c.tags WHERE t = value)",
+                        where(CAMEL, VK.class, Filters.expr("[o'clock] = tags AND EXISTS(SELECT value t FROM t IN c.tags WHERE t = value)"))));
     }
 
-    /**
-     * Regression: where the sub-query cannot be read side by side, every word spelled like a key of the mapping was rejected, also
-     * an operand: {@code WHERE t = value} on an entity with a property {@code value}, which the SQL builder maps right and which had
-     * been sent as {@code t = c["value"]}. Only a keyword in clause position is rejected.
-     */
+    /** Qualified operands named like keywords ({@code c.value}, {@code c.order}) are the properties there. */
     @Test
     public void testOperandNamedLikeClauseKeywordPassesWhereSubQueryCannotBeRead() {
-        assertAll(
-                () -> assertEquals(
-                        "SELECT * FROM vk c WHERE [c[\"o'clock\"]] = c.tags AND EXISTS(SELECT value t FROM t IN c.tags WHERE t = c[\"value\"]"
-                                + " AND t > c[\"order\"])",
-                        where(CAMEL, VK.class, Filters.expr("[o'clock] = tags AND EXISTS(SELECT VALUE t FROM t IN c.tags WHERE t = value AND t > order)"))),
-                // a keyword in clause position spelled like a key is still rejected there
-                () -> assertTrue(assertThrows(IllegalArgumentException.class,
-                        () -> where(CAMEL, VK.class, Filters.expr("[o'clock] = tags AND EXISTS(SELECT value t FROM t IN c.tags WHERE t = value)"))).getMessage()
-                                .startsWith("Cannot send the sub-query '(SELECT value t FROM t IN c.tags WHERE t = value)' as written: VK has a property or"
-                                        + " column spelled 'value'")));
+        assertEquals(
+                "SELECT * FROM vk c WHERE [c[\"o'clock\"]] = c.tags AND EXISTS(SELECT value t FROM t IN c.tags WHERE t = c[\"value\"]"
+                        + " AND t > c[\"order\"])",
+                where(CAMEL, VK.class, Filters.expr("[o'clock] = tags AND EXISTS(SELECT VALUE t FROM t IN c.tags WHERE t = c.value AND t > c.order)")));
     }
 
-    /**
-     * Regression: the count of {@code TOP n} was taken for a complete operand, so a word after it was read as a clause keyword in
-     * clause position and written back bare: {@code SELECT TOP 1 in} for an entity with a property {@code in}, a syntax error.
-     */
+    /** A qualified name after the count of {@code TOP n} is the projection: {@code SELECT TOP 1 in} would be a syntax error. */
     @Test
     public void testWordAfterTopCountIsTheProjection() {
         assertEquals("SELECT * FROM k1 c WHERE EXISTS(SELECT TOP 1 c[\"in\"] FROM t IN c.tags)",
-                where(CAMEL, K1.class, Filters.expr("EXISTS(SELECT TOP 1 in FROM t IN c.tags)")));
+                where(CAMEL, K1.class, Filters.expr("EXISTS(SELECT TOP 1 c.in FROM t IN c.tags)")));
     }
 
     /**
-     * Guard: for each word of a sub-query written back as a keyword, the keywords before it were walked back over, so a long run of
+     * Guard: for each word of a sub-query named like a keyword, the keywords before it were walked back over, so a long run of
      * words named like the keyword {@code VALUE} (a property {@code value}) took time quadratic in its length (24 seconds for
-     * 20,000). Each keyword that opens a projection is read once now.
+     * 20,000).
      */
     @Test
     public void testRunOfWordsNamedLikeProjectionKeywordIsReadInLinearTime() {
-        final Condition condition = Filters.expr("EXISTS(SELECT " + "value ".repeat(30_000) + "t FROM t IN c.tags)");
+        final String run = "value ".repeat(30_000);
+        final Condition condition = Filters.expr("EXISTS(SELECT " + run + "t FROM t IN c.tags)");
         final CosmosContainerExecutor executor = new CosmosContainerExecutor(container, CAMEL);
 
         final String text = org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(15), () -> {
@@ -238,8 +224,7 @@ public class CosmosContainerExecutorFix20261214Test extends MockitoTestBase {
             return query.getValue().getQueryText();
         });
 
-        assertTrue(text.startsWith("SELECT * FROM k1 c WHERE EXISTS(SELECT value c[\"value\"] c[\"value\"]") && text.endsWith(" t FROM t IN c.tags)"),
-                () -> text.substring(0, 80));
+        assertTrue(text.equals("SELECT * FROM k1 c WHERE EXISTS(SELECT " + run + "t FROM t IN c.tags)"), () -> text.substring(0, 80));
     }
 
     // ---- structured conditions after a nested array literal ----------------------------------------------------------------------
@@ -352,16 +337,14 @@ public class CosmosContainerExecutorFix20261214Test extends MockitoTestBase {
     }
 
     @Test
-    public void fallbackRestoresTheOuterClauseContextAfterDeeplyNestedSubqueries() {
-        // A quote in a column name prevents a side-by-side read of the two renderings. The fallback
-        // still has to distinguish a clause from an operand after returning from the nested queries.
+    public void namesInDeeplyNestedSubqueriesStayAsWrittenWhereQueryCannotBeReadSideBySide() {
+        // A quote in a column name prevents a side-by-side read of the two renderings. The keyword order, the operand order and the
+        // literal 'order' are sent as written at every depth, also after returning from the nested queries.
         final String nested = "(SELECT * FROM t WHERE EXISTS".repeat(6) + "(SELECT * FROM t WHERE t.x = 'order')" + ")".repeat(6);
         final String subQuery = "(SELECT * FROM t WHERE EXISTS" + nested + " AND (t.x = order) order BY t.x)";
-        final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
-                () -> where(CAMEL, VK.class, Filters.expr("[o'clock] = tags AND EXISTS" + subQuery)));
 
-        assertTrue(ex.getMessage().startsWith("Cannot send the sub-query '" + subQuery + "' as written: VK has a property or column spelled 'order'"),
-                ex::getMessage);
+        assertEquals("SELECT * FROM vk c WHERE [c[\"o'clock\"]] = c.tags AND EXISTS" + subQuery,
+                where(CAMEL, VK.class, Filters.expr("[o'clock] = tags AND EXISTS" + subQuery)));
     }
 
     private String selectionRejection(final NamingPolicy namingPolicy, final Class<?> type, final String selection) {

@@ -53,6 +53,9 @@ import com.landawn.abacus.exception.DuplicateResultException;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
+import com.landawn.abacus.pool.KeyedObjectPool;
+import com.landawn.abacus.pool.Poolable;
+import com.landawn.abacus.pool.PoolableAdapter;
 import com.landawn.abacus.query.AbstractQueryBuilder.SP;
 import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.QueryUtil;
@@ -303,10 +306,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
     /**
      * Returns the simple name of the class of {@code value} for an error message, or, for a value of a JDK collection class
      * that is not public ({@code List.of(1, 2)}, {@code Collections.unmodifiableMap(...)}), the name of the public interface it
-     * implements: {@code List}, {@code Set}, {@code Map} or {@code Collection}.
-     *
-     * <p><b>WHY:</b> the bind and UDT-field messages named such a value by its internal class ("Cannot bind List12 value [1, 2]
-     * to ..."), which does not tell what was given.</p>
+     * implements: {@code List}, {@code Set}, {@code Map} or {@code Collection}. The internal name ({@code List12}) would not tell
+     * the caller what was given.
      *
      * @param value the value, not {@code null}
      * @return the class name to show for {@code value}
@@ -479,8 +480,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
         final List<Object> recent = metadata.udts;
 
         if (recent != null) {
-            for (int i = 0; i < recent.size(); i++) {
-                final UdtBeanBinding binding = unwrapUdtBinding(recent.get(i));
+            for (Object element : recent) {
+                final UdtBeanBinding binding = unwrapUdtBinding(element);
                 if (binding != null && binding.driverType.refersTo(userType) && binding.beanInfo == beanInfo) {
                     return binding;
                 }
@@ -564,11 +565,11 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * Returns whether the current thread is inside a {@code withPositionalSpParameters(Supplier)} scope, i.e. preparing a
      * statement from a {@link CqlBuilder}-generated {@link SP} whose parameter list matches the bind markers 1-to-1.
      *
-     * <p>{@code prepareStatement(String, Object...)} consumes this flag via {@link #consumePositionalSpParameters()}: when
-     * it is set, a single parameter that is a {@code Map}, {@code Collection}, array or bean is bound as the value of the
-     * one marker (for example a {@code list<text>} column value) instead of being unpacked as a container of named or
-     * positional parameters. It is {@code false} while a {@link #withoutPositionalSpParameters(Supplier)} action (row
-     * mapping) runs inside such a scope.</p>
+     * <p>When it is set, a single parameter that is a {@code Map}, {@code Collection}, array or bean is bound as the value of
+     * the one marker (for example a {@code list<text>} column value) instead of being unpacked as a container of named or
+     * positional parameters. The shipped executors read and clear the flag as soon as they enter {@code prepareStatement(...)}
+     * (see {@link #consumePositionalSpParameters()}), so it is {@code false} for the rest of the scope. It is also {@code false}
+     * while a {@link #withoutPositionalSpParameters(Supplier)} action runs.</p>
      *
      * @return {@code true} if the calling thread is preparing the parameters of a builder-generated {@code SP}
      */
@@ -599,11 +600,10 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * and the outermost scope removes the thread-local value, so neither a failed statement nor a pooled thread leaks the flag
      * into a later caller-supplied query.
      *
-     * <p>Only the synchronous part of {@code action} runs in the scope: the asynchronous executors prepare and bind before
-     * submitting the statement, so the flag covers their binding as well, while their result mapping runs later, inside
-     * {@code get()} on the returned future, outside the scope. The synchronous row mapping that this class runs itself
-     * ({@code list(Class, String, Object...)}, {@code query(Class, String, Object...)}) leaves the scope through
-     * {@link #withoutPositionalSpParameters(Supplier)}; a stream maps its rows lazily, after the scope has ended.</p>
+     * <p>The flag marks one statement preparation. An asynchronous executor also prepares its statement on the calling thread,
+     * before it submits the request, so the scope covers it as well. Results are mapped without the flag: the first
+     * {@code prepareStatement(...)} of a shipped executor clears it, synchronous row mapping runs in
+     * {@link #withoutPositionalSpParameters(Supplier)}, and a stream or a future maps its rows after the scope has ended.</p>
      *
      * @param <R> the result type
      * @param action the statement preparation and execution to run; must not be {@code null}
@@ -629,11 +629,10 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * afterwards, whether {@code action} returns or throws. Outside a {@code withPositionalSpParameters(Supplier)} scope it just
      * runs {@code action}.
      *
-     * <p>WHY: the positional-{@code SP} scope is meant for preparing and binding the builder-generated statement only. Mapping
-     * its result rows runs user code (bean setters, {@code Type} converters, codecs), and a call such code makes to this
-     * executor with a single {@code Map}, {@code Collection}, array or bean parameter must unpack that parameter as usual,
-     * not bind it as one value because the outer statement happened to come from an {@code SP}. Row mapping that runs inside
-     * the scope (for example in a subclass's {@code findFirst(Class, String, Object...)}) is wrapped in this method.</p>
+     * <p>Mapping result rows runs user code (bean setters, {@code Type} converters, codecs). A call such code makes to this
+     * executor with a single {@code Map}, {@code Collection}, array or bean parameter must unpack that parameter as usual. The
+     * shipped executors have already cleared the flag by then; this method keeps the same guarantee for a subclass whose
+     * {@code prepareStatement(...)} only reads it through {@link #isPositionalSpParameters()}.</p>
      *
      * @param <R> the result type
      * @param action the work to run outside the positional-{@code SP} scope, typically row mapping; must not be {@code null}
@@ -689,18 +688,12 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * }</pre>
      *
      * @param entityClass the entity class
-     * @param keyNames collection of property names that comprise the primary key: a name resolved by the property's getter, or for a
-     *         property backed only by a public field, by the entity's bean properties; a name the bean properties resolve to a
-     *         field-only property (for example {@code isActive}) is that property even when a getter-backed one answers it only
-     *         through a get/set/is/has-prefixed spelling (a getter {@code getActive()}), or, for a name naming it exactly (such as
-     *         {@code ID}), only by ignoring case; a getter-backed property is not resolved through an {@code @JsonXmlField} name or
-     *         alias. The key name stored (and returned by {@code getKeyNames}) is the resolved property's own name, the name the
-     *         entity's bean properties (and so the column lists of its statements) know it by, not necessarily the spelling
-     *         passed in: {@code "URL"} for {@code getURL()} over a field {@code URL}, whether {@code "URL"} or {@code "url"} is
-     *         passed, and {@code "userID"} for {@code getUserId()} over a field {@code userID}, whether {@code "userID"} or
-     *         {@code "userId"} is passed (unless the bean also has a field-only property {@code userId}, which {@code "userId"}
-     *         then names). Every statement built from the registered keys therefore names a key column as it names that
-     *         property's column everywhere else (its {@code @Column} name, or the naming policy applied to the property name)
+     * @param keyNames property names that comprise the primary key, in key order. A name is resolved like a property getter, so
+     *         {@code "userId"} also names the property {@code userID} of {@code getUserId()}. A property backed only by a public
+     *         field is found by its own name, which is preferred over a getter that matches only through a
+     *         get/set/is/has-prefixed spelling or by ignoring case. The resolved property's own name is stored and returned by
+     *         {@code getKeyNames}, so every statement names a key column as it names that property elsewhere (its
+     *         {@code @Column} name, or the naming policy applied to the property name)
      * @throws IllegalArgumentException if {@code entityClass} is {@code null}, or {@code keyNames} is null or empty,
      *         contains a {@code null} name, or contains a name that cannot be resolved to a readable property of
      *         {@code entityClass} (including when {@code entityClass} is not a bean class)
@@ -719,31 +712,17 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
             final Method getter = Beans.getPropGetter(entityClass, keyName);
 
             if (getter != null) {
-                // WHY: the getter lookup also accepts a get/set/is/has-prefixed spelling, so the getter-backed property "active"
-                // took the key name "isActive" of a field-only property isActive (and "children" took "hasChildren"). A field-only
-                // property that the BeanInfo resolves the name to is preferred over a getter found only through such an alias.
+                // The getter lookup also accepts a prefixed spelling, e.g. getActive() for "isActive". Prefer a field-only isActive.
                 final PropInfo fieldOnlyPropInfo = fieldOnlyPropInfoShadowedByGetterAlias(entityClass, keyName, getter);
 
-                if (fieldOnlyPropInfo != null) {
-                    keyNameSet.add(fieldOnlyPropInfo.name);
-                } else {
-                    // WHY: the name derived from the getter method (Beans.getPropNameByMethod) was stored here, which is not the
-                    // property's name when the backing field is spelled differently from the method: "userId" for getUserId()
-                    // over a field userID (and "url" for getURL() over a field Url), whose property is userID. Every condition
-                    // built from the key names then named the column by that other spelling, so a property with
-                    // @Column(name = "uid") was selected and inserted as uid but looked up by "WHERE user_id = ..." (and exists()
-                    // selected a column user_id), a column the table does not have, or another property's. The property's own
-                    // name is what the column lists resolve, so it is the key name.
-                    keyNameSet.add(ownPropNameOf(entityClass, getter));
-                }
-
+                // Store the property's own name (userID for getUserId() over a field userID), not the one derived from the method:
+                // a condition must resolve the same @Column as the column lists do.
+                keyNameSet.add(fieldOnlyPropInfo != null ? fieldOnlyPropInfo.name : ownPropNameOf(entityClass, getter));
                 continue;
             }
 
-            // WHY: a key property backed only by a public field has no getter, so it was rejected here although @Id, insert/update
-            // and entityToCondition read it through the BeanInfo. Fall back to the BeanInfo property of that name, but only to one
-            // without a getter of its own (withoutOwnGetter): a getter-backed property reached only through a BeanInfo alias (an
-            // @JsonXmlField name or alias, say) keeps the getter lookup's name rules, as the v3/v4 named-parameter binding does.
+            // A key backed only by a public field has no getter. Never accept a getter-backed property here: it was reached only
+            // through a serializer alias (@JsonXmlField), which does not name a key.
             if (beanInfo == null) {
                 beanInfo = ParserUtil.getBeanInfo(entityClass);
             }
@@ -767,20 +746,12 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      *
      * <p>{@code Beans.getPropGetter} sees only getter-backed properties and also accepts a spelling with a get/set/is/has prefix
      * (or underscores) added, so the getter-backed property {@code active} answers the name {@code isActive} even when the bean
-     * has a field-only property {@code isActive} (and {@code children} answers {@code haschildren}, the lower-cased column of a
-     * field-only {@code hasChildren}). The bean's {@code BeanInfo.getPropInfo} ranks every property by how closely it matches
-     * and so resolves such a name to the field-only property. When the getter's own property name (the name
-     * {@code Beans.getPropGetters(beanClass)} holds it under, which for {@code getUserId()} of a {@code private Integer userID}
-     * is {@code userID}, not the {@code userId} derived from the method name) is not exactly {@code name} and the BeanInfo resolves
-     * {@code name} to a property without its own getter (see {@link #withoutOwnGetter(Class, PropInfo)}), that property is
-     * returned; a getter whose property {@code name} names exactly, or a name the BeanInfo resolves to a getter-backed property,
-     * keeps the getter.</p>
+     * has a field-only property {@code isActive}. {@code BeanInfo.getPropInfo} ranks every property by how closely it matches and
+     * finds the field-only one. That property is returned unless {@code name} is exactly the getter's own property name.</p>
      *
-     * <p>A getter found only by ignoring case (the getter-backed {@code id} for the name {@code ID}, or {@code URL} for the name
-     * {@code url}) gives way only to a field-only property of exactly that name (a {@code public String ID} beside
-     * {@code getId()}, a {@code public String url} beside {@code getURL()}); any other spelling that differs from both only by case
-     * keeps the getter, since case alone cannot tell them apart (Cassandra also lower-cases unquoted names, so a column {@code id}
-     * names the getter-backed {@code id}).</p>
+     * <p>A getter found only by ignoring case (the getter-backed {@code id} for the name {@code ID}) gives way only to a
+     * field-only property of exactly that name. Any other spelling that differs from both only by case keeps the getter, since
+     * case alone cannot tell them apart.</p>
      *
      * @param beanClass the bean class
      * @param name the property or column name being resolved
@@ -792,12 +763,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
             return null;
         }
 
-        // WHY: the name derived from the method (Beans.getPropNameByMethod) is not the getter's property name when the backing
-        // field is spelled differently from the method: getUserId() of a private Integer userID derives "userId" (and, with
-        // abacus-common before 8.3.5, getURL() of a private Integer URL derived "url"), so beside a field-only public String
-        // userId the name "userId" counted as the getter's own and the column/marker userId was typed and bound by getUserId(),
-        // while toEntity writes the field-only userId (the exact-name field-only property this method is meant to prefer).
-        // Compare against the getter's own property name.
+        // The name derived from the method differs from the property's when the field is spelled differently (getUserId() over
+        // userID). Comparing it would let the getter hide a field-only property userId.
         final String getterPropName = ownPropNameOf(beanClass, getter);
 
         if (getterPropName.equals(name)) {
@@ -806,8 +773,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
 
         final PropInfo propInfo = withoutOwnGetter(beanClass, ParserUtil.getBeanInfo(beanClass).getPropInfo(name));
 
-        // WHY: a case-insensitive getter match used to win outright, so ":ID" bound getId() although the bean's exact property ID is
-        // a field-only one. Only an exact-case field-only name may override such a match.
+        // Only an exact-case field-only name may override a getter that differs only by case.
         return propInfo != null && (!getterPropName.equalsIgnoreCase(name) || propInfo.name.equals(name)) ? propInfo : null;
     }
 
@@ -871,9 +837,6 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * @return {@code propInfo} when it has no getter of its own, otherwise {@code null}
      */
     protected static PropInfo withoutOwnGetter(final Class<?> beanClass, final PropInfo propInfo) {
-        // WHY: the derived-name comparison (getPropNameByMethod(getMethod).equals(name)) took every property whose getter derives
-        // another spelling for field-only (userID/getUserId(), and with abacus-common before 8.3.5 also URL/getURL(), ID/getID()
-        // and Name/getName()), so an @JsonXmlField name/alias of such a property bound its raw field past the getter.
         if (propInfo == null) {
             return null;
         }
@@ -882,6 +845,79 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
         }
         final Map<String, Method> getters = Beans.getPropGetters(beanClass);
         return getters == null || getters.get(propInfo.name) == null ? propInfo : null;
+    }
+
+    /**
+     * Returns a prepared statement from the cache, or prepares and caches it. The cache is only an optimization, and the pool closes
+     * itself in its own JVM shutdown hook: CQL that an application's shutdown hook executes after that must still run. A closed
+     * pool is therefore a miss, and the new statement is not cached.
+     *
+     * @param <S> prepared statement type of the driver
+     * @param pool statement cache
+     * @param key cache key
+     * @param prepare prepares the statement on a miss
+     * @return the cached or new statement
+     * @throws IllegalStateException if the cache fails for another reason than being closed
+     */
+    protected static <S> S cachedStatement(final KeyedObjectPool<Object, PoolableAdapter<S>> pool, final Object key, final Supplier<S> prepare)
+            throws IllegalStateException {
+        if (!pool.isClosed()) {
+            try {
+                final PoolableAdapter<S> cached = pool.get(key);
+
+                if (cached != null) {
+                    return cached.value();
+                }
+            } catch (final IllegalStateException e) {
+                rethrowUnlessClosed(pool, e);
+            }
+        }
+
+        final S statement = prepare.get();
+
+        if (!pool.isClosed()) {
+            try {
+                pool.put(key, Poolable.wrap(statement));
+            } catch (final IllegalStateException e) {
+                rethrowUnlessClosed(pool, e);
+            }
+        }
+
+        return statement;
+    }
+
+    // The pool can be closed by another thread after the isClosed() check.
+    private static void rethrowUnlessClosed(final KeyedObjectPool<?, ?> pool, final IllegalStateException e) {
+        if (!pool.isClosed()) {
+            throw e;
+        }
+    }
+
+    /**
+     * Runs every action, also after one of them fails, and then throws the first failure with the later ones suppressed into it.
+     *
+     * @param actions actions that each release one resource
+     */
+    protected static void closeAll(final Runnable... actions) {
+        Throwable failure = null;
+
+        for (final Runnable action : actions) {
+            try {
+                action.run();
+            } catch (final RuntimeException | Error e) {
+                if (failure == null) {
+                    failure = e;
+                } else if (failure != e) {
+                    failure.addSuppressed(e);
+                }
+            }
+        }
+
+        if (failure instanceof final Error error) {
+            throw error;
+        } else if (failure != null) {
+            throw (RuntimeException) failure;
+        }
     }
 
     /**
@@ -897,12 +933,22 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
             throw new IllegalArgumentException("'" + argument + "' can't be null or empty.");
         }
 
-        if (rows.size() > 65_535) {
-            throw new IllegalStateException("A Cassandra batch supports at most 65535 statements, got " + rows.size());
-        }
+        checkBatchSize(rows.size());
 
         // Name the argument: the one-argument overload says only "null element is found in collection".
         N.checkElementNotNull(rows, argument);
+    }
+
+    /**
+     * Checks the wire protocol limit of a batch.
+     *
+     * @param size number of statements
+     * @throws IllegalStateException if the batch exceeds 65,535 statements
+     */
+    static void checkBatchSize(final int size) throws IllegalStateException {
+        if (size > 65_535) {
+            throw new IllegalStateException("A Cassandra batch supports at most 65535 statements, got " + size);
+        }
     }
 
     /**
@@ -1237,7 +1283,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
 
         for (int i = 0, size = keyNames.size(); i < size; i++) {
             final String keyName = keyNames.get(i);
-            final PropInfo propInfo = beanInfo != null ? beanInfo.getPropInfo(keyName) : null;
+            final PropInfo propInfo = beanInfo.getPropInfo(keyName);
 
             // A key name of another spelling than its property ("userId" for the property userID of getUserId() over a field
             // userID; registerKeys stores the property name, so only an entry installed directly holds one) resolves to
@@ -1289,12 +1335,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
         N.checkArgNotNull(targetClass, cs.targetClass);
         N.checkArgNotEmpty(ids, cs.ids);
 
-        final ImmutableList<String> keyNames = getKeyNames(targetClass);
-
-        if (keyNames.isEmpty()) {
-            throw new IllegalArgumentException("No key names defined for entity class: " + ClassUtil.getCanonicalClassName(targetClass)
-                    + " (annotate the key properties with @Id or register them via registerKeys)");
-        }
+        final ImmutableList<String> keyNames = requireKeyNames(targetClass);
 
         // Builder parameters are already positional when the driver sees them. Resolve named IDs
         // here so an explicit Filters.eq("id", map) still binds the map as one column value.
@@ -1305,21 +1346,57 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
                     + N.toString(keyNames) + " in class: " + ClassUtil.getCanonicalClassName(targetClass));
         }
 
-        if (values.length == 1) {
-            final String name = keyNames.getFirst();
-            checkIdValue(name, values[0]);
-            return Filters.eq(name, values[0]);
+        return keyCondition(keyNames, i -> requireKeyValue("No id value specified for key name: ", keyNames.get(i), values[i]));
+    }
+
+    /**
+     * Returns the primary-key names of {@code entityClass}.
+     *
+     * @throws IllegalArgumentException if {@code entityClass} is {@code null}, is not a bean class or has no key
+     */
+    private static ImmutableList<String> requireKeyNames(final Class<?> entityClass) throws IllegalArgumentException {
+        final ImmutableList<String> keyNames = getKeyNames(entityClass);
+
+        if (keyNames.isEmpty()) {
+            throw new IllegalArgumentException("No key names defined for entity class: " + ClassUtil.getCanonicalClassName(entityClass)
+                    + " (annotate the key properties with @Id or register them via registerKeys)");
         }
 
-        final List<Condition> conditions = new ArrayList<>(values.length);
+        return keyNames;
+    }
 
-        for (int i = 0; i < values.length; i++) {
-            final String name = keyNames.get(i);
-            checkIdValue(name, values[i]);
-            conditions.add(Filters.eq(name, values[i]));
+    /** Matches one row by its complete key: an equality for a single key property, otherwise an {@code AND} in key order. */
+    private static Condition keyCondition(final ImmutableList<String> keyNames, final IntFunction<Object> valueAt) {
+        final int size = keyNames.size();
+
+        if (size == 1) {
+            return Filters.eq(keyNames.getFirst(), valueAt.apply(0));
+        }
+
+        final List<Condition> conditions = new ArrayList<>(size);
+
+        for (int i = 0; i < size; i++) {
+            conditions.add(Filters.eq(keyNames.get(i), valueAt.apply(i)));
         }
 
         return Filters.and(conditions);
+    }
+
+    /**
+     * Returns {@code value} if it can identify a row.
+     *
+     * @throws IllegalArgumentException if {@code value} is null, an empty character sequence, or a {@link Condition} (which the
+     *         builder would render as CQL instead of binding)
+     */
+    private static Object requireKeyValue(final String missingMessage, final String keyName, final Object value) throws IllegalArgumentException {
+        if (value == null || value instanceof final CharSequence text && text.isEmpty()) {
+            throw new IllegalArgumentException(missingMessage + keyName);
+        }
+        if (value instanceof Condition) {
+            throw new IllegalArgumentException("Key value must not be a Condition for property: " + keyName);
+        }
+
+        return value;
     }
 
     private static Object[] resolveKeyValues(final Class<?> targetClass, final List<String> names, final Object[] ids) {
@@ -1421,18 +1498,6 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
     }
 
     /**
-     * @throws IllegalArgumentException if {@code id} is null, an empty character sequence, or a {@link Condition}
-     */
-    private static void checkIdValue(final String keyName, final Object id) throws IllegalArgumentException {
-        if (id == null || id instanceof final CharSequence text && text.isEmpty()) {
-            throw new IllegalArgumentException("No id value specified for key name: " + keyName);
-        }
-        if (id instanceof Condition) {
-            throw new IllegalArgumentException("Key value must not be a Condition for property: " + keyName);
-        }
-    }
-
-    /**
      * Extracts primary key values from an entity and converts them into a WHERE condition.
      *
      * <p>This method inspects the provided entity object, extracts the values from its
@@ -1459,36 +1524,13 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
     protected static Condition entityToCondition(final Object entity) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(entity, cs.entity);
 
-        final Class<?> targetClass = entity.getClass();
-        final ImmutableList<String> keyNames = getKeyNames(targetClass);
+        final ImmutableList<String> keyNames = requireKeyNames(entity.getClass());
 
-        if (keyNames.isEmpty()) {
-            throw new IllegalArgumentException("No key names defined for entity class: " + targetClass.getSimpleName());
-        }
-
-        if (keyNames.size() == 1) {
-            final String keyName = keyNames.get(0);
-            return Filters.eq(keyName, requireEntityKey(keyName, Beans.getPropValue(entity, keyName)));
-        }
-
-        final List<Condition> conds = new ArrayList<>(keyNames.size());
-
-        for (final String keyName : keyNames) {
-            conds.add(Filters.eq(keyName, requireEntityKey(keyName, Beans.getPropValue(entity, keyName))));
-        }
-
-        return Filters.and(conds);
+        return keyCondition(keyNames, i -> entityKeyValue(keyNames.get(i), Beans.getPropValue(entity, keyNames.get(i))));
     }
 
-    private static Object requireEntityKey(final String keyName, final Object value) {
-        if (value == null || value instanceof final CharSequence text && text.isEmpty()) {
-            throw new IllegalArgumentException("No property value specified in entity for key name: " + keyName);
-        }
-        if (value instanceof Condition) {
-            throw new IllegalArgumentException("Key value must not be a Condition for property: " + keyName);
-        }
-
-        return value;
+    private static Object entityKeyValue(final String keyName, final Object value) {
+        return requireKeyValue("No property value specified in entity for key name: ", keyName, value);
     }
 
     /**
@@ -1525,11 +1567,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
         N.checkArgNotNull(entityClass, cs.entityClass);
         N.checkArgument(N.notEmpty(entities), "'entities' can't be null or empty.");
 
-        final ImmutableList<String> keyNames = getKeyNames(entityClass);
-
-        if (keyNames.isEmpty()) {
-            throw new IllegalArgumentException("No key names defined for entity class: " + entityClass.getSimpleName());
-        }
+        final ImmutableList<String> keyNames = requireKeyNames(entityClass);
 
         if (keyNames.size() != 1) {
             throw new IllegalArgumentException("Batch operations with composite primary keys are not supported by a single Cassandra WHERE clause");
@@ -1543,34 +1581,17 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
         }
 
         final String keyName = keyNames.get(0);
-        final BeanInfo beanInfo = ParserUtil.getBeanInfo(entityClass);
-        final PropInfo keyPropInfo = beanInfo != null ? beanInfo.getPropInfo(keyName) : null;
+        final PropInfo keyPropInfo = ParserUtil.getBeanInfo(entityClass).getPropInfo(keyName);
         final List<Object> keys = new ArrayList<>(entities.size());
 
         for (final Object entity : entities) {
             // Reuse one lookup for homogeneous rows. Subclasses can resolve the name to a different property,
             // and nested key paths still need Beans.getPropValue.
             final Object key = entity.getClass() == entityClass && keyPropInfo != null ? keyPropInfo.getPropValue(entity) : Beans.getPropValue(entity, keyName);
-            keys.add(requireEntityKey(keyName, key));
+            keys.add(entityKeyValue(keyName, key));
         }
 
         return Filters.in(keyName, keys);
-    }
-
-    /**
-     * Writes a converted column into a bean or builder, copying detached children back to their owners.
-     * A populated set with a stable owner can require the driver's regular path setter.
-     *
-     * @param entity the target bean, constructor arguments or builder
-     * @param chain the resolved property path
-     * @param value the converted value for the last property
-     * @param builderIntermediates per-row map from {@link #newBuilderIntermediates(BeanInfo, Object)}
-     * @return whether the path was handled
-     * @see DottedPaths#set(Object, List, Object, Map)
-     */
-    protected static boolean setDottedPathValue(final Object entity, final List<PropInfo> chain, final Object value,
-            final Map<PropInfo, Object> builderIntermediates) throws RuntimeException {
-        return DottedPaths.set(entity, chain, value, builderIntermediates);
     }
 
     /**
@@ -1582,7 +1603,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * @param entity the result of {@code entityInfo.createBeanResult()} for the row
      * @return a new empty map for a builder, otherwise {@code null}
      */
-    protected static Map<PropInfo, Object> newBuilderIntermediates(final BeanInfo entityInfo, final Object entity) {
+    private static Map<PropInfo, Object> newBuilderIntermediates(final BeanInfo entityInfo, final Object entity) {
         return entityInfo.isImmutable && !(entity instanceof Object[]) ? new HashMap<>() : null;
     }
 
@@ -1792,12 +1813,11 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
             c.add(value);
         } catch (final NullPointerException | ClassCastException e) {
             if (c == null) {
-                // As in putRowValue: the NPE of the missing collection itself, not one from building the message below.
+                // The NPE of the missing collection itself, not one from building the message below.
                 throw e;
             }
 
-            // WHY: as in putRowValue, a bare JDK exception from Collection.add does not say which column the requested row type
-            // rejected (a NULL column read as an ArrayBlockingQueue, which newRowCollection now creates, gave a bare NPE).
+            // A bare JDK exception from Collection.add does not say which column the requested row type rejected.
             throw new IllegalArgumentException(kind + " (" + name + ", " + RowContainers.describeRejected(value) + ") is not accepted by the row collection "
                     + ClassUtil.getCanonicalClassName(c.getClass()), e);
         }
@@ -1823,8 +1843,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
                 throw e;
             }
 
-            // A bare JDK exception from Map.put does not say which column the requested row type rejected (as in the DynamoDB
-            // executors' fillMapRow).
+            // A bare JDK exception from Map.put does not say which column the requested row type rejected.
             throw new IllegalArgumentException(kind + " (" + name + ", " + RowContainers.describeRejected(value) + ") is not accepted by the row map "
                     + ClassUtil.getCanonicalClassName(map.getClass()), e);
         }
@@ -1841,19 +1860,10 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      */
     protected static void checkRowMapNames(final Map<String, Object> map, final int count, final IntFunction<String> nameAt) {
         final Class<?> cls = map.getClass();
-        if (cls == HashMap.class || cls == LinkedHashMap.class || cls == ConcurrentHashMap.class) {
-            // Exact String.equals-based maps can be probed directly without copying keySet() into a HashSet.
-            for (int i = 0; i < count; i++) {
-                final String name = nameAt.apply(i);
-                if (!containsKeySafely(map, name)) {
-                    throw new IllegalArgumentException("Distinct column name '" + name + "' lost in row map " + ClassUtil.getCanonicalClassName(cls));
-                }
-            }
-            return;
-        }
+        final Set<String> keys = map.keySet();
+        // Probing another map would apply the same comparison that merged the two columns.
+        final Set<String> actual = cls == HashMap.class || cls == LinkedHashMap.class || cls == ConcurrentHashMap.class ? keys : new HashSet<>(keys);
 
-        // map.containsKey would apply the same comparison that merged the two columns.
-        final Set<String> actual = new HashSet<>(map.keySet());
         for (int i = 0; i < count; i++) {
             final String name = nameAt.apply(i);
             if (!actual.contains(name)) {
@@ -2342,18 +2352,6 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
     }
 
     /**
-     * Returns the properties an entity-only update of {@code entity} sets by default using {@link NamingPolicy#SNAKE_CASE}.
-     *
-     * @param entity the entity (not {@code null})
-     * @return the non-empty default update property names
-     * @throws IllegalArgumentException if the entity's class is not a bean class or has no updatable non-key property, or a
-     *         {@code Map} entity has a non-{@code String} key or no non-key entry
-     */
-    static Collection<String> defaultUpdatePropNamesOf(final Object entity) throws IllegalArgumentException {
-        return defaultUpdatePropNamesOf(entity, NamingPolicy.SNAKE_CASE);
-    }
-
-    /**
      * Returns the properties an entity-only update of {@code entity} sets by default: for a {@link Map} entity (an
      * {@code @Entity}-annotated {@code Map} subclass) its entry keys that do not target a primary-key property or
      * physical CQL key column under {@code namingPolicy}, in entry order; for any other entity
@@ -2370,12 +2368,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
             return defaultUpdatePropNames(entity.getClass());
         }
 
-        // WHY: Beans.isBeanClass accepts an @Entity-annotated Map subclass, so the class-based list is the Map's own getters (a
-        // bogus "empty" column from isEmpty(), next to a typed key accessor) and the entries were lost. As for insert, a Map
-        // entity's entries are its columns: every entry that is not a key is set.
-        // WHY: a key is recognised by the same rule update's primary-key check (checkNoPrimaryKeyProperties + CqlColumns) applies,
-        // so round-tripping executor.update(executor.gett(MapEntity.class, id)) excludes @Column-aliased, quoted, folded, and
-        // whitespace-padded primary-key columns as well as exact/BeanInfo key property names.
+        // The entries of a Map entity are its columns; its getters, e.g. isEmpty(), are not. Recognize a key by the same rule as
+        // checkNoPrimaryKeyProperties, so that a row read with aliased, quoted or folded key columns can be written back.
         final Class<?> entityClass = entity.getClass();
         final Set<String> keyNames = canonicalKeyPropNameSet(entityClass);
         final Predicate<String> targetsKeyColumn = CqlColumns.targetsKeyColumn(entityClass, namingPolicy, keyNames);
@@ -2584,9 +2578,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
     public RS batchUpdate(final Collection<?> entities, final BT type) throws IllegalArgumentException, RuntimeException, IllegalStateException {
         N.checkArgument(N.notEmpty(entities), "'entities' can't be null or empty.");
 
-        if (entities.size() > 65_535) {
-            throw new IllegalStateException("A Cassandra batch supports at most 65535 statements, got " + entities.size());
-        }
+        checkBatchSize(entities.size());
 
         final Object firstEntity = N.firstOrNullIfEmpty(entities);
         N.checkArgNotNull(firstEntity, "The first entity in the collection can't be null.");
@@ -4636,9 +4628,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
         // Rows are mapped outside a positional-SP scope (list(Class, Condition)): see withoutPositionalSpParameters.
         final List<T> result = withoutPositionalSpParameters(() -> toList(targetClass, resultSet));
 
-        // WHY: for Row.class the executors return the driver's ResultSet.all() list, which
-        // drivers 3 and 4 return as the immutable Collections.emptyList() when there is no row; this method promises a mutable
-        // list. A non-empty all() list is an ArrayList in both drivers.
+        // For Row.class the result is the driver's ResultSet.all(), an immutable list when there is no row.
         return result.isEmpty() ? new ArrayList<>() : result;
     }
 
@@ -5040,18 +5030,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
     protected SP prepareInsert(final Object entity) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(entity, cs.entity);
 
-        return prepareInsertThroughBuilder(entity, entity.getClass());
-    }
-
-    /**
-     * Prepares an INSERT statement for {@code entity} through the naming policy's {@code insert(entity)} and
-     * {@code into(targetClass)}. {@link CqlBuilder.Dsl#insert(Object)} already applies Cassandra's zero-key rule for
-     * beans, handles {@code @Entity} {@link Map} subclasses through their entries, and rejects non-beans and valueless
-     * entities.
-     *
-     * @throws IllegalArgumentException if the builder rejects {@code entity} or {@code targetClass}, or no column is staged
-     */
-    private SP prepareInsertThroughBuilder(final Object entity, final Class<?> targetClass) throws IllegalArgumentException {
+        final Class<?> targetClass = entity.getClass();
         final CqlBuilder cqlBuilder = dsl.insert(entity);
 
         try {
@@ -5189,9 +5168,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
                 throw new IllegalArgumentException("'" + argumentName + "' must not contain primary-key property: " + propName);
             }
 
-            // WHY: the builder resolves a name to its property as BeanInfo.getPropInfo does (any case, snake_case: "ID" or
-            // "account_id" for "accountId"), so an exact-match-only check let a key column into SET or DELETE (UPDATE t SET id = :id
-            // WHERE id = :id_2), which the server rejects only after a round trip, failing a whole batch.
+            // The builder resolves a name as BeanInfo.getPropInfo does (any case, snake_case), so "ID" also names the key id. The
+            // server would reject that column only after a round trip, failing the whole batch.
             if (beanInfo == null) {
                 beanInfo = ParserUtil.getBeanInfo(targetClass);
             }
@@ -5243,14 +5221,9 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
         N.checkArgNotNull(targetClass, cs.targetClass);
         N.checkArgNotNull(props, cs.props);
 
-        final ImmutableList<String> primaryKeyNames = getKeyNames(targetClass);
+        final ImmutableList<String> primaryKeyNames = requireKeyNames(targetClass);
 
-        if (primaryKeyNames.isEmpty()) {
-            throw new IllegalArgumentException("No key names defined for entity class: " + targetClass.getSimpleName());
-        }
-
-        // WHY a LinkedHashMap: removeKeyPropValue takes the first entry naming a key in the copy's iteration order, so that order
-        // must be the caller's (deterministic), not a hash order. The SET order is made canonical separately (canonicalSetOrder).
+        // Keep the caller's order: removeKeyPropValue takes the first entry naming a key. canonicalSetOrder orders the SET clause.
         final Map<String, Object> updateProps = new LinkedHashMap<>(props);
 
         // An IdentityHashMap can supply two distinct String objects for the same key. Collapsing those
@@ -5260,20 +5233,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
         }
 
         final BeanInfo beanInfo = ParserUtil.getBeanInfo(targetClass);
-        final Condition whereCondition;
-
-        if (primaryKeyNames.size() == 1) {
-            final String keyName = primaryKeyNames.get(0);
-            whereCondition = Filters.eq(keyName, removeKeyPropValue(updateProps, keyName, beanInfo));
-        } else {
-            final List<Condition> conditions = new ArrayList<>(primaryKeyNames.size());
-
-            for (final String keyName : primaryKeyNames) {
-                conditions.add(Filters.eq(keyName, removeKeyPropValue(updateProps, keyName, beanInfo)));
-            }
-
-            whereCondition = Filters.and(conditions);
-        }
+        final Condition whereCondition = keyCondition(primaryKeyNames, i -> removeKeyPropValue(updateProps, primaryKeyNames.get(i), beanInfo));
 
         if (updateProps.isEmpty()) {
             throw new IllegalArgumentException("No non-key properties specified for batch update");
@@ -5287,10 +5247,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * (a name {@code BeanInfo.getPropInfo} resolves to a property of the entity takes that property's place), then the
      * remaining names in natural order; names that share a place are ordered by name.
      *
-     * <p>WHY: the row's copy keeps the caller's order, so that the key lookup in {@link #removeKeyPropValue} is deterministic.
-     * Rendering the SET clause in that order would give rows with the same keys in another order different CQL texts, each
-     * missing the cached template and prepared statement of the others; the canonical order yields one CQL text, and one
-     * prepared statement, per set of keys.</p>
+     * <p>Rows with the same names in another order then share one CQL text, and so one cached template and prepared
+     * statement.</p>
      */
     private static Map<String, Object> canonicalSetOrder(final Class<?> targetClass, final Map<String, Object> updateProps, final BeanInfo beanInfo) {
         if (updateProps.size() <= 1) {
@@ -5387,13 +5345,10 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
     private static Object removeKeyPropValue(final Map<String, Object> updateProps, final String keyName, final BeanInfo beanInfo)
             throws IllegalArgumentException {
         if (updateProps.containsKey(keyName)) {
-            return requireBatchKey(keyName, updateProps.remove(keyName));
+            return requireKeyValue("No property value specified for key name: ", keyName, updateProps.remove(keyName));
         }
 
-        // WHY: a row may name the key property by another spelling than the key name: prepareUpdate's key check takes every
-        // spelling BeanInfo.getPropInfo resolves to the key property for that key ("userId" or "user_id" for the key "userID" of
-        // getUserId() over a field userID; "URL" for a key name "url"). Matching the exact spelling only rejected such a row with
-        // "Missing required key property: userID" although prepareUpdate(cls, {"userId": ..}) treats "userId" as that key.
+        // Accept every spelling that checkNoPrimaryKeyProperties would treat as this key, e.g. "user_id" for userID.
         final PropInfo keyPropInfo = beanInfo.getPropInfo(keyName);
         final String canonicalName = keyPropInfo == null ? keyName : keyPropInfo.name;
 
@@ -5408,22 +5363,11 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
 
             if (propName.equals(canonicalName) || (propInfo != null && (propInfo.name.equals(keyName) || propInfo.name.equals(canonicalName)))) {
                 // Returning right after the removal, so the iteration never resumes on the modified map.
-                return requireBatchKey(keyName, updateProps.remove(propName));
+                return requireKeyValue("No property value specified for key name: ", keyName, updateProps.remove(propName));
             }
         }
 
         throw new IllegalArgumentException("Missing required key property: " + keyName);
-    }
-
-    private static Object requireBatchKey(final String keyName, final Object value) {
-        if (value == null || value instanceof final CharSequence text && text.isEmpty()) {
-            throw new IllegalArgumentException("No property value specified for key name: " + keyName);
-        }
-        if (value instanceof Condition) {
-            throw new IllegalArgumentException("Key value must not be a Condition for property: " + keyName);
-        }
-
-        return value;
     }
 
     /**
@@ -5485,8 +5429,7 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
     protected SP prepareDelete(final Class<?> targetClass, final Collection<String> propNamesToDelete, final Condition whereClause)
             throws IllegalArgumentException {
         N.checkArgNotNull(targetClass, cs.targetClass);
-        // WHY: an empty (non-null) collection rendered a whole-row DELETE, a destructive reading of "no columns". Every public
-        // delete façade (sync and async) already rejects it; reject it here as well so no caller of this hook can reach it.
+        // The builder would render an empty list as a whole-row DELETE, a destructive reading of "no columns".
         N.checkArgument(propNamesToDelete == null || !propNamesToDelete.isEmpty(), "'propNamesToDelete' can't be empty (pass null to delete the entire row)");
 
         if (propNamesToDelete != null) {

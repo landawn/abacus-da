@@ -357,14 +357,14 @@ class CassandraDeepReview20261220V4Test {
         }
     }
 
-    // ---- C7: UDT field List<->Set rejection independent of unrelated codecs ----
+    // ---- C7: UDT field List<->Set copy independent of unrelated codecs ----
 
     public static final class DummyJsonPayload {
         public String label;
     }
 
     @Test
-    void unrelatedStringCodecOrOpaqueRegistryDoesNotFlipSetAndListOnScalarUdtFields() {
+    void unrelatedStringCodecOrOpaqueRegistryDoesNotChangeTheCopyOfASetOrListForAScalarUdtField() {
         final DefaultCodecRegistry registry = new DefaultCodecRegistry("unrelated-string-codec");
         CassandraExecutor.registerTypeCodec(registry, DummyJsonPayload.class);
         final CodecRegistry opaque = mock(CodecRegistry.class, AdditionalAnswers.delegatesTo(registry));
@@ -372,13 +372,14 @@ class CassandraDeepReview20261220V4Test {
         for (final CodecRegistry active : List.of(registry, opaque)) {
             final UserDefinedType listTextUdt = attachedHolder(active, DataTypes.listOf(DataTypes.TEXT));
             final var listCodec = CassandraExecutor.UDTCodec.create(listTextUdt, Map.class);
-            assertThrows(CodecNotFoundException.class, () -> listCodec.serialize(Map.of("items", Set.of("x"))));
-            assertThrows(CodecNotFoundException.class, () -> listCodec.serialize(Map.of("items", Set.of())));
+            assertEquals(List.of("x"), listCodec.serialize(Map.of("items", Set.of("x"))).getObject(0));
+            assertEquals(List.of(), listCodec.serialize(Map.of("items", Set.of())).getObject(0));
+            assertThrows(CodecNotFoundException.class, () -> listCodec.serialize(Map.of("items", Map.of())));
 
             final UserDefinedType setIntUdt = attachedHolder(active, DataTypes.setOf(DataTypes.INT));
             final var setCodec = CassandraExecutor.UDTCodec.create(setIntUdt, Map.class);
-            assertThrows(CodecNotFoundException.class, () -> setCodec.serialize(Map.of("items", List.of(1))));
-            assertThrows(CodecNotFoundException.class, () -> setCodec.serialize(Map.of("items", List.of())));
+            assertEquals(Set.of(1), setCodec.serialize(Map.of("items", List.of(1, 1))).getObject(0));
+            assertEquals(Set.of(), setCodec.serialize(Map.of("items", List.of())).getObject(0));
 
             // Nested collection inside map<int, frozen<list<text>>> still converts Set -> List as documented.
             final UserDefinedType nestedMapUdt = attachedHolder(active, DataTypes.mapOf(DataTypes.INT, DataTypes.listOf(DataTypes.TEXT, true)));

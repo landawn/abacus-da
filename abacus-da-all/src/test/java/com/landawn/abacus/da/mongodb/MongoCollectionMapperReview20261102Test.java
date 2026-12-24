@@ -135,9 +135,7 @@ public class MongoCollectionMapperReview20261102Test extends MockitoTestBase {
      */
     @Test
     public void testSingleValueRowTypeRuleMatchesExecutor() throws Exception {
-        final Method mapperRule = MongoCollectionMapper.class.getDeclaredMethod("isSingleValueRowType", Class.class);
         final Method executorRule = MongoCollectionExecutor.class.getDeclaredMethod("isSingleValueType", Class.class);
-        mapperRule.setAccessible(true);
         executorRule.setAccessible(true);
 
         final List<Class<?>> types = Arrays.asList(String.class, int.class, Integer.class, boolean.class, Date.class, byte[].class, ObjectId.class,
@@ -147,16 +145,16 @@ public class MongoCollectionMapperReview20261102Test extends MockitoTestBase {
 
         for (final Class<?> type : types) {
             final boolean expected = !type.isAssignableFrom(Document.class) && (Boolean) executorRule.invoke(null, type);
-            assertEquals(expected, mapperRule.invoke(null, type), type::getName);
+            assertEquals(expected, MongoCollectionSupport.isSingleValueRowType(type), type::getName);
         }
 
-        assertEquals(Boolean.TRUE, mapperRule.invoke(null, Code.class));
-        assertEquals(Boolean.TRUE, mapperRule.invoke(null, BsonString.class));
+        assertEquals(Boolean.TRUE, MongoCollectionSupport.isSingleValueRowType(Code.class));
+        assertEquals(Boolean.TRUE, MongoCollectionSupport.isSingleValueRowType(BsonString.class));
         // A TimeZone is read from its stored id (a single value), although its Type is a bean.
-        assertEquals(Boolean.TRUE, mapperRule.invoke(null, TimeZone.class));
-        assertEquals(Boolean.TRUE, mapperRule.invoke(null, SimpleTimeZone.class));
-        assertEquals(Boolean.FALSE, mapperRule.invoke(null, BsonDocument.class));
-        assertEquals(Boolean.FALSE, mapperRule.invoke(null, BsonArray.class));
-        assertEquals(Boolean.FALSE, mapperRule.invoke(null, Item.class));
+        assertEquals(Boolean.TRUE, MongoCollectionSupport.isSingleValueRowType(TimeZone.class));
+        assertEquals(Boolean.TRUE, MongoCollectionSupport.isSingleValueRowType(SimpleTimeZone.class));
+        assertEquals(Boolean.FALSE, MongoCollectionSupport.isSingleValueRowType(BsonDocument.class));
+        assertEquals(Boolean.FALSE, MongoCollectionSupport.isSingleValueRowType(BsonArray.class));
+        assertEquals(Boolean.FALSE, MongoCollectionSupport.isSingleValueRowType(Item.class));
     }
 }

@@ -707,7 +707,7 @@ public class CassandraExecutorFix20261214Test {
 
         // A UDTCodec reports the driver's own exception (unchanged), but a rejected field value by its path.
         @SuppressWarnings({ "rawtypes", "unchecked" })
-        final CassandraExecutor.UDTCodec<Map> codec = (CassandraExecutor.UDTCodec) CassandraExecutor.UDTCodec.create(WRAP, Map.class);
+        final CassandraExecutor.UDTCodec<Map> codec = CassandraExecutor.UDTCodec.create(WRAP, Map.class);
         final IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
                 () -> codec.encode(mapOf("w", mapOf("b", "!!")), ProtocolVersion.DEFAULT));
         assertTrue(e.getMessage().contains("UDT field 'w.b'"), e.getMessage());
@@ -747,7 +747,7 @@ public class CassandraExecutorFix20261214Test {
             assertEquals(List.of(one, one), ((UdtValue) fixture.bind(mapOf("items", twoMapsWritingOneUdt()), 1)).getList(2, UdtValue.class));
         }
 
-        final CassandraExecutor.UDTCodec<Map> codec = (CassandraExecutor.UDTCodec) CassandraExecutor.UDTCodec.create(OUTER, Map.class);
+        final CassandraExecutor.UDTCodec<Map> codec = CassandraExecutor.UDTCodec.create(OUTER, Map.class);
         final Map decoded = codec.decode(codec.encode(mapOf("items", twoMapsWritingOneUdt()), ProtocolVersion.DEFAULT), ProtocolVersion.DEFAULT);
         assertEquals(2, ((List<?>) decoded.get("items")).size());
 
@@ -1017,7 +1017,7 @@ public class CassandraExecutorFix20261214Test {
     @SuppressWarnings({ "rawtypes", "unchecked" })
     public void testACollectionOfTheOtherKindOfUdtValuesForAUdtFieldAndTheKeysOfARejectedMap() {
         final Set<UdtValue> set = new LinkedHashSet<>(List.of(ADDR.newValue().setString(0, "a"), ADDR.newValue().setString(0, "b")));
-        final CassandraExecutor.UDTCodec<Map> codec = (CassandraExecutor.UDTCodec) CassandraExecutor.UDTCodec.create(OUTER, Map.class);
+        final CassandraExecutor.UDTCodec<Map> codec = CassandraExecutor.UDTCodec.create(OUTER, Map.class);
         final Map decoded = codec.decode(codec.encode(mapOf("items", set), ProtocolVersion.DEFAULT), ProtocolVersion.DEFAULT);
         assertEquals(List.of(mapOf("street", "a", "zip", null), mapOf("street", "b", "zip", null)), decoded.get("items"));
 

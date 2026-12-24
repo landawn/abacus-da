@@ -54,6 +54,25 @@ public class ParsedCqlTest extends TestBase {
     }
 
     @Test
+    void markersCanImmediatelyFollowBetweenAndAnd() {
+        // Converting only the spaced marker would leave ":b" in the CQL without a binding.
+        assertIbatisParsed("SELECT * FROM t WHERE k BETWEEN :a AND:b", "SELECT * FROM t WHERE k BETWEEN ? AND?", "a", "b");
+        assertIbatisParsed("SELECT * FROM t WHERE k BETWEEN:a and:b", "SELECT * FROM t WHERE k BETWEEN? and?", "a", "b");
+        assertIbatisParsed("SELECT * FROM t WHERE k BETWEEN#{a} AND#{b}", "SELECT * FROM t WHERE k BETWEEN? AND?", "a", "b");
+        // The keyword itself can touch a literal.
+        assertIbatisParsed("SELECT * FROM t WHERE k BETWEEN 'a'AND:b", "SELECT * FROM t WHERE k BETWEEN 'a'AND?", "b");
+        assertIbatisParsed("SELECT * FROM t WHERE k BETWEEN $$a$$AND:b", "SELECT * FROM t WHERE k BETWEEN $$a$$AND?", "b");
+        assertIbatisParsed("SELECT * FROM t WHERE k BETWEEN 'a'AND#{b}", "SELECT * FROM t WHERE k BETWEEN 'a'AND?", "b");
+        // Text inside comments and strings is not a marker.
+        assertIbatisParsed("SELECT * FROM t WHERE k BETWEEN :a AND/* AND:x */:b", "SELECT * FROM t WHERE k BETWEEN ? AND ?", "a", "b");
+        assertEquals(0, ParsedCql.parse("SELECT * FROM t WHERE k = ' AND:b' AND c = $$ AND:c $$").parameterCount());
+        // A name that only ends with the keyword, and a literal field of that name, are not affected.
+        assertEquals(0, ParsedCql.parse("SELECT x$and:b FROM t").parameterCount());
+        assertEquals(0, ParsedCql.parse("SELECT brand:x FROM t").parameterCount());
+        assertEquals(0, ParsedCql.parse("UPDATE t SET u = {and:5} WHERE k = 1").parameterCount());
+    }
+
+    @Test
     void quotedIdentifiersCanImmediatelyFollowTheOperationKeyword() {
         assertIbatisParsed("SELECT\"name\" FROM t WHERE id=:id", "SELECT\"name\" FROM t WHERE id=?", "id");
         assertIbatisParsed("/* comment */ UPDATE\"Table\" SET x=:x WHERE id=:id", "UPDATE\"Table\" SET x=? WHERE id=?", "x", "id");

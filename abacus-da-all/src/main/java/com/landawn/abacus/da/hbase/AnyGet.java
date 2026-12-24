@@ -89,16 +89,6 @@ import com.landawn.abacus.util.N;
  *                             .setMaxResultsPerColumnFamily(100);
  * }</pre>
  *
- * <h3>Key Features:</h3>
- * <ul>
- * <li><strong>Type Safety</strong>: Automatic conversion of row keys from Java objects to byte arrays</li>
- * <li><strong>Fluent API</strong>: Chainable method calls for readable query construction</li>
- * <li><strong>Version Control</strong>: Support for multi-version reads with configurable limits</li>
- * <li><strong>Time Range Filtering</strong>: Retrieve data within specific time windows</li>
- * <li><strong>Column Filtering</strong>: Precise control over which columns to retrieve</li>
- * <li><strong>Performance Tuning</strong>: Control over caching, result limits, and offset handling</li>
- * </ul>
- *
  * <h3>Performance Considerations:</h3>
  * <ul>
  * <li><strong>Cache Control</strong>: use {@link #setCacheBlocks(boolean) setCacheBlocks(false)}
@@ -145,7 +135,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * @param rowOffset the starting position (0-based) within the row key bytes
      * @param rowLength the number of bytes to use from the row key, starting at offset
      * @throws IllegalArgumentException if {@code rowKey} converts to {@code null} or is an HBase operation or {@code Any*} wrapper
-     *         (bare or held by a present value wrapper; see {@link HBaseExecutor}), or {@code rowLength} is zero or exceeds 32,767 bytes
+     *         (bare or held by a present value wrapper, collection or array; see {@link HBaseExecutor}), or {@code rowLength} is zero or exceeds 32,767 bytes
      * @throws NegativeArraySizeException if {@code rowLength} is negative
      * @throws ArrayIndexOutOfBoundsException if {@code rowOffset} is negative or the selected slice extends beyond the
      *         converted row bytes
@@ -267,7 +257,7 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
      * @param rowLength the number of bytes to use from the row key
      * @return a new AnyGet instance configured with the partial row key
      * @throws IllegalArgumentException if {@code rowKey} converts to {@code null} or is an HBase operation or {@code Any*} wrapper
-     *         (bare or held by a present value wrapper; see {@link HBaseExecutor}), or {@code rowLength} is zero or exceeds 32,767 bytes
+     *         (bare or held by a present value wrapper, collection or array; see {@link HBaseExecutor}), or {@code rowLength} is zero or exceeds 32,767 bytes
      * @throws NegativeArraySizeException if {@code rowLength} is negative
      * @throws ArrayIndexOutOfBoundsException if {@code rowOffset} is negative or the selected slice extends beyond the
      *         converted row bytes
@@ -368,10 +358,8 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
         return get();
     }
 
-    // Covariant overrides for fluent setters inherited from package-private AnyOperationWithAttributes / AnyQuery.
-    // Chaining already worked without them (javac synthesises public bridge methods on this public subclass); declaring
-    // them gives these setters public, non-erased return types of this class for Javadoc, IDEs and reflection, without
-    // relying on compiler-synthesised bridges. Binary compatible: bridges with the old erased descriptors are still emitted.
+    // Covariant overrides of the setters declared by the package-private bases AnyOperationWithAttributes and AnyQuery.
+    // Without them the public API seen by Javadoc, IDEs and reflection would be compiler bridges that return an erased base type.
 
     @Override
     public AnyGet setAttribute(final String name, final byte[] value) throws IllegalArgumentException {
@@ -426,6 +414,11 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
     @Override
     public AnyGet setIsolationLevel(final IsolationLevel level) throws IllegalArgumentException {
         return super.setIsolationLevel(level);
+    }
+
+    @Override
+    public AnyGet setQueryMetricsEnabled(final boolean enabled) {
+        return super.setQueryMetricsEnabled(enabled);
     }
 
     @Override

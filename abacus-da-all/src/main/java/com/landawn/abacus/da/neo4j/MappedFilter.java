@@ -31,6 +31,7 @@ import org.neo4j.ogm.cypher.function.ContainsAnyComparison;
 import org.neo4j.ogm.cypher.function.FilterFunction;
 import org.neo4j.ogm.cypher.function.PropertyComparison;
 import org.neo4j.ogm.metadata.ClassInfo;
+import org.neo4j.ogm.metadata.DescriptorMappings;
 import org.neo4j.ogm.metadata.FieldInfo;
 import org.neo4j.ogm.metadata.MetaData;
 import org.neo4j.ogm.metadata.ObjectAnnotations;
@@ -50,6 +51,7 @@ final class MappedFilter extends Filter {
     private boolean start;
     private FieldInfo lastField;
     private String endpointLabel;
+    private boolean narrowedEndpoint;
     private String leafLabel;
     private boolean relationshipLeaf;
 
@@ -68,6 +70,14 @@ final class MappedFilter extends Filter {
 
     String endpointLabel() {
         return endpointLabel;
+    }
+
+    /**
+     * Whether the first step of a longer path names a type narrower than the declared type of its field, and only the
+     * label of that step keeps other types of the field out of the result.
+     */
+    boolean narrowsEndpoint() {
+        return narrowedEndpoint;
     }
 
     boolean hasRelationship() {
@@ -104,7 +114,11 @@ final class MappedFilter extends Filter {
                 if (i > 0 && leaf.isRelationshipEntity()) {
                     validateEndpoint(previous, lastField);
                 }
+                final ClassInfo source = leaf;
                 leaf = nestedTarget(metadata, step.getPropertyName(), step.getPropertyType());
+                if (i == 1 && target.isRelationshipEntity()) {
+                    narrowedEndpoint = isNarrower(source, previous, lastField, leaf, metadata);
+                }
                 if (i == 0) {
                     start = direction(lastField) == Direction.OUTGOING;
                     endpointLabel = entityLabel(leaf, metadata);
@@ -255,6 +269,94 @@ final class MappedFilter extends Filter {
         return mapped;
     }
 
+    /**
+     * Whether {@code field} can hold a mapped entity that lacks the label of {@code step} but can have the relationship
+     * {@code next}, in its direction, to a node with the label of {@code target}. A step that names a subclass is harmless
+     * if every concrete type of the field has the label, such as a subclass sharing the label of its superclass, or if only
+     * the subclass is mapped with that relationship.
+     */
+    private static boolean isNarrower(final ClassInfo step, final FieldInfo field, final FieldInfo next, final ClassInfo target, final MetaData metadata) {
+        final Class<?> declared = declaredType(field, metadata);
+        final Class<?> narrowed = step.getUnderlyingClass();
+        // OGM reports Object for a type it cannot determine.
+        if (declared == null || declared == Object.class || narrowed.isAssignableFrom(declared)) {
+            return false;
+        }
+
+        final String label = entityLabel(step, metadata);
+        final String targetLabel = entityLabel(target, metadata);
+        final List<Class<?>> others = new ArrayList<>();
+        final List<Class<?>> targets = new ArrayList<>();
+        for (final ClassInfo entity : metadata.persistentEntities()) {
+            final Class<?> type = entity.getUnderlyingClass();
+            // Subclasses of the step belong to it even if it is an abstract class without a label.
+            if (!entity.isInterface() && !entity.isAbstract() && declared.isAssignableFrom(type) && !narrowed.isAssignableFrom(type)
+                    && !entity.staticLabels().contains(label)) {
+                others.add(type);
+            }
+            // A field can name a relationship entity instead of the node behind it, and so can the step.
+            if (entity.isRelationshipEntity() || target.isRelationshipEntity() || entity.staticLabels().contains(targetLabel)) {
+                targets.add(type);
+            }
+        }
+
+        return !others.isEmpty() && canJoin(others, targets, next, metadata);
+    }
+
+    /** Whether the mapping lets one of {@code sources} have the relationship of {@code step}, in its direction, to one of {@code targets}. */
+    private static boolean canJoin(final List<Class<?>> sources, final List<Class<?>> targets, final FieldInfo step, final MetaData metadata) {
+        final String relationship = step.relationship();
+        final Direction direction = direction(step);
+        for (final ClassInfo owner : metadata.persistentEntities()) {
+            if (owner.isRelationshipEntity()) {
+                // The type of the relationship is that of the class, whose annotated fields are the ends.
+                final FieldInfo start = owner.getStartNodeReader();
+                final FieldInfo end = owner.getEndNodeReader();
+                if (start != null && end != null && relationship.equals(entityLabel(owner, metadata))
+                        && canJoin(sources, targets, direction, declaredType(start, metadata), Direction.OUTGOING, declaredType(end, metadata))) {
+                    return true;
+                }
+                continue;
+            }
+
+            for (final FieldInfo field : owner.relationshipFields()) {
+                if (relationship.equals(field.relationship())
+                        && canJoin(sources, targets, direction, owner.getUnderlyingClass(), direction(field), declaredType(field, metadata))) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /** Whether a relationship mapped from {@code near} to {@code far} allows the step, seen from either end. */
+    private static boolean canJoin(final List<Class<?>> sources, final List<Class<?>> targets, final Direction step, final Class<?> near,
+            final Direction mapped, final Class<?> far) {
+        final boolean either = step == Direction.UNDIRECTED || mapped == Direction.UNDIRECTED;
+        // The other end can declare the relationship too, such as the staff of a company.
+        return (either || step == mapped) && hasSubtype(far, targets) && hasSubtype(near, sources)
+                || (either || step != mapped) && hasSubtype(near, targets) && hasSubtype(far, sources);
+    }
+
+    private static boolean hasSubtype(final Class<?> declared, final List<Class<?>> types) {
+        if (declared == null) {
+            return true;
+        }
+        for (final Class<?> type : types) {
+            if (declared.isAssignableFrom(type)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Class<?> declaredType(final FieldInfo field, final MetaData metadata) {
+        // Compare the classes OGM has mapped. It finds them by name, so the class in the filter may have another class loader.
+        final ClassInfo mapped = metadata.classInfo(field.getTypeDescriptor());
+        return mapped == null ? DescriptorMappings.getType(field.getTypeDescriptor()) : mapped.getUnderlyingClass();
+    }
+
     private static String entityLabel(final ClassInfo info, final MetaData metadata) {
         return info.isRelationshipEntity() ? metadata.entityType(info.name()) : info.neo4jName();
     }
@@ -308,7 +410,12 @@ final class MappedFilter extends Filter {
             // Keep properties that exist only in the graph.
             graphName = field == null ? property : field.property();
             parameterPrefix = parameterPrefix(graphName);
-            converter = (AttributeConverter<Object, ?>) (field != null && explicit == null ? field.getPropertyConverter() : explicit);
+
+            // The cast stands on its own line: Eclipse's clean-up takes a cast around the conditional for unnecessary, removes it,
+            // and the code no longer compiles.
+            final AttributeConverter<?, ?> selected = field != null && explicit == null ? field.getPropertyConverter() : explicit;
+            converter = (AttributeConverter<Object, ?>) selected;
+
             if (field != null && !field.isScalar() && converter != null) {
                 collectionType = field.getField().getType();
             }

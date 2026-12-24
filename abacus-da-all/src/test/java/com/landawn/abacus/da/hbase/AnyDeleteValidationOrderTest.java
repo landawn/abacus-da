@@ -22,7 +22,7 @@ class AnyDeleteValidationOrderTest {
                 delete -> delete.addColumns("family", "qualifier", -1), delete -> delete.addColumns(family, qualifier, -1));
 
         for (final Consumer<AnyDelete> add : invalidAdds) {
-            final AnyDelete delete = AnyDelete.of("row", 1, new TreeMap<byte[], List<Cell>>());
+            final AnyDelete delete = AnyDelete.of("row", 1, new TreeMap<>());
             final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> add.accept(delete));
             assertEquals("Timestamp cannot be negative. ts=-1", failure.getMessage());
             assertTrue(delete.isEmpty());

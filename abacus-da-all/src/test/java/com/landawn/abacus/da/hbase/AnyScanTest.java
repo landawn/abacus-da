@@ -1105,6 +1105,33 @@ public class AnyScanTest extends TestBase {
         assertNull(scan.getAttribute("trace"));
 
         assertThrows(IllegalArgumentException.class, () -> scan.setAttribute(null, raw));
-        assertThrows(IllegalArgumentException.class, () -> scan.setAttribute(null, (Object) "v"));
+        assertThrows(IllegalArgumentException.class, () -> scan.setAttribute(null, "v"));
+    }
+
+    @Test
+    public void perRegionScanMetricsFollowTheOverallSwitch() {
+        final AnyScan scan = AnyScan.create();
+        assertFalse(scan.isScanMetricsByRegionEnabled());
+
+        assertSame(scan, scan.setEnableScanMetricsByRegion(true));
+        assertTrue(scan.isScanMetricsByRegionEnabled());
+        assertTrue(scan.isScanMetricsEnabled());
+        assertTrue(scan.val().isScanMetricsByRegionEnabled());
+
+        scan.setEnableScanMetricsByRegion(false);
+        assertFalse(scan.isScanMetricsByRegionEnabled());
+        assertTrue(scan.isScanMetricsEnabled());
+
+        scan.setEnableScanMetricsByRegion(true).setScanMetricsEnabled(false);
+        assertFalse(scan.isScanMetricsByRegionEnabled());
+    }
+
+    @Test
+    public void scanFromAnExistenceCheckStillReturnsCells() throws Exception {
+        final AnyScan scan = AnyScan.of(AnyGet.of("row").addFamily("cf").setCheckExistenceOnly(true));
+
+        assertTrue(scan.isGetScan());
+        assertFalse(scan.hasFilter());
+        assertFalse(toProto(scan).getColumnList().isEmpty());
     }
 }

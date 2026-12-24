@@ -655,12 +655,12 @@ public class AnyDeleteTest extends TestBase {
         final byte[] longRow = new byte[Short.MAX_VALUE + 1];
         Arrays.fill(longRow, (byte) 'r');
 
-        assertThrows(IllegalArgumentException.class, () -> AnyDelete.of(longRow, 7L, new TreeMap<byte[], List<Cell>>(Bytes.BYTES_COMPARATOR)));
+        assertThrows(IllegalArgumentException.class, () -> AnyDelete.of(longRow, 7L, new TreeMap<>(Bytes.BYTES_COMPARATOR)));
 
         final List<java.util.function.Consumer<AnyDelete>> adders = addersFor("cf");
 
         org.junit.jupiter.api.Assertions.assertAll(adders.stream().map(adder -> (org.junit.jupiter.api.function.Executable) () -> {
-            final AnyDelete delete = AnyDelete.of(new Delete(longRow, 7L, new TreeMap<byte[], List<Cell>>(Bytes.BYTES_COMPARATOR)));
+            final AnyDelete delete = AnyDelete.of(new Delete(longRow, 7L, new TreeMap<>(Bytes.BYTES_COMPARATOR)));
             final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> adder.accept(delete));
 
             assertEquals("Row > " + Short.MAX_VALUE, e.getMessage());
@@ -763,8 +763,8 @@ public class AnyDeleteTest extends TestBase {
                         () -> assertTrue(assertThrows(IllegalArgumentException.class, () -> AnyDelete.of(rowKey)).getMessage().contains("empty value wrapper")),
                         () -> assertTrue(
                                 assertThrows(IllegalArgumentException.class, () -> AnyDelete.of(rowKey, 5L)).getMessage().contains("empty value wrapper")),
-                        () -> assertTrue(assertThrows(IllegalArgumentException.class,
-                                () -> AnyDelete.of(rowKey, 5L, new TreeMap<byte[], List<Cell>>(Bytes.BYTES_COMPARATOR))).getMessage()
+                        () -> assertTrue(
+                                assertThrows(IllegalArgumentException.class, () -> AnyDelete.of(rowKey, 5L, new TreeMap<>(Bytes.BYTES_COMPARATOR))).getMessage()
                                         .contains("empty value wrapper")),
                         // the sliced overloads already rejected it through HBase's row check
                         () -> assertThrows(IllegalArgumentException.class, () -> AnyDelete.of(rowKey, 0, 1)),
@@ -797,11 +797,11 @@ public class AnyDeleteTest extends TestBase {
 
         org.junit.jupiter.api.Assertions
                 .assertAll(java.util.stream.IntStream.range(0, calls.size()).mapToObj(i -> (org.junit.jupiter.api.function.Executable) () -> {
-                    final AnyDelete natural = AnyDelete.of("row", 5L, new TreeMap<byte[], List<Cell>>());
+                    final AnyDelete natural = AnyDelete.of("row", 5L, new TreeMap<>());
                     assertThrows(ClassCastException.class, () -> calls.get(i).accept(natural), "call #" + i);
                     assertTrue(natural.isEmpty());
 
-                    final AnyDelete ordered = AnyDelete.of("row", 5L, new TreeMap<byte[], List<Cell>>(Bytes.BYTES_COMPARATOR));
+                    final AnyDelete ordered = AnyDelete.of("row", 5L, new TreeMap<>(Bytes.BYTES_COMPARATOR));
                     calls.get(i).accept(ordered);
                 }));
     }

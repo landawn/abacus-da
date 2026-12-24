@@ -13,7 +13,6 @@ import com.datastax.oss.driver.api.core.CqlIdentifier;
 import com.datastax.oss.driver.api.core.cql.ColumnDefinition;
 import com.datastax.oss.driver.api.core.cql.ColumnDefinitions;
 import com.datastax.oss.driver.api.core.cql.Row;
-import com.datastax.oss.driver.api.core.type.DataType;
 import com.datastax.oss.driver.api.core.type.DataTypes;
 
 /**
@@ -67,7 +66,7 @@ class CassandraContainersDeepReview1216bTest {
             final ColumnDefinition column = mock(ColumnDefinition.class);
             when(definitions.get(i)).thenReturn(column);
             when(column.getName()).thenReturn(CqlIdentifier.fromInternal(names[i]));
-            when(column.getType()).thenReturn((DataType) DataTypes.TEXT);
+            when(column.getType()).thenReturn(DataTypes.TEXT);
         }
 
         final Row row = mock(Row.class);

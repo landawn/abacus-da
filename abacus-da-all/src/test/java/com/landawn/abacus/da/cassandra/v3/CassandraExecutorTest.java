@@ -243,7 +243,7 @@ class CassandraExecutorTest {
 
     // ---- 2026-10-27 r2K ----
 
-    // Branch coverage of addCloseFailure's identity check: the same exception instance thrown by the session and the cluster is thrown
+    // Branch coverage of closeAll's identity check: the same exception instance thrown by the session and the cluster is thrown
     // once, without itself as a suppressed exception (Throwable.addSuppressed(this) would throw IllegalArgumentException out of
     // close() before the statement pool is closed).
     @Test

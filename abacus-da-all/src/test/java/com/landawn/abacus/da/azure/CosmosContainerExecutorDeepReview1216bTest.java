@@ -40,7 +40,7 @@ public class CosmosContainerExecutorDeepReview1216bTest extends MockitoTestBase 
         final CosmosPagedIterable<Object> rows = mock(CosmosPagedIterable.class);
         query = ArgumentCaptor.forClass(SqlQuerySpec.class);
         when(rows.streamByPage()).thenAnswer(CosmosPagedTestSupport.noPages());
-        when(container.queryItems(query.capture(), any(), any())).thenReturn((CosmosPagedIterable) rows);
+        when(container.queryItems(query.capture(), any(), any())).thenReturn(rows);
     }
 
     /**

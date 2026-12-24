@@ -63,7 +63,7 @@ import reactor.core.publisher.Mono;
  * reactive {@link MongoCollectionExecutor} and binds a fixed entity type {@code T} so callers never
  * have to repeat the target class on each call. Database operations return a Project Reactor
  * {@link Mono} or {@link Flux} (both implementations of the Reactive Streams {@code Publisher}); the
- * returned publishers are <b>cold</b> — no database I/O is performed until they are subscribed to,
+ * returned publishers are <b>cold</b>: no database I/O is performed until they are subscribed to,
  * and each subscription triggers a fresh request honouring downstream demand (back-pressure) per the
  * Reactive Streams contract.</p>
  *
@@ -77,20 +77,18 @@ import reactor.core.publisher.Mono;
  *       property annotated with {@code @Id} (or named {@code id}) is mapped to MongoDB's {@code _id}. The type is the one
  *       the entity class gives the property: an ID declared by a generic superclass ({@code class Base<K> { @Id K id; }})
  *       is mapped for {@code Entity extends Base<String>} or {@code Base<ObjectId>}, whether or not the subclass overrides
- *       the accessors (earlier versions tested the erased {@code Object} type and stored such an ID as an ordinary
- *       {@code id} field next to a generated {@code _id}). Such a stored document still reads back with its own stored
- *       {@code id} (a non-null {@code id} field next to {@code _id} marks it), but the id-keyed methods and {@code _id}
- *       filters do not match it by that id, so a replace or update by that id matches nothing: migrate such documents by
- *       storing the {@code id} value as their {@code _id}. New inserts store no {@code id} field, so filters on the
- *       {@code id} field stop matching them (filter on {@code _id}, as the id-keyed methods do). Not mapped for
- *       {@code Base<Long>}. An
+ *       the accessors, but not for {@code Base<Long>}. A document that already holds a non-null {@code id} field next to a
+ *       generated {@code _id} reads back with that {@code id}, but the id-keyed methods and {@code _id} filters do not match
+ *       it by that id: migrate it by storing the {@code id} value as its {@code _id}. An
  *       ID property of any other type (e.g. {@code long}) is stored as an ordinary field under its own
  *       name, and MongoDB assigns a separate {@code _id}. So is a non-null {@code id} component of a record entity, which has
  *       no setter to receive {@code _id}: the record reads back with that component taken from its own field, but the
  *       id-keyed methods (such as {@link #get(String)}) and {@code _id} filters do not match it. A record inserted with a
  *       {@code null} id stores no such field; when that component is {@code String}- or {@code ObjectId}-typed it reads back
  *       with the generated {@code _id} in it (as a hex string for a {@code String} component), while one of any other type
- *       (such as {@code Long}) reads back {@code null}. The collection codec
+ *       (such as {@code Long}) reads back {@code null}. In an entity without a {@code String} or {@code ObjectId} ID property,
+ *       a property of any type named {@code _id} or mapped by {@code @Column("_id")} receives {@code _id}, but writes store
+ *       it under its Java name. The collection codec
  *       registry handles BSON values stored inside the document.</li>
  *   <li><strong>BSON field names:</strong> names in filters and sorts, and {@code propName}/{@code fieldName}
  *       arguments, are BSON field names, so the mapped id property is addressed as {@code _id}: no {@code id} field
@@ -110,9 +108,10 @@ import reactor.core.publisher.Mono;
  *       Reactive Streams {@code Subscription.request(n)} demand to the driver.</li>
  *   <li><strong>No {@code null} elements:</strong> Reactive Streams forbids {@code null} elements, so a row or value that
  *       converts to {@code null} (for example a missing field read into a single-value {@code T} such as {@code String})
- *       is skipped by a {@code Flux} and makes a {@code Mono} complete empty; the blocking
- *       {@link com.landawn.abacus.da.mongodb.MongoCollectionMapper} can return {@code null} list elements or a
- *       present-but-null value in those cases.</li>
+ *       is skipped by a {@code Flux} and makes a {@code Mono} complete empty. So is one selected field without a value read
+ *       into a single-value {@code T} whose default is not {@code null}, such as {@code Optional}. The blocking
+ *       {@link com.landawn.abacus.da.mongodb.MongoCollectionMapper} can return {@code null} list elements, that
+ *       default or a present-but-null value in those cases.</li>
  *   <li><strong>Object-array and {@link Collection} entity types:</strong> such a {@code T} (for example {@code Object[]})
  *       receives the field values of each returned document positionally, {@code _id} included when present
  *       ({@code {_id: 7, a: 1}} as {@code [7, 1]}), from every method that emits {@code T}, also when one field is selected; the blocking
@@ -204,10 +203,10 @@ import reactor.core.publisher.Mono;
  *     private Date createdAt;
  *     // getters and setters...
  * }
- * 
+ *
  * // Create reactive mapper:
  * MongoCollectionMapper<User> userMapper = reactiveMongoDB.collectionMapper("users", User.class);
- * 
+ *
  * // Reactive type-safe operations with Project Reactor:
  * // (insertOne returns a cold Mono; the insert only runs once it is subscribed)
  * User newUser = new User();
@@ -219,18 +218,18 @@ import reactor.core.publisher.Mono;
  *     .filter(user -> user.getCreatedAt() != null && user.getCreatedAt().after(cutoffDate))
  *     .take(100)  // Backpressure control
  *     .doOnNext(user -> System.out.println("Processing user: " + user.getName()));
- * 
+ *
  * // Reactive aggregation with type conversion:
  * Mono<Long> userCount = userMapper.count(Filters.eq("department", "Engineering"))
  *     .doOnSuccess(count -> System.out.println("Engineering users: " + count));
- * 
+ *
  * // Error handling with reactive streams:
  * Flux<User> users = userMapper.list(Filters.empty())
  *     .onErrorResume(MongoException.class, error -> {
  *         System.err.println("Database error: " + error.getMessage());
  *         return Flux.empty();   // Graceful degradation
  *     });
- * 
+ *
  * // Subscribe to execute reactive pipeline:
  * users.subscribe(
  *     user -> processUser(user),
@@ -281,7 +280,7 @@ public final class MongoCollectionMapper<T> {
     MongoCollectionMapper(final MongoCollectionExecutor collectionExecutor, final Class<T> resultClass) {
         this.collectionExecutor = N.checkArgNotNull(collectionExecutor, cs.collectionExecutor);
         this.rowType = N.checkArgNotNull(resultClass, cs.resultClass);
-        this.singleValueRowType = isSingleValueRowType(this.rowType);
+        this.singleValueRowType = MongoCollectionSupport.isSingleValueRowType(this.rowType);
         this.excludeNullDistinctGroup = this.singleValueRowType && MongoCollectionSupport.excludesNullGroupKey(this.rowType);
     }
 
@@ -304,7 +303,7 @@ public final class MongoCollectionMapper<T> {
      *     .collectList()
      *     .subscribe(countries -> System.out.println("Countries: " + countries));
      *
-     * // Typical: the accessor itself triggers no I/O — only the chained publisher does, on subscription.
+     * // Typical: the accessor itself triggers no I/O; only the chained publisher does, on subscription.
      * Flux<String> names = userMapper.collectionExecutor().distinct("name", String.class);   // cold, nothing run yet
      *
      * // Edge: repeated calls always return the SAME instance (identity-stable accessor).
@@ -339,7 +338,7 @@ public final class MongoCollectionMapper<T> {
      * // Edge: a well-formed but unused id -> emits false (always exactly one value, never empty).
      * Mono<Boolean> missing = userMapper.exists("000000000000000000000000");   // emits false
      *
-     * // Edge: the Mono is cold — building it runs no query until subscribed.
+     * // Edge: the Mono is cold; building it runs no query until subscribed.
      * Mono<Boolean> notRunYet = userMapper.exists("507f1f77bcf86cd799439011");   // nothing executed yet
      *
      * // Negative: a non-hex / wrong-length id is parsed eagerly, so it throws
@@ -365,7 +364,7 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>This method provides a reactive way to verify document existence using a typed ObjectId,
      * making it efficient for existence checks in a type-safe context.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Typical: check a known ObjectId.
@@ -402,7 +401,7 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>This method provides a reactive way to verify if documents matching the given filter exist
      * without retrieving the actual documents, optimized for the mapped entity type.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Typical: at least one matching document -> emits true.
@@ -443,7 +442,7 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>This method provides a reactive way to count all documents in the collection
      * mapped to the specified entity type. The operation is performed asynchronously.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Typical: count every document; emits a single Long on subscribe.
@@ -458,7 +457,7 @@ public final class MongoCollectionMapper<T> {
      * // Edge: an empty collection still emits exactly one value -> 0L (never completes empty).
      * long n = userMapper.count().block();   // n == 0L for an empty collection
      *
-     * // Edge: the Mono is cold — building it issues no count command until subscribed.
+     * // Edge: the Mono is cold; building it issues no count command until subscribed.
      * Mono<Long> notRunYet = userMapper.count();   // nothing executed yet
      * }</pre>
      *
@@ -626,7 +625,7 @@ public final class MongoCollectionMapper<T> {
      *     .defaultIfEmpty(User.GUEST)   // supply a fallback when not found
      *     .subscribe(u -> System.out.println("User or guest: " + u));
      *
-     * // Edge: cold publisher — building it runs no query until subscribed.
+     * // Edge: cold publisher; building it runs no query until subscribed.
      * Mono<User> notRunYet = userMapper.get("507f1f77bcf86cd799439011");   // nothing executed yet
      *
      * // Negative: a malformed hex id is parsed eagerly, so it throws
@@ -652,7 +651,7 @@ public final class MongoCollectionMapper<T> {
      * <p>This method provides a reactive way to retrieve a document using a typed ObjectId
      * and convert it to the mapped entity type via the framework's Document mapping helpers
      * ({@code toEntity}/{@link MongoDB#readRow(Document, Class)}).</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Typical: existing id -> emits one decoded entity, then completes.
@@ -665,7 +664,7 @@ public final class MongoCollectionMapper<T> {
      *     .switchIfEmpty(Mono.error(new NoSuchElementException("user missing")))
      *     .subscribe(u -> {}, err -> System.err.println(err.getMessage()));   // onError on empty
      *
-     * // Edge: cold publisher — nothing runs until subscription.
+     * // Edge: cold publisher; nothing runs until subscription.
      * Mono<User> notRunYet = userMapper.get(userId);   // no query issued yet
      *
      * // Negative: null id is rejected with IllegalArgumentException, thrown synchronously at the
@@ -755,7 +754,7 @@ public final class MongoCollectionMapper<T> {
      *     .defaultIfEmpty(User.GUEST)
      *     .subscribe(u -> System.out.println("User or guest: " + u));
      *
-     * // Edge: cold publisher — building it issues no query until subscribed.
+     * // Edge: cold publisher; building it issues no query until subscribed.
      * Mono<User> notRunYet = userMapper.get(userId, fields);   // nothing executed yet
      *
      * // Negative: null id is rejected with IllegalArgumentException, thrown synchronously at the
@@ -853,7 +852,7 @@ public final class MongoCollectionMapper<T> {
      *     .hasElement()
      *     .subscribe(present -> System.out.println("found? " + present));   // emits false
      *
-     * // Edge: cold publisher — building it issues no query until subscribed.
+     * // Edge: cold publisher; building it issues no query until subscribed.
      * Mono<User> notRunYet = userMapper.findFirst(fields, filter);   // nothing executed yet
      *
      * // Negative: a null filter is rejected with IllegalArgumentException, thrown synchronously
@@ -889,7 +888,7 @@ public final class MongoCollectionMapper<T> {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Typical: sort picks WHICH document becomes "first" — descending score yields the top scorer.
+     * // Typical: sort picks WHICH document becomes "first": descending score yields the top scorer.
      * Collection<String> fields = Arrays.asList("name", "score", "updatedAt");
      * Bson filter = Filters.gte("score", 90);
      * Bson sort = Sorts.descending("score", "_id");
@@ -956,7 +955,7 @@ public final class MongoCollectionMapper<T> {
      * userMapper.findFirst(projection, Filters.eq("active", false), sort)
      *     .hasElement().subscribe(present -> System.out.println("found? " + present));   // emits false (if none inactive)
      *
-     * // Edge: cold publisher — nothing runs until subscription.
+     * // Edge: cold publisher; nothing runs until subscription.
      * Mono<User> notRunYet = userMapper.findFirst(projection, filter, sort);   // no query issued yet
      *
      * // Edge: a null projection is tolerated and simply selects all fields.
@@ -1026,7 +1025,7 @@ public final class MongoCollectionMapper<T> {
      *         () -> System.out.println("All active users processed")
      *     );
      *
-     * // Typical: aggregate the stream — count without materialising every entity in user code.
+     * // Typical: aggregate the stream, here a count without materialising every entity in user code.
      * Mono<Long> activeCount = userMapper.list(filter).count();   // emits number of matches
      *
      * // Edge: no match -> Flux completes with ZERO emissions (immediate onComplete).
@@ -1061,7 +1060,7 @@ public final class MongoCollectionMapper<T> {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Typical: a single page — skip 20, take up to 10 (emits at most 10 entities).
+     * // Typical: a single page: skip 20, take up to 10 (emits at most 10 entities).
      * Bson filter = Filters.gt("age", 18);
      * Flux<User> page = userMapper.list(filter, 20, 10);   // cold; skip 20, take 10
      * page.subscribe(user -> processUser(user));
@@ -1116,7 +1115,7 @@ public final class MongoCollectionMapper<T> {
      * userMapper.list(fields, Filters.eq("department", "no-such-dept"))
      *     .count().subscribe(n -> System.out.println("rows: " + n));   // emits 0
      *
-     * // Edge: cold publisher — nothing runs until subscription.
+     * // Edge: cold publisher; nothing runs until subscription.
      * Flux<User> notRunYet = userMapper.list(fields, filter);   // no query issued yet
      *
      * // Negative: a null filter is rejected with IllegalArgumentException, thrown synchronously
@@ -1148,7 +1147,7 @@ public final class MongoCollectionMapper<T> {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Typical: projected first page — skip 0, take up to 50.
+     * // Typical: projected first page: skip 0, take up to 50.
      * List<String> fields = Arrays.asList("name", "status");
      * Bson filter = Filters.eq("active", true);
      * Flux<User> users = userMapper.list(fields, filter, 0, 50);   // cold; up to 50 partial Users
@@ -1158,7 +1157,7 @@ public final class MongoCollectionMapper<T> {
      * userMapper.list(fields, filter, 1_000_000, 50)
      *     .count().subscribe(n -> System.out.println("rows: " + n));   // emits 0
      *
-     * // Edge: cold publisher — building it issues no query until subscribed.
+     * // Edge: cold publisher; building it issues no query until subscribed.
      * Flux<User> notRunYet = userMapper.list(fields, filter, 0, 50);   // nothing executed yet
      *
      * // Negative: a negative count is rejected with IllegalArgumentException.
@@ -1235,7 +1234,7 @@ public final class MongoCollectionMapper<T> {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * // Typical: top-10 leaderboard — descending score, first page.
+     * // Typical: top-10 leaderboard: descending score, first page.
      * List<String> fields = Arrays.asList("name", "score");
      * Bson filter = Filters.gte("score", 80);
      * Bson sort = Sorts.descending("score", "_id");
@@ -1300,7 +1299,7 @@ public final class MongoCollectionMapper<T> {
      * userMapper.list(projection, Filters.eq("status", "no-such-status"), null)
      *     .count().subscribe(n -> System.out.println("rows: " + n));   // emits 0
      *
-     * // Edge: cold publisher — nothing runs until subscription.
+     * // Edge: cold publisher; nothing runs until subscription.
      * Flux<User> notRunYet = userMapper.list(projection, Filters.empty(), null);   // no query issued yet
      * }</pre>
      *
@@ -1387,7 +1386,7 @@ public final class MongoCollectionMapper<T> {
      *     .defaultIfEmpty(false)   // wrapper type: missing surfaces as empty, NOT primitive false
      *     .subscribe(a -> System.out.println("active (default false): " + a));
      *
-     * // Edge: cold publisher — building it issues no query until subscribed.
+     * // Edge: cold publisher; building it issues no query until subscribed.
      * Mono<Boolean> notRunYet = userMapper.queryForBoolean("isActive", Filters.eq("username", "admin"));
      *
      * // Negative: a null/empty propName throws IllegalArgumentException synchronously (at the call
@@ -1436,7 +1435,7 @@ public final class MongoCollectionMapper<T> {
      * userMapper.queryForChar("grade", MongoDB.objectIdToFilter("507f1f77bcf86cd799439099"))
      *     .hasElement().subscribe(present -> System.out.println("present? " + present));   // emits false
      *
-     * // Edge: cold publisher — building it issues no query until subscribed.
+     * // Edge: cold publisher; building it issues no query until subscribed.
      * Mono<Character> notRunYet = userMapper.queryForChar("grade", Filters.empty());
      *
      * // Negative: a null/empty propName throws IllegalArgumentException synchronously (at the call
@@ -1484,7 +1483,7 @@ public final class MongoCollectionMapper<T> {
      *     .defaultIfEmpty((byte) -1)
      *     .subscribe(code -> System.out.println("status (default -1): " + code));   // emits -1 when absent
      *
-     * // Edge: cold publisher — building it issues no query until subscribed.
+     * // Edge: cold publisher; building it issues no query until subscribed.
      * Mono<Byte> notRunYet = userMapper.queryForByte("statusCode", Filters.empty());
      *
      * // Negative: a null/empty propName throws IllegalArgumentException synchronously (at the call
@@ -1535,7 +1534,7 @@ public final class MongoCollectionMapper<T> {
      *     .defaultIfEmpty((short) -1)
      *     .subscribe(q -> System.out.println("qty (default -1): " + q));   // emits -1 when absent
      *
-     * // Edge: cold publisher — building it issues no query until subscribed.
+     * // Edge: cold publisher; building it issues no query until subscribed.
      * Mono<Short> notRunYet = userMapper.queryForShort("quantity", Filters.empty());
      *
      * // Negative: a null/empty propName throws IllegalArgumentException synchronously (at the call
@@ -1586,7 +1585,7 @@ public final class MongoCollectionMapper<T> {
      *     .defaultIfEmpty(-1)
      *     .subscribe(a -> System.out.println("age (default -1): " + a));   // emits -1 when absent
      *
-     * // Edge: cold publisher — building it issues no query until subscribed.
+     * // Edge: cold publisher; building it issues no query until subscribed.
      * Mono<Integer> notRunYet = userMapper.queryForInt("age", Filters.empty());
      *
      * // Negative: a null/empty propName throws IllegalArgumentException synchronously (at the call
@@ -1637,7 +1636,7 @@ public final class MongoCollectionMapper<T> {
      *     .defaultIfEmpty(0L)
      *     .subscribe(t -> System.out.println("ts (default 0): " + t));   // emits 0 when absent
      *
-     * // Edge: cold publisher — building it issues no query until subscribed.
+     * // Edge: cold publisher; building it issues no query until subscribed.
      * Mono<Long> notRunYet = userMapper.queryForLong("lastAccessTime", Filters.empty());
      *
      * // Negative: a null/empty propName throws IllegalArgumentException synchronously (at the call
@@ -1688,7 +1687,7 @@ public final class MongoCollectionMapper<T> {
      *     .defaultIfEmpty(0.0f)
      *     .subscribe(p -> System.out.println("price (default 0): " + p));   // emits 0.0 when absent
      *
-     * // Edge: cold publisher — building it issues no query until subscribed.
+     * // Edge: cold publisher; building it issues no query until subscribed.
      * Mono<Float> notRunYet = userMapper.queryForFloat("price", Filters.empty());
      *
      * // Negative: a null/empty propName throws IllegalArgumentException synchronously (at the call
@@ -1737,7 +1736,7 @@ public final class MongoCollectionMapper<T> {
      *     .defaultIfEmpty(0.0)
      *     .subscribe(b -> System.out.println("balance (default 0): " + b));   // emits 0.0 when absent
      *
-     * // Edge: cold publisher — building it issues no query until subscribed.
+     * // Edge: cold publisher; building it issues no query until subscribed.
      * Mono<Double> notRunYet = userMapper.queryForDouble("balance", Filters.empty());
      *
      * // Negative: a null/empty propName throws IllegalArgumentException synchronously (at the call
@@ -1789,7 +1788,7 @@ public final class MongoCollectionMapper<T> {
      *     .defaultIfEmpty("<unknown>")
      *     .subscribe(n -> System.out.println("Username: " + n));   // emits "<unknown>" when absent
      *
-     * // Edge: cold publisher — building it issues no query until subscribed.
+     * // Edge: cold publisher; building it issues no query until subscribed.
      * Mono<String> notRunYet = userMapper.queryForString("username", Filters.empty());
      *
      * // Negative: a null/empty propName throws IllegalArgumentException synchronously (at the call
@@ -1837,7 +1836,7 @@ public final class MongoCollectionMapper<T> {
      * userMapper.queryForDate("createdAt", Filters.eq("orderId", "missing"))
      *     .hasElement().subscribe(present -> System.out.println("present? " + present));   // emits false
      *
-     * // Edge: cold publisher — building it issues no query until subscribed.
+     * // Edge: cold publisher; building it issues no query until subscribed.
      * Mono<Date> notRunYet = userMapper.queryForDate("createdAt", Filters.empty());
      *
      * // Negative: a null/empty propName throws IllegalArgumentException synchronously (at the call
@@ -1886,7 +1885,7 @@ public final class MongoCollectionMapper<T> {
      * userMapper.queryForDate("processedAt", Filters.eq("transactionId", "missing"), Timestamp.class)
      *     .hasElement().subscribe(present -> System.out.println("present? " + present));   // emits false
      *
-     * // Edge: cold publisher — building it issues no query until subscribed.
+     * // Edge: cold publisher; building it issues no query until subscribed.
      * Mono<Timestamp> notRunYet = userMapper.queryForDate("processedAt", Filters.empty(), Timestamp.class);
      *
      * // Negative: null valueType throws IllegalArgumentException synchronously
@@ -1955,7 +1954,7 @@ public final class MongoCollectionMapper<T> {
      * userMapper.queryForSingleValue("age", Filters.eq("name", "noAgeUser"), int.class)
      *     .subscribe(v -> System.out.println("age: " + v));   // emits 0 (a wrapper Integer.class would complete EMPTY)
      *
-     * // Edge: cold publisher — building it issues no query until subscribed.
+     * // Edge: cold publisher; building it issues no query until subscribed.
      * Mono<BigDecimal> notRunYet = userMapper.queryForSingleValue("amount", Filters.empty(), BigDecimal.class);
      *
      * // Negative: null valueType throws IllegalArgumentException synchronously
@@ -2007,7 +2006,7 @@ public final class MongoCollectionMapper<T> {
      * userMapper.query(Filters.eq("department", "no-such-dept"))
      *     .subscribe(data -> System.out.println("rows: " + data.size()));   // emits Dataset with size 0
      *
-     * // Edge: cold publisher — building it issues no query until subscribed.
+     * // Edge: cold publisher; building it issues no query until subscribed.
      * Mono<Dataset> notRunYet = userMapper.query(filter);   // nothing executed yet
      *
      * // Negative: a null filter is rejected with IllegalArgumentException, thrown synchronously
@@ -2039,7 +2038,7 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>Retrieves a paginated subset of documents matching the filter and returns them
      * as a Dataset. This is useful for processing large result sets in chunks.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Typical: first page of up to 100 as one Dataset.
@@ -2051,7 +2050,7 @@ public final class MongoCollectionMapper<T> {
      * userMapper.query(filter, 1_000_000, 100)
      *     .subscribe(data -> System.out.println("rows: " + data.size()));   // emits Dataset with size 0
      *
-     * // Edge: cold publisher — nothing runs until subscription.
+     * // Edge: cold publisher; nothing runs until subscription.
      * Mono<Dataset> notRunYet = userMapper.query(filter, 0, 100);   // no query issued yet
      *
      * // Negative: a negative offset is rejected with IllegalArgumentException.
@@ -2097,7 +2096,7 @@ public final class MongoCollectionMapper<T> {
      * userMapper.query(fields, Filters.eq("active", false))
      *     .subscribe(data -> System.out.println("rows: " + data.size()));   // emits Dataset with size 0
      *
-     * // Edge: cold publisher — nothing runs until subscription.
+     * // Edge: cold publisher; nothing runs until subscription.
      * Mono<Dataset> notRunYet = userMapper.query(fields, filter);   // no query issued yet
      *
      * // Negative: a null filter is rejected with IllegalArgumentException, thrown synchronously
@@ -2131,7 +2130,7 @@ public final class MongoCollectionMapper<T> {
      * {@code "address.city"} becomes a column holding the nested value; a dotted path that traverses a non-null
      * value that is not a {@link Document} (such as an array) fails with a {@link ClassCastException} signalled
      * through the publisher.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Typical: projected first page of up to 50 rows.
@@ -2144,7 +2143,7 @@ public final class MongoCollectionMapper<T> {
      * userMapper.query(fields, filter, 1_000_000, 50)
      *     .subscribe(data -> System.out.println("rows: " + data.size()));   // emits Dataset with size 0
      *
-     * // Edge: cold publisher — nothing runs until subscription.
+     * // Edge: cold publisher; nothing runs until subscription.
      * Mono<Dataset> notRunYet = userMapper.query(fields, filter, 0, 50);   // no query issued yet
      *
      * // Negative: a negative offset is rejected with IllegalArgumentException.
@@ -2179,7 +2178,7 @@ public final class MongoCollectionMapper<T> {
      * such as {@code "address.city"} becomes a column holding the nested value; a dotted path that traverses a
      * non-null value that is not a {@link Document} (such as an array) fails with a {@link ClassCastException}
      * signalled through the publisher.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Typical: rows ordered newest-first by joinDate.
@@ -2227,7 +2226,7 @@ public final class MongoCollectionMapper<T> {
      * contributes the nested value. When the mapped type is a single-value class and one field is selected,
      * the value is converted to that type. Traversing a non-null parent other than a {@link Document}
      * signals a {@link ClassCastException}.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Typical: top-10 leaderboard Dataset.
@@ -2241,7 +2240,7 @@ public final class MongoCollectionMapper<T> {
      * userMapper.query(fields, filter, sort, 1_000_000, 10)
      *     .subscribe(data -> System.out.println("rows: " + data.size()));   // emits Dataset with size 0
      *
-     * // Edge: cold publisher — nothing runs until subscription.
+     * // Edge: cold publisher; nothing runs until subscription.
      * Mono<Dataset> notRunYet = userMapper.query(fields, filter, sort, 0, 10);   // no query issued yet
      *
      * // Negative: a negative offset is rejected with IllegalArgumentException.
@@ -2275,7 +2274,7 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>Uses MongoDB projection document for field selection with sorting support,
      * returning results as a Dataset. Provides fine-grained control over field inclusion/exclusion.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Typical: include name/stats, drop _id, sort by name.
@@ -2324,7 +2323,7 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>Combines BSON projection with complete query control including filtering, sorting,
      * and pagination. Returns results as a Dataset for maximum flexibility in data processing.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Typical: most-recent 1000 metrics as one projected, sorted Dataset.
@@ -2432,7 +2431,7 @@ public final class MongoCollectionMapper<T> {
      * userMapper.insertOne(newUser)
      *     .subscribe(result -> System.out.println("Inserted: " + result.getInsertedId()));   // emits one InsertOneResult
      *
-     * // Edge: cold publisher — building the Mono does NOT insert until subscribed.
+     * // Edge: cold publisher; building the Mono does NOT insert until subscribed.
      * Mono<InsertOneResult> pending = userMapper.insertOne(newUser);   // nothing written yet
      * pending.subscribe();                                             // subscription actually performs the insert
      *
@@ -2486,7 +2485,7 @@ public final class MongoCollectionMapper<T> {
      * // Edge: null options behaves like the no-options overload (driver defaults).
      * userMapper.insertOne(newUser, (InsertOneOptions) null).subscribe();   // default insert
      *
-     * // Edge: cold publisher — building it inserts nothing until subscribed.
+     * // Edge: cold publisher; building it inserts nothing until subscribed.
      * Mono<InsertOneResult> pending = userMapper.insertOne(newUser, options);   // nothing written yet
      *
      * // Negative: duplicate _id -> MongoWriteException on subscription.
@@ -2534,7 +2533,7 @@ public final class MongoCollectionMapper<T> {
      * userMapper.insertMany(users)
      *     .subscribe(result -> System.out.println("Inserted: " + result.getInsertedIds().size()));   // emits 2 ids
      *
-     * // Edge: cold publisher — building it inserts nothing until subscribed.
+     * // Edge: cold publisher; building it inserts nothing until subscribed.
      * Mono<InsertManyResult> pending = userMapper.insertMany(users);   // nothing written yet
      *
      * // Negative: a null or empty collection -> IllegalArgumentException.
@@ -2570,7 +2569,7 @@ public final class MongoCollectionMapper<T> {
      * insertion options such as ordered insertion and bypass document validation. Generated {@code _id}s are
      * handled as in {@link #insertMany(Collection)}: {@link Document} entities are passed through and receive them
      * in place, while bean (and other non-{@code Document}) entities are converted to new documents and do not.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * List<User> users = Arrays.asList(
@@ -2629,7 +2628,7 @@ public final class MongoCollectionMapper<T> {
      * userMapper.updateOne("000000000000000000000000", updatedUser)
      *     .subscribe(r -> System.out.println("matched: " + r.getMatchedCount()));   // emits 0
      *
-     * // Edge: cold publisher — building it writes nothing until subscribed.
+     * // Edge: cold publisher; building it writes nothing until subscribed.
      * Mono<UpdateResult> pending = userMapper.updateOne("507f1f77bcf86cd799439011", updatedUser);   // nothing written yet
      *
      * // Negative: a malformed id -> IllegalArgumentException.
@@ -2733,7 +2732,7 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>Updates the first document matching the filter with values from the entity,
      * applying custom update options such as upsert behavior.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Bson filter = Filters.eq("userId", userId);
@@ -2783,7 +2782,7 @@ public final class MongoCollectionMapper<T> {
      * {@code $replaceRoot}/{@code $replaceWith} stages are permitted. A plain entity is converted
      * to a {@code $set} stage. Classic update operators such as {@code $inc}, {@code $push}, and
      * {@code $currentDate} are not valid pipeline stages.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Bson filter = MongoDB.objectIdToFilter(userId);
@@ -2820,7 +2819,7 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>This overload uses the same aggregation-update pipeline, literal entity values and permitted-stage
      * restrictions documented by {@link #updateOne(Bson, Collection)}.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Bson filter = Filters.eq("email", email);
@@ -2871,7 +2870,7 @@ public final class MongoCollectionMapper<T> {
      * userMapper.updateMany(Filters.eq("department", "no-such-dept"), updates)
      *     .subscribe(r -> System.out.println("matched: " + r.getMatchedCount()));   // emits 0
      *
-     * // Edge: cold publisher — building it writes nothing until subscribed.
+     * // Edge: cold publisher; building it writes nothing until subscribed.
      * Mono<UpdateResult> pending = userMapper.updateMany(filter, updates);   // nothing written yet
      *
      * // Negative: a null filter throws IllegalArgumentException synchronously (at the call site,
@@ -2905,7 +2904,7 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>Updates all matching documents with values from the entity, applying
      * custom update options such as upsert behavior for bulk operations.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Bson filter = Filters.lt("lastActive", thirtyDaysAgo);
@@ -2954,7 +2953,7 @@ public final class MongoCollectionMapper<T> {
      * {@code $replaceRoot}/{@code $replaceWith} stages are permitted. A plain entity is converted
      * to a {@code $set} stage. Classic update operators such as {@code $inc}, {@code $push}, and
      * {@code $currentDate} are not valid pipeline stages.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Bson filter = Filters.eq("needsUpdate", true);
@@ -2991,7 +2990,7 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>This overload uses the same aggregation-update pipeline, literal entity values and permitted-stage
      * restrictions documented by {@link #updateMany(Bson, Collection)}.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Bson filter = Filters.in("status", "pending", "draft");
@@ -3027,7 +3026,7 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>Completely replaces the document with the specified string object ID
      * with the provided entity. Unlike update operations, this replaces the entire document.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Typical: matched id -> the whole document (except _id) is overwritten; modifiedCount == 1 on change.
@@ -3039,16 +3038,16 @@ public final class MongoCollectionMapper<T> {
      * userMapper.replaceOne("000000000000000000000000", newUser)
      *     .subscribe(r -> System.out.println("matched: " + r.getMatchedCount()));   // emits 0
      *
-     * // Edge: cold publisher — building it writes nothing until subscribed.
+     * // Edge: cold publisher; building it writes nothing until subscribed.
      * Mono<UpdateResult> pending = userMapper.replaceOne("507f1f77bcf86cd799439011", newUser);   // nothing written yet
      *
      * // Negative: a malformed id -> IllegalArgumentException.
      * userMapper.replaceOne("not-hex", newUser);   // throws IllegalArgumentException
      * }</pre>
      *
-     * <p>After subscription, the returned publisher signals a {@link MongoException} if the MongoDB write command fails. A replacement whose converted document has a top-level field
-     * name starting with {@code $} (such as {@code $set}) is rejected by the driver with an {@link IllegalArgumentException} that is
-     * likewise signalled through the publisher, not thrown at call time.</p>
+     * <p>After subscription, the returned publisher signals a {@link MongoException} if the MongoDB write command fails. A replacement whose
+     * converted document has a top-level field name starting with {@code $} (such as {@code $set}) is rejected by the driver with an
+     * {@link IllegalArgumentException} that is likewise signalled through the publisher, not thrown at call time.</p>
      *
      * @param objectId the string representation of the MongoDB ObjectId
      * @param replacement the entity to replace the existing document with
@@ -3071,7 +3070,7 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>Completely replaces the document with the specified ObjectId
      * with the provided entity. This provides type-safe document replacement.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ObjectId id = new ObjectId("507f1f77bcf86cd799439011");
@@ -3079,9 +3078,9 @@ public final class MongoCollectionMapper<T> {
      * Mono<UpdateResult> result = userMapper.replaceOne(id, newUser);
      * }</pre>
      *
-     * <p>After subscription, the returned publisher signals a {@link MongoException} if the MongoDB write command fails. A replacement whose converted document has a top-level field
-     * name starting with {@code $} (such as {@code $set}) is rejected by the driver with an {@link IllegalArgumentException} that is
-     * likewise signalled through the publisher, not thrown at call time.</p>
+     * <p>After subscription, the returned publisher signals a {@link MongoException} if the MongoDB write command fails. A replacement whose
+     * converted document has a top-level field name starting with {@code $} (such as {@code $set}) is rejected by the driver with an
+     * {@link IllegalArgumentException} that is likewise signalled through the publisher, not thrown at call time.</p>
      *
      * @param objectId the MongoDB ObjectId to match
      * @param replacement the entity to replace the existing document with
@@ -3104,7 +3103,7 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>Completely replaces the first document matching the filter with the provided entity.
      * This is the most flexible replacement method.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Bson filter = Filters.eq("username", "oldusername");
@@ -3112,9 +3111,9 @@ public final class MongoCollectionMapper<T> {
      * Mono<UpdateResult> result = userMapper.replaceOne(filter, newUser);
      * }</pre>
      *
-     * <p>After subscription, the returned publisher signals a {@link MongoException} if the MongoDB write command fails. A replacement whose converted document has a top-level field
-     * name starting with {@code $} (such as {@code $set}) is rejected by the driver with an {@link IllegalArgumentException} that is
-     * likewise signalled through the publisher, not thrown at call time.</p>
+     * <p>After subscription, the returned publisher signals a {@link MongoException} if the MongoDB write command fails. A replacement whose
+     * converted document has a top-level field name starting with {@code $} (such as {@code $set}) is rejected by the driver with an
+     * {@link IllegalArgumentException} that is likewise signalled through the publisher, not thrown at call time.</p>
      *
      * @param filter the query filter to match documents against
      * @param replacement the entity to replace the existing document with
@@ -3139,7 +3138,7 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>Completely replaces a document matching the filter with the provided entity,
      * applying custom options such as upsert behavior.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Bson filter = Filters.eq("externalId", externalId);
@@ -3148,9 +3147,9 @@ public final class MongoCollectionMapper<T> {
      * Mono<UpdateResult> result = userMapper.replaceOne(filter, newUser, options);
      * }</pre>
      *
-     * <p>After subscription, the returned publisher signals a {@link MongoException} if the MongoDB write command fails. A replacement whose converted document has a top-level field
-     * name starting with {@code $} (such as {@code $set}) is rejected by the driver with an {@link IllegalArgumentException} that is
-     * likewise signalled through the publisher, not thrown at call time.</p>
+     * <p>After subscription, the returned publisher signals a {@link MongoException} if the MongoDB write command fails. A replacement whose
+     * converted document has a top-level field name starting with {@code $} (such as {@code $set}) is rejected by the driver with an
+     * {@link IllegalArgumentException} that is likewise signalled through the publisher, not thrown at call time.</p>
      *
      * @param filter the query filter to match documents against
      * @param replacement the entity to replace the existing document with
@@ -3177,7 +3176,7 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>Deletes the document with the specified string object ID from the collection.
      * This is a convenient method for deleting documents by their primary key.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Typical: existing id -> getDeletedCount() == 1.
@@ -3188,7 +3187,7 @@ public final class MongoCollectionMapper<T> {
      * userMapper.deleteOne("000000000000000000000000")
      *     .subscribe(r -> System.out.println("deleted: " + r.getDeletedCount()));   // emits 0
      *
-     * // Edge: cold publisher — building it deletes nothing until subscribed.
+     * // Edge: cold publisher; building it deletes nothing until subscribed.
      * Mono<DeleteResult> pending = userMapper.deleteOne("507f1f77bcf86cd799439011");   // nothing deleted yet
      *
      * // Negative: a malformed id -> IllegalArgumentException.
@@ -3212,7 +3211,7 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>Deletes the document with the specified ObjectId from the collection.
      * This provides type-safe deletion by primary key.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * ObjectId id = new ObjectId("507f1f77bcf86cd799439011");
@@ -3249,7 +3248,7 @@ public final class MongoCollectionMapper<T> {
      * userMapper.deleteOne(Filters.eq("email", "missing@example.com"))
      *     .subscribe(r -> System.out.println("deleted: " + r.getDeletedCount()));   // emits 0
      *
-     * // Edge: cold publisher — building it deletes nothing until subscribed.
+     * // Edge: cold publisher; building it deletes nothing until subscribed.
      * Mono<DeleteResult> pending = userMapper.deleteOne(filter);   // nothing deleted yet
      *
      * // Negative: a null filter throws IllegalArgumentException synchronously (at the call site,
@@ -3277,7 +3276,7 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>Deletes the first document matching the filter with custom options
      * such as collation settings for locale-specific matching.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * Bson filter = Filters.eq("username", "JohnDoe");
@@ -3322,7 +3321,7 @@ public final class MongoCollectionMapper<T> {
      * userMapper.deleteMany(Filters.eq("status", "no-such-status"))
      *     .subscribe(r -> System.out.println("deleted: " + r.getDeletedCount()));   // emits 0
      *
-     * // Edge: an empty filter deletes EVERY document in the collection — use with care.
+     * // Edge: an empty filter deletes EVERY document in the collection; use with care.
      * // userMapper.deleteMany(Filters.empty()).subscribe(...);
      *
      * // Negative: a null filter throws IllegalArgumentException synchronously (at the call site,
@@ -3397,7 +3396,7 @@ public final class MongoCollectionMapper<T> {
      * userMapper.bulkInsert(newUsers)
      *     .subscribe(result -> System.out.println("Inserted " + result.getInsertedCount() + " users"));   // inserted 3
      *
-     * // Edge: cold publisher — building it inserts nothing until subscribed.
+     * // Edge: cold publisher; building it inserts nothing until subscribed.
      * Mono<BulkWriteResult> pending = userMapper.bulkInsert(newUsers);   // nothing written yet
      *
      * // Negative: a null or empty collection -> IllegalArgumentException.
@@ -3435,7 +3434,7 @@ public final class MongoCollectionMapper<T> {
      * stop on first error, while unordered continue despite errors. Generated {@code _id}s are handled as in
      * {@link #bulkInsert(Collection)}: {@link Document} entities receive them in place, converted bean (and other
      * non-{@code Document}) entities do not.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BulkWriteOptions options = new BulkWriteOptions().ordered(false);
@@ -3467,7 +3466,7 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>The driver may split a mixed or large batch into several commands. Writes are atomic
      * per document. Earlier successful writes can remain applied after a later failure.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Submit insert, update and delete models together and inspect the result.
@@ -3478,7 +3477,7 @@ public final class MongoCollectionMapper<T> {
      * userMapper.bulkWrite(operations).subscribe(result ->
      *     System.out.println("Modified: " + result.getModifiedCount()));   // emits one BulkWriteResult
      *
-     * // Edge: cold publisher — building it writes nothing until subscribed.
+     * // Edge: cold publisher; building it writes nothing until subscribed.
      * Mono<BulkWriteResult> pending = userMapper.bulkWrite(operations);   // nothing written yet
      *
      * // Negative: a null or empty request list -> IllegalArgumentException.
@@ -3513,7 +3512,7 @@ public final class MongoCollectionMapper<T> {
      * <p>Performs mixed write operations with fine-grained control over ordering and validation
      * bypass. Write concern is configured on the underlying collection, not on BulkWriteOptions.
      * The batch is not a multi-document transaction.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * BulkWriteOptions options = new BulkWriteOptions()
@@ -3557,6 +3556,7 @@ public final class MongoCollectionMapper<T> {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Typical: match -> emits the PRE-update document (default returnDocument is BEFORE).
+     * ObjectId userId = new ObjectId("507f1f77bcf86cd799439011");   // a filter does not convert a hex String
      * User updatedUser = new User();
      * updatedUser.setStatus("active");
      * userMapper.findOneAndUpdate(Filters.eq("_id", userId), updatedUser)
@@ -3566,7 +3566,7 @@ public final class MongoCollectionMapper<T> {
      * userMapper.findOneAndUpdate(Filters.eq("_id", "missing"), updatedUser)
      *     .hasElement().subscribe(present -> System.out.println("updated? " + present));   // emits false
      *
-     * // Edge: cold publisher — building it performs no update until subscribed.
+     * // Edge: cold publisher; building it performs no update until subscribed.
      * Mono<User> pending = userMapper.findOneAndUpdate(Filters.eq("_id", userId), updatedUser);   // nothing written yet
      *
      * // Negative: a null filter throws IllegalArgumentException synchronously (at the call site,
@@ -3606,7 +3606,7 @@ public final class MongoCollectionMapper<T> {
      * <p>Performs an atomic find-and-update operation with additional control over behavior,
      * such as returning the document before or after modification, upsert capability,
      * and projection of returned fields.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * FindOneAndUpdateOptions options = new FindOneAndUpdateOptions()
@@ -3624,8 +3624,8 @@ public final class MongoCollectionMapper<T> {
      * @param filter the query filter to identify the document
      * @param update the entity containing update values
      * @param options configuration for the find-and-update operation (can be null to use defaults)
-     * @return a {@code Mono} that emits the matched document decoded as {@code T} — the pre- or
-     *         post-write version per {@code options} — or completes empty when no document matches (an
+     * @return a {@code Mono} that emits the matched document decoded as {@code T} (the pre- or
+     *         post-write version per {@code options}), or completes empty when no document matches (an
      *         upsert with {@code ReturnDocument.AFTER} instead emits the newly inserted document)
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code update} is null, or if an update document has a null field name,
      *         mixes operator and ordinary field names, or has no updatable fields after removing {@code _id}, or if an update value cannot be converted
@@ -3661,9 +3661,10 @@ public final class MongoCollectionMapper<T> {
      * {@code $replaceRoot}/{@code $replaceWith} stages are permitted. A plain entity is converted
      * to a {@code $set} stage. Classic update operators such as {@code $inc}, {@code $push}, and
      * {@code $currentDate} are not valid pipeline stages.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
+     * ObjectId userId = new ObjectId("507f1f77bcf86cd799439011");   // a filter does not convert a hex String
      * List<User> updates = Arrays.asList(statusUpdate, profileUpdate);
      * userMapper.findOneAndUpdate(Filters.eq("_id", userId), updates)
      *     .subscribe(user -> System.out.println("Updated from multiple sources"));
@@ -3703,7 +3704,7 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>This overload uses the same aggregation-update pipeline, literal entity values and permitted-stage
      * restrictions documented by {@link #findOneAndUpdate(Bson, Collection)}.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * FindOneAndUpdateOptions options = new FindOneAndUpdateOptions().upsert(true)
@@ -3720,8 +3721,8 @@ public final class MongoCollectionMapper<T> {
      * @param filter the query filter to identify the document
      * @param objList collection of objects containing update values
      * @param options configuration for the operation (can be null to use defaults)
-     * @return a {@code Mono} that emits the matched document decoded as {@code T} — the pre- or
-     *         post-write version per {@code options} — or completes empty when no document matches (an
+     * @return a {@code Mono} that emits the matched document decoded as {@code T} (the pre- or
+     *         post-write version per {@code options}), or completes empty when no document matches (an
      *         upsert with {@code ReturnDocument.AFTER} instead emits the newly inserted document)
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code objList} is null or empty or contains a null element, or if an
      *         update document has a null field name, mixes operator and ordinary field names, or has no updatable fields after removing {@code _id}, or if
@@ -3757,6 +3758,7 @@ public final class MongoCollectionMapper<T> {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * // Typical: match -> emits the PRE-replacement document (default returnDocument is BEFORE).
+     * ObjectId userId = new ObjectId("507f1f77bcf86cd799439011");   // a filter does not convert a hex String
      * User newUser = new User("John", "john@example.com", "active");
      * userMapper.findOneAndReplace(Filters.eq("_id", userId), newUser)
      *     .subscribe(oldUser -> System.out.println("Replaced: " + oldUser.getName()));   // emits doc before replace
@@ -3765,7 +3767,7 @@ public final class MongoCollectionMapper<T> {
      * userMapper.findOneAndReplace(Filters.eq("_id", "missing"), newUser)
      *     .hasElement().subscribe(present -> System.out.println("replaced? " + present));   // emits false
      *
-     * // Edge: cold publisher — building it performs no replace until subscribed.
+     * // Edge: cold publisher; building it performs no replace until subscribed.
      * Mono<User> pending = userMapper.findOneAndReplace(Filters.eq("_id", userId), newUser);   // nothing written yet
      *
      * // Negative: a null filter throws IllegalArgumentException synchronously (at the call site,
@@ -3806,7 +3808,7 @@ public final class MongoCollectionMapper<T> {
      * <p>Performs an atomic find-and-replace with additional control over the operation,
      * including upsert capability, return document preference, and projection of fields
      * in the returned document.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * FindOneAndReplaceOptions options = new FindOneAndReplaceOptions()
@@ -3826,8 +3828,8 @@ public final class MongoCollectionMapper<T> {
      * @param filter the query filter to identify the document
      * @param replacement the complete replacement document
      * @param options configuration for the replace operation (can be null to use defaults)
-     * @return a {@code Mono} that emits the matched document decoded as {@code T} — the pre- or
-     *         post-write version per {@code options} — or completes empty when no document matches (an
+     * @return a {@code Mono} that emits the matched document decoded as {@code T} (the pre- or
+     *         post-write version per {@code options}), or completes empty when no document matches (an
      *         upsert with {@code ReturnDocument.AFTER} instead emits the newly inserted document)
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code replacement} is null, or if a document value cannot be converted
      *         from a Map, bean, or array of String name/value pairs
@@ -3865,7 +3867,7 @@ public final class MongoCollectionMapper<T> {
      * userMapper.findOneAndDelete(Filters.eq("status", "no-such-status"))
      *     .hasElement().subscribe(present -> System.out.println("deleted? " + present));   // emits false
      *
-     * // Edge: cold publisher — building it deletes nothing until subscribed.
+     * // Edge: cold publisher; building it deletes nothing until subscribed.
      * Mono<User> pending = userMapper.findOneAndDelete(Filters.eq("status", "deleted"));   // nothing deleted yet
      *
      * // Negative: a null filter is rejected with IllegalArgumentException, thrown synchronously
@@ -3899,7 +3901,7 @@ public final class MongoCollectionMapper<T> {
      * <p>Performs an atomic find-and-delete operation with additional control over
      * the operation behavior, such as sort order for selecting which document to
      * delete when multiple matches exist, and projection of returned fields.</p>
-     * 
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * FindOneAndDeleteOptions options = new FindOneAndDeleteOptions()
@@ -3936,7 +3938,7 @@ public final class MongoCollectionMapper<T> {
      * <p>Each distinct value is surfaced under {@code fieldName} on an entity of the mapped type, and
      * is only readable if the entity declares a matching property. Internally this runs a
      * {@code $group}/{@code $project} aggregation pipeline (the same approach as {@link #groupBy(String)}),
-     * so scalar field values decode cleanly into {@code T} — unlike the driver's native
+     * so scalar field values decode cleanly into {@code T}, unlike the driver's native
      * {@code distinct(field, T.class)}, which throws {@code BsonInvalidOperationException} when
      * {@code T} is a POJO and the field is scalar. When {@code T} itself is a single-value type (such as
      * {@code String}, or a BSON value class such as {@link Binary} or {@link Code}), the {@code $project} stage is omitted
@@ -3970,7 +3972,7 @@ public final class MongoCollectionMapper<T> {
      * // Edge: an empty collection (no documents) -> Flux completes with ZERO emissions.
      * userMapper.distinct("country").count().subscribe(n -> System.out.println("distinct: " + n));   // emits 0 if empty
      *
-     * // Edge: cold publisher — building it issues no query until subscribed.
+     * // Edge: cold publisher; building it issues no query until subscribed.
      * Flux<User> notRunYet = userMapper.distinct("country");   // nothing executed yet
      *
      * // Negative: a null fieldName is rejected with IllegalArgumentException.
@@ -3995,10 +3997,6 @@ public final class MongoCollectionMapper<T> {
      */
     public Flux<T> distinct(final String fieldName) throws IllegalArgumentException {
         return collectionExecutor.aggregate(MongoCollectionSupport.distinctPipeline(fieldName, null, singleValueRowType, excludeNullDistinctGroup), rowType);
-    }
-
-    private static boolean isSingleValueRowType(final Class<?> rowType) {
-        return MongoCollectionSupport.isSingleValueRowType(rowType);
     }
 
     /**
@@ -4127,7 +4125,7 @@ public final class MongoCollectionMapper<T> {
      * // Edge: an empty collection -> Flux completes with ZERO emissions.
      * userMapper.groupBy("department").count().subscribe(n -> System.out.println("groups: " + n));   // emits 0 if empty
      *
-     * // Edge: cold publisher — building it issues no aggregation until subscribed.
+     * // Edge: cold publisher; building it issues no aggregation until subscribed.
      * Flux<User> notRunYet = userMapper.groupBy("department");   // nothing executed yet
      *
      * // Negative: a database/pipeline failure is delivered through onError, never thrown to the subscriber.
@@ -4143,7 +4141,8 @@ public final class MongoCollectionMapper<T> {
      *        the nested field, and each segment must be nonempty and must not start with {@code '$'}
      * @return a cold {@code Flux} that, on subscription, emits each group result decoded as
      *         {@code T} (one per emission, honouring downstream demand), then completes
-     * @throws IllegalArgumentException if {@code fieldName} is null, empty, or contains an empty or {@code '$'}-prefixed path segment (such as {@code "a..b"} or {@code "$status"})
+     * @throws IllegalArgumentException if {@code fieldName} is null, empty, or contains an empty or {@code '$'}-prefixed path segment (such as
+     *         {@code "a..b"} or {@code "$status"})
      */
     @Beta
     public Flux<T> groupBy(final String fieldName) throws IllegalArgumentException {
@@ -4184,7 +4183,7 @@ public final class MongoCollectionMapper<T> {
      * // Edge: an empty collection -> Flux completes with ZERO emissions.
      * userMapper.groupBy(fields).count().subscribe(n -> System.out.println("groups: " + n));   // emits 0 if empty
      *
-     * // Edge: cold publisher — building it issues no aggregation until subscribed.
+     * // Edge: cold publisher; building it issues no aggregation until subscribed.
      * Flux<User> notRunYet = userMapper.groupBy(fields);   // nothing executed yet
      *
      * // Negative: a null or empty fieldNames collection -> IllegalArgumentException.
@@ -4194,8 +4193,8 @@ public final class MongoCollectionMapper<T> {
      * <p>After subscription, the returned publisher signals a {@link MongoException} if the MongoDB aggregate command fails.
      * Document decoding or result conversion failures are also signalled through the publisher.</p>
      *
-     * @param fieldNames collection of field names to compose the group key.
-     *        Dotted paths produce nested key fields; paths must have nonempty segments that do not start with {@code '$'}, and no path may be an ancestor of another.
+     * @param fieldNames collection of field names to compose the group key. Dotted paths produce nested key fields; paths must have nonempty segments
+     *        that do not start with {@code '$'}, and no path may be an ancestor of another.
      * @return a cold {@code Flux} that, on subscription, emits each group result decoded as
      *         {@code T} (one per emission, honouring downstream demand), then completes
      * @throws IllegalArgumentException if {@code fieldNames} is null or empty,
@@ -4227,7 +4226,7 @@ public final class MongoCollectionMapper<T> {
      * // Edge: an empty collection -> Flux completes with ZERO emissions.
      * userMapper.groupByAndCount("status").count().subscribe(n -> System.out.println("groups: " + n));   // emits 0
      *
-     * // Edge: cold publisher — building it issues no aggregation until subscribed.
+     * // Edge: cold publisher; building it issues no aggregation until subscribed.
      * Flux<User> notRunYet = userMapper.groupByAndCount("status");   // nothing executed yet
      *
      * // Edge: a database/pipeline failure is delivered through onError, never thrown synchronously.
@@ -4243,9 +4242,9 @@ public final class MongoCollectionMapper<T> {
      *        the nested field, and each segment must be nonempty and must not start with {@code '$'}
      * @return a cold {@code Flux} that, on subscription, emits each group-with-count result decoded
      *         as {@code T} (one per emission, honouring downstream demand), then completes
-     * @throws IllegalArgumentException if {@code fieldName} is null, empty, or contains an empty or {@code '$'}-prefixed path segment (such as {@code "a..b"} or {@code "$status"}),
-     *         or if {@code fieldName} is {@code "count"} or starts
-     *         with {@code "count."}, and {@code T} is not {@link Document} (the group key conflicts with the count column)
+     * @throws IllegalArgumentException if {@code fieldName} is null, empty, or contains an empty or {@code '$'}-prefixed path segment (such as
+     *         {@code "a..b"} or {@code "$status"}), or if {@code fieldName} is {@code "count"} or starts with {@code "count."}, and {@code T} is not
+     *         {@link Document} (the group key conflicts with the count column)
      */
     @Beta
     public Flux<T> groupByAndCount(final String fieldName) throws IllegalArgumentException {
@@ -4276,7 +4275,7 @@ public final class MongoCollectionMapper<T> {
      * // Edge: an empty collection -> Flux completes with ZERO emissions.
      * userMapper.groupByAndCount(fields).count().subscribe(n -> System.out.println("groups: " + n));   // emits 0
      *
-     * // Edge: cold publisher — building it issues no aggregation until subscribed.
+     * // Edge: cold publisher; building it issues no aggregation until subscribed.
      * Flux<User> notRunYet = userMapper.groupByAndCount(fields);   // nothing executed yet
      *
      * // Negative: a null or empty fieldNames collection -> IllegalArgumentException.
@@ -4286,8 +4285,8 @@ public final class MongoCollectionMapper<T> {
      * <p>After subscription, the returned publisher signals a {@link MongoException} if the MongoDB aggregate command fails.
      * Document decoding or result conversion failures are also signalled through the publisher.</p>
      *
-     * @param fieldNames collection of field names to compose the group key.
-     *        Dotted paths produce nested key fields; paths must have nonempty segments that do not start with {@code '$'}, and no path may be an ancestor of another.
+     * @param fieldNames collection of field names to compose the group key. Dotted paths produce nested key fields; paths must have nonempty segments
+     *        that do not start with {@code '$'}, and no path may be an ancestor of another.
      * @return a cold {@code Flux} that, on subscription, emits each group-with-count result decoded
      *         as {@code T} (one per emission, honouring downstream demand), then completes
      * @throws IllegalArgumentException if {@code fieldNames} is null or empty,
@@ -4319,7 +4318,7 @@ public final class MongoCollectionMapper<T> {
      * userMapper.mapReduce(mapFunction, reduceFunction)
      *     .count().subscribe(n -> System.out.println("keys: " + n));   // emits 0 if empty
      *
-     * // Edge: cold publisher — building it issues no map-reduce until subscribed.
+     * // Edge: cold publisher; building it issues no map-reduce until subscribed.
      * Flux<User> notRunYet = userMapper.mapReduce(mapFunction, reduceFunction);   // nothing executed yet
      *
      * // Negative: a null map function is rejected with IllegalArgumentException.

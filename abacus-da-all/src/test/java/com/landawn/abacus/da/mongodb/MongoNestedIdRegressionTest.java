@@ -294,7 +294,7 @@ public class MongoNestedIdRegressionTest extends TestBase {
 
         for (final Document row : List.of(new Document("_id", id).append("name", "Ada"), new Document("name", "Ada").append("_id", id))) {
             final Document original = new Document(row);
-            final TrackedEntity result = MongoDB.toEntity(row, TrackedEntity.class);
+            final TrackedEntity result = MongoDBBase.toEntity(row, TrackedEntity.class);
 
             assertEquals(List.of("name", "id"), result.writes);
             assertEquals(id.toHexString(), result.getId());
@@ -308,7 +308,7 @@ public class MongoNestedIdRegressionTest extends TestBase {
     public void convertingOtherFieldsDoesNotExposeOrOverwriteTheReservedId() {
         final Binary bytes = new Binary(new byte[] { 1, 2, 3 });
         final Document row = new Document("_id", "mongo").append("payload", bytes).append("id", "stored");
-        final TrackedEntity result = MongoDB.toEntity(row, TrackedEntity.class);
+        final TrackedEntity result = MongoDBBase.toEntity(row, TrackedEntity.class);
 
         // The stored property participates in ordinary mapping. Only the final write comes from _id.
         assertEquals(List.of("payload", "id", "id"), result.writes);
@@ -322,7 +322,7 @@ public class MongoNestedIdRegressionTest extends TestBase {
     @Test
     public void aNullReservedIdDoesNotClearAnInitializedProperty() {
         final Document row = new Document("_id", null).append("name", "Lin");
-        final TrackedEntity result = MongoDB.toEntity(row, TrackedEntity.class);
+        final TrackedEntity result = MongoDBBase.toEntity(row, TrackedEntity.class);
 
         assertEquals(List.of("name"), result.writes);
         assertEquals("default", result.getId());
@@ -372,7 +372,7 @@ public class MongoNestedIdRegressionTest extends TestBase {
 
         for (final Document row : List.of(source, new Document(source).append("_id", null),
                 new Document("_id", "outer").append("child", child).append("number", number).append("nested", source.get("nested")))) {
-            final BuilderParent parent = MongoDB.toEntity(row, BuilderParent.class);
+            final BuilderParent parent = MongoDBBase.toEntity(row, BuilderParent.class);
             assertEquals("Ada", parent.child.getValue().getName());
             assertEquals(Long.valueOf(17), parent.number.getValue());
             assertEquals("Ada", parent.nested.getValue().getValue().getName());
@@ -385,7 +385,7 @@ public class MongoNestedIdRegressionTest extends TestBase {
         final ObjectId id = new ObjectId("507f1f77bcf86cd799439011");
         final Document stored = new Document("_id", id).append("value", 12);
         for (final Object raw : List.of(stored, List.of(stored))) {
-            final BuilderParent parent = MongoDB.toEntity(new Document("numbers", raw), BuilderParent.class);
+            final BuilderParent parent = MongoDBBase.toEntity(new Document("numbers", raw), BuilderParent.class);
             assertEquals(1, parent.numbers.size());
             final BuilderBox<Long> number = parent.numbers.getFirst();
             assertEquals(Long.valueOf(12), number.getValue());

@@ -20,7 +20,7 @@ import lombok.NoArgsConstructor;
 class MongoDottedAliasTest {
     @Test
     void resolvedCollectionPathWinsOverAnAliasOnTheNestedOwner() {
-        final Account account = MongoDB.toEntity(new Document("customer.orders.name", "new"), Account.class);
+        final Account account = MongoDBBase.toEntity(new Document("customer.orders.name", "new"), Account.class);
 
         assertEquals(List.of(new Order("new")), account.customer.orders);
         assertNull(account.customer.orderSummary);
@@ -28,13 +28,13 @@ class MongoDottedAliasTest {
 
     @Test
     void aNewParentWithAnExistingSetUsesTheResolvedPath() {
-        final Account account = MongoDB.toEntity(new Document("customer.history.name", "updated"), Account.class);
+        final Account account = MongoDBBase.toEntity(new Document("customer.history.name", "updated"), Account.class);
         assertUpdatedHistory(account.customer);
     }
 
     @Test
     void anExistingParentWithAnExistingSetUsesTheResolvedPath() {
-        final ExistingAccount account = MongoDB.toEntity(new Document("customer.history.name", "updated"), ExistingAccount.class);
+        final ExistingAccount account = MongoDBBase.toEntity(new Document("customer.history.name", "updated"), ExistingAccount.class);
         assertUpdatedHistory(account.customer);
     }
 

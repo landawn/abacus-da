@@ -594,7 +594,7 @@ public class DynamoDBFix20261208Test {
         assertAll(() -> assertEquals(java.util.Optional.empty(), DynamoDBExecutor.toValue(nul, java.util.Optional.class)),
                 () -> assertEquals(u.Optional.empty(), DynamoDBExecutor.toValue(nul, u.Optional.class)),
                 () -> assertFalse(DynamoDBExecutor.toValue(nul, u.Nullable.class).isPresent()),
-                () -> assertNull(((Holder) DynamoDBExecutor.toValue(nul, Holder.class)).value()),
+                () -> assertNull(DynamoDBExecutor.toValue(nul, Holder.class).value()),
                 () -> assertEquals(java.util.Optional.empty(),
                         DynamoDBExecutor.toList(new QueryResult().withItems(List.of(Map.of("v", nul))), java.util.Optional.class).get(0)),
                 () -> assertFalse(DynamoDBExecutor.toList(new QueryResult().withItems(List.of(Map.of("v", nul))), u.Nullable.class).get(0).isPresent()),

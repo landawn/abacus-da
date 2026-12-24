@@ -53,7 +53,7 @@ class MongoGenericIdTest {
                     .append("products", List.of(child))
                     .append("members", Map.of("a", child))
                     .append("optional", child);
-            final var result = MongoDB.toEntity(row, Catalog.class);
+            final var result = MongoDBBase.toEntity(row, Catalog.class);
             assertEquals(new Product<>(HEX, "child"), result.string());
             assertEquals(new Product<>(ID, "child"), result.bson());
             assertEquals(HEX, result.member().getKey());
@@ -65,7 +65,7 @@ class MongoGenericIdTest {
             assertEquals(2, child.size());
         }
         final String json = new Document("_id", HEX).toJson();
-        final var result = MongoDB.toEntity(new Document("member", json).append("bson", json), Catalog.class);
+        final var result = MongoDBBase.toEntity(new Document("member", json).append("bson", json), Catalog.class);
         assertEquals(HEX, result.member().getKey());
         assertEquals(new Product<>(ID, null), result.bson());
     }
@@ -80,13 +80,13 @@ class MongoGenericIdTest {
                 for (final String value : new String[] { "preferred", null }) {
                     final var child = first ? new Document("_id", ID).append(name, value) : new Document(name, value).append("_id", ID);
                     if ("id".equals(name)) {
-                        final var text = MongoDB.toEntity(new Document("text", child), References.class).text();
+                        final var text = MongoDBBase.toEntity(new Document("text", child), References.class).text();
                         assertEquals(value, text.id());
                     } else if ("key".equals(name)) {
-                        final var member = MongoDB.toEntity(new Document("member", child), Catalog.class).member();
+                        final var member = MongoDBBase.toEntity(new Document("member", child), Catalog.class).member();
                         assertEquals(value, member.getKey());
                     } else {
-                        final var product = MongoDB.toEntity(new Document("string", child), Catalog.class).string();
+                        final var product = MongoDBBase.toEntity(new Document("string", child), Catalog.class).string();
                         assertEquals(value, product.code());
                     }
                 }
@@ -99,12 +99,12 @@ class MongoGenericIdTest {
         final var row = new Document("text", new Document("_id", ID)).append("object", new Document("_id", HEX))
                 .append("number", new Document("_id", 8))
                 .append("any", new Document("_id", ID));
-        final var result = MongoDB.toEntity(row, References.class);
+        final var result = MongoDBBase.toEntity(row, References.class);
         assertEquals(HEX, result.text().id());
         assertEquals(ID, result.object().id());
         assertEquals(8L, result.number().id());
         assertNull(result.any().code());
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(new Document("owner", new Document("_id", "invalid")), Catalog.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("owner", new Document("_id", "invalid")), Catalog.class));
     }
 
     @Data
@@ -127,9 +127,9 @@ class MongoGenericIdTest {
     @Test
     @SuppressWarnings("deprecation")
     void genericBindingIsAFallbackAfterWriterAndRegisteredSetters() {
-        MongoDB.registerIdProperty(Registered.class, "other");
+        MongoDBBase.registerIdProperty(Registered.class, "other");
         final var row = new Document("_id", ID);
-        final var data = MongoDB.toEntity(new Document("annotated", row).append("fallback", row).append("registered", row), IdChoices.class);
+        final var data = MongoDBBase.toEntity(new Document("annotated", row).append("fallback", row).append("registered", row), IdChoices.class);
         assertNull(data.annotated().getKey());
         assertEquals(HEX, data.annotated().getId());
         assertNull(data.fallback().getKey());

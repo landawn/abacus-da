@@ -89,7 +89,7 @@ class CassandraExecutorDeepReview2026TemporalInetConversionTest {
                         try (var stream = fixture.executor.stream(OffsetTime.class, QUERY)) {
                             assertEquals(List.of(expectedOffsetTime, expectedOffsetTime), stream.toList());
                         }
-                    }, () -> assertEquals(expectedDate, ((LocalDate[]) fixture.executor.findFirst(LocalDate[].class, QUERY).get())[0]),
+                    }, () -> assertEquals(expectedDate, fixture.executor.findFirst(LocalDate[].class, QUERY).get()[0]),
                     // The same date and time of day as the LocalDateTime read, and as the driver 3 executor's N.convert(Date, ...).
                     () -> assertEquals(LocalDateTime.ofInstant(INSTANT, zone).toLocalDate(), expectedDate),
                     () -> assertEquals(N.convert(Date.from(INSTANT), LocalDate.class), expectedDate),
@@ -170,7 +170,7 @@ class CassandraExecutorDeepReview2026TemporalInetConversionTest {
                     () -> assertEquals("127.0.0.1", fixture.executor.queryForSingleValue(String.class, QUERY).get()),
                     () -> assertEquals("127.0.0.1", fixture.executor.queryForString(QUERY).get()),
                     () -> assertEquals(List.of("127.0.0.1", v6.getHostAddress()), fixture.executor.list(String.class, QUERY)),
-                    () -> assertEquals("127.0.0.1", ((String[]) fixture.executor.findFirst(String[].class, QUERY).get())[0]),
+                    () -> assertEquals("127.0.0.1", fixture.executor.findFirst(String[].class, QUERY).get()[0]),
                     () -> assertEquals(List.of("127.0.0.1"), CassandraExecutor.toList(rows(DataTypes.INET, v4), String.class)),
                     () -> assertEquals("127.0.0.1", CassandraExecutor.toEntity(rows(DataTypes.INET, v4).one(), Host.class).getV()),
                     () -> assertEquals(List.of("127.0.0.1", v6.getHostAddress()),

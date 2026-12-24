@@ -578,7 +578,7 @@ public class BigQueryExecutorDottedPathReview20261102Test {
     @Entity
     public static class ImmutableBook {
         public ImmutableSet<Region> regions;
-        public ImmutableSortedSet<Address> cities = ImmutableSortedSet.wrap(new TreeSet<Address>(Comparator.comparing(Address::getCity)));
+        public ImmutableSortedSet<Address> cities = ImmutableSortedSet.wrap(new TreeSet<>(Comparator.comparing(Address::getCity)));
 
         public ImmutableBook() {
             final Set<Region> ordered = new LinkedHashSet<>();

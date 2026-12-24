@@ -40,6 +40,7 @@ import org.junit.jupiter.api.Test;
 import org.reactivestreams.Subscriber;
 
 import com.landawn.abacus.da.MockitoTestBase;
+import com.landawn.abacus.da.mongodb.MongoCollectionSupport;
 import com.mongodb.reactivestreams.client.AggregatePublisher;
 import com.mongodb.reactivestreams.client.MongoCollection;
 
@@ -88,22 +89,19 @@ public class MongoCollectionMapperReview20261102Test extends MockitoTestBase {
         }
     }
 
-    /** The reactive mapper, the reactive executor and the blocking mapper must route the same row types as single values. */
+    /** The reactive executor and the rule shared by both mappers must route the same row types as single values. */
     @Test
-    public void testSingleValueRowTypeRuleMatchesExecutorAndBlockingMapper() throws Exception {
-        final Method mapperRule = staticMethod(MongoCollectionMapper.class, "isSingleValueRowType");
+    public void testSingleValueRowTypeRuleMatchesExecutor() throws Exception {
         final Method executorRule = staticMethod(MongoCollectionExecutor.class, "isSingleValueType");
-        final Method blockingMapperRule = staticMethod(com.landawn.abacus.da.mongodb.MongoCollectionMapper.class, "isSingleValueRowType");
 
         for (final Class<?> type : TYPES) {
-            final Object actual = mapperRule.invoke(null, type);
-            assertEquals(!type.isAssignableFrom(Document.class) && (Boolean) executorRule.invoke(null, type), actual, type::getName);
-            assertEquals(blockingMapperRule.invoke(null, type), actual, type::getName);
+            assertEquals(!type.isAssignableFrom(Document.class) && (Boolean) executorRule.invoke(null, type), MongoCollectionSupport.isSingleValueRowType(type),
+                    type::getName);
         }
 
         // A TimeZone is read from its stored id (a single value), although its Type is a bean.
-        assertEquals(Boolean.TRUE, mapperRule.invoke(null, TimeZone.class));
-        assertEquals(Boolean.TRUE, mapperRule.invoke(null, SimpleTimeZone.class));
+        assertEquals(Boolean.TRUE, MongoCollectionSupport.isSingleValueRowType(TimeZone.class));
+        assertEquals(Boolean.TRUE, MongoCollectionSupport.isSingleValueRowType(SimpleTimeZone.class));
     }
 
     /** Executor over a mocked collection whose every aggregate emits {@code rows}; the pipelines sent are recorded. */

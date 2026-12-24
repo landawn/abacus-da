@@ -103,8 +103,8 @@ public class DynamoDBExecutorDeepReview1216bTest {
     }
 
     /**
-     * {@code toAttributeValueUpdate(value, null)} leaves the action unset (DynamoDB then applies PUT), unlike the v1 executor which
-     * rejects a null action; a DELETE of {@code null} or of an empty wrapper sends no value, which removes the attribute.
+     * {@code toAttributeValueUpdate(value, null)} leaves the action unset (DynamoDB then applies PUT), like the v1
+     * executor; a DELETE of {@code null} or of an empty wrapper sends no value, which removes the attribute.
      */
     @Test
     public void toAttributeValueUpdate_nullActionAndValuelessDelete() {

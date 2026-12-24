@@ -17,7 +17,18 @@ package com.landawn.abacus.da.cassandra;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.OffsetTime;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
+import java.util.Calendar;
 import java.util.Collection;
+import java.util.Date;
+import java.util.Map;
 
 import com.landawn.abacus.annotation.Internal;
 import com.landawn.abacus.da.RowContainers;
@@ -31,44 +42,10 @@ import com.landawn.abacus.util.Strings;
 @Internal
 public final class CassandraValues {
 
-    /** Distinguishes an unwrapped input from an empty wrapper whose content is null. */
-    public static final Object NOT_A_WRAPPER = new Object();
+    /** Distinguishes an unwrapped input from an empty wrapper whose content is null. The same object as {@link ValueWrappers#NOT_A_WRAPPER}. */
+    public static final Object NOT_A_WRAPPER = ValueWrappers.NOT_A_WRAPPER;
 
     private CassandraValues() {
-    }
-
-    /**
-     * Extracts the boxed value of a JDK or Abacus primitive optional.
-     *
-     * @param value candidate wrapper
-     * @return the content, {@code null} for an empty primitive optional or {@link #NOT_A_WRAPPER} for any other input
-     */
-    public static Object primitiveOptionalValue(final Object value) {
-        if (value instanceof final java.util.OptionalInt optional) {
-            return optional.isPresent() ? optional.getAsInt() : null;
-        } else if (value instanceof final java.util.OptionalLong optional) {
-            return optional.isPresent() ? optional.getAsLong() : null;
-        } else if (value instanceof final java.util.OptionalDouble optional) {
-            return optional.isPresent() ? optional.getAsDouble() : null;
-        } else if (value instanceof final com.landawn.abacus.util.u.OptionalBoolean optional) {
-            return optional.isPresent() ? optional.get() : null;
-        } else if (value instanceof final com.landawn.abacus.util.u.OptionalChar optional) {
-            return optional.isPresent() ? optional.get() : null;
-        } else if (value instanceof final com.landawn.abacus.util.u.OptionalByte optional) {
-            return optional.isPresent() ? optional.get() : null;
-        } else if (value instanceof final com.landawn.abacus.util.u.OptionalShort optional) {
-            return optional.isPresent() ? optional.get() : null;
-        } else if (value instanceof final com.landawn.abacus.util.u.OptionalInt optional) {
-            return optional.isPresent() ? optional.get() : null;
-        } else if (value instanceof final com.landawn.abacus.util.u.OptionalLong optional) {
-            return optional.isPresent() ? optional.get() : null;
-        } else if (value instanceof final com.landawn.abacus.util.u.OptionalFloat optional) {
-            return optional.isPresent() ? optional.get() : null;
-        } else if (value instanceof final com.landawn.abacus.util.u.OptionalDouble optional) {
-            return optional.isPresent() ? optional.get() : null;
-        }
-
-        return NOT_A_WRAPPER;
     }
 
     /**
@@ -217,6 +194,120 @@ public final class CassandraValues {
     }
 
     /**
+     * Checks for a value that can be passed to {@code PropInfo.setPropValue} as it is; for a primitive property that method then
+     * converts the number. Most cells of a row are such values, and the container checks cost several calls through the
+     * {@code Type} interface per cell, so this is checked first.
+     *
+     * @param propClass declared property class
+     * @param value decoded driver value, possibly {@code null}
+     * @return whether the value is a comparable scalar of the property's own class, or a number for a primitive property.
+     *         A custom codec can return a comparable collection or map. Even when its raw class matches, the declared
+     *         element, key and value types still need to be checked.
+     */
+    public static boolean isPropertyScalar(final Class<?> propClass, final Object value) {
+        return value != null && (propClass == value.getClass() ? value instanceof Comparable && !(value instanceof Collection || value instanceof Map)
+                : propClass.isPrimitive() && value instanceof Number);
+    }
+
+    /**
+     * Checks for a date/time target that a CQL {@code time} is read into (see {@link #fromTimeOfDay(LocalTime, Class)}).
+     *
+     * @param targetClass requested Java class
+     * @return whether the class has a time of day
+     */
+    public static boolean isTimeOfDayTarget(final Class<?> targetClass) {
+        return targetClass == LocalTime.class || Date.class.isAssignableFrom(targetClass) || Calendar.class.isAssignableFrom(targetClass)
+                || targetClass == Instant.class || targetClass == LocalDateTime.class || targetClass == OffsetDateTime.class
+                || targetClass == ZonedDateTime.class || targetClass == OffsetTime.class;
+    }
+
+    /**
+     * Converts a CQL time of day to a date/time target: the time itself for {@code LocalTime}, otherwise that time of day on
+     * 1970-01-01 in the current JVM default zone, the date a {@code java.sql.Time} carries. A {@code java.sql.Time} keeps
+     * milliseconds and a {@code Timestamp} nanoseconds.
+     *
+     * @param localTime decoded time of day
+     * @param targetClass a {@code java.time} class with a time of day, or a {@code Date} or {@code Calendar} class
+     * @return the converted value
+     */
+    public static Object fromTimeOfDay(final LocalTime localTime, final Class<?> targetClass) {
+        if (targetClass == LocalTime.class) {
+            return localTime;
+        } else if (targetClass == java.sql.Time.class) {
+            // N.convert parses the text of a LocalTime and rejects a fractional second ("01:02:03.456") and a whole minute ("01:02").
+            final java.sql.Time time = java.sql.Time.valueOf(localTime);
+            time.setTime(time.getTime() + localTime.getNano() / 1_000_000);
+
+            return time;
+        }
+
+        final LocalDateTime dateTime = LocalDate.EPOCH.atTime(localTime);
+
+        if (targetClass == LocalDateTime.class) {
+            return dateTime;
+        }
+
+        final ZonedDateTime zonedDateTime = dateTime.atZone(ZoneId.systemDefault());
+
+        if (targetClass == ZonedDateTime.class) {
+            return zonedDateTime;
+        } else if (targetClass == OffsetDateTime.class) {
+            return zonedDateTime.toOffsetDateTime();
+        } else if (targetClass == OffsetTime.class) {
+            // The time of day as stored: in a zone that skipped this hour on 1970-01-01, zonedDateTime is moved past the gap.
+            return localTime.atOffset(ZoneId.systemDefault().getRules().getOffset(dateTime));
+        } else if (targetClass == Instant.class) {
+            return zonedDateTime.toInstant();
+        }
+
+        // Date (including java.sql.Timestamp) and Calendar: N.convert reads a LocalDateTime in the current default zone.
+        return N.convert(dateTime, targetClass);
+    }
+
+    /**
+     * Returns the classes that the cells of entity properties have in a {@code Dataset}: the wrapper of a primitive property class.
+     * No boxed value is an instance of {@code long.class}, so a cell can be tested against these classes only.
+     *
+     * @param propertyClasses property classes; an element is {@code null} for a column without a property
+     * @return a new array of the cell classes
+     */
+    public static Class<?>[] cellClasses(final Class<?>[] propertyClasses) {
+        final Class<?>[] cellClasses = propertyClasses.clone();
+
+        for (int i = 0; i < cellClasses.length; i++) {
+            if (cellClasses[i] != null && cellClasses[i].isPrimitive()) {
+                cellClasses[i] = ClassUtil.wrap(cellClasses[i]);
+            }
+        }
+
+        return cellClasses;
+    }
+
+    /**
+     * Checks the range of a CQL {@code date}, an {@code int} count of days since the epoch. A driver codec would wrap the count of
+     * any other day and store another one.
+     *
+     * @param date day to store
+     * @return whether the day is outside -5877641-06-23 to +5881580-07-11
+     */
+    public static boolean isOutOfDateRange(final LocalDate date) {
+        final long epochDay = date.toEpochDay();
+
+        return epochDay < Integer.MIN_VALUE || epochDay > Integer.MAX_VALUE;
+    }
+
+    /**
+     * Describes why a day cannot be stored, for the end of an error message.
+     *
+     * @param date a day outside the range of a CQL {@code date}
+     * @return the reason, naming the day and the range
+     */
+    public static String dateOutOfRangeReason(final LocalDate date) {
+        return "without changing it: its day " + date + " is outside the range of a CQL date (" + LocalDate.ofEpochDay(Integer.MIN_VALUE) + " to "
+                + LocalDate.ofEpochDay(Integer.MAX_VALUE) + ")";
+    }
+
+    /**
      * Checks whether a numeric timestamp can be represented exactly in epoch milliseconds.
      *
      * @param source original timestamp
@@ -227,8 +318,7 @@ public final class CassandraValues {
         if (!(source instanceof final Number number)) {
             return false;
         } else if (isExactLongNumber(number)) {
-            // WHY: comparing through doubleValue() rounded Long.MAX_VALUE (and every long within 512 of it) to 2^63, which the
-            // saturation check below rejects, so a Long.MAX_VALUE sentinel timestamp failed although it is an exact epoch-milli value.
+            // Not through doubleValue(): it rounds Long.MAX_VALUE, a usual sentinel, to 2^63, which the check below rejects.
             return number.longValue() != epochMilli;
         } else if (number instanceof final BigInteger integer) {
             return integer.bitLength() > 63 || integer.longValue() != epochMilli;
@@ -244,9 +334,8 @@ public final class CassandraValues {
         final double d = number.doubleValue();
 
         // 0x1p63 (2^63) is one past Long.MAX_VALUE but equals (double) Long.MAX_VALUE, so the saturated result would pass the
-        // final comparison; reject it (and anything at or above it) explicitly. Only a non-integral number type gets here, so a
-        // long rounded up to 2^63 (Long.MAX_VALUE) is no longer rejected by it.
-        return !Double.isFinite(d) || d != Math.rint(d) || d >= 0x1p63 || (double) epochMilli != d;
+        // final comparison; reject it (and anything at or above it) explicitly.
+        return !Double.isFinite(d) || d != Math.rint(d) || d >= 0x1p63 || epochMilli != d;
     }
 
     /**
@@ -274,12 +363,9 @@ public final class CassandraValues {
             return false;
         }
 
-        // WHY: the first version tested only Double/Float/BigDecimal sources. N.convert truncates any Number through
-        // intValue()/longValue(), so a Fraction 3/2 or MutableDouble 1.5 was still bound as 1; and it took every other Number for
-        // finite, so an infinite MutableDouble/MutableFloat/DoubleAdder bound to a float or double column (which stays Infinity)
-        // was rejected "without changing it: it would be bound as Infinity". Only BigDecimal and BigInteger values are finite
-        // whatever their double value (which overflows to Infinity for a huge value); any other number is as finite as its
-        // double value, and an integral one (Long, AtomicLong, MutableInt, ...) always has an integral double value.
+        // N.convert truncates any Number through intValue()/longValue(), so every Number type is tested, not only the JDK's
+        // floating-point ones. BigDecimal and BigInteger are always finite although their double value may overflow to Infinity;
+        // any other number is as finite, and as integral, as its double value.
         if (converted instanceof Float || converted instanceof Double) {
             return Double.isInfinite(((Number) converted).doubleValue())
                     && (number instanceof BigDecimal || number instanceof BigInteger || Double.isFinite(number.doubleValue()));

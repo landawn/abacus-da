@@ -85,7 +85,7 @@ public final class AnyRowMutations implements Row {
      *
      * @param rowKey the row key shared by all mutations in this batch
      * @throws IllegalArgumentException if {@code rowKey} is {@code null}, an HBase operation or {@code Any*} wrapper, bare or held by a
-     *         present value wrapper (not a row-key value), or an empty value wrapper (which converts to no bytes), or its byte
+     *         present value wrapper, collection or array (not a row-key value), or an empty value wrapper (which converts to no bytes), or its byte
      *         representation is empty or exceeds 32,767 bytes
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      */
@@ -100,7 +100,7 @@ public final class AnyRowMutations implements Row {
      * @param rowKey the row key shared by all mutations in this batch
      * @param initialCapacity the initial capacity for the internal mutation list
      * @throws IllegalArgumentException if {@code rowKey} is {@code null}, an HBase operation or {@code Any*} wrapper, bare or held by a
-     *         present value wrapper (not a row-key value), or an empty value wrapper (which converts to no bytes), or its byte
+     *         present value wrapper, collection or array (not a row-key value), or an empty value wrapper (which converts to no bytes), or its byte
      *         representation is empty or exceeds 32,767 bytes
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      */
@@ -166,7 +166,7 @@ public final class AnyRowMutations implements Row {
      * @param rowKey the row key shared by all mutations in this batch; must not be {@code null}
      * @return a new {@code AnyRowMutations} targeting {@code rowKey}
      * @throws IllegalArgumentException if {@code rowKey} is {@code null}, an HBase operation or {@code Any*} wrapper, bare or held by a
-     *         present value wrapper (not a row-key value), or an empty value wrapper (such as an empty {@code Optional}, which
+     *         present value wrapper, collection or array (not a row-key value), or an empty value wrapper (such as an empty {@code Optional}, which
      *         converts to no bytes), or its byte representation is empty or exceeds 32,767 bytes
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      */
@@ -197,7 +197,7 @@ public final class AnyRowMutations implements Row {
      * @param initialCapacity the initial capacity for the internal mutation list
      * @return a new {@code AnyRowMutations} targeting {@code rowKey}
      * @throws IllegalArgumentException if {@code rowKey} is {@code null}, an HBase operation or {@code Any*} wrapper, bare or held by a
-     *         present value wrapper (not a row-key value), or an empty value wrapper (which converts to no bytes), or its byte
+     *         present value wrapper, collection or array (not a row-key value), or an empty value wrapper (which converts to no bytes), or its byte
      *         representation is empty or exceeds 32,767 bytes
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      */
@@ -256,6 +256,42 @@ public final class AnyRowMutations implements Row {
      */
     public static AnyRowMutations of(final byte[] rowKey, final int initialCapacity) throws IllegalArgumentException {
         return new AnyRowMutations(rowKey, initialCapacity);
+    }
+
+    /**
+     * Factory: creates a new {@code AnyRowMutations} that holds the given mutations, for the row of the first one.
+     * Mirrors {@link RowMutations#of(List)}. The list is copied, the mutations are not. A raw {@code List} also selects this
+     * overload, so cast one that is a structured row key to {@code Object}. A list of {@code Any*} wrappers selects
+     * {@link #of(Object)}, which rejects it: add the wrappers one by one, for example with {@link #add(AnyPut)}.
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * byte[] row = Bytes.toBytes("user123");
+     * byte[] family = Bytes.toBytes("cf");
+     * Put put = new Put(row).addColumn(family, Bytes.toBytes("name"), Bytes.toBytes("John"));
+     * Delete delete = new Delete(row).addColumns(family, Bytes.toBytes("oldColumn"));
+     *
+     * AnyRowMutations mutations = AnyRowMutations.of(List.of(put, delete));
+     * mutations.getRow();                  // returns Bytes.toBytes("user123")
+     * mutations.getMutations().size();     // returns 2
+     *
+     * // Edge: an empty list names no row
+     * AnyRowMutations.of(new ArrayList<Mutation>()); // throws IllegalArgumentException
+     * }</pre>
+     *
+     * @param mutations the mutations to batch, all for the same row; must not be {@code null} or empty
+     * @return a new {@code AnyRowMutations} containing {@code mutations} in list order
+     * @throws IllegalArgumentException if {@code mutations} is {@code null}, empty or contains a {@code null} element
+     * @throws IOException if the mutations do not all have the same row key
+     * @see #add(List)
+     */
+    // Without this overload a list of mutations would bind to of(Object) and its text would become the row key.
+    public static AnyRowMutations of(final List<? extends Mutation> mutations) throws IllegalArgumentException, IOException {
+        N.checkArgNotEmpty(mutations, cs.mutations);
+
+        final Mutation first = N.checkArgNotNull(mutations.get(0), cs.mutation);
+
+        return new AnyRowMutations(first.getRow(), mutations.size()).add(mutations);
     }
 
     /**
@@ -366,13 +402,10 @@ public final class AnyRowMutations implements Row {
      * @throws IOException if {@code put}'s row key does not match this batch's row key
      * @see #add(Mutation)
      */
-    @SuppressWarnings("deprecation")
     public AnyRowMutations add(final AnyPut put) throws IllegalArgumentException, IOException {
         N.checkArgNotNull(put, cs.put);
 
-        rowMutations.add(put.val());
-
-        return this;
+        return add(put.val());
     }
 
     /**
@@ -387,13 +420,10 @@ public final class AnyRowMutations implements Row {
      * @throws IOException if {@code delete}'s row key does not match this batch's row key
      * @see #add(Mutation)
      */
-    @SuppressWarnings("deprecation")
     public AnyRowMutations add(final AnyDelete delete) throws IllegalArgumentException, IOException {
         N.checkArgNotNull(delete, cs.delete);
 
-        rowMutations.add(delete.val());
-
-        return this;
+        return add(delete.val());
     }
 
     /**
@@ -411,9 +441,7 @@ public final class AnyRowMutations implements Row {
     public AnyRowMutations add(final AnyAppend append) throws IllegalArgumentException, IOException {
         N.checkArgNotNull(append, cs.append);
 
-        rowMutations.add(append.val());
-
-        return this;
+        return add(append.val());
     }
 
     /**
@@ -431,20 +459,7 @@ public final class AnyRowMutations implements Row {
     public AnyRowMutations add(final AnyIncrement increment) throws IllegalArgumentException, IOException {
         N.checkArgNotNull(increment, cs.increment);
 
-        rowMutations.add(increment.val());
-
-        return this;
-    }
-
-    // Package-private entry point for generic AnyMutation<?> callers within this package; public
-    // callers use the concrete add(AnyPut/AnyDelete/AnyAppend/AnyIncrement) overloads so
-    // package-private AnyMutation is not exposed in the public API.
-    AnyRowMutations add(final AnyMutation<?> mutation) throws IllegalArgumentException, IOException {
-        N.checkArgNotNull(mutation, cs.mutation);
-
-        rowMutations.add(mutation.mutation());
-
-        return this;
+        return add(increment.val());
     }
 
     /**

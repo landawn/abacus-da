@@ -49,8 +49,8 @@ import com.landawn.abacus.util.stream.Stream;
  * {@link ContinuableFuture} for follow-up work. Submitting an append or increment again can
  * apply the change twice. A failure in the task is reported by {@code get()} as an
  * {@link java.util.concurrent.ExecutionException}. Required-argument null checks, empty
- * family checks and task rejection happen on the submitting thread. The worker validates
- * encoded lengths, including the 127-byte family limit, before accessing the table.</p>
+ * family checks and task rejection happen on the submitting thread. The worker validates the
+ * table name and encoded lengths, including the 127-byte family limit, before accessing the table.</p>
  *
  * <p>{@link ContinuableFuture#thenRunAsync} and {@link ContinuableFuture#thenCallAsync}
  * dispatch continuations to the same executor.
@@ -61,7 +61,10 @@ import com.landawn.abacus.util.stream.Stream;
  * <p><b>Scan lifetime</b></p>
  * <p>The task creates a lazy stream. Opening the table and scanner, fetching rows, and
  * converting results can block the thread that consumes it. Always close the stream, even
- * if processing fails or stops early.</p>
+ * if processing fails or stops early. A malformed table name fails the future. A failure to
+ * open the table or scanner is thrown to the consumer as a
+ * {@link com.landawn.abacus.exception.UncheckedIOException}, and a failure to fetch rows as the
+ * {@link java.io.UncheckedIOException} of the HBase scanner.</p>
  *
  * <p><b>Argument and connection lifetime</b></p>
  * <p>Operations capture their arguments by reference. Keep collections, byte arrays,
@@ -536,11 +539,7 @@ public final class AsyncHBaseExecutor {
      *
      * <p><b>Important:</b> the returned Stream opens and owns an HBase scanner when consumed and must be closed
      * (e.g., via try-with-resources or by exhausting it with a terminal operation that closes it)
-     * to release server-side resources. Because opening the table and scanner is deferred until the stream
-     * is consumed, a malformed {@code tableName} throws {@link IllegalArgumentException} on first stream
-     * consumption, {@code getTable}/{@code getScanner} {@link java.io.IOException}s throw
-     * {@link com.landawn.abacus.exception.UncheckedIOException}, and row-fetch {@link java.io.IOException}s
-     * inside {@code ResultScanner.iterator()} throw {@link java.io.UncheckedIOException}.</p>
+     * to release server-side resources. See "Scan lifetime" in the class documentation for how failures surface.</p>
      *
      * <pre>{@code
      * ContinuableFuture<Stream<Result>> future = async.scan("users", "info");
@@ -575,11 +574,7 @@ public final class AsyncHBaseExecutor {
      * is more efficient than scanning the entire family when only specific columns are needed.</p>
      *
      * <p><b>Important:</b> the returned Stream opens and owns an HBase scanner when consumed and must be closed
-     * after use to release server-side resources. Because opening the table and scanner is deferred until the
-     * stream is consumed, a malformed {@code tableName} throws {@link IllegalArgumentException} on first stream
-     * consumption, {@code getTable}/{@code getScanner} {@link java.io.IOException}s throw
-     * {@link com.landawn.abacus.exception.UncheckedIOException}, and row-fetch {@link java.io.IOException}s
-     * inside {@code ResultScanner.iterator()} throw {@link java.io.UncheckedIOException}.</p>
+     * after use.</p>
      *
      * <pre>{@code
      * ContinuableFuture<Long> count = async.scan("users", "info", "name").thenCallAsync(rows -> {
@@ -763,11 +758,7 @@ public final class AsyncHBaseExecutor {
      * {@link Result} to {@code T} using {@link HBaseExecutor}'s entity-mapping facilities.</p>
      *
      * <p><b>Important:</b> the returned Stream opens and owns an HBase scanner when consumed and must be closed
-     * after use. Because opening the table and scanner is deferred until the stream is consumed, a malformed
-     * {@code tableName} throws {@link IllegalArgumentException} on first stream consumption,
-     * {@code getTable}/{@code getScanner} {@link java.io.IOException}s throw
-     * {@link com.landawn.abacus.exception.UncheckedIOException}, and row-fetch {@link java.io.IOException}s
-     * inside {@code ResultScanner.iterator()} throw {@link java.io.UncheckedIOException}.</p>
+     * after use.</p>
      *
      * <pre>{@code
      * async.scan("users", "info", User.class).thenRunAsync(users -> {
@@ -1029,11 +1020,7 @@ public final class AsyncHBaseExecutor {
         N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(put, cs.put);
 
-        return asyncExecutor.execute(() -> {
-            hbaseExecutor.put(tableName, put);
-
-            return null;
-        });
+        return asyncExecutor.execute(() -> hbaseExecutor.put(tableName, put));
     }
 
     /**
@@ -1068,11 +1055,7 @@ public final class AsyncHBaseExecutor {
         N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(puts, cs.puts);
 
-        return asyncExecutor.execute(() -> {
-            hbaseExecutor.put(tableName, puts);
-
-            return null;
-        });
+        return asyncExecutor.execute(() -> hbaseExecutor.put(tableName, puts));
     }
 
     /**
@@ -1102,11 +1085,7 @@ public final class AsyncHBaseExecutor {
         N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(anyPut, cs.anyPut);
 
-        return asyncExecutor.execute(() -> {
-            hbaseExecutor.put(tableName, anyPut);
-
-            return null;
-        });
+        return asyncExecutor.execute(() -> hbaseExecutor.put(tableName, anyPut));
     }
 
     /**
@@ -1139,11 +1118,7 @@ public final class AsyncHBaseExecutor {
         N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(anyPuts, cs.anyPuts);
 
-        return asyncExecutor.execute(() -> {
-            hbaseExecutor.put(tableName, anyPuts);
-
-            return null;
-        });
+        return asyncExecutor.execute(() -> hbaseExecutor.put(tableName, anyPuts));
     }
 
     /**
@@ -1175,11 +1150,7 @@ public final class AsyncHBaseExecutor {
         N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(delete, cs.delete);
 
-        return asyncExecutor.execute(() -> {
-            hbaseExecutor.delete(tableName, delete);
-
-            return null;
-        });
+        return asyncExecutor.execute(() -> hbaseExecutor.delete(tableName, delete));
     }
 
     /**
@@ -1220,11 +1191,7 @@ public final class AsyncHBaseExecutor {
         N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(deletes, cs.deletes);
 
-        return asyncExecutor.execute(() -> {
-            hbaseExecutor.delete(tableName, deletes);
-
-            return null;
-        });
+        return asyncExecutor.execute(() -> hbaseExecutor.delete(tableName, deletes));
     }
 
     /**
@@ -1255,11 +1222,7 @@ public final class AsyncHBaseExecutor {
         N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(anyDelete, cs.anyDelete);
 
-        return asyncExecutor.execute(() -> {
-            hbaseExecutor.delete(tableName, anyDelete);
-
-            return null;
-        });
+        return asyncExecutor.execute(() -> hbaseExecutor.delete(tableName, anyDelete));
     }
 
     /**
@@ -1289,21 +1252,15 @@ public final class AsyncHBaseExecutor {
         N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(anyDeletes, cs.anyDeletes);
 
-        return asyncExecutor.execute(() -> {
-            hbaseExecutor.delete(tableName, anyDeletes);
-
-            return null;
-        });
+        return asyncExecutor.execute(() -> hbaseExecutor.delete(tableName, anyDeletes));
     }
 
     /**
      * Asynchronously performs atomic mutations on a single row using a fluent {@link AnyRowMutations}
      * builder.
      *
-     * <p>Executes multiple mutations (puts and/or deletes) on a single row atomically. All
-     * mutations target the same row key and either all succeed or all fail, ensuring per-row
-     * consistency. The returned {@link ContinuableFuture} completes with {@code null} when the
-     * operation finishes.</p>
+     * <p>Executes multiple mutations (puts, deletes, increments and appends) on a single row atomically. All
+     * mutations target the same row key and either all succeed or all fail, ensuring per-row consistency.</p>
      *
      * <pre>{@code
      * AnyRowMutations changes = AnyRowMutations.of("user123")
@@ -1314,34 +1271,29 @@ public final class AsyncHBaseExecutor {
      *
      * @param tableName the name of the HBase table
      * @param rm the AnyRowMutations builder containing the atomic mutations
-     * @return a {@link ContinuableFuture} that completes with {@code null} when the mutations
-     *         finish. Wraps {@link HBaseExecutor#mutateRow(String, AnyRowMutations)}.
+     * @return a {@link ContinuableFuture} containing the values returned by the increments and appends in {@code rm};
+     *         the HBase client returns an empty result when there are none. Wraps {@link HBaseExecutor#mutateRow(String, AnyRowMutations)}.
      * @throws IllegalArgumentException if {@code tableName} or {@code rm} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#mutateRow(String, AnyRowMutations)
      * @see AnyRowMutations
      */
-    public ContinuableFuture<Void> mutateRow(final String tableName, final AnyRowMutations rm)
+    public ContinuableFuture<Result> mutateRow(final String tableName, final AnyRowMutations rm)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(rm, cs.rm);
 
-        return asyncExecutor.execute(() -> {
-            hbaseExecutor.mutateRow(tableName, rm);
-
-            return null;
-        });
+        return asyncExecutor.execute(() -> hbaseExecutor.mutateRow(tableName, rm));
     }
 
     /**
      * Asynchronously performs atomic mutations on a single row using a native {@link RowMutations}
      * object.
      *
-     * <p>Executes multiple mutations (puts and/or deletes) on a single row atomically using the
-     * HBase native {@link RowMutations} API. All mutations target the same row key and either all
-     * succeed or all fail. The returned {@link ContinuableFuture} completes with {@code null} when
-     * the operation finishes.</p>
+     * <p>Executes multiple mutations (puts, deletes, increments and appends) on a single row atomically using
+     * the HBase native {@link RowMutations} API. All mutations target the same row key and either all succeed or
+     * all fail.</p>
      *
      * <pre>{@code
      * byte[] row = Bytes.toBytes("user123");
@@ -1354,24 +1306,20 @@ public final class AsyncHBaseExecutor {
      *
      * @param tableName the name of the HBase table
      * @param rm the RowMutations object containing the atomic mutations
-     * @return a {@link ContinuableFuture} that completes with {@code null} when the mutations
-     *         finish. Wraps {@link HBaseExecutor#mutateRow(String, RowMutations)}.
+     * @return a {@link ContinuableFuture} containing the values returned by the increments and appends in {@code rm};
+     *         the HBase client returns an empty result when there are none. Wraps {@link HBaseExecutor#mutateRow(String, RowMutations)}.
      * @throws IllegalArgumentException if {@code tableName} or {@code rm} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#mutateRow(String, RowMutations)
      * @see RowMutations
      */
-    public ContinuableFuture<Void> mutateRow(final String tableName, final RowMutations rm)
+    public ContinuableFuture<Result> mutateRow(final String tableName, final RowMutations rm)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(tableName, cs.tableName);
         N.checkArgNotNull(rm, cs.rm);
 
-        return asyncExecutor.execute(() -> {
-            hbaseExecutor.mutateRow(tableName, rm);
-
-            return null;
-        });
+        return asyncExecutor.execute(() -> hbaseExecutor.mutateRow(tableName, rm));
     }
 
     /**
@@ -1686,10 +1634,10 @@ public final class AsyncHBaseExecutor {
      * }</pre>
      *
      * @param tableName the name of the HBase table
-     * @param rowKey the row key used to locate the region server / region whose channel is returned
+     * @param rowKey the row key used to locate the region whose channel is returned; must not be {@code null}
      * @return a {@link ContinuableFuture} containing the {@code CoprocessorRpcChannel} for the
      *         row's region. Wraps {@link HBaseExecutor#coprocessorService(String, Object)}.
-     * @throws IllegalArgumentException if {@code tableName} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName} or {@code rowKey} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission
      * @see HBaseExecutor#coprocessorService(String, Object)
@@ -1698,6 +1646,7 @@ public final class AsyncHBaseExecutor {
     public ContinuableFuture<CoprocessorRpcChannel> coprocessorService(final String tableName, final Object rowKey)
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(tableName, cs.tableName);
+        N.checkArgNotNull(rowKey, cs.rowKey);
 
         return asyncExecutor.execute(() -> hbaseExecutor.coprocessorService(tableName, rowKey));
     }
@@ -1788,11 +1737,7 @@ public final class AsyncHBaseExecutor {
         N.checkArgNotNull(callable, cs.callable);
         N.checkArgNotNull(callback, cs.callback);
 
-        return asyncExecutor.execute(() -> {
-            hbaseExecutor.coprocessorService(tableName, service, startRowKey, endRowKey, callable, callback);
-
-            return null;
-        });
+        return asyncExecutor.execute(() -> hbaseExecutor.coprocessorService(tableName, service, startRowKey, endRowKey, callable, callback));
     }
 
     /**
@@ -1886,10 +1831,7 @@ public final class AsyncHBaseExecutor {
         N.checkArgNotNull(responsePrototype, cs.responsePrototype);
         N.checkArgNotNull(callback, cs.callback);
 
-        return asyncExecutor.execute(() -> {
-            hbaseExecutor.batchCoprocessorService(tableName, methodDescriptor, request, startRowKey, endRowKey, responsePrototype, callback);
-
-            return null;
-        });
+        return asyncExecutor.execute(
+                () -> hbaseExecutor.batchCoprocessorService(tableName, methodDescriptor, request, startRowKey, endRowKey, responsePrototype, callback));
     }
 }

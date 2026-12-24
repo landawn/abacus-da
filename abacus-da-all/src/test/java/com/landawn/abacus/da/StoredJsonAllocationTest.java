@@ -12,7 +12,7 @@ import java.util.function.Supplier;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
 
-import com.landawn.abacus.da.mongodb.MongoDB;
+import com.landawn.abacus.da.mongodb.MongoDBBase;
 import com.landawn.abacus.type.Type;
 
 class StoredJsonAllocationTest {
@@ -36,7 +36,7 @@ class StoredJsonAllocationTest {
     void mongoDoesNotReparseNestedBeans() {
         final Document small = new Document("nodes", values(12));
         final Document large = new Document("nodes", values(48));
-        assertGrowth("MongoDB embedded JSON", () -> MongoDB.toEntity(small, Batch.class), () -> MongoDB.toEntity(large, Batch.class));
+        assertGrowth("MongoDB embedded JSON", () -> MongoDBBase.toEntity(small, Batch.class), () -> MongoDBBase.toEntity(large, Batch.class));
     }
 
     public static class Key {
@@ -56,7 +56,7 @@ class StoredJsonAllocationTest {
     void mongoDoesNotReparseCompositeMapKeys() {
         final Document small = new Document("children", children(12));
         final Document large = new Document("children", children(48));
-        assertKeyGrowth("MongoDB embedded JSON keys", () -> MongoDB.toEntity(small, Key.class), () -> MongoDB.toEntity(large, Key.class));
+        assertKeyGrowth("MongoDB embedded JSON keys", () -> MongoDBBase.toEntity(small, Key.class), () -> MongoDBBase.toEntity(large, Key.class));
     }
 
     private static String key(final int depth) {

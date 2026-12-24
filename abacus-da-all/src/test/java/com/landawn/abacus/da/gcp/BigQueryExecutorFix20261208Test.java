@@ -924,7 +924,7 @@ public class BigQueryExecutorFix20261208Test extends BigQueryExecutorTestSupport
             assertEquals(List.of(1L, 2L), bean.getNumbers().value());
             assertArrayEquals(new Long[] { 1L, 2L }, bean.getArray().get());
             assertSame(pair.getValue(), bean.getRaw().get());
-            assertEquals(7L, assertInstanceOf(Long.class, (Object) bean.getSingle().get()));
+            assertEquals(7L, assertInstanceOf(Long.class, bean.getSingle().get()));
             assertEquals(INSTANT, bean.getNested().get().get().getSeenAt());
         }
 
@@ -946,7 +946,7 @@ public class BigQueryExecutorFix20261208Test extends BigQueryExecutorTestSupport
         final FieldValueList recordRow = FieldValueList.of(List.of(visit, box, pair, pair), recordFields);
         final StructRecord record = BigQueryExecutor.toList(result(recordFields, recordRow), StructRecord.class).get(0);
         assertEquals(INSTANT, record.visit().get().getSeenAt());
-        assertEquals(INSTANT, assertInstanceOf(Instant.class, (Object) record.box().get().getItem()));
+        assertEquals(INSTANT, assertInstanceOf(Instant.class, record.box().get().getItem()));
         assertEquals(Map.of("a", 1L, "b", 2L), record.counts().get());
         assertEquals(List.of(1L, 2L), record.numbers().value());
 
@@ -976,11 +976,11 @@ public class BigQueryExecutorFix20261208Test extends BigQueryExecutorTestSupport
         assertEquals(INSTANT, bean.getVisits().get(1).get().getSeenAt());
         assertEquals("Paris", bean.getVisits().get(1).get().getCity());
         assertEquals(1, bean.getVisitList().get().size());
-        assertEquals(INSTANT, assertInstanceOf(Visit.class, (Object) bean.getVisitList().get().get(0)).getSeenAt());
+        assertEquals(INSTANT, assertInstanceOf(Visit.class, bean.getVisitList().get().get(0)).getSeenAt());
         assertEquals(2, bean.getVisitArray().value().length);
         assertEquals(INSTANT, bean.getVisitArray().value()[1].getSeenAt());
         assertEquals(2, bean.getBoxes().get().size());
-        assertEquals(INSTANT, assertInstanceOf(Instant.class, (Object) bean.getBoxes().get().get(1).get().getItem()));
+        assertEquals(INSTANT, assertInstanceOf(Instant.class, bean.getBoxes().get().get(1).get().getItem()));
 
         final Dataset dataset = BigQueryExecutor.extractData(result(fields, row), StructElements.class);
         assertEquals(INSTANT, ((List<Optional<Visit>>) dataset.getColumn("visits").get(0)).get(0).get().getSeenAt());

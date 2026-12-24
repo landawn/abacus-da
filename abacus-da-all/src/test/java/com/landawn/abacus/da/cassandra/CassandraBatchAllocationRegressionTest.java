@@ -50,7 +50,7 @@ public class CassandraBatchAllocationRegressionTest {
                 return () -> executor.prepareBatchUpdateStatement(Item.class, input, BatchType.UNLOGGED);
             }), () -> check("parameter updates", size -> {
                 final List<Object[]> input = Collections.nCopies(size, new Object[] { 10L, 1L });
-                return () -> (BatchStatement) executor.prepareBatchUpdateStatement("UPDATE items SET value = ? WHERE id = ?", input, BatchType.UNLOGGED);
+                return () -> executor.prepareBatchUpdateStatement("UPDATE items SET value = ? WHERE id = ?", input, BatchType.UNLOGGED);
             }));
         } finally {
             executor.close();

@@ -106,14 +106,13 @@ public class MongoCollectionExecutorFix20261214Test {
             final boolean oneValue = readAsOneValue(type);
 
             assertEquals(oneValue, invokeRule(MongoCollectionExecutor.class, "isSingleValueType", type), type::getName);
-            assertEquals(!type.isAssignableFrom(Document.class) && oneValue, invokeRule(MongoCollectionMapper.class, "isSingleValueRowType", type),
-                    type::getName);
+            assertEquals(!type.isAssignableFrom(Document.class) && oneValue, MongoCollectionSupport.isSingleValueRowType(type), type::getName);
         }
 
         assertTrue(invokeRule(MongoCollectionExecutor.class, "isSingleValueType", TimeZone.class));
         assertTrue(invokeRule(MongoCollectionExecutor.class, "isSingleValueType", SimpleTimeZone.class));
-        assertTrue(invokeRule(MongoCollectionMapper.class, "isSingleValueRowType", TimeZone.class));
-        assertTrue(invokeRule(MongoCollectionMapper.class, "isSingleValueRowType", SimpleTimeZone.class));
+        assertTrue(MongoCollectionSupport.isSingleValueRowType(TimeZone.class));
+        assertTrue(MongoCollectionSupport.isSingleValueRowType(SimpleTimeZone.class));
         assertFalse(invokeRule(MongoCollectionExecutor.class, "isSingleValueType", Item.class));
     }
 

@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -25,13 +26,18 @@ import java.util.SortedSet;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingDeque;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.LinkedBlockingDeque;
+import java.util.concurrent.LinkedBlockingQueue;
 
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.util.ImmutableBiMap;
 import com.landawn.abacus.util.ImmutableCollection;
+import com.landawn.abacus.util.ImmutableList;
 import com.landawn.abacus.util.ImmutableMap;
 import com.landawn.abacus.util.ImmutableNavigableMap;
 import com.landawn.abacus.util.ImmutableNavigableSet;
@@ -51,6 +57,32 @@ class RowContainersTest {
         loop.add(List.of(loop));
         assertEquals(ArrayList.class.getName(), RowContainers.describeRejected(loop));
         assertEquals("java.lang.Object[]", RowContainers.describeRejected(loop.toArray()));
+    }
+
+    @Test
+    void hashChecksDistinguishCyclesFromSharedValues() {
+        final Object[] branch = new Object[1];
+        final Map<String, Object> row = new LinkedHashMap<>();
+        row.put("children", List.of(branch, branch));
+        branch[0] = List.of("leaf");
+        RowContainers.checkHashable(row);
+
+        branch[0] = java.util.Optional.of(row);
+        assertThrows(IllegalArgumentException.class, () -> RowContainers.checkHashable(row));
+        final Map<Object, Object> keys = new java.util.IdentityHashMap<>();
+        keys.put(keys, null);
+        assertThrows(IllegalArgumentException.class, () -> RowContainers.checkHashable(keys));
+    }
+
+    @Test
+    void hashChecksBoundNestedContainersBeforeRecursionOverflows() {
+        Object key = "leaf";
+        for (int i = 0; i < 256; i++) {
+            key = List.of(key);
+        }
+        RowContainers.checkHashable(key);
+        final Object tooDeep = List.of(key);
+        assertThrows(IllegalArgumentException.class, () -> RowContainers.checkHashable(tooDeep));
     }
 
     @Test
@@ -185,11 +217,39 @@ class RowContainersTest {
 
     @Test
     void newSizedCollectionHandlesZeroCapacityQueues() {
-        for (final Class<?> cls : List.of(java.util.PriorityQueue.class, java.util.concurrent.PriorityBlockingQueue.class,
-                java.util.concurrent.LinkedBlockingQueue.class, java.util.concurrent.LinkedBlockingDeque.class)) {
+        for (final Class<?> cls : List.of(java.util.PriorityQueue.class, java.util.concurrent.PriorityBlockingQueue.class, LinkedBlockingQueue.class,
+                LinkedBlockingDeque.class)) {
             final Collection<Object> empty = RowContainers.newSizedCollection(cls, 0);
             assertInstanceOf(cls, empty);
             assertTrue(empty.isEmpty());
         }
+    }
+
+    @Test
+    void linkedBlockingQueuesAcceptMoreElementsOnceTheRowIsRead() {
+        for (final Class<?> cls : List.of(LinkedBlockingQueue.class, LinkedBlockingDeque.class, BlockingQueue.class, BlockingDeque.class)) {
+            for (final Collection<Object> row : List.of(RowContainers.newCollection(cls, 1), RowContainers.newSizedCollection(cls, 1))) {
+                assertInstanceOf(cls, row);
+                row.add("a");
+                assertTrue(((BlockingQueue<Object>) row).offer("b"));
+            }
+        }
+    }
+
+    @Test
+    void immutableListsAndMapsWrapTheBufferWithItsNulls() {
+        final List<Object> values = new ArrayList<>(Arrays.asList("a", null, 1));
+        final ImmutableList<?> list = RowContainers.finish(values, ImmutableList.class);
+        assertEquals(values, list);
+        values.set(0, "b");
+        assertEquals("b", list.get(0));
+        assertThrows(UnsupportedOperationException.class, list::clear);
+
+        final Map<Object, Object> fields = new LinkedHashMap<>();
+        fields.put("a", null);
+        final ImmutableMap<?, ?> map = RowContainers.finish(fields, ImmutableMap.class);
+        fields.put("b", 1);
+        assertEquals(fields, map);
+        assertThrows(UnsupportedOperationException.class, map::clear);
     }
 }

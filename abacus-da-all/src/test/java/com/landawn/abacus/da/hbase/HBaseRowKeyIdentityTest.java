@@ -15,6 +15,8 @@ import java.beans.ConstructorProperties;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
+import java.util.AbstractCollection;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -52,6 +54,51 @@ class HBaseRowKeyIdentityTest {
     private static final BigDecimal EXACT = new BigDecimal("99999999999999999999.99999999");
     private static final BigDecimal SCALED = new BigDecimal("1.00");
     private static final List<Object> SPECIAL_VALUES = List.of(Double.NaN, "NaN", Double.POSITIVE_INFINITY, "Infinity", Double.NEGATIVE_INFINITY, "-Infinity");
+
+    private static final class SinglePassKey extends AbstractCollection<Object> {
+        private final Iterator<Object> iterator;
+
+        SinglePassKey(final Object last) {
+            iterator = List.<Object> of(1, 2, last).iterator();
+        }
+
+        @Override
+        public int size() {
+            return 3;
+        }
+
+        @Override
+        public Iterator<Object> iterator() {
+            return iterator;
+        }
+    }
+
+    @Test
+    void singlePassKeysAreValidatedAndSerializedTogether() {
+        final byte[] expected = Bytes.toBytes("[1, 2, 3]");
+        assertArrayEquals(expected, AnyGet.of(new SinglePassKey(3)).getRow());
+        assertArrayEquals(expected, AnyPut.of(Optional.of(new SinglePassKey(3))).getRow());
+        assertArrayEquals(expected, AnyDelete.of(new SinglePassKey(3)).getRow());
+        assertThrows(IllegalArgumentException.class, () -> AnyDelete.of(new SinglePassKey(Optional.of(AnyPut.of("r")))));
+    }
+
+    @Test
+    void aBatchOfOperationsIsNotARowKey() {
+        // of(Object) also accepts a collection meant for a batch call. Its text would address an unrelated row.
+        final Delete delete = new Delete(Bytes.toBytes("r"));
+        final List<Object> batches = List.of(List.of(AnyPut.of("r")), Set.of(delete), new Object[] { "a", delete }, new Delete[] { delete },
+                List.of(Optional.of(delete)), Optional.of(List.of(delete)));
+        for (final Object batch : batches) {
+            final String message = assertThrows(IllegalArgumentException.class, () -> HBaseExecutor.toRowKeyBytes(batch)).getMessage();
+            assertTrue(message.contains("as a row key") && message.contains("held by"), message);
+        }
+        assertThrows(IllegalArgumentException.class, () -> AnyRowMutations.of((Object) List.of(AnyPut.of("r"))));
+        assertThrows(IllegalArgumentException.class, () -> AnyDelete.of(List.of(AnyPut.of("r"))));
+
+        assertEquals("[\"a\", 1]", Bytes.toString(HBaseExecutor.toRowKeyBytes(List.of("a", 1))));
+        assertEquals("[]", Bytes.toString(HBaseExecutor.toRowKeyBytes(new String[0])));
+        assertEquals("[1, 2]", Bytes.toString(HBaseExecutor.toRowKeyBytes(new int[] { 1, 2 })));
+    }
 
     @Test
     void aParameterizedSetterKeepsEveryDigitOfAListKey() {

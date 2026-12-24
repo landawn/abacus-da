@@ -178,6 +178,7 @@ public class HBaseFluentSubclassChainingTest extends TestBase {
             assertConcreteReturnType(cls, "setReplicaId", int.class);
             assertConcreteReturnType(cls, "setIsolationLevel", IsolationLevel.class);
             assertConcreteReturnType(cls, "setLoadColumnFamiliesOnDemand", boolean.class);
+            assertConcreteReturnType(cls, "setQueryMetricsEnabled", boolean.class);
             assertConcreteReturnType(cls, "setColumnFamilyTimeRange", String.class, long.class, long.class);
             assertConcreteReturnType(cls, "setColumnFamilyTimeRange", byte[].class, long.class, long.class);
             assertConcreteReturnType(cls, "setFilter", Filter.class);

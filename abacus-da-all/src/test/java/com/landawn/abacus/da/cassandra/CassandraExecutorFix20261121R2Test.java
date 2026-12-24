@@ -382,7 +382,7 @@ public class CassandraExecutorFix20261121R2Test {
         }
 
         final DefaultCodecRegistry setRegistry = new DefaultCodecRegistry("fix20261121r2-list-as-set");
-        setRegistry.register(new MappingCodec<Set<String>, Box>(TypeCodecs.setOf(TypeCodecs.TEXT), GenericType.of(Box.class)) {
+        setRegistry.register(new MappingCodec<>(TypeCodecs.setOf(TypeCodecs.TEXT), GenericType.of(Box.class)) {
             @Override
             protected Box innerToOuter(final Set<String> value) {
                 return new Box(value);

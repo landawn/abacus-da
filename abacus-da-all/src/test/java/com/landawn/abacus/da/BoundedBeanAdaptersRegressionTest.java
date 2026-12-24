@@ -36,7 +36,7 @@ import com.landawn.abacus.da.cassandra.CassandraExecutor;
 import com.landawn.abacus.da.gcp.BigQueryExecutor;
 import com.landawn.abacus.da.hbase.AnyPut;
 import com.landawn.abacus.da.hbase.HBaseExecutor;
-import com.landawn.abacus.da.mongodb.MongoDB;
+import com.landawn.abacus.da.mongodb.MongoDBBase;
 import com.landawn.abacus.util.HBaseColumn;
 import com.landawn.abacus.util.N;
 
@@ -97,13 +97,13 @@ public class BoundedBeanAdaptersRegressionTest {
         final var enumType = N.typeOf(EnumRow.class);
         final var mapType = N.typeOf(MapRow.class);
         for (final Object result : List.of(TypedJson.read(json, enumType), TypedJson.readStored(json, enumType), TypedJson.readExact(json, enumType),
-                MongoDB.toEntity(Document.parse(json), EnumRow.class))) {
+                MongoDBBase.toEntity(Document.parse(json), EnumRow.class))) {
             final EnumRow<?, ?> row = (EnumRow<?, ?>) result;
             assertEquals("ok", row.name);
             assertEquals(List.of(42L), row.numbers);
         }
         for (final Object result : List.of(TypedJson.read(json, mapType), TypedJson.readStored(json, mapType), TypedJson.readExact(json, mapType),
-                MongoDB.toEntity(Document.parse(json), MapRow.class))) {
+                MongoDBBase.toEntity(Document.parse(json), MapRow.class))) {
             assertEquals("ok", ((MapRow<?>) result).name);
         }
     }
@@ -114,7 +114,7 @@ public class BoundedBeanAdaptersRegressionTest {
         for (final Class<? extends Child> cls : List.of(Child.class, Grandchild.class)) {
             final var type = N.typeOf(cls);
             for (final Object result : List.of(TypedJson.read(json, type), TypedJson.readStored(json, type), TypedJson.readExact(json, type),
-                    MongoDB.toEntity(Document.parse(json), cls))) {
+                    MongoDBBase.toEntity(Document.parse(json), cls))) {
                 assertEquals("ok", ((Child) result).label);
                 assertEquals(List.of(42L), ((Child) result).getValue());
             }

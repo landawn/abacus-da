@@ -21,7 +21,6 @@ import static com.landawn.abacus.da.cassandra.v3.CassandraBindingTestSupport.add
 import static com.landawn.abacus.da.cassandra.v3.CassandraBindingTestSupport.assertEncoded;
 import static com.landawn.abacus.da.cassandra.v3.CassandraBindingTestSupport.inner;
 import static com.landawn.abacus.da.cassandra.v3.CassandraBindingTestSupport.userType;
-
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -189,8 +188,8 @@ public class CassandraV3Fix20261208Test {
     @Test
     public void nestedSingletonUdtFieldsPreserveEveryLevelOfKeyIdentity() {
         final var columns = definitions(DataType.list(ADDR), "addresses");
-        final var first = new TypedAddress<List<List<Number>>>(List.of(List.of(new BigDecimal("1.00"))), 3);
-        final var second = new TypedAddress<List<List<Number>>>(List.of(List.of(new BigDecimal("1.000"))), 3);
+        final var first = new TypedAddress<>(List.of(List.of(new BigDecimal("1.00"))), 3);
+        final var second = new TypedAddress<>(List.of(List.of(new BigDecimal("1.000"))), 3);
         for (int depth = 0; depth <= 2; depth++) {
             final String open = "[".repeat(depth);
             final String close = "]".repeat(depth);
@@ -234,7 +233,7 @@ public class CassandraV3Fix20261208Test {
         final var indexes = CassandraExecutor.toEntity(row(columns, Map.of(first, second, second, first)), AddressIndexes.class).indexes();
         assertEquals(2, indexes.size());
         for (final var amount : List.of("1.00", "1.000")) {
-            assertEquals(new TypedAddress<>(1.0d, 7), indexes.get(new TypedAddress<Number>(new BigDecimal(amount), 7)));
+            assertEquals(new TypedAddress<>(1.0d, 7), indexes.get(new TypedAddress<>(new BigDecimal(amount), 7)));
         }
     }
 
@@ -2007,7 +2006,7 @@ public class CassandraV3Fix20261208Test {
         final CodecRegistry registry = new CodecRegistry();
         final TypeCodec<List<Integer>> listCodec = TypeCodec.list(TypeCodec.cint());
         // Recognizable: it writes every element plus 100.
-        registry.register(new MappedCodec<Set, List<Integer>>(Set.class, listCodec, set -> {
+        registry.register(new MappedCodec<>(Set.class, listCodec, set -> {
             final List<Integer> list = new ArrayList<>();
 
             for (final Object element : set) {

@@ -492,7 +492,7 @@ class HBaseExecutorFix20261121Test extends TestBase {
             assertArrayEquals(v, HBaseExecutor.toValueBytes(v), label);
             assertArrayEquals(v, HBaseExecutor.toValueBytes(ByteBuffer.wrap(v.clone())), label);
             assertArrayEquals(v, HBaseExecutor.toValueBytes(Optional.of(ByteBuffer.wrap(v.clone()))), label);
-            assertArrayEquals(v, CellUtil.cloneValue(AnyPut.of("r").addColumn("f", "q", (Object) v.clone()).get("f", "q").get(0)), label);
+            assertArrayEquals(v, CellUtil.cloneValue(AnyPut.of("r").addColumn("f", "q", v.clone()).get("f", "q").get(0)), label);
 
             // attributes are raw
             assertArrayEquals(v, AnyGet.of("r").setAttribute("k", Optional.of(v.clone())).getAttribute("k"), label);

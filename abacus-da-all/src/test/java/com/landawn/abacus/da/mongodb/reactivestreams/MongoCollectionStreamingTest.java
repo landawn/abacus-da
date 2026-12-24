@@ -468,4 +468,52 @@ public class MongoCollectionStreamingTest extends MongoCollectionExecutorTestSup
                                 "unchanged message without _id paths: " + e))
                         .verify(java.time.Duration.ofSeconds(10)));
     }
+
+    /**
+     * A converted read must leave flow control to the driver cursor: it passes the subscriber's demand on, asks for one more row
+     * for each skipped one, and cancels the cursor when the subscriber cancels or a row cannot be converted. Each subscription
+     * reads the collection again.
+     */
+    @Test
+    public void testConvertedReadPassesDemandAndCancellationToTheDriver() {
+        final List<Long> demands = new ArrayList<>();
+        final java.util.concurrent.atomic.AtomicInteger cancels = new java.util.concurrent.atomic.AtomicInteger();
+        final MongoCollection<Document> collection = mockCollectionReturning(new Document());
+        final com.mongodb.reactivestreams.client.FindPublisher<Document> rows = collection.find(new Document());
+        doAnswer(invocation -> {
+            Flux.just(new Document("n", 1), new Document("n", null), new Document("n", 2), new Document("n", "x"), new Document("n", 3))
+                    .hide()
+                    .doOnRequest(demands::add)
+                    .doOnCancel(cancels::incrementAndGet)
+                    .subscribe((Subscriber<? super Document>) invocation.getArgument(0));
+            return null;
+        }).when(rows).subscribe(any());
+
+        final Flux<Integer> values = new MongoCollectionExecutor(collection).list(List.of("n"), new Document(), Integer.class);
+        assertEquals(List.of(), demands, "nothing is read before a subscription");
+
+        StepVerifier.create(values, 1).expectNext(1).thenRequest(1).expectNext(2).thenCancel().verify(java.time.Duration.ofSeconds(10));
+        assertEquals(List.of(1L, 1L, 1L), demands, "one request per demanded row and one for the skipped null");
+        assertEquals(1, cancels.get());
+
+        StepVerifier.create(values).expectNext(1, 2).expectError(NumberFormatException.class).verify(java.time.Duration.ofSeconds(10));
+        assertEquals(2, cancels.get(), "a row that cannot be converted cancels the cursor");
+    }
+
+    /** One selected field without a value completes empty or is skipped for every single-value class, also one with a non-null default. */
+    @Test
+    public void testSelectedFieldWithoutAValueIsNotEmittedAsADefault() {
+        final MongoCollectionExecutor withoutValue = new MongoCollectionExecutor(mockCollectionReturning(new Document("_id", 7)));
+
+        for (final Class<?> rowType : List.of(int.class, Integer.class, java.util.Optional.class)) {
+            StepVerifier.create(withoutValue.list(List.of("n"), new Document(), rowType)).verifyComplete();
+            StepVerifier.create(withoutValue.findFirst(List.of("n"), new Document(), rowType)).verifyComplete();
+            StepVerifier.create(new MongoCollectionMapper<>(withoutValue, rowType).list(List.of("n"), new Document())).verifyComplete();
+        }
+
+        StepVerifier.create(withoutValue.queryForSingleValue("n", new Document(), int.class)).expectNext(0).verifyComplete();
+        StepVerifier.create(withoutValue.queryForSingleValue("a.n", new Document(), java.util.Optional.class))
+                .expectNext(java.util.Optional.empty())
+                .verifyComplete();
+    }
 }

@@ -438,7 +438,7 @@ public class CassandraExecutorBaseFix20261208Test extends CassandraExecutorBaseT
                 assertEquals(List.of(column), whereColumns(in.query()), () -> label + ": " + in.query());
                 assertEquals(List.of(keyValue), in.parameters(), label);
 
-                final SP update = executor.exposedPrepareUpdate(entity, CassandraExecutorBase.defaultUpdatePropNamesOf(entity));
+                final SP update = executor.exposedPrepareUpdate(entity, CassandraExecutorBase.defaultUpdatePropNamesOf(entity, NamingPolicy.SNAKE_CASE));
                 assertEquals(List.of(column), whereColumns(update.query()), () -> label + ": " + update.query());
                 assertFalse(update.query().substring(0, update.query().indexOf(" WHERE ")).contains(" " + column + " = "), update.query());
                 assertEquals(keyValue, update.parameters().get(update.parameters().size() - 1), label);

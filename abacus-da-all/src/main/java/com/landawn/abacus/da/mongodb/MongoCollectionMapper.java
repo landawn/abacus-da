@@ -61,7 +61,7 @@ import com.mongodb.client.result.InsertOneResult;
 import com.mongodb.client.result.UpdateResult;
 
 /**
- * Synchronous, strongly-typed façade over a MongoDB {@code MongoCollection<Document>}.
+ * Synchronous, strongly-typed facade over a MongoDB {@code MongoCollection<Document>}.
  *
  * <p>This class wraps a {@link MongoCollectionExecutor} (which works in raw {@link Document}s) and
  * adds automatic object-document mapping for a single entity type {@code T}: queries return
@@ -74,20 +74,19 @@ import com.mongodb.client.result.UpdateResult;
  *       named {@code id} when no annotation is present) is mapped to MongoDB's {@code _id} field on
  *       writes and back to the same property on reads. The type is the one the entity class gives the property: an
  *       id declared by a generic superclass ({@code class Base<K> { @Id K id; }}) is mapped for
- *       {@code Entity extends Base<String>} or {@code Base<ObjectId>}, whether or not the subclass overrides the accessors
- *       (earlier versions tested the erased {@code Object} type and stored such an id as an ordinary {@code id} field next
- *       to a generated {@code _id}). Such a stored document still reads back with its own stored {@code id} (a non-null
- *       {@code id} field next to {@code _id} marks it), but the id-keyed methods and {@code _id} filters do not match it by
- *       that id, so a replace or update by that id matches nothing: migrate such documents by storing the {@code id} value
- *       as their {@code _id}. New inserts store no {@code id} field, so filters on the {@code id} field stop matching them
- *       (filter on {@code _id}, as the id-keyed methods do). Not mapped for {@code Base<Long>}. An id property of any other type (e.g.
+ *       {@code Entity extends Base<String>} or {@code Base<ObjectId>}, whether or not the subclass overrides the accessors,
+ *       but not for {@code Base<Long>}. A document that already holds a non-null {@code id} field next to a generated
+ *       {@code _id} reads back with that {@code id}, but the id-keyed methods and {@code _id} filters do not match it by that
+ *       id: migrate it by storing the {@code id} value as its {@code _id}. An id property of any other type (e.g.
  *       {@code long}) is stored as an ordinary field under its own name, and MongoDB assigns a
  *       separate {@code _id}. So is a non-null {@code id} component of a record entity, which has no setter to
  *       receive {@code _id}: the record reads back with that component taken from its own field, but the
  *       id-keyed methods (such as {@link #get(String)}) and {@code _id} filters do not match it. A record inserted
  *       with a {@code null} id stores no such field; when that component is {@code String}- or {@code ObjectId}-typed it
  *       reads back with the generated {@code _id} in it (as a hex string for a {@code String} component), while one of
- *       any other type (such as {@code Long}) reads back {@code null}.</li>
+ *       any other type (such as {@code Long}) reads back {@code null}. In an entity without a {@code String} or
+ *       {@code ObjectId} id property, a property of any type named {@code _id} or mapped by {@code @Column("_id")} receives
+ *       {@code _id}, but writes store it under its Java name.</li>
  *   <li>When {@code _id} is omitted, the driver generates an {@link ObjectId}. It adds the id to a supplied
  *       {@link Document} in place. A bean or other map is converted into a separate document, leaving the input
  *       unchanged. For acknowledged inserts, read the generated id from {@link InsertOneResult#getInsertedId()}
@@ -244,7 +243,7 @@ public final class MongoCollectionMapper<T> {
     MongoCollectionMapper(final MongoCollectionExecutor collectionExecutor, final Class<T> resultClass) {
         this.collectionExecutor = N.checkArgNotNull(collectionExecutor, cs.collectionExecutor);
         this.rowType = N.checkArgNotNull(resultClass, cs.resultClass);
-        this.singleValueRowType = isSingleValueRowType(this.rowType);
+        this.singleValueRowType = MongoCollectionSupport.isSingleValueRowType(this.rowType);
         this.excludeNullDistinctGroup = this.singleValueRowType && MongoCollectionSupport.excludesNullGroupKey(this.rowType);
     }
 
@@ -1028,8 +1027,9 @@ public final class MongoCollectionMapper<T> {
      *
      * @param filter the query filter to match entities against
      * @return a List containing all matching entities (empty list if none found)
-     * @throws IllegalArgumentException if {@code filter} is null, or if a returned document has multiple non-{@code _id} fields for a scalar, object-array or {@link Collection}
-     *         result type, inconsistent scalar projection fields, or a value that cannot be converted to the requested type
+     * @throws IllegalArgumentException if {@code filter} is null, or if a returned document has multiple non-{@code _id} fields for a scalar,
+     *         object-array or {@link Collection} result type, inconsistent scalar projection fields, or a value that cannot be converted to the
+     *         requested type
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
@@ -1069,9 +1069,9 @@ public final class MongoCollectionMapper<T> {
      * @param count the maximum number of entities to return ({@code 0} yields an empty list;
      *        {@code Integer.MAX_VALUE} is effectively "no limit")
      * @return a List containing the requested page of matching entities
-     * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if a
-     *         returned document has multiple non-{@code _id} fields for a scalar, object-array or {@link Collection} result type, inconsistent scalar projection fields, or a value that cannot
-     *         be converted to the requested type
+     * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if a returned
+     *         document has multiple non-{@code _id} fields for a scalar, object-array or {@link Collection} result type, inconsistent scalar
+     *         projection fields, or a value that cannot be converted to the requested type
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
@@ -1109,9 +1109,10 @@ public final class MongoCollectionMapper<T> {
      * @param selectPropNames collection of field names to include in the projection (null or empty for all fields)
      * @param filter the query filter to match entities against
      * @return a List containing all matching entities with projected fields
-     * @throws IllegalArgumentException if {@code filter} is null, or if a returned document has multiple non-{@code _id} fields for a
-     *         scalar, object-array or {@link Collection} result type, inconsistent scalar projection fields, or a value that cannot be converted to the requested type, or
-     *         if {@code selectPropNames} contains a null name (the driver rejects it while encoding the query, whatever the mapped type is)
+     * @throws IllegalArgumentException if {@code filter} is null, or if a returned document has multiple non-{@code _id} fields for a scalar,
+     *         object-array or {@link Collection} result type, inconsistent scalar projection fields, or a value that cannot be converted to the
+     *         requested type, or if {@code selectPropNames} contains a null name (the driver rejects it while encoding the query, whatever the mapped
+     *         type is)
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
@@ -1151,11 +1152,11 @@ public final class MongoCollectionMapper<T> {
      * @param offset the number of entities to skip (0-based)
      * @param count the maximum number of entities to return
      * @return a List containing the specified range of matching entities with projected fields
-     * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or
-     *         if a returned document has multiple non-{@code _id} fields for a scalar, object-array or {@link Collection} result type, inconsistent scalar projection
-     *         fields, or a value that cannot be converted to the requested type, or if {@code selectPropNames} contains a null name and
-     *         {@code count} is positive (the driver rejects it while encoding the query, whatever the mapped type is; a {@code count} of 0
-     *         sends no projection)
+     * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if a returned
+     *         document has multiple non-{@code _id} fields for a scalar, object-array or {@link Collection} result type, inconsistent scalar
+     *         projection fields, or a value that cannot be converted to the requested type, or if {@code selectPropNames} contains a null name and
+     *         {@code count} is positive (the driver rejects it while encoding the query, whatever the mapped type is; a {@code count} of 0 sends no
+     *         projection)
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
@@ -1195,9 +1196,10 @@ public final class MongoCollectionMapper<T> {
      * @param filter the query filter to match entities against
      * @param sort the sort specification for result ordering (null for the natural, unspecified order)
      * @return a List containing all matching entities with projected fields in sorted order
-     * @throws IllegalArgumentException if {@code filter} is null, or if a returned document has multiple non-{@code _id} fields for a
-     *         scalar, object-array or {@link Collection} result type, inconsistent scalar projection fields, or a value that cannot be converted to the requested type, or
-     *         if {@code selectPropNames} contains a null name (the driver rejects it while encoding the query, whatever the mapped type is)
+     * @throws IllegalArgumentException if {@code filter} is null, or if a returned document has multiple non-{@code _id} fields for a scalar,
+     *         object-array or {@link Collection} result type, inconsistent scalar projection fields, or a value that cannot be converted to the
+     *         requested type, or if {@code selectPropNames} contains a null name (the driver rejects it while encoding the query, whatever the mapped
+     *         type is)
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
@@ -1240,11 +1242,11 @@ public final class MongoCollectionMapper<T> {
      * @param offset the number of entities to skip (0-based)
      * @param count the maximum number of entities to return
      * @return a List containing the specified range of matching entities with projected fields in sorted order
-     * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or
-     *         if a returned document has multiple non-{@code _id} fields for a scalar, object-array or {@link Collection} result type, inconsistent scalar projection
-     *         fields, or a value that cannot be converted to the requested type, or if {@code selectPropNames} contains a null name and
-     *         {@code count} is positive (the driver rejects it while encoding the query, whatever the mapped type is; a {@code count} of 0
-     *         sends no projection)
+     * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if a returned
+     *         document has multiple non-{@code _id} fields for a scalar, object-array or {@link Collection} result type, inconsistent scalar
+     *         projection fields, or a value that cannot be converted to the requested type, or if {@code selectPropNames} contains a null name and
+     *         {@code count} is positive (the driver rejects it while encoding the query, whatever the mapped type is; a {@code count} of 0 sends no
+     *         projection)
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
@@ -1295,8 +1297,9 @@ public final class MongoCollectionMapper<T> {
      * @param filter the query filter to match entities against
      * @param sort the sort specification for result ordering (null for the natural, unspecified order)
      * @return a List containing all matching entities with BSON-projected fields in sorted order
-     * @throws IllegalArgumentException if {@code filter} is null, or if a returned document has multiple non-{@code _id} fields for a scalar, object-array or {@link Collection}
-     *         result type, inconsistent scalar projection fields, or a value that cannot be converted to the requested type
+     * @throws IllegalArgumentException if {@code filter} is null, or if a returned document has multiple non-{@code _id} fields for a scalar,
+     *         object-array or {@link Collection} result type, inconsistent scalar projection fields, or a value that cannot be converted to the
+     *         requested type
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
@@ -1349,9 +1352,9 @@ public final class MongoCollectionMapper<T> {
      * @param offset the number of entities to skip (0-based)
      * @param count the maximum number of entities to return
      * @return a List containing the specified range of matching entities with BSON-projected fields in sorted order
-     * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if a
-     *         returned document has multiple non-{@code _id} fields for a scalar, object-array or {@link Collection} result type, inconsistent scalar projection fields, or a value that cannot
-     *         be converted to the requested type
+     * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if a returned
+     *         document has multiple non-{@code _id} fields for a scalar, object-array or {@link Collection} result type, inconsistent scalar
+     *         projection fields, or a value that cannot be converted to the requested type
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
@@ -2914,8 +2917,8 @@ public final class MongoCollectionMapper<T> {
      * document such as {@code new Document("$set", new Document(field, null))}, which is also used verbatim. For a bean
      * mapper, use {@link #collectionExecutor()}{@code .updateOne(objectId, Updates.set(field, null))}
      * when you need to explicitly write {@code null}. If nothing updatable remains (every property
-     * is {@code null} or only {@code _id} was set), an {@link IllegalArgumentException} is thrown —
-     * this executor requires at least one updatable field.</p>
+     * is {@code null} or only {@code _id} was set), an {@link IllegalArgumentException} is thrown,
+     * because an update requires at least one updatable field.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4188,10 +4191,6 @@ public final class MongoCollectionMapper<T> {
         return collectionExecutor.aggregate(MongoCollectionSupport.distinctPipeline(fieldName, null, singleValueRowType, excludeNullDistinctGroup), rowType);
     }
 
-    private static boolean isSingleValueRowType(final Class<?> rowType) {
-        return MongoCollectionSupport.isSingleValueRowType(rowType);
-    }
-
     /**
      * Returns a stream of entities, each carrying one distinct value of the specified field from matching entities.
      *
@@ -4312,7 +4311,8 @@ public final class MongoCollectionMapper<T> {
      * @param fieldName the field name to group entities by; a dotted path such as {@code "a.b"} groups by
      *        the nested field, and each segment must be nonempty and must not start with {@code '$'}
      * @return a Stream of entities representing grouped results
-     * @throws IllegalArgumentException if {@code fieldName} is null, empty, or contains an empty or {@code '$'}-prefixed path segment (such as {@code "a..b"} or {@code "$status"})
+     * @throws IllegalArgumentException if {@code fieldName} is null, empty, or contains an empty or {@code '$'}-prefixed path segment (such as
+     *         {@code "a..b"} or {@code "$status"})
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
@@ -4360,8 +4360,8 @@ public final class MongoCollectionMapper<T> {
      * <p>The cursor is opened by this call. Further MongoDB, decoding, or result conversion failures can occur while consuming the returned
      * stream.</p>
      *
-     * @param fieldNames collection of field names to group entities by.
-     *        Dotted paths produce nested key fields; paths must have nonempty segments that do not start with {@code '$'}, and no path may be an ancestor of another.
+     * @param fieldNames collection of field names to group entities by. Dotted paths produce nested key fields; paths must have nonempty segments
+     *        that do not start with {@code '$'}, and no path may be an ancestor of another.
      * @return a Stream of entities representing grouped results
      * @throws IllegalArgumentException if {@code fieldNames} is null or empty,
      *         contains a null path, an empty or {@code '$'}-prefixed path segment, or overlapping paths
@@ -4407,9 +4407,9 @@ public final class MongoCollectionMapper<T> {
      * @param fieldName the field name to group entities by; a dotted path such as {@code "a.b"} groups by
      *        the nested field, and each segment must be nonempty and must not start with {@code '$'}
      * @return a Stream of entities with group information and counts
-     * @throws IllegalArgumentException if {@code fieldName} is null, empty, or contains an empty or {@code '$'}-prefixed path segment (such as {@code "a..b"} or {@code "$status"}),
-     *         or if {@code fieldName} is {@code "count"} or starts
-     *         with {@code "count."} (it would collide with the count column), and the mapped type is not {@link Document}
+     * @throws IllegalArgumentException if {@code fieldName} is null, empty, or contains an empty or {@code '$'}-prefixed path segment (such as
+     *         {@code "a..b"} or {@code "$status"}), or if {@code fieldName} is {@code "count"} or starts with {@code "count."} (it would collide with
+     *         the count column), and the mapped type is not {@link Document}
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
      * @throws MongoException if the MongoDB command cannot complete because of a connection, authentication, server, or command error
@@ -4453,8 +4453,8 @@ public final class MongoCollectionMapper<T> {
      * <p>The cursor is opened by this call. Further MongoDB, decoding, or result conversion failures can occur while consuming the returned
      * stream.</p>
      *
-     * @param fieldNames collection of field names to group entities by.
-     *        Dotted paths produce nested key fields; paths must have nonempty segments that do not start with {@code '$'}, and no path may be an ancestor of another.
+     * @param fieldNames collection of field names to group entities by. Dotted paths produce nested key fields; paths must have nonempty segments
+     *        that do not start with {@code '$'}, and no path may be an ancestor of another.
      * @return a Stream of entities with group information and counts
      * @throws IllegalArgumentException if {@code fieldNames} is null or empty,
      *         contains a null path, an empty or {@code '$'}-prefixed path segment, or overlapping paths, or if {@code fieldNames} contains {@code "count"} or

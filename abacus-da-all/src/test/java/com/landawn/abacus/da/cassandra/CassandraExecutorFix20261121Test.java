@@ -491,7 +491,7 @@ public class CassandraExecutorFix20261121Test {
             assertInstanceOf(String.class, fixture.bind(query, array, 1)[0]);
 
             registry.register(allStringsListCodec());
-            registry.register(new MappingCodec<String, Map>(TypeCodecs.TEXT, GenericType.of(Map.class)) {
+            registry.register(new MappingCodec<>(TypeCodecs.TEXT, GenericType.of(Map.class)) {
                 @Override
                 protected Map innerToOuter(final String value) {
                     return Map.of("raw", value);
@@ -502,7 +502,7 @@ public class CassandraExecutorFix20261121Test {
                     return "MAP:" + value;
                 }
             });
-            registry.register(new MappingCodec<String, String[]>(TypeCodecs.TEXT, GenericType.of(String[].class)) {
+            registry.register(new MappingCodec<>(TypeCodecs.TEXT, GenericType.of(String[].class)) {
                 @Override
                 protected String[] innerToOuter(final String value) {
                     return new String[] { value };

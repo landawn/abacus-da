@@ -4019,8 +4019,7 @@ public class MongoDBBaseTest extends MockitoTestBase {
                         org.bson.codecs.EncoderContext.builder().build());
         final org.bson.BsonDocument legacyMap = new org.bson.BsonDocument();
         final BasicBSONObject bsonObject = new BasicBSONObject("tags", new String[] { "a" });
-        ((org.bson.codecs.Codec<BasicBSONObject>) registry.get(BasicBSONObject.class)).encode(new org.bson.BsonDocumentWriter(legacyMap), bsonObject,
-                org.bson.codecs.EncoderContext.builder().build());
+        registry.get(BasicBSONObject.class).encode(new org.bson.BsonDocumentWriter(legacyMap), bsonObject, org.bson.codecs.EncoderContext.builder().build());
 
         org.junit.jupiter.api.Assertions.assertAll(
                 () -> assertEquals(org.bson.BsonDocument.parse("{tags: ['a', 'b']}"),

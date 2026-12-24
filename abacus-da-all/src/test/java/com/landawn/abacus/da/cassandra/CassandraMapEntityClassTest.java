@@ -18,6 +18,7 @@ import java.util.Map;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentMatchers;
 import org.mockito.Mockito;
 
 import com.datastax.oss.driver.api.core.CqlIdentifier;
@@ -34,6 +35,7 @@ import com.datastax.oss.driver.api.core.type.codec.registry.CodecRegistry;
 import com.landawn.abacus.annotation.Entity;
 import com.landawn.abacus.annotation.Table;
 import com.landawn.abacus.query.Filters;
+import com.landawn.abacus.util.NamingPolicy;
 
 /**
  * An {@code @Entity} Map subclass passes {@code Beans.isBeanClass}, but its columns are its entries: no executor path may
@@ -67,14 +69,14 @@ public class CassandraMapEntityClassTest {
         Mockito.when(session.getContext()).thenReturn(context);
         Mockito.when(context.getCodecRegistry()).thenReturn(CodecRegistry.DEFAULT);
 
-        Mockito.when(session.prepare(Mockito.anyString())).thenAnswer(invocation -> preparedStatementFor(invocation.getArgument(0)));
+        Mockito.when(session.prepare(ArgumentMatchers.anyString())).thenAnswer(invocation -> preparedStatementFor(invocation.getArgument(0)));
 
         final ResultSet resultSet = Mockito.mock(ResultSet.class);
         Mockito.when(resultSet.iterator()).thenAnswer(invocation -> Collections.<Row> emptyIterator());
         Mockito.when(resultSet.one()).thenReturn(null);
         Mockito.when(resultSet.all()).thenReturn(List.of());
         Mockito.when(resultSet.getColumnDefinitions()).thenReturn(Mockito.mock(ColumnDefinitions.class));
-        Mockito.when(session.execute(Mockito.any(Statement.class))).thenReturn(resultSet);
+        Mockito.when(session.execute(ArgumentMatchers.any(Statement.class))).thenReturn(resultSet);
 
         executor = new CassandraExecutor(session);
         prepared.clear(); // drop anything prepared while the executor was constructed
@@ -104,7 +106,7 @@ public class CassandraMapEntityClassTest {
 
         final PreparedStatement statement = Mockito.mock(PreparedStatement.class);
         Mockito.when(statement.getVariableDefinitions()).thenReturn(variables);
-        Mockito.when(statement.bind(Mockito.any(Object[].class))).thenReturn(Mockito.mock(BoundStatement.class));
+        Mockito.when(statement.bind(ArgumentMatchers.any(Object[].class))).thenReturn(Mockito.mock(BoundStatement.class));
         Mockito.when(statement.bind()).thenReturn(Mockito.mock(BoundStatement.class));
 
         return statement;
@@ -206,7 +208,7 @@ public class CassandraMapEntityClassTest {
             row.setURL("u1");
             row.put("label", "x");
 
-            assertEquals(List.of("label"), List.copyOf(CassandraExecutorBase.defaultUpdatePropNamesOf(row)));
+            assertEquals(List.of("label"), List.copyOf(CassandraExecutorBase.defaultUpdatePropNamesOf(row, NamingPolicy.SNAKE_CASE)));
 
             executor.update(row);
             assertTrue(prepared.stream().anyMatch(q -> q.startsWith("UPDATE url_rows SET label = ? WHERE ")), prepared::toString);

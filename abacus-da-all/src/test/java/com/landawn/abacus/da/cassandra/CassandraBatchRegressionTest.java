@@ -41,7 +41,7 @@ public class CassandraBatchRegressionTest extends TestBase {
                 executor -> executor.prepareBatchInsertStatement(Item.class, properties, BatchType.UNLOGGED),
                 executor -> executor.prepareBatchUpdateStatement(items, List.of("value"), BatchType.UNLOGGED),
                 executor -> executor.prepareBatchUpdateStatement(Item.class, properties, BatchType.UNLOGGED),
-                executor -> (BatchStatement) executor.prepareBatchUpdateStatement("UPDATE items SET value = ? WHERE id = ?",
+                executor -> executor.prepareBatchUpdateStatement("UPDATE items SET value = ? WHERE id = ?",
                         List.of(new Object[] { 10L, 1L }, new Object[] { 20L, 2L }), BatchType.UNLOGGED));
 
         for (final Function<CassandraExecutor, BatchStatement> factory : factories) {
@@ -74,7 +74,7 @@ public class CassandraBatchRegressionTest extends TestBase {
         try {
             assertThrows(IllegalArgumentException.class,
                     () -> executor.prepareBatchUpdateStatement("UPDATE items SET value = ? WHERE id = ?", List.of(), null));
-            final BatchStatement batch = (BatchStatement) executor.prepareBatchUpdateStatement("UPDATE items SET value = ? WHERE id = ?",
+            final BatchStatement batch = executor.prepareBatchUpdateStatement("UPDATE items SET value = ? WHERE id = ?",
                     java.util.Collections.singletonList(new Object[] { 10L, 1L }), null);
             assertEquals(1, batch.size());
             assertEquals(BatchType.LOGGED, batch.getBatchType());
@@ -93,7 +93,7 @@ public class CassandraBatchRegressionTest extends TestBase {
                 parameters.add(new Object[] { 10L, 1L });
             }
 
-            assertEquals(65_535, ((BatchStatement) executor.prepareBatchUpdateStatement("UPDATE items SET value = ? WHERE id = ?", parameters, null)).size());
+            assertEquals(65_535, executor.prepareBatchUpdateStatement("UPDATE items SET value = ? WHERE id = ?", parameters, null).size());
 
             parameters.add(new Object[] { 10L, 1L });
             final IllegalStateException failure = assertThrows(IllegalStateException.class,

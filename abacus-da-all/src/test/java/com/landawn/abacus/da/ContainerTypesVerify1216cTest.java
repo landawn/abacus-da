@@ -135,7 +135,7 @@ class ContainerTypesVerify1216cTest {
                 final Exotic exotic = (Exotic) reader.apply(json, N.typeOf(Exotic.class));
                 assertAll(name, () -> assertEquals(List.of("1", "2"), exotic.keyed.v, name + " V extends List<K> with K = String"),
                         () -> assertEquals("x", exotic.superCmp.v, name), () -> assertEquals("x", exotic.forward.a, name),
-                        () -> assertEquals(5, ((Number) exotic.intersection.v).intValue(), name + " T extends Number & Comparable<T>"),
+                        () -> assertEquals(5, exotic.intersection.v.intValue(), name + " T extends Number & Comparable<T>"),
                         () -> assertInstanceOf(Number.class, exotic.intersection.vs.get(0), name), () -> assertEquals("c",
                                 assertInstanceOf(SelfOuter.class, exotic.selfInner.child, name).name, name + " B extends T extends SelfOuter<T>"),
                         () -> assertEquals(8L, exotic.suppliedIntersection.v, name));

@@ -6,6 +6,7 @@ package com.landawn.abacus.da.hbase.annotation;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -193,5 +194,59 @@ class ColumnFamilyReview20261103Test extends TestBase {
                 () -> assertEquals("G", plainBack.getGuid()), () -> assertEquals("F", plainBack.getName().getFirstName()),
                 () -> assertEquals("L", plainBack.getFlat().getLastName()), () -> assertEquals("L", annotatedBack.getName().getLastName()),
                 () -> assertEquals("F", annotatedBack.getName2().getFirstName()), () -> assertEquals("L", annotatedBack.getName3().getLastName()));
+    }
+
+    @ColumnFamily("base")
+    public static class Base {
+        @Id
+        private String id;
+        public String name;
+
+        public String getId() {
+            return id;
+        }
+
+        public void setId(final String id) {
+            this.id = id;
+        }
+    }
+
+    public static class Inheriting extends Base {
+    }
+
+    @ColumnFamily("own")
+    public static class Overriding extends Base {
+    }
+
+    @ColumnFamily("")
+    public static class Hiding extends Base {
+    }
+
+    @ColumnFamily("cf")
+    public static class SharedCell extends Base {
+        @Column("name")
+        public String alias;
+    }
+
+    @Test
+    void classAnnotationIsInheritedUnlessTheSubclassHasItsOwn() {
+        assertEquals("[base:name]", cells(AnyPut.create(named(new Inheriting()))).keySet().toString());
+        assertEquals("[own:name]", cells(AnyPut.create(named(new Overriding()))).keySet().toString());
+        assertEquals("[name:]", cells(AnyPut.create(named(new Hiding()))).keySet().toString());
+    }
+
+    @Test
+    void twoFieldsMayNotWriteTheSameCell() {
+        final SharedCell entity = named(new SharedCell());
+        assertEquals("[cf:name]", cells(AnyPut.create(entity)).keySet().toString());
+
+        entity.alias = "other";
+        assertThrows(IllegalArgumentException.class, () -> AnyPut.create(entity));
+    }
+
+    private static <T extends Base> T named(final T entity) {
+        entity.setId("r");
+        entity.name = "n";
+        return entity;
     }
 }

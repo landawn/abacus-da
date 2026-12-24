@@ -525,7 +525,7 @@ public class MongoDBBaseFix20261208Test {
         assertAll(() -> assertNotSame(firstBeanInfo, ParserUtil.getBeanInfo(Box.class)),
                 () -> assertEquals(List.of(Long.class, Long.class), elementClasses(before.getItems())),
                 () -> assertEquals(List.of(Long.class, Long.class), elementClasses(after.getItems())), () -> assertEquals(List.of(1L, 2L), after.getItems()),
-                () -> assertEquals(Long.class, ((Object) after.getValue()).getClass()));
+                () -> assertEquals(Long.class, after.getValue().getClass()));
     }
 
     /**
@@ -974,15 +974,15 @@ public class MongoDBBaseFix20261208Test {
         final GenHolderHolder nestedBox = MongoDBBase
                 .toEntity(new Document("g", new Document("own", 5).append("box", new Document("value", 6).append("items", 7))), GenHolderHolder.class);
 
-        assertAll(() -> assertEquals(Long.class, ((Object) inner.getNode().getNext().getValue()).getClass()),
-                () -> assertEquals(Long.class, ((Object) nested.getNode().getNext().getValue()).getClass()),
-                () -> assertEquals(Long.class, ((Object) outer.getNode().getNext().getValue()).getClass()),
+        assertAll(() -> assertEquals(Long.class, inner.getNode().getNext().getValue().getClass()),
+                () -> assertEquals(Long.class, nested.getNode().getNext().getValue().getClass()),
+                () -> assertEquals(Long.class, outer.getNode().getNext().getValue().getClass()),
                 () -> assertEquals(6L, ((Object) inner.getNode().getNext().getValue())), () -> assertEquals(5L, ((Object) inner.getNode().getValue())),
-                () -> assertEquals(Long.class, ((Object) innerBox.getG().getBox().getValue()).getClass()),
+                () -> assertEquals(Long.class, innerBox.getG().getBox().getValue().getClass()),
                 () -> assertEquals(List.of(Long.class), elementClasses(innerBox.getG().getBox().getItems())),
                 () -> assertEquals(nestedBox.getG().getBox().getItems(), innerBox.getG().getBox().getItems()),
                 () -> assertEquals((Object) nestedBox.getG().getBox().getValue(), (Object) innerBox.getG().getBox().getValue()),
-                () -> assertEquals(Long.class, ((Object) innerBox.getG().getOwn()).getClass()));
+                () -> assertEquals(Long.class, innerBox.getG().getOwn().getClass()));
     }
 
     // ---------------------------------------------------------------- TimeZone subclasses

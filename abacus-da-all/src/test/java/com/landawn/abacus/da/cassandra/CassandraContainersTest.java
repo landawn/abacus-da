@@ -12,6 +12,7 @@ import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.time.LocalTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -442,5 +443,46 @@ class CassandraContainersTest {
         assertEquals(List.of("a", "A"), List.copyOf(converted.keySet()));
         assertEquals("x", converted.get("a"));
         assertEquals(2, map.size());
+    }
+
+    @Test
+    void arraysAndIterablesAreCopiedIntoAListOfTheirElements() {
+        assertEquals(List.of(1, 2), CassandraContainers.listOfElements(new int[] { 1, 2 }));
+        assertEquals(List.of("a", "b"), CassandraContainers.listOfElements(new String[] { "a", "b" }));
+        assertEquals(List.of("a", "b"), CassandraContainers.listOfElements((Iterable<String>) () -> List.of("a", "b").iterator()));
+        assertEquals(List.of(), CassandraContainers.listOfElements(new Object[0]));
+        final List<Object> withNull = CassandraContainers.listOfElements(new String[] { null });
+        assertTrue(withNull.add("b"));
+        assertEquals(Arrays.asList(null, "b"), withNull);
+        assertTrue(CassandraContainers.isNonByteArray(new int[0]));
+        assertFalse(CassandraContainers.isNonByteArray(new byte[0]));
+        assertFalse(CassandraContainers.isNonByteArray(null));
+    }
+
+    @Test
+    void aMapIsTheOneElementOfATextOrMapContainerOnly() {
+        final Map<String, Integer> map = Map.of("a", 1);
+
+        for (final String type : List.of("List<String>", "Set<CharSequence>", "String[]", "List<Optional<String>>", "List<Map<String, Integer>>")) {
+            assertTrue(CassandraContainers.isMapAsOneElementOf(TypeFactory.getType(type), map), type);
+            assertFalse(CassandraContainers.isMapAsOneElementOf(TypeFactory.getType(type), List.of(map)), type);
+        }
+
+        for (final String type : List.of("List<Integer>", "Map<String, Integer>", "String", "int[]")) {
+            assertFalse(CassandraContainers.isMapAsOneElementOf(TypeFactory.getType(type), map), type);
+        }
+    }
+
+    @Test
+    void cqlLiteralSyntaxFollowsTheContainerKindAndFormatsScalarsWithTheCallback() {
+        final Map<Object, Object> map = new LinkedHashMap<>();
+        map.put("k", Collections.singletonList(null));
+        map.put(2, Set.of("s"));
+        final List<Object> value = List.of(List.of(), map, Map.of(), Set.of(), 3);
+        final StringBuilder sb = new StringBuilder("=");
+
+        CassandraContainers.appendCqlLiteral(sb, value, scalar -> "<" + scalar + ">");
+
+        assertEquals("=[[],{<k>:[NULL],<2>:{<s>}},{},{},<3>]", sb.toString());
     }
 }

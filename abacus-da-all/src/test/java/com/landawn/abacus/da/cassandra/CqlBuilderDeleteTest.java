@@ -153,7 +153,6 @@ public class CqlBuilderDeleteTest extends TestBase {
         assertEquals(expected, PSC.delete("firstName", "lastName").from(Account.class).where(Filters.eq("id", 1)).build().query());
         assertEquals(expected, PSC.delete("firstName", "lastName").from(Account.class, (String) null).where(Filters.eq("id", 1)).build().query());
         assertEquals(expected, PSC.delete("firstName", "lastName").from("account", Account.class).where(Filters.eq("id", 1)).build().query());
-        assertEquals(expected, PSC.delete("firstName", "lastName").from("account", "account").where(Filters.eq("id", 1)).build().query());
         assertEquals(expected, PSC.delete("firstName", "lastName").from(Account.class, N.asList("account")).where(Filters.eq("id", 1)).build().query());
         assertThrows(IllegalArgumentException.class, () -> PSC.delete("firstName").from(Account.class, N.asList("account", "other")));
         assertEquals("DELETE first_name, last_name FROM ks.account WHERE id = ?",
@@ -180,12 +179,15 @@ public class CqlBuilderDeleteTest extends TestBase {
         assertThrows(IllegalStateException.class, () -> PSC.delete("firstName").from("account").from("account"));
         assertThrows(IllegalArgumentException.class, () -> PSC.delete("firstName").from("account a"));
         assertThrows(IllegalArgumentException.class, () -> PSC.delete("firstName").from("account", "other"));
+        // Two names are two tables, also equal ones: the (primary table, FROM clause) overload is gone.
+        assertThrows(IllegalArgumentException.class, () -> PSC.delete("firstName").from("account", "account"));
+        assertThrows(IllegalArgumentException.class, () -> PSC.select("firstName").from("account", "account"));
         assertThrows(IllegalArgumentException.class, () -> PSC.delete("firstName").from(Account.class, "a"));
         assertThrows(IllegalStateException.class, () -> PSC.update("account").from("account"));
 
         // SELECT rendering through the same overloads is unchanged.
         assertEquals("SELECT first_name AS \"firstName\" FROM account WHERE id = ?",
-                PSC.select("firstName").from("account", "account").where(Filters.eq("id", 1)).build().query());
+                PSC.select("firstName").from("account").where(Filters.eq("id", 1)).build().query());
         assertEquals("SELECT first_name AS \"firstName\" FROM account WHERE id = ?",
                 PSC.select("firstName").from(Account.class).where(Filters.eq("id", 1)).build().query());
     }
@@ -695,5 +697,25 @@ public class CqlBuilderDeleteTest extends TestBase {
         final String deleteFrom = PSC.deleteFrom("account").where(Filters.eq("id", 1)).build().query();
         N.println(deleteFrom);
         assertEquals("DELETE FROM account WHERE id = ?", deleteFrom);
+    }
+
+    /** append(String) keeps the caller's text, so clause keywords may be in any case and next to any whitespace or comment. */
+    @Test
+    public void test_clausesArePlacedAroundAppendedFragments() {
+        assertEquals("DELETE FROM t USING TIMESTAMP 5 where id = 1", PSC.deleteFrom("t").append("where id = 1").usingTimestampMicros(5).build().query());
+        assertEquals("DELETE FROM t WHERE\tid = 1 IF EXISTS", PSC.deleteFrom("t").append("WHERE\tid = 1").ifExists().build().query());
+        assertEquals("UPDATE t SET a = ? where id = 1 IF EXISTS", PSC.update("t").set("a").append("where id = 1").ifExists().build().query());
+        assertEquals("INSERT INTO t (a) VALUES (?) IF NOT EXISTS using ttl 5", PSC.insert("a").into("t").append("using ttl 5").ifNotExists().build().query());
+        assertEquals("INSERT INTO t (a) VALUES (?) using ttl 5 AND TIMESTAMP 3",
+                PSC.insert("a").into("t").append("using ttl 5").usingTimestampMicros(3).build().query());
+
+        // the line break that ends a comment stays in front of the inserted clause
+        assertEquals("DELETE FROM t -- c\n USING TIMESTAMP 5 where id = 1",
+                PSC.deleteFrom("t").append("-- c\nwhere id = 1").usingTimestampMicros(5).build().query());
+        assertEquals("DELETE FROM t /* where */ USING TIMESTAMP 5 where id = 1",
+                PSC.deleteFrom("t").append("/* where */where id = 1").usingTimestampMicros(5).build().query());
+
+        // not a keyword: part of a longer name, a quoted name
+        assertThrows(IllegalStateException.class, () -> PSC.deleteFrom("t").append("wherever \" where \" x").ifExists());
     }
 }

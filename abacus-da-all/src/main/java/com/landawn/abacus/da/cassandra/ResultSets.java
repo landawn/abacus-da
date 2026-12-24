@@ -153,9 +153,7 @@ final class ResultSets {
                         Thread.currentThread().interrupt();
                         throw ExceptionUtil.toRuntimeException(e, true);
                     } catch (final ExecutionException e) {
-                        // WHY: rethrow an Error cause as is, like the driver's synchronous MultiPageResultSet
-                        // (CompletableFutures.getUninterruptibly) and like a first-page Error, which the async facade reports as
-                        // the ExecutionException cause; toRuntimeException(e, true) wrapped it in a plain RuntimeException.
+                        // Rethrow an Error cause as is, like the driver's synchronous paging result set.
                         throw ExceptionUtil.toRuntimeException(e, true, true);
                     }
 

@@ -195,7 +195,7 @@ public class MongoDBBasePart1DeepReview1216bTest {
         final BasicBSONObject bson = new BasicBSONObject("f", List.of(Filters.eq("a", 1)));
 
         assertAll(() -> assertEquals("{\"f\": {\"a\": 1}, \"v\": 3}", MongoDBBase.toJson(db)),
-                () -> assertEquals("{\"f\": [{\"a\": 1}]}", MongoDBBase.toJson((org.bson.BSONObject) bson)),
+                () -> assertEquals("{\"f\": [{\"a\": 1}]}", MongoDBBase.toJson(bson)),
                 () -> assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toJson((BasicDBObject) null)));
     }
 

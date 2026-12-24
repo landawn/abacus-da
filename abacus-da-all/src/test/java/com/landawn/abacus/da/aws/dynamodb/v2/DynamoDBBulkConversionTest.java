@@ -11,8 +11,6 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import java.util.Arrays;
-import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -35,7 +33,7 @@ class DynamoDBBulkConversionTest {
 
     @ParameterizedTest
     @EnumSource(value = NamingPolicy.class, names = { "CAMEL_CASE", "SNAKE_CASE", "SCREAMING_SNAKE_CASE" })
-    void bulkConversionPreservesInputOrderValuesAndUpdateActions(final NamingPolicy policy) {
+    void conversionAppliesTheNamingPolicyToItemsAndUpdates(final NamingPolicy policy) {
         final List<Map<String, String>> input = List.of(Map.of("firstName", "Ada"), Map.of("firstName", "Grace"));
         final String key = switch (policy) {
             case CAMEL_CASE -> "firstName";
@@ -43,8 +41,8 @@ class DynamoDBBulkConversionTest {
             case SCREAMING_SNAKE_CASE -> "FIRST_NAME";
             default -> throw new AssertionError(policy);
         };
-        final var items = DynamoDBExecutor.toItem(input, policy);
-        final var updates = DynamoDBExecutor.toUpdateItem(input, policy);
+        final var items = input.stream().map(row -> DynamoDBExecutor.toItem(row, policy)).toList();
+        final var updates = input.stream().map(row -> DynamoDBExecutor.toUpdateItem(row, policy)).toList();
         assertEquals(List.of(Map.of(key, AttributeValue.fromS("Ada")), Map.of(key, AttributeValue.fromS("Grace"))), items);
         assertEquals(2, updates.size());
         for (int i = 0; i < updates.size(); i++) {
@@ -52,19 +50,6 @@ class DynamoDBBulkConversionTest {
             assertEquals(AttributeAction.PUT, updates.get(i).get(key).action());
         }
         assertEquals(List.of(Map.of("firstName", "Ada"), Map.of("firstName", "Grace")), input);
-    }
-
-    @Test
-    void defaultBulkPolicyAndEmptyCollectionsHaveDefinedResults() {
-        final List<Map<String, String>> input = List.of(Map.of("firstName", "Ada"));
-        assertEquals(AttributeValue.fromS("Ada"), DynamoDBExecutor.toItem(input).getFirst().get("firstName"));
-        assertEquals(AttributeValue.fromS("Ada"), DynamoDBExecutor.toUpdateItem(input).getFirst().get("firstName").value());
-        assertTrue(DynamoDBExecutor.toItem(List.of(), null).isEmpty());
-        assertTrue(DynamoDBExecutor.toUpdateItem(List.of(), null).isEmpty());
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toItem((Collection<?>) null));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toUpdateItem((Collection<?>) null));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toItem(Arrays.asList(input.getFirst(), null)));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toUpdateItem(Arrays.asList(input.getFirst(), null)));
     }
 
     @Test
@@ -102,8 +87,8 @@ class DynamoDBBulkConversionTest {
         when(client.putItem(any(PutItemRequest.class))).thenReturn(response);
         final DynamoDBExecutor executor = new DynamoDBExecutor(client);
         final Object entity = Map.of("id", "a", "firstName", "Ada");
-        assertSame(response, executor.putItem("people", entity));
-        assertSame(response, executor.putItem("people", entity, "ALL_OLD"));
+        assertSame(response, executor.putItem("people", DynamoDBExecutor.toItem(entity)));
+        assertSame(response, executor.putItem("people", DynamoDBExecutor.toItem(entity), "ALL_OLD"));
         final ArgumentCaptor<PutItemRequest> requests = ArgumentCaptor.forClass(PutItemRequest.class);
         verify(client, times(2)).putItem(requests.capture());
         for (final PutItemRequest request : requests.getAllValues()) {
@@ -121,14 +106,18 @@ class DynamoDBBulkConversionTest {
     }
 
     @Test
-    void asyncEntityPutsKeepTheClientFutureAndConvertedRequest() {
+    void asyncEntityPutsDeliverTheClientResponseAndConvertedRequest() {
         final DynamoDbAsyncClient client = mock(DynamoDbAsyncClient.class);
         final CompletableFuture<PutItemResponse> future = new CompletableFuture<>();
         when(client.putItem(any(PutItemRequest.class))).thenReturn(future);
         final AsyncDynamoDBExecutor executor = new AsyncDynamoDBExecutor(client);
         final Object entity = Map.of("id", "a", "firstName", "Ada");
-        assertSame(future, executor.putItem("people", entity));
-        assertSame(future, executor.putItem("people", entity, "ALL_OLD"));
+        final CompletableFuture<PutItemResponse> first = executor.putItem("people", DynamoDBExecutor.toItem(entity));
+        final CompletableFuture<PutItemResponse> second = executor.putItem("people", DynamoDBExecutor.toItem(entity), "ALL_OLD");
+        final PutItemResponse response = PutItemResponse.builder().build();
+        future.complete(response);
+        assertSame(response, first.join());
+        assertSame(response, second.join());
         final ArgumentCaptor<PutItemRequest> requests = ArgumentCaptor.forClass(PutItemRequest.class);
         verify(client, times(2)).putItem(requests.capture());
         for (final PutItemRequest request : requests.getAllValues()) {

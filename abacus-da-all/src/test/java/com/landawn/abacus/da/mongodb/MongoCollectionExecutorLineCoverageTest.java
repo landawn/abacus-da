@@ -9,7 +9,6 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -25,9 +24,9 @@ import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.da.aws.dynamodb.DynamoDBExecutorLineCoverageTest;
 import com.landawn.abacus.logging.LoggerFactory;
+import com.landawn.abacus.util.u.Optional;
 import com.landawn.abacus.util.function.Function;
 import com.landawn.abacus.util.stream.Stream;
-import com.landawn.abacus.util.u.Optional;
 import com.mongodb.MongoNamespace;
 
 class MongoCollectionExecutorLineCoverageTest extends MongoCollectionExecutorTestSupport {
@@ -42,16 +41,6 @@ class MongoCollectionExecutorLineCoverageTest extends MongoCollectionExecutorTes
         assertNull(mapper.apply(null));
         final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> mapper.apply(new Document("name", "Ada")));
         assertTrue(failure.getMessage().contains("propName"));
-    }
-
-    @Test
-    void findFirstOfANullIterableIsEmpty() {
-        when(mockCollection.getNamespace()).thenReturn(new MongoNamespace("demo", "people"));
-        when(mockFindIterable.limit(anyInt())).thenReturn(null);
-
-        final Optional<String> found = executor.findFirst((Bson) null, new Document("id", "1"), (Bson) null, String.class);
-
-        assertTrue(found.isEmpty());
     }
 
     @Test

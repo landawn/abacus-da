@@ -681,6 +681,53 @@ public class CassandraCollectionBindingTest {
                 Map.of(1, List.of("a")));
     }
 
+    @Test
+    void aSetFieldRejectsCyclicInputsBeforeHashingThem() {
+        for (final CodecRegistry registry : List.of(CodecRegistry.DEFAULT, textRegistry())) {
+            final var codec = CassandraExecutor.UDTCodec.create(attachedHolder(registry, DataTypes.setOf(DataTypes.TEXT)), Map.class);
+            final List<Object> items = new ArrayList<>();
+            items.add(items);
+            assertThrows(IllegalArgumentException.class, () -> codec.serialize(Map.of("items", items)));
+
+            items.set(0, Map.of("value", Optional.of(items)));
+            final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> codec.serialize(Map.of("items", items)));
+            assertTrue(failure.getMessage().contains("items"));
+            assertEquals(Set.of("a", "b"), codec.serialize(Map.of("items", List.of("a", "b", "a"))).getSet(0, String.class));
+        }
+    }
+
+    @Test
+    void aSetFieldAcceptsRepeatedReferencesToAnAcyclicList() {
+        final var type = DataTypes.setOf(DataTypes.listOf(DataTypes.TEXT, true));
+        final var codec = CassandraExecutor.UDTCodec.create(attachedHolder(CodecRegistry.DEFAULT, type), Map.class);
+        final List<String> child = List.of("a", "b");
+        final UdtValue result = codec.serialize(Map.of("items", List.of(child, child)));
+        assertEquals(Set.of(child), result.get(0, GenericType.setOf(GenericType.listOf(String.class))));
+    }
+
+    // The kind of a field's collection is adapted alike whether or not a registered codec makes the binder look at the elements.
+    @Test
+    public void registeredCodecsDoNotChangeHowTheOtherCollectionKindIsBound() {
+        final var registry = new DefaultCodecRegistry("set-as-list");
+        // Accepts any Set for a list<int>, but declares members that an Integer is not.
+        registry.register(
+                mappedCodec(TypeCodecs.listOf(TypeCodecs.INT), GenericType.setOf(Street.class), streets -> List.of(streets.size()), numbers -> Set.of()));
+        registry.register(
+                mappedCodec(TypeCodecs.setOf(TypeCodecs.INT), GenericType.listOf(Street.class), streets -> Set.of(streets.size()), numbers -> List.of()));
+
+        for (final CodecRegistry each : List.of(CodecRegistry.DEFAULT, textRegistry(), registry)) {
+            assertStoredValues(each, DataTypes.listOf(DataTypes.TEXT), new LinkedHashSet<>(List.of("b", "a")), List.of("b", "a"));
+            assertStoredValues(each, DataTypes.setOf(DataTypes.TEXT), List.of("b", "a", "b"), Set.of("a", "b"));
+        }
+
+        final UserDefinedType holder = attachedHolder(registry, DataTypes.listOf(DataTypes.INT));
+        final UdtValue numbers = CassandraExecutor.UDTCodec.create(holder, Map.class).serialize(Map.of("items", new LinkedHashSet<>(List.of(2, 1))));
+        assertEquals(List.of(2, 1), numbers.getList(0, Integer.class));
+        final UserDefinedType setHolder = attachedHolder(registry, DataTypes.setOf(DataTypes.INT));
+        final UdtValue distinct = CassandraExecutor.UDTCodec.create(setHolder, Map.class).serialize(Map.of("items", List.of(2, 1, 2)));
+        assertEquals(Set.of(1, 2), distinct.getSet(0, Integer.class));
+    }
+
     private static DefaultCodecRegistry textRegistry() {
         final var registry = new DefaultCodecRegistry("mixed-text");
         registry.register(mappedCodec(TypeCodecs.TEXT, StringBuilder.class, text -> text.toString().strip(), StringBuilder::new));
@@ -817,7 +864,7 @@ public class CassandraCollectionBindingTest {
     @Test
     public void mixedRegisteredScalarsWorkOnBothSidesOfUdtAndOrdinaryMaps() {
         final var registry = textRegistry();
-        final var input = new LinkedHashMap<Object, Object>();
+        final var input = new LinkedHashMap<>();
         input.put(new StringBuilder(" a"), new Street("Oak"));
         input.put("b", addr("Elm", 3));
         assertStoredValues(registry, DataTypes.mapOf(DataTypes.TEXT, ADDR), input, Map.of("a", addr("Oak", 7), "b", addr("Elm", 3)));
@@ -841,7 +888,7 @@ public class CassandraCollectionBindingTest {
         assertKeyCollision(registry, DataTypes.TEXT, new StringBuilder("a"), new StringBuilder(" a"));
         assertKeyCollision(registry, DataTypes.TEXT, new StringBuilder("a"), "a");
         assertKeyCollision(registry, DataTypes.listOf(DataTypes.TEXT, true), List.of("a"), List.of(new StringBuilder(" a")));
-        final var input = new LinkedHashMap<Object, Object>();
+        final var input = new LinkedHashMap<>();
         input.put(new StringBuilder("a"), new Street("Oak"));
         input.put(new StringBuilder(" a"), new Street("Elm"));
         final DataType type = DataTypes.mapOf(DataTypes.TEXT, ADDR);

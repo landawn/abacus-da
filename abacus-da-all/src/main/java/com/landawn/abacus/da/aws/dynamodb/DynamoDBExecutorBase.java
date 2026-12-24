@@ -17,12 +17,17 @@ package com.landawn.abacus.da.aws.dynamodb;
 
 import java.lang.reflect.Modifier;
 import java.nio.ByteBuffer;
+import java.util.AbstractMap;
+import java.util.AbstractSet;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -35,6 +40,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiFunction;
 import java.util.function.IntFunction;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import com.landawn.abacus.annotation.JsonXmlField;
@@ -227,10 +233,9 @@ public abstract class DynamoDBExecutorBase {
         }
 
         if (Map.class.isAssignableFrom(targetType.javaType())) {
-            // Beans.isBeanClass (and so ParserUtil.getBeanInfo) also accepts an @Entity-annotated Map subclass, whose only bean
-            // properties are its Map accessors: every attribute was silently dropped and an empty map returned. Reject every Map
-            // type with the exception getBeanInfo throws for a plain one. The row readers (readRow, list, query) fill a Map row
-            // type with the item's attributes instead; internal callers only pass bean types here.
+            // Beans.isBeanClass accepts an @Entity-annotated Map subclass, whose only bean properties are its Map accessors, so
+            // reading it as a bean would drop every attribute. Reject it as getBeanInfo rejects a plain Map. The row readers
+            // (readRow, list, query) fill a Map row type with the item's attributes instead.
             throw new IllegalArgumentException(
                     "Not a bean class: " + ClassUtil.getCanonicalClassName(targetType.javaType()) + " - Map implementations are never treated as beans");
         }
@@ -292,15 +297,9 @@ public abstract class DynamoDBExecutorBase {
 
             propInfo = ContainerTypes.boundedProperty(entityInfo, propInfo);
             // JSON reads skip every SERIALIZE_ONLY property; database mapping only skips properties without a write path.
-            // isReadOnlyProperty (abacus-common 8.2+) also covers a field-backed getter-only property of an
-            // @AccessFieldByMethod bean, whose setPropValue throws UnsupportedOperationException; testing only
-            // field == null missed it and failed the whole item.
-            // WHY isSkippedOnWrite (abacus-common 8.3.5+) rather than isReadOnlyProperty alone: it also covers a property of an
-            // immutable bean that the bean is not built from, which is not "read-only" to abacus-common: a record's helper getter
-            // (getX()/isX()/hasX()) or a computed getter of a bean built through a constructor has no constructor slot, and a
-            // property the builder has no setter for has nowhere to go. setPropValue silently drops such a value, but only
-            // after it was decoded and converted here, so a stored value that no longer converts (the getter's return type
-            // changed, or the attribute was written by something else) failed the whole item for a value that is never used.
+            // isSkippedOnWrite covers getter-only properties and those an immutable bean is not built from (a record's helper
+            // getter, or a property without a builder setter). Skip them before decoding, so that a stored value that does not
+            // convert cannot fail the whole item for a value that is never used.
             if (propInfo.isSkippedOnWrite() || (jsonRead && propInfo.jsonXmlExpose == JsonXmlField.Direction.SERIALIZE_ONLY)) {
                 continue;
             }
@@ -308,17 +307,15 @@ public abstract class DynamoDBExecutorBase {
             final Type<?> propType = propInfo.jsonXmlType;
             final Object rawValue = valueDecoder.apply(propValue, propType);
 
-            // Direct Map-to-bean conversion used PropInfo's full Type, unlike the outer item mapper.
-            // Erasing it here silently puts Strings in Optional<Long>/Pair<Long, Long> and loses enum codes.
-            // Traverse native structures without a per-property JSON round trip, preserving binary leaves.
+            // Convert with the property's full Type: its raw class would put Strings in an Optional<Long> or Pair<Long, Long>
+            // and lose enum codes. Native structures are traversed directly, which preserves binary leaves.
             if (jsonRead && rawValue instanceof String) {
                 // readPropValue honors field/class date and number formats, enum codes, and explicit
                 // property types. Raw-class conversion would lose these when bypassing the JSON codec.
                 propInfo.setPropValue(entity, readNestedPropValue(entityInfo, propInfo, (String) rawValue));
             } else if (jsonRead && rawValue instanceof Boolean && (isScalarSlot(propType) || TypedJson.hasFormat(entityInfo, propInfo))) {
-                // A BOOL value is JSON's boolean token. Storing it because a Boolean is assignable (or skipping
-                // non-scalar slots that declare a format, such as formatted Optional<Boolean> or List<String>)
-                // bypassed the property's number or date format, which rejects a boolean as the JSON reader does.
+                // A BOOL value is JSON's boolean token. Read it with the property's codec even where a Boolean is assignable,
+                // because a declared number or date format rejects a boolean. Non-scalar slots can declare a format too.
                 propInfo.setPropValue(entity, readNestedBoolean(entityInfo, propInfo, (Boolean) rawValue));
             } else if (jsonRead && rawValue != null) {
                 // A JSON bean reads its other native values with the rules of its nested values, so a value of another shape is
@@ -477,7 +474,7 @@ public abstract class DynamoDBExecutorBase {
     }
 
     /** Checks whether JSON conversion needs the original token text. */
-    protected static boolean needsFormattedJsonRead(final Type<?> type) {
+    private static boolean needsFormattedJsonRead(final Type<?> type) {
         return TypedJson.requiresTypedRead(type);
     }
 
@@ -577,7 +574,7 @@ public abstract class DynamoDBExecutorBase {
      * parses (and rejects) its text, and property types other than {@code Boolean}'s supertypes read that text.
      * Slots declared as a supertype of {@code Boolean}, such as {@code Object}, keep the Boolean value.
      */
-    protected static Object readNestedBoolean(final BeanInfo beanInfo, final PropInfo propInfo, final Boolean value) {
+    private static Object readNestedBoolean(final BeanInfo beanInfo, final PropInfo propInfo, final Boolean value) {
         final String text = value.toString();
         final Class<?> targetClass = propInfo.jsonXmlType.javaType();
 
@@ -593,7 +590,7 @@ public abstract class DynamoDBExecutorBase {
     /**
      * Returns whether the type holds a single value: not a collection, map, array, bean, or supported generic wrapper.
      */
-    protected static boolean isScalarSlot(final Type<?> type) {
+    private static boolean isScalarSlot(final Type<?> type) {
         return !type.isCollection() && !type.isMap() && !type.isArray() && !type.isBean() && !isGenericWrapper(type);
     }
 
@@ -601,7 +598,7 @@ public abstract class DynamoDBExecutorBase {
      * Returns whether text for the type must be read with its complete type: a parameterized type other than an array,
      * or an object array whose element type is parameterized (such as {@code Optional<Long>[]}).
      */
-    protected static boolean isParameterizedValueType(final Type<?> type) {
+    private static boolean isParameterizedValueType(final Type<?> type) {
         // Abacus reports every array type, including byte[], as parameterized by its element type.
         return type.isObjectArray() ? type.elementType().isParameterizedType() && !type.elementType().isArray() : type.isParameterizedType() && !type.isArray();
     }
@@ -611,7 +608,7 @@ public abstract class DynamoDBExecutorBase {
      * a typed collection, or a typed map (matching collections and maps were converted before), or a value that is not an
      * instance of another parameterized type. Wrappers, beans, and Object-element containers are converted elsewhere.
      */
-    protected static boolean isItemShapeMismatch(final Object value, final Type<?> type) {
+    private static boolean isItemShapeMismatch(final Object value, final Type<?> type) {
         if (type.isObjectArray()) {
             return true;
         } else if (type.isCollection() || type.isMap()) {
@@ -628,7 +625,7 @@ public abstract class DynamoDBExecutorBase {
      * container, an object array, a bean, or another parameterized type that a ByteBuffer cannot be, or any other value that
      * is not an instance of the type.
      */
-    protected static boolean isJsonShapeMismatch(final Object value, final Type<?> type) {
+    private static boolean isJsonShapeMismatch(final Object value, final Type<?> type) {
         if (value instanceof ByteBuffer || value instanceof byte[]) {
             return type.isCollection() || type.isMap() || type.isObjectArray() || type.isBean()
                     || type.isParameterizedType() && !type.isArray() && !acceptsBinaryValue(value, type);
@@ -641,7 +638,7 @@ public abstract class DynamoDBExecutorBase {
      * Returns whether a binary value can be held as-is or as a ByteBuffer by a declared type such as {@code Comparable<?>}:
      * {@code convertValue} keeps or wraps it, as for an untyped slot.
      */
-    protected static boolean acceptsBinaryValue(final Object value, final Type<?> type) {
+    private static boolean acceptsBinaryValue(final Object value, final Type<?> type) {
         return (value instanceof ByteBuffer || value instanceof byte[])
                 && (type.javaType().isInstance(value) || type.javaType().isAssignableFrom(ByteBuffer.class));
     }
@@ -649,7 +646,7 @@ public abstract class DynamoDBExecutorBase {
     /**
      * Returns whether the type is a parameterized JDK or Abacus {@code Optional}, Abacus {@code Nullable}, or {@link Holder}.
      */
-    protected static boolean isGenericWrapper(final Type<?> type) {
+    private static boolean isGenericWrapper(final Type<?> type) {
         return TypedJson.isGenericWrapper(type);
     }
 
@@ -657,7 +654,7 @@ public abstract class DynamoDBExecutorBase {
      * Returns whether the type is exactly {@link Number}, possibly enclosed in supported generic wrappers.
      * Concrete number subclasses retain their own type codecs.
      */
-    protected static boolean needsNumberInference(final Type<?> type) {
+    private static boolean needsNumberInference(final Type<?> type) {
         return TypedJson.needsNumberInference(type);
     }
 
@@ -666,7 +663,7 @@ public abstract class DynamoDBExecutorBase {
      * using the JSON reader's numeric inference and empty/null-like text handling. The text of an abacus
      * {@code Fraction} ({@code "3/4"}) reads as that {@code Fraction}, inside the wrappers for a wrapper chain.
      */
-    protected static Object readJsonScalar(final String value, final Type<?> targetType) {
+    private static Object readJsonScalar(final String value, final Type<?> targetType) {
         return TypedJson.read(value, targetType);
     }
 
@@ -676,7 +673,7 @@ public abstract class DynamoDBExecutorBase {
      *
      * @throws IllegalArgumentException if the wrappers form a cycle
      */
-    protected static Object wrappedBinary(final Object value) {
+    private static Object wrappedBinary(final Object value) {
         final Object content = ValueWrappers.unwrap(value);
         return content != value && (content instanceof ByteBuffer || content instanceof byte[]) ? content : null;
     }
@@ -726,7 +723,7 @@ public abstract class DynamoDBExecutorBase {
      * @throws RuntimeException if the value cannot be converted to the requested Java type, or the target bean or container cannot be constructed or
      *         populated
      */
-    protected static Object convertValue(final Object value, final Class<?> targetClass) throws RuntimeException {
+    static Object convertValue(final Object value, final Class<?> targetClass) throws RuntimeException {
         // A raw collection component of an array row receives the S attribute as one
         // member. Only a declared element binding can call for typed JSON decoding.
         if (value instanceof String && Collection.class.isAssignableFrom(targetClass) && ContainerTypes.boundArguments(targetClass).isEmpty()) {
@@ -854,7 +851,7 @@ public abstract class DynamoDBExecutorBase {
      * @throws NumberFormatException if the value is not a number
      * @throws IllegalArgumentException if the value is binary
      */
-    protected static Number toNumber(final Object value) {
+    static Number toNumber(final Object value) {
         if (value instanceof ByteBuffer || value instanceof byte[]) {
             throw new IllegalArgumentException("Cannot convert a binary value to " + Number.class.getName());
         }
@@ -1097,11 +1094,25 @@ public abstract class DynamoDBExecutorBase {
     }
 
     protected static String storedNumber(final StoredJson token) {
-        final String text = storedText(token);
+        return checkedStoredNumber(storedText(token));
+    }
+
+    /** Keep the tagged JSON writer and reader on the same decimal grammar, including every NS member. */
+    protected static String checkedStoredNumber(final String text) {
         if (!isDecimalNumberText(text)) {
             throw new IllegalArgumentException("Expected decimal text for DynamoDB number");
         }
         return text;
+    }
+
+    /** A tagged list or set requires a payload for each member. A DynamoDB null is itself a tagged attribute. */
+    protected static <E, V> List<V> storedMembers(final List<E> members, final Function<? super E, V> encode) {
+        final List<V> result = new ArrayList<>(members.size());
+        for (final E member : members) {
+            N.checkArgument(member != null, "Expected a non-null DynamoDB member");
+            result.add(encode.apply(member));
+        }
+        return result;
     }
 
     protected static boolean storedBoolean(final StoredJson token) {
@@ -1296,6 +1307,191 @@ public abstract class DynamoDBExecutorBase {
             for (final A item : items) {
                 output.add(rowMapper.apply(item));
             }
+        }
+    }
+
+    /**
+     * The containers enclosing the current value. They are compared by identity, since a shared value can safely occur in
+     * two sibling positions and equals itself traverses a container.
+     *
+     * @param container the innermost enclosing container
+     * @param parent the path to that container, or {@code null} for the outermost one
+     */
+    protected record ContainerPath(Object container, ContainerPath parent) {
+        /**
+         * @throws IllegalArgumentException if the container encloses itself
+         */
+        public ContainerPath {
+            for (ContainerPath ancestor = parent; ancestor != null; ancestor = ancestor.parent) {
+                if (ancestor.container == container) {
+                    throw new IllegalArgumentException("Cyclic DynamoDB value");
+                }
+            }
+        }
+    }
+
+    // Match the JSON writer's limit before descending, including through native SDK lists and maps.
+    private static final int MAX_JSON_DEPTH = 256;
+
+    /**
+     * Writes a collection, map or object array as JSON text, replacing SDK values by their readable stored forms.
+     * Each source container is traversed once, including a single-pass collection shared by several fields.
+     * SDK values in beans, pairs, tuples, multisets and map keys are left to their own codecs.
+     *
+     * @param container the unwrapped value to write
+     * @param sdkValue tests for a value of the SDK
+     * @param storedForm converts an SDK value, using the supplied function for its nested attributes
+     * @return the JSON text, or {@code null} when the original type should write the value
+     * @throws IllegalArgumentException if a container holds itself, a nested SDK value is malformed or a map containing
+     *         SDK values has duplicate JSON names
+     * @throws ParsingException if the value is nested too deeply
+     */
+    protected static String storedContainerText(final Object container, final Predicate<Object> sdkValue,
+            final BiFunction<Object, Function<Object, Object>, ?> storedForm) throws IllegalArgumentException, ParsingException {
+        if (!isContainer(container)) {
+            return null;
+        }
+
+        final Object stored = new StoredValues(sdkValue, storedForm).store(container, null);
+        return stored == container ? null : N.toJson(stored);
+    }
+
+    private static boolean isContainer(final Object value) {
+        // A multiset is written as an object keyed by its elements. Only its own codec knows that representation.
+        return value instanceof Map || value instanceof Object[] || value instanceof List
+                || value instanceof Collection && N.typeOf(value.getClass()).isCollection();
+    }
+
+    /** One traversal per write. A path alone would revisit a shared subtree once for every path to it. */
+    private static final class StoredValues {
+        // Copying a one-shot collection does not mean that any SDK value needed encoding.
+        // Remember both facts for aliases, including a map whose child was first encountered elsewhere.
+        private static final class Snapshot {
+            Object value; // null while visiting this container
+            boolean containsSdk;
+        }
+
+        private final Predicate<Object> sdkValue;
+        private final BiFunction<Object, Function<Object, Object>, ?> storedForm;
+        private final IdentityHashMap<Object, Snapshot> snapshots = new IdentityHashMap<>();
+        private int depth;
+
+        StoredValues(final Predicate<Object> sdkValue, final BiFunction<Object, Function<Object, Object>, ?> storedForm) {
+            this.sdkValue = sdkValue;
+            this.storedForm = storedForm;
+        }
+
+        private Object store(final Object value, final Snapshot parent) {
+            if (value == null || value instanceof String || value instanceof Number) {
+                return value;
+            }
+
+            final Object content = ValueWrappers.unwrap(value);
+            final boolean sdk = sdkValue.test(content);
+            if (!sdk && !isContainer(content)) {
+                return value;
+            }
+
+            Snapshot snapshot = snapshots.get(content);
+            if (snapshot == null) {
+                if (depth >= MAX_JSON_DEPTH) {
+                    throw new ParsingException("JSON nesting depth exceeded " + MAX_JSON_DEPTH);
+                }
+                snapshot = new Snapshot();
+                snapshots.put(content, snapshot);
+                depth++;
+                snapshot.value = snapshot(content, sdk, snapshot);
+                depth--;
+            } else if (snapshot.value == null) {
+                throw new IllegalArgumentException("Cyclic DynamoDB value");
+            }
+            if (parent != null) {
+                parent.containsSdk |= snapshot.containsSdk;
+            }
+            return snapshot.value == content ? value : snapshot.value;
+        }
+
+        private Object snapshot(final Object content, final boolean sdk, final Snapshot current) {
+            if (sdk) {
+                current.containsSdk = true;
+                return storedForm.apply(content, child -> store(child, current));
+            } else if (content instanceof final Map<?, ?> map) {
+                return storeMap(map, current);
+            } else if (content instanceof final Object[] array) {
+                // Preserve the original array codec (notably Character[]'s single quotes) until an element changes.
+                Object[] copy = null;
+                for (int i = 0; i < array.length; i++) {
+                    final Object element = store(array[i], current);
+                    if (element != array[i]) {
+                        if (copy == null) {
+                            copy = Arrays.copyOf(array, array.length, Object[].class);
+                        }
+                        copy[i] = element;
+                    }
+                }
+                return copy == null ? array : copy;
+            }
+
+            // A size-reporting collection can still be iteration-only. Never scan it for SDK members first.
+            final Collection<?> members = (Collection<?>) content;
+            final List<Object> elements = batchBuffer(members);
+            for (final Object member : members) {
+                elements.add(store(member, current));
+            }
+            return elements;
+        }
+
+        private Object storeMap(final Map<?, ?> map, final Snapshot current) {
+            final StoredMap result = new StoredMap();
+            for (final Map.Entry<?, ?> entry : map.entrySet()) {
+                final Object key = entry.getKey();
+                if (!(key instanceof String)) {
+                    RowContainers.checkHashable(key);
+                }
+                result.entries.add(new AbstractMap.SimpleImmutableEntry<>(key, store(entry.getValue(), current)));
+            }
+
+            if (current.containsSdk) {
+                // The reader indexes SDK values by JSON field name. Even unequal Java keys (1 and "1") can collide.
+                final Map<String, Object> named = LinkedHashMap.newLinkedHashMap(result.entries.size());
+                for (final Map.Entry<Object, Object> entry : result.entries) {
+                    final String name = storedName(entry.getKey());
+                    final int size = named.size();
+                    named.put(name, entry.getValue());
+                    N.checkArgument(named.size() > size, "Duplicate DynamoDB attribute name: %s", name);
+                }
+                return named;
+            }
+            return result;
+        }
+
+        private static String storedName(final Object key) {
+            if (key instanceof String || key instanceof Integer || key instanceof Long || key instanceof Boolean) {
+                return key.toString();
+            }
+            // Dates, enums and custom types can have a separate map-key codec. Use its actual JSON spelling once.
+            return storedText(StoredJson.parse(N.toJson(Collections.singletonMap(key, 0))).key(0));
+        }
+    }
+
+    // Only the JSON writer consumes this snapshot. Preserve entry order and distinct identity keys without
+    // hashing application keys or revisiting the original map and its possibly single-pass values.
+    private static final class StoredMap extends AbstractMap<Object, Object> {
+        final List<Entry<Object, Object>> entries = new ArrayList<>();
+
+        @Override
+        public Set<Entry<Object, Object>> entrySet() {
+            return new AbstractSet<>() {
+                @Override
+                public Iterator<Entry<Object, Object>> iterator() {
+                    return entries.iterator();
+                }
+
+                @Override
+                public int size() {
+                    return entries.size();
+                }
+            };
         }
     }
 
@@ -1559,7 +1755,7 @@ public abstract class DynamoDBExecutorBase {
      */
     // Class literals such as ArrayList.class cannot satisfy Class<? extends Collection<?>>.
     @SuppressWarnings("rawtypes")
-    protected static <V> Collection<?> readCollectionRow(final Map<String, V> row, final Class<? extends Collection> rowClass,
+    static <V> Collection<?> readCollectionRow(final Map<String, V> row, final Class<? extends Collection> rowClass,
             final Function<? super V, ?> valueDecoder) {
         final Collection<Object> values = RowContainers.newCollection(rowClass, row.size());
 
@@ -1569,8 +1765,7 @@ public abstract class DynamoDBExecutorBase {
             try {
                 values.add(value);
             } catch (final NullPointerException | ClassCastException e) {
-                // WHY: as in fillMapRow, a bare JDK exception from Collection.add does not say which attribute the requested row
-                // type rejected (a NULL attribute read as an ArrayBlockingQueue, ArrayDeque or ConcurrentLinkedQueue).
+                // As in fillMapRow, name the attribute: a bare JDK exception from Collection.add does not.
                 throw new IllegalArgumentException("Attribute (" + entry.getKey() + ", " + RowContainers.describeRejected(value)
                         + ") is not accepted by the row collection " + ClassUtil.getCanonicalClassName(rowClass), e);
             }
@@ -1670,7 +1865,7 @@ public abstract class DynamoDBExecutorBase {
      * @throws RuntimeException if a key or element cannot be converted, or the requested container
      *         cannot be constructed or populated
      */
-    protected static Object convertNativeContainer(final Object value, final Type<?> targetType, final MappingContext context) throws RuntimeException {
+    private static Object convertNativeContainer(final Object value, final Type<?> targetType, final MappingContext context) throws RuntimeException {
         final Class<?> targetClass = targetType.javaType();
         final boolean specialFactory = RowContainers.needsCollectionFactory(targetClass) || RowContainers.needsMapFactory(targetClass);
 
@@ -1767,15 +1962,15 @@ public abstract class DynamoDBExecutorBase {
      * otherwise receive a Holder of the null value for their content type, so a Holder of another wrapper holds that
      * wrapper empty; all other null values remain null. Bean property defaults are applied separately by the property setter.</p>
      */
-    protected static Object convertContainerElement(final Object value, final Type<?> declaredType, final MappingContext context) {
+    static Object convertContainerElement(final Object value, final Type<?> declaredType, final MappingContext context) {
         final Type<?> targetType = nativeType(declaredType);
         if (value instanceof final String text && (needsFormattedJsonRead(targetType) || isStoredNonFiniteWrapper(text, targetType))) {
             return readJsonText(text, targetType);
         }
 
         if (value == null) {
-            // JSON slots keep null Holders; direct native arrays previously used N.convert, which supplies
-            // Holder(null). Optional/Nullable slots use empty wrappers in both contexts.
+            // A null Holder slot stays null in JSON and becomes Holder(null) in a native container.
+            // Optional and Nullable slots use empty wrappers in both contexts.
             if (!isGenericWrapper(targetType) || (context == MappingContext.JSON && targetType.javaType() == Holder.class)) {
                 return null;
             }
@@ -1809,8 +2004,8 @@ public abstract class DynamoDBExecutorBase {
             return readJsonScalar((String) value, targetType);
         } else if (context == MappingContext.MAPPED_BEAN && (value instanceof ByteBuffer || value instanceof byte[])
                 && isJsonShapeMismatch(value, targetType)) {
-            // The dependency's conversion turned a ByteBuffer into null and a byte array into one-byte arrays or Base64 errors:
-            // apply the binary rule of item and JSON values to a direct bean's typed containers too.
+            // N.convert turns a ByteBuffer into null and a byte array into one-byte arrays or Base64 errors. Apply the binary
+            // rule of item and JSON values to a direct bean's typed containers too.
             return convertMismatchedValue(value, targetType, context);
         } else if (context == MappingContext.MAPPED_BEAN && !isBinaryConversion(value, targetType.javaType())) {
             // An SDK v1 buffer converts from its readable bytes, as SDK v2's byte[] does, instead of becoming null or "".
@@ -1847,7 +2042,7 @@ public abstract class DynamoDBExecutorBase {
      * @throws RuntimeException if the codec, the JSON reader, or an element conversion rejects the value, for example with a
      *         {@code NumberFormatException}, {@code ParsingException}, or {@code DateTimeParseException}
      */
-    protected static Object convertMismatchedValue(final Object value, final Type<?> targetType, final MappingContext context) {
+    static Object convertMismatchedValue(final Object value, final Type<?> targetType, final MappingContext context) {
         final Type<?> elementType = targetType.isObjectArray() || targetType.isCollection() ? ContainerTypes.element(targetType) : null;
 
         if (value instanceof ByteBuffer || value instanceof byte[]) {
@@ -1863,7 +2058,7 @@ public abstract class DynamoDBExecutorBase {
                 }
             }
 
-            // Raw conversion silently produced null for a ByteBuffer, and a parsing error for a byte array.
+            // N.convert would return null for a ByteBuffer.
             throw new IllegalArgumentException("Cannot convert a binary value to " + targetType.name());
         }
 
@@ -1894,7 +2089,7 @@ public abstract class DynamoDBExecutorBase {
      * Returns whether a collection element of this type holds a whole binary value: {@code byte[]}, {@link ByteBuffer}, or
      * {@code Object}, possibly enclosed in supported generic wrappers.
      */
-    protected static boolean acceptsWholeBinary(Type<?> type) {
+    static boolean acceptsWholeBinary(Type<?> type) {
         while (isGenericWrapper(type)) {
             type = type.parameterTypes().get(0);
         }
@@ -1906,7 +2101,7 @@ public abstract class DynamoDBExecutorBase {
     /**
      * Returns the bytes of a byte array, or the remaining bytes of a ByteBuffer without consuming it, as a list.
      */
-    protected static List<Byte> byteValues(final Object binary) {
+    private static List<Byte> byteValues(final Object binary) {
         if (binary instanceof final byte[] array) {
             final List<Byte> result = new ArrayList<>(array.length);
 
@@ -1932,7 +2127,7 @@ public abstract class DynamoDBExecutorBase {
      * SDK v1's ByteBuffer to byte[] (unsupported), SDK v2's byte[] to ByteBuffer (write-mode buffer), or Base64
      * text to ByteBuffer (positioned after the bytes).
      */
-    protected static boolean isBinaryConversion(final Object value, final Class<?> targetClass) {
+    private static boolean isBinaryConversion(final Object value, final Class<?> targetClass) {
         return targetClass == byte[].class ? value instanceof ByteBuffer
                 : value instanceof byte[] ? !targetClass.isInstance(value) && targetClass.isAssignableFrom(ByteBuffer.class)
                         : targetClass == ByteBuffer.class && value instanceof String;
@@ -2328,12 +2523,10 @@ public abstract class DynamoDBExecutorBase {
     protected static void checkReadableEntityClass(final BeanInfo beanInfo) throws IllegalArgumentException {
         final Class<?> cls = beanInfo.clazz;
 
-        // WHY: a class with getters only and a no-args constructor (the common JPA-style entity) is written by putItem, while
-        // every read of it failed with abacus-common's "No all arguments constructor found". The test is the read's own first
-        // step: for an immutable class without a builder, createBeanResult() runs no application code (it copies the default
-        // constructor arguments) and throws UnsupportedOperationException exactly when no constructor over the properties
-        // exists. A mutable class, a builder-based one (whose builder factory is application code) and an abstract one are
-        // never refused here.
+        // putItem can write a class that has only getters and a no-args constructor, but every read of it fails. Try the
+        // read's own first step: for an immutable class without a builder, createBeanResult() runs no application code and
+        // throws exactly when no constructor over the properties exists. A builder factory is application code, so a
+        // builder-based class is not checked.
         if (!beanInfo.isImmutable || Modifier.isAbstract(cls.getModifiers()) || Beans.getBuilderInfo(cls) != null) {
             return;
         }
@@ -2371,7 +2564,7 @@ public abstract class DynamoDBExecutorBase {
      * Returns whether an item container constrains its values or its native String map keys.
      * Unconstrained Object slots retain their decoded values, including binary values, as-is.
      */
-    protected static boolean isElementConversionNeeded(final Type<?> propType) {
+    private static boolean isElementConversionNeeded(final Type<?> propType) {
         final List<Type<?>> arguments = ContainerTypes.arguments(propType);
         if (propType.isMap()) {
             final Class<?> keyClass = arguments.getFirst().javaType();

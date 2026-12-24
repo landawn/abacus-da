@@ -41,6 +41,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.TimeZone;
 import java.util.TreeMap;
@@ -103,6 +104,7 @@ import com.landawn.abacus.util.IOUtil;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.NamingPolicy;
 import com.landawn.abacus.util.Strings;
+import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.Tuple;
 import com.landawn.abacus.util.Tuple.Tuple2;
 import com.landawn.abacus.util.u;
@@ -121,15 +123,19 @@ import com.landawn.abacus.util.stream.Stream;
  * until {@link #close()} is invoked.</p>
  *
  * <h2>Byte-array conversion</h2>
- * <p>Convenience overloads that accept {@code Object} row keys or {@link String} column
- * families and qualifiers convert their arguments to {@code byte[]} via the package-private
- * helpers {@code toRowKeyBytes}, {@code toFamilyQualifierBytes}, and {@code toValueBytes}.
- * Overloads that take raw {@code byte[]} pass the bytes through unchanged. Strings are
- * encoded with {@link Bytes#toBytes(String)}; other objects are converted to their
- * {@code N.stringOf} form first; the remaining bytes of {@link ByteBuffer}s are copied
- * into a fresh array without changing the buffer position;
- * existing {@code byte[]} values are returned as-is. An HBase operation or {@code Any*} wrapper
- * passed as a row key is rejected with {@link IllegalArgumentException}: it is not a row-key value.</p>
+ * <p>Overloads that take raw {@code byte[]} pass the bytes through unchanged. Overloads that accept {@code Object} row keys
+ * and values, or {@link String} column families and qualifiers, convert them:</p>
+ * <ul>
+ *   <li>a {@code byte[]} is used as is, without a copy;</li>
+ *   <li>the remaining bytes of a {@link ByteBuffer} are copied without changing its position;</li>
+ *   <li>a {@code String} is encoded with {@link Bytes#toBytes(String)};</li>
+ *   <li>a present value wrapper ({@code java.util.Optional}, {@code u.Optional}, {@code u.Nullable} or {@link Holder}, also
+ *       nested) converts as the value it holds. A cycle through a mutable {@link Holder} is rejected with
+ *       {@link IllegalArgumentException};</li>
+ *   <li>any other object is encoded from its {@code N.stringOf} text.</li>
+ * </ul>
+ * <p>An HBase operation or {@code Any*} wrapper passed as a row key, or a collection or array of them, is rejected with
+ * {@link IllegalArgumentException}: it is not a row-key value. A collection key is validated and captured in encounter order in a single pass.</p>
  *
  * <p>Cells declared as {@link Number}, including values inside JSON beans and containers, retain decimal
  * digits that would be lost by conversion to a double. Scalar {@code Number} keys and cells also accept
@@ -147,63 +153,71 @@ import com.landawn.abacus.util.stream.Stream;
  * the entity cannot address another row. Use a {@code String} for arbitrary UTF-8 text and {@code byte[]}
  * or {@link ByteBuffer} for arbitrary bytes.</p>
  *
- * <p>A cycle through a mutable {@link Holder} is rejected with {@link IllegalArgumentException} during wrapper conversion.</p>
+ * <h3>Wrapped binary cells</h3>
+ * <p>A wrapped {@code byte[]} or {@code ByteBuffer} is stored as its raw bytes. Versions before 2.9.4 stored a wrapped
+ * {@code byte[]} as its text ({@code "[1, -2]"}) and a wrapped {@code ByteBuffer} as no bytes.</p>
  *
- * <p><b>Value wrappers of binary values:</b> a present {@code java.util.Optional},
- * {@code u.Optional}, {@code u.Nullable} or {@link Holder} (also nested) converts as the value it holds, so a wrapped
- * {@code byte[]} or {@code ByteBuffer} is now stored as its raw bytes, in row keys, attributes and cells alike (with the one
- * escape for cells described below). Earlier
- * versions stored a wrapped {@code byte[]} as its text ({@code "[1, -2]"}) and a wrapped {@code ByteBuffer} as no bytes.
- * Reading keeps working for such cells: a cell of a property typed as a wrapper of {@code byte[]} (plain, nested-bean,
- * versioned or generic) whose bytes are exactly that text form is decoded as the text (once: the decoded array is the value),
- * and an empty such cell reads as an empty inner wrapper, as before. So that every array still round-trips, the cell of such
- * a property is written <i>escaped</i> in the two cases the raw bytes would be read as something else: a wrapped array that
- * is empty, or whose bytes are themselves exactly such text, is written in the text form of its bytes. A wrapped empty
- * {@code byte[]} is the cell {@code "[]"} (as before), a wrapped {@code byte[]} holding the two ASCII bytes {@code "[]"} is
- * the cell {@code "[91, 93]"}, and one holding the six bytes of {@code "[1, 2]"} is the cell
- * {@code "[91, 49, 44, 32, 50, 93]"}; each reads back as exactly the array that was written, no two distinct arrays share a
- * cell, and every other array is stored as its raw bytes. A raw HBase client (or a bare {@code byte[]} property mapped to the
- * same column) sees the text form for those rare values. A versioned property of a generic row or nested bean (the
- * {@code T value} of a {@code Box<List<HBaseColumn<Optional<byte[]>>>>} property, or of the single-{@code HBaseColumn} or
- * {@code Map} form) was stored by earlier versions as ONE text cell holding all its versions
- * ({@code ["5:[1, 2]", "3:[3]"]}, at the put's timestamp; the {@code Map} form as a JSON object keyed by the text of its keys,
- * whatever their declared type: {@code {"a": "5:[1, 2]"}}). When the value type is a wrapper of {@code byte[]}, a cell that
- * is exactly such text still reads as those versions, and a version whose array is itself exactly such text is written
- * escaped in the same way (the cell {@code "[]"} is one version holding an empty array, not an empty collection). Both
- * spellings of a version without a value are recognized: {@code "3:null"}, which abacus-common up to 7.8.7 wrote for an
- * empty wrapper and for a {@code null} value alike and which therefore reads as a version holding an empty wrapper, and
- * the reserved marker later versions write ({@code "3:\~abacus-hbase-column:v1~R"} for an empty wrapper, {@code ...~N}
- * for a {@code null} value). This
- * does not extend to a value type that is a bare {@code byte[]} or {@code ByteBuffer} or a wrapper of {@code ByteBuffer}:
- * their cells are never escaped, so such a legacy cell cannot be told from a value and reads as one version holding the
- * cell's bytes, at the cell's timestamp (for a wrapper of {@code ByteBuffer} such a cell holds no values anyway, only
- * versions: {@code ["5:", "3:"]}). The escape follows the type the cell is read back as: an entity
- * property is escaped when its declared type is a wrapper of {@code byte[]} ({@code AnyPut.create}, the mapper), and an
- * {@code Object} value passed without a declared type ({@code AnyPut.addColumn(family, qualifier, value)} and
- * {@code AnyPut.has}) when it is a wrapper holding a {@code byte[]}. Nothing else is
- * escaped: not a bare {@code byte[]} or {@code ByteBuffer}, a wrapped {@code ByteBuffer}, an attribute or a row key, and
- * not a value that is not a whole cell: {@code AnyAppend.addColumn(family, qualifier, value)} appends the raw bytes of a
- * wrapped array (a fragment that the server concatenates onto the cell; a wrapped empty array appends no bytes), and
- * {@code has} on an {@code AnyAppend}, {@code AnyIncrement} or {@code AnyDelete} compares them raw. Such a
- * cell written by {@code AnyPut.addColumn} is therefore meant to be read by a wrapper-of-{@code byte[]} property (the
- * escape for the one-cell text of a generic versioned property, above, is applied only to entity properties).
- * Row keys are never escaped or decoded that way: a row-key property typed as a wrapper of {@code byte[]} (any nesting)
- * reads the row's raw bytes, so writing the entity back ({@code AnyPut.create(entity)}, the mapper's put and delete)
- * addresses the row it was read from; a row written as the text {@code "[1, -2]"} reads back as the seven bytes of that text,
- * and a row key holding the two bytes {@code "[]"} is that two-byte row. A wrapped EMPTY {@code byte[]} or
- * {@code ByteBuffer} row key has an empty byte representation and is treated exactly like a bare empty {@code byte[]} key
- * (HBase has no empty row key): every operation that builds a {@code Get}, {@code Put}, {@code Delete}, {@code Increment},
- * {@code Append} or {@code RowMutations} rejects it with {@link IllegalArgumentException}, as does
- * {@code incrementColumnValue}. The coprocessor row arguments pass it to the HBase client unchanged.
- * Row-key lookups cannot be made compatible: a row keyed by a
- * wrapped {@code byte[]} under an earlier version must be looked up by its old text key (for example
- * {@code Bytes.toBytes("[1, -2]")}). A wrapper whose element type is not a binary type ({@code Optional<Object>}, a raw
- * {@code Optional}) holding a {@code byte[]} is now also written as the raw bytes (never escaped; an empty array as an empty
- * cell) and reads back as an {@code Optional<String>}
- * of them, like a bare {@code Object} property holding a {@code byte[]}. A row-key property typed as a wrapper
- * ({@code Optional<Long>}, {@code Holder<Optional<Integer>>}, ...) is now read back as its declared element type, like a bare
- * {@code Long} key, instead of as a wrapper of the row's text; so a row that does not parse as that type (row {@code "abc"} for an
- * {@code Optional<Long>} key) now fails to read with the element type's conversion exception.</p>
+ * <p><b>Reading:</b> a cell of a property typed as a wrapper of {@code byte[]} (plain, nested-bean, versioned or generic)
+ * whose bytes are exactly that text form is decoded from the text, once: the decoded array is the value. An empty cell
+ * reads as an empty inner wrapper.</p>
+ *
+ * <p><b>Writing:</b> so that every array still round-trips, an array whose raw bytes would be read as something else is
+ * written <i>escaped</i>, in the text form of its bytes. No two distinct arrays share a cell, and every other array is stored
+ * as its raw bytes. A raw HBase client, or a bare {@code byte[]} property mapped to the same column, sees the text form for
+ * these values:</p>
+ * <ul>
+ *   <li>an empty array is the cell {@code "[]"};</li>
+ *   <li>an array holding the two ASCII bytes {@code "[]"} is the cell {@code "[91, 93]"};</li>
+ *   <li>an array holding the six bytes of {@code "[1, 2]"} is the cell {@code "[91, 49, 44, 32, 50, 93]"}.</li>
+ * </ul>
+ *
+ * <p>The escape follows the type the cell is read back as. It applies to an entity property declared as a wrapper of
+ * {@code byte[]} ({@code AnyPut.create}, the mapper), and to an {@code Object} value passed without a declared type
+ * ({@code AnyPut.addColumn(family, qualifier, value)}, {@code AnyPut.has}) that is a wrapper holding a {@code byte[]}; such a
+ * cell is meant to be read by a wrapper-of-{@code byte[]} property. Nothing else is escaped:</p>
+ * <ul>
+ *   <li>a bare {@code byte[]} or {@code ByteBuffer}, a wrapped {@code ByteBuffer}, an attribute or a row key;</li>
+ *   <li>a value that is not a whole cell: {@code AnyAppend.addColumn(family, qualifier, value)} appends the raw bytes of a
+ *       wrapped array, a fragment that the server concatenates onto the cell (a wrapped empty array appends no bytes), and
+ *       {@code has} on an {@code AnyAppend}, {@code AnyIncrement} or {@code AnyDelete} compares them raw;</li>
+ *   <li>an entity property whose wrapper has no binary element type ({@code Optional<Object>}, a raw {@code Optional}) but
+ *       holds a {@code byte[]}: it is written raw, an empty array as an empty cell, and reads back as an {@code Optional<String>} of
+ *       the bytes, like a bare {@code Object} property holding a {@code byte[]}.</li>
+ * </ul>
+ *
+ * <p><b>Versioned properties of generic beans:</b> versions before 2.9.4 stored such a property (the {@code T value} of a
+ * {@code Box<List<HBaseColumn<Optional<byte[]>>>>}, or of the single-{@code HBaseColumn} or {@code Map} form) as <i>one</i> text
+ * cell at the put's timestamp holding all its versions: {@code ["5:[1, 2]", "3:[3]"]}, or for a {@code Map} a JSON object keyed
+ * by the text of its keys, {@code {"a": "5:[1, 2]"}}.</p>
+ * <ul>
+ *   <li>When the value type is a wrapper of {@code byte[]}, a cell that is exactly such text still reads as those versions, and
+ *       a version of an entity property whose array is itself exactly such text is written escaped in the same way. The cell
+ *       {@code "[]"} is one version holding an empty array, not an empty collection.</li>
+ *   <li>A version without a value has two spellings. {@code "3:null"}, which abacus-common up to 7.8.7 wrote for an empty
+ *       wrapper and for a {@code null} value alike, reads as a version holding an empty wrapper. The reserved marker of later
+ *       versions distinguishes them: {@code "3:\~abacus-hbase-column:v1~R"} is an empty wrapper and {@code ...~N} a
+ *       {@code null} value.</li>
+ *   <li>When the value type is a bare {@code byte[]} or {@code ByteBuffer}, or a wrapper of {@code ByteBuffer}, its cells are
+ *       never escaped, so such text cannot be told from a value. It reads as one version holding the cell's bytes at the
+ *       cell's timestamp. (For a wrapper of {@code ByteBuffer} the text holds no values anyway, only versions:
+ *       {@code ["5:", "3:"]}.)</li>
+ * </ul>
+ *
+ * <h3>Wrapped row keys</h3>
+ * <ul>
+ *   <li>A row-key property typed as a wrapper is read as its declared element type, like a bare key of that type. A row that
+ *       does not parse as that type (row {@code "abc"} for an {@code Optional<Long>} key) fails to read with the element type's
+ *       conversion exception.</li>
+ *   <li>Row keys are never escaped or decoded from the text form. A wrapper of {@code byte[]} (any nesting) reads the row's raw
+ *       bytes, so writing the entity back ({@code AnyPut.create(entity)}, the mapper's put and delete) addresses the row it was
+ *       read from. A row written as the text {@code "[1, -2]"} reads back as the seven bytes of that text.</li>
+ *   <li>A row keyed by a wrapped {@code byte[]} under a version before 2.9.4 must be looked up by that text key, for example
+ *       {@code Bytes.toBytes("[1, -2]")}.</li>
+ *   <li>A wrapped empty {@code byte[]} or {@code ByteBuffer} is treated like a bare empty {@code byte[]} (HBase has no empty
+ *       row key): every operation that builds a {@code Get}, {@code Put}, {@code Delete}, {@code Increment}, {@code Append} or
+ *       {@code RowMutations} rejects it with {@link IllegalArgumentException}, as does {@code incrementColumnValue}. The
+ *       coprocessor row arguments pass it to the HBase client unchanged.</li>
+ * </ul>
  *
  * <h2>Entity mapping</h2>
  *
@@ -258,32 +272,40 @@ import com.landawn.abacus.util.stream.Stream;
  * {@code Bytes.toBytes(int)} value, throws {@link IllegalArgumentException}.</p>
  *
  * <p><b>Binary properties:</b> {@code byte[]} and {@code ByteBuffer} properties, and properties typed as a value wrapper
- * ({@code Optional}, {@code u.Optional}, {@code u.Nullable}, {@code Holder}, also nested) of one, are stored as raw bytes. For
- * wrapped {@code byte[]} this changed in this version, which still reads the text cells earlier versions wrote and, to keep
- * every value round-tripping, writes a wrapped array that is empty or is itself such text in the text form of its bytes; see
- * "Byte-array conversion" above for the rule.</p>
+ * ({@code Optional}, {@code u.Optional}, {@code u.Nullable}, {@code Holder}, also nested) of one, are stored as raw bytes, except
+ * for the few wrapped arrays described under "Wrapped binary cells" above.</p>
  *
- * <p><b>Versioned properties:</b> when a timestamp occurs more than once, the last value encountered wins.
- * This applies both within a legacy collection cell and across cells.
- * An {@link HBaseColumn} property reads the latest version of its cell, a
- * {@code Collection<HBaseColumn<T>>} property every version, and a {@code Map<K, HBaseColumn<T>>} property every version,
- * each under a key made from its version (the cell timestamp, in epoch milliseconds) by the declared key type {@code K}:
- * {@code Long}, {@code Object}, {@code Number} (and any other type a {@code Long} is an instance of) keep the {@code Long};
- * {@code String} (or {@code CharSequence}) gets its decimal text; {@code Integer}, {@code Short}, {@code Byte}, {@code Double}
- * and {@code Float} get the same number, and a version that the type cannot hold exactly fails the read with
- * {@link IllegalArgumentException} (two versions never share a key); {@code BigInteger} and {@code BigDecimal} get the same
- * number; {@code java.util.Date}, {@code java.sql.Date}, {@code java.sql.Time}, {@code java.sql.Timestamp}, {@code Instant},
- * {@code Calendar}/{@code GregorianCalendar}, {@code ZonedDateTime}, {@code OffsetDateTime} and {@code LocalDateTime} get the
- * instant of those milliseconds (in UTC where the type has a zone or none). Any other key type fails the read of such a cell
- * with {@link IllegalArgumentException} naming the property and its key type. A {@code TreeMap}, {@code SortedMap},
- * {@code NavigableMap}, {@code ConcurrentSkipListMap}, {@code ConcurrentNavigableMap}, {@code ImmutableSortedMap} or
- * {@code ImmutableNavigableMap} property keeps its entries in version order, also with {@code String} or
- * {@code CharSequence} keys (ordered by the number they spell). When written ({@code AnyPut.create}, the mapper's {@code put}), the
- * keys are ignored: each value is written at its own {@code version()}. The writer applies the same rule, so it never writes a
- * row it cannot read back: before anything is sent it rejects, with the same {@link IllegalArgumentException}, a value to be
- * written whose version the key type cannot hold, every value of an unsupported key type, and a value left to the server
- * ({@code HBaseColumn.valueOf(value)} without a version, stored at the current time) under an {@code Integer},
- * {@code Short}, {@code Byte} or {@code Float} key, which cannot hold a current timestamp.</p>
+ * <p><b>Versioned properties:</b> an {@link HBaseColumn} property reads the latest version of its cell, a
+ * {@code Collection<HBaseColumn<T>>} property every version, and a {@code Map<K, HBaseColumn<T>>} property every version under
+ * a key made from it. When a timestamp occurs more than once, the last value encountered wins, both within a legacy
+ * collection cell and across cells. The declared key type {@code K} of a map decides what its versions (cell timestamps, in
+ * epoch milliseconds) become:</p>
+ * <ul>
+ *   <li>{@code Long}, {@code Object}, {@code Number} and any other type a {@code Long} is an instance of keep the
+ *       {@code Long};</li>
+ *   <li>{@code String} or {@code CharSequence} gets its decimal text;</li>
+ *   <li>{@code BigInteger} and {@code BigDecimal} get the same number;</li>
+ *   <li>{@code Integer}, {@code Short}, {@code Byte}, {@code Double} and {@code Float} get the same number, and a version that
+ *       the type cannot hold exactly fails the read with {@link IllegalArgumentException} (two versions never share a
+ *       key);</li>
+ *   <li>{@code java.util.Date}, {@code java.sql.Date}, {@code java.sql.Time}, {@code java.sql.Timestamp}, {@code Instant},
+ *       {@code Calendar}/{@code GregorianCalendar}, {@code ZonedDateTime}, {@code OffsetDateTime} and {@code LocalDateTime} get
+ *       the instant of those milliseconds (in UTC where the type has a zone or none);</li>
+ *   <li>any other key type fails the read of such a cell with {@link IllegalArgumentException} naming the property and its key
+ *       type.</li>
+ * </ul>
+ * <p>A {@code TreeMap}, {@code SortedMap}, {@code NavigableMap}, {@code ConcurrentSkipListMap},
+ * {@code ConcurrentNavigableMap}, {@code ImmutableSortedMap} or {@code ImmutableNavigableMap} property keeps its entries in
+ * version order, also with {@code String} or {@code CharSequence} keys (ordered by the number they spell).</p>
+ *
+ * <p>When such a map is written ({@code AnyPut.create}, the mapper's {@code put}), its keys are ignored: each value is written
+ * at its own {@code version()}. The writer applies the same rules, so it never writes a row it cannot read back. Before
+ * anything is sent it rejects, with the same {@link IllegalArgumentException}, a value whose version the key type cannot hold,
+ * every value of an unsupported key type, and a value left to the server ({@code HBaseColumn.valueOf(value)} without a version,
+ * stored at the current time) under an {@code Integer}, {@code Short}, {@code Byte} or {@code Float} key, which cannot hold a
+ * current timestamp. Versions before 2.9.4 read every such map with {@code Long} keys and wrote any, so a row they stored for a
+ * property with another key type may now fail to read. Declare such a property with {@code Long} (or {@code Object} or
+ * {@code Number}) keys to read it.</p>
  *
  * <p>Version expansion requires an explicit {@code HBaseColumn<T>} element or value argument on the property
  * and that type as the actual element or value. A field declared as {@code History} where
@@ -297,11 +319,6 @@ import com.landawn.abacus.util.stream.Stream;
  * {@code HBaseColumn<String>}. Such a cell is read as one version at the cell's timestamp holding the whole text, so
  * the embedded versions are not recovered. Other value types that reject the text still fall back to the legacy
  * decoding and receive the embedded versions separately.</p>
- *
- * <p><b>Migration:</b> earlier versions read every such map with {@code Long} keys whatever key type it declared (and wrote any),
- * so a row they stored for a property with another key type may now fail to read (a timestamp version under an
- * {@code Integer} key, or a {@code Boolean}, enum, {@code LocalDate}, {@code UUID}, ... key type); declare such a property with
- * {@code Long} (or {@code Object}/{@code Number}) keys to read it.</p>
  *
  * <h2>Asynchronous access</h2>
  * <p>{@link #async()} exposes an {@link AsyncHBaseExecutor} that wraps the same operations
@@ -421,19 +438,120 @@ public final class HBaseExecutor implements AutoCloseable {
             }
 
             final PropInfo key = name == null ? null : ContainerTypes.boundedProperty(entityInfo, entityInfo.getPropInfo(name));
-            final RowMapperMeta<T> result = new RowMapperMeta<>(type, entityInfo, key, getRowKeyType(key), buildReadFamilies(entityInfo, setter));
+            final RowMapperMeta<T> result = new RowMapperMeta<>(type, entityInfo, null, key, key == null ? null : CellDecoder.of(getRowKeyType(key)),
+                    buildReadFamilies(entityInfo, setter));
             reader = result;
             return result;
         }
     }
 
-    private record ReadColumn(PropInfo property, boolean contested) {
+    // Exactly one of column and nested is set. nested: the property is a bean flattened into the columns of its family.
+    private record ReadColumn(PropInfo property, PropertyColumn column, NestedBean nested, boolean contested) {
+        static ReadColumn of(final BeanInfo entityInfo, final PropInfo property) {
+            final PropInfo bounded = ContainerTypes.boundedProperty(entityInfo, property);
+            return property.columnName.isEmpty() && property.jsonXmlType.isBean() ? new ReadColumn(property, null, new NestedBean(bounded), false)
+                    : new ReadColumn(property, new PropertyColumn(entityInfo, bounded), null, false);
+        }
+
+        ReadColumn asContested() {
+            return new ReadColumn(property, column, nested, true);
+        }
+
         boolean flattened() {
-            return property.columnName.isEmpty() && property.jsonXmlType.isBean();
+            return nested != null;
         }
 
         boolean acceptsNested(final String qualifier) {
             return !qualifier.isEmpty() && flattened() && nestedNames(property.jsonXmlType.javaType()).containsKey(qualifier);
+        }
+    }
+
+    // What the cells of one property are decoded as, resolved once per mapper instead of once per cell. There is one instance
+    // per property of a bean, whatever the number of its aliases, so BeanCells groups the cells of a row by identity.
+    private static final class PropertyColumn {
+        final PropInfo property;
+        final boolean writable;
+        // For an HBaseColumn property or a collection or map of them: decodes the value of one version.
+        final CellDecoder<?> decoder;
+        final boolean versioned;
+        // Whether every version is kept (a collection or map), not only the newest one.
+        final boolean multiVersion;
+        final Type<?> legacyType;
+        final VersionKeyKind keyKind;
+
+        PropertyColumn(final BeanInfo beanInfo, final PropInfo property) {
+            final Type<?> type = property.jsonXmlType;
+            final Type<?> valueType = versionedValueType(type);
+            this.property = property;
+            writable = !property.isSkippedOnWrite();
+            versioned = valueType != null;
+            multiVersion = versioned && type.javaType() != HBaseColumn.class;
+            decoder = versioned ? CellDecoder.of(valueType) : CellDecoder.of(type);
+            legacyType = versioned ? legacyVersionedType(beanInfo, property) : null;
+            keyKind = multiVersion && type.isMap() ? versionKeyKindOf(versionKeyClass(property)) : null;
+        }
+
+        Object decode(final Cell cell) {
+            return versioned ? decodeVersionedCell(cell, decoder, legacyType) : decoder.decode(cell);
+        }
+    }
+
+    // A bean property flattened into its own family, with the columns of its properties.
+    private static final class NestedBean {
+        final PropInfo property;
+        final BeanInfo beanInfo;
+        private final Map<String, PropertyColumn> columns; // by property name
+        private final Map<String, String> names; // property name by qualifier
+
+        NestedBean(final PropInfo property) {
+            final Class<?> beanClass = property.jsonXmlType.javaType();
+            this.property = property;
+            beanInfo = getNestedBeanInfo(property, beanClass);
+            names = nestedNames(beanClass);
+            columns = HashMap.newHashMap(beanInfo.propInfoList.size());
+            for (final PropInfo field : beanInfo.propInfoList) {
+                columns.put(field.name, new PropertyColumn(beanInfo, ContainerTypes.boundedProperty(beanInfo, field)));
+            }
+        }
+
+        PropertyColumn resolve(final String qualifier) {
+            final String name = names.get(qualifier);
+            if (name != null) {
+                return columns.get(name);
+            }
+            // The bean metadata also knows aliases and other spellings of its property names.
+            final PropInfo field = beanInfo.getPropInfo(qualifier);
+            return field == null ? null : columns.get(field.name);
+        }
+    }
+
+    // How the bytes of a cell or a row key become a T. The checks walk wrapper levels and type flags, so a mapper makes them once.
+    private record CellDecoder<T>(Type<T> type, boolean binary, boolean number, boolean structured) {
+        static <T> CellDecoder<T> of(final Type<T> type) {
+            final Class<?> cls = type.javaType();
+            final Class<?> leaf = valueClass(type);
+            return new CellDecoder<>(type, leaf == byte[].class || leaf == ByteBuffer.class, leaf == Number.class, type.isBean() || type.isMap()
+                    || type.isCollection() || cls == Iterable.class || type.isObjectArray() || cls == HBaseColumn.class || isObjectWrapperClass(cls));
+        }
+
+        T decode(final Cell cell) {
+            // For off-heap cells getValueArray() already copies the payload. Clone binary values directly from
+            // the cell so we only allocate the detached array returned to the caller.
+            return binary ? type.javaType().cast(toBinaryValue(type, CellUtil.cloneValue(cell), true)) : decodeText(getValueString(cell), false);
+        }
+
+        T decodeText(final String text, final boolean rowKey) {
+            if (number) {
+                return type.javaType().cast(rowKey ? TypedJson.readExact(text, type) : wrapValue(type, NumberText.parseStored(text)));
+            } else if (structured) {
+                // Cell text comes from the value codec, including its non-finite number spellings. Only
+                // row keys require every numeric token and the original encounter order on re-encoding.
+                return type.javaType().cast(rowKey ? TypedJson.readExact(text, type) : TypedJson.readStored(text, type));
+            } else {
+                // Type.valueOf already returns T, including boxed values for primitive targets such as
+                // int.class. Class.cast would reject those values on a primitive class token.
+                return type.valueOf(text);
+            }
         }
     }
 
@@ -773,7 +891,7 @@ public final class HBaseExecutor implements AutoCloseable {
                 continue;
             }
 
-            final ReadColumn binding = new ReadColumn(propInfo, false);
+            final ReadColumn binding = ReadColumn.of(entityInfo, propInfo);
             registerCellWriters(writers, binding, defaultColumnFamilyName, fixedFamily);
 
             final List<String> families;
@@ -968,7 +1086,7 @@ public final class HBaseExecutor implements AutoCloseable {
     private static void recordWriter(final Map<String, ReadColumn> writers, final String qualifier, final ReadColumn writer) {
         // A family variant can be absent from the earlier field index. Keep the first actual
         // writer in reserve so a contested name can never resolve to no owner at all.
-        writers.merge(qualifier, writer, (first, next) -> first == next || first.contested ? first : new ReadColumn(first.property, true));
+        writers.merge(qualifier, writer, (first, next) -> first == next || first.contested ? first : first.asContested());
     }
 
     // Use the same name resolution without loading another entity's full mapping. This
@@ -1054,9 +1172,8 @@ public final class HBaseExecutor implements AutoCloseable {
             return direct;
         }
 
-        // The cell itself does not identify the writing policy. Preserve the previous reader's
-        // preference for a matching fallback bean, then the first matching flattened bean in
-        // declaration order (not HashMap iteration order).
+        // The cell itself does not identify the writing policy. Prefer a matching fallback bean, then
+        // the first matching flattened bean in declaration order (not HashMap iteration order).
         if (fallback != null && fallback.acceptsNested(qualifier)) {
             return fallback;
         }
@@ -1235,88 +1352,93 @@ public final class HBaseExecutor implements AutoCloseable {
     /**
      * Converts a single HBase {@link Result} into an instance of {@code targetType}.
      *
-     * <p>For JavaBean targets the row key populates the registered or discovered key property.
-     * Every cell, including the first, is matched to a property by family and qualifier. Cells whose family,
-     * qualifier, or field name cannot be resolved are silently ignored without creating nested
-     * bean instances, and so are cells of read-only properties - no setter and no writable field, such as a
-     * getter-only computed property or a field-backed getter-only property under {@code @AccessFieldByMethod} - whose
-     * values {@link AnyPut#create(Object)} writes but which cannot be assigned. Only that write path decides: a
-     * {@code @JsonXmlField(direction = SERIALIZE_ONLY)} property that has a setter is still written on read (as in
-     * DynamoDB item mapping), and a read-only property is still skipped when its field declares
-     * {@code DESERIALIZE_ONLY}. The one exception is a read-only mutable nested bean that is flattened into its own column
-     * family (the family is the nested bean property, the qualifiers are its properties) and held by a field. A field-backed
-     * property is read-only only under {@code @AccessFieldByMethod} (on the field or the class) and without a setter. The
-     * cells are written into the instance its field holds, which needs no setter, whatever its getter returns (a getter that
-     * returns a copy, or builds a new view on each call, would hand out an instance the property cannot be assigned); when
-     * the field holds {@code null} the whole family is skipped and the rest of the row is still read (a read-only immutable
-     * nested bean cannot be filled in place, so its family is always skipped). Where the field cannot be made accessible (a
-     * class of a module that does not open its package), its getter is read instead, and the cells are lost if that returns
-     * a copy. Without {@code @AccessFieldByMethod} a field-backed property is not read-only: it is read through its field, whatever
-     * its getter returns, so the instance the field holds is filled in place. Otherwise, too, a flattened mutable nested bean
-     * that the property of a mutable entity already holds is filled in place (the instance the property returns at the row's
-     * first cell of that bean: its field's, or its getter's when it has no field or is under {@code @AccessFieldByMethod}; if
-     * the property returns another instance after the last cell, as such a getter that copies or builds a new view on each
-     * call does, the filled one is assigned to it through its setter), and any other flattened nested bean is created for
-     * the row and assigned to its property once, after the last cell of the row, so a setter or builder method that copies
-     * its argument receives it complete. Such a nested bean may be immutable (a record, or a bean built through its
-     * constructor or builder): it is built from its cells, and a nested property without a cell gets its default value or,
-     * only when the owning entity is mutable, the value it has in the instance the property already holds (the nested
-     * value that the builder or constructor of an immutable entity starts with is not consulted). A generic nested bean is read with the type arguments its property declares (the {@code R right} of a
-     * {@code Pair<String, Integer>} property is read as an {@code Integer}); one declared with a wildcard or an unresolved
-     * type variable is read as its class declares it. A read-only nested bean mapped as a single {@code @Column} cell is
-     * skipped like any other read-only property. The row-key property always receives the key of the row, decoded as its
-     * declared type (for a property declared with a type variable
-     * of a generic superclass, as the type {@code targetType} binds it to). A property without a cell, such
-     * as one that was {@code null} or an empty value wrapper (empty {@code Optional}/{@code Nullable}/{@code OptionalInt}
-     * and the like, a {@code Holder} of {@code null}) when {@link AnyPut#create(Object)} wrote the row, is not assigned and
-     * keeps the value a new instance has. An empty qualifier maps a
-     * scalar property stored directly in its family; it does not select a property inside a
-     * flattened nested bean. For a scalar or {@link HBaseColumn}, the first cell of each physical column is its newest
-     * in HBase order. If several naming policies left cells for the same property, the greatest timestamp wins, with
-     * ties going to the later alias in encounter order. Versioned collections and maps combine versions from all matching
-     * columns. When multiple cells contribute to a versioned property, even under one qualifier,
-     * timestamps inside older serialized containers participate in the merge. The last value encountered
-     * for a timestamp wins, including aliases, duplicate coordinates in a client-built result and
-     * overlapping serialized versions. For a single serialized map, the last value for each embedded timestamp
-     * wins even when the original map keys differ. A list decoded from a single serialized cell keeps
-     * each timestamp in its first position with its last value. A generic property that can hold
-     * either format must decode every cell, including superseded aliases. A value type that accepts any
-     * text ({@code String}, {@code Object}) reads an earlier single text cell holding a collection as one
-     * version at the cell's timestamp containing that whole text; its embedded versions are not recovered.
-     * An unreadable cell fails the
-     * conversion because its physical timestamp cannot identify all the versions its contents might supply.
-     * Merged lists and insertion-ordered containers receive the newest version first. A map holds each version under
-     * its timestamp converted to the key type it declares ({@code String} keys hold its decimal text, {@code Date} keys
-     * that instant, and so on). A custom comparator must distinguish different timestamps,
-     * including timestamps inside a serialized collection. See "Versioned properties"
-     * in the class documentation for supported types and conversions. Standard {@link CopyOnWriteArrayList} and
-     * {@link CopyOnWriteArraySet} containers are filled in bulk. An {@link ArrayBlockingQueue} is created with
-     * a capacity equal to the number of decoded versions, with a minimum of one for an empty legacy cell.</p>
+     * <p>For JavaBean targets every cell, including the first, is matched to a property by family and qualifier, and the
+     * row key populates the registered or discovered key property. A property without a cell is not assigned and keeps the
+     * value a new instance has. {@link AnyPut#create(Object)} writes no cell for a property that is {@code null} or an empty
+     * value wrapper (an empty {@code Optional}, {@code Nullable}, {@code OptionalInt} and the like, a {@code Holder} of
+     * {@code null}).</p>
      *
      * <p>Raw JavaBean classes retain their declared generic bounds. For example, a property of type
      * {@code T extends List<Long>} receives {@code Long} elements even when a stored number fits in an integer.</p>
      *
-     * <p>When only one property writes a cell across all naming policies, the reader routes it to that property. For
-     * example, a nested {@code id} can share the row key's name because the row key is never written as a cell. If several
-     * properties can write the same cell, only one can read it back. A direct qualifier mapping takes precedence, followed
-     * by a matching nested bean in the family. If neither identifies a property, the first declared writer receives the
-     * cell. For a qualifier with no known writer or direct mapping, the first declared nested bean with an exact property
-     * or {@code @Column} name takes precedence over a naming variant.</p>
+     * <p><b>Row key:</b> the key property always receives the key of the row, decoded as its declared type (for a property
+     * declared with a type variable of a generic superclass, as the type {@code targetType} binds it to). Structured keys use
+     * their declared generic types. After construction and all cell assignments, the key getter used by
+     * {@link AnyPut#create(Object)} on the actual entity class must reproduce the original nonempty row bytes. A getter or
+     * setter that normalizes the key to different bytes fails the read. Use {@code String} for keys with padding or
+     * noncanonical text formats and {@code byte[]} for arbitrary binary keys.</p>
      *
-     * <p>For a single-value target a non-empty {@link Result} must contain exactly one cell.
-     * {@code byte[]} and {@link ByteBuffer} receive a copy of its raw bytes. A target declared as
-     * {@link Number} (including wrapped and versioned values) infers an integral or decimal type from
-     * the stored text and retains significant digits that would be lost in a {@code double}. After
-     * construction and all cell assignments, the key getter used by {@link AnyPut#create(Object)} on
-     * the actual entity class must reproduce the original nonempty row bytes. A getter or setter that
-     * normalizes the key to different bytes fails the read. Use {@code String} for keys with padding or noncanonical
-     * text formats and {@code byte[]} for arbitrary binary keys. Structured keys use their declared generic
-     * types. Other text values use {@link Type#valueOf(String)}. Map targets are rejected. An {@link HBaseColumn} target
-     * is read from its cell's {@code "version:value"} text, the form {@code AnyPut.addColumn(family, qualifier, value)}
-     * writes for an {@code HBaseColumn} value. Unlike an {@code HBaseColumn} property of an entity, it never takes the
-     * cell's timestamp as its version: a bare value whose text happens to match {@code "<version>:<value>"} (such as
-     * {@code 7:abc}) is read as version 7 whatever the cell timestamp is, a zero-length cell reads as {@code null}, and
-     * other bare text (one an entity property wrote, such as {@code abc}) fails with {@link IllegalArgumentException}.</p>
+     * <p><b>Skipped cells:</b> a cell whose family, qualifier or field name cannot be resolved is silently ignored, without
+     * creating a nested bean. So is a cell of a read-only property, whose value {@link AnyPut#create(Object)} writes but which
+     * cannot be assigned: a property without a setter and without a writable field, such as a getter-only computed property, or
+     * a field-backed getter-only property under {@code @AccessFieldByMethod} (on the field or the class). Only that write path
+     * decides: a {@code @JsonXmlField(direction = SERIALIZE_ONLY)} property that has a setter is still assigned (as in
+     * DynamoDB item mapping), and a read-only property is still skipped when its field declares {@code DESERIALIZE_ONLY}. A
+     * read-only nested bean mapped as a single {@code @Column} cell is skipped like any other read-only property.</p>
+     *
+     * <p><b>Flattened nested beans:</b> a nested bean without {@code @Column} is read from the cells of its column family,
+     * whose qualifiers name its properties. (An empty qualifier maps a scalar property stored directly in its family. It does
+     * not select a property inside a nested bean.) It is read in one of these ways:</p>
+     * <ul>
+     *   <li>A mutable nested bean that the property of a mutable entity already holds is filled in place. The instance is the
+     *       one the property returns at the row's first cell of that bean: its field's, or its getter's when it has no field or
+     *       is under {@code @AccessFieldByMethod}. If the property returns another instance after the last cell, as a getter
+     *       that copies or builds a new view on each call does, the filled one is assigned to it through its setter.</li>
+     *   <li>A read-only property is filled only if it is backed by a field that holds a mutable instance. The instance is read
+     *       from the field, whatever the getter returns, and needs no setter. When the field holds {@code null} or the nested
+     *       bean is immutable, the whole family is skipped and the rest of the row is still read. Where the field cannot be
+     *       made accessible (a class of a module that does not open its package), the getter is read instead, and the cells are
+     *       lost if that returns a copy.</li>
+     *   <li>Any other nested bean is created for the row and assigned to its property once, after the last cell of the row, so
+     *       a setter or builder method that copies its argument receives it complete. It may be immutable (a record, or a bean
+     *       built through its constructor or builder): a nested property without a cell then gets its default value or, only
+     *       when the owning entity is mutable, the value it has in the instance the property already holds.</li>
+     * </ul>
+     * <p>A generic nested bean is read with the type arguments its property declares: the {@code R right} of a
+     * {@code Pair<String, Integer>} property is read as an {@code Integer}. One declared with a wildcard or an unresolved type
+     * variable is read as its class declares it.</p>
+     *
+     * <p><b>Several cells for one property:</b> for a scalar or {@link HBaseColumn}, the first cell of each physical column is
+     * its newest in HBase order. If several naming policies left cells for the same property, the greatest timestamp wins, with
+     * ties going to the later alias in encounter order.</p>
+     *
+     * <p>Versioned collections and maps combine the versions from all matching columns, newest first in lists and
+     * insertion-ordered containers. The last value encountered for a timestamp wins, including aliases, duplicate coordinates
+     * in a client-built result and versions inside older serialized containers. A generic property that can hold
+     * either format must decode every cell, including superseded aliases: an unreadable cell fails the conversion, because its
+     * physical timestamp cannot identify all the versions its contents might supply. When the property has a single cell, a
+     * list serialized in it keeps each timestamp in its first position with its last value, and a serialized map keeps the last
+     * value for each embedded timestamp even when the original map keys differ. A value type that accepts any text
+     * ({@code String}, {@code Object}) reads such a serialized cell as one version at the cell's timestamp containing that whole
+     * text; its embedded versions are not recovered.</p>
+     *
+     * <p>A map holds each version under its timestamp converted to the key type it declares ({@code String} keys hold its
+     * decimal text, {@code Date} keys that instant, and so on). A custom comparator must distinguish different timestamps,
+     * including timestamps inside a serialized collection. See "Versioned properties" in the class documentation for supported
+     * types and conversions. Standard {@link CopyOnWriteArrayList} and {@link CopyOnWriteArraySet} containers are filled in
+     * bulk. An {@link ArrayBlockingQueue} is created with a capacity equal to the number of decoded versions, with a minimum of
+     * one for an empty legacy cell.</p>
+     *
+     * <p><b>Several properties for one cell:</b> when only one property writes a cell across all naming policies, the reader
+     * routes it to that property. For example, a nested {@code id} can share the row key's name because the row key is never
+     * written as a cell. If several properties can write the same cell, only one can read it back. A direct qualifier mapping
+     * takes precedence, followed by a matching nested bean in the family. If neither identifies a property, the first declared
+     * writer receives the cell. For a qualifier with no known writer or direct mapping, the first declared nested bean with an
+     * exact property or {@code @Column} name takes precedence over a naming variant.</p>
+     *
+     * <p><b>Single-value targets:</b> a non-empty {@link Result} must contain exactly one cell.</p>
+     * <ul>
+     *   <li>{@code byte[]} and {@link ByteBuffer} receive a copy of its raw bytes.</li>
+     *   <li>A target declared as {@link Number} (including wrapped and versioned values) infers an integral or decimal type
+     *       from the stored text and retains significant digits that would be lost in a {@code double}.</li>
+     *   <li>An {@link HBaseColumn} target is read from its cell's {@code "version:value"} text, the form
+     *       {@code AnyPut.addColumn(family, qualifier, value)} writes for an {@code HBaseColumn} value. Unlike an
+     *       {@code HBaseColumn} property of an entity, it never takes the cell's timestamp as its version: a bare value whose
+     *       text happens to match {@code "<version>:<value>"} (such as {@code 7:abc}) is read as version 7 whatever the cell
+     *       timestamp is, a zero-length cell reads as {@code null}, and other bare text (one an entity property wrote, such as
+     *       {@code abc}) fails with {@link IllegalArgumentException}.</li>
+     *   <li>Other text values use {@link Type#valueOf(String)}. {@link Map} targets are rejected.</li>
+     * </ul>
      *
      * <p>Conversion reads the cells through {@code result.cellScanner()}, which resets and then
      * advances the {@link Result}'s single internal cell cursor; the same {@code Result} instance
@@ -1399,7 +1521,7 @@ public final class HBaseExecutor implements AutoCloseable {
         }
 
         try {
-            return type.isBean() ? readBean(resolveRowMapperMeta(targetType, type), result) : readScalar(type, result);
+            return type.isBean() ? readBean(resolveRowMapperMeta(targetType, type), result) : readScalar(CellDecoder.of(type), result);
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -1412,27 +1534,28 @@ public final class HBaseExecutor implements AutoCloseable {
     }
 
     private static <T> T toValue(final RowMapperMeta<T> meta, final Result result) throws IOException {
-        // Batch reads ignore missing rows, so unsupported types are rejected on the first
-        // row to be converted. A single-row request validates before its empty check.
+        // Batch reads skip missing rows, so an unsupported type is rejected on the first row to be
+        // converted. A single-row request validates before its empty check.
         checkResultType(meta.type);
         if (result.isEmpty()) {
             return meta.type.defaultValue();
         }
 
-        return meta.entityInfo == null ? readScalar(meta.type, result) : readBean(meta, result);
+        return meta.entityInfo == null ? readScalar(meta.scalarDecoder, result) : readBean(meta, result);
     }
 
-    private static <T> T readScalar(final Type<T> type, final Result result) throws IOException {
+    private static <T> T readScalar(final CellDecoder<T> decoder, final Result result) throws IOException {
         final CellScanner cellScanner = result.cellScanner();
         if (!cellScanner.advance()) {
-            return type.defaultValue();
+            return decoder.type.defaultValue();
         }
 
-        final T value = getCellValue(cellScanner.current(), type);
+        final T value = decoder.decode(cellScanner.current());
         if (cellScanner.advance()) {
             final Cell extraCell = cellScanner.current();
-            throw new IllegalArgumentException("Cannot convert a result with more than one cell to class: " + ClassUtil.getCanonicalClassName(type.javaType())
-                    + ". Found unexpected extra column: " + getFamilyString(extraCell) + ":" + getQualifierString(extraCell));
+            throw new IllegalArgumentException(
+                    "Cannot convert a result with more than one cell to class: " + ClassUtil.getCanonicalClassName(decoder.type.javaType())
+                            + ". Found unexpected extra column: " + getFamilyString(extraCell) + ":" + getQualifierString(extraCell));
         }
 
         return value;
@@ -1440,8 +1563,8 @@ public final class HBaseExecutor implements AutoCloseable {
 
     private static <T> T readBean(final RowMapperMeta<T> meta, final Result result) throws IOException {
         final Object entity = meta.entityInfo.createBeanResult();
-        final BeanCells root = new BeanCells(entity, meta.entityInfo, false);
-        Map<PropInfo, BeanCells> children = null;
+        final BeanCells root = new BeanCells(entity, false);
+        Map<NestedBean, BeanCells> children = null;
 
         final CellScanner scanner = result.cellScanner();
         // A native Result scans its own backing array in order. Retain the scanner for
@@ -1457,17 +1580,16 @@ public final class HBaseExecutor implements AutoCloseable {
         while (scanner.advance()) {
             index++;
             final Cell cell = scanner.current();
-            if (previous == null && meta.rowKeyType != null) {
+            if (previous == null && meta.rowKeyDecoder != null) {
                 keyCell = cell;
-                final Class<?> leaf = valueClass(meta.rowKeyType);
                 final Object key;
-                if (leaf == byte[].class || leaf == ByteBuffer.class) {
+                if (meta.rowKeyDecoder.binary) {
                     // Keys never use the legacy binary cell escape. Retain the physical bytes for
                     // comparison even if the setter mutates its private copy of the decoded key.
-                    key = toBinaryValue(meta.rowKeyType, CellUtil.cloneRow(cell), false);
+                    key = toBinaryValue(meta.rowKeyDecoder.type, CellUtil.cloneRow(cell), false);
                 } else {
                     keyText = getRowKeyString(cell);
-                    key = readText(keyText, meta.rowKeyType, leaf, true);
+                    key = meta.rowKeyDecoder.decodeText(keyText, true);
                 }
 
                 if (meta.entityInfo.isImmutable) {
@@ -1501,50 +1623,48 @@ public final class HBaseExecutor implements AutoCloseable {
                 continue;
             }
 
-            final PropInfo property = ContainerTypes.boundedProperty(meta.entityInfo, binding.property);
-            if (!binding.flattened()) {
-                if (!property.isSkippedOnWrite()) {
-                    versions = root.add(property, cell, row, index);
+            final NestedBean nested = binding.nested;
+            if (nested == null) {
+                if (binding.column.writable) {
+                    versions = root.add(binding.column, cell, row, index);
                 }
                 continue;
             }
 
             // The empty qualifier belongs to a scalar. A field-backed read-only bean
             // can still receive its own cells if it already holds a mutable instance.
-            if (qualifier.isEmpty() || property.field == null && property.isSkippedOnWrite()) {
+            if (qualifier.isEmpty() || nested.property.field == null && nested.property.isSkippedOnWrite()) {
                 continue;
             }
 
-            BeanCells child = children == null ? null : children.get(property);
-            final Class<?> childClass = property.jsonXmlType.javaType();
-            final BeanInfo childInfo = child == null ? getNestedBeanInfo(property, childClass) : child.beanInfo;
-            final PropInfo field = ContainerTypes.boundedProperty(childInfo, childInfo.getPropInfo(nestedNames(childClass).getOrDefault(qualifier, qualifier)));
-            if (field == null || field.isSkippedOnWrite()) {
+            final PropertyColumn column = nested.resolve(qualifier);
+            if (column == null || !column.writable) {
                 continue;
             }
 
+            BeanCells child = children == null ? null : children.get(nested);
             if (child == null) {
-                child = nestedBeanCells(meta.entityInfo, entity, property, childInfo);
+                child = nestedBeanCells(meta.entityInfo, entity, nested);
                 if (child == null) {
                     continue;
                 }
                 if (children == null) {
                     children = new LinkedHashMap<>(4);
                 }
-                children.put(property, child);
+                children.put(nested, child);
             }
-            versions = child.add(field, cell, row, index);
+            versions = child.add(column, cell, row, index);
         }
 
         root.assign();
         if (children != null) {
             // Assign complete beans because setters and builders can copy their arguments.
             for (final var entry : children.entrySet()) {
-                final PropInfo property = entry.getKey();
+                final PropInfo property = entry.getKey().property;
                 final BeanCells child = entry.getValue();
                 child.assign();
                 if (!child.held) {
-                    property.setPropValue(entity, child.beanInfo.finishBeanResult(child.target));
+                    property.setPropValue(entity, entry.getKey().beanInfo.finishBeanResult(child.target));
                 } else if (!property.isSkippedOnWrite() && property.getPropValue(entity) != child.target) {
                     // A getter may return a fresh copy each time.
                     property.setPropValue(entity, child.target);
@@ -1561,17 +1681,19 @@ public final class HBaseExecutor implements AutoCloseable {
                     : bean.getClass() == meta.type.javaType() ? meta.rowKeyProperty.getMethod : getRowKeyGetMethod(bean.getClass());
             if (getter == null || !matchesRowKey(keyCell, keyText, Beans.getPropValue(bean, getter))) {
                 throw new IllegalArgumentException(
-                        "The " + meta.rowKeyType.name() + " property cannot preserve this row key. Use a String for text or byte[] for binary keys");
+                        "The " + meta.rowKeyDecoder.type.name() + " property cannot preserve this row key. Use a String for text or byte[] for binary keys");
             }
         }
         return bean;
     }
 
-    private static BeanCells nestedBeanCells(final BeanInfo parent, final Object entity, final PropInfo property, final BeanInfo info) {
+    private static BeanCells nestedBeanCells(final BeanInfo parent, final Object entity, final NestedBean nested) {
+        final PropInfo property = nested.property;
+        final BeanInfo info = nested.beanInfo;
         if (!parent.isImmutable && !info.isImmutable) {
             final Object held = getHeldNestedBean(property, entity);
             if (held != null) {
-                return new BeanCells(held, info, true);
+                return new BeanCells(held, true);
             }
         }
         if (property.isSkippedOnWrite()) {
@@ -1593,67 +1715,52 @@ public final class HBaseExecutor implements AutoCloseable {
                 }
             }
         }
-        return new BeanCells(target, info, false);
+        return new BeanCells(target, false);
     }
 
     // Group by the destination within one bean. A naming-policy migration can leave several
     // physical columns for one property, and two properties may hold beans of the same class.
     private static final class BeanCells {
         final Object target;
-        final BeanInfo beanInfo;
         final boolean held;
-        private final Map<PropInfo, Object> columns = new LinkedHashMap<>(4);
+        // A Cell, or a VersionedColumn if the property keeps every version, in the order the properties are first seen.
+        private final Map<PropertyColumn, Object> columns = new LinkedHashMap<>();
 
-        BeanCells(final Object target, final BeanInfo beanInfo, final boolean held) {
+        BeanCells(final Object target, final boolean held) {
             this.target = target;
-            this.beanInfo = beanInfo;
             this.held = held;
         }
 
-        VersionedColumn add(final PropInfo property, final Cell cell, final Cell[] row, final int index) {
-            final Object existing = columns.get(property);
-            if (existing instanceof final VersionedColumn versions) {
-                versions.merge(cell, index);
-                return versions;
-            }
-            if (existing instanceof final Cell first) {
+        VersionedColumn add(final PropertyColumn column, final Cell cell, final Cell[] row, final int index) {
+            if (!column.multiVersion) {
+                // Decode the winning cell once, after all aliases have been seen.
+                final Cell first = (Cell) columns.putIfAbsent(column, cell);
                 // A client-built Result may interleave versions of the same column. Keep
                 // its first cell, comparing timestamps only across different columns.
-                if (cell.getTimestamp() >= first.getTimestamp() && !CellUtil.matchingColumn(first, cell)) {
-                    columns.put(property, cell);
+                if (first != null && cell.getTimestamp() >= first.getTimestamp() && !CellUtil.matchingColumn(first, cell)) {
+                    columns.put(column, cell);
                 }
                 return null;
             }
 
-            final Type<?> type = property.jsonXmlType;
-            final Type<?> valueType = versionedValueType(type);
-            if (valueType == null || type.javaType() == HBaseColumn.class) {
-                // Decode the winning cell once, after all aliases have been seen.
-                columns.put(property, cell);
-                return null;
+            final VersionedColumn existing = (VersionedColumn) columns.get(column);
+            if (existing != null) {
+                existing.merge(cell, index);
+                return existing;
             }
 
-            final VersionedColumn versions = new VersionedColumn(cell, row, index, property, valueType, legacyType(property));
-            columns.put(property, versions);
+            final VersionedColumn versions = new VersionedColumn(cell, row, index, column);
+            columns.put(column, versions);
             return versions;
-        }
-
-        private Type<?> legacyType(final PropInfo property) {
-            return legacyVersionedType(beanInfo, property);
         }
 
         void assign() {
             for (final var entry : columns.entrySet()) {
-                final PropInfo property = entry.getKey();
                 if (entry.getValue() instanceof final VersionedColumn versions) {
                     versions.assign(target);
                 } else {
-                    final Cell cell = (Cell) entry.getValue();
-                    final Type<?> type = property.jsonXmlType;
-                    final Object value = type.javaType() == HBaseColumn.class && type.elementType() != null
-                            ? decodeVersionedCell(cell, type.elementType(), legacyType(property))
-                            : getCellValue(cell, type);
-                    property.setPropValue(target, value);
+                    final PropertyColumn column = entry.getKey();
+                    column.property.setPropValue(target, column.decode((Cell) entry.getValue()));
                 }
             }
         }
@@ -1683,12 +1790,14 @@ public final class HBaseExecutor implements AutoCloseable {
         };
     }
 
-    private record RowMapperMeta<T>(Type<T> type, BeanInfo entityInfo, PropInfo rowKeyProperty, Type<?> rowKeyType, Map<String, ReadFamily> families) {
+    // entityInfo is null for a single-value type, which only uses scalarDecoder.
+    private record RowMapperMeta<T>(Type<T> type, BeanInfo entityInfo, CellDecoder<T> scalarDecoder, PropInfo rowKeyProperty, CellDecoder<?> rowKeyDecoder,
+            Map<String, ReadFamily> families) {
     }
 
     private static <T> RowMapperMeta<T> resolveRowMapperMeta(final Class<T> targetType, final Type<T> type) {
         if (!type.isBean() || Map.class.isAssignableFrom(targetType)) {
-            return new RowMapperMeta<>(type, null, null, null, null);
+            return new RowMapperMeta<>(type, null, CellDecoder.of(type), null, null, null);
         }
 
         // Root properties need the same bounds as flattened beans. Otherwise [12] in T extends List<Long> becomes List<Integer>.
@@ -1715,38 +1824,8 @@ public final class HBaseExecutor implements AutoCloseable {
     // The setter erases a generic superclass's K to Object and a List<Number> to List.
     // Use the resolved property type in both cases so a put or delete can reproduce the key.
     private static Type<?> getRowKeyType(final PropInfo rowKeyProperty) {
-        if (rowKeyProperty == null) {
-            return null;
-        }
-
         final Class<?> parameterType = rowKeyProperty.setMethod.getParameterTypes()[0];
         return parameterType.isAssignableFrom(rowKeyProperty.clazz) ? rowKeyProperty.type : N.typeOf(parameterType);
-    }
-
-    private static <T> T getCellValue(final Cell cell, final Type<T> targetType) {
-        final Class<?> leaf = valueClass(targetType);
-        if (leaf == byte[].class || leaf == ByteBuffer.class) {
-            // For off-heap cells getValueArray() already copies the payload. Clone directly from
-            // the cell so we only allocate the detached array returned to the caller.
-            final byte[] bytes = CellUtil.cloneValue(cell);
-            return targetType.javaType().cast(toBinaryValue(targetType, bytes, true));
-        }
-        return readText(getValueString(cell), targetType, leaf, false);
-    }
-
-    private static <T> T readText(final String text, final Type<T> targetType, final Class<?> leaf, final boolean rowKey) {
-        if (leaf == Number.class) {
-            return targetType.javaType().cast(rowKey ? TypedJson.readExact(text, targetType) : wrapValue(targetType, NumberText.parseStored(text)));
-        } else if (targetType.isBean() || targetType.isMap() || targetType.isCollection() || targetType.javaType() == Iterable.class
-                || targetType.isObjectArray() || targetType.javaType() == HBaseColumn.class || isObjectWrapperClass(targetType.javaType())) {
-            // Cell text comes from the value codec, including its non-finite number spellings. Only
-            // row keys require every numeric token and the original encounter order on re-encoding.
-            return targetType.javaType().cast(rowKey ? TypedJson.readExact(text, targetType) : TypedJson.readStored(text, targetType));
-        } else {
-            // Type.valueOf already returns T, including boxed values for primitive targets such as
-            // int.class. Class.cast would reject those values on a primitive class token.
-            return targetType.valueOf(text);
-        }
     }
 
     private static boolean matchesRowKey(final Cell cell, final String text, final Object value) {
@@ -1836,14 +1915,13 @@ public final class HBaseExecutor implements AutoCloseable {
      * @param bytes the cell bytes
      * @return the decoded array, or {@code null} if {@code bytes} is not the text form of a {@code byte[]}
      */
-    // WHY a hand-written scanner, not a regex: java.util.regex recurses once per repetition of a capturing group, so a pattern
-    // for this text threw StackOverflowError on a legacy cell of a few thousand elements. This scan is linear, does not
-    // recurse, and checks the canonical form directly, so the decoded array always renders back to exactly these bytes.
+    // WHY a hand-written scanner, not a regex: java.util.regex recurses once per repetition of a capturing group, so a legacy
+    // cell of a few thousand elements would overflow the stack. This scan is linear, does not recurse, and checks the
+    // canonical form directly, so the decoded array always renders back to exactly these bytes.
     static byte[] parseLegacyByteArrayText(final byte[] bytes) {
-        // WHY two scans: the output was allocated (a third of the input) before the first element was looked at, so deciding that
-        // a large binary value which merely starts with '[' and ends with ']' is NOT such text (every write of a wrapped byte[]
-        // asks, see escapeLegacyByteArrayText) allocated megabytes to throw away. The first scan validates and counts without
-        // allocating; only text that is canonical, which is rare and small, is scanned again into an array of its exact size.
+        // WHY two scans: every write of a wrapped byte[] asks this (see escapeLegacyByteArrayText), also for a large binary value
+        // that merely starts with '[' and ends with ']'. The first scan validates and counts without allocating. Only canonical
+        // text, which is rare and small, is scanned again into an array of its exact size.
         final int count = scanLegacyByteArrayText(bytes, 0, bytes.length, null);
 
         if (count < 0) {
@@ -1923,9 +2001,9 @@ public final class HBaseExecutor implements AutoCloseable {
     }
 
     // Earlier writers used erased metadata for generic roots and nested beans. If the resolved type is versioned but
-    // the erased type was not, keep the whole property type for the legacy decoder. For example, a property declared
-    // as T extends List<HBaseColumn<Long>> appeared to be a List<Object>. The writer stored all versions as one
-    // text cell at the put's timestamp. Decoding the whole list as a single Long failed with NumberFormatException.
+    // the erased type is not, returns the whole property type for the legacy decoder, otherwise null. For example, a property
+    // declared as T extends List<HBaseColumn<Long>> appeared to be a List<Object>, and the writer stored all its versions as
+    // one text cell at the put's timestamp, which is no value of a single Long version.
     private static Type<?> legacyVersionedType(final BeanInfo propBeanInfo, final PropInfo columnPropInfo) {
         final BeanInfo classBeanInfo = ParserUtil.getBeanInfo(propBeanInfo.clazz);
 
@@ -1963,26 +2041,21 @@ public final class HBaseExecutor implements AutoCloseable {
     }
 
     // Decodes a cell of a versioned property: an HBaseColumn of the cell's value at the cell's timestamp. A cell whose text is no
-    // value of valueType is, when legacyType is given (see legacyVersionedType), decoded as the text cell an earlier version wrote:
+    // value of the decoder's type is, when legacyType is given (see legacyVersionedType), decoded as the text cell an earlier version wrote:
     // the HBaseColumn, or the Collection of them, that its text holds, each at its own version. A text that is no such value
     // either fails with the original exception. A value type that accepts any text (String, Object) reads such a cell as its text.
-    // WHY a value type wrapping byte[] asks for the legacy text FIRST: its binary decoding accepts every cell, so "the value
-    // type rejects the text" never happened and the one text cell an earlier version wrote for, say, a
-    // Box<List<HBaseColumn<Optional<byte[]>>>> property (["5:[1, 2]", "3:[3]"]) was read as a single version holding the
-    // bytes of that text, stamped with the cell's timestamp. Only a cell that is EXACTLY such text is taken as one (see
+    // WHY a value type wrapping byte[] asks for the legacy text FIRST: its binary decoding accepts every cell, so it never
+    // rejects the one text cell an earlier version wrote for, say, a Box<List<HBaseColumn<Optional<byte[]>>>> property
+    // (["5:[1, 2]", "3:[3]"]). Only a cell that is EXACTLY such text is taken as one (see
     // parseLegacyVersionedText); the writer stores an array that is itself such text in the escaped form of its bytes (see
     // toVersionedValueBytes), which is canonical byte[] text and never this text, so every array this version writes still
     // reads back as itself.
     // A bare byte[] / ByteBuffer value type, and a wrapper of ByteBuffer, are NOT read that way: their cells have no escaped
     // form, so a legacy text cell cannot be told from the same bytes stored as a value, and such a cell reads as one version
-    // holding the cell's bytes. For a bare byte[] / ByteBuffer it always did. For a wrapper of ByteBuffer this loses what such
-    // a cell still held: earlier versions stored a wrapped ByteBuffer as no bytes, so the cell (["5:", "3:"]) holds the
-    // version numbers without any value, and it now reads as ONE version, at the cell's timestamp, whose buffer holds the bytes
-    // of that text (the versions 5 and 3 are gone and the value is made up). That is accepted: without an escaped form the
-    // text cannot be told from a stored buffer holding the same bytes, and reading a buffer this version wrote back as
-    // something else would be worse than misreading a cell whose values were already lost when it was written.
-    private static Object decodeVersionedCell(final Cell cell, final Type<?> valueType, final Type<?> legacyType) {
-        if (legacyType != null && isWrappedByteArrayType(valueType)) {
+    // holding the cell's bytes. For a wrapper of ByteBuffer the legacy cell (["5:", "3:"]) held version numbers without any
+    // value: misreading it is accepted, because reading back a stored buffer as something else would be worse.
+    private static Object decodeVersionedCell(final Cell cell, final CellDecoder<?> decoder, final Type<?> legacyType) {
+        if (legacyType != null && isWrappedByteArrayType(decoder.type)) {
             final byte[] bytes = CellUtil.cloneValue(cell);
             final Object legacy = parseLegacyVersionedText(bytes, legacyType);
 
@@ -1990,11 +2063,11 @@ public final class HBaseExecutor implements AutoCloseable {
                 return legacy instanceof final Map<?, ?> map ? map.values() : legacy;
             }
 
-            return HBaseColumn.valueOf(toBinaryValue(valueType, bytes, true), cell.getTimestamp());
+            return HBaseColumn.valueOf(toBinaryValue(decoder.type, bytes, true), cell.getTimestamp());
         }
 
         try {
-            return HBaseColumn.valueOf(getCellValue(cell, valueType), cell.getTimestamp());
+            return HBaseColumn.valueOf(decoder.decode(cell), cell.getTimestamp());
         } catch (final RuntimeException e) {
             if (legacyType == null) {
                 throw e;
@@ -2285,32 +2358,25 @@ public final class HBaseExecutor implements AutoCloseable {
         private int size = 1;
         private List<Cell> scattered;
         private boolean needsMerge;
-        private final PropInfo property;
-        private final Type<?> valueType;
-        private final Type<?> legacyType;
+        private final PropertyColumn column;
         private final Collection<? super HBaseColumn<?>> collection;
         private final Map<Object, HBaseColumn<?>> map;
-        private final VersionKeyKind keyKind;
 
-        VersionedColumn(final Cell first, final Cell[] row, final int start, final PropInfo property, final Type<?> valueType, final Type<?> legacyType) {
+        VersionedColumn(final Cell first, final Cell[] row, final int start, final PropertyColumn column) {
             this.row = row;
             this.start = start;
             if (row == null) {
                 scattered = new ArrayList<>(4);
                 scattered.add(first);
             }
-            this.property = property;
-            this.valueType = valueType;
-            this.legacyType = legacyType;
+            this.column = column;
 
-            if (property.jsonXmlType.isMap()) {
-                keyKind = versionKeyKindOf(versionKeyClass(property));
-                map = newVersionedMap(property, keyKind);
+            if (column.keyKind != null) {
+                map = newVersionedMap(column.property, column.keyKind);
                 collection = null;
             } else {
-                keyKind = null;
                 map = null;
-                collection = newVersionedCollection(property.jsonXmlType.javaType());
+                collection = newVersionedCollection(column.property.jsonXmlType.javaType());
             }
         }
 
@@ -2347,7 +2413,7 @@ public final class HBaseExecutor implements AutoCloseable {
         }
 
         void assign(final Object owner) {
-            final Class<?> type = property.jsonXmlType.javaType();
+            final Class<?> type = column.property.jsonXmlType.javaType();
             final boolean queue = type == ArrayBlockingQueue.class;
             final Object values;
             if (queue || collection != null && (collection.getClass() == CopyOnWriteArrayList.class || collection.getClass() == CopyOnWriteArraySet.class)) {
@@ -2368,12 +2434,12 @@ public final class HBaseExecutor implements AutoCloseable {
 
             // Finish unconditionally so all Immutable* containers (ImmutableList/Set/SortedSet/NavigableSet/Map/SortedMap/NavigableMap)
             // are wrapped cleanly while preserving any custom comparator such as VersionTextOrder.
-            property.setPropValue(owner, RowContainers.finish(values, type));
+            column.property.setPropValue(owner, RowContainers.finish(values, type));
         }
 
         private void collect(final Collection<? super HBaseColumn<?>> target) {
             if (size == 1) {
-                final Object decoded = decodeVersionedCell(cellAt(0), valueType, legacyType);
+                final Object decoded = column.decode(cellAt(0));
                 if (decoded instanceof final Collection<?> versions && versions.size() > 1) {
                     // A generated Put cannot write a timestamp twice. Apply the same last-value
                     // rule as a multi-cell merge, preserving the legacy order of distinct timestamps.
@@ -2385,14 +2451,14 @@ public final class HBaseExecutor implements AutoCloseable {
                 } else {
                     addDecoded(decoded, target, null);
                 }
-            } else if (legacyType != null) {
+            } else if (column.legacyType != null) {
                 collectPossiblySerialized(target);
             } else if (!needsMerge) {
                 if (target != null && target.getClass() == ArrayList.class) {
                     ((ArrayList<?>) target).ensureCapacity(size);
                 }
                 for (int i = 0; i < size; i++) {
-                    addDecoded(decodeVersionedCell(cellAt(i), valueType, null), target, null);
+                    addDecoded(column.decode(cellAt(i)), target, null);
                 }
             } else {
                 // HBase sorts family and qualifier before timestamp. Compare the actual timestamps
@@ -2403,7 +2469,7 @@ public final class HBaseExecutor implements AutoCloseable {
                     winners.put(cell.getTimestamp(), cell);
                 }
                 for (final Cell winner : winners.values()) {
-                    addDecoded(decodeVersionedCell(winner, valueType, null), target, null);
+                    addDecoded(column.decode(winner), target, null);
                 }
             }
         }
@@ -2417,7 +2483,7 @@ public final class HBaseExecutor implements AutoCloseable {
             final List<HBaseColumn<?>> current = needsMerge ? List.of() : new ArrayList<>(size);
             Map<Long, HBaseColumn<?>> winners = needsMerge ? new TreeMap<>(Comparator.reverseOrder()) : null;
             for (int i = 0; i < size; i++) {
-                final Object decoded = decodeVersionedCell(cellAt(i), valueType, legacyType);
+                final Object decoded = column.decode(cellAt(i));
                 if (winners == null) {
                     if (decoded instanceof final HBaseColumn<?> version) {
                         current.add(version);
@@ -2436,8 +2502,8 @@ public final class HBaseExecutor implements AutoCloseable {
         }
 
         private void addDecoded(final Object decoded, final Collection<? super HBaseColumn<?>> target, final Map<Long, HBaseColumn<?>> winners) {
-            if (decoded instanceof final HBaseColumn<?> column) {
-                addVersion(column, target, winners);
+            if (decoded instanceof final HBaseColumn<?> version) {
+                addVersion(version, target, winners);
             } else {
                 for (final Object element : (Collection<?>) decoded) {
                     if (element != null) {
@@ -2447,24 +2513,24 @@ public final class HBaseExecutor implements AutoCloseable {
             }
         }
 
-        private void addVersion(final HBaseColumn<?> column, final Collection<? super HBaseColumn<?>> target, final Map<Long, HBaseColumn<?>> winners) {
+        private void addVersion(final HBaseColumn<?> version, final Collection<? super HBaseColumn<?>> target, final Map<Long, HBaseColumn<?>> winners) {
             if (winners != null) {
-                winners.put(column.version(), column);
+                winners.put(version.version(), version);
             } else if (map != null) {
-                final HBaseColumn<?> previous = map.put(toVersionKey(column.version(), keyKind, property), column);
-                if (previous != null && previous.version() != column.version()) {
-                    throw new IllegalArgumentException(
-                            "Versioned Map property '" + property.name + "' cannot distinguish timestamps " + previous.version() + " and " + column.version());
+                final HBaseColumn<?> previous = map.put(toVersionKey(version.version(), column.keyKind, column.property), version);
+                if (previous != null && previous.version() != version.version()) {
+                    throw new IllegalArgumentException("Versioned Map property '" + column.property.name + "' cannot distinguish timestamps "
+                            + previous.version() + " and " + version.version());
                 }
-            } else if (!target.add(column)) {
+            } else if (!target.add(version)) {
                 // A custom sorted set can compare only the payload or a truncated timestamp.
                 // Preserve ordinary set deduplication, but never let it erase a distinct version.
                 for (final Object existing : target) {
-                    if (column.equals(existing)) {
+                    if (version.equals(existing)) {
                         return;
                     }
                 }
-                throw new IllegalArgumentException("Versioned collection property '" + property.name + "' rejected timestamp " + column.version());
+                throw new IllegalArgumentException("Versioned collection property '" + column.property.name + "' rejected timestamp " + version.version());
             }
         }
     }
@@ -2516,9 +2582,9 @@ public final class HBaseExecutor implements AutoCloseable {
         return ContainerTypes.arguments(propInfo.jsonXmlType).getFirst().javaType();
     }
 
-    // WHY computed for each use and not cached in a ClassValue: the key classes are mostly JDK classes, and a ClassValue entry on
-    // a bootstrap class whose value is loaded by this library's class loader keeps that loader reachable (JDK-8136353), while
-    // the lookup is only a few reference compares, once per property per row.
+    // WHY not cached in a ClassValue: the key classes are mostly JDK classes, and a ClassValue entry on a bootstrap class whose
+    // value is loaded by this library's class loader keeps that loader reachable (JDK-8136353). The lookup is only a few
+    // reference compares, and a mapper keeps its result (see PropertyColumn).
     private static VersionKeyKind versionKeyKindOf(final Class<?> keyClass) {
         if (keyClass.isAssignableFrom(Long.class) || keyClass == long.class) {
             return VersionKeyKind.LONG; // Long, Number, Object, Comparable, Serializable
@@ -2730,9 +2796,8 @@ public final class HBaseExecutor implements AutoCloseable {
 
     // The nested bean the property propInfo of entity holds, to be filled in place. A read-only field-backed property (a field
     // without a setter under @AccessFieldByMethod, the only field-backed property that is read-only) is read through its field.
-    // WHY: its getter may return a copy (or build a new view on each call), which the read-only property cannot be assigned
-    // back, so every cell of the nested bean was lost, also for a row AnyPut.create wrote. Its getter is read only when the field
-    // cannot be made accessible.
+    // WHY: its getter may return a copy (or build a new view on each call), which cannot be assigned back to the read-only
+    // property, so every cell of the nested bean would be lost. Its getter is read only when the field cannot be made accessible.
     private static Object getHeldNestedBean(final PropInfo propInfo, final Object entity) {
         final Field field = propInfo.field;
 
@@ -2751,13 +2816,13 @@ public final class HBaseExecutor implements AutoCloseable {
 
     // The BeanInfo that the cells of the flattened nested bean propInfo (of class propEntityClass) are read with.
     // WHY the property's parameterized type, not just its class: for a generic nested bean (a Pair<String, Integer>, or a
-    // Holder<T> whose T the entity binds) the class's BeanInfo types each type-variable property as its erasure, so a cell
-    // was stored as a String into a property bound to Integer (heap pollution: ClassCastException where it is read), and a
-    // bound such as N extends Number failed. The parameterized BeanInfo resolves them, as the JSON parser reads such a bean.
-    // Only a fully concrete type is used: a wildcard or unresolved type variable keeps the class's BeanInfo, as before.
+    // Holder<T> whose T the entity binds) the class's BeanInfo types each type-variable property as its erasure, so a String
+    // cell value would be stored into a property bound to Integer (heap pollution: ClassCastException where it is read). The
+    // parameterized BeanInfo resolves them, as the JSON parser reads such a bean.
+    // Only a fully concrete type is used: a wildcard or unresolved type variable keeps the class's BeanInfo.
     // AnyPut.create writes nested beans with the same BeanInfo, so both sides type a generic nested bean alike.
     // An open position with a bound counts as its bound (ContainerTypes.boundedBeanType): the B of a Box<List<Long>, ?>
-    // (Box<A, B extends A>) is a List<Long>, where the class's BeanInfo typed both A and B Object.
+    // (Box<A, B extends A>) is a List<Long>, where the class's BeanInfo types both A and B Object.
     static BeanInfo getNestedBeanInfo(final PropInfo propInfo, final Class<?> propEntityClass) {
         final java.lang.reflect.Type reflectType = ContainerTypes.boundedBeanType(propInfo.jsonXmlType);
 
@@ -3046,15 +3111,7 @@ public final class HBaseExecutor implements AutoCloseable {
     }
 
     private boolean exists(final TableName hbaseTableName, final String tableName, final Get get) throws UncheckedIOException {
-        final Table table = getTable(hbaseTableName, tableName);
-
-        try {
-            return table.exists(get);
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        } finally {
-            closeQuietly(table);
-        }
+        return callTable(hbaseTableName, tableName, table -> table.exists(get));
     }
 
     /**
@@ -3100,24 +3157,15 @@ public final class HBaseExecutor implements AutoCloseable {
             return new ArrayList<>();
         }
 
-        final Table table = getTable(hbaseTableName, tableName);
+        // A null array (a Table implementation or mock that returns none) is read as no results.
+        final boolean[] flags = callTable(hbaseTableName, tableName, table -> N.nullToEmpty(table.exists(gets)));
+        final List<Boolean> result = new ArrayList<>(flags.length);
 
-        try {
-            // A null array (a Table implementation or mock that returns none) is read as no results, as earlier versions
-            // did through BooleanList.of, instead of failing with a NullPointerException here.
-            final boolean[] flags = N.nullToEmpty(table.exists(gets));
-            final List<Boolean> result = new ArrayList<>(flags.length);
-
-            for (final boolean flag : flags) {
-                result.add(flag);
-            }
-
-            return result;
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        } finally {
-            closeQuietly(table);
+        for (final boolean flag : flags) {
+            result.add(flag);
         }
+
+        return result;
     }
 
     /**
@@ -3239,15 +3287,7 @@ public final class HBaseExecutor implements AutoCloseable {
     }
 
     private Result get(final TableName hbaseTableName, final String tableName, final Get get) throws UncheckedIOException {
-        final Table table = getTable(hbaseTableName, tableName);
-
-        try {
-            return table.get(get);
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        } finally {
-            closeQuietly(table);
-        }
+        return callTable(hbaseTableName, tableName, table -> table.get(get));
     }
 
     /**
@@ -3292,15 +3332,7 @@ public final class HBaseExecutor implements AutoCloseable {
             return new ArrayList<>();
         }
 
-        final Table table = getTable(hbaseTableName, tableName);
-
-        try {
-            return N.toList(table.get(gets));
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        } finally {
-            closeQuietly(table);
-        }
+        return callTable(hbaseTableName, tableName, table -> N.toList(table.get(gets)));
     }
 
     /**
@@ -3590,7 +3622,8 @@ public final class HBaseExecutor implements AutoCloseable {
      * @param tableName the name of the HBase table to scan
      * @param family the name of the column family to scan
      * @return a lazy stream of HBase Results from the scan operation
-     * @throws IllegalArgumentException if {@code tableName} is {@code null}, or the encoded family name is null, empty or longer than 127 bytes
+     * @throws IllegalArgumentException if {@code tableName} is {@code null}, empty or violates HBase's namespace or table-qualifier naming rules;
+     *         also if the encoded family name is null, empty or longer than 127 bytes
      * @see #scan(String, Scan)
      */
     public Stream<Result> scan(final String tableName, final String family) throws IllegalArgumentException {
@@ -3617,7 +3650,8 @@ public final class HBaseExecutor implements AutoCloseable {
      * @param family the name of the column family
      * @param qualifier the column qualifier
      * @return a lazy stream of HBase Results from the scan operation
-     * @throws IllegalArgumentException if {@code tableName} is {@code null}, or the encoded family name is null, empty or longer than 127 bytes
+     * @throws IllegalArgumentException if {@code tableName} is {@code null}, empty or violates HBase's namespace or table-qualifier naming rules;
+     *         also if the encoded family name is null, empty or longer than 127 bytes
      * @see #scan(String, Scan)
      */
     public Stream<Result> scan(final String tableName, final String family, final String qualifier) throws IllegalArgumentException {
@@ -3641,7 +3675,8 @@ public final class HBaseExecutor implements AutoCloseable {
      * @param tableName the name of the HBase table to scan
      * @param family the column family as a byte array
      * @return a lazy stream of HBase Results from the scan operation
-     * @throws IllegalArgumentException if {@code tableName} is {@code null}, or the encoded family name is null, empty or longer than 127 bytes
+     * @throws IllegalArgumentException if {@code tableName} is {@code null}, empty or violates HBase's namespace or table-qualifier naming rules;
+     *         also if the encoded family name is null, empty or longer than 127 bytes
      * @see #scan(String, Scan)
      */
     public Stream<Result> scan(final String tableName, final byte[] family) throws IllegalArgumentException {
@@ -3667,7 +3702,8 @@ public final class HBaseExecutor implements AutoCloseable {
      * @param family the column family as a byte array
      * @param qualifier the column qualifier as a byte array
      * @return a lazy stream of HBase Results from the scan operation
-     * @throws IllegalArgumentException if {@code tableName} is {@code null}, or the encoded family name is null, empty or longer than 127 bytes
+     * @throws IllegalArgumentException if {@code tableName} is {@code null}, empty or violates HBase's namespace or table-qualifier naming rules;
+     *         also if the encoded family name is null, empty or longer than 127 bytes
      * @see #scan(String, Scan)
      */
     public Stream<Result> scan(final String tableName, final byte[] family, final byte[] qualifier) throws IllegalArgumentException {
@@ -3697,7 +3733,8 @@ public final class HBaseExecutor implements AutoCloseable {
      * @param tableName the name of the HBase table to scan
      * @param anyScan the AnyScan operation defining the scan parameters; must not be {@code null}
      * @return a lazy stream of HBase Results from the scan operation
-     * @throws IllegalArgumentException if {@code tableName} or {@code anyScan} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName} is {@code null}, empty or violates HBase's namespace or table-qualifier naming rules;
+     *         also if {@code anyScan} is {@code null}
      * @see AnyScan
      * @see #scan(String, Scan)
      */
@@ -3737,25 +3774,24 @@ public final class HBaseExecutor implements AutoCloseable {
      * }
      * }</pre>
      *
-     * <p>Table and scanner acquisition is deferred until the stream is consumed, so {@code tableName}
-     * is not validated eagerly: an empty or malformed table name surfaces as
-     * {@link IllegalArgumentException} from the first terminal operation. Failures opening
-     * either resource then propagate as {@link UncheckedIOException}; scanner iteration may
-     * propagate HBase's runtime wrappers for read failures.</p>
+     * <p>Failures opening the table or the scanner propagate as {@link UncheckedIOException} when the
+     * stream is consumed; scanner iteration may propagate HBase's runtime wrappers for read failures.</p>
      *
      * @param tableName the name of the HBase table to scan
      * @param scan the Scan operation defining the scan parameters
      * @return a lazy, closable {@link Stream} of HBase {@link Result}s
-     * @throws IllegalArgumentException if {@code tableName} or {@code scan} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName} is {@code null}, empty or violates HBase's namespace or table-qualifier naming rules;
+     *         also if {@code scan} is {@code null}
      * @see Scan
      * @see Result
      * @see Stream
      */
     public Stream<Result> scan(final String tableName, final Scan scan) throws IllegalArgumentException {
         N.checkArgNotNull(tableName, cs.tableName);
+        final TableName hbaseTableName = TableName.valueOf(tableName);
         N.checkArgNotNull(scan, cs.scan);
 
-        return scan(null, tableName, scan);
+        return scan(hbaseTableName, tableName, scan);
     }
 
     private Stream<Result> scan(final TableName hbaseTableName, final String tableName, final Scan scan) {
@@ -3772,7 +3808,7 @@ public final class HBaseExecutor implements AutoCloseable {
                     return current;
                 }
 
-                final Table acquiredTable = hbaseTableName != null ? getTable(hbaseTableName, tableName) : getTable(tableName);
+                final Table acquiredTable = getTable(hbaseTableName, tableName);
                 ResultScanner acquiredScanner = null;
                 boolean attached = false;
                 try {
@@ -3806,7 +3842,14 @@ public final class HBaseExecutor implements AutoCloseable {
 
             @Override
             public Result next() throws RuntimeException {
-                return ensureIterator().next();
+                final Iterator<Result> current = ensureIterator();
+
+                // The iterator of a ResultScanner returns null, not a failure, once it is exhausted.
+                if (!current.hasNext()) {
+                    throw new NoSuchElementException("The scan has no more results");
+                }
+
+                return current.next();
             }
 
             @Override
@@ -3838,6 +3881,74 @@ public final class HBaseExecutor implements AutoCloseable {
     }
 
     /**
+     * Runs one blocking call on a newly acquired table and closes the table, whatever the outcome.
+     *
+     * @param <R> the result type
+     * @param hbaseTableName the parsed table name
+     * @param tableName the table name as given by the caller, for logging
+     * @param call the call to run
+     * @return the result of {@code call}
+     * @throws UncheckedIOException if acquiring the table or running {@code call} fails with an {@link IOException}
+     */
+    private <R> R callTable(final TableName hbaseTableName, final String tableName, final Throwables.Function<Table, R, IOException> call)
+            throws UncheckedIOException {
+        final Table table = getTable(hbaseTableName, tableName);
+
+        try {
+            return call.apply(table);
+        } catch (final IOException e) {
+            throw new UncheckedIOException(e);
+        } finally {
+            closeQuietly(table);
+        }
+    }
+
+    /**
+     * Like {@link #callTable(TableName, String, Throwables.Function)}, for a call without a result.
+     *
+     * @param hbaseTableName the parsed table name
+     * @param tableName the table name as given by the caller, for logging
+     * @param call the call to run
+     * @throws UncheckedIOException if acquiring the table or running {@code call} fails with an {@link IOException}
+     */
+    private void runOnTable(final TableName hbaseTableName, final String tableName, final Throwables.Consumer<Table, IOException> call)
+            throws UncheckedIOException {
+        callTable(hbaseTableName, tableName, table -> {
+            call.accept(table);
+            return null;
+        });
+    }
+
+    /**
+     * Like {@link #callTable(TableName, String, Throwables.Function)}, for the coprocessor calls that declare {@code Throwable}.
+     *
+     * @param <R> the result type
+     * @param hbaseTableName the parsed table name
+     * @param tableName the table name as given by the caller, for logging
+     * @param call the call to run
+     * @return the result of {@code call}
+     * @throws UncheckedIOException if acquiring the table or running {@code call} fails with an {@link IOException}
+     * @throws RuntimeException if {@code call} fails with any other exception, wrapped if it is a checked one
+     * @throws Error if {@code call} throws an {@link Error}, which is propagated unchanged
+     */
+    private <R> R callCoprocessor(final TableName hbaseTableName, final String tableName, final Throwables.Function<Table, R, Throwable> call)
+            throws UncheckedIOException, RuntimeException, Error {
+        final Table table = getTable(hbaseTableName, tableName);
+
+        try {
+            return call.apply(table);
+        } catch (final IOException e) {
+            throw new UncheckedIOException(e);
+        } catch (final Error e) {
+            throw e;
+        } catch (final Throwable e) {
+            throw ExceptionUtil.toRuntimeException(e, true);
+        } finally {
+            closeQuietly(table);
+        }
+    }
+
+    /**
      * Scans a column family and converts results to the specified target type.
      *
      * <p>This method combines scanning with automatic type conversion, returning a stream
@@ -3855,7 +3966,8 @@ public final class HBaseExecutor implements AutoCloseable {
      * @param family the name of the column family to scan
      * @param targetType the class to convert each result to; must not be {@code null}
      * @return a lazy stream of converted objects
-     * @throws IllegalArgumentException if {@code tableName} or {@code targetType} is {@code null}, or the encoded family name is null, empty or longer than 127 bytes
+     * @throws IllegalArgumentException if {@code tableName} is {@code null}, empty or violates HBase's namespace or table-qualifier naming rules;
+     *         also if {@code targetType} is {@code null}, or the encoded family name is null, empty or longer than 127 bytes
      * @see #scan(String, String)
      */
     public <T> Stream<T> scan(final String tableName, final String family, final Class<T> targetType) throws IllegalArgumentException {
@@ -3885,7 +3997,8 @@ public final class HBaseExecutor implements AutoCloseable {
      * @param qualifier the column qualifier
      * @param targetType the class to convert each result to; must not be {@code null}
      * @return a lazy stream of converted objects
-     * @throws IllegalArgumentException if {@code tableName} or {@code targetType} is {@code null}, or the encoded family name is null, empty or longer than 127 bytes
+     * @throws IllegalArgumentException if {@code tableName} is {@code null}, empty or violates HBase's namespace or table-qualifier naming rules;
+     *         also if {@code targetType} is {@code null}, or the encoded family name is null, empty or longer than 127 bytes
      * @see #scan(String, String, String)
      */
     public <T> Stream<T> scan(final String tableName, final String family, final String qualifier, final Class<T> targetType) throws IllegalArgumentException {
@@ -3913,7 +4026,8 @@ public final class HBaseExecutor implements AutoCloseable {
      * @param family the column family as a byte array
      * @param targetType the class to convert each result to; must not be {@code null}
      * @return a lazy stream of converted objects
-     * @throws IllegalArgumentException if {@code tableName} or {@code targetType} is {@code null}, or the encoded family name is null, empty or longer than 127 bytes
+     * @throws IllegalArgumentException if {@code tableName} is {@code null}, empty or violates HBase's namespace or table-qualifier naming rules;
+     *         also if {@code targetType} is {@code null}, or the encoded family name is null, empty or longer than 127 bytes
      * @see #scan(String, byte[])
      */
     public <T> Stream<T> scan(final String tableName, final byte[] family, final Class<T> targetType) throws IllegalArgumentException {
@@ -3943,7 +4057,8 @@ public final class HBaseExecutor implements AutoCloseable {
      * @param qualifier the column qualifier as a byte array
      * @param targetType the class to convert each result to; must not be {@code null}
      * @return a lazy stream of converted objects
-     * @throws IllegalArgumentException if {@code tableName} or {@code targetType} is {@code null}, or the encoded family name is null, empty or longer than 127 bytes
+     * @throws IllegalArgumentException if {@code tableName} is {@code null}, empty or violates HBase's namespace or table-qualifier naming rules;
+     *         also if {@code targetType} is {@code null}, or the encoded family name is null, empty or longer than 127 bytes
      * @see #scan(String, byte[], byte[])
      */
     public <T> Stream<T> scan(final String tableName, final byte[] family, final byte[] qualifier, final Class<T> targetType) throws IllegalArgumentException {
@@ -3977,7 +4092,8 @@ public final class HBaseExecutor implements AutoCloseable {
      * @param anyScan the AnyScan operation defining the scan parameters; must not be {@code null}
      * @param targetType the class to convert each result to; must not be {@code null}
      * @return a lazy stream of converted objects
-     * @throws IllegalArgumentException if {@code tableName}, {@code anyScan} or {@code targetType} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName} is {@code null}, empty or violates HBase's namespace or table-qualifier naming rules;
+     *         also if {@code anyScan} or {@code targetType} is {@code null}
      * @see AnyScan
      * @see #scan(String, AnyScan)
      */
@@ -4017,7 +4133,8 @@ public final class HBaseExecutor implements AutoCloseable {
      * @param scan the Scan operation defining the scan parameters; must not be {@code null}
      * @param targetType the class to convert each result to; must not be {@code null}
      * @return a lazy stream of converted objects
-     * @throws IllegalArgumentException if {@code tableName}, {@code scan} or {@code targetType} is {@code null}
+     * @throws IllegalArgumentException if {@code tableName} is {@code null}, empty or violates HBase's namespace or table-qualifier naming rules;
+     *         also if {@code scan} or {@code targetType} is {@code null}
      * @see Scan
      * @see #scan(String, Scan)
      */
@@ -4060,15 +4177,7 @@ public final class HBaseExecutor implements AutoCloseable {
     }
 
     private void put(final TableName hbaseTableName, final String tableName, final Put put) throws UncheckedIOException {
-        final Table table = getTable(hbaseTableName, tableName);
-
-        try {
-            table.put(put);
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        } finally {
-            closeQuietly(table);
-        }
+        runOnTable(hbaseTableName, tableName, table -> table.put(put));
     }
 
     /**
@@ -4110,15 +4219,7 @@ public final class HBaseExecutor implements AutoCloseable {
             return;
         }
 
-        final Table table = getTable(hbaseTableName, tableName);
-
-        try {
-            table.put(puts);
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        } finally {
-            closeQuietly(table);
-        }
+        runOnTable(hbaseTableName, tableName, table -> table.put(puts));
     }
 
     /**
@@ -4245,15 +4346,7 @@ public final class HBaseExecutor implements AutoCloseable {
     }
 
     private void delete(final TableName hbaseTableName, final String tableName, final Delete delete) throws UncheckedIOException {
-        final Table table = getTable(hbaseTableName, tableName);
-
-        try {
-            table.delete(delete);
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        } finally {
-            closeQuietly(table);
-        }
+        runOnTable(hbaseTableName, tableName, table -> table.delete(delete));
     }
 
     /**
@@ -4303,15 +4396,7 @@ public final class HBaseExecutor implements AutoCloseable {
             return;
         }
 
-        final Table table = getTable(hbaseTableName, tableName);
-
-        try {
-            table.delete(deletes);
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        } finally {
-            closeQuietly(table);
-        }
+        runOnTable(hbaseTableName, tableName, table -> table.delete(deletes));
     }
 
     /**
@@ -4390,31 +4475,33 @@ public final class HBaseExecutor implements AutoCloseable {
      *         .add(new Delete(Bytes.toBytes("user123"))
      *                 .addColumns(Bytes.toBytes("temp"), Bytes.toBytes("old")));   // add(..) throws IOException
      *
-     * executor.mutateRow("users", rm);   // void; all mutations applied atomically
+     * executor.mutateRow("users", rm);   // all mutations applied atomically
      * }</pre>
      *
      * @param tableName the name of the HBase table
      * @param rm the AnyRowMutations containing the atomic mutations to perform; must not be {@code null}
+     * @return the values returned by the {@code Increment} and {@code Append} operations in {@code rm}
+     *         (see {@link #mutateRow(String, RowMutations)})
      * @throws IllegalArgumentException if {@code tableName} is {@code null}, empty or violates HBase's namespace or table-qualifier naming rules;
      *         also if {@code rm} is {@code null}
      * @throws UncheckedIOException if acquiring the table or applying the row mutations fails with an {@link IOException}
      * @see AnyRowMutations
      * @see #mutateRow(String, RowMutations)
      */
-    public void mutateRow(final String tableName, final AnyRowMutations rm) throws IllegalArgumentException, UncheckedIOException {
+    public Result mutateRow(final String tableName, final AnyRowMutations rm) throws IllegalArgumentException, UncheckedIOException {
         N.checkArgNotNull(tableName, cs.tableName);
         final TableName hbaseTableName = TableName.valueOf(tableName);
 
         N.checkArgNotNull(rm, cs.rm);
 
-        mutateRow(hbaseTableName, tableName, rm.val());
+        return mutateRow(hbaseTableName, tableName, rm.val());
     }
 
     /**
      * Performs multiple mutations atomically on a single row.
      *
-     * <p>This method allows combining multiple Put and Delete operations on the same row
-     * into a single atomic operation. All mutations either succeed together or fail together.</p>
+     * <p>This method allows combining multiple {@link Put}, {@link Delete}, {@link Increment} and {@link Append}
+     * operations on the same row into a single atomic operation. All mutations either succeed together or fail together.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -4428,29 +4515,23 @@ public final class HBaseExecutor implements AutoCloseable {
      *
      * @param tableName the name of the HBase table
      * @param rm the RowMutations containing the atomic mutations to perform; must not be {@code null}
+     * @return the values returned by the {@link Increment} and {@link Append} operations in {@code rm}, as the HBase client
+     *         reports them; the client returns an empty result when there are none
      * @throws IllegalArgumentException if {@code tableName} is {@code null}, empty or violates HBase's namespace or table-qualifier naming rules;
      *         also if {@code rm} is {@code null}
      * @throws UncheckedIOException if acquiring the table or applying the row mutations fails with an {@link IOException}
      * @see RowMutations
      */
-    public void mutateRow(final String tableName, final RowMutations rm) throws IllegalArgumentException, UncheckedIOException {
+    public Result mutateRow(final String tableName, final RowMutations rm) throws IllegalArgumentException, UncheckedIOException {
         N.checkArgNotNull(tableName, cs.tableName);
         final TableName hbaseTableName = TableName.valueOf(tableName);
         N.checkArgNotNull(rm, cs.rm);
 
-        mutateRow(hbaseTableName, tableName, rm);
+        return mutateRow(hbaseTableName, tableName, rm);
     }
 
-    private void mutateRow(final TableName hbaseTableName, final String tableName, final RowMutations rm) throws UncheckedIOException {
-        final Table table = getTable(hbaseTableName, tableName);
-
-        try {
-            table.mutateRow(rm);
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        } finally {
-            closeQuietly(table);
-        }
+    private Result mutateRow(final TableName hbaseTableName, final String tableName, final RowMutations rm) throws UncheckedIOException {
+        return callTable(hbaseTableName, tableName, table -> table.mutateRow(rm));
     }
 
     /**
@@ -4517,15 +4598,7 @@ public final class HBaseExecutor implements AutoCloseable {
     }
 
     private Result append(final TableName hbaseTableName, final String tableName, final Append append) throws UncheckedIOException {
-        final Table table = getTable(hbaseTableName, tableName);
-
-        try {
-            return table.append(append);
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        } finally {
-            closeQuietly(table);
-        }
+        return callTable(hbaseTableName, tableName, table -> table.append(append));
     }
 
     /**
@@ -4597,15 +4670,7 @@ public final class HBaseExecutor implements AutoCloseable {
     }
 
     private Result increment(final TableName hbaseTableName, final String tableName, final Increment increment) throws UncheckedIOException {
-        final Table table = getTable(hbaseTableName, tableName);
-
-        try {
-            return table.increment(increment);
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        } finally {
-            closeQuietly(table);
-        }
+        return callTable(hbaseTableName, tableName, table -> table.increment(increment));
     }
 
     /**
@@ -4716,15 +4781,8 @@ public final class HBaseExecutor implements AutoCloseable {
             final long amount) throws IllegalArgumentException, UncheckedIOException, RuntimeException {
         final byte[] key = AnyMutation.checkRowLength(N.checkArgNotEmpty(toNonNullRowKeyBytes(rowKey), cs.rowKey));
         AnyOperation.checkFamily(family);
-        final Table table = getTable(hbaseTableName, tableName);
 
-        try {
-            return table.incrementColumnValue(key, family, qualifier, amount);
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        } finally {
-            closeQuietly(table);
-        }
+        return callTable(hbaseTableName, tableName, table -> table.incrementColumnValue(key, family, qualifier, amount));
     }
 
     /**
@@ -4769,15 +4827,8 @@ public final class HBaseExecutor implements AutoCloseable {
         final byte[] key = AnyMutation.checkRowLength(N.checkArgNotEmpty(toNonNullRowKeyBytes(rowKey), cs.rowKey));
         AnyOperation.checkFamily(family);
         N.checkArgNotNull(durability, cs.durability);
-        final Table table = getTable(hbaseTableName, tableName);
 
-        try {
-            return table.incrementColumnValue(key, family, qualifier, amount, durability);
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        } finally {
-            closeQuietly(table);
-        }
+        return callTable(hbaseTableName, tableName, table -> table.incrementColumnValue(key, family, qualifier, amount, durability));
     }
 
     /**
@@ -4797,10 +4848,10 @@ public final class HBaseExecutor implements AutoCloseable {
      * }</pre>
      *
      * @param tableName the name of the HBase table
-     * @param rowKey the row key identifying the target region (converted to bytes)
+     * @param rowKey the row key identifying the target region (converted to bytes); must not be {@code null}
      * @return a CoprocessorRpcChannel pointed at the region hosting {@code rowKey}
      * @throws IllegalArgumentException if {@code tableName} is {@code null}, empty or violates HBase's namespace or table-qualifier naming rules;
-     *         also if {@code rowKey} is an HBase operation or {@code Any*} wrapper
+     *         also if {@code rowKey} is {@code null}, an empty value wrapper (no byte representation), an HBase operation or {@code Any*} wrapper
      * @throws UncheckedIOException if acquiring the table fails with an {@link IOException}
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      * @see CoprocessorRpcChannel
@@ -4815,18 +4866,10 @@ public final class HBaseExecutor implements AutoCloseable {
 
     private CoprocessorRpcChannel coprocessorService(final TableName hbaseTableName, final String tableName, final Object rowKey)
             throws IllegalArgumentException, UncheckedIOException, RuntimeException {
-        final byte[] rowKeyBytes = toRowKeyBytes(rowKey);
+        final byte[] rowKeyBytes = toNonNullRowKeyBytes(rowKey);
 
-        // The returned CoprocessorRpcChannel uses the underlying Connection (not the Table)
-        // for region lookup and RPC, so the Table can be safely closed before returning the channel.
-        // Without this close, every call leaks one Table (and its associated thread-local state).
-        final Table table = getTable(hbaseTableName, tableName);
-
-        try {
-            return table.coprocessorService(rowKeyBytes);
-        } finally {
-            closeQuietly(table);
-        }
+        // The returned channel uses the Connection, not the Table, so the Table can be closed first.
+        return callTable(hbaseTableName, tableName, table -> table.coprocessorService(rowKeyBytes));
     }
 
     /**
@@ -4880,22 +4923,7 @@ public final class HBaseExecutor implements AutoCloseable {
         final byte[] startKeyBytes = toRowKeyBytes(startRowKey);
         final byte[] endKeyBytes = toRowKeyBytes(endRowKey);
 
-        final Table table = getTable(hbaseTableName, tableName);
-
-        try {
-            return table.coprocessorService(service, startKeyBytes, endKeyBytes, callable);
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        } catch (final Throwable e) {
-            // Don't mask JVM errors: rethrow an Error unchanged rather than wrapping it in a RuntimeException.
-            if (e instanceof Error error) {
-                throw error;
-            }
-
-            throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            closeQuietly(table);
-        }
+        return callCoprocessor(hbaseTableName, tableName, table -> table.coprocessorService(service, startKeyBytes, endKeyBytes, callable));
     }
 
     /**
@@ -4951,22 +4979,10 @@ public final class HBaseExecutor implements AutoCloseable {
         final byte[] startKeyBytes = toRowKeyBytes(startRowKey);
         final byte[] endKeyBytes = toRowKeyBytes(endRowKey);
 
-        final Table table = getTable(hbaseTableName, tableName);
-
-        try {
+        callCoprocessor(hbaseTableName, tableName, table -> {
             table.coprocessorService(service, startKeyBytes, endKeyBytes, callable, callback);
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        } catch (final Throwable e) {
-            // Don't mask JVM errors: rethrow an Error unchanged rather than wrapping it in a RuntimeException.
-            if (e instanceof Error error) {
-                throw error;
-            }
-
-            throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            closeQuietly(table);
-        }
+            return null;
+        });
     }
 
     /**
@@ -5024,22 +5040,8 @@ public final class HBaseExecutor implements AutoCloseable {
         final byte[] startKeyBytes = toRowKeyBytes(startRowKey);
         final byte[] endKeyBytes = toRowKeyBytes(endRowKey);
 
-        final Table table = getTable(hbaseTableName, tableName);
-
-        try {
-            return table.batchCoprocessorService(methodDescriptor, request, startKeyBytes, endKeyBytes, responsePrototype);
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        } catch (final Throwable e) {
-            // Don't mask JVM errors: rethrow an Error unchanged rather than wrapping it in a RuntimeException.
-            if (e instanceof Error error) {
-                throw error;
-            }
-
-            throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            closeQuietly(table);
-        }
+        return callCoprocessor(hbaseTableName, tableName,
+                table -> table.batchCoprocessorService(methodDescriptor, request, startKeyBytes, endKeyBytes, responsePrototype));
     }
 
     /**
@@ -5099,22 +5101,10 @@ public final class HBaseExecutor implements AutoCloseable {
         final byte[] startKeyBytes = toRowKeyBytes(startRowKey);
         final byte[] endKeyBytes = toRowKeyBytes(endRowKey);
 
-        final Table table = getTable(hbaseTableName, tableName);
-
-        try {
+        callCoprocessor(hbaseTableName, tableName, table -> {
             table.batchCoprocessorService(methodDescriptor, request, startKeyBytes, endKeyBytes, responsePrototype, callback);
-        } catch (final IOException e) {
-            throw new UncheckedIOException(e);
-        } catch (final Throwable e) {
-            // Don't mask JVM errors: rethrow an Error unchanged rather than wrapping it in a RuntimeException.
-            if (e instanceof Error error) {
-                throw error;
-            }
-
-            throw ExceptionUtil.toRuntimeException(e, true);
-        } finally {
-            closeQuietly(table);
-        }
+            return null;
+        });
     }
 
     /**
@@ -5147,7 +5137,8 @@ public final class HBaseExecutor implements AutoCloseable {
      * such as a {@link Get}, {@link Put}, {@link Delete}, {@link Scan} or {@link RowMutations}) or an {@code Any*} wrapper
      * ({@code AnyGet}, {@code AnyPut}, {@code AnyScan}, {@code AnyRowMutations} and the like) is rejected: it is not a
      * row-key value. So is one that a present value wrapper ({@code java.util.Optional}, {@code u.Optional},
-     * {@code u.Nullable} or {@link Holder}, also nested) holds, since a wrapper converts as the value it holds. Every
+     * {@code u.Nullable} or {@link Holder}, also nested) holds, since a wrapper converts as the value it holds, and a
+     * collection or array with such an element. Every
      * {@code Object} row key of this package goes through this helper (the {@code Any*.of(Object...)} factories, the
      * {@code AnyScan} row bounds and prefixes, and this executor's {@code incrementColumnValue} and coprocessor row
      * arguments).</p>
@@ -5157,7 +5148,7 @@ public final class HBaseExecutor implements AutoCloseable {
      *         (see {@link #isEmptyValueWrapper(Object)}) or a present wrapper holding, possibly through further wrappers, an
      *         empty one (such as {@code Optional.of(Optional.empty())})
      * @throws IllegalArgumentException if {@code rowKey} is, or is a present value wrapper holding, an HBase operation or an
-     *         {@code Any*} wrapper
+     *         {@code Any*} wrapper, or a collection or array with one as an element
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      * @see #toRawBytes(Object)
      */
@@ -5166,30 +5157,46 @@ public final class HBaseExecutor implements AutoCloseable {
     }
 
     static byte[] toRowKeyBytesFromUnwrapped(final Object rowKey, final Object held) throws IllegalArgumentException, RuntimeException {
-        // WHY: an operation passed where a row key is expected (AnyGet.of((Object) anyGet), AnyDelete.of(anyDelete) as an
-        // attempted copy, a Get typed as Object) fell through to N.stringOf, whose bean JSON ({"priority": -1, ...}) does not
-        // even contain the operation's row: the call silently read, wrote or deleted that garbage row. Rejected as
-        // AnyPut.create rejects an operation passed as an entity. N.stringOf converts a present Optional/Nullable/Holder as the
-        // value it holds, so Optional.of(anyGet) made the same garbage row: an operation inside one is rejected too.
-        if (held instanceof Operation || held instanceof Row || held instanceof AnyOperation) {
-            throw new IllegalArgumentException("Cannot use " + ClassUtil.getCanonicalClassName(held.getClass())
-                    + (held == rowKey ? "" : " held by " + ClassUtil.getCanonicalClassName(rowKey.getClass()))
-                    + " as a row key: it is an HBase operation, not a row-key value. Pass its row (for example getRow()) instead");
+        // The string form of an operation is bean JSON that does not even contain its row. Converting it would silently read,
+        // write or delete an unrelated row (for example with AnyGet.of((Object) anyGet)), so it is rejected. So is a batch of
+        // operations, which an of(Object) factory accepts as well. Collections of ordinary values are valid structured keys.
+        if (held instanceof final Collection<?> values) {
+            // A collection can expose a single iterator even when it reports its size. Serializing the original
+            // after a validation pass would send the operation to "[]". Keep special codecs (e.g. multisets) intact.
+            final List<Object> key = values instanceof List || N.typeOf(values.getClass()).isCollection() ? new ArrayList<>() : null;
+            for (final Object value : values) {
+                checkRowKeyValue(rowKey, ValueWrappers.unwrap(value));
+                if (key != null) {
+                    key.add(value);
+                }
+            }
+            if (key != null) {
+                return rawBytesOf(key);
+            }
+        } else if (held instanceof final Object[] values) {
+            for (final Object value : values) {
+                checkRowKeyValue(rowKey, ValueWrappers.unwrap(value));
+            }
+        } else {
+            checkRowKeyValue(rowKey, held);
         }
 
-        // WHY raw, not toValueBytes: a row is never read with legacy-text decoding (see readBean), so the cell escape must
-        // not apply. A wrapped EMPTY byte[] was the row "[]" (two ASCII bytes), the same row as a wrapped {'[', ']'} key, so one
-        // entity overwrote the other's row; it is now the empty array, which the HBase operation constructors reject like a
-        // bare empty byte[] key.
+        // Raw, not toValueBytes: a row is never read with legacy-text decoding (see readBean), so the cell escape must not
+        // apply. It would also give a wrapped empty key the same row ("[]") as a wrapped {'[', ']'} key.
         return rawBytesOf(held);
     }
 
-    // Shared by HBaseExecutor and the AnyAppend/AnyDelete/AnyIncrement/AnyPut row-key constructors, which hand the result
-    // straight to an HBase constructor (Append/Delete/Increment/Put(byte[]...)) that does no null check of its own.
-    // WHY: an empty value wrapper (an empty Optional, a Nullable or Holder of null...) passes the null check but converts to
-    // null bytes, on which those constructors failed with a NullPointerException on row.length (and Delete(byte[], long,
-    // NavigableMap) with a bare one from its null check), while the sliced of(Object, int, int) overloads (and AnyGet/
-    // AnyRowMutations) reject the same key with an IllegalArgumentException.
+    private static void checkRowKeyValue(final Object rowKey, final Object value) {
+        if (value instanceof Operation || value instanceof Row || value instanceof AnyOperation) {
+            throw new IllegalArgumentException("Cannot use " + ClassUtil.getCanonicalClassName(value.getClass())
+                    + (value == rowKey ? "" : " held by " + ClassUtil.getCanonicalClassName(rowKey.getClass()))
+                    + " as a row key: it is an HBase operation, not a row-key value. Pass its row (for example getRow()) instead");
+        }
+    }
+
+    // For callers that hand the bytes to an HBase constructor that fails with a NullPointerException on null
+    // (Append/Delete/Increment/Put(byte[]...)). An empty value wrapper passes the null check on the key itself but converts
+    // to null bytes, so the bytes are checked too.
     static byte[] toNonNullRowKeyBytes(final Object rowKey) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(rowKey, cs.rowKey);
 
@@ -5248,7 +5255,7 @@ public final class HBaseExecutor implements AutoCloseable {
 
     /**
      * Converts the value of an entity property (or of one version of a versioned property) declared as {@code declaredType}
-     * to the bytes of its cell: the write-side mirror of the cell read ({@code getCellValue}) for the same type.
+     * to the bytes of its cell: the write-side mirror of the cell read ({@code CellDecoder}) for the same type.
      *
      * <p>A property typed as a value wrapper of {@code byte[]} (any nesting), the only type whose cells are read with
      * legacy-text decoding, has its array escaped (see {@link #escapeLegacyByteArrayText(byte[])}). Every other type converts
@@ -5262,9 +5269,9 @@ public final class HBaseExecutor implements AutoCloseable {
      *         {@code null}
      * @throws RuntimeException if converting {@code value} to bytes invokes a failing string conversion
      */
-    // WHY the declared type and not the value's runtime class (as toValueBytes(Object) must use): the reader decides by the
-    // declared type whether it decodes legacy text, so escaping an Optional<Object> property's byte[] would store text that is
-    // read back as that text ("[91, 93]" for the two bytes "[]"), a new asymmetry.
+    // The declared type decides, not the value's runtime class (as toValueBytes(Object) must use), because the reader decides
+    // by it whether to decode legacy text: escaping the byte[] of an Optional<Object> property would store text that is read
+    // back as that text.
     static byte[] toValueBytes(final Object value, final Type<?> declaredType) throws RuntimeException {
         final Object held = ValueWrappers.unwrap(value);
 
@@ -5285,7 +5292,7 @@ public final class HBaseExecutor implements AutoCloseable {
      *         {@code null}
      * @throws RuntimeException if converting {@code value} to bytes invokes a failing string conversion
      */
-    // WHY: the reader takes a cell that is exactly the legacy text of the whole property (the eight bytes "5:[1, 2]" for a
+    // The reader takes a cell that is exactly the legacy text of the whole property (the eight bytes "5:[1, 2]" for a
     // Box<HBaseColumn<Optional<byte[]>>> property) as that text, so an array holding those very bytes, stored raw, would read
     // back as another value at another version. The escaped form is canonical byte[] text, which the reader never takes as the
     // property's legacy text and decodes back to the array: every array round-trips, as in escapeLegacyByteArrayText.
@@ -5307,12 +5314,10 @@ public final class HBaseExecutor implements AutoCloseable {
      * @param bytes the wrapped array; not {@code null}
      * @return the cell bytes
      */
-    // WHY: the reader of a wrapper-of-byte[] cell (toBinaryValue) decodes a cell that is exactly canonical legacy text, to keep
+    // The reader of a wrapper-of-byte[] cell (toBinaryValue) decodes a cell that is exactly canonical legacy text, to keep
     // reading what earlier versions wrote, and reads an empty cell as an empty inner wrapper. Stored raw, an array that happens
-    // to BE such text (the six bytes of "[1, 2]") therefore read back as another value ({1, 2}), and an empty array and the two
-    // bytes "[]" shared the cell "[]". Writing exactly those arrays (and the empty one) in the text form of their bytes makes
-    // the reader's single decoding step return the original array: every array round-trips, and the encoding is injective (the
-    // escaped arrays map to canonical texts, one per array; all others are non-empty non-canonical and map to themselves).
+    // to be such text (the six bytes of "[1, 2]") would read back as another value. Written in the text form of its bytes, the
+    // reader's single decoding step returns the original array, and no two arrays share a cell.
     static byte[] escapeLegacyByteArrayText(final byte[] bytes) {
         return bytes.length == 0 || isLegacyByteArrayText(bytes) ? Bytes.toBytes(N.stringOf(bytes)) : bytes;
     }
@@ -5324,8 +5329,7 @@ public final class HBaseExecutor implements AutoCloseable {
      * <p>A present value wrapper ({@code java.util.Optional}, {@code u.Optional}, {@code u.Nullable} or {@link Holder}, also
      * nested) converts as the value it holds, so {@code Optional.of(bytes)} yields {@code bytes} itself (an empty array for a
      * wrapped empty array) and {@code Optional.of(byteBuffer)} the buffer's remaining bytes; an empty one converts like
-     * {@code null}. Earlier versions converted a wrapped {@code byte[]} to its text ({@code "[1, -2]"}) and a wrapped
-     * {@code ByteBuffer} to no bytes. Otherwise {@code null} converts to {@code null}, a {@code byte[]} to itself, a
+     * {@code null}. Otherwise {@code null} converts to {@code null}, a {@code byte[]} to itself, a
      * {@link ByteBuffer} to a copy of its remaining bytes, a {@link String} to its UTF-8 bytes and any other value to the
      * UTF-8 bytes of its {@code N.stringOf} form ({@code null} if it has none).</p>
      *
@@ -5335,10 +5339,8 @@ public final class HBaseExecutor implements AutoCloseable {
      * @throws RuntimeException if converting {@code value} to bytes invokes a failing string conversion
      */
     static byte[] toRawBytes(final Object value) throws RuntimeException {
-        // WHY unwrap first: N.stringOf converts a present wrapper as the value it holds, but as TEXT, so Optional.of(bytes)
-        // became the bytes of "[97, 98, 99]" (a row key, attribute, cell value and has(...) value alike) and Optional.of(buffer)
-        // an EMPTY array (a ByteBuffer has no string form), unlike the bare byte[] / ByteBuffer. Unwrapping changes nothing for
-        // other held values (their string form is the one N.stringOf gave the wrapper); an empty wrapper still yields null.
+        // Unwrap first: N.stringOf would convert a wrapped byte[] to its text ("[97, 98, 99]") and a wrapped ByteBuffer to
+        // nothing. Any other held value has the same string form as its wrapper.
         return rawBytesOf(ValueWrappers.unwrap(value));
     }
 
@@ -5426,12 +5428,10 @@ public final class HBaseExecutor implements AutoCloseable {
      * @param declaredType the type the read side reads the value's cell as
      * @return {@code true} if no cell is to be written for {@code value}
      */
-    // WHY: an empty cell reads back as every wrapper level present down to the innermost one, which holds what the innermost
-    // element type reads from "" (see getCellValue). Only an outermost empty wrapper was skipped, so a present wrapper holding
-    // an empty one was written as an empty cell that read back as a value that was never written (Optional.of(Optional.of(""))
-    // for Optional.of(Optional.empty()) of an Optional<Optional<String>> property). Such a value is now skipped like an empty
-    // wrapper, unless reading its empty cell gives it back, which is decided by reading an empty cell of the declared type
-    // here: that keeps exactly what round-tripped before. Computed only for a value that holds an empty wrapper, which is rare.
+    // An empty cell reads back as every wrapper level present down to the innermost one, which holds what the innermost element
+    // type reads from "" (see CellDecoder). Written for Optional.of(Optional.empty()) of an Optional<Optional<String>>
+    // property, it would read back as Optional.of(Optional.of("")). So the value is written only if reading an empty cell of the
+    // declared type gives it back. That is computed only for a value that holds an empty wrapper, which is rare.
     static boolean isSkippedValue(final Object value, final Type<?> declaredType) {
         if (isEmptyValueWrapper(value)) {
             return true;
@@ -5446,11 +5446,10 @@ public final class HBaseExecutor implements AutoCloseable {
         final Object emptyCellValue;
 
         try {
-            final Class<?> leaf = valueClass(declaredType);
-            // Match the read path (getCellValue -> readText) so nested wrappers over abstract types
-            // such as Optional<Optional<Number>> or Holder<Holder<Number>> are not wrongly skipped.
-            emptyCellValue = leaf == byte[].class || leaf == ByteBuffer.class ? toBinaryValue(declaredType, N.EMPTY_BYTE_ARRAY, true)
-                    : readText(Strings.EMPTY, declaredType, leaf, false);
+            // Match the read path so nested wrappers over abstract types such as Optional<Optional<Number>>
+            // or Holder<Holder<Number>> are not wrongly skipped.
+            final CellDecoder<?> decoder = CellDecoder.of(declaredType);
+            emptyCellValue = decoder.binary ? toBinaryValue(declaredType, N.EMPTY_BYTE_ARRAY, true) : decoder.decodeText(Strings.EMPTY, false);
         } catch (final RuntimeException e) {
             return true; // the empty cell would not even read back
         }
@@ -5716,8 +5715,7 @@ public final class HBaseExecutor implements AutoCloseable {
          * @param rowKey the row key to check
          * @return {@code true} if an entity with the given row key exists, {@code false} otherwise
          * @throws IllegalArgumentException if a row key is an HBase operation or {@code Any*} wrapper (see
-         *         {@link HBaseExecutor}) or its byte representation is {@code null}, empty or exceeds 32,767 bytes; also
-         *         if this mapper's table name violates HBase's namespace or table-qualifier naming rules
+         *         {@link HBaseExecutor}) or its byte representation is {@code null}, empty or exceeds 32,767 bytes
          * @throws RuntimeException if converting a row key to bytes invokes a failing string conversion
          * @throws UncheckedIOException if acquiring the table or checking row existence fails with an {@link IOException}
          */
@@ -5741,8 +5739,7 @@ public final class HBaseExecutor implements AutoCloseable {
          * @return a list of Boolean values corresponding to each row key, where {@code true}
          *         indicates the entity exists
          * @throws IllegalArgumentException if a row key is an HBase operation or {@code Any*} wrapper (see
-         *         {@link HBaseExecutor}) or its byte representation is {@code null}, empty or exceeds 32,767 bytes; also
-         *         if this mapper's table name violates HBase's namespace or table-qualifier naming rules
+         *         {@link HBaseExecutor}) or its byte representation is {@code null}, empty or exceeds 32,767 bytes
          * @throws RuntimeException if converting a row key to bytes invokes a failing string conversion
          * @throws UncheckedIOException if acquiring the table or checking row existence fails with an {@link IOException}
          */
@@ -5776,8 +5773,7 @@ public final class HBaseExecutor implements AutoCloseable {
          *         when no row matches the given key
          * @throws IllegalArgumentException if a row key is an HBase operation or {@code Any*} wrapper (see
          *         {@link HBaseExecutor}) or its byte representation is {@code null}, empty or exceeds 32,767 bytes; also
-         *         if this mapper's table name violates HBase's namespace or table-qualifier naming rules; or if preparing the target entity's
-         *         row-key metadata finds an unsupported property type or a missing getter or setter
+         *         if preparing the target entity's row-key metadata finds an unsupported property type or a missing getter or setter
          * @throws RuntimeException if converting a cell or row key, creating a target bean, or reading or assigning one of its properties fails
          * @throws UncheckedIOException if acquiring the table, fetching rows, or reading result cells fails with an {@link IOException}
          */
@@ -5805,8 +5801,7 @@ public final class HBaseExecutor implements AutoCloseable {
          * @return a list of entity objects for the row keys that were found
          * @throws IllegalArgumentException if a row key is an HBase operation or {@code Any*} wrapper (see
          *         {@link HBaseExecutor}) or its byte representation is {@code null}, empty or exceeds 32,767 bytes; also
-         *         if this mapper's table name violates HBase's namespace or table-qualifier naming rules; or if preparing the target entity's
-         *         row-key metadata finds an unsupported property type or a missing getter or setter
+         *         if preparing the target entity's row-key metadata finds an unsupported property type or a missing getter or setter
          * @throws RuntimeException if converting a cell or row key, creating a target bean, or reading or assigning one of its properties fails
          * @throws UncheckedIOException if acquiring the table, fetching rows, or reading result cells fails with an {@link IOException}
          */
@@ -5838,8 +5833,8 @@ public final class HBaseExecutor implements AutoCloseable {
          * @throws IllegalArgumentException if {@code entityToPut} is {@code null}, is not a bean or has missing, multiple or unsupported row-key
          *         properties, its row-key value is {@code null} or an empty value wrapper (no byte representation), empty or exceeds 32,767 bytes,
          *         a version is negative or incompatible with its map's key type, a family exceeds 127 bytes,
-         *         or two values would write the same family, qualifier and timestamp. Also thrown for empty mutations,
-         *         cells exceeding the configured maximum KeyValue size or a table name that violates HBase's naming rules
+         *         or two values would write the same family, qualifier and timestamp. Also thrown for empty mutations
+         *         and cells exceeding the configured maximum KeyValue size
          * @throws NullPointerException if a versioned column collection or map contains a {@code null}
          *         {@code HBaseColumn}
          * @throws RuntimeException if reading an entity property or converting its row key or column values to bytes fails
@@ -5873,8 +5868,7 @@ public final class HBaseExecutor implements AutoCloseable {
          *         has missing, multiple or unsupported row-key properties, its row-key value is {@code null} or an empty value wrapper (no byte
          *         representation), empty or exceeds 32,767 bytes, a version is negative or incompatible with its map's key type,
          *         a family exceeds 127 bytes, or two values of one entity would write the same family, qualifier and timestamp.
-         *         Also thrown for empty mutations, cells exceeding the configured maximum KeyValue size or a table name that
-         *         violates HBase's naming rules
+         *         Also thrown for empty mutations and cells exceeding the configured maximum KeyValue size
          * @throws NullPointerException if a versioned column collection or map contains a {@code null}
          *         {@code HBaseColumn}
          * @throws RuntimeException if reading an entity property or converting its row key or column values to bytes fails
@@ -5906,8 +5900,7 @@ public final class HBaseExecutor implements AutoCloseable {
          * @param entityToDelete the entity to delete; must not be {@code null}
          * @throws IllegalArgumentException if {@code entityToDelete} is {@code null}, its class has multiple or unsupported row-key properties
          *         (as for {@link #put(Object)}), its row-key value is {@code null} or an empty value wrapper (no byte representation), or the
-         *         byte representation of its row-key value is empty or exceeds 32,767 bytes; also
-         *         if this mapper's table name violates HBase's namespace or table-qualifier naming rules
+         *         byte representation of its row-key value is empty or exceeds 32,767 bytes
          * @throws RuntimeException if reading an entity's row-key property or converting its value to bytes fails
          * @throws UncheckedIOException if acquiring the table or applying the delete mutations fails with an {@link IOException}
          */
@@ -5917,11 +5910,9 @@ public final class HBaseExecutor implements AutoCloseable {
             deleteByRowKey(getRowKey(entityToDelete, getRowKeyGetMethod(entityToDelete.getClass())));
         }
 
-        // Reads the row key from the property that put(entity) writes it from (AnyPut.create): a property registered through
-        // registerRowKeyProperty takes precedence over the ID property there, so it must here too, or delete(entity) would
-        // remove a different row than the one put(entity) wrote.
-        // Resolve the getter on each runtime class, even before its first put or get. A subclass
-        // can have its own @Id. Only fall back to the mapper's ID for a class with no key.
+        // Must read the property that put(entity) writes the row key from (AnyPut.create), or delete(entity) would remove a
+        // different row. That is resolved per runtime class (a subclass can have its own @Id), and a property registered through
+        // registerRowKeyProperty takes precedence. The mapper's own ID is only the fallback for a class with no key.
         private K getRowKey(final T entity, final Method getter) {
             return getter == null ? Beans.getPropValue(entity, rowKeyPropName) : Beans.getPropValue(entity, getter);
         }
@@ -5940,8 +5931,7 @@ public final class HBaseExecutor implements AutoCloseable {
          * @throws IllegalArgumentException if any element of {@code entitiesToDelete} is {@code null}, an element's class has multiple or
          *         unsupported row-key properties, an element's row-key value is
          *         {@code null} or an empty value wrapper (no byte representation), or the byte representation of an entity's row-key value is
-         *         empty or exceeds 32,767 bytes; also
-         *         if this mapper's table name violates HBase's namespace or table-qualifier naming rules
+         *         empty or exceeds 32,767 bytes
          * @throws RuntimeException if reading an entity's row-key property or converting its value to bytes fails
          * @throws UncheckedIOException if acquiring the table or applying the delete mutations fails with an {@link IOException}
          */
@@ -5981,8 +5971,7 @@ public final class HBaseExecutor implements AutoCloseable {
          * @param rowKey the row key of the entity to delete; must not be {@code null}
          * @throws IllegalArgumentException if {@code rowKey} is {@code null}, an HBase operation or {@code Any*} wrapper (see
          *         {@link HBaseExecutor}) or an empty value wrapper such as {@code Optional.empty()} (which
-         *         has no byte representation), or its byte representation is empty or exceeds 32,767 bytes; also
-         *         if this mapper's table name violates HBase's namespace or table-qualifier naming rules
+         *         has no byte representation), or its byte representation is empty or exceeds 32,767 bytes
          * @throws RuntimeException if converting a row key to bytes invokes a failing string conversion
          * @throws UncheckedIOException if acquiring the table or applying the delete mutations fails with an {@link IOException}
          */
@@ -6004,8 +5993,7 @@ public final class HBaseExecutor implements AutoCloseable {
          *        collection and is a no-op
          * @throws IllegalArgumentException if a row key is {@code null}, an HBase operation or {@code Any*} wrapper (see
          *         {@link HBaseExecutor}) or an empty value wrapper such as {@code Optional.empty()} (which has
-         *         no byte representation), or its byte representation is empty or exceeds 32,767 bytes; also
-         *         if this mapper's table name violates HBase's namespace or table-qualifier naming rules
+         *         no byte representation), or its byte representation is empty or exceeds 32,767 bytes
          * @throws RuntimeException if converting a row key to bytes invokes a failing string conversion
          * @throws UncheckedIOException if acquiring the table or applying the delete mutations fails with an {@link IOException}
          */
@@ -6033,8 +6021,7 @@ public final class HBaseExecutor implements AutoCloseable {
          *
          * @param anyGet the AnyGet operation specifying what to check; must not be {@code null}
          * @return {@code true} if the data exists, {@code false} otherwise
-         * @throws IllegalArgumentException if {@code anyGet} is {@code null}; also
-         *         if this mapper's table name violates HBase's namespace or table-qualifier naming rules
+         * @throws IllegalArgumentException if {@code anyGet} is {@code null}
          * @throws UncheckedIOException if acquiring the table or checking row existence fails with an {@link IOException}
          * @see AnyGet
          */
@@ -6057,8 +6044,7 @@ public final class HBaseExecutor implements AutoCloseable {
          * @param anyGets the list of AnyGet operations to check; must not be {@code null} and must
          *        not contain {@code null} elements
          * @return a list of Boolean values corresponding to each AnyGet operation
-         * @throws IllegalArgumentException if {@code anyGets} is {@code null} or contains a {@code null} element; also
-         *         if this mapper's table name violates HBase's namespace or table-qualifier naming rules
+         * @throws IllegalArgumentException if {@code anyGets} is {@code null} or contains a {@code null} element
          * @throws UncheckedIOException if acquiring the table or checking row existence fails with an {@link IOException}
          * @see AnyGet
          */
@@ -6079,8 +6065,7 @@ public final class HBaseExecutor implements AutoCloseable {
          * @return the entity object, or the type's default value (typically {@code null} for bean classes)
          *         when no row matches
          * @throws IllegalArgumentException if {@code anyGet} is {@code null}; also
-         *         if this mapper's table name violates HBase's namespace or table-qualifier naming rules; or if preparing the target entity's
-         *         row-key metadata finds an unsupported property type or a missing getter or setter
+         *         if preparing the target entity's row-key metadata finds an unsupported property type or a missing getter or setter
          * @throws UncheckedIOException if acquiring the table, fetching rows, or reading result cells fails with an {@link IOException}
          * @throws RuntimeException if converting a cell or row key, creating a target bean, or reading or assigning one of its properties fails
          * @see AnyGet
@@ -6109,8 +6094,7 @@ public final class HBaseExecutor implements AutoCloseable {
          *        not contain {@code null} elements
          * @return a list of entity objects for the operations whose rows were found
          * @throws IllegalArgumentException if {@code anyGets} is {@code null} or contains a {@code null} element; also
-         *         if this mapper's table name violates HBase's namespace or table-qualifier naming rules; or if preparing the target entity's
-         *         row-key metadata finds an unsupported property type or a missing getter or setter
+         *         if preparing the target entity's row-key metadata finds an unsupported property type or a missing getter or setter
          * @throws UncheckedIOException if acquiring the table, fetching rows, or reading result cells fails with an {@link IOException}
          * @throws RuntimeException if converting a cell or row key, creating a target bean, or reading or assigning one of its properties fails
          * @see AnyGet
@@ -6232,8 +6216,7 @@ public final class HBaseExecutor implements AutoCloseable {
          *
          * @param anyPut the AnyPut operation containing the data to store; must not be {@code null}
          * @throws IllegalArgumentException if {@code anyPut} is {@code null}; also if HBase rejects a mutation with no cells or a cell exceeds the
-         *         configured maximum KeyValue size; also
-         *         if this mapper's table name violates HBase's namespace or table-qualifier naming rules
+         *         configured maximum KeyValue size
          * @throws UncheckedIOException if acquiring the table or writing the supplied mutations fails with an {@link IOException}
          * @see AnyPut
          */
@@ -6256,8 +6239,7 @@ public final class HBaseExecutor implements AutoCloseable {
          * @param anyPuts the list of AnyPut operations to execute; must not be {@code null} and must
          *        not contain {@code null} elements
          * @throws IllegalArgumentException if {@code anyPuts} is {@code null} or contains a {@code null} element; also if HBase rejects a mutation
-         *         with no cells or a cell exceeds the configured maximum KeyValue size; also
-         *         if this mapper's table name violates HBase's namespace or table-qualifier naming rules
+         *         with no cells or a cell exceeds the configured maximum KeyValue size
          * @throws UncheckedIOException if acquiring the table or writing the supplied mutations fails with an {@link IOException}
          * @see AnyPut
          */
@@ -6275,8 +6257,7 @@ public final class HBaseExecutor implements AutoCloseable {
          * }</pre>
          *
          * @param anyDelete the AnyDelete operation specifying what to delete; must not be {@code null}
-         * @throws IllegalArgumentException if {@code anyDelete} is {@code null}; also
-         *         if this mapper's table name violates HBase's namespace or table-qualifier naming rules
+         * @throws IllegalArgumentException if {@code anyDelete} is {@code null}
          * @throws UncheckedIOException if acquiring the table or applying the delete mutations fails with an {@link IOException}
          * @see AnyDelete
          */
@@ -6297,8 +6278,7 @@ public final class HBaseExecutor implements AutoCloseable {
          *
          * @param anyDeletes the list of AnyDelete operations to execute; must not be {@code null} and
          *        must not contain {@code null} elements
-         * @throws IllegalArgumentException if {@code anyDeletes} is {@code null} or contains a {@code null} element; also
-         *         if this mapper's table name violates HBase's namespace or table-qualifier naming rules
+         * @throws IllegalArgumentException if {@code anyDeletes} is {@code null} or contains a {@code null} element
          * @throws UncheckedIOException if acquiring the table or applying the delete mutations fails with an {@link IOException}
          * @see AnyDelete
          */
@@ -6315,19 +6295,20 @@ public final class HBaseExecutor implements AutoCloseable {
          * AnyRowMutations rm = AnyRowMutations.of("user123")
          *         .add(new Put(Bytes.toBytes("user123"))
          *                 .addColumn(Bytes.toBytes("info"), Bytes.toBytes("name"), Bytes.toBytes("John")));   // add(..) throws IOException
-         * mapper.mutateRow(rm);                                                                               // void; mutations applied atomically
+         * mapper.mutateRow(rm);   // mutations applied atomically
          * }</pre>
          *
          * @param rm the AnyRowMutations containing the mutations to perform; must not be {@code null}
-         * @throws IllegalArgumentException if {@code rm} is {@code null}; also
-         *         if this mapper's table name violates HBase's namespace or table-qualifier naming rules
+         * @return the values returned by the {@code Increment} and {@code Append} operations in {@code rm}
+         *         (see {@link HBaseExecutor#mutateRow(String, RowMutations)})
+         * @throws IllegalArgumentException if {@code rm} is {@code null}
          * @throws UncheckedIOException if acquiring the table or applying the row mutations fails with an {@link IOException}
          * @see AnyRowMutations
          */
-        public void mutateRow(final AnyRowMutations rm) throws IllegalArgumentException, UncheckedIOException {
+        public Result mutateRow(final AnyRowMutations rm) throws IllegalArgumentException, UncheckedIOException {
             N.checkArgNotNull(rm, cs.rm);
 
-            hbaseExecutor.mutateRow(hbaseTableName, tableName, rm.val());
+            return hbaseExecutor.mutateRow(hbaseTableName, tableName, rm.val());
         }
 
         /**
@@ -6344,8 +6325,7 @@ public final class HBaseExecutor implements AutoCloseable {
          * @param append the AnyAppend operation specifying the values to append; must not be {@code null}
          * @return the post-append values when return-results is enabled; HBase may return
          *         {@code null} when {@link Append#setReturnResults(boolean)} is set to {@code false}
-         * @throws IllegalArgumentException if {@code append} is {@code null}; also if HBase rejects a mutation with no cells; also
-         *         if this mapper's table name violates HBase's namespace or table-qualifier naming rules
+         * @throws IllegalArgumentException if {@code append} is {@code null}; also if HBase rejects a mutation with no cells
          * @throws UncheckedIOException if acquiring the table or appending the cell values fails with an {@link IOException}
          * @see AnyAppend
          */
@@ -6372,8 +6352,7 @@ public final class HBaseExecutor implements AutoCloseable {
          * @param increment the AnyIncrement operation specifying the values to increment; must not be {@code null}
          * @return the post-increment values when return-results is enabled; callers that set
          *         {@link Increment#setReturnResults(boolean)} to {@code false} must not rely on returned values
-         * @throws IllegalArgumentException if {@code increment} is {@code null}; also if HBase rejects a mutation with no cells; also
-         *         if this mapper's table name violates HBase's namespace or table-qualifier naming rules
+         * @throws IllegalArgumentException if {@code increment} is {@code null}; also if HBase rejects a mutation with no cells
          * @throws UncheckedIOException if acquiring the table or incrementing the cell values fails with an {@link IOException}
          * @see AnyIncrement
          */
@@ -6401,7 +6380,7 @@ public final class HBaseExecutor implements AutoCloseable {
          * @param qualifier the column qualifier name (encoded as UTF-8)
          * @param amount the amount to add (negative values decrement)
          * @return the value of the column after the increment
-         * @throws IllegalArgumentException if the table name is invalid, the key is an HBase or {@code Any*} operation,
+         * @throws IllegalArgumentException if the key is an HBase or {@code Any*} operation,
          *         the encoded key is null, empty or longer than 32,767 bytes, or the encoded family name is null,
          *         empty or longer than 127 bytes
          * @throws UncheckedIOException if acquiring the table or incrementing the column fails with an {@link IOException}
@@ -6432,7 +6411,7 @@ public final class HBaseExecutor implements AutoCloseable {
          * @param amount the amount to add (negative values decrement)
          * @param durability the durability level to use for the WAL write; must not be {@code null}
          * @return the value of the column after the increment
-         * @throws IllegalArgumentException if the table name is invalid, the key is an HBase or {@code Any*} operation,
+         * @throws IllegalArgumentException if the key is an HBase or {@code Any*} operation,
          *         the encoded key is null, empty or longer than 32,767 bytes, the encoded family name is null,
          *         empty or longer than 127 bytes, or {@code durability} is {@code null}
          * @throws UncheckedIOException if acquiring the table or incrementing the column fails with an {@link IOException}
@@ -6463,7 +6442,7 @@ public final class HBaseExecutor implements AutoCloseable {
          * @param qualifier the column qualifier bytes (used as-is)
          * @param amount the amount to add (negative values decrement)
          * @return the value of the column after the increment
-         * @throws IllegalArgumentException if the table name is invalid, the key is an HBase or {@code Any*} operation,
+         * @throws IllegalArgumentException if the key is an HBase or {@code Any*} operation,
          *         the encoded key is null, empty or longer than 32,767 bytes, or the encoded family name is null,
          *         empty or longer than 127 bytes
          * @throws UncheckedIOException if acquiring the table or incrementing the column fails with an {@link IOException}
@@ -6494,7 +6473,7 @@ public final class HBaseExecutor implements AutoCloseable {
          * @param amount the amount to add (negative values decrement)
          * @param durability the durability level to use for the WAL write; must not be {@code null}
          * @return the value of the column after the increment
-         * @throws IllegalArgumentException if the table name is invalid, the key is an HBase or {@code Any*} operation,
+         * @throws IllegalArgumentException if the key is an HBase or {@code Any*} operation,
          *         the encoded key is null, empty or longer than 32,767 bytes, the encoded family name is null,
          *         empty or longer than 127 bytes, or {@code durability} is {@code null}
          * @throws UncheckedIOException if acquiring the table or incrementing the column fails with an {@link IOException}
@@ -6517,9 +6496,10 @@ public final class HBaseExecutor implements AutoCloseable {
          * MyResponse response = stub.myMethod(null, request);
          * }</pre>
          *
-         * @param rowKey the row key identifying the target region (converted to bytes)
+         * @param rowKey the row key identifying the target region (converted to bytes); must not be {@code null}
          * @return a CoprocessorRpcChannel pointed at the region hosting {@code rowKey}
-         * @throws IllegalArgumentException if {@code rowKey} is an HBase operation or {@code Any*} wrapper
+         * @throws IllegalArgumentException if {@code rowKey} is {@code null}, an empty value wrapper (no byte representation), an HBase
+         *         operation or {@code Any*} wrapper
          * @throws UncheckedIOException if acquiring the table fails with an {@link IOException}
          * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
          * @see CoprocessorRpcChannel

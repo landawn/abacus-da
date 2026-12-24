@@ -5,7 +5,6 @@
 package com.landawn.abacus.da.cassandra.v3;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -141,14 +140,19 @@ public class CassandraV3Fix11Test {
     }
 
     /**
-     * A number for a {@code date} column (the driver's {@code LocalDate}) is not converted, so the driver rejects it, and a
-     * fractional number for a {@code time} column (a {@code Long} of nanoseconds) is rejected: neither is bound changed.
+     * A whole number for a {@code date} column is the day of those epoch milliseconds; a fractional number for it or for a
+     * {@code time} column (a {@code Long} of nanoseconds) is rejected, not bound changed.
      */
     @Test
     public void testANumberForADateOrTimeColumnIsNeverBoundChanged() throws Throwable {
-        for (final Object number : new Object[] { 1.5, Double.NaN, 86_400_000L, 1 }) {
-            assertSame(number, toBindValue(number, com.datastax.driver.core.LocalDate.class, DataType.date()), String.valueOf(number));
+        final Class<?> dateClass = com.datastax.driver.core.LocalDate.class;
+
+        for (final Object number : new Object[] { 1.5, Double.NaN, Double.POSITIVE_INFINITY }) {
+            assertThrows(IllegalArgumentException.class, () -> toBindValue(number, dateClass, DataType.date()), String.valueOf(number));
         }
+
+        final java.time.LocalDate day = java.time.Instant.ofEpochMilli(86_400_000L).atZone(java.time.ZoneId.systemDefault()).toLocalDate();
+        assertEquals(com.datastax.driver.core.LocalDate.fromDaysSinceEpoch((int) day.toEpochDay()), toBindValue(86_400_000L, dateClass, DataType.date()));
 
         final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> toBindValue(1.5, Long.class, DataType.time()));
         assertTrue(failure.getMessage().contains("of CQL type time without changing it"), failure.getMessage());

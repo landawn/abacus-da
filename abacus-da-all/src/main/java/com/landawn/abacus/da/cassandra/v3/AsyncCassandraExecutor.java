@@ -69,6 +69,7 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
      * @param cassandraExecutor the synchronous executor to delegate to; must not be {@code null}
      * @throws IllegalArgumentException if {@code cassandraExecutor} is {@code null}
      */
+    @Deprecated
     AsyncCassandraExecutor(final CassandraExecutor cassandraExecutor) throws IllegalArgumentException {
         super(cassandraExecutor);
     }
@@ -92,6 +93,7 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
      *
      * @return the wrapped synchronous {@link CassandraExecutor}
      */
+    @Deprecated
     @Override
     public CassandraExecutor sync() {
         return (CassandraExecutor) cassandraExecutor;
@@ -139,6 +141,7 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
      * @throws RuntimeException if synchronous CQL preparation or parameter binding fails, or the driver rejects request
      *         submission; failures after submission are reported by the returned future
      */
+    @Deprecated
     public <T> ContinuableFuture<Stream<T>> stream(final String query, final BiFunction<ColumnDefinitions, Row, T> rowMapper, final Object... parameters)
             throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(query, cs.query);
@@ -185,6 +188,7 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
      *         feature unsupported by the negotiated protocol version); failures after submission, including
      *         execution on a closed session, are reported by the returned future
      */
+    @Deprecated
     public <T> ContinuableFuture<Stream<T>> stream(final Statement statement, final BiFunction<ColumnDefinitions, Row, T> rowMapper)
             throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(statement, cs.statement);
@@ -229,6 +233,7 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
      * @throws RuntimeException if synchronous CQL preparation fails, the session is closed, or the driver rejects request
      *         submission; failures after submission are reported by the returned future
      */
+    @Deprecated
     @Override
     public ContinuableFuture<ResultSet> execute(final String query) throws IllegalArgumentException, RuntimeException {
         return execute(sync().prepareStatement(query));
@@ -274,6 +279,7 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
      * @throws RuntimeException if synchronous CQL preparation or parameter binding fails, or the driver rejects request
      *         submission; failures after submission are reported by the returned future
      */
+    @Deprecated
     @Override
     public ContinuableFuture<ResultSet> execute(final String query, final Object... parameters) throws IllegalArgumentException, RuntimeException {
         return execute(sync().prepareStatement(query, parameters));
@@ -316,6 +322,7 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
      * @throws RuntimeException if synchronous CQL preparation or parameter binding fails, or the driver rejects request
      *         submission; failures after submission are reported by the returned future
      */
+    @Deprecated
     @Override
     public ContinuableFuture<ResultSet> execute(final String query, final Map<String, Object> parameters) throws IllegalArgumentException, RuntimeException {
         // Do not pass a null Map into varargs prepareStatement(String, Object...) as new Object[] { null },
@@ -359,6 +366,7 @@ public final class AsyncCassandraExecutor extends AsyncCassandraExecutorBase<Row
      *         feature unsupported by the negotiated protocol version); failures after submission, including
      *         execution on a closed session, are reported by the returned future
      */
+    @Deprecated
     @Override
     public ContinuableFuture<ResultSet> execute(final Statement statement) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(statement, cs.statement);

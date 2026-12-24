@@ -55,12 +55,12 @@ class MongoDBBaseVerify1216cTest {
     void toJson_multisetIsRenderedAsNToJsonRendersIt() {
         final Document plain = new Document("ms", Multiset.of("a", "a", "b"));
 
-        assertAll(() -> assertEquals(N.toJson(plain), MongoDB.toJson(plain)),
-                () -> assertEquals("{\"ms\": \"{\\\"a\\\": 2, \\\"b\\\": 1}\"}", MongoDB.toJson(new BasicDBObject("ms", Multiset.of("a", "a", "b")))),
+        assertAll(() -> assertEquals(N.toJson(plain), MongoDBBase.toJson(plain)),
+                () -> assertEquals("{\"ms\": \"{\\\"a\\\": 2, \\\"b\\\": 1}\"}", MongoDBBase.toJson(new BasicDBObject("ms", Multiset.of("a", "a", "b")))),
                 // also when the map is copied for a driver value next to it
                 () -> assertEquals("{\"ms\": \"{\\\"a\\\": 2}\", \"f\": {\"x\": 1}}",
-                        MongoDB.toJson(new Document("ms", Multiset.of("a", "a")).append("f", Filters.eq("x", 1)))),
-                () -> assertEquals("{\"l\": [\"{\\\"a\\\": 1}\", 2]}", MongoDB.toJson(new Document("l", List.of(Multiset.of("a"), new BsonInt32(2))))));
+                        MongoDBBase.toJson(new Document("ms", Multiset.of("a", "a")).append("f", Filters.eq("x", 1)))),
+                () -> assertEquals("{\"l\": [\"{\\\"a\\\": 1}\", 2]}", MongoDBBase.toJson(new Document("l", List.of(Multiset.of("a"), new BsonInt32(2))))));
     }
 
     // ---------------------------------------------------------------- toJson: thread-local depth state
@@ -70,7 +70,7 @@ class MongoDBBaseVerify1216cTest {
         @Override
         public String b() {
             try {
-                return MongoDB.toJson(new Document("inner", Filters.eq("z", 1)));
+                return MongoDBBase.toJson(new Document("inner", Filters.eq("z", 1)));
             } catch (final RuntimeException e) {
                 return "inner failed: " + e.getClass().getSimpleName();
             }
@@ -87,13 +87,13 @@ class MongoDBBaseVerify1216cTest {
         final Document cyclic = new Document("k", 1);
         cyclic.append("f", Filters.eq("w", cyclic));
 
-        assertAll(() -> assertThrows(ParsingException.class, () -> MongoDB.toJson(new Document("f", Filters.eq("r", new Reentrant(cyclic, "x"))))),
-                () -> assertThrows(ParsingException.class, () -> MongoDB.toJson(Filters.eq("r", new Reentrant(cyclic, "x")))),
+        assertAll(() -> assertThrows(ParsingException.class, () -> MongoDBBase.toJson(new Document("f", Filters.eq("r", new Reentrant(cyclic, "x"))))),
+                () -> assertThrows(ParsingException.class, () -> MongoDBBase.toJson(Filters.eq("r", new Reentrant(cyclic, "x")))),
                 () -> assertEquals("{\"f\": {\"r\": {\"a\": 1, \"b\": \"{\\\"inner\\\": {\\\"z\\\": 1}}\"}}}",
-                        MongoDB.toJson(new Document("f", Filters.eq("r", new Reentrant(1, "x"))))));
+                        MongoDBBase.toJson(new Document("f", Filters.eq("r", new Reentrant(1, "x"))))));
 
         // nothing is left behind on the thread
-        assertEquals("{\"x\": 1}", MongoDB.toJson(Filters.eq("x", 1)));
+        assertEquals("{\"x\": 1}", MongoDBBase.toJson(Filters.eq("x", 1)));
     }
 
     public static class Throwing {
@@ -109,9 +109,9 @@ class MongoDBBaseVerify1216cTest {
     /** A codec failing mid-encode leaves the depth state as it was, and threads do not see one another's state. */
     @Test
     void toJson_depthStateSurvivesFailuresAndThreads() throws Exception {
-        assertThrows(RuntimeException.class, () -> MongoDB.toJson(new Document("f", Filters.eq("t", List.of(List.of(new Throwing()))))));
-        assertThrows(RuntimeException.class, () -> MongoDB.toJson(Filters.eq("t", new Throwing())));
-        assertEquals("{\"f\": {\"x\": 1}}", MongoDB.toJson(new Document("f", Filters.eq("x", 1))));
+        assertThrows(RuntimeException.class, () -> MongoDBBase.toJson(new Document("f", Filters.eq("t", List.of(List.of(new Throwing()))))));
+        assertThrows(RuntimeException.class, () -> MongoDBBase.toJson(Filters.eq("t", new Throwing())));
+        assertEquals("{\"f\": {\"x\": 1}}", MongoDBBase.toJson(new Document("f", Filters.eq("x", 1))));
 
         final Document cyclic = new Document("k", 1);
         cyclic.append("f", Filters.eq("w", cyclic));
@@ -125,9 +125,9 @@ class MongoDBBaseVerify1216cTest {
                 results.add(pool.submit((Callable<Boolean>) () -> {
                     for (int j = 0; j < 5; j++) {
                         if (cut) {
-                            assertThrows(ParsingException.class, () -> MongoDB.toJson(cyclic));
+                            assertThrows(ParsingException.class, () -> MongoDBBase.toJson(cyclic));
                         } else {
-                            assertEquals("{\"f\": {\"x\": [1, 2]}}", MongoDB.toJson(new Document("f", Filters.eq("x", List.of(1, 2)))));
+                            assertEquals("{\"f\": {\"x\": [1, 2]}}", MongoDBBase.toJson(new Document("f", Filters.eq("x", List.of(1, 2)))));
                         }
                     }
 
@@ -196,8 +196,8 @@ class MongoDBBaseVerify1216cTest {
             final BsonDocument direct = value.toBsonDocument(Document.class, MongoDBBase.codecRegistry);
             final String expected = N.toJson(codec.decode(new BsonDocumentReader(direct), DecoderContext.builder().build()));
 
-            assertEquals(expected, MongoDB.toJson(value), value.toString());
-            assertEquals("{\"v\": " + expected + "}", MongoDB.toJson(new Document("v", value)), value.toString());
+            assertEquals(expected, MongoDBBase.toJson(value), value.toString());
+            assertEquals("{\"v\": " + expected + "}", MongoDBBase.toJson(new Document("v", value)), value.toString());
         }
     }
 
@@ -333,10 +333,10 @@ class MongoDBBaseVerify1216cTest {
         nest.setContainers(new Containers(List.of(new IdLast("a", "b")), Map.of("m", new IdLast("c", "d"))));
         nest.setMissingId(new IdLast("only", null));
 
-        final BsonDocument expected = new Document(MongoDB.toDocument(nest)).toBsonDocument(Document.class, MongoDBBase.codecRegistry);
+        final BsonDocument expected = new Document(MongoDBBase.toDocument(nest)).toBsonDocument(Document.class, MongoDBBase.codecRegistry);
 
-        assertAll(() -> assertEquals(expected, new Document(MongoDB.toBSONObject(nest)).toBsonDocument(Document.class, MongoDBBase.codecRegistry)),
-                () -> assertEquals(expected, new Document(MongoDB.toDBObject(nest)).toBsonDocument(Document.class, MongoDBBase.codecRegistry)),
+        assertAll(() -> assertEquals(expected, new Document(MongoDBBase.toBSONObject(nest)).toBsonDocument(Document.class, MongoDBBase.codecRegistry)),
+                () -> assertEquals(expected, new Document(MongoDBBase.toDBObject(nest)).toBsonDocument(Document.class, MongoDBBase.codecRegistry)),
                 () -> assertEquals(List.of("_id", "name"), new ArrayList<>(expected.getDocument("idLast").keySet())),
                 () -> assertEquals(List.of("_id", "name"), new ArrayList<>(expected.getDocument("underscoreId").keySet())),
                 () -> assertEquals(List.of("_id", "name"), new ArrayList<>(expected.getDocument("idAndProperty").keySet())),
@@ -354,10 +354,11 @@ class MongoDBBaseVerify1216cTest {
 
         assertAll(
                 () -> assertEquals(List.of(Map.of("name", "r", "qty", 1)),
-                        MongoDB.toList(MongoDBBaseFix1216cTest.iterable(List.of(new Rec("r", 1))), Map.class)),
-                () -> assertEquals("abc", ((Map<?, ?>) MongoDB.toList(MongoDBBaseFix1216cTest.iterable(List.of(bean)), Map.class).get(0)).get("id")),
+                        MongoDBBase.toList(MongoDBBaseFix1216cTest.iterable(List.of(new Rec("r", 1))), Map.class)),
+                () -> assertEquals("abc", ((Map<?, ?>) MongoDBBase.toList(MongoDBBaseFix1216cTest.iterable(List.of(bean)), Map.class).get(0)).get("id")),
                 // a single value with getters is the selected column's cell (it was read as a bean of its accessors)
-                () -> assertEquals(flag, MongoDB.extractData(List.of("v"), MongoDBBaseFix1216cTest.iterable(List.of(flag)), Map.class).getColumn("v").get(0)));
+                () -> assertEquals(flag,
+                        MongoDBBase.extractData(List.of("v"), MongoDBBaseFix1216cTest.iterable(List.of(flag)), Map.class).getColumn("v").get(0)));
     }
 
     // ---------------------------------------------------------------- projection Javadoc: unfetched properties keep the new bean's values
@@ -394,7 +395,7 @@ class MongoDBBaseVerify1216cTest {
 
     @Test
     void toEntity_unfetchedPropertiesKeepTheNewEntitysValues() {
-        final Initialized entity = MongoDB.toEntity(new Document("_id", new ObjectId(HEX)).append("name", "n"), Initialized.class);
+        final Initialized entity = MongoDBBase.toEntity(new Document("_id", new ObjectId(HEX)).append("name", "n"), Initialized.class);
 
         assertAll(() -> assertEquals("n", entity.getName()), () -> assertEquals("active", entity.getStatus()), () -> assertEquals(0, entity.getCount()));
     }

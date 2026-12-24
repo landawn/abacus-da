@@ -113,7 +113,7 @@ public class CassandraExecutorFix9Test {
     @SuppressWarnings("rawtypes")
     private static DefaultCodecRegistry containerTextRegistry() {
         final DefaultCodecRegistry registry = new DefaultCodecRegistry("fix9-text");
-        registry.register(new MappingCodec<String, Map>(TypeCodecs.TEXT, GenericType.of(Map.class)) {
+        registry.register(new MappingCodec<>(TypeCodecs.TEXT, GenericType.of(Map.class)) {
             @Override
             protected Map innerToOuter(final String value) {
                 return Map.of("raw", value);
@@ -124,7 +124,7 @@ public class CassandraExecutorFix9Test {
                 return "MAP:" + value;
             }
         });
-        registry.register(new MappingCodec<String, List>(TypeCodecs.TEXT, GenericType.of(List.class)) {
+        registry.register(new MappingCodec<>(TypeCodecs.TEXT, GenericType.of(List.class)) {
             @Override
             protected List innerToOuter(final String value) {
                 return List.of(value);
@@ -527,7 +527,7 @@ public class CassandraExecutorFix9Test {
     @Test
     public void testContainersUseARegisteredCodecAndAreConvertedOtherwiseOnEveryBind() {
         final DefaultCodecRegistry registry = new DefaultCodecRegistry("fix9-array");
-        registry.register(new MappingCodec<String, String[]>(TypeCodecs.TEXT, GenericType.of(String[].class)) {
+        registry.register(new MappingCodec<>(TypeCodecs.TEXT, GenericType.of(String[].class)) {
             @Override
             protected String[] innerToOuter(final String value) {
                 return new String[] { value };
@@ -589,7 +589,7 @@ public class CassandraExecutorFix9Test {
         try (Fixture fixture = new Fixture(registry, new String[] { "data", "id" }, DataTypes.TEXT, DataTypes.INT)) {
             assertEquals("[\"k\"]", fixture.bind(query, List.of("k"), 1)[0]);
 
-            registry.register(new MappingCodec<String, List>(TypeCodecs.TEXT, GenericType.of(List.class)) {
+            registry.register(new MappingCodec<>(TypeCodecs.TEXT, GenericType.of(List.class)) {
                 @Override
                 protected List innerToOuter(final String value) {
                     return List.of(value);

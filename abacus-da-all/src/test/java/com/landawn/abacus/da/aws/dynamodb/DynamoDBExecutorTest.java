@@ -3,6 +3,7 @@ package com.landawn.abacus.da.aws.dynamodb;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -11,8 +12,6 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import java.lang.reflect.Constructor;
-import java.lang.reflect.Modifier;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -20,6 +19,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -276,22 +276,22 @@ public class DynamoDBExecutorTest extends DynamoDBExecutorTestSupport {
     }
 
     @Test
-    public void testPutItem_StringObjectEntity() {
+    public void testPutItem_ConvertedEntity() {
         TestEntity entity = new TestEntity();
         entity.setId("po1");
         when(mockDynamoDBClient.putItem(eq("TestTable"), any(Map.class))).thenReturn(new PutItemResult());
 
-        PutItemResult result = executor.putItem("TestTable", entity);
+        PutItemResult result = executor.putItem("TestTable", DynamoDBExecutor.toItem(entity));
         assertNotNull(result);
     }
 
     @Test
-    public void testPutItem_StringObjectEntityReturnValues() {
+    public void testPutItem_ConvertedEntityReturnValues() {
         TestEntity entity = new TestEntity();
         entity.setId("po2");
         when(mockDynamoDBClient.putItem(eq("TestTable"), any(Map.class), eq("ALL_OLD"))).thenReturn(new PutItemResult());
 
-        PutItemResult result = executor.putItem("TestTable", entity, "ALL_OLD");
+        PutItemResult result = executor.putItem("TestTable", DynamoDBExecutor.toItem(entity), "ALL_OLD");
         assertNotNull(result);
     }
 
@@ -760,6 +760,113 @@ public class DynamoDBExecutorTest extends DynamoDBExecutorTestSupport {
         assertEquals(ComparisonOperator.EQ.toString(), captor.getAllValues().get(1).getScanFilter().get("status").getComparisonOperator());
     }
 
+    // The stream reads lazily, so the caller can reuse the collections before or while it is consumed.
+    @Test
+    public void testScan_LaterChangesToTheArgumentsDoNotAffectTheStream() {
+        final Map<String, AttributeValue> row = Map.of("id", new AttributeValue("1"));
+        final List<Integer> filterSizes = new ArrayList<>();
+        final List<String> attributes = new ArrayList<>(List.of("id"));
+        final Map<String, Condition> filter = Filters.eq("status", "active");
+        when(mockDynamoDBClient.scan(any(ScanRequest.class))).thenAnswer(call -> {
+            final ScanRequest sent = call.getArgument(0);
+            assertEquals(List.of("id"), sent.getAttributesToGet());
+            filterSizes.add(sent.getScanFilter().size());
+            return new ScanResult().withItems(List.of(row)).withLastEvaluatedKey(filterSizes.size() == 1 ? row : null);
+        });
+
+        try (Stream<Map<String, Object>> stream = executor.scan("TestTable", attributes, filter)) {
+            attributes.clear();
+            filter.clear();
+            assertEquals(2, stream.count());
+        }
+
+        assertEquals(List.of(1, 1), filterSizes);
+    }
+
+    @Test
+    public void testScanRequest_LaterChangesToItDoNotAffectTheStream() {
+        final Map<String, AttributeValue> row = Map.of("id", new AttributeValue("1"));
+        final Map<String, Condition> filter = Filters.eq("status", "active");
+        final Map<String, String> names = new HashMap<>(Map.of("#s", "status"));
+        final Map<String, AttributeValue> values = new HashMap<>(Map.of(":s", new AttributeValue("active")));
+        final Map<String, AttributeValue> startKey = new HashMap<>(row);
+        final ScanRequest request = new ScanRequest().withTableName("TestTable")
+                .withAttributesToGet("id")
+                .withScanFilter(filter)
+                .withExpressionAttributeNames(names)
+                .withExpressionAttributeValues(values)
+                .withExclusiveStartKey(startKey);
+        final ScanRequest expected = new ScanRequest().withTableName("TestTable")
+                .withAttributesToGet("id")
+                .withScanFilter(Map.copyOf(filter))
+                .withExpressionAttributeNames(Map.copyOf(names))
+                .withExpressionAttributeValues(Map.copyOf(values))
+                .withExclusiveStartKey(row);
+        final AtomicInteger pages = new AtomicInteger();
+        when(mockDynamoDBClient.scan(any(ScanRequest.class))).thenAnswer(call -> {
+            assertEquals(expected, call.getArgument(0));
+            // Also between two pages.
+            values.put(":s", new AttributeValue("other"));
+            return new ScanResult().withItems(List.of(row)).withLastEvaluatedKey(pages.incrementAndGet() == 1 ? row : null);
+        });
+
+        try (Stream<Map<String, Object>> stream = executor.scan(request)) {
+            request.withAttributesToGet("name");
+            filter.clear();
+            names.clear();
+            values.clear();
+            startKey.clear();
+            assertEquals(2, stream.count());
+        }
+
+        assertEquals(2, pages.get());
+        assertSame(values, request.getExpressionAttributeValues());
+    }
+
+    @Test
+    public void testStreamQueryRequest_LaterChangesToItDoNotAffectTheStream() {
+        final Map<String, AttributeValue> row = Map.of("id", new AttributeValue("1"));
+        final Map<String, Condition> keyConditions = Filters.eq("id", "1");
+        final Map<String, Condition> filter = Filters.eq("status", "active");
+        final Map<String, String> names = new HashMap<>(Map.of("#s", "status"));
+        final Map<String, AttributeValue> values = new HashMap<>(Map.of(":s", new AttributeValue("active")));
+        final Map<String, AttributeValue> startKey = new HashMap<>(row);
+        final QueryRequest request = new QueryRequest().withTableName("TestTable")
+                .withAttributesToGet("id")
+                .withKeyConditions(keyConditions)
+                .withQueryFilter(filter)
+                .withExpressionAttributeNames(names)
+                .withExpressionAttributeValues(values)
+                .withExclusiveStartKey(startKey);
+        final QueryRequest expected = new QueryRequest().withTableName("TestTable")
+                .withAttributesToGet("id")
+                .withKeyConditions(Map.copyOf(keyConditions))
+                .withQueryFilter(Map.copyOf(filter))
+                .withExpressionAttributeNames(Map.copyOf(names))
+                .withExpressionAttributeValues(Map.copyOf(values))
+                .withExclusiveStartKey(row);
+        final AtomicInteger pages = new AtomicInteger();
+        when(mockDynamoDBClient.query(any(QueryRequest.class))).thenAnswer(call -> {
+            assertEquals(expected, call.getArgument(0));
+            // Also between two pages.
+            values.put(":s", new AttributeValue("other"));
+            return new QueryResult().withItems(List.of(row)).withLastEvaluatedKey(pages.incrementAndGet() == 1 ? row : null);
+        });
+
+        try (Stream<Map<String, Object>> stream = executor.stream(request)) {
+            request.withAttributesToGet("name");
+            keyConditions.clear();
+            filter.clear();
+            names.clear();
+            values.clear();
+            startKey.clear();
+            assertEquals(2, stream.count());
+        }
+
+        assertEquals(2, pages.get());
+        assertSame(values, request.getExpressionAttributeValues());
+    }
+
     @Test
     public void testScan_NullAndNonEmptyAttributesToGetPreserved() {
         when(mockDynamoDBClient.scan(any(ScanRequest.class))).thenReturn(new ScanResult().withItems(new ArrayList<>()));
@@ -946,12 +1053,20 @@ public class DynamoDBExecutorTest extends DynamoDBExecutorTestSupport {
         assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.extractData((QueryResult) null, -1, 1));
         assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.extractData((ScanResult) null));
         assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.extractData((ScanResult) null, 0, 1));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toAttributeValueUpdate("v", null));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toAttributeValueUpdate(null, null));
         assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toItem((java.util.Collection<?>) null));
         assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toItem((java.util.Collection<?>) null, NamingPolicy.CAMEL_CASE));
         assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toUpdateItem((java.util.Collection<?>) null));
         assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toUpdateItem((java.util.Collection<?>) null, NamingPolicy.CAMEL_CASE));
+    }
+
+    @Test
+    public void testToAttributeValueUpdate_NullActionIsLeftToTheServiceDefault() {
+        final AttributeValueUpdate unset = DynamoDBExecutor.toAttributeValueUpdate("v", null);
+        assertEquals(null, unset.getAction());
+        assertEquals(new AttributeValue("v"), unset.getValue());
+        // Only DELETE drops a null value.
+        assertEquals(new AttributeValue().withNULL(true), DynamoDBExecutor.toAttributeValueUpdate(null, null).getValue());
+        assertEquals(new AttributeValueUpdate().withAction(AttributeAction.DELETE), DynamoDBExecutor.toAttributeValueUpdate(null, AttributeAction.DELETE));
     }
 
     // -- asProps normal cases --
@@ -1210,7 +1325,7 @@ public class DynamoDBExecutorTest extends DynamoDBExecutorTestSupport {
         final AttributeValue bs = new AttributeValue().withBS(ByteBuffer.wrap(new byte[] { 1 }));
         final AttributeValue emptyL = new AttributeValue().withL(new ArrayList<>());
         final AttributeValue emptyM = new AttributeValue().withM(new HashMap<>());
-        final AttributeValue emptySS = new AttributeValue().withSS(new ArrayList<String>());
+        final AttributeValue emptySS = new AttributeValue().withSS(new ArrayList<>());
         final AttributeValue nestedL = new AttributeValue().withL(new AttributeValue().withSS("n"));
         final AttributeValue nestedM = new AttributeValue().withM(Map.of("k", new AttributeValue().withNS("7")));
 

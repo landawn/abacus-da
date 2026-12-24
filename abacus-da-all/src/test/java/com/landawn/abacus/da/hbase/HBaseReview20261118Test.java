@@ -125,8 +125,8 @@ class HBaseReview20261118Test extends TestBase {
         final byte[] q = Bytes.toBytes("q");
         final byte[] v = Bytes.toBytes("v");
 
-        return List.of(p -> p.has(family, "q"), p -> p.has(family, "q", 5L), p -> p.has(family, "q", (Object) "v"), p -> p.has(family, "q", 5L, (Object) "v"),
-                p -> p.has(f, q), p -> p.has(f, q, 5L), p -> p.has(f, q, v), p -> p.has(f, q, 5L, v));
+        return List.of(p -> p.has(family, "q"), p -> p.has(family, "q", 5L), p -> p.has(family, "q", "v"), p -> p.has(family, "q", 5L, "v"), p -> p.has(f, q),
+                p -> p.has(f, q, 5L), p -> p.has(f, q, v), p -> p.has(f, q, 5L, v));
     }
 
     @Test

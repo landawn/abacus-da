@@ -316,7 +316,7 @@ public class CassandraV3Fix20261121R2Test {
     public void testCollectionOfAnotherKindIsBoundAsIsForARegisteredCodec() {
         final CodecRegistry listRegistry = new CodecRegistry();
         listRegistry.register(boxCodec(TypeCodec.list(TypeCodec.varchar())));
-        listRegistry.register(new MappedCodec<Set, List<String>>(Set.class, TypeCodec.list(TypeCodec.varchar()), set -> new ArrayList<String>(set)));
+        listRegistry.register(new MappedCodec<>(Set.class, TypeCodec.list(TypeCodec.varchar()), set -> new ArrayList<String>(set)));
 
         try (Fixture fixture = Fixture.of(listRegistry, LIST_TEXT)) {
             final Set<String> set = new LinkedHashSet<>(List.of("b", "a"));
@@ -336,7 +336,7 @@ public class CassandraV3Fix20261121R2Test {
 
         final CodecRegistry setRegistry = new CodecRegistry();
         setRegistry.register(boxCodec(TypeCodec.set(TypeCodec.varchar())));
-        setRegistry.register(new MappedCodec<List, Set<String>>(List.class, TypeCodec.set(TypeCodec.varchar()), list -> new LinkedHashSet<String>(list)));
+        setRegistry.register(new MappedCodec<>(List.class, TypeCodec.set(TypeCodec.varchar()), list -> new LinkedHashSet<String>(list)));
 
         try (Fixture fixture = Fixture.of(setRegistry, SET_TEXT)) {
             final List<String> list = new ArrayList<>(List.of("b", "a"));

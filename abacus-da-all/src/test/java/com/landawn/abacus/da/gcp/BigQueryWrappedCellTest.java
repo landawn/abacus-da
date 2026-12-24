@@ -348,7 +348,7 @@ class BigQueryWrappedCellTest extends BigQueryExecutorTestSupport {
 
     @Test
     void aWrappedClientCellCannotReferToTheListThatSuppliesItsOwnFields() {
-        final var items = new ArrayList<Object>();
+        final var items = new ArrayList<>();
         final var container = FieldValue.of(FieldValue.Attribute.REPEATED, items);
         items.add(cell(Optional.of(container)));
         final var fields = FieldList.of(verifyRepeatedStruct("n", FieldList.of(COUNT)));
@@ -486,7 +486,7 @@ class BigQueryWrappedCellTest extends BigQueryExecutorTestSupport {
     void aTypedIterableInAScalarCellIsOnlyConsumedOnce() {
         final var fields = FieldList.of(Field.of("n", StandardSQLTypeName.STRING));
         final var members = List.<Object> of(Holder.of(verifyCell("11")), Optional.of(verifyCell("12")));
-        final var once = new Iterable<Object>() {
+        final var once = new Iterable<>() {
             private boolean opened;
 
             @Override
@@ -551,7 +551,7 @@ class BigQueryWrappedCellTest extends BigQueryExecutorTestSupport {
         assertSame(loop, BigQueryExecutor.toEntity(fields, ordinary, NativeKeys.class).n().get("value"));
 
         // IdentityHashMap permits a key with no usable structural hash.
-        final var keys = new IdentityHashMap<Object, Object>();
+        final var keys = new IdentityHashMap<>();
         keys.put(loop, "value");
         final var supplied = row(cell(keys));
         assertSame(keys, BigQueryExecutor.toEntity(fields, supplied, NativeKeys.class).n());
@@ -577,7 +577,7 @@ class BigQueryWrappedCellTest extends BigQueryExecutorTestSupport {
         final var fields = FieldList.of(Field.of("n", StandardSQLTypeName.JSON));
         final var loop = cyclicList();
         final var array = new Object[] { loop };
-        final var keys = new IdentityHashMap<Object, Object>();
+        final var keys = new IdentityHashMap<>();
         keys.put(loop, loop);
 
         for (final var value : List.of(array, keys)) {
@@ -613,7 +613,7 @@ class BigQueryWrappedCellTest extends BigQueryExecutorTestSupport {
     @Test
     void aRejectedRowElementIsNeverFormattedRecursively() throws Exception {
         final var fields = FieldList.of(Field.of("n", StandardSQLTypeName.JSON));
-        final var keys = new IdentityHashMap<Object, Object>();
+        final var keys = new IdentityHashMap<>();
         keys.put(cyclicList(), "value");
         fixBqStubResult(fields, row(cell(keys)));
         final var error = assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toList(mockTableResult, TreeSet.class));

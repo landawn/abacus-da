@@ -553,10 +553,10 @@ public class MongoDBBaseFix20261120Test {
         assertAll(() -> assertEquals("abc", MongoDBBase.toEntity(legacy, AcronymIdBean.class).getID()),
                 () -> assertEquals("n", MongoDBBase.toEntity(legacy, AcronymIdBean.class).getName()),
                 () -> assertEquals("abc", MongoDBBase.toEntity(reordered, AcronymIdBean.class).getID()),
-                () -> assertEquals("abc", MongoDBBase.readRow(legacy, AcronymIdBean.class)
-                        .getID()),
-                () -> assertEquals("abc", ((AcronymIdBean) new MongoDBBase.GeneralCodec<>(AcronymIdBean.class).decode(new BsonDocumentReader(legacyBson),
-                        DecoderContext.builder().build())).getID()),
+                () -> assertEquals("abc", MongoDBBase.readRow(legacy, AcronymIdBean.class).getID()),
+                () -> assertEquals("abc",
+                        new MongoDBBase.GeneralCodec<>(AcronymIdBean.class).decode(new BsonDocumentReader(legacyBson), DecoderContext.builder().build())
+                                .getID()),
                 () -> assertSame(legacy.get("_id"), OID, "the source document is not modified"));
     }
 

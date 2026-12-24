@@ -1099,7 +1099,7 @@ class BigQuerySuppliedRecordTest extends BigQueryExecutorTestSupport {
         final var schema = FieldList.of(verifyRepeatedStruct("rows", FieldList.of(Field.of("child", StandardSQLTypeName.STRUCT, DATA, EVENT, COUNT))));
         final var byName = new LinkedHashMap<String, Object>();
         byName.put("child", byName);
-        final var byPosition = new ArrayList<Object>();
+        final var byPosition = new ArrayList<>();
         byPosition.add(byPosition);
         for (final Object item : List.of(byName, byPosition)) {
             final var error = assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(schema, records(item), NestedRows.class));

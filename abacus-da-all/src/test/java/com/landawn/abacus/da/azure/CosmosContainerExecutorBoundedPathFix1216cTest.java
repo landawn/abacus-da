@@ -41,7 +41,7 @@ public class CosmosContainerExecutorBoundedPathFix1216cTest extends MockitoTestB
         final CosmosPagedIterable<Object> rows = mock(CosmosPagedIterable.class);
         query = ArgumentCaptor.forClass(SqlQuerySpec.class);
         when(rows.streamByPage()).thenAnswer(CosmosPagedTestSupport.noPages());
-        when(container.queryItems(query.capture(), any(), any())).thenReturn((CosmosPagedIterable) rows);
+        when(container.queryItems(query.capture(), any(), any())).thenReturn(rows);
     }
 
     /** Before the fix the bound of B fell back to Object and the rest of the path was rendered by name: c.inner.child.zip. */

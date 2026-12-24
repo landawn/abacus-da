@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import org.junit.jupiter.api.Test;
@@ -15,6 +16,8 @@ import com.azure.cosmos.CosmosContainer;
 import com.azure.cosmos.CosmosException;
 import com.azure.cosmos.models.CosmosItemRequestOptions;
 import com.azure.cosmos.models.CosmosItemResponse;
+import com.azure.cosmos.models.CosmosPatchItemRequestOptions;
+import com.azure.cosmos.models.CosmosPatchOperations;
 import com.azure.cosmos.models.PartitionKey;
 
 class CosmosReadResultTest {
@@ -89,5 +92,47 @@ class CosmosReadResultTest {
 
         assertNull(executor.gett("id", key, options, String.class));
         assertTrue(executor.get("id", key, options, String.class).isEmpty());
+    }
+
+    // An empty id addresses the item collection itself (.../colls/c/docs): the SDK read the feed of the partition as if it were one item, so
+    // get("") returned a present item without properties, and a delete, replace or patch was sent to the collection.
+    @Test
+    void emptyItemIdIsRejectedBeforeAnyRequestIsSent() {
+        final CosmosContainer container = mock(CosmosContainer.class);
+        final CosmosContainerExecutor executor = new CosmosContainerExecutor(container);
+        final PartitionKey key = new PartitionKey("partition");
+        final CosmosItemRequestOptions options = new CosmosItemRequestOptions();
+        final CosmosPatchOperations patch = CosmosPatchOperations.create().set("/name", "x");
+
+        assertThrows(IllegalArgumentException.class, () -> executor.get("", key, String.class));
+        assertThrows(IllegalArgumentException.class, () -> executor.get("", key, options, String.class));
+        assertThrows(IllegalArgumentException.class, () -> executor.gett("", key, String.class));
+        assertThrows(IllegalArgumentException.class, () -> executor.gett("", key, options, String.class));
+        assertThrows(IllegalArgumentException.class, () -> executor.readItem("", key, String.class));
+        assertThrows(IllegalArgumentException.class, () -> executor.readItem("", key, options, String.class));
+        assertThrows(IllegalArgumentException.class, () -> executor.replaceItem("", key, "item"));
+        assertThrows(IllegalArgumentException.class, () -> executor.replaceItem("", key, "item", options));
+        assertThrows(IllegalArgumentException.class, () -> executor.patchItem("", key, patch, String.class));
+        assertThrows(IllegalArgumentException.class, () -> executor.patchItem("", key, patch, new CosmosPatchItemRequestOptions(), String.class));
+        assertThrows(IllegalArgumentException.class, () -> executor.deleteItem("", key));
+        assertThrows(IllegalArgumentException.class, () -> executor.deleteItem("", key, options));
+        verifyNoInteractions(container);
+    }
+
+    // Only an empty id is rejected: a blank one is an id Cosmos DB accepts, and it addresses that item.
+    @Test
+    @SuppressWarnings("unchecked")
+    void blankItemIdIsPassedOn() {
+        final CosmosContainer container = mock(CosmosContainer.class);
+        final CosmosContainerExecutor executor = new CosmosContainerExecutor(container);
+        final PartitionKey key = new PartitionKey("partition");
+        final CosmosItemResponse<String> response = mock(CosmosItemResponse.class);
+        final CosmosItemResponse<Object> deleted = mock(CosmosItemResponse.class);
+        when(response.getItem()).thenReturn("body");
+        when(container.readItem(" ", key, String.class)).thenReturn(response);
+        when(container.deleteItem(" ", key, null)).thenReturn(deleted);
+
+        assertSame("body", executor.get(" ", key, String.class).orElseNull());
+        assertSame(deleted, executor.deleteItem(" ", key));
     }
 }

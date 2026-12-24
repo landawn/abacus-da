@@ -5,6 +5,7 @@
 package com.landawn.abacus.da.hbase;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -22,6 +23,7 @@ import org.apache.hadoop.hbase.filter.FirstKeyOnlyFilter;
 import org.apache.hadoop.hbase.io.TimeRange;
 import org.apache.hadoop.hbase.security.access.Permission;
 import org.apache.hadoop.hbase.security.visibility.Authorizations;
+import org.apache.hadoop.hbase.shaded.protobuf.ProtobufUtil;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.junit.jupiter.api.Test;
 
@@ -323,5 +325,37 @@ public class AnyQueryTest extends TestBase {
                 () -> assertSame(previous, batched.getFilter()), () -> assertSame(batched, batched.setFilter(null)),
                 () -> assertSame(pageFilter, AnyScan.create().setFilter(pageFilter).getFilter()),
                 () -> assertSame(pageFilter, AnyGet.of("row").setFilter(pageFilter).getFilter()));
+    }
+
+    @Test
+    public void queryMetricsSettingReachesTheRequestAndSurvivesConversionToAScan() throws Exception {
+        final AnyGet get = AnyGet.of("row");
+        final AnyScan scan = AnyScan.create();
+        assertFalse(get.isQueryMetricsEnabled());
+        assertFalse(scan.isQueryMetricsEnabled());
+
+        assertSame(get, get.setQueryMetricsEnabled(true));
+        assertSame(scan, scan.setQueryMetricsEnabled(true));
+
+        assertTrue(ProtobufUtil.toGet(get.val()).getQueryMetricsEnabled());
+        assertTrue(ProtobufUtil.toScan(scan.val()).getQueryMetricsEnabled());
+        assertTrue(AnyScan.of(get).isQueryMetricsEnabled());
+
+        assertFalse(get.setQueryMetricsEnabled(false).val().isQueryMetricsEnabled());
+        assertFalse(scan.setQueryMetricsEnabled(false).val().isQueryMetricsEnabled());
+    }
+
+    // An unset value must stay distinguishable from false: only then does the region server apply its own default.
+    @Test
+    public void unsetOnDemandLoadingIsNotSentWithTheRequest() throws Exception {
+        final AnyScan scan = AnyScan.create();
+        assertNull(scan.getLoadColumnFamiliesOnDemandValue());
+        assertFalse(scan.doLoadColumnFamiliesOnDemand());
+        assertFalse(ProtobufUtil.toScan(scan.val()).hasLoadColumnFamiliesOnDemand());
+        assertFalse(ProtobufUtil.toGet(AnyGet.of("row").val()).hasLoadColumnFamiliesOnDemand());
+
+        scan.setLoadColumnFamiliesOnDemand(false);
+        assertTrue(ProtobufUtil.toScan(scan.val()).hasLoadColumnFamiliesOnDemand());
+        assertFalse(scan.doLoadColumnFamiliesOnDemand());
     }
 }

@@ -9,7 +9,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Date;
@@ -37,6 +36,7 @@ import org.bson.types.ObjectId;
 import org.bson.types.Symbol;
 import org.junit.jupiter.api.Test;
 
+import com.landawn.abacus.da.mongodb.MongoCollectionSupport;
 import com.landawn.abacus.da.mongodb.MongoDBBase;
 import com.landawn.abacus.da.mongodb.MongoLiveTestSupport;
 import com.landawn.abacus.type.Type;
@@ -110,14 +110,13 @@ public class ReactiveMongoCollectionExecutorFix20261214Test {
             final boolean oneValue = readAsOneValue(type);
 
             assertEquals(oneValue, invokeRule(MongoCollectionExecutor.class, "isSingleValueType", type), type::getName);
-            assertEquals(!type.isAssignableFrom(Document.class) && oneValue, invokeRule(MongoCollectionMapper.class, "isSingleValueRowType", type),
-                    type::getName);
+            assertEquals(!type.isAssignableFrom(Document.class) && oneValue, MongoCollectionSupport.isSingleValueRowType(type), type::getName);
         }
 
         assertTrue(invokeRule(MongoCollectionExecutor.class, "isSingleValueType", TimeZone.class));
         assertTrue(invokeRule(MongoCollectionExecutor.class, "isSingleValueType", SimpleTimeZone.class));
-        assertTrue(invokeRule(MongoCollectionMapper.class, "isSingleValueRowType", TimeZone.class));
-        assertTrue(invokeRule(MongoCollectionMapper.class, "isSingleValueRowType", SimpleTimeZone.class));
+        assertTrue(MongoCollectionSupport.isSingleValueRowType(TimeZone.class));
+        assertTrue(MongoCollectionSupport.isSingleValueRowType(SimpleTimeZone.class));
     }
 
     private static Set<String> idSet(final Collection<? extends TimeZone> zones) {

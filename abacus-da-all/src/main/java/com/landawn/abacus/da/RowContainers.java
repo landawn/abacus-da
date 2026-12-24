@@ -18,28 +18,39 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableMap;
 import java.util.NavigableSet;
 import java.util.Queue;
 import java.util.SequencedCollection;
 import java.util.SequencedMap;
 import java.util.SequencedSet;
 import java.util.Set;
+import java.util.SortedMap;
 import java.util.SortedSet;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingDeque;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.LinkedBlockingDeque;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.function.IntFunction;
 
 import com.landawn.abacus.annotation.Internal;
 import com.landawn.abacus.util.BiMap;
 import com.landawn.abacus.util.ImmutableBiMap;
 import com.landawn.abacus.util.ImmutableCollection;
+import com.landawn.abacus.util.ImmutableList;
+import com.landawn.abacus.util.ImmutableMap;
+import com.landawn.abacus.util.ImmutableNavigableMap;
 import com.landawn.abacus.util.ImmutableNavigableSet;
 import com.landawn.abacus.util.ImmutableSet;
+import com.landawn.abacus.util.ImmutableSortedMap;
 import com.landawn.abacus.util.ImmutableSortedSet;
 import com.landawn.abacus.util.IntFunctions;
 import com.landawn.abacus.util.N;
@@ -51,6 +62,49 @@ import com.landawn.abacus.util.N;
 @Internal
 public final class RowContainers {
     private RowContainers() {
+    }
+
+    /**
+     * Checks a prospective map key or set member before hashing can recurse through its contents.
+     * Identity comparisons distinguish a cycle from a value shared by independent branches.
+     *
+     * @param value the key or member, possibly wrapped
+     * @throws IllegalArgumentException if a container or wrapper is cyclic or a container exceeds 256 levels
+     */
+    public static void checkHashable(final Object value) {
+        checkHashable(value, null, 0);
+    }
+
+    private static void checkHashable(final Object value, final IdentityHashMap<Object, Boolean> seen, final int depth) {
+        final Object content = ValueWrappers.unwrap(value);
+        if (!(content instanceof Collection || content instanceof Map || content instanceof Object[])) {
+            return;
+        }
+
+        // Allocate only for structured keys. FALSE marks the current path and TRUE a completed subtree.
+        final IdentityHashMap<Object, Boolean> visited = seen == null ? new IdentityHashMap<>() : seen;
+        final Boolean complete = visited.putIfAbsent(content, Boolean.FALSE);
+        if (complete != null) {
+            N.checkArgument(complete, "Cyclic container in map key or set member");
+            return;
+        }
+        N.checkArgument(depth < 256, "Map key or set member exceeds 256 levels of nesting");
+
+        if (content instanceof final Map<?, ?> map) {
+            for (final Map.Entry<?, ?> entry : map.entrySet()) {
+                checkHashable(entry.getKey(), visited, depth + 1);
+                checkHashable(entry.getValue(), visited, depth + 1);
+            }
+        } else if (content instanceof final Collection<?> collection) {
+            for (final Object member : collection) {
+                checkHashable(member, visited, depth + 1);
+            }
+        } else {
+            for (final Object member : (Object[]) content) {
+                checkHashable(member, visited, depth + 1);
+            }
+        }
+        visited.put(content, Boolean.TRUE);
     }
 
     /**
@@ -87,7 +141,8 @@ public final class RowContainers {
     }
 
     /**
-     * Creates a buffer for a codec that also passes the size to custom collection factories.
+     * Creates a buffer for a codec that also passes the size to custom collection factories. The linked blocking
+     * queues stay unbounded, since a capacity of exactly {@code size} would leave no room once they are filled.
      *
      * @param rowClass requested collection class
      * @param size number of values
@@ -126,13 +181,19 @@ public final class RowContainers {
             return LinkedHashSet.newLinkedHashSet(size);
         }
         // Unchecked, not asSubclass: the factory rejects a non-collection class with the documented
-        // IllegalArgumentException, where asSubclass threw a ClassCastException.
+        // IllegalArgumentException rather than a ClassCastException.
         final Class<? extends Collection> collectionClass = (Class<? extends Collection>) rowClass;
-        // PriorityQueue, PriorityBlockingQueue, LinkedBlockingQueue and LinkedBlockingDeque reject capacity 0.
-        if (size == 0 && Queue.class.isAssignableFrom(rowClass)) {
+        // PriorityQueue and PriorityBlockingQueue reject an initial capacity of 0.
+        if (!sized || size == 0 && Queue.class.isAssignableFrom(rowClass) || isOptionallyBounded(rowClass)) {
             return N.newCollection(collectionClass);
         }
-        return sized ? N.newCollection(collectionClass, size) : N.newCollection(collectionClass);
+        return N.newCollection(collectionClass, size);
+    }
+
+    /** Whether the size argument of the class (or of the class created for the interface) is a limit instead of a hint. */
+    private static boolean isOptionallyBounded(final Class<?> rowClass) {
+        return rowClass == LinkedBlockingQueue.class || rowClass == LinkedBlockingDeque.class || rowClass == BlockingQueue.class
+                || rowClass == BlockingDeque.class;
     }
 
     /**
@@ -201,6 +262,9 @@ public final class RowContainers {
         if (rowClass == ImmutableCollection.class) {
             return (T) ImmutableCollection.wrap((Collection<?>) filled);
         }
+        if (rowClass == ImmutableList.class && filled instanceof final List<?> list) {
+            return (T) ImmutableList.wrap(list);
+        }
         // Keep the buffer's iteration order and comparator. Rebuilding a sorted set with natural order
         // can even reject all of its elements if they only implement the original comparator's contract.
         if (rowClass == ImmutableSet.class && filled instanceof final Set<?> set) {
@@ -211,6 +275,15 @@ public final class RowContainers {
         }
         if (rowClass == ImmutableNavigableSet.class && filled instanceof final NavigableSet<?> navigable) {
             return (T) ImmutableNavigableSet.wrap(navigable);
+        }
+        if (rowClass == ImmutableMap.class && filled instanceof final Map<?, ?> map) {
+            return (T) ImmutableMap.wrap(map);
+        }
+        if (rowClass == ImmutableSortedMap.class && filled instanceof final SortedMap<?, ?> sorted) {
+            return (T) ImmutableSortedMap.wrap(sorted);
+        }
+        if (rowClass == ImmutableNavigableMap.class && filled instanceof final NavigableMap<?, ?> navigable) {
+            return (T) ImmutableNavigableMap.wrap(navigable);
         }
         if (rowClass == ImmutableBiMap.class && filled instanceof final BiMap<?, ?> map) {
             return (T) ImmutableBiMap.wrap(map);

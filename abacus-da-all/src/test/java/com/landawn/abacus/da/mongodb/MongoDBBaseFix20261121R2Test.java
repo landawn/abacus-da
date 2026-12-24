@@ -159,46 +159,52 @@ public class MongoDBBaseFix20261121R2Test {
         }
     }
 
+    // Creates the enclosing instance that a subclass of an inner class passes to its superclass. The type is stated in the call because
+    // Eclipse does not infer it in "new Outer<>().super()", and its clean-up shortens "new Outer<Long>().super()" to that.
+    private static <T> Outer<T> outer() {
+        return new Outer<>();
+    }
+
     public static class LongRows extends Outer<Long>.Rows {
         public LongRows() {
-            new Outer<Long>().super();
+            MongoDBBaseFix20261121R2Test.<Long> outer().super();
         }
     }
 
     public static class LongSub extends Outer<Long>.Sub {
         public LongSub() {
-            new Outer<Long>().super();
+            MongoDBBaseFix20261121R2Test.<Long> outer().super();
         }
     }
 
     public static class LongPairs extends Outer<Long>.Pairs<Long> {
         public LongPairs() {
-            new Outer<Long>().super();
+            MongoDBBaseFix20261121R2Test.<Long> outer().super();
         }
     }
 
     public static class LongTable extends Outer<Long>.Table {
         public LongTable() {
-            new Outer<Long>().super();
+            MongoDBBaseFix20261121R2Test.<Long> outer().super();
         }
     }
 
     public static class LongDict extends Outer<Long>.Dict {
         public LongDict() {
-            new Outer<Long>().super();
+            MongoDBBaseFix20261121R2Test.<Long> outer().super();
         }
     }
 
     public static class LongBag extends Outer<Long>.Bag {
         public LongBag() {
-            new Outer<Long>().super();
+            MongoDBBaseFix20261121R2Test.<Long> outer().super();
         }
     }
 
     /** Hands its own parameter on to the enclosing type of its superclass. */
     public static class Mid<X> extends Outer<X>.Rows {
         public Mid() {
-            new Outer<X>().super();
+            MongoDBBaseFix20261121R2Test.<X> outer().super();
         }
     }
 
@@ -222,9 +228,14 @@ public class MongoDBBaseFix20261121R2Test {
         }
     }
 
+    /** Like {@link #outer()}, for a class nested two deep. */
+    private static <X, Y> A<X>.B<Y> nested() {
+        return new A<X>().new B<>();
+    }
+
     public static class LongC extends A<Long>.B<Long>.C {
         public LongC() {
-            new A<Long>().new B<Long>().super();
+            MongoDBBaseFix20261121R2Test.<Long, Long> nested().super();
         }
     }
 
@@ -670,9 +681,14 @@ public class MongoDBBaseFix20261121R2Test {
         }
     }
 
+    /** Like {@link #outer()}. */
+    private static <T> Node<T> node() {
+        return new Node<>();
+    }
+
     public static class LongChildren extends Node<Long>.Children {
         public LongChildren() {
-            new Node<Long>().super();
+            MongoDBBaseFix20261121R2Test.<Long> node().super();
         }
     }
 
@@ -796,10 +812,10 @@ public class MongoDBBaseFix20261121R2Test {
         final Fixed<?> converted = MongoDBBase.convertBsonValue(List.of(1, 2), Fixed.class);
         final Fixed<?> decoded = decode(Fixed.class, int32Array(1, 2));
         final Fixed<?> row = MongoDBBase.readRow(new Document("a", 1).append("b", 2), Fixed.class);
-        final List<?> listed = (List<?>) MongoDBBase.toList(iterable(List.of(new Document("a", List.of(1, 2)))), Fixed.class).get(0);
+        final List<?> listed = MongoDBBase.toList(iterable(List.of(new Document("a", List.of(1, 2)))), Fixed.class).get(0);
         final FixedMap<?> map = MongoDBBase.convertBsonValue(new Document("k", 1), FixedMap.class);
         final FixedMap<?> mapRow = MongoDBBase.readRow(new Document("k", 1), FixedMap.class);
-        final Map<?, ?> listedMap = (Map<?, ?>) MongoDBBase.toList(iterable(List.of(new Document("k", 1))), FixedMap.class).get(0);
+        final Map<?, ?> listedMap = MongoDBBase.toList(iterable(List.of(new Document("k", 1))), FixedMap.class).get(0);
         final Object datasetCell = MongoDBBase.extractData(List.of("k"), iterable(List.of(new Document("k", 1))), FixedMap.class)
                 .toList(Object[].class)
                 .get(0)[0];
@@ -877,7 +893,7 @@ public class MongoDBBaseFix20261121R2Test {
         final LongRows converted = MongoDBBase.convertBsonValue(int32Lists(), LongRows.class);
         final LongRows decoded = decode(LongRows.class, new BsonArray(List.of(int32Array(1, 2))));
         final LongRows row = MongoDBBase.readRow(new Document("a", List.of(1)), LongRows.class);
-        final List<?> listed = (List<?>) MongoDBBase.toList(iterable(List.of(new Document("a", int32Lists()))), LongRows.class).get(0);
+        final List<?> listed = MongoDBBase.toList(iterable(List.of(new Document("a", int32Lists()))), LongRows.class).get(0);
         final LongSub sub = MongoDBBase.convertBsonValue(int32Lists(), LongSub.class);
         final LongPairs pairs = MongoDBBase.convertBsonValue(List.of(new Document("7", 1)), LongPairs.class);
         final LongMid mid = MongoDBBase.convertBsonValue(int32Lists(), LongMid.class);

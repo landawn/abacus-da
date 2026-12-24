@@ -144,10 +144,10 @@ public class BigQueryExecutorReview20261102Test extends BigQueryExecutorTestSupp
         assertEquals(QueryParameterValue.timestamp(MILLIS * 1000L).getValue(), params.get(1).getValue());
     }
 
-    // Pins the documented fallback for value wrappers: the text of the content, or a STRING NULL for an empty wrapper.
+    // Pins the documented STRING cases of value wrappers: text content, and a NULL for an empty wrapper, which names no type.
     @Test
-    public void valueWrappersBindAsStringOfTheirContent() {
-        final List<QueryParameterValue> values = BigQueryExecutor.buildQueryParameterValue(java.util.Optional.of(5L),
+    public void textAndEmptyValueWrappersBindAsString() {
+        final List<QueryParameterValue> values = BigQueryExecutor.buildQueryParameterValue(java.util.Optional.of(java.math.BigInteger.TWO),
                 com.landawn.abacus.util.u.Optional.of("x"), java.util.Optional.empty(), com.landawn.abacus.util.u.Optional.empty(),
                 com.landawn.abacus.util.u.Nullable.empty(), java.math.BigInteger.TEN);
 
@@ -155,7 +155,7 @@ public class BigQueryExecutorReview20261102Test extends BigQueryExecutorTestSupp
             assertEquals(StandardSQLTypeName.STRING, value.getType());
         }
 
-        assertEquals("5", values.get(0).getValue());
+        assertEquals("2", values.get(0).getValue());
         assertEquals("x", values.get(1).getValue());
         assertNull(values.get(2).getValue());
         assertNull(values.get(3).getValue());

@@ -1687,6 +1687,6 @@ public class AnyPutTest extends TestBase {
     public void testSetAttribute_nullNameThrowsIae() {
         final AnyPut put = AnyPut.of("row");
         assertThrows(IllegalArgumentException.class, () -> put.setAttribute(null, Bytes.toBytes("v")));
-        assertThrows(IllegalArgumentException.class, () -> put.setAttribute(null, (Object) "v"));
+        assertThrows(IllegalArgumentException.class, () -> put.setAttribute(null, "v"));
     }
 }

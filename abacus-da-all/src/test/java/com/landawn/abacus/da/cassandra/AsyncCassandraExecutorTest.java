@@ -1260,6 +1260,44 @@ public class AsyncCassandraExecutorTest extends TestBase {
         assertTrue(e.getMessage().contains("CQL type int"), e.getMessage());
     }
 
+    /** ContinuableFuture.map wraps the InterruptedException, so the interrupt status is the caller's only direct signal. */
+    @Test
+    public void interruptedWaitForAConcurrentMappingKeepsTheInterruptStatus() throws Exception {
+        final CountDownLatch mapping = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final ContinuableFuture<String> future = ContinuableFuture.wrap(CompletableFuture.completedFuture("row"))
+                .map(AsyncCassandraExecutorBase.memoize(row -> {
+                    mapping.countDown();
+                    assertTrue(release.await(30, TimeUnit.SECONDS));
+                    return "mapped " + row;
+                }));
+        final Future<String> first = CompletableFuture.supplyAsync(() -> {
+            try {
+                return future.get();
+            } catch (final Exception e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        assertTrue(mapping.await(30, TimeUnit.SECONDS));
+
+        Thread.currentThread().interrupt();
+        final java.util.concurrent.ExecutionException e;
+        final boolean interrupted;
+
+        try {
+            e = assertThrows(java.util.concurrent.ExecutionException.class, future::get);
+        } finally {
+            interrupted = Thread.interrupted(); // also keeps it out of later tests
+            release.countDown();
+        }
+
+        assertTrue(e.getCause() instanceof InterruptedException, String.valueOf(e.getCause()));
+        assertTrue(interrupted);
+        // The interrupted wait is not an outcome of the mapping.
+        assertEquals("mapped row", first.get(30, TimeUnit.SECONDS));
+        assertEquals("mapped row", future.get());
+    }
+
     // ---- 2026-10-27 sliceG ----
 
     /**

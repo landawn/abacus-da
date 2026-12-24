@@ -36,7 +36,6 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.Function;
 
 import org.junit.jupiter.api.Test;
 import org.mockito.Answers;
@@ -562,7 +561,7 @@ public class CassandraV3Fix20261214Test {
 
         // A UDTCodec reports a rejected field value by its path too.
         @SuppressWarnings({ "rawtypes", "unchecked" })
-        final UDTCodec<Map> codec = (UDTCodec) UDTCodec.create(WRAP, Map.class);
+        final UDTCodec<Map> codec = UDTCodec.create(WRAP, Map.class);
         final IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
                 () -> codec.serialize(mapOf("w", mapOf("b", "!!")), ProtocolVersion.V4));
         assertTrue(e.getMessage().contains("UDT field 'w.b'"), e.getMessage());
@@ -611,11 +610,11 @@ public class CassandraV3Fix20261214Test {
             assertEquals(List.of(3_600_000_000_000L, 3_600_000_000_000L), ((UDTValue) fixture.bind(mapOf("lt", times), 1)).getList("lt", Long.class));
         }
 
-        final UDTCodec<Map> codec = (UDTCodec) UDTCodec.create(WRAP, Map.class);
+        final UDTCodec<Map> codec = UDTCodec.create(WRAP, Map.class);
         final Map decoded = codec.deserialize(codec.serialize(mapOf("lt", times), ProtocolVersion.V4), ProtocolVersion.V4);
         assertEquals(List.of(LocalTime.of(1, 0), LocalTime.of(1, 0)), decoded.get("lt"));
 
-        final UDTCodec<Map> outerCodec = (UDTCodec) UDTCodec.create(OUTER, Map.class);
+        final UDTCodec<Map> outerCodec = UDTCodec.create(OUTER, Map.class);
         final Map decodedOuter = outerCodec.deserialize(outerCodec.serialize(mapOf("items", twoMapsWritingOneUdt()), ProtocolVersion.V4), ProtocolVersion.V4);
         assertEquals(2, ((List<?>) decodedOuter.get("items")).size());
 
@@ -680,10 +679,10 @@ public class CassandraV3Fix20261214Test {
     }
 
     /**
-     * Whether a UDT's field map, a time of day other than a {@code Long}, or a collection of them has no codec is decided without
+     * Whether a UDT's field map, a value of another class than a scalar type's own, or a collection of them has no codec is decided without
      * the registry's lookup (which built and threw a {@code CodecNotFoundException} for every such value), exactly as the lookup
      * decides it: a codec registered for the type and the value leaves the decision to the registry (and is used), and only these
-     * values are decided so (a {@code Long} time, a driver {@code UDTValue}, an empty collection, any other type).
+     * values are decided so (a {@code Long} time, a driver {@code UDTValue}, an empty collection, a tuple type).
      */
     @Test
     @SuppressWarnings({ "rawtypes", "unchecked" })
@@ -696,12 +695,17 @@ public class CassandraV3Fix20261214Test {
         assertTrue(hasNoCodec(REGISTRY, DataType.list(DataType.time()), List.of(LocalTime.of(1, 0))));
         assertTrue(hasNoCodec(REGISTRY, DataType.list(ADDR, true), new LinkedHashSet<>(List.of(ADDR.newValue()))));
 
+        // A scalar type's own codec accepts only its native class, so a value of any other class is a miss too.
+        assertTrue(hasNoCodec(REGISTRY, DataType.text(), map));
+        assertTrue(hasNoCodec(REGISTRY, DataType.bigint(), 5));
+
         assertFalse(hasNoCodec(REGISTRY, DataType.time(), 5L));
         assertFalse(hasNoCodec(REGISTRY, ADDR, ADDR.newValue()));
         assertFalse(hasNoCodec(REGISTRY, DataType.list(ADDR, true), List.of()));
         assertFalse(hasNoCodec(REGISTRY, DataType.list(ADDR, true), List.of(ADDR.newValue(), map)));
         assertFalse(hasNoCodec(REGISTRY, DataType.list(DataType.time()), List.of(5L)));
-        assertFalse(hasNoCodec(REGISTRY, DataType.text(), map));
+        assertFalse(hasNoCodec(REGISTRY, DataType.text(), "s"));
+        assertFalse(hasNoCodec(REGISTRY, CassandraBindingTestSupport.INT_TEXT, map));
         assertFalse(hasNoCodec(null, ADDR, map));
 
         // A codec registered for the time type and LocalTime is found, as by the registry's lookup, and writes the field.
@@ -711,14 +715,14 @@ public class CassandraV3Fix20261214Test {
         assertFalse(hasNoCodec(registry, DataType.list(DataType.time()), List.of(LocalTime.of(1, 0))));
 
         final UserType timed = userType(registry, "timed", "t", DataType.time(), "lt", DataType.list(DataType.time()));
-        final UDTCodec<Map> codec = (UDTCodec) UDTCodec.create(timed, Map.class);
+        final UDTCodec<Map> codec = UDTCodec.create(timed, Map.class);
         final Map decoded = codec.deserialize(codec.serialize(mapOf("t", LocalTime.of(1, 0), "lt", List.of(LocalTime.of(2, 0))), ProtocolVersion.V4),
                 ProtocolVersion.V4);
         assertEquals(LocalTime.of(1, 0, 1), decoded.get("t"));
         assertEquals(List.of(LocalTime.of(2, 0, 1)), decoded.get("lt"));
 
         // Without it, the time of day is written as is.
-        final UDTCodec<Map> plain = (UDTCodec) UDTCodec.create(userType(REGISTRY, "timed", "t", DataType.time()), Map.class);
+        final UDTCodec<Map> plain = UDTCodec.create(userType(REGISTRY, "timed", "t", DataType.time()), Map.class);
         assertEquals(LocalTime.of(1, 0), plain.deserialize(plain.serialize(mapOf("t", LocalTime.of(1, 0)), ProtocolVersion.V4), ProtocolVersion.V4).get("t"));
     }
 
@@ -770,7 +774,7 @@ public class CassandraV3Fix20261214Test {
             assertNames(e, "t");
         }
 
-        final UDTCodec<Map> codec = (UDTCodec) UDTCodec.create(timed, Map.class);
+        final UDTCodec<Map> codec = UDTCodec.create(timed, Map.class);
         assertThrows(CodecNotFoundException.class, () -> codec.serialize(mapOf("t", mapOf("a", 1)), ProtocolVersion.V4));
     }
 

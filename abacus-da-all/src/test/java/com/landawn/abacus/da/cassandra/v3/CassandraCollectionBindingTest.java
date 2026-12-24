@@ -19,7 +19,6 @@ import static com.landawn.abacus.da.cassandra.v3.CassandraBindingTestSupport.add
 import static com.landawn.abacus.da.cassandra.v3.CassandraBindingTestSupport.assertEncoded;
 import static com.landawn.abacus.da.cassandra.v3.CassandraBindingTestSupport.inner;
 import static com.landawn.abacus.da.cassandra.v3.CassandraBindingTestSupport.userType;
-
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -172,8 +171,7 @@ public class CassandraCollectionBindingTest {
         final CodecRegistry registry = new CodecRegistry();
         final UserType type = userType(registry, "addr", "street", DataType.text());
         final var nativeCodec = TypeCodec.userType(type);
-        registry.register(new MappedCodec<Map, UDTValue>(Map.class, nativeCodec, fields -> type.newValue().setString(0, "custom:" + fields.get("special")),
-                a -> Map.of()) {
+        registry.register(new MappedCodec<>(Map.class, nativeCodec, fields -> type.newValue().setString(0, "custom:" + fields.get("special")), a -> Map.of()) {
             @Override
             public boolean accepts(final Object value) {
                 return value instanceof final Map<?, ?> fields && fields.containsKey("special");
@@ -298,6 +296,30 @@ public class CassandraCollectionBindingTest {
             assertSame(first, input[0]);
             assertSame(last, input[2]);
             assertArrayEquals(new Object[] { first, 11, last, null }, input);
+        }
+    }
+
+    // As in the 4.x executor. The driver holds a time as a Long, so the one-element list needs the driver's value.
+    @Test
+    public void aSingleTimeBecomesTheOneElementOfAListOrSet() {
+        final CodecRegistry registry = new CodecRegistry();
+        final LocalTime noon = LocalTime.NOON;
+        final Long nanos = noon.toNanoOfDay();
+
+        for (final Object value : List.of(noon, Optional.of(noon))) {
+            try (Fixture list = Fixture.of(registry, DataType.list(DataType.time()));
+                 Fixture set = Fixture.of(registry, DataType.set(DataType.time()))) {
+                assertEquals(List.of(nanos), list.bind(POSITIONAL, value, 1)[0]);
+                assertEquals(Set.of(nanos), set.bind(POSITIONAL, value, 1)[0]);
+            }
+
+            try (Fixture single = Fixture.single(registry, DataType.list(DataType.time()))) {
+                assertEquals(List.of(nanos), single.bind(SINGLE_POSITIONAL, value)[0]);
+            }
+        }
+
+        try (Fixture texts = Fixture.of(registry, DataType.list(DataType.text()))) {
+            assertThrows(CodecNotFoundException.class, () -> texts.bind(POSITIONAL, noon, 1));
         }
     }
 
@@ -572,7 +594,7 @@ public class CassandraCollectionBindingTest {
         final CodecRegistry registry = new CodecRegistry();
         final UserType address = userType(registry, "addr", "street", DataType.text());
         final UDTValue nativeAddress = address.newValue().setString(0, "Elm");
-        registry.register(new MappedCodec<Map, UDTValue>(Map.class, TypeCodec.userType(address), fields -> nativeAddress, a -> Map.of()) {
+        registry.register(new MappedCodec<>(Map.class, TypeCodec.userType(address), fields -> nativeAddress, a -> Map.of()) {
             @Override
             public String format(final Map fields) {
                 return fields.toString();
@@ -627,7 +649,7 @@ public class CassandraCollectionBindingTest {
         final CodecRegistry real = new CodecRegistry();
         final var times = TypeCodec.list(TypeCodec.time());
         final var expected = List.of(2000L);
-        real.register(new MappedCodec<List, List<Long>>(List.class, times, input -> expected, value -> value));
+        real.register(new MappedCodec<>(List.class, times, input -> expected, value -> value));
         // Simulate a driver that only exposes codecFor through its public API.
         final CodecRegistry facade = mock(CodecRegistry.class, org.mockito.AdditionalAnswers.delegatesTo(real));
         assertEncoded(facade, times, List.of(10L, 20L), expected);
@@ -639,7 +661,7 @@ public class CassandraCollectionBindingTest {
         final CodecRegistry registry = new CodecRegistry();
         final UserType address = userType(registry, "addr", "street", DataType.text());
         final UDTValue elm = address.newValue().setString(0, "Elm");
-        registry.register(new MappedCodec<Map, UDTValue>(Map.class, TypeCodec.userType(address), fields -> elm, a -> Map.of()) {
+        registry.register(new MappedCodec<>(Map.class, TypeCodec.userType(address), fields -> elm, a -> Map.of()) {
             @Override
             public boolean accepts(final Object value) {
                 return value instanceof final Map<?, ?> map && map.containsKey("special");
@@ -986,7 +1008,7 @@ public class CassandraCollectionBindingTest {
         final var custom = TupleType.of(ProtocolVersion.V4, registry, DataType.text()).newValue("convert");
         final var nativeValue = INT_TEXT.newValue(2, "keep");
         final var converted = INT_TEXT.newValue(1, "converted");
-        registry.register(new MappedCodec<Object, TupleValue>(Object.class, tuple, ignored -> converted, value -> value) {
+        registry.register(new MappedCodec<>(Object.class, tuple, ignored -> converted, value -> value) {
             @Override
             public boolean accepts(final Object value) {
                 return value == custom;
@@ -1004,7 +1026,7 @@ public class CassandraCollectionBindingTest {
         final var keep = addr("Elm", 2);
         final var special = addr("Oak", 1);
         final var converted = addr("converted", 4);
-        registry.register(new MappedCodec<UDTValue, UDTValue>(UDTValue.class, type, ignored -> converted, Function.identity()) {
+        registry.register(new MappedCodec<>(UDTValue.class, type, ignored -> converted, Function.identity()) {
             @Override
             public boolean accepts(final Object value) {
                 return value == special;
@@ -1075,7 +1097,7 @@ public class CassandraCollectionBindingTest {
         final var padded = INT_TEXT.newValue(1, null);
         final var special = INT_TEXT.newValue(1, "special");
         final var encoded = INT_TEXT.newValue(2, "converted");
-        real.register(new MappedCodec<Object, TupleValue>(Object.class, tuple, ignored -> encoded, value -> value) {
+        real.register(new MappedCodec<>(Object.class, tuple, ignored -> encoded, value -> value) {
             @Override
             public boolean accepts(final Object value) {
                 return value == special;
@@ -1110,7 +1132,7 @@ public class CassandraCollectionBindingTest {
         final var prefix = TupleType.of(ProtocolVersion.V4, registry, DataType.cint()).newValue(1);
         final var padded = INT_TEXT.newValue(1, null);
         final var converted = INT_TEXT.newValue(1, "special");
-        registry.register(new MappedCodec<TupleValue, TupleValue>(TupleValue.class, tuple, ignored -> converted, Function.identity()) {
+        registry.register(new MappedCodec<>(TupleValue.class, tuple, ignored -> converted, Function.identity()) {
             @Override
             public boolean accepts(final Object value) {
                 return value == prefix;
@@ -1155,7 +1177,7 @@ public class CassandraCollectionBindingTest {
 
     private static <T> void assertConditionalCodec(final TypeCodec<T> nativeCodec, final T first, final T second) {
         final CodecRegistry registry = new CodecRegistry();
-        registry.register(new MappedCodec<Object, T>(Object.class, nativeCodec, ignored -> first, value -> value) {
+        registry.register(new MappedCodec<>(Object.class, nativeCodec, ignored -> first, value -> value) {
             @Override
             public boolean accepts(final Object value) {
                 return value == second;

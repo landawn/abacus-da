@@ -16,6 +16,7 @@ package com.landawn.abacus.da.cassandra;
 
 import static com.landawn.abacus.da.cassandra.CassandraValues.NOT_A_WRAPPER;
 
+import java.lang.reflect.Array;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.WildcardType;
 import java.nio.ByteBuffer;
@@ -476,10 +477,102 @@ public final class CassandraContainers {
         }
     }
 
+    /**
+     * Checks whether a map is read into a collection or object array as its one element: the element type, without its
+     * {@code Optional}-like wrappers, is a text class ({@code List<String>}, {@code String[]}, {@code List<Optional<String>>}) or
+     * a map type ({@code List<Map<String, String>>}).
+     *
+     * @param type target type
+     * @param value decoded value
+     * @return whether {@code value} is a map that becomes the single element of {@code type}
+     */
+    public static boolean isMapAsOneElementOf(final Type<?> type, final Object value) {
+        if (!(value instanceof Map) || !hasElementType(type)) {
+            return false;
+        }
+
+        final Type<?> elementType = CassandraValues.unwrappedType(containerElementType(type));
+
+        return CassandraValues.isStructTextClass(elementType.javaType()) || elementType.isMap();
+    }
+
+    /**
+     * Checks for an array that stands for a collection. A {@code byte[]} is a blob.
+     *
+     * @param value candidate value, possibly {@code null}
+     * @return whether the value is an array of any other type
+     */
+    public static boolean isNonByteArray(final Object value) {
+        return value != null && value.getClass().isArray() && !(value instanceof byte[]);
+    }
+
+    /**
+     * Copies the elements of an array, or of an {@code Iterable} (a driver 4 vector), into a new list.
+     *
+     * @param source array or {@code Iterable}
+     * @return a new mutable list, holding the elements of a primitive array boxed
+     */
+    public static List<Object> listOfElements(final Object source) {
+        if (source instanceof final Iterable<?> elements) {
+            return N.toList(elements.iterator());
+        }
+
+        final int length = Array.getLength(source);
+        final List<Object> result = new ArrayList<>(length);
+
+        for (int i = 0; i < length; i++) {
+            result.add(Array.get(source, i));
+        }
+
+        return result;
+    }
+
+    /**
+     * Appends the CQL literal of a decoded value: {@code [a,b]} for a list, {@code {a,b}} for a set and {@code {k:v}} for a map.
+     * The syntax follows the kind of the container only. A codec registry would infer a codec from the first element, and guess
+     * one for an empty container, so it cannot format {@code [[], [{a:2}]]}.
+     *
+     * @param sb output
+     * @param value decoded value
+     * @param scalarLiteral returns the literal of a non-null value that is neither a collection nor a map
+     */
+    public static void appendCqlLiteral(final StringBuilder sb, final Object value, final Function<Object, String> scalarLiteral) {
+        if (value == null) {
+            sb.append("NULL");
+        } else if (value instanceof final Map<?, ?> map) {
+            sb.append('{');
+            String separator = "";
+
+            for (final Map.Entry<?, ?> entry : map.entrySet()) {
+                sb.append(separator);
+                appendCqlLiteral(sb, entry.getKey(), scalarLiteral);
+                sb.append(':');
+                appendCqlLiteral(sb, entry.getValue(), scalarLiteral);
+                separator = ",";
+            }
+
+            sb.append('}');
+        } else if (value instanceof final Collection<?> collection) {
+            final boolean isSet = value instanceof Set;
+            sb.append(isSet ? '{' : '[');
+            String separator = "";
+
+            for (final Object element : collection) {
+                sb.append(separator);
+                appendCqlLiteral(sb, element, scalarLiteral);
+                separator = ",";
+            }
+
+            sb.append(isSet ? '}' : ']');
+        } else {
+            sb.append(scalarLiteral.apply(value));
+        }
+    }
+
     private static Object byteBuffersFromText(final Type<?> type, final CharSequence text, final TypedJson reader, final boolean key) {
         try {
-            // Read the token tree once. Replacing buffers with text in an intermediate type
-            // used to reparse every recursive child and could reorder a linked map.
+            // Read the token tree once. Going through an intermediate type with text in place of the buffers would
+            // reparse every recursive child and could reorder a linked map.
             return reader.decode(text.toString(), type, key);
         } catch (final IllegalArgumentException e) {
             throw new IllegalArgumentException("Cannot convert the text to " + type.name() + ": " + e.getMessage(), e);

@@ -44,7 +44,7 @@ public class CosmosContainerExecutorReviewFindings20261214Test extends MockitoTe
         final CosmosPagedIterable<Object> rows = mock(CosmosPagedIterable.class);
         query = ArgumentCaptor.forClass(SqlQuerySpec.class);
         when(rows.streamByPage()).thenAnswer(CosmosPagedTestSupport.noPages());
-        when(container.queryItems(query.capture(), any(), any())).thenReturn((CosmosPagedIterable) rows);
+        when(container.queryItems(query.capture(), any(), any())).thenReturn(rows);
     }
 
     @Table("(SELECT VALUE t FROM t IN c.items WHERE t.kind = 'x')")
@@ -112,34 +112,33 @@ public class CosmosContainerExecutorReviewFindings20261214Test extends MockitoTe
     }
 
     /**
-     * Regression: with properties {@code value} and {@code from} under SCREAMING_SNAKE_CASE (where the builder spells both like the
-     * keywords), the projection {@code value} of {@code SELECT VALUE value FROM} was taken for the modifier, so its {@code FROM}
-     * for the projection, which became the property ({@code SELECT VALUE c["VALUE"] c["FROM"] T IN c.TAGS}, a syntax error). The
-     * {@code FROM} after the projection is the clause keyword. (Under CAMEL_CASE the query was already right; pinned.)
+     * With properties {@code value} and {@code from} under SCREAMING_SNAKE_CASE (where the builder spells both like the keywords), the
+     * qualified projection {@code c.value} of {@code SELECT VALUE c.value FROM} is the property, and the {@code VALUE} before it and the
+     * {@code FROM} after it are the keywords.
      */
     @Test
     public void testFromAfterAProjectionNamedLikeAModifierIsTheKeyword() {
         assertAll(
                 () -> assertEquals("SELECT * FROM valueFromItem c WHERE EXISTS(SELECT value c[\"value\"] FROM t IN c.tags)",
-                        query(ValueFromItem.class, null, Filters.expr("EXISTS(SELECT VALUE value FROM t IN c.tags)"))),
+                        query(ValueFromItem.class, null, Filters.expr("EXISTS(SELECT VALUE c.value FROM t IN c.tags)"))),
                 () -> assertEquals("SELECT * FROM valueFromItem c WHERE EXISTS(SELECT TOP 1 c[\"value\"] FROM t IN c.tags)",
-                        query(ValueFromItem.class, null, Filters.expr("EXISTS(SELECT TOP 1 value FROM t IN c.tags)"))),
+                        query(ValueFromItem.class, null, Filters.expr("EXISTS(SELECT TOP 1 c.value FROM t IN c.tags)"))),
                 () -> assertEquals("SELECT * FROM valueFromItem c WHERE EXISTS(SELECT value c[\"from\"] FROM t IN c.tags)",
-                        query(ValueFromItem.class, null, Filters.expr("EXISTS(SELECT VALUE from FROM t IN c.tags)"))),
+                        query(ValueFromItem.class, null, Filters.expr("EXISTS(SELECT VALUE c.from FROM t IN c.tags)"))),
                 () -> assertEquals("SELECT * FROM valueFromItem c WHERE c[\"from\"] = @p0", query(ValueFromItem.class, null, Filters.eq("from", 1))),
                 () -> assertEquals("SELECT * FROM VALUE_FROM_ITEM c WHERE EXISTS(SELECT VALUE c[\"VALUE\"] FROM T IN c.TAGS)",
-                        query(SCREAMING, ValueFromItem.class, null, Filters.expr("EXISTS(SELECT VALUE value FROM t IN c.tags)"))),
+                        query(SCREAMING, ValueFromItem.class, null, Filters.expr("EXISTS(SELECT VALUE c.value FROM t IN c.tags)"))),
                 () -> assertEquals("SELECT * FROM VALUE_FROM_ITEM c WHERE ARRAY_CONTAINS(ARRAY(SELECT VALUE c[\"VALUE\"] FROM T IN c.TAGS), 1)",
-                        query(SCREAMING, ValueFromItem.class, null, Filters.expr("ARRAY_CONTAINS(ARRAY(SELECT VALUE value FROM t IN c.tags), 1)"))),
+                        query(SCREAMING, ValueFromItem.class, null, Filters.expr("ARRAY_CONTAINS(ARRAY(SELECT VALUE c.value FROM t IN c.tags), 1)"))),
                 () -> assertEquals("SELECT * FROM VALUE_FROM_ITEM c WHERE EXISTS(SELECT TOP 1 c[\"VALUE\"] FROM T IN c.TAGS)",
-                        query(SCREAMING, ValueFromItem.class, null, Filters.expr("EXISTS(SELECT TOP 1 value FROM t IN c.tags)"))),
+                        query(SCREAMING, ValueFromItem.class, null, Filters.expr("EXISTS(SELECT TOP 1 c.value FROM t IN c.tags)"))),
                 () -> assertEquals("SELECT * FROM VALUE_FROM_ITEM c WHERE EXISTS(SELECT DISTINCT c[\"VALUE\"] FROM T IN c.TAGS)",
-                        query(SCREAMING, ValueFromItem.class, null, Filters.expr("EXISTS(SELECT DISTINCT value FROM t IN c.tags)"))),
+                        query(SCREAMING, ValueFromItem.class, null, Filters.expr("EXISTS(SELECT DISTINCT c.value FROM t IN c.tags)"))),
                 // the modifiers before another projection stay keywords
                 () -> assertEquals("SELECT * FROM VALUE_FROM_ITEM c WHERE EXISTS(SELECT VALUE T FROM T IN c.TAGS)",
                         query(SCREAMING, ValueFromItem.class, null, Filters.expr("EXISTS(SELECT VALUE t FROM t IN c.tags)"))),
                 () -> assertEquals("SELECT * FROM VALUE_FROM_ITEM c WHERE EXISTS(SELECT DISTINCT VALUE c[\"VALUE\"] FROM T IN c.TAGS)",
-                        query(SCREAMING, ValueFromItem.class, null, Filters.expr("EXISTS(SELECT DISTINCT VALUE value FROM t IN c.tags)"))));
+                        query(SCREAMING, ValueFromItem.class, null, Filters.expr("EXISTS(SELECT DISTINCT VALUE c.value FROM t IN c.tags)"))));
     }
 
     private String query(final Class<?> type, final List<String> select, final Condition condition) {

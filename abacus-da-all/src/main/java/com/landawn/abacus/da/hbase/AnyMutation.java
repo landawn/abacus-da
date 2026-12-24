@@ -162,20 +162,25 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
 
     /**
      * Rejects a row longer than {@link HConstants#MAX_ROW_LENGTH} (32,767 bytes), with the message HBase's other mutation
-     * constructors use. For the family-map constructors of {@code AnyDelete}, {@code AnyIncrement} and {@code AnyAppend}.
+     * constructors use.
      *
      * @param row the row; may be {@code null} (left to the caller's null check)
      * @return {@code row}
      * @throws IllegalArgumentException if {@code row} is longer than {@link HConstants#MAX_ROW_LENGTH} bytes
      */
-    // The native family-map constructor omits the row length check. Detect an oversized row
-    // before a later call such as Delete.addFamily can discard the family's existing cells.
     static byte[] checkRowLength(final byte[] row) throws IllegalArgumentException {
         if (row != null && row.length > HConstants.MAX_ROW_LENGTH) {
             throw new IllegalArgumentException("Row length " + row.length + " is > " + HConstants.MAX_ROW_LENGTH);
         }
 
         return row;
+    }
+
+    // Unlike HBase's other constructors, the native family-map constructor neither checks the row length nor copies the
+    // row. Detect an oversized row before a later call such as Delete.addFamily can discard the family's existing cells,
+    // and do not let a caller that reuses its key buffer redirect the mutation to another row.
+    static byte[] copyRow(final byte[] row) throws IllegalArgumentException {
+        return checkRowLength(row).clone();
     }
 
     // The native family-map constructor bypasses Mutation.setTimestamp's range check.
@@ -214,23 +219,6 @@ abstract class AnyMutation<AM extends AnyMutation<AM>> extends AnyOperationWithA
      */
     public CellScanner cellScanner() throws NullPointerException {
         return mutation().cellScanner();
-    }
-
-    /**
-     * Returns the fingerprint for this mutation. Delegates to {@link Mutation#getFingerprint()},
-     * which (per HBase) includes the set of column families touched by this mutation but
-     * excludes per-cell data such as qualifiers, values, and the row key.
-     *
-     * @return the fingerprint map produced by the wrapped HBase mutation; its keys and value
-     *         shapes are defined by the concrete mutation implementation
-     * @throws NullPointerException if the wrapped mutation has a null family cell map (set through
-     *         {@link Mutation#setFamilyCellMap(java.util.NavigableMap)})
-     * @see Mutation#getFingerprint()
-     * @see #toMap()
-     */
-    @Override
-    public Map<String, Object> getFingerprint() throws NullPointerException {
-        return mutation().getFingerprint();
     }
 
     /**

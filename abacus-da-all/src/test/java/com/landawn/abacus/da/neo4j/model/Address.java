@@ -166,10 +166,7 @@ public class Address {
                 || !Objects.equals(state, other.state)) {
             return false;
         }
-        if (!Objects.equals(street, other.street)) {
-            return false;
-        }
-        if (zipCode != other.zipCode) {
+        if (!Objects.equals(street, other.street) || (zipCode != other.zipCode)) {
             return false;
         }
         return true;

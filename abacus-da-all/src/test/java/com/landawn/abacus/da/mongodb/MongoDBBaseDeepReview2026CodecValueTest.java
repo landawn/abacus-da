@@ -34,7 +34,6 @@ import org.bson.BsonString;
 import org.bson.BsonValue;
 import org.bson.Document;
 import org.bson.UuidRepresentation;
-import org.bson.codecs.Codec;
 import org.bson.codecs.DecoderContext;
 import org.bson.codecs.EncoderContext;
 import org.bson.codecs.configuration.CodecConfigurationException;
@@ -223,11 +222,11 @@ class MongoDBBaseDeepReview2026CodecValueTest {
         final BsonDocumentWriter writer = new BsonDocumentWriter(out);
         writer.writeStartDocument();
         writer.writeName("o");
-        ((Codec<Object>) MongoDBBase.codecRegistry.get(Object.class)).encode(writer, new Document("k", 1), EncoderContext.builder().build());
+        MongoDBBase.codecRegistry.get(Object.class).encode(writer, new Document("k", 1), EncoderContext.builder().build());
         writer.writeName("n");
-        ((Codec<Number>) MongoDBBase.codecRegistry.get(Number.class)).encode(writer, 2.5, EncoderContext.builder().build());
+        MongoDBBase.codecRegistry.get(Number.class).encode(writer, 2.5, EncoderContext.builder().build());
         writer.writeName("s");
-        ((Codec<Object>) MongoDBBase.codecRegistry.get(Object.class)).encode(writer, "text", EncoderContext.builder().build());
+        MongoDBBase.codecRegistry.get(Object.class).encode(writer, "text", EncoderContext.builder().build());
         writer.writeEndDocument();
 
         assertAll(() -> assertEquals(new BsonDocument("k", new BsonInt32(1)), out.get("o")), () -> assertEquals(2.5, out.getDouble("n").getValue()),
@@ -373,15 +372,15 @@ class MongoDBBaseDeepReview2026CodecValueTest {
                 () -> assertEquals(Arrays.asList(1, "x"), MongoDBBase.readRow(doc, com.landawn.abacus.util.ImmutableList.class)),
                 () -> assertTrue(MongoDBBase.readRow(doc, com.landawn.abacus.util.ImmutableSet.class) instanceof com.landawn.abacus.util.ImmutableSet), () -> {
                     final List<com.landawn.abacus.util.ImmutableMap> rows = MongoDBBase.toList(docs, com.landawn.abacus.util.ImmutableMap.class);
-                    assertAll(() -> assertTrue(((List) rows).get(0) instanceof com.landawn.abacus.util.ImmutableMap),
-                            () -> assertTrue(((List) rows).get(1) instanceof com.landawn.abacus.util.ImmutableMap), () -> assertEquals(expected, rows.get(0)));
+                    assertAll(() -> assertTrue(rows.get(0) instanceof com.landawn.abacus.util.ImmutableMap),
+                            () -> assertTrue(rows.get(1) instanceof com.landawn.abacus.util.ImmutableMap), () -> assertEquals(expected, rows.get(0)));
                 }, () -> {
                     final List<?> rows = MongoDBBase.toList(mixed, com.landawn.abacus.util.ImmutableMap.class);
                     assertAll(() -> assertTrue(rows.get(0) instanceof com.landawn.abacus.util.ImmutableMap),
                             () -> assertTrue(rows.get(1) instanceof com.landawn.abacus.util.ImmutableMap),
                             () -> assertEquals(Map.of("name", "n"), rows.get(1)));
                 },
-                () -> assertTrue((Object) MongoDBBase.stream(cursor, com.landawn.abacus.util.ImmutableMap.class)
+                () -> assertTrue(MongoDBBase.stream(cursor, com.landawn.abacus.util.ImmutableMap.class)
                         .first()
                         .orElseThrow() instanceof com.landawn.abacus.util.ImmutableMap),
                 () -> assertEquals(LinkedHashMap.class, MongoDBBase.readRow(doc, LinkedHashMap.class).getClass()),

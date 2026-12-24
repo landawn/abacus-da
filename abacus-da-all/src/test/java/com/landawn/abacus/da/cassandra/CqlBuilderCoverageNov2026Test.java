@@ -81,7 +81,7 @@ import com.landawn.abacus.util.N;
  * <b>Unreachable gaps</b> (defensive guards or post-validation invariants that no public-API input flow can reach):
  * <ul>
  * <li>CqlBuilder 385-386, 393-394: batch rows are validated eagerly by {@code batchInsert(...)} /
- * {@code toInsertPropsList} (an empty map row and rows with differing key sets are rejected before {@code into(...)}
+ * {@code toCqlInsertPropsList} (an empty map row and rows with differing key sets are rejected before {@code into(...)}
  * runs), so the re-checks inside {@code into(String)} can never fire.</li>
  * <li>CqlBuilder 507-508: {@code _propsList} is only ever staged together with {@code _op == ADD} by
  * {@code batchInsert(...)}, and no public method changes the operation afterwards.</li>

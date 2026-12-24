@@ -1,7 +1,6 @@
 package com.landawn.abacus.da.cassandra;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -69,14 +68,6 @@ class CqlMapperLineCoverageTest extends TestBase {
         final UncheckedIOException failure = new UncheckedIOException(new IOException("x"));
 
         assertSame(failure, ioFailureOrSelf.invoke(null, failure));
-    }
-
-    @Test
-    public void aNullAttributeValueNeedsNoXmlCharacterCheck() throws ReflectiveOperationException {
-        final Method checkXmlCharacters = CqlMapper.class.getDeclaredMethod("checkXmlCharacters", String.class, String.class);
-        checkXmlCharacters.setAccessible(true);
-
-        assertNull(checkXmlCharacters.invoke(null, new Object[] { null, "Attribute 'timeout' for 'q'" }));
     }
 
     /** The immediate caller of this stream's {@code flush} is {@code CqlMapper.write}. */

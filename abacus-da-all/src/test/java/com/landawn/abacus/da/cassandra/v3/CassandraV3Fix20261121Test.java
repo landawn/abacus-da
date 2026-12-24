@@ -13,6 +13,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
@@ -196,11 +197,10 @@ public class CassandraV3Fix20261121Test {
     }
 
     /**
-     * Guard: unlike the driver 4 date codec, nothing bound to a {@code date} column by this executor is silently stored as another
-     * day. The column's Java type is the driver's own {@code LocalDate}, whose factories reject a day outside the CQL range and
-     * whose boundary days round-trip through the codec; this executor converts no other value for a {@code date} column (a
-     * {@code java.time.LocalDate}, {@code Date}, number, text or {@code Instant}, in or out of range, is bound unchanged, and the
-     * driver rejects it unless a codec is registered for it).
+     * Guard: nothing bound to a {@code date} column by this executor is silently stored as another day. The column's Java type is
+     * the driver's own {@code LocalDate}, whose factories reject a day outside the CQL range and whose boundary days round-trip
+     * through the codec. Any other value is bound as the driver's {@code LocalDate} of its day, rejected when that day is outside
+     * the range, or bound unchanged, which the driver rejects, when it has no day.
      */
     @Test
     public void testNoValueBoundToADateColumnIsSilentlyChanged() {
@@ -226,12 +226,19 @@ public class CassandraV3Fix20261121Test {
                 assertSame(day, fixture.bind(query, Optional.of(day), 1)[0]);
             }
 
-            final List<Object> unconverted = List.of(java.time.LocalDate.of(2026, 11, 21), java.time.LocalDate.ofEpochDay(Integer.MAX_VALUE),
-                    java.time.LocalDate.ofEpochDay(Integer.MAX_VALUE + 1L), java.time.LocalDate.ofEpochDay(Integer.MIN_VALUE - 1L), java.time.LocalDate.MAX,
-                    new Date(0), new Date(Long.MAX_VALUE), new java.sql.Date(Long.MIN_VALUE), 0L, Long.MAX_VALUE, (Integer.MAX_VALUE + 1L) * dayMillis, 12345,
-                    "2026-11-21", "5881580-07-12", "+9999999-01-01", Instant.EPOCH, Instant.MAX, java.time.LocalDateTime.MAX);
+            assertEquals(maxDay, fixture.bind(query, java.time.LocalDate.ofEpochDay(Integer.MAX_VALUE), 1)[0]);
+            assertEquals(minDay, fixture.bind(query, "-5877641-06-23", 1)[0]);
 
-            for (final Object value : unconverted) {
+            for (final Object value : List.of(java.time.LocalDate.ofEpochDay(Integer.MAX_VALUE + 1L), java.time.LocalDate.ofEpochDay(Integer.MIN_VALUE - 1L),
+                    java.time.LocalDate.MAX, new Date(Long.MAX_VALUE), new java.sql.Date(Long.MIN_VALUE), Long.MAX_VALUE, (Integer.MAX_VALUE + 2L) * dayMillis,
+                    "+9999999-01-01")) {
+                final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> fixture.bind(query, value, 1),
+                        String.valueOf(value));
+                assertTrue(failure.getMessage().contains("parameter 'day' (index 0) of CQL type date"), failure.getMessage());
+                assertTrue(failure.getMessage().contains("outside the range of a CQL date (-5877641-06-23 to +5881580-07-11)"), failure.getMessage());
+            }
+
+            for (final Object value : List.of("5881580-07-12", "not a date", Instant.MAX, java.time.LocalDateTime.MAX, java.time.LocalTime.NOON)) {
                 assertSame(value, fixture.bind(query, value, 1)[0], String.valueOf(value));
             }
         }

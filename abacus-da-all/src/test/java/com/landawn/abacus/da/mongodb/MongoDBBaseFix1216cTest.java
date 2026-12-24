@@ -28,7 +28,6 @@ import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.atomic.AtomicInteger;
 
-import org.bson.BSONObject;
 import org.bson.BasicBSONObject;
 import org.bson.BsonArray;
 import org.bson.BsonDocument;
@@ -95,11 +94,12 @@ public class MongoDBBaseFix1216cTest {
     /** The preliminary scan for driver values exhausted a collection that can be iterated once: [1, 2, 3] was rendered []. */
     @Test
     void toJson_singlePassCollectionIsReadOnce() {
-        assertAll(() -> assertEquals("{\"a\": [1, 2, 3]}", MongoDB.toJson(new Document("a", new OnePass()))),
-                () -> assertEquals("{\"a\": [1, 2, 3], \"f\": {\"x\": 1}}", MongoDB.toJson(new Document("a", new OnePass()).append("f", Filters.eq("x", 1)))),
-                () -> assertEquals("{\"a\": [1, 2, 3]}", MongoDB.toJson(new BasicDBObject("a", new OnePass()))),
-                () -> assertEquals("{\"a\": [1, 2, 3]}", MongoDB.toJson((BSONObject) new BasicBSONObject("a", new OnePass()))),
-                () -> assertEquals("{\"a\": [[1, 2, 3]]}", MongoDB.toJson(new Document("a", List.of(new OnePass())))));
+        assertAll(() -> assertEquals("{\"a\": [1, 2, 3]}", MongoDBBase.toJson(new Document("a", new OnePass()))),
+                () -> assertEquals("{\"a\": [1, 2, 3], \"f\": {\"x\": 1}}",
+                        MongoDBBase.toJson(new Document("a", new OnePass()).append("f", Filters.eq("x", 1)))),
+                () -> assertEquals("{\"a\": [1, 2, 3]}", MongoDBBase.toJson(new BasicDBObject("a", new OnePass()))),
+                () -> assertEquals("{\"a\": [1, 2, 3]}", MongoDBBase.toJson(new BasicBSONObject("a", new OnePass()))),
+                () -> assertEquals("{\"a\": [[1, 2, 3]]}", MongoDBBase.toJson(new Document("a", List.of(new OnePass())))));
     }
 
     /** A list holding a driver value was iterated by the scan and again by the copy; now once (the copy is what N.toJson writes). */
@@ -107,7 +107,7 @@ public class MongoDBBaseFix1216cTest {
     void toJson_collectionHoldingDriverValueIsTraversedOnce() {
         final CountingList list = new CountingList(List.of(new BsonInt32(1), 2, 3));
 
-        assertEquals("{\"a\": [1, 2, 3]}", MongoDB.toJson(new Document("a", list)));
+        assertEquals("{\"a\": [1, 2, 3]}", MongoDBBase.toJson(new Document("a", list)));
         assertEquals(1, list.iterators.get());
     }
 
@@ -137,7 +137,7 @@ public class MongoDBBaseFix1216cTest {
             };
 
             final Document doc = new Document("list", list).append("set", set).append("again", new Object[] { list, set });
-            assertEquals("{\"list\": [1, 2, 3], \"set\": [1, 2, 3], \"again\": [[1, 2, 3], [1, 2, 3]]}", MongoDB.toJson(doc));
+            assertEquals("{\"list\": [1, 2, 3], \"set\": [1, 2, 3], \"again\": [[1, 2, 3], [1, 2, 3]]}", MongoDBBase.toJson(doc));
         }
     }
 
@@ -174,7 +174,7 @@ public class MongoDBBaseFix1216cTest {
         };
 
         final Document doc = new Document("s", set).append("m", map).append("same", map);
-        assertEquals("{\"s\": [1, 2, 3], \"m\": {\"a\": 1, \"b\": 2, \"c\": 3}, \"same\": {\"a\": 1, \"b\": 2, \"c\": 3}}", MongoDB.toJson(doc));
+        assertEquals("{\"s\": [1, 2, 3], \"m\": {\"a\": 1, \"b\": 2, \"c\": 3}, \"same\": {\"a\": 1, \"b\": 2, \"c\": 3}}", MongoDBBase.toJson(doc));
         assertEquals(1, set.reads);
         assertEquals(1, entries.reads);
     }
@@ -184,7 +184,7 @@ public class MongoDBBaseFix1216cTest {
         final Map<String, Object> map = new IdentityHashMap<>();
         map.put(new String("same"), null);
         map.put(new String("same"), new BsonInt32(1));
-        assertThrows(ParsingException.class, () -> MongoDB.toJson(new Document("map", map)));
+        assertThrows(ParsingException.class, () -> MongoDBBase.toJson(new Document("map", map)));
     }
 
     /** A document without driver values renders as N.toJson renders it, collections of every kind included. */
@@ -197,11 +197,11 @@ public class MongoDBBaseFix1216cTest {
                 .append("array", new Object[] { 6, new Object[] { 7 } })
                 .append("doc", new Document("inner", new LinkedHashMap<>(Map.of("z", 8))));
 
-        assertEquals(N.toJson(plain), MongoDB.toJson(plain));
-        assertEquals(N.toJson(plain), MongoDB.toJson(new BasicDBObject(plain)));
+        assertEquals(N.toJson(plain), MongoDBBase.toJson(plain));
+        assertEquals(N.toJson(plain), MongoDBBase.toJson(new BasicDBObject(plain)));
 
         // driver values anywhere are still decoded, the rest kept
-        assertEquals("{\"a\": [1, 2, {\"x\": 3}], \"b\": [4, 5]}", MongoDB.toJson(
+        assertEquals("{\"a\": [1, 2, {\"x\": 3}], \"b\": [4, 5]}", MongoDBBase.toJson(
                 new Document("a", new Object[] { 1, new BsonInt32(2), Filters.eq("x", 3) }).append("b", new ArrayDeque<>(List.of(new BsonInt32(4), 5)))));
     }
 
@@ -219,14 +219,14 @@ public class MongoDBBaseFix1216cTest {
         final Bson topLevel = Filters.eq("w", self);
 
         assertTimeoutPreemptively(Duration.ofSeconds(30),
-                () -> assertAll(() -> assertThrows(ParsingException.class, () -> MongoDB.toJson(self)),
-                        () -> assertThrows(ParsingException.class, () -> MongoDB.toJson(branching)),
-                        () -> assertThrows(ParsingException.class, () -> MongoDB.toJson(topLevel)),
-                        () -> assertThrows(ParsingException.class, () -> MongoDB.toJson(new BasicDBObject("d", self)))));
+                () -> assertAll(() -> assertThrows(ParsingException.class, () -> MongoDBBase.toJson(self)),
+                        () -> assertThrows(ParsingException.class, () -> MongoDBBase.toJson(branching)),
+                        () -> assertThrows(ParsingException.class, () -> MongoDBBase.toJson(topLevel)),
+                        () -> assertThrows(ParsingException.class, () -> MongoDBBase.toJson(new BasicDBObject("d", self)))));
 
         // the cut encoding leaves no state behind on the thread
-        assertEquals("{\"f\": {\"x\": 1}}", MongoDB.toJson(new Document("f", Filters.eq("x", 1))));
-        assertEquals("{\"x\": 1}", MongoDB.toJson(Filters.eq("x", 1)));
+        assertEquals("{\"f\": {\"x\": 1}}", MongoDBBase.toJson(new Document("f", Filters.eq("x", 1))));
+        assertEquals("{\"x\": 1}", MongoDBBase.toJson(Filters.eq("x", 1)));
     }
 
     /** Plain cycles and cycles containing a BSON leaf both fail with a parsing error. */
@@ -238,8 +238,8 @@ public class MongoDBBaseFix1216cTest {
         list.add(new BsonInt32(1));
         list.add(list);
 
-        assertAll(() -> assertTrue(assertThrows(ParsingException.class, () -> MongoDB.toJson(self)).getMessage().contains("circular")),
-                () -> assertThrows(ParsingException.class, () -> MongoDB.toJson(new Document("l", list))));
+        assertAll(() -> assertTrue(assertThrows(ParsingException.class, () -> MongoDBBase.toJson(self)).getMessage().contains("circular")),
+                () -> assertThrows(ParsingException.class, () -> MongoDBBase.toJson(new Document("l", list))));
     }
 
     @Test
@@ -255,11 +255,11 @@ public class MongoDBBaseFix1216cTest {
             }
         };
         doc.append("left", doc).append("right", doc);
-        assertThrows(ParsingException.class, () -> MongoDB.toJson(doc));
+        assertThrows(ParsingException.class, () -> MongoDBBase.toJson(doc));
 
         final Object[] array = new Object[1];
         array[0] = List.of(array, doc);
-        assertThrows(ParsingException.class, () -> MongoDB.toJson(new BasicDBObject("cycle", array)));
+        assertThrows(ParsingException.class, () -> MongoDBBase.toJson(new BasicDBObject("cycle", array)));
     }
 
     @Test
@@ -271,10 +271,10 @@ public class MongoDBBaseFix1216cTest {
         final BsonDocument withArray = new BsonDocument("array", array);
         final BsonDocument shared = new BsonDocument("v", new BsonInt32(1));
 
-        assertAll(() -> assertThrows(ParsingException.class, () -> MongoDB.toJson(doc)),
-                () -> assertThrows(ParsingException.class, () -> MongoDB.toJson(withArray)),
-                () -> assertThrows(ParsingException.class, () -> MongoDB.toJson(new Document("doc", doc))),
-                () -> assertEquals("{\"a\": {\"v\": 1}, \"b\": {\"v\": 1}}", MongoDB.toJson(new BsonDocument("a", shared).append("b", shared))));
+        assertAll(() -> assertThrows(ParsingException.class, () -> MongoDBBase.toJson(doc)),
+                () -> assertThrows(ParsingException.class, () -> MongoDBBase.toJson(withArray)),
+                () -> assertThrows(ParsingException.class, () -> MongoDBBase.toJson(new Document("doc", doc))),
+                () -> assertEquals("{\"a\": {\"v\": 1}, \"b\": {\"v\": 1}}", MongoDBBase.toJson(new BsonDocument("a", shared).append("b", shared))));
     }
 
     @Test
@@ -289,9 +289,9 @@ public class MongoDBBaseFix1216cTest {
         }
 
         root.append("sibling", new BsonArray());
-        assertEquals(256, MongoDB.toJson(root).chars().filter(ch -> ch == '{').count());
+        assertEquals(256, MongoDBBase.toJson(root).chars().filter(ch -> ch == '{').count());
         leaf.append("tooDeep", new BsonArray());
-        assertThrows(ParsingException.class, () -> MongoDB.toJson(root));
+        assertThrows(ParsingException.class, () -> MongoDBBase.toJson(root));
     }
 
     private static Object nestedLists(final int depth, final Object leaf) {
@@ -309,21 +309,21 @@ public class MongoDBBaseFix1216cTest {
     void toJson_deepNestingIsRejected() {
         final Object deep = nestedLists(20_000, 1);
 
-        assertAll(() -> assertThrows(ParsingException.class, () -> MongoDB.toJson(new Document("d", deep))),
-                () -> assertThrows(ParsingException.class, () -> MongoDB.toJson(new Document("d", nestedLists(20_000, Filters.eq("x", 1))))),
-                () -> assertThrows(ParsingException.class, () -> MongoDB.toJson(new Document("f", Filters.eq("x", deep)))),
-                () -> assertThrows(ParsingException.class, () -> MongoDB.toJson(Filters.eq("x", deep))),
-                () -> assertThrows(ParsingException.class, () -> MongoDB.toJson(new Document("d", nestedLists(300, 1)))));
+        assertAll(() -> assertThrows(ParsingException.class, () -> MongoDBBase.toJson(new Document("d", deep))),
+                () -> assertThrows(ParsingException.class, () -> MongoDBBase.toJson(new Document("d", nestedLists(20_000, Filters.eq("x", 1))))),
+                () -> assertThrows(ParsingException.class, () -> MongoDBBase.toJson(new Document("f", Filters.eq("x", deep)))),
+                () -> assertThrows(ParsingException.class, () -> MongoDBBase.toJson(Filters.eq("x", deep))),
+                () -> assertThrows(ParsingException.class, () -> MongoDBBase.toJson(new Document("d", nestedLists(300, 1)))));
     }
 
     /** Nesting N.toJson writes is still written, also inside a driver filter. */
     @Test
     void toJson_deepButAcceptedNestingIsRendered() {
-        final String json = MongoDB.toJson(new Document("f", Filters.eq("x", nestedLists(250, 1))));
+        final String json = MongoDBBase.toJson(new Document("f", Filters.eq("x", nestedLists(250, 1))));
 
         assertTrue(json.startsWith("{\"f\": {\"x\": [[["), json);
         assertEquals(250, json.chars().filter(ch -> ch == '[').count());
-        assertEquals(250, MongoDB.toJson(new Document("d", nestedLists(250, new BsonInt32(1)))).chars().filter(ch -> ch == '[').count());
+        assertEquals(250, MongoDBBase.toJson(new Document("d", nestedLists(250, new BsonInt32(1)))).chars().filter(ch -> ch == '[').count());
     }
 
     // ---------------------------------------------------------------- finding 8: nested record codec annotations
@@ -360,8 +360,8 @@ public class MongoDBBaseFix1216cTest {
         for (final Conflicts bean : List.of(new Conflicts(new DuplicateAlias("one", "two"), null, null),
                 new Conflicts(null, new AliasAndName(null, "two"), null), new Conflicts(null, null, new DuplicateId("one", "two")))) {
             final String duplicate = bean.aliases() != null ? "'a'" : bean.name() != null ? "'second'" : "'_id'";
-            assertTrue(assertThrows(IllegalArgumentException.class, () -> MongoDB.toBSONObject(bean)).getMessage().contains(duplicate));
-            assertTrue(assertThrows(IllegalArgumentException.class, () -> MongoDB.toDBObject(bean)).getMessage().contains(duplicate));
+            assertTrue(assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toBSONObject(bean)).getMessage().contains(duplicate));
+            assertTrue(assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toDBObject(bean)).getMessage().contains(duplicate));
         }
     }
 
@@ -434,9 +434,9 @@ public class MongoDBBaseFix1216cTest {
         holding.setAliasRec(new AliasRec("n4", 4));
         holding.setPlainRec(new PlainRec("k5", "n5"));
 
-        final BsonDocument expected = encoded(MongoDB.toDocument(holding));
+        final BsonDocument expected = encoded(MongoDBBase.toDocument(holding));
 
-        for (final Map<String, Object> map : List.<Map<String, Object>> of(MongoDB.toBSONObject(holding), MongoDB.toDBObject(holding))) {
+        for (final Map<String, Object> map : List.<Map<String, Object>> of(MongoDBBase.toBSONObject(holding), MongoDBBase.toDBObject(holding))) {
             assertEquals(expected, encoded(map), map.getClass().getSimpleName());
 
             for (final String prop : List.of("idRec", "propRec", "oidRec", "aliasRec", "plainRec")) {
@@ -453,13 +453,14 @@ public class MongoDBBaseFix1216cTest {
         // an ObjectId representation of a value that is no ObjectId's hex digits fails, as the record codec fails
         final Holding bad = new Holding();
         bad.setOidRec(new OidRec("n", "not-hex"));
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.toBSONObject(bad));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toBSONObject(bad));
     }
 
     /** The record codec is honored also inside a driver filter rendered by toJson (its String codec is left unwrapped). */
     @Test
     void toJson_recordWithObjectIdRepresentationInFilter() {
-        assertEquals("{\"f\": {\"r\": {\"_id\": \"" + HEX + "\", \"name\": \"n\"}}}", MongoDB.toJson(new Document("f", Filters.eq("r", new OidRec("n", HEX)))));
+        assertEquals("{\"f\": {\"r\": {\"_id\": \"" + HEX + "\", \"name\": \"n\"}}}",
+                MongoDBBase.toJson(new Document("f", Filters.eq("r", new OidRec("n", HEX)))));
     }
 
     // ---------------------------------------------------------------- finding 9: single-value rows are not beans
@@ -497,17 +498,17 @@ public class MongoDBBaseFix1216cTest {
     void toList_singleValueRowRequestedAsMapOrBeanIsRejected() {
         for (final Object value : singleValues()) {
             for (final Class<?> target : List.of(Map.class, LinkedHashMap.class, BsonDocument.class, NameRow.class)) {
-                final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> MongoDB.toList(iterable(List.of(value)), target),
+                final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toList(iterable(List.of(value)), target),
                         value.getClass() + " as " + target.getSimpleName());
                 assertTrue(e.getMessage().startsWith("Cannot convert document of class "), e.getMessage());
             }
 
             // also after a document row
-            assertThrows(IllegalArgumentException.class, () -> MongoDB.toList(iterable(List.of(new Document("name", "a"), value)), Map.class));
+            assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toList(iterable(List.of(new Document("name", "a"), value)), Map.class));
         }
 
         // map and bean rows keep converting
-        assertEquals("a", MongoDB.toList(iterable(List.of(new Document("name", "a"))), NameRow.class).get(0).getName());
+        assertEquals("a", MongoDBBase.toList(iterable(List.of(new Document("name", "a"))), NameRow.class).get(0).getName());
     }
 
     /**
@@ -520,15 +521,15 @@ public class MongoDBBaseFix1216cTest {
         for (final Object value : singleValues()) {
             for (final Class<?> target : List.of(Map.class, NameRow.class)) {
                 final String label = value.getClass() + " as " + target.getSimpleName();
-                final Dataset dataset = MongoDB.extractData(List.of("v"), List.of(value), target);
+                final Dataset dataset = MongoDBBase.extractData(List.of("v"), List.of(value), target);
 
                 assertEquals(List.of("v"), dataset.columnNames(), label);
                 assertEquals(value, dataset.getColumn("v").get(0), label);
-                assertThrows(IllegalArgumentException.class, () -> MongoDB.extractData(List.of(value), target), label);
+                assertThrows(IllegalArgumentException.class, () -> MongoDBBase.extractData(List.of(value), target), label);
             }
         }
 
-        assertEquals(5, MongoDB.extractData(List.of("v"), List.of(5), NameRow.class).getColumn("v").get(0));
+        assertEquals(5, MongoDBBase.extractData(List.of("v"), List.of(5), NameRow.class).getColumn("v").get(0));
     }
 
     // ---------------------------------------------------------------- finding 10: the rejection message
@@ -547,9 +548,9 @@ public class MongoDBBaseFix1216cTest {
         first.add(second);
         second.add(first);
 
-        final IllegalArgumentException e1 = assertThrows(IllegalArgumentException.class, () -> MongoDB.toList(iterable(List.of(throwing)), Map.class));
-        final IllegalArgumentException e2 = assertThrows(IllegalArgumentException.class, () -> MongoDB.toList(iterable(List.of(first)), Map.class));
-        final IllegalArgumentException e3 = assertThrows(IllegalArgumentException.class, () -> MongoDB.toList(iterable(List.of(first)), NameRow.class));
+        final IllegalArgumentException e1 = assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toList(iterable(List.of(throwing)), Map.class));
+        final IllegalArgumentException e2 = assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toList(iterable(List.of(first)), Map.class));
+        final IllegalArgumentException e3 = assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toList(iterable(List.of(first)), NameRow.class));
 
         assertAll(
                 () -> assertTrue(

@@ -41,7 +41,7 @@ class MongoBeanReadTest {
     @Test
     void missingReadOnlyIntermediatesAreSkippedBeforeConversion() {
         final Document input = new Document("missing.num", false).append("missingRows.num", false).append("label", "ok").append("present.num", EXACT);
-        final ReadOnly row = MongoDB.toEntity(input, ReadOnly.class);
+        final ReadOnly row = MongoDBBase.toEntity(input, ReadOnly.class);
         assertEquals("ok", row.getLabel());
         assertNull(row.getMissing());
         assertNull(row.getMissingRows());
@@ -49,13 +49,13 @@ class MongoBeanReadTest {
         assertEquals(EXACT, input.get("present.num"));
 
         // The same value must still be rejected when the getter returns a destination.
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(new Document("present.num", false), ReadOnly.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("present.num", false), ReadOnly.class));
     }
 
     @Test
     void aSkippedLeafDoesNotPublishANewIntermediate() {
         final Document input = new Document("child.missing.num", false).append("children.missing.num", false);
-        final Family row = MongoDB.toEntity(input, Family.class);
+        final Family row = MongoDBBase.toEntity(input, Family.class);
         assertNull(row.child);
         assertNull(row.children);
     }
@@ -63,18 +63,18 @@ class MongoBeanReadTest {
     @Test
     void accessorsAreEvaluatedInDocumentOrder() {
         final Document before = new Document("optional.num", false).append("label", "open");
-        assertNull(MongoDB.toEntity(before, ReadOnly.class).getOptional().num);
+        assertNull(MongoDBBase.toEntity(before, ReadOnly.class).getOptional().num);
         final Document after = new Document("label", "open").append("optional.num", EXACT);
-        assertEquals(new BigDecimal(EXACT), MongoDB.toEntity(after, ReadOnly.class).getOptional().num);
+        assertEquals(new BigDecimal(EXACT), MongoDBBase.toEntity(after, ReadOnly.class).getOptional().num);
     }
 
     @Test
     void exactColumnNamesStayDistinctForConstructorsNestedMapsAndDottedKeys() {
         final Document fields = new Document("UPC", "top").append("upc", EXACT);
-        assertEquals(new Code("top", new BigDecimal(EXACT)), MongoDB.toEntity(fields, Code.class));
+        assertEquals(new Code("top", new BigDecimal(EXACT)), MongoDBBase.toEntity(fields, Code.class));
 
         final Document document = new Document("column", fields).append("other.upc", EXACT).append("other.UPC", "nested");
-        final Columns row = MongoDB.toEntity(document, Columns.class);
+        final Columns row = MongoDBBase.toEntity(document, Columns.class);
         assertEquals("top", row.column.text);
         assertEquals(new BigDecimal(EXACT), row.column.value);
         assertEquals("nested", row.other.text);
@@ -86,33 +86,33 @@ class MongoBeanReadTest {
         final Document fields = new Document("UPC", "top").append("upc", EXACT);
         final List<?> rows = Arrays.asList(fields, new Document("upc", "8"), null, new Code("last", 9));
         for (final List<String> names : List.of(List.of("UPC", "upc"), List.of("upc", "UPC"))) {
-            final var result = MongoDB.extractData(names, rows, Code.class);
+            final var result = MongoDBBase.extractData(names, rows, Code.class);
             assertEquals(names, result.columnNames());
             assertEquals(Arrays.asList("top", null, null, "last"), result.getColumn("UPC"));
             assertEquals(Arrays.asList(new BigDecimal(EXACT), 8, null, 9), result.getColumn("upc"));
         }
 
-        assertEquals(List.of(8), MongoDB.extractData(List.of("upc"), List.of(rows.get(1)), Code.class).getColumn("upc"));
+        assertEquals(List.of(8), MongoDBBase.extractData(List.of("upc"), List.of(rows.get(1)), Code.class).getColumn("upc"));
     }
 
     @Test
     void aColumnAndItsJavaNameCanSelectTheSameValueAlongsidePositionalRows() {
         final List<String> names = List.of("upc", "value", "absent");
         final List<?> rows = List.of(new Code("a", 7), new Object[] { "x", "y", "z" });
-        final var result = MongoDB.extractData(names, rows, Code.class);
+        final var result = MongoDBBase.extractData(names, rows, Code.class);
         assertEquals(List.of(7, "x"), result.getColumn("upc"));
         assertEquals(List.of(7, "y"), result.getColumn("value"));
         assertEquals(Arrays.asList(null, "z"), result.getColumn("absent"));
-        assertEquals(List.of(7), MongoDB.extractData(List.of("upc"), rows.subList(0, 1), Object.class).getColumn("upc"));
-        assertEquals(List.of(1, 7), MongoDB.extractData(List.of(new Document("upc", 1), rows.getFirst()), Object.class).getColumn("upc"));
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.extractData(Arrays.asList("upc", null), List.of(rows.getFirst()), Code.class));
+        assertEquals(List.of(7), MongoDBBase.extractData(List.of("upc"), rows.subList(0, 1), Object.class).getColumn("upc"));
+        assertEquals(List.of(1, 7), MongoDBBase.extractData(List.of(new Document("upc", 1), rows.getFirst()), Object.class).getColumn("upc"));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.extractData(Arrays.asList("upc", null), List.of(rows.getFirst()), Code.class));
     }
 
     @Test
     void javaPropertyNamesKeepTheirPriorityOnRoundTrips() {
         final var row = new Swapped("a", "b");
-        assertEquals(row, MongoDB.toEntity(MongoDB.toDocument(row), Swapped.class));
-        assertEquals(row, MongoDB.toEntity(new Document("right", "b").append("left", "a"), Swapped.class));
+        assertEquals(row, MongoDBBase.toEntity(MongoDBBase.toDocument(row), Swapped.class));
+        assertEquals(row, MongoDBBase.toEntity(new Document("right", "b").append("left", "a"), Swapped.class));
     }
 
     @ParameterizedTest
@@ -124,9 +124,9 @@ class MongoBeanReadTest {
                 .setBirthDate(new Timestamp(1_600_000_000_123L))
                 .setContact(new AccountContact(42L).setCity("Paris"))
                 .setDevices(List.of(new AccountDevice(101L).setName("watch")));
-        final Document document = MongoDB.toDocument(account);
-        final BasicBSONObject bson = MongoDB.toBSONObject(account);
-        final BasicDBObject dbObject = MongoDB.toDBObject(account);
+        final Document document = MongoDBBase.toDocument(account);
+        final BasicBSONObject bson = MongoDBBase.toBSONObject(account);
+        final BasicDBObject dbObject = MongoDBBase.toDBObject(account);
 
         // The 24-digit hex string becomes a BSON ObjectId. JSON returns the same ID as text.
         final Object storedId = id != null && ObjectId.isValid(id) ? new ObjectId(id) : id;
@@ -136,12 +136,12 @@ class MongoBeanReadTest {
             assertFalse(stored.containsKey("id"));
         }
 
-        final Document restored = MongoDB.fromJson(MongoDB.toJson(document), Document.class);
-        final BasicBSONObject restoredBson = MongoDB.fromJson(MongoDB.toJson(bson), BasicBSONObject.class);
-        final BasicDBObject restoredDbObject = MongoDB.fromJson(MongoDB.toJson(dbObject), BasicDBObject.class);
+        final Document restored = MongoDBBase.fromJson(MongoDBBase.toJson(document), Document.class);
+        final BasicBSONObject restoredBson = MongoDBBase.fromJson(MongoDBBase.toJson(bson), BasicBSONObject.class);
+        final BasicDBObject restoredDbObject = MongoDBBase.fromJson(MongoDBBase.toJson(dbObject), BasicDBObject.class);
         for (final Document row : List.of(restored, new Document(restoredBson), new Document(restoredDbObject))) {
             assertEquals(id, row.get("_id"));
-            assertEquals(account, MongoDB.readRow(row, Account.class));
+            assertEquals(account, MongoDBBase.readRow(row, Account.class));
         }
     }
 
@@ -150,7 +150,7 @@ class MongoBeanReadTest {
         final CountingDocument doc = new CountingDocument();
         final var id = new ObjectId();
         doc.append("_id", id).append("amount", EXACT).append("amounts", List.of(4, 5)).append("unknown", false);
-        final Receipt row = MongoDB.toEntity(doc, Receipt.class);
+        final Receipt row = MongoDBBase.toEntity(doc, Receipt.class);
         assertEquals(id.toHexString(), row.getId());
         assertEquals(new BigDecimal(EXACT), row.amount);
         assertEquals(List.of(4L, 5L), row.amounts);
@@ -171,8 +171,8 @@ class MongoBeanReadTest {
     @Test
     void abstractBeansWithoutABuilderFailAtTheRootAndInAnEmbeddedDocument() {
         final Document fields = new Document("id", 3);
-        assertThrows(UnsupportedOperationException.class, () -> MongoDB.toEntity(fields, AbstractLeaf.class));
-        assertThrows(UnsupportedOperationException.class, () -> MongoDB.toEntity(new Document("item", fields), Wrapper.class));
+        assertThrows(UnsupportedOperationException.class, () -> MongoDBBase.toEntity(fields, AbstractLeaf.class));
+        assertThrows(UnsupportedOperationException.class, () -> MongoDBBase.toEntity(new Document("item", fields), Wrapper.class));
     }
 
     public static final class ConcreteLeaf extends AbstractLeaf {
@@ -195,7 +195,7 @@ class MongoBeanReadTest {
         for (final var row : List.of(new Document("item", leaf), new Document("item", Optional.of(leaf)), new Document("items", leaf),
                 new Document("items", List.of(leaf)), new Document("byName", new Document("name", leaf)), new Document("array", List.of(leaf)),
                 new Document("views", List.of(leaf)))) {
-            assertThrows(UnsupportedOperationException.class, () -> MongoDB.toEntity(row, AbstractContainers.class), row::toString);
+            assertThrows(UnsupportedOperationException.class, () -> MongoDBBase.toEntity(row, AbstractContainers.class), row::toString);
         }
     }
 
@@ -213,7 +213,7 @@ class MongoBeanReadTest {
                 .append("optional", 3)
                 .append("names", Map.of(3, 3))
                 .append("array", List.of(3));
-        final Interfaces result = MongoDB.toEntity(input, Interfaces.class);
+        final Interfaces result = MongoDBBase.toEntity(input, Interfaces.class);
         assertEquals("3", result.plain());
         assertSame(existing, result.text().getFirst());
         assertEquals(result.plain(), result.text().getLast());
@@ -230,10 +230,10 @@ class MongoBeanReadTest {
         final var doc = new Document("field", 1);
         for (final var row : List.of(new Document("items", List.of(marker, doc)), new Document("items", List.of(1)), new Document("item", "x"),
                 new Document("item", Optional.of(doc)), new Document("byName", Map.of("a", doc)), new Document("byMarker", Map.of("a", "b")))) {
-            assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(row, Interfaces.class), row::toString);
+            assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(row, Interfaces.class), row::toString);
         }
         final var compatible = new Document("items", Arrays.asList(null, marker)).append("item", Optional.of(marker)).append("byName", Map.of("a", marker));
-        final var decoded = MongoDB.toEntity(compatible, Interfaces.class);
+        final var decoded = MongoDBBase.toEntity(compatible, Interfaces.class);
         assertNull(decoded.items().getFirst());
         assertSame(marker, decoded.items().getLast());
         assertSame(marker, decoded.item().orElseThrow());
@@ -253,7 +253,7 @@ class MongoBeanReadTest {
         final byte[] bytes = { 65, 66 };
         final var text = "[3, \"four\"]";
         final var input = new Document("streams", List.of(bytes)).append("text", text).append("wrapped", text).append("optional", 5);
-        final var result = MongoDB.toEntity(input, AbstractValues.class);
+        final var result = MongoDBBase.toEntity(input, AbstractValues.class);
         try (InputStream stream = result.streams.getFirst()) {
             assertArrayEquals(bytes, stream.readAllBytes());
         }
@@ -261,8 +261,8 @@ class MongoBeanReadTest {
         assertEquals(List.of(text), result.text);
         assertEquals(Optional.of(List.of("3", "four")), result.wrapped);
         assertEquals(Optional.of("5"), result.optional);
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(new Document("items", List.of(1)), AbstractValues.class));
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(new Document("items", "[1]"), AbstractValues.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("items", List.of(1)), AbstractValues.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("items", "[1]"), AbstractValues.class));
     }
 
     public record DeclaredLeaf(@JsonXmlField(type = "com.landawn.abacus.da.mongodb.MongoBeanReadTest$ConcreteLeaf") AbstractLeaf item, List<Object> raw) {
@@ -272,14 +272,14 @@ class MongoBeanReadTest {
     void matchingImplementationsExplicitOverridesAndUntypedMembersStayReadable() {
         final var leaf = new ConcreteLeaf();
         final var row = new Document("item", leaf).append("items", Arrays.asList(null, leaf)).append("byName", Map.of("name", leaf));
-        final var result = MongoDB.toEntity(row, AbstractContainers.class);
+        final var result = MongoDBBase.toEntity(row, AbstractContainers.class);
         assertSame(leaf, result.item().orElseThrow());
         assertNull(result.items().getFirst());
         assertSame(leaf, result.items().getLast());
         assertSame(leaf, result.byName().get("name"));
 
         final var doc = new Document("id", 3);
-        final var explicit = MongoDB.toEntity(new Document("item", doc).append("raw", List.of(doc)), DeclaredLeaf.class);
+        final var explicit = MongoDBBase.toEntity(new Document("item", doc).append("raw", List.of(doc)), DeclaredLeaf.class);
         assertEquals(3L, assertInstanceOf(ConcreteLeaf.class, explicit.item()).id);
         assertSame(doc, explicit.raw().getFirst());
     }

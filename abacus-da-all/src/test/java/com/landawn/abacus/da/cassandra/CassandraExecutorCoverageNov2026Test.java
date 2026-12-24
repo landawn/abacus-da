@@ -36,6 +36,7 @@ import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentMatchers;
 import org.mockito.Mockito;
 
 import com.datastax.oss.driver.api.core.ConsistencyLevel;
@@ -50,10 +51,10 @@ import com.datastax.oss.driver.api.core.cql.ResultSet;
 import com.datastax.oss.driver.api.core.cql.Row;
 import com.datastax.oss.driver.api.core.cql.Statement;
 import com.datastax.oss.driver.api.core.detach.AttachmentPoint;
-import com.datastax.oss.driver.api.core.type.codec.CodecNotFoundException;
 import com.datastax.oss.driver.api.core.type.DataType;
 import com.datastax.oss.driver.api.core.type.DataTypes;
 import com.datastax.oss.driver.api.core.type.UserDefinedType;
+import com.datastax.oss.driver.api.core.type.codec.CodecNotFoundException;
 import com.datastax.oss.driver.api.core.type.codec.MappingCodec;
 import com.datastax.oss.driver.api.core.type.codec.TypeCodecs;
 import com.datastax.oss.driver.api.core.type.codec.registry.CodecRegistry;
@@ -347,9 +348,8 @@ class CassandraExecutorCoverageNov2026Test extends CassandraExecutorBaseTestSupp
                 () -> assertEquals(zoned, CassandraExecutor.toList(rows("v", DataTypes.TIME, cell), ZonedDateTime.class).get(0)),
                 () -> assertEquals(zoned.toOffsetDateTime(), CassandraExecutor.toList(rows("v", DataTypes.TIME, cell), OffsetDateTime.class).get(0)),
                 () -> assertEquals(zoned.toInstant(), CassandraExecutor.toList(rows("v", DataTypes.TIME, cell), Instant.class).get(0)),
-                () -> assertEquals(zoned.toInstant(), ((Date) CassandraExecutor.toList(rows("v", DataTypes.TIME, cell), Date.class).get(0)).toInstant()),
-                () -> assertEquals(zoned.toInstant(),
-                        ((Calendar) CassandraExecutor.toList(rows("v", DataTypes.TIME, cell), Calendar.class).get(0)).toInstant()),
+                () -> assertEquals(zoned.toInstant(), CassandraExecutor.toList(rows("v", DataTypes.TIME, cell), Date.class).get(0).toInstant()),
+                () -> assertEquals(zoned.toInstant(), CassandraExecutor.toList(rows("v", DataTypes.TIME, cell), Calendar.class).get(0).toInstant()),
                 () -> assertEquals("01:02:03", CassandraExecutor.toList(rows("v", DataTypes.TIME, cell), String.class).get(0)));
     }
 
@@ -433,7 +433,7 @@ class CassandraExecutorCoverageNov2026Test extends CassandraExecutorBaseTestSupp
     @Test
     void findFirstWithoutRowsReturnsEmpty() {
         try (Fixture fixture = new Fixture(new String[] { "v" }, DataTypes.TEXT)) {
-            Mockito.when(fixture.session.execute(Mockito.any(Statement.class))).thenReturn(Mockito.mock(ResultSet.class));
+            Mockito.when(fixture.session.execute(ArgumentMatchers.any(Statement.class))).thenReturn(Mockito.mock(ResultSet.class));
 
             assertEquals(com.landawn.abacus.util.u.Optional.empty(), fixture.executor.findFirst(String.class, "SELECT v FROM t WHERE id = 1"));
         }
@@ -442,7 +442,7 @@ class CassandraExecutorCoverageNov2026Test extends CassandraExecutorBaseTestSupp
     @Test
     void streamRowMapperCachesTheColumnDefinitions() {
         try (Fixture fixture = new Fixture(new String[] { "v" }, DataTypes.TEXT)) {
-            Mockito.when(fixture.session.execute(Mockito.any(Statement.class)))
+            Mockito.when(fixture.session.execute(ArgumentMatchers.any(Statement.class)))
                     .thenAnswer(invocation -> rows(new String[] { "v" }, DataTypes.TEXT, new Object[][] { { "Ada" }, { "Grace" } }));
             final AtomicInteger applied = new AtomicInteger();
 
@@ -772,7 +772,7 @@ class CassandraExecutorCoverageNov2026Test extends CassandraExecutorBaseTestSupp
         filled.put("id", 1);
         filled.put("name", "Ada");
 
-        assertNotNull(executor.exposedPrepareInsert((Object) filled));
+        assertNotNull(executor.exposedPrepareInsert(filled));
     }
 
     /** 4026-4028, 4040-4042: batch map updates require a key and non-empty key values. */
@@ -819,13 +819,13 @@ class CassandraExecutorCoverageNov2026Test extends CassandraExecutorBaseTestSupp
             }
 
             Mockito.when(prepared.getVariableDefinitions()).thenReturn(variables);
-            Mockito.when(prepared.bind(Mockito.any(Object[].class))).thenAnswer(invocation -> {
+            Mockito.when(prepared.bind(ArgumentMatchers.any(Object[].class))).thenAnswer(invocation -> {
                 binds.add(((Object[]) invocation.getRawArguments()[0]).clone());
                 return Mockito.mock(BoundStatement.class);
             });
             Mockito.when(prepared.bind()).thenReturn(Mockito.mock(BoundStatement.class));
-            Mockito.when(session.prepare(Mockito.anyString())).thenReturn(prepared);
-            Mockito.when(session.execute(Mockito.any(Statement.class))).thenReturn(Mockito.mock(ResultSet.class));
+            Mockito.when(session.prepare(ArgumentMatchers.anyString())).thenReturn(prepared);
+            Mockito.when(session.execute(ArgumentMatchers.any(Statement.class))).thenReturn(Mockito.mock(ResultSet.class));
 
             executor = settings == null ? new CassandraExecutor(session) : new CassandraExecutor(session, settings);
             // The eager async facade performs a warm-up empty bind during construction; drop it so the asserts below see
@@ -885,7 +885,7 @@ class CassandraExecutorCoverageNov2026Test extends CassandraExecutorBaseTestSupp
 
             final PreparedStatement statement = prepared;
             final BoundStatement selfConfiguring = Mockito.mock(BoundStatement.class, Mockito.RETURNS_SELF);
-            Mockito.when(statement.bind(Mockito.any(Object[].class))).thenAnswer(invocation -> {
+            Mockito.when(statement.bind(ArgumentMatchers.any(Object[].class))).thenAnswer(invocation -> {
                 binds.add(((Object[]) invocation.getRawArguments()[0]).clone());
                 return selfConfiguring;
             });

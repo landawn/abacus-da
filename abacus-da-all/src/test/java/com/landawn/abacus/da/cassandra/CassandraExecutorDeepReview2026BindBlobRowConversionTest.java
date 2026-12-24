@@ -272,7 +272,8 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
                     () -> assertEquals(BASE64, fixture.executor.queryForSingleValue(String.class, QUERY).get()),
                     () -> assertEquals(BASE64, fixture.executor.queryForString(QUERY).get()),
                     () -> assertEquals(List.of(BASE64, BASE64), fixture.executor.list(String.class, QUERY)),
-                    () -> assertEquals(BASE64, ((String[]) fixture.executor.findFirst(String[].class, QUERY).get())[0]),
+                    () -> assertEquals(BASE64, fixture.executor.findFirst(String[].class,
+                            QUERY).get()[0]),
                     () -> assertEquals(List.of(BASE64), CassandraExecutor.toList(rows(DataTypes.BLOB, ByteBuffer.wrap(BYTES)), String.class)),
                     () -> assertEquals(BASE64, CassandraExecutor.toEntity(rows(DataTypes.BLOB, ByteBuffer.wrap(BYTES)).one(), Text.class).getV()),
                     () -> assertEquals(List.of(BASE64), CassandraExecutor.extractData(rows(DataTypes.BLOB, ByteBuffer.wrap(BYTES)), Text.class).getColumn("v")),
@@ -612,7 +613,7 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
 
         assertAll(() -> {
             assertEquals(1, c.blobs.size());
-            assertArrayEquals(BYTES, assertInstanceOf(byte[].class, (Object) c.blobs.get(0)));
+            assertArrayEquals(BYTES, assertInstanceOf(byte[].class, c.blobs.get(0)));
         }, () -> assertEquals(List.of(BASE64), c.blobText), () -> {
             assertEquals(1, c.blobArray.length);
             assertArrayEquals(BYTES, c.blobArray[0]);
@@ -641,7 +642,7 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
 
         assertAll(() -> assertEquals(Set.of("127.0.0.1"), holder.inner.hosts), () -> {
             assertEquals(1, decoded.v.size());
-            assertArrayEquals(BYTES, assertInstanceOf(byte[].class, (Object) decoded.v.get(0)));
+            assertArrayEquals(BYTES, assertInstanceOf(byte[].class, decoded.v.get(0)));
         });
     }
 
@@ -708,6 +709,28 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
         }
 
         return new DefaultRow(DefaultColumnDefinitions.valueOf(definitions), Arrays.asList(values), AttachmentPoint.NONE);
+    }
+
+    public static class ComparableList<T> extends ArrayList<T> implements Comparable<ComparableList<T>> {
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        public int compareTo(final ComparableList<T> other) {
+            return Integer.compare(size(), other.size());
+        }
+    }
+
+    public static class ComparableListRow {
+        public ComparableList<Long> v;
+    }
+
+    @Test
+    void aComparableListFromACustomCodecStillConvertsItsElements() {
+        final ComparableList<Integer> source = new ComparableList<>();
+        source.add(3);
+        final ComparableListRow mapped = CassandraExecutor.toEntity(rows(DataTypes.listOf(DataTypes.INT), source).one(), ComparableListRow.class);
+        assertEquals(Long.valueOf(3), mapped.v.getFirst());
+        assertEquals(Integer.valueOf(3), source.getFirst());
     }
 
     public static class Containers {
@@ -1538,7 +1561,7 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
     @Test
     void wrapcodec_aCodecRegisteredForTheWrapperItselfStillTakesPrecedence() {
         final MutableCodecRegistry registry = payloadRegistry(DataTypes.custom("com.example.PayloadType"));
-        registry.register(new MappingCodec<String, java.util.Optional<WrapPayload>>(TypeCodecs.TEXT, new GenericType<java.util.Optional<WrapPayload>>() {
+        registry.register(new MappingCodec<>(TypeCodecs.TEXT, new GenericType<java.util.Optional<WrapPayload>>() {
         }) {
             @Override
             protected java.util.Optional<WrapPayload> innerToOuter(final String value) {
@@ -1591,7 +1614,7 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
     // A registry with a WrapPayload codec for text (written "P:<n>"), blob and the given custom type (one byte, <n>).
     private static MutableCodecRegistry payloadRegistry(final DataType custom) {
         final MutableCodecRegistry registry = new DefaultCodecRegistry("wrapcodec");
-        registry.register(new MappingCodec<String, WrapPayload>(TypeCodecs.TEXT, GenericType.of(WrapPayload.class)) {
+        registry.register(new MappingCodec<>(TypeCodecs.TEXT, GenericType.of(WrapPayload.class)) {
             @Override
             protected WrapPayload innerToOuter(final String value) {
                 return value == null ? null : new WrapPayload(Integer.parseInt(value.substring(2)));
@@ -1606,7 +1629,7 @@ class CassandraExecutorDeepReview2026BindBlobRowConversionTest {
     }
 
     private static TypeCodec<WrapPayload> payloadBlobCodec(final TypeCodec<ByteBuffer> inner) {
-        return new MappingCodec<ByteBuffer, WrapPayload>(inner, GenericType.of(WrapPayload.class)) {
+        return new MappingCodec<>(inner, GenericType.of(WrapPayload.class)) {
             @Override
             protected WrapPayload innerToOuter(final ByteBuffer value) {
                 return value == null ? null : new WrapPayload(value.duplicate().get());

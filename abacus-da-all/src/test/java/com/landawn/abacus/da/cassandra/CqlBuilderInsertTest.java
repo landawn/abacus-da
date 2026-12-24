@@ -18,7 +18,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.util.AbstractCollection;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.Date;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 
@@ -1352,5 +1356,63 @@ public class CqlBuilderInsertTest extends TestBase {
         // TTL remains valid on a conditional INSERT.
         assertEquals("INSERT INTO account (id, name) VALUES (?, ?) IF NOT EXISTS USING TTL 60",
                 PSC.insert("id", "name").into("account").ifNotExists().usingTTL(60).build().query());
+    }
+
+    @Test
+    public void test_insertObject_columnNameAndMapRules() {
+        final Object column = "firstName";
+        final Object map = N.asMap("firstName", "a", "lastName", null);
+        assertEquals("INSERT INTO account (first_name) VALUES (?)", PSC.insert(column).into("account").build().query());
+        final SP sp = PSC.insert(map).into("account").build();
+        assertEquals("INSERT INTO account (first_name, last_name) VALUES (?, ?)", sp.query());
+        assertEquals(Arrays.asList("a", null), sp.parameters());
+        assertEquals("INSERT INTO account (last_name) VALUES (?)", PSC.insert(map, N.asSet("firstName")).into("account").build().query());
+
+        // U+00A0 and a control character are as blank as a space.
+        for (final String blank : List.of("", " ", "\u00A0", "\u0001")) {
+            assertThrows(IllegalArgumentException.class, () -> PSC.insert((Object) blank));
+            assertThrows(IllegalArgumentException.class, () -> PSC.insert((Object) N.asMap(blank, 1)));
+            assertThrows(IllegalArgumentException.class, () -> PSC.batchInsert(List.of(N.asMap("a", 1), N.asMap(blank, 1))));
+        }
+
+        for (final Object invalid : List.of(Map.of(), Map.of(1, 2), Collections.singletonMap(null, 2), 5, List.of("a"), new Object())) {
+            assertThrows(IllegalArgumentException.class, () -> PSC.insert(invalid), invalid::toString);
+            assertThrows(IllegalArgumentException.class, () -> PSC.batchInsert(List.of(invalid)), invalid::toString);
+        }
+
+        assertThrows(IllegalArgumentException.class, () -> PSC.insert(map, N.asSet("firstName", "lastName")));
+    }
+
+    @Test
+    public void test_batchInsert_mapRows() {
+        final SP sp = PSC.batchInsert(Arrays.asList(null, N.asMap("a", 1, "b", null), null, N.asMap("b", 3, "a", 2))).into("t").build();
+        assertEquals("BEGIN BATCH INSERT INTO t (a, b) VALUES (?, ?); INSERT INTO t (a, b) VALUES (?, ?); APPLY BATCH", sp.query());
+        assertEquals(Arrays.asList(1, null, 2, 3), sp.parameters());
+
+        assertThrows(IllegalArgumentException.class, () -> PSC.batchInsert(Arrays.asList(null, null)));
+        assertThrows(IllegalArgumentException.class, () -> PSC.batchInsert(List.of(Map.of("a", 1), Map.of("b", 1))));
+        assertThrows(IllegalArgumentException.class, () -> PSC.batchInsert(List.of(Map.of("a", 1), Map.of("a", 1, "b", 1))));
+        assertThrows(IllegalArgumentException.class, () -> PSC.batchInsert(List.of(Map.of("a", 1), new Users())));
+        assertThrows(IllegalArgumentException.class, () -> PSC.batchInsert(List.of(new Users(), Map.of("a", 1))));
+    }
+
+    /** The rows were read twice, so a collection that can be read only once was reported as holding only null rows. */
+    @Test
+    public void test_batchInsert_readsTheRowsOnce() {
+        final Iterator<?> rows = List.of(Map.of("a", 1), Map.of("a", 2)).iterator();
+        final SP sp = PSC.batchInsert(new AbstractCollection<>() {
+            @Override
+            @SuppressWarnings("unchecked")
+            public Iterator<Object> iterator() {
+                return (Iterator<Object>) rows;
+            }
+
+            @Override
+            public int size() {
+                return 2;
+            }
+        }).into("t").build();
+
+        assertEquals(List.of(1, 2), sp.parameters());
     }
 }

@@ -41,39 +41,41 @@ public class CosmosContainerExecutorFindings20261214Test extends MockitoTestBase
         final CosmosPagedIterable<Object> rows = mock(CosmosPagedIterable.class);
         query = ArgumentCaptor.forClass(SqlQuerySpec.class);
         when(rows.streamByPage()).thenAnswer(CosmosPagedTestSupport.noPages());
-        when(container.queryItems(query.capture(), any(), any())).thenReturn((CosmosPagedIterable) rows);
+        when(container.queryItems(query.capture(), any(), any())).thenReturn(rows);
     }
 
     /**
-     * Regression: {@code SELECT TOP 1 value FROM ...} and {@code SELECT DISTINCT value FROM ...} with a property {@code value} had
-     * that projection written back as the keyword {@code VALUE}, leaving the sub-query without a projection (a syntax error in
-     * Cosmos DB). Right before {@code FROM} the word is the projection, so it stays the property; as a modifier before a projection
-     * it is still the keyword.
+     * A property {@code value} is the projection of {@code SELECT TOP 1 c.value FROM ...} and {@code SELECT DISTINCT c.value FROM ...}
+     * and is written with the bracket accessor, while the modifiers before it stay keywords. Written without {@code c} it is no
+     * property inside a sub-query and stays as written.
      */
     @Test
     public void testPropertyNamedLikeAModifierBeforeFromIsTheProjection() {
         assertAll(
                 () -> assertEquals("SELECT * FROM valP c WHERE ARRAY_LENGTH(ARRAY(SELECT TOP 1 c[\"value\"] FROM t IN c.tags)) = 1",
-                        where(CAMEL, ValP.class, Filters.expr("ARRAY_LENGTH(ARRAY(SELECT TOP 1 value FROM t IN c.tags)) = 1"))),
+                        where(CAMEL, ValP.class, Filters.expr("ARRAY_LENGTH(ARRAY(SELECT TOP 1 c.value FROM t IN c.tags)) = 1"))),
                 () -> assertEquals("SELECT * FROM valP c WHERE EXISTS(SELECT DISTINCT c[\"value\"] FROM t IN c.tags)",
-                        where(CAMEL, ValP.class, Filters.expr("EXISTS(SELECT DISTINCT value FROM t IN c.tags)"))),
+                        where(CAMEL, ValP.class, Filters.expr("EXISTS(SELECT DISTINCT c.value FROM t IN c.tags)"))),
                 () -> assertEquals("SELECT * FROM valP c WHERE EXISTS(SELECT c[\"value\"] FROM t IN c.tags)",
-                        where(CAMEL, ValP.class, Filters.expr("EXISTS(SELECT value /* x */ FROM t IN c.tags)"))),
+                        where(CAMEL, ValP.class, Filters.expr("EXISTS(SELECT c.value /* x */ FROM t IN c.tags)"))),
                 () -> assertEquals("SELECT * FROM VAL_P c WHERE ARRAY_LENGTH(ARRAY(SELECT TOP 1 c[\"VALUE\"] FROM T IN c.TAGS)) = 1",
-                        where(SCREAMING, ValP.class, Filters.expr("ARRAY_LENGTH(ARRAY(SELECT TOP 1 value FROM t IN c.tags)) = 1"))),
+                        where(SCREAMING, ValP.class, Filters.expr("ARRAY_LENGTH(ARRAY(SELECT TOP 1 c.value FROM t IN c.tags)) = 1"))),
                 () -> assertEquals("SELECT * FROM VAL_P c WHERE EXISTS(SELECT DISTINCT c[\"VALUE\"] FROM T IN c.TAGS)",
-                        where(SCREAMING, ValP.class, Filters.expr("EXISTS(SELECT DISTINCT value FROM t IN c.tags)"))),
-                // unchanged: the modifier before a projection is the keyword, and the projection after VALUE is the property
+                        where(SCREAMING, ValP.class, Filters.expr("EXISTS(SELECT DISTINCT c.value FROM t IN c.tags)"))),
+                // the modifier before a projection is the keyword, and the projection after VALUE is the property
                 () -> assertEquals("SELECT * FROM valP c WHERE EXISTS(SELECT value c[\"value\"] FROM t IN c.tags)",
-                        where(CAMEL, ValP.class, Filters.expr("EXISTS(SELECT VALUE value FROM t IN c.tags)"))),
+                        where(CAMEL, ValP.class, Filters.expr("EXISTS(SELECT VALUE c.value FROM t IN c.tags)"))),
                 () -> assertEquals("SELECT * FROM valP c WHERE EXISTS(SELECT DISTINCT value t FROM t IN c.tags)",
                         where(CAMEL, ValP.class, Filters.expr("EXISTS(SELECT DISTINCT VALUE t FROM t IN c.tags)"))),
                 () -> assertEquals("SELECT * FROM VAL_P c WHERE EXISTS(SELECT TOP 1 VALUE T FROM T IN c.TAGS)",
                         where(SCREAMING, ValP.class, Filters.expr("EXISTS(SELECT TOP 1 VALUE t FROM t IN c.tags)"))),
                 () -> assertEquals("SELECT * FROM IN_ITEM c WHERE EXISTS(SELECT TOP 1 c[\"IN\"] FROM T IN c.TAGS)",
-                        where(SCREAMING, InItem.class, Filters.expr("EXISTS(SELECT TOP 1 in FROM t IN c.tags)"))),
+                        where(SCREAMING, InItem.class, Filters.expr("EXISTS(SELECT TOP 1 c.in FROM t IN c.tags)"))),
                 () -> assertEquals("SELECT * FROM inItem c WHERE EXISTS(SELECT value c[\"in\"] FROM t IN c.tags)",
-                        where(CAMEL, InItem.class, Filters.expr("EXISTS(SELECT VALUE in FROM t IN c.tags)"))));
+                        where(CAMEL, InItem.class, Filters.expr("EXISTS(SELECT VALUE c.in FROM t IN c.tags)"))),
+                // not qualified: no property
+                () -> assertEquals("SELECT * FROM valP c WHERE EXISTS(SELECT TOP 1 value FROM t IN c.tags)",
+                        where(CAMEL, ValP.class, Filters.expr("EXISTS(SELECT TOP 1 value FROM t IN c.tags)"))));
     }
 
     private String where(final NamingPolicy namingPolicy, final Class<?> type, final Condition condition) {

@@ -79,16 +79,16 @@ class MongoEnclosingTypeTest {
     void singletonValuesInsideStoredJsonUseTheSamePrecisionAsExplicitArrays() {
         final List<BigDecimal> expected = List.of(AMOUNT);
         final String numbers = "[" + AMOUNT + "]";
-        final var receipt = MongoDB.toEntity(new Document("groups", numbers), Receipt.class);
+        final var receipt = MongoDBBase.toEntity(new Document("groups", numbers), Receipt.class);
         assertEquals(List.of(expected), receipt.groups());
         final String text = "[{amounts:" + AMOUNT + ",wrapped:" + AMOUNT + ",catalog:{net:" + AMOUNT + "}}]";
-        final var row = MongoDB.toEntity(new Document("rows", text), Ledger.class).rows().getFirst();
+        final var row = MongoDBBase.toEntity(new Document("rows", text), Ledger.class).rows().getFirst();
         assertEquals(expected, row.amounts());
         assertEquals(Optional.of(expected), row.wrapped());
         assertEquals(Map.of("net", expected), row.catalog());
 
         final var fields = new Document("amounts", numbers).append("totals", "[{net:" + AMOUNT + "}]");
-        final var single = MongoDB.toEntity(fields, SingleValues.class);
+        final var single = MongoDBBase.toEntity(fields, SingleValues.class);
         assertEquals(List.of(expected), single.amounts);
         assertEquals(List.of(List.of(Map.of("net", AMOUNT))), single.totals);
     }
@@ -97,7 +97,7 @@ class MongoEnclosingTypeTest {
     void anInheritedIterableKeepsTheEnclosingArgumentOfItsElement() {
         final String number = "[" + AMOUNT + "]";
         for (final Object input : List.of(number, "[[" + number + "]]", List.of(List.of(List.of(AMOUNT.toString()))))) {
-            final var result = MongoDB.toEntity(new Document("rows", input), SingleValues.class);
+            final var result = MongoDBBase.toEntity(new Document("rows", input), SingleValues.class);
             assertEquals(List.of(List.of(List.of(AMOUNT))), result.rows);
         }
     }
@@ -106,7 +106,7 @@ class MongoEnclosingTypeTest {
     void aBinaryValueStaysOneElementThroughEnclosingTypesAndWrappers() {
         final byte[] source = { 1, 2 };
         final var fields = new Document("bytes", source).append("wrapped", source).append("groups", source).append("buffers", source);
-        final var result = MongoDB.toEntity(fields, SingleValues.class);
+        final var result = MongoDBBase.toEntity(fields, SingleValues.class);
         assertEquals(1, result.bytes.size());
         assertArrayEquals(source, result.bytes.getFirst());
         assertEquals(1, result.groups.size());
@@ -118,16 +118,16 @@ class MongoEnclosingTypeTest {
 
     @Test
     void recursiveSingletonsAreRejectedEvenWhenAnEnclosingTypeClosesTheCycle() {
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(new Document("children", 3), SingleValues.class));
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(new Document("children", "[[3]]"), SingleValues.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("children", 3), SingleValues.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("children", "[[3]]"), SingleValues.class));
         // A finite input with the actual nesting needs no implicit singleton conversion.
         for (final Object input : List.of("[[]]", List.of(List.of()))) {
-            final var children = MongoDB.toEntity(new Document("children", input), SingleValues.class).children;
+            final var children = MongoDBBase.toEntity(new Document("children", input), SingleValues.class).children;
             assertEquals(List.of(List.of()), children);
             assertInstanceOf(Group.Items.class, children.getFirst());
         }
         // The same raw Items class appears twice here, but the second declaration reaches Long.
-        assertEquals(List.of(List.of(3L)), MongoDB.toEntity(new Document("counts", 3), SingleValues.class).counts);
+        assertEquals(List.of(List.of(3L)), MongoDBBase.toEntity(new Document("counts", 3), SingleValues.class).counts);
     }
 
     @Test
@@ -136,16 +136,16 @@ class MongoEnclosingTypeTest {
         final String object = "{\"net\":" + AMOUNT + "}";
         for (final Document input : List.of(new Document("amounts", array).append("prices", object).append("times", "[0,1]"),
                 new Document("amounts", List.of(AMOUNT)).append("prices", new Document("net", AMOUNT)).append("times", List.of(0, 1)))) {
-            final Invoice invoice = MongoDB.toEntity(input, Invoice.class);
+            final Invoice invoice = MongoDBBase.toEntity(input, Invoice.class);
             assertEquals(List.of(AMOUNT), invoice.amounts);
             assertEquals(Map.of("net", AMOUNT), invoice.prices);
             assertEquals(List.of(Instant.EPOCH, Instant.ofEpochMilli(1)), invoice.times);
 
-            final Receipt receipt = MongoDB.toEntity(input, Receipt.class);
+            final Receipt receipt = MongoDBBase.toEntity(input, Receipt.class);
             assertEquals(invoice.amounts, receipt.amounts());
             assertEquals(invoice.prices, receipt.prices());
         }
-        final Invoice empty = MongoDB.toEntity(new Document("amounts", "[]").append("codes", "[abc]"), Invoice.class);
+        final Invoice empty = MongoDBBase.toEntity(new Document("amounts", "[]").append("codes", "[abc]"), Invoice.class);
         assertEquals(List.of(), empty.amounts);
         // A bracketed string is still one scalar when the declared element can hold text.
         assertEquals(List.of("[abc]"), empty.codes);
@@ -158,7 +158,7 @@ class MongoEnclosingTypeTest {
                 .append("batches", "[" + array + "]")
                 .append("catalog", "{net:" + array + "}")
                 .append("byPrice", "{" + array + ":3}");
-        final Receipt receipt = MongoDB.toEntity(doc, Receipt.class);
+        final Receipt receipt = MongoDBBase.toEntity(doc, Receipt.class);
         final List<BigDecimal> amounts = List.of(AMOUNT);
         assertEquals(Optional.of(amounts), receipt.wrapped());
         assertEquals(List.of(amounts), receipt.groups());
@@ -171,7 +171,7 @@ class MongoEnclosingTypeTest {
     void embeddedPropertiesKeepTheirEnclosingTypeForTextAndDottedFields() {
         final String items = "[" + AMOUNT + "]";
         final Document row = new Document("rows", "[{amounts:" + items + ",prices:{net:" + AMOUNT + "}}]").append("invoice.amounts", items);
-        final Ledger ledger = MongoDB.toEntity(row, Ledger.class);
+        final Ledger ledger = MongoDBBase.toEntity(row, Ledger.class);
         assertEquals(List.of(AMOUNT), ledger.rows().getFirst().amounts());
         assertEquals(Map.of("net", AMOUNT), ledger.rows().getFirst().prices());
         assertEquals(List.of(AMOUNT), ledger.invoice().amounts);
@@ -183,12 +183,12 @@ class MongoEnclosingTypeTest {
         final String text = "{1.0:" + AMOUNT + "," + AMOUNT + ":2}";
         final var expected = Map.of(new BigDecimal("1.0"), AMOUNT, AMOUNT, new BigDecimal("2"));
         final var row = new Document("pairs", text);
-        assertEquals(expected, MongoDB.toEntity(row, Invoice.class).pairs);
-        assertEquals(expected, MongoDB.toEntity(row, Receipt.class).pairs());
+        assertEquals(expected, MongoDBBase.toEntity(row, Invoice.class).pairs);
+        assertEquals(expected, MongoDBBase.toEntity(row, Receipt.class).pairs());
 
         final Document duplicate = new Document("pairs", "{01:2,1:3}");
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(duplicate, Invoice.class));
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(duplicate, Receipt.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(duplicate, Invoice.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(duplicate, Receipt.class));
     }
 
     public static class Box<T> {
@@ -232,7 +232,7 @@ class MongoEnclosingTypeTest {
                 .append("packet", new Document("item", List.of(AMOUNT.toString())))
                 .append("numbers", new Document("item", List.of(3)));
         final List<BigDecimal> expected = List.of(AMOUNT);
-        final Cart cart = MongoDB.toEntity(fields, Cart.class);
+        final Cart cart = MongoDBBase.toEntity(fields, Cart.class);
         assertEquals(expected, cart.costs.item);
         assertEquals(List.of(expected), cart.costs.many);
         assertEquals(expected, cart.costs.array[0]);
@@ -247,7 +247,7 @@ class MongoEnclosingTypeTest {
         final String prices = "{net:" + AMOUNT + "}";
         final Document row = new Document("typed", new Document("values", List.of(1)).append("prices", prices)).append("inherited",
                 new Document("values", List.of(1)).append("prices", prices));
-        final Cart cart = MongoDB.toEntity(row, Cart.class);
+        final Cart cart = MongoDBBase.toEntity(row, Cart.class);
         assertEquals(List.of(BigDecimal.ONE), cart.typed.values);
         assertEquals(List.of(BigDecimal.ONE), cart.inherited.values);
         assertEquals(Map.of("net", AMOUNT), cart.typed.prices);
@@ -258,14 +258,14 @@ class MongoEnclosingTypeTest {
     void dottedAndEmbeddedGenericValuesUseTheSameBindings() {
         final List<BigDecimal> expected = List.of(AMOUNT);
         final String values = "[" + AMOUNT + "]";
-        final Cart direct = MongoDB.toEntity(new Document("costs.item", values).append("names.item", List.of(7))
+        final Cart direct = MongoDBBase.toEntity(new Document("costs.item", values).append("names.item", List.of(7))
                 .append("inherited.values", values)
                 .append("typed.values", values)
                 .append("numbers.item", List.of(3)), Cart.class);
         final String item = "{item:" + values + "}";
         final String group = "{values:" + values + "}";
         final String json = "[{costs:" + item + ",names:{item:[7]},typed:" + group + ",inherited:" + group + ",numbers:{item:[3]}}]";
-        final Cart nested = MongoDB.toEntity(new Document("carts", json), Order.class).carts().getFirst();
+        final Cart nested = MongoDBBase.toEntity(new Document("carts", json), Order.class).carts().getFirst();
         for (final Cart cart : List.of(direct, nested)) {
             assertEquals(expected, cart.costs.item);
             assertEquals(List.of("7"), cart.names.item);
@@ -293,9 +293,15 @@ class MongoEnclosingTypeTest {
         }
     }
 
+    // Creates the enclosing instance that a subclass of an inner class passes to its superclass. The type is stated in the call because
+    // Eclipse does not infer it in "new Owner<>().super()", and its clean-up shortens "new Owner<BigDecimal>().super()" to that.
+    private static <T> Owner<T> owner() {
+        return new Owner<>();
+    }
+
     public static class DecimalContents extends Owner<BigDecimal>.Contents {
         public DecimalContents() {
-            new Owner<BigDecimal>().super();
+            MongoEnclosingTypeTest.<BigDecimal> owner().super();
         }
     }
 
@@ -309,14 +315,14 @@ class MongoEnclosingTypeTest {
     void aBeanCanUseOnlyItsEnclosingParameterToBindACollection() {
         final String text = "{items:[" + AMOUNT + "],pairs:{1:" + AMOUNT + "}}";
         final var input = new Document("prices", text).append("ids.items", List.of(7)).append("inherited", text);
-        final var row = MongoDB.toEntity(input, Owned.class);
+        final var row = MongoDBBase.toEntity(input, Owned.class);
         assertEquals(List.of(7L), row.ids.items);
         for (final var prices : List.of(row.prices, row.inherited)) {
             assertEquals(List.of(AMOUNT), prices.items);
             assertEquals(Map.of(BigDecimal.ONE, AMOUNT), prices.pairs);
         }
         final var duplicate = new Document("inherited.pairs", new Document("01", 1).append("1", 2));
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(duplicate, Owned.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(duplicate, Owned.class));
     }
 
     public static class Numeric<K extends Number, V extends K> {
@@ -347,11 +353,11 @@ class MongoEnclosingTypeTest {
     void singleTextUsesTheDeclaredElementBeforeItsRawNumberBound() {
         final List<BigDecimal> expected = List.of(new BigDecimal("1.00"));
         for (final Object input : List.of("1.00", List.of("1.00"))) {
-            final var value = MongoDB.toEntity(new Document("prices", input), Measurements.class);
+            final var value = MongoDBBase.toEntity(new Document("prices", input), Measurements.class);
             assertEquals(expected, value.prices);
-            assertThrows(NumberFormatException.class, () -> MongoDB.toEntity(new Document("quantities", input), Measurements.class));
+            assertThrows(NumberFormatException.class, () -> MongoDBBase.toEntity(new Document("quantities", input), Measurements.class));
 
-            final var record = MongoDB.toEntity(new Document("direct", input).append("groups", input), DecimalValues.class);
+            final var record = MongoDBBase.toEntity(new Document("direct", input).append("groups", input), DecimalValues.class);
             assertEquals(expected, record.direct());
             assertEquals(1, record.groups().length);
             assertEquals(expected, record.groups()[0]);
@@ -361,11 +367,11 @@ class MongoEnclosingTypeTest {
     @Test
     void anOpenOwnerArgumentKeepsItsBoundIncludingAnEarlierTypeParameter() {
         final var input = new Document("open", new Document("7", "8")).append("counts", "{\"7\":\"8\"}");
-        final var row = MongoDB.toEntity(input, Measurements.class);
+        final var row = MongoDBBase.toEntity(input, Measurements.class);
         assertEquals(Map.of(7, 8), row.open);
         assertEquals(Map.of(7L, 8L), row.counts);
         final var duplicate = new Document("open", new Document("01", 1).append("1", 2));
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(duplicate, Measurements.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(duplicate, Measurements.class));
     }
 
     @Test
@@ -375,7 +381,7 @@ class MongoEnclosingTypeTest {
         final Document fields = new Document("bills.item", values).append("rows.item", List.of(AMOUNT.toString()))
                 .append("wrapped", item)
                 .append("index", "{a:" + item + "}");
-        final DecimalParcel result = MongoDB.toEntity(fields, DecimalParcel.class);
+        final DecimalParcel result = MongoDBBase.toEntity(fields, DecimalParcel.class);
         final List<BigDecimal> expected = List.of(AMOUNT);
         assertEquals(expected, result.cost.item);
         assertEquals(expected, result.rows.getFirst().item);
@@ -385,7 +391,7 @@ class MongoEnclosingTypeTest {
 
     @Test
     void singleValuesAreWrappedForGenericArraysAndWildcards() {
-        final Invoice invoice = MongoDB.toEntity(new Document("ranges", 3).append("ids", 4), Invoice.class);
+        final Invoice invoice = MongoDBBase.toEntity(new Document("ranges", 3).append("ids", 4), Invoice.class);
         assertInstanceOf(Group.Items.class, invoice.ranges[0]);
         assertEquals(List.of(3L), invoice.ranges[0]);
         assertEquals(List.of(List.of(4L)), invoice.ids);

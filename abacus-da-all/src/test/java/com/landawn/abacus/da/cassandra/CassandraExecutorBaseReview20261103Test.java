@@ -30,6 +30,7 @@ import org.junit.jupiter.api.function.Executable;
 import com.landawn.abacus.annotation.AccessFieldByMethod;
 import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.annotation.Table;
+import com.landawn.abacus.da.DottedPaths;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
@@ -122,13 +123,11 @@ public class CassandraExecutorBaseReview20261103Test extends CassandraExecutorBa
         final Address home = new Address();
         homeOwner.setHome(home);
 
-        assertAll(
-                () -> assertThrows(IllegalArgumentException.class,
-                        () -> CassandraExecutorBase.setDottedPathValue(new PointOwner(), pointInfo.getPropInfoChain("point.x"), 1, null)),
+        assertAll(() -> assertThrows(IllegalArgumentException.class, () -> DottedPaths.set(new PointOwner(), pointInfo.getPropInfoChain("point.x"), 1, null)),
                 () -> assertThrows(IllegalArgumentException.class, () -> pointInfo.setPropValue(new PointOwner(), "point.x", 1, true)),
-                () -> assertTrue(CassandraExecutorBase.setDottedPathValue(bookOwner, bookInfo.getPropInfoChain("addresses.city"), "Paris", null)),
+                () -> assertTrue(DottedPaths.set(bookOwner, bookInfo.getPropInfoChain("addresses.city"), "Paris", null)),
                 () -> assertEquals("Paris", bookOwner.getAddresses().getFirst().getCity()),
-                () -> assertTrue(CassandraExecutorBase.setDottedPathValue(homeOwner, homeInfo.getPropInfoChain("home.city"), "Paris", null)),
+                () -> assertTrue(DottedPaths.set(homeOwner, homeInfo.getPropInfoChain("home.city"), "Paris", null)),
                 () -> assertSame(home, homeOwner.getHome()), () -> assertEquals("Paris", home.getCity()), () -> assertEquals(List.of(), getterOnlyChain()));
     }
 

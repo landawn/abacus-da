@@ -11,7 +11,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
-import java.lang.reflect.Field;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -19,7 +18,6 @@ import java.util.Map;
 import java.util.TreeMap;
 
 import org.junit.jupiter.api.Test;
-import org.w3c.dom.DOMException;
 
 /**
  * Review 2026-11-20: attributes given to {@link CqlMapper#add(String, String, Map)} and
@@ -154,30 +152,5 @@ class CqlMapperReview20261120Test {
         mapper.add("s", "SELECT * FROM t WHERE a = ?", afterRealAttribute);
         assertEquals(Map.of("timeout", "1"), mapper.getAttributes("s"));
         assertEquals(mapper, roundTrip(mapper));
-    }
-
-    /**
-     * Guard for the defensive check in {@code saveTo}: a {@code null} attribute name that reaches the stored attributes
-     * anyway (here injected by reflection, since {@code add(...)} rejects it) after a real attribute fails with the same
-     * {@code DOMException} as a lone {@code null} name, naming the statement. Fails on the code before this change, where the JDK's DOM threw a
-     * bare {@code NullPointerException} for it.
-     */
-    @Test
-    @SuppressWarnings({ "unchecked", "rawtypes" })
-    void saveToRejectsAStoredNullAttributeNameAfterARealAttribute() throws ReflectiveOperationException {
-        final CqlMapper mapper = new CqlMapper();
-        mapper.add("q", "SELECT * FROM t WHERE id = ?", Map.of("timeout", "1"));
-
-        final Map<String, String> corrupt = new LinkedHashMap<>();
-        corrupt.put("timeout", "1");
-        corrupt.put(null, "bad");
-
-        final Field attrsMapField = CqlMapper.class.getDeclaredField("attrsMap");
-        attrsMapField.setAccessible(true);
-        ((Map) attrsMapField.get(mapper)).put("q", corrupt);
-
-        final DOMException e = assertThrows(DOMException.class, () -> mapper.saveTo(new ByteArrayOutputStream()));
-        assertEquals(DOMException.INVALID_CHARACTER_ERR, e.code);
-        assertTrue(e.getMessage().contains("'q'"), e.getMessage());
     }
 }

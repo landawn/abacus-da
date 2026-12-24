@@ -141,7 +141,7 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      *
      * @param rowKey the row key for the append operation
      * @throws IllegalArgumentException if {@code rowKey} is {@code null}, an HBase operation or {@code Any*} wrapper, bare or held by a
-     *         present value wrapper (not a row-key value), or an empty value wrapper (which converts to no bytes), or its byte
+     *         present value wrapper, collection or array (not a row-key value), or an empty value wrapper (which converts to no bytes), or its byte
      *         representation is empty or exceeds 32,767 bytes
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      */
@@ -185,7 +185,7 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      * @param rowOffset the starting position within the converted row-key bytes (0-based)
      * @param rowLength the number of bytes to use from the converted row-key bytes
      * @throws IllegalArgumentException if {@code rowKey} converts to {@code null} or is an HBase operation or {@code Any*}
-     *         wrapper (bare or held by a present value wrapper), or {@code rowLength} is zero or exceeds 32,767 bytes
+     *         wrapper (bare or held by a present value wrapper, collection or array), or {@code rowLength} is zero or exceeds 32,767 bytes
      * @throws NegativeArraySizeException if {@code rowLength} is negative
      * @throws ArrayIndexOutOfBoundsException if {@code rowOffset} is negative or the selected slice extends beyond the converted row bytes
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
@@ -220,7 +220,7 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      *         32,767 bytes
      */
     AnyAppend(final byte[] rowKey, final long timestamp, final NavigableMap<byte[], List<Cell>> familyMap) throws IllegalArgumentException {
-        super(new Append(checkRowLength(N.checkArgNotNull(rowKey, cs.rowKey)), checkTimestamp(timestamp), checkFamilyMap(familyMap)));
+        super(new Append(copyRow(N.checkArgNotNull(rowKey, cs.rowKey)), checkTimestamp(timestamp), checkFamilyMap(familyMap)));
     }
 
     /**
@@ -259,7 +259,7 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      * @param rowKey the row key to append data to; converted to bytes automatically
      * @return a new AnyAppend instance configured for the specified row
      * @throws IllegalArgumentException if {@code rowKey} is {@code null}, an HBase operation or {@code Any*} wrapper, bare or held by a
-     *         present value wrapper (not a row-key value), or an empty value wrapper (such as an empty {@code Optional}, which
+     *         present value wrapper, collection or array (not a row-key value), or an empty value wrapper (such as an empty {@code Optional}, which
      *         converts to no bytes), or its byte representation is empty or exceeds 32,767 bytes
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      * @see #addColumn(String, String, Object)
@@ -349,7 +349,7 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      * @param rowLength the number of bytes to use for the row key
      * @return a new AnyAppend instance configured for the specified row key portion
      * @throws IllegalArgumentException if {@code rowKey} converts to {@code null} or is an HBase operation or {@code Any*}
-     *         wrapper (bare or held by a present value wrapper), or {@code rowLength} is zero or exceeds 32,767 bytes
+     *         wrapper (bare or held by a present value wrapper, collection or array), or {@code rowLength} is zero or exceeds 32,767 bytes
      * @throws NegativeArraySizeException if {@code rowLength} is negative
      * @throws ArrayIndexOutOfBoundsException if {@code rowOffset} is negative or the selected slice extends beyond the converted row bytes
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
@@ -367,7 +367,7 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
      * and pre-built family map containing the data to append. This is typically used for
      * bulk operations or when reconstructing append operations from existing data structures.
      * The family map contains column families as keys and lists of cells as values. The map
-     * is retained by reference, and its existing cells retain their own timestamps.</p>
+     * is retained by reference, and its existing cells retain their own timestamps. The row key is copied.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -454,10 +454,8 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
         return append();
     }
 
-    // Covariant overrides for fluent setters inherited from package-private AnyOperationWithAttributes / AnyMutation.
-    // Chaining already worked without them (javac synthesises public bridge methods on this public subclass); declaring
-    // them gives these setters public, non-erased return types of this class for Javadoc, IDEs and reflection, without
-    // relying on compiler-synthesised bridges. Binary compatible: bridges with the old erased descriptors are still emitted.
+    // Covariant overrides: the declaring base classes are package-private, so these give the inherited fluent setters a
+    // public, non-erased return type for Javadoc, IDEs and reflection.
 
     @Override
     public AnyAppend setAttribute(final String name, final Object value) throws IllegalArgumentException, RuntimeException {
@@ -726,10 +724,9 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
         final Append target = append();
         final byte[] familyBytes = checkFamily(toFamilyQualifierBytes(family));
         checkTimestamp(target.getTimestamp());
-        // WHY raw, not toValueBytes: its escape of a wrapped byte[] is the form of a WHOLE cell, which the reader of a
-        // wrapper-of-byte[] property decodes once. The server concatenates this value onto the existing cell, so the escape
-        // corrupted the blob: appending Optional.of(new byte[0]) added the two characters "[]" instead of nothing, and a chunk
-        // that happened to be the bytes "[1, 2]" was appended as the text "[91, 49, 44, 32, 50, 93]".
+        // Raw, not toValueBytes: its escape of a wrapped byte[] is the form of a whole cell, which the reader decodes once.
+        // The server concatenates this value onto the existing cell, where the escape would corrupt the blob: an empty array
+        // would append the two characters "[]" instead of nothing.
         target.addColumn(familyBytes, toFamilyQualifierBytes(qualifier), toRawBytes(value));
 
         return this;
@@ -770,12 +767,8 @@ public final class AnyAppend extends AnyMutation<AnyAppend> {
 
         final Append append = append();
         N.checkArgument(CellUtil.matchingRows(cell, append.getRow()), "The cell row does not match this append's row");
-        checkTimestamp(cell.getTimestamp());
-        // Cell.getFamilyLength() returns a signed byte; negative values represent unsigned lengths 128..255 (> Byte.MAX_VALUE).
-        if (Byte.toUnsignedInt(cell.getFamilyLength()) > Byte.MAX_VALUE) {
-            throw new IllegalArgumentException("Family > " + Byte.MAX_VALUE);
-        }
-        if (cell.getType() != Cell.Type.Put) {
+        checkCell(cell);
+        if (!CellUtil.isPut(cell)) {
             throw new IllegalArgumentException("An append requires a Put cell");
         }
 

@@ -1540,7 +1540,7 @@ public class DynamoDBMappingTest extends DynamoDBExecutorTestSupport {
         assertNull(beans.get(1).getId());
 
         assertEquals(List.of(Map.of("id", "1"), Map.of()), DynamoDBExecutor.toList(scanResponse, Map.class));
-        assertEquals(0, ((Object[]) DynamoDBExecutor.toList(queryResponse, Object[].class).get(1)).length);
+        assertEquals(0, DynamoDBExecutor.toList(queryResponse, Object[].class).get(1).length);
         assertEquals(List.of(), DynamoDBExecutor.toList(queryResponse, List.class).get(1));
         assertEquals(List.of("1"), DynamoDBExecutor.toList(queryResponse, 0, 1, String.class));
         assertTrue(assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toList(queryResponse, String.class)).getMessage()

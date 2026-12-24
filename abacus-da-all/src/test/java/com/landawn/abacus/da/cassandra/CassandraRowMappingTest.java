@@ -82,6 +82,22 @@ class CassandraRowMappingTest {
         assertEquals(0, CassandraExecutor.extractData(result(row(new String[0]))).columnCount());
     }
 
+    @Test
+    void primitivePropertiesKeepBoxedValuesAndConvertOtherTypes() {
+        final String[] names = { "count", "ratio", "active" };
+        final ResultSet rows = result(row(names, 7L, 1.5, true), row(names, 5, 2, "true"), row(names, "9", "0.5", 0), row(names, null, null, null));
+        final var data = CassandraExecutor.extractData(rows, Primitives.class);
+        // The cells hold the wrapper of the property type whether or not the decoded value needed a conversion.
+        assertEquals(Arrays.asList(7L, 5L, 9L, null), data.getColumn("count"));
+        assertEquals(Arrays.asList(1.5, 2.0, 0.5, null), data.getColumn("ratio"));
+        assertEquals(Arrays.asList(true, true, false, null), data.getColumn("active"));
+
+        final List<Primitives> beans = CassandraExecutor.toList(rows, Primitives.class);
+        assertEquals(List.of(7L, 5L, 9L, 0L), beans.stream().map(Primitives::getCount).toList());
+        assertEquals(List.of(1.5, 2.0, 0.5, 0.0), beans.stream().map(Primitives::getRatio).toList());
+        assertEquals(List.of(true, true, false, false), beans.stream().map(Primitives::isActive).toList());
+    }
+
     private static Row row(final String[] names, final Object... values) {
         final Row row = mock(Row.class);
         final ColumnDefinitions columns = mock(ColumnDefinitions.class);
@@ -90,6 +106,7 @@ class CassandraRowMappingTest {
         for (int i = 0; i < names.length; i++) {
             final ColumnDefinition column = mock(ColumnDefinition.class);
             when(columns.get(i)).thenReturn(column);
+            when(columns.firstIndexOf(CqlIdentifier.fromInternal(names[i]))).thenReturn(i);
             when(column.getName()).thenReturn(CqlIdentifier.fromInternal(names[i]));
             when(column.getType()).thenReturn(values[i] instanceof Number ? DataTypes.BIGINT : DataTypes.TEXT);
             when(row.getObject(i)).thenReturn(values[i]);
@@ -105,6 +122,36 @@ class CassandraRowMappingTest {
         when(result.iterator()).thenAnswer(invocation -> Arrays.asList(rows).iterator());
         when(result.all()).thenReturn(Arrays.asList(rows));
         return result;
+    }
+
+    public static class Primitives {
+        private long count;
+        private double ratio;
+        private boolean active;
+
+        public long getCount() {
+            return count;
+        }
+
+        public void setCount(final long count) {
+            this.count = count;
+        }
+
+        public double getRatio() {
+            return ratio;
+        }
+
+        public void setRatio(final double ratio) {
+            this.ratio = ratio;
+        }
+
+        public boolean isActive() {
+            return active;
+        }
+
+        public void setActive(final boolean active) {
+            this.active = active;
+        }
     }
 
     public static class Child {
@@ -374,8 +421,7 @@ class CassandraRowMappingTest {
                 () -> assertEquals(expected, lookedUp.encode(udtValue, version)),
                 () -> assertEquals(expected, ((CassandraExecutor.UDTCodec) codec).serialize(udtValue, version)),
                 () -> assertEquals(expected, codec.encode(new SliceHCounted("n1", 7), version)),
-                () -> assertEquals("n1", codec.decode((java.nio.ByteBuffer) lookedUp.encode(udtValue, version), version).getName()),
-                () -> assertNull(codec.encode(null, version)));
+                () -> assertEquals("n1", codec.decode(lookedUp.encode(udtValue, version), version).getName()), () -> assertNull(codec.encode(null, version)));
     }
 
     // extractData adopts its per-column lists through RowDataset.fromOwnedColumns (no defensive copy): the Dataset must still

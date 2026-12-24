@@ -201,8 +201,8 @@ public class CassandraExecutorFix20261208Test {
     @Test
     public void nestedSingletonUdtFieldsPreserveEveryLevelOfKeyIdentity() {
         final var columns = definitions("addresses");
-        final var first = new TypedAddress<List<List<Number>>>(List.of(List.of(new BigDecimal("1.00"))), 3);
-        final var second = new TypedAddress<List<List<Number>>>(List.of(List.of(new BigDecimal("1.000"))), 3);
+        final var first = new TypedAddress<>(List.of(List.of(new BigDecimal("1.00"))), 3);
+        final var second = new TypedAddress<>(List.of(List.of(new BigDecimal("1.000"))), 3);
         for (int depth = 0; depth <= 2; depth++) {
             final String open = "[".repeat(depth);
             final String close = "]".repeat(depth);
@@ -246,7 +246,7 @@ public class CassandraExecutorFix20261208Test {
         final var indexes = CassandraExecutor.toEntity(row(columns, Map.of(first, second, second, first)), AddressIndexes.class).indexes();
         assertEquals(2, indexes.size());
         for (final var amount : List.of("1.00", "1.000")) {
-            assertEquals(new TypedAddress<>(1.0d, 7), indexes.get(new TypedAddress<Number>(new BigDecimal(amount), 7)));
+            assertEquals(new TypedAddress<>(1.0d, 7), indexes.get(new TypedAddress<>(new BigDecimal(amount), 7)));
         }
     }
 

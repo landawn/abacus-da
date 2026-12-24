@@ -17,9 +17,6 @@ import org.junit.jupiter.api.Test;
 
 import com.mongodb.client.model.CountOptions;
 
-import reactor.core.publisher.Flux;
-import reactor.core.publisher.Mono;
-
 public class MongoCollectionExecutorTest extends MongoCollectionExecutorTestSupport {
 
     // Confirms executor created via constructor with a non-null collection is usable.

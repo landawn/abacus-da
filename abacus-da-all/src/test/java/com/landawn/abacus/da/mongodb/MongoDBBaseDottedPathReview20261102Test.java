@@ -164,23 +164,24 @@ public class MongoDBBaseDottedPathReview20261102Test {
     public void testDottedKeys_BuilderTarget_WriteIntoOneNestedBean() {
         // Before this fix (and in earlier versions): ClassCastException "Cannot cast BuiltHolder$Builder to BuiltHolder", from the bean's
         // getter invoked on the builder.
-        final BuiltHolder holder = MongoDB.toEntity(new Document("name", "n").append("address.city", "Paris").append("address.zip", 75001L), BuiltHolder.class);
+        final BuiltHolder holder = MongoDBBase.toEntity(new Document("name", "n").append("address.city", "Paris").append("address.zip", 75001L),
+                BuiltHolder.class);
 
         assertEquals("n", holder.getName());
         assertEquals("Paris", holder.getAddress().getCity());
         assertEquals(75001L, holder.getAddress().getZip());
-        assertNull(MongoDB.toEntity(new Document("name", "n"), BuiltHolder.class).getAddress());
+        assertNull(MongoDBBase.toEntity(new Document("name", "n"), BuiltHolder.class).getAddress());
     }
 
     @Test
     public void completeBuilderValuesReplaceEarlierDottedUpdatesEvenWhenNull() {
         final Document data = new Document("address.city", "old").append("address", new Document("city", "Paris")).append("address.zip", 75001);
-        final BuiltHolder updated = MongoDB.toEntity(data, BuiltHolder.class);
+        final BuiltHolder updated = MongoDBBase.toEntity(data, BuiltHolder.class);
         assertEquals("Paris", updated.getAddress().getCity());
         assertEquals(75001L, updated.getAddress().getZip());
 
         data.put("address", null);
-        final BuiltHolder cleared = MongoDB.toEntity(data, BuiltHolder.class);
+        final BuiltHolder cleared = MongoDBBase.toEntity(data, BuiltHolder.class);
         assertNull(cleared.getAddress().getCity());
         assertEquals(75001L, cleared.getAddress().getZip());
     }
@@ -221,7 +222,7 @@ public class MongoDBBaseDottedPathReview20261102Test {
     public void directAndDottedFieldsShareTheSameValueAcrossParameterizedBuilderDescriptors() {
         final Document single = new Document("value", new Document("city", "Paris")).append("value.zip", 75001);
         final Document multiple = new Document("value", List.of(new Document("city", "Rome"), new Document("city", "Oslo"))).append("value.zip", 100);
-        final Boxes boxes = MongoDB.toEntity(new Document("single", single).append("multiple", multiple), Boxes.class);
+        final Boxes boxes = MongoDBBase.toEntity(new Document("single", single).append("multiple", multiple), Boxes.class);
 
         assertEquals("Paris", boxes.single().getValue().getCity());
         assertEquals(75001L, boxes.single().getValue().getZip());
@@ -313,7 +314,7 @@ public class MongoDBBaseDottedPathReview20261102Test {
         final ObjectId oid = new ObjectId();
         final Document doc = new Document("_id", oid).append("address.city", "Paris").append("address.zip", 75001);
 
-        final CopyingPerson person = MongoDB.toEntity(doc, CopyingPerson.class);
+        final CopyingPerson person = MongoDBBase.toEntity(doc, CopyingPerson.class);
 
         assertEquals(oid.toHexString(), person.getId());
         // Before the fix: the path setter wrote "Paris" into the Address it created, not into the copy the setter stored.
@@ -323,7 +324,7 @@ public class MongoDBBaseDottedPathReview20261102Test {
 
     @Test
     public void testDottedKey_CopyingSetter_SingleKey() {
-        final CopyingPerson person = MongoDB.toEntity(new Document("address.city", "Paris"), CopyingPerson.class);
+        final CopyingPerson person = MongoDBBase.toEntity(new Document("address.city", "Paris"), CopyingPerson.class);
 
         assertEquals("Paris", person.getAddress().getCity());
         assertNull(person.getAddress().getZip());
@@ -333,7 +334,7 @@ public class MongoDBBaseDottedPathReview20261102Test {
     public void testDottedKeys_CopyingSetters_NestedTwoLevels() {
         final Document doc = new Document("owner.address.city", "Oslo").append("owner.id", "7").append("name", "acme");
 
-        final CopyingCompany company = MongoDB.toEntity(doc, CopyingCompany.class);
+        final CopyingCompany company = MongoDBBase.toEntity(doc, CopyingCompany.class);
 
         assertEquals("acme", company.getName());
         assertEquals("Oslo", company.getOwner().getAddress().getCity());
@@ -344,7 +345,7 @@ public class MongoDBBaseDottedPathReview20261102Test {
     public void testDottedKeys_InEmbeddedDocument() {
         final Document doc = new Document("owner", new Document("address.city", "Oslo").append("address.zip", 150));
 
-        final CopyingCompany company = MongoDB.toEntity(doc, CopyingCompany.class);
+        final CopyingCompany company = MongoDBBase.toEntity(doc, CopyingCompany.class);
 
         assertEquals("Oslo", company.getOwner().getAddress().getCity());
         assertEquals(150L, company.getOwner().getAddress().getZip());
@@ -352,7 +353,7 @@ public class MongoDBBaseDottedPathReview20261102Test {
 
     @Test
     public void testDottedKeys_PlainSetter_AssignsIntoOneInstance() {
-        final PlainPerson person = MongoDB.toEntity(new Document("address.city", "Rome").append("address.zip", 100), PlainPerson.class);
+        final PlainPerson person = MongoDBBase.toEntity(new Document("address.city", "Rome").append("address.zip", 100), PlainPerson.class);
 
         assertEquals("Rome", person.getAddress().getCity());
         assertEquals(100L, person.getAddress().getZip());
@@ -361,12 +362,13 @@ public class MongoDBBaseDottedPathReview20261102Test {
     @Test
     public void testDottedKey_KeyOrderIsKept() {
         // A later whole sub-document still replaces what an earlier dotted key set; a later dotted key assigns into it.
-        final CopyingPerson replaced = MongoDB.toEntity(new Document("address.city", "Paris").append("address", new Document("zip", 1)), CopyingPerson.class);
+        final CopyingPerson replaced = MongoDBBase.toEntity(new Document("address.city", "Paris").append("address", new Document("zip", 1)),
+                CopyingPerson.class);
 
         assertNull(replaced.getAddress().getCity());
         assertEquals(1L, replaced.getAddress().getZip());
 
-        final PlainPerson merged = MongoDB.toEntity(new Document("address", new Document("zip", 1)).append("address.city", "Paris"), PlainPerson.class);
+        final PlainPerson merged = MongoDBBase.toEntity(new Document("address", new Document("zip", 1)).append("address.city", "Paris"), PlainPerson.class);
 
         assertEquals("Paris", merged.getAddress().getCity());
         assertEquals(1L, merged.getAddress().getZip());
@@ -374,21 +376,21 @@ public class MongoDBBaseDottedPathReview20261102Test {
 
     @Test
     public void testDottedKey_UnresolvablePathIsIgnored() {
-        final PlainPerson person = MongoDB.toEntity(new Document("missing.city", "Rome"), PlainPerson.class);
+        final PlainPerson person = MongoDBBase.toEntity(new Document("missing.city", "Rome"), PlainPerson.class);
 
         assertNull(person.getAddress());
     }
 
     @Test
     public void testDottedKey_ReadOnlyLeafCreatesNoIntermediate() {
-        final CopyingPerson person = MongoDB.toEntity(new Document("address.label", "x"), CopyingPerson.class);
+        final CopyingPerson person = MongoDBBase.toEntity(new Document("address.label", "x"), CopyingPerson.class);
 
         assertNull(person.getAddress());
     }
 
     @Test
     public void testDottedKey_RecordTargetWithMutableNestedBean() {
-        final AddressHolder holder = MongoDB.toEntity(new Document("name", "n").append("address.city", "Paris"), AddressHolder.class);
+        final AddressHolder holder = MongoDBBase.toEntity(new Document("name", "n").append("address.city", "Paris"), AddressHolder.class);
 
         assertEquals("n", holder.name());
         assertEquals("Paris", holder.address().getCity());
@@ -399,7 +401,7 @@ public class MongoDBBaseDottedPathReview20261102Test {
 
     @Test
     public void testDottedKey_CopyingGetter_KeepsValueOfCreatedBean() {
-        final CopyingGetterPerson person = MongoDB.toEntity(new Document("name", "n").append("address.city", "Paris"), CopyingGetterPerson.class);
+        final CopyingGetterPerson person = MongoDBBase.toEntity(new Document("name", "n").append("address.city", "Paris"), CopyingGetterPerson.class);
 
         assertEquals("n", person.getName());
         assertEquals("Paris", person.getAddress().getCity());
@@ -407,11 +409,11 @@ public class MongoDBBaseDottedPathReview20261102Test {
 
     @Test
     public void testDottedKeys_CopyingGetters_NestedTwoLevels() {
-        final CopyingGetterCompany company = MongoDB.toEntity(new Document("owner.address.city", "Oslo"), CopyingGetterCompany.class);
+        final CopyingGetterCompany company = MongoDBBase.toEntity(new Document("owner.address.city", "Oslo"), CopyingGetterCompany.class);
 
         assertEquals("Oslo", company.getOwner().getAddress().getCity());
 
-        final CopyingGetterCompany named = MongoDB.toEntity(new Document("owner.name", "o"), CopyingGetterCompany.class);
+        final CopyingGetterCompany named = MongoDBBase.toEntity(new Document("owner.name", "o"), CopyingGetterCompany.class);
 
         assertEquals("o", named.getOwner().getName());
     }
@@ -478,17 +480,19 @@ public class MongoDBBaseDottedPathReview20261102Test {
     // return a detached copy, while populating a setter's original argument can lose the value.
     @Test
     public void collectionPathsSurviveCopyingAccessors() {
-        final PlainBookOwner plain = MongoDB.toEntity(new Document("book.addresses.city", "Paris"), PlainBookOwner.class);
+        final PlainBookOwner plain = MongoDBBase.toEntity(new Document("book.addresses.city", "Paris"), PlainBookOwner.class);
 
         assertEquals(1, plain.getBook().getAddresses().size());
         assertEquals("Paris", plain.getBook().getAddresses().get(0).getCity());
 
-        final List<Address> addresses = MongoDB.toEntity(new Document("book.addresses.city", "Paris"), CopyingGetterBookOwner.class).getBook().getAddresses();
+        final List<Address> addresses = MongoDBBase.toEntity(new Document("book.addresses.city", "Paris"), CopyingGetterBookOwner.class)
+                .getBook()
+                .getAddresses();
 
         assertEquals(1, addresses == null ? 0 : addresses.size());
         assertEquals("Paris", addresses.get(0).getCity());
 
-        final AddressBook stored = MongoDB
+        final AddressBook stored = MongoDBBase
                 .toEntity(new Document("book.addresses.city", "Paris").append("book.addresses.zip", 75001), CopyingSetterBookOwner.class)
                 .getBook();
         assertEquals(1, stored.getAddresses().size());
@@ -509,10 +513,10 @@ public class MongoDBBaseDottedPathReview20261102Test {
     @Test
     public void computedRecordPropertiesAreSkippedBeforeDecoding() {
         final ComputedView expected = new ComputedView("n");
-        assertEquals(expected, MongoDB.toEntity(new Document("name", "n").append("zip", "invalid"), ComputedView.class));
-        assertEquals(expected, MongoDB.toEntity(new Document("name", "n").append("address.zip", "invalid"), ComputedView.class));
-        assertEquals(expected, MongoDB.toEntity(new Document("name", "n").append("address", new Document("zip", "invalid")), ComputedView.class));
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(new Document("address.zip", "invalid"), AddressHolder.class));
+        assertEquals(expected, MongoDBBase.toEntity(new Document("name", "n").append("zip", "invalid"), ComputedView.class));
+        assertEquals(expected, MongoDBBase.toEntity(new Document("name", "n").append("address.zip", "invalid"), ComputedView.class));
+        assertEquals(expected, MongoDBBase.toEntity(new Document("name", "n").append("address", new Document("zip", "invalid")), ComputedView.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("address.zip", "invalid"), AddressHolder.class));
     }
 
     @Entity
@@ -540,7 +544,7 @@ public class MongoDBBaseDottedPathReview20261102Test {
 
     @Test
     public void readOnlyIntermediatesRequireAnExistingChild() {
-        final ReadOnlyAddressOwner owner = MongoDB.toEntity(new Document("work.city", "Paris").append("home.city", "Rome").append("name", "n"),
+        final ReadOnlyAddressOwner owner = MongoDBBase.toEntity(new Document("work.city", "Paris").append("home.city", "Rome").append("name", "n"),
                 ReadOnlyAddressOwner.class);
         assertEquals("n", owner.getName());
         assertEquals("Rome", owner.getHome().getCity());
@@ -549,7 +553,7 @@ public class MongoDBBaseDottedPathReview20261102Test {
 
     @Test
     public void testDottedKey_RecordTarget_CopyingGetterNestedBean() {
-        final CopyingGetterHolder holder = MongoDB.toEntity(new Document("name", "x").append("person.address.city", "R"), CopyingGetterHolder.class);
+        final CopyingGetterHolder holder = MongoDBBase.toEntity(new Document("name", "x").append("person.address.city", "R"), CopyingGetterHolder.class);
 
         assertEquals("x", holder.name());
         assertEquals("R", holder.person().getAddress().getCity());
@@ -559,11 +563,12 @@ public class MongoDBBaseDottedPathReview20261102Test {
     public void testDottedKeys_CopyingAccessors_KeepEveryValue() {
         // Neither accessor exposes the stored instance. The earlier code (and the previous fix) wrote into a detached instance and kept an
         // empty intermediate; the written instance is now set again, and the setter stores a copy holding the value.
-        final CopyingAccessorsPerson person = MongoDB.toEntity(new Document("address.city", "Paris"), CopyingAccessorsPerson.class);
+        final CopyingAccessorsPerson person = MongoDBBase.toEntity(new Document("address.city", "Paris"), CopyingAccessorsPerson.class);
 
         assertEquals("Paris", person.getAddress().getCity());
 
-        final CopyingAccessorsPerson both = MongoDB.toEntity(new Document("address.city", "Paris").append("address.zip", 75001L), CopyingAccessorsPerson.class);
+        final CopyingAccessorsPerson both = MongoDBBase.toEntity(new Document("address.city", "Paris").append("address.zip", 75001L),
+                CopyingAccessorsPerson.class);
 
         assertEquals("Paris", both.getAddress().getCity());
         assertEquals(75001L, both.getAddress().getZip());
@@ -572,7 +577,7 @@ public class MongoDBBaseDottedPathReview20261102Test {
     @Test
     public void testDottedKeys_CopyingGetter_KeepsLaterKeys() {
         // The earlier code (and the previous fix) wrote the second key into the getter's detached copy and lost it.
-        final CopyingGetterPerson person = MongoDB.toEntity(new Document("address.city", "Paris").append("address.zip", 75001L), CopyingGetterPerson.class);
+        final CopyingGetterPerson person = MongoDBBase.toEntity(new Document("address.city", "Paris").append("address.zip", 75001L), CopyingGetterPerson.class);
 
         assertEquals("Paris", person.getAddress().getCity());
         assertEquals(75001L, person.getAddress().getZip());
@@ -580,6 +585,6 @@ public class MongoDBBaseDottedPathReview20261102Test {
 
     @Test
     public void testDottedKey_NestedRecordStillRejected() {
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(new Document("point.x", "1"), PointHolder.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("point.x", "1"), PointHolder.class));
     }
 }

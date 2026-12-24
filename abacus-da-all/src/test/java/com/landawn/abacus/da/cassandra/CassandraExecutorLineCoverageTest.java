@@ -56,8 +56,8 @@ import com.landawn.abacus.da.MockitoTestBase;
 import com.landawn.abacus.logging.Logger;
 import com.landawn.abacus.logging.LoggerFactory;
 import com.landawn.abacus.query.condition.SqlExpression;
-import com.landawn.abacus.util.function.Function;
 import com.landawn.abacus.util.u.Optional;
+import com.landawn.abacus.util.function.Function;
 
 import lombok.Data;
 
@@ -220,7 +220,7 @@ class CassandraExecutorLineCoverageTest extends MockitoTestBase {
         final int[] values = { 1, 2 };
 
         try (SessionFixture fixture = new SessionFixture(DataTypes.BLOB)) {
-            fixture.executor.execute("INSERT INTO line_rows (v) VALUES (?)", (Object) values);
+            fixture.executor.execute("INSERT INTO line_rows (v) VALUES (?)", values);
 
             assertEquals(1, fixture.binds.size());
             assertSame(values, fixture.binds.get(0)[0]);

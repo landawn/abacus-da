@@ -21,6 +21,8 @@ import java.util.Map;
 import org.apache.hadoop.hbase.client.Consistency;
 import org.apache.hadoop.hbase.client.IsolationLevel;
 import org.apache.hadoop.hbase.client.Query;
+import org.apache.hadoop.hbase.client.QueryMetrics;
+import org.apache.hadoop.hbase.client.Result;
 import org.apache.hadoop.hbase.exceptions.DeserializationException;
 import org.apache.hadoop.hbase.filter.Filter;
 import org.apache.hadoop.hbase.filter.IncompatibleFilterException;
@@ -38,7 +40,7 @@ import com.landawn.abacus.util.N;
  * <p>This class exposes the read-time controls that are common to both single-row Gets and
  * multi-row Scans: server-side {@link Filter}s, {@link Consistency} level, {@link Authorizations},
  * row-level ACLs, replica targeting, {@link IsolationLevel}, the load-column-families-on-demand
- * hint, and per-family time ranges. String family / qualifier names are converted to byte arrays
+ * hint, per-result query metrics, and per-family time ranges. String family / qualifier names are converted to byte arrays
  * via {@link HBaseExecutor}.</p>
  *
  * <h2>Key features</h2>
@@ -419,10 +421,41 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
     }
 
     /**
+     * Returns whether the server is asked to report {@link QueryMetrics} with the results of this query.
+     *
+     * @return {@code true} if query metrics are requested, {@code false} (the default) otherwise
+     * @see #setQueryMetricsEnabled(boolean)
+     */
+    public boolean isQueryMetricsEnabled() {
+        return query().isQueryMetricsEnabled();
+    }
+
+    /**
+     * Sets whether the server reports {@link QueryMetrics}, such as the number of block bytes scanned, with each
+     * {@link Result} of this query. An existence check returns no {@code Result} and therefore no metrics. Neither has a
+     * scanned row that the client assembled from several partial results.
+     *
+     * <p><b>Usage Examples:</b></p>
+     * <pre>{@code
+     * AnyGet query = AnyGet.of("user123").setQueryMetricsEnabled(true);
+     * QueryMetrics metrics = hbaseExecutor.get("users", query).getMetrics();   // null if the server reported none
+     * }</pre>
+     *
+     * @param enabled {@code true} to request query metrics, {@code false} to leave them out
+     * @return this query instance, to allow fluent method chaining
+     * @see #isQueryMetricsEnabled()
+     * @see Result#getMetrics()
+     */
+    public AQ setQueryMetricsEnabled(final boolean enabled) {
+        query().setQueryMetricsEnabled(enabled);
+
+        return self();
+    }
+
+    /**
      * Returns the raw {@code loadColumnFamiliesOnDemand} setting as it was supplied to
-     * {@code setLoadColumnFamiliesOnDemand(boolean)} — or {@code null} when the setting has not
-     * been explicitly configured. Use {@link #doLoadColumnFamiliesOnDemand()} to get the effective
-     * {@code boolean} value ({@code false} when the setting has not been explicitly configured).
+     * {@code setLoadColumnFamiliesOnDemand(boolean)}, or {@code null} when it has not been configured.
+     * An unset value is not sent with the request, so the region server applies its own configured default.
      *
      * @return the raw setting, or {@code null} if it has not been set
      * @see #setLoadColumnFamiliesOnDemand(boolean)
@@ -473,7 +506,8 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
      * }</pre>
      *
      * @param value {@code true} to enable on-demand column family loading;
-     *              {@code false} to load all column families upfront (default)
+     *              {@code false} to load all column families upfront. If this method is never called,
+     *              the region server's configured default applies
      * @return this query instance, to allow fluent method chaining
      * @see #doLoadColumnFamiliesOnDemand()
      * @see #getLoadColumnFamiliesOnDemandValue()
@@ -485,11 +519,11 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
     }
 
     /**
-     * Returns the effective {@code boolean} value of the {@code loadColumnFamiliesOnDemand}
-     * setting — {@code false} when the setting has not been explicitly configured. Unlike
-     * {@link #getLoadColumnFamiliesOnDemandValue()}, this method never returns {@code null}.
+     * Returns whether on-demand column family loading was explicitly enabled on this query. An unset
+     * value also yields {@code false}, although the region server then applies its own configured default;
+     * use {@link #getLoadColumnFamiliesOnDemandValue()} to tell the two apart.
      *
-     * @return {@code true} if on-demand column family loading is enabled, {@code false} otherwise
+     * @return {@code true} if on-demand column family loading was enabled on this query, {@code false} otherwise
      * @see #setLoadColumnFamiliesOnDemand(boolean)
      * @see #getLoadColumnFamiliesOnDemandValue()
      */

@@ -67,9 +67,9 @@ class MongoWrappedPropertyTest {
             if (dotted) {
                 final Document row = new Document();
                 values.forEach((k, v) -> row.put("child." + k, v));
-                details = MongoDB.toEntity(row, Parent.class).getChild();
+                details = MongoDBBase.toEntity(row, Parent.class).getChild();
             } else {
-                details = MongoDB.toEntity(values, Details.class);
+                details = MongoDBBase.toEntity(values, Details.class);
             }
             assertAll(() -> assertEquals(Optional.of(Optional.of(OffsetTime.parse("14:39-07:00"))), details.getTime()),
                     () -> assertEquals(ZoneId.of("America/Los_Angeles"), details.getZone().orElseThrow().value()),
@@ -82,9 +82,9 @@ class MongoWrappedPropertyTest {
     @Test
     void timestampAppliesTheSameTypeChecksAsAScalar() {
         final var timestamp = new BsonTimestamp(100, 23);
-        assertEquals(Optional.of(new BSONTimestamp(100, 23)), MongoDB.toEntity(new Document("stamp", timestamp), Details.class).getStamp());
+        assertEquals(Optional.of(new BSONTimestamp(100, 23)), MongoDBBase.toEntity(new Document("stamp", timestamp), Details.class).getStamp());
         for (final Object invalid : List.of(123, "invalid", false)) {
-            assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(new Document("stamp", invalid), Details.class));
+            assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("stamp", invalid), Details.class));
         }
     }
 
@@ -92,7 +92,7 @@ class MongoWrappedPropertyTest {
     void alreadyWrappedValuesNullsAndUnboundTextKeepTheirMeaning() {
         final var alreadyWrapped = Optional.of(Optional.of(OffsetTime.parse("14:39-07:00")));
         final var doc = new Document("time", alreadyWrapped).append("untyped", "[1]").append("number", null);
-        final var details = MongoDB.toEntity(doc, Details.class);
+        final var details = MongoDBBase.toEntity(doc, Details.class);
         assertSame(alreadyWrapped, details.getTime());
         assertEquals(Optional.of("[1]"), details.getUntyped());
         assertEquals(Optional.empty(), details.getNumber());
@@ -114,8 +114,8 @@ class MongoWrappedPropertyTest {
         final var decimal = new BigDecimal("9007199254740993.125");
         for (final Number value : List.of(1.75, decimal, new Decimal128(decimal))) {
             final var row = new Document("jdk", value).append("abacus", value).append("nullable", value).append("holder", value);
-            final NumericRecord record = MongoDB.toEntity(row, NumericRecord.class);
-            final NumericBean bean = MongoDB.toEntity(row, NumericBean.class);
+            final NumericRecord record = MongoDBBase.toEntity(row, NumericRecord.class);
+            final NumericBean bean = MongoDBBase.toEntity(row, NumericBean.class);
             // Decimal128.longValue() goes through double and rounds the last digit up.
             assertEquals(Optional.of(value instanceof Double ? 1L : 9_007_199_254_740_993L), record.jdk());
             assertEquals(record.jdk(), bean.getJdk());
@@ -166,9 +166,9 @@ class MongoWrappedPropertyTest {
         final String json = """
                 {"_id":"25%"}
                 """;
-        assertEquals(new Identified("25%", null), MongoDB.convertBsonValue(json, Identified.class));
-        assertEquals(0.25, MongoDB.convertBsonValue(json, Fraction.class).fraction().doubleValue());
-        assertEquals(new Identified("stored", null), MongoDB.convertBsonValue("""
+        assertEquals(new Identified("25%", null), MongoDBBase.convertBsonValue(json, Identified.class));
+        assertEquals(0.25, MongoDBBase.convertBsonValue(json, Fraction.class).fraction().doubleValue());
+        assertEquals(new Identified("stored", null), MongoDBBase.convertBsonValue("""
                 {"_id":"invalid","id":"stored"}
                 """, Identified.class));
     }
@@ -176,11 +176,11 @@ class MongoWrappedPropertyTest {
     @Test
     void dottedStoredFieldsUseTheFormatOfTheResolvedBeanEvenWhenInherited() {
         final String fields = "\"date\":\"20250101\",\"fraction\":\"25%\"";
-        final CalendarRows embedded = MongoDB.convertBsonValue("{\"today\":{" + fields + "},\"days\":[{" + fields + "}]}", CalendarRows.class);
+        final CalendarRows embedded = MongoDBBase.convertBsonValue("{\"today\":{" + fields + "},\"days\":[{" + fields + "}]}", CalendarRows.class);
         assertEquals(Date.from(Instant.parse("2025-01-01T00:00:00Z")), embedded.today().getDate());
         assertEquals(0.25, embedded.today().getFraction().doubleValue());
 
-        final CalendarRows dotted = MongoDB.convertBsonValue("""
+        final CalendarRows dotted = MongoDBBase.convertBsonValue("""
                 {"today.date":"20250101","today.fraction":"25%","days.date":"20250101","days.fraction":"25%"}
                 """, CalendarRows.class);
         assertEquals(embedded, dotted);
@@ -193,10 +193,10 @@ class MongoWrappedPropertyTest {
                 """, """
                 {"today.fraction":"25%","label":"ok"}
                 """)) {
-            assertEquals(Optional.of(new Published(null, "ok")), MongoDB.toEntity(new Document("published", json), Calendar.class).published());
+            assertEquals(Optional.of(new Published(null, "ok")), MongoDBBase.toEntity(new Document("published", json), Calendar.class).published());
         }
         final var nativeRow = new Document("published", new Document("today.fraction", 0.25));
-        assertEquals(0.25, MongoDB.toEntity(nativeRow, Calendar.class).published().orElseThrow().today().getFraction());
+        assertEquals(0.25, MongoDBBase.toEntity(nativeRow, Calendar.class).published().orElseThrow().today().getFraction());
     }
 
     @Test
@@ -204,8 +204,8 @@ class MongoWrappedPropertyTest {
         final String json = """
                 {"today.fraction":"invalid","label":"ok"}
                 """;
-        assertEquals("ok", MongoDB.toEntity(new Document("missing", json), Calendar.class).missing().orElseThrow().getLabel());
-        assertThrows(ParsingException.class, () -> MongoDB.toEntity(new Document("rows", json), Calendar.class));
+        assertEquals("ok", MongoDBBase.toEntity(new Document("missing", json), Calendar.class).missing().orElseThrow().getLabel());
+        assertThrows(ParsingException.class, () -> MongoDBBase.toEntity(new Document("rows", json), Calendar.class));
     }
 
     @Test
@@ -213,18 +213,18 @@ class MongoWrappedPropertyTest {
         final String amount = """
                 {"value":"invalid","value":"9,007,199,254,740,993.12"}
                 """;
-        assertEquals(new BigDecimal("9007199254740993.12"), MongoDB.toEntity(new Document("amount", amount), Report.class).amount().orElseThrow().value());
+        assertEquals(new BigDecimal("9007199254740993.12"), MongoDBBase.toEntity(new Document("amount", amount), Report.class).amount().orElseThrow().value());
 
         final String dates = """
                 {"today.date":"invalid","today.date":"20250101"}
                 """;
         assertEquals(Date.from(Instant.parse("2025-01-01T00:00:00Z")),
-                MongoDB.toEntity(new Document("rows", dates), Calendar.class).rows().orElseThrow().today().getDate());
+                MongoDBBase.toEntity(new Document("rows", dates), Calendar.class).rows().orElseThrow().today().getDate());
 
         final String invalid = """
                 {"value":"1.23","value":"invalid"}
                 """;
-        assertThrows(ParsingException.class, () -> MongoDB.toEntity(new Document("amount", invalid), Report.class));
+        assertThrows(ParsingException.class, () -> MongoDBBase.toEntity(new Document("amount", invalid), Report.class));
     }
 
     public record Amount(@JsonXmlField(numberFormat = "#,##0.00") Number value) {
@@ -251,7 +251,7 @@ class MongoWrappedPropertyTest {
         final var samples = List.<Object> of(Double.NaN, "NaN", Double.POSITIVE_INFINITY, "Infinity", Double.NEGATIVE_INFINITY, "-Infinity");
         final var input = new SensorData(Optional.of(samples));
         assertEquals(input, roundTrip(input, "readings"));
-        assertEquals(input, MongoDB.toEntity(new Document("readings", samples), SensorData.class));
+        assertEquals(input, MongoDBBase.toEntity(new Document("readings", samples), SensorData.class));
     }
 
     // GeneralCodec writes a wrapped bean or list as JSON text. Exercise the actual stored representation.
@@ -279,7 +279,7 @@ class MongoWrappedPropertyTest {
         assertEquals(day, roundTrip(new Report(null, null, day, null), "day").day());
         final var date = new Date(20250101L);
         final var nativeRow = new Document("day", new Document("date", date));
-        assertEquals(Optional.of(new Day(date)), MongoDB.toEntity(nativeRow, Report.class).day());
+        assertEquals(Optional.of(new Day(date)), MongoDBBase.toEntity(nativeRow, Report.class).day());
     }
 
     @Test
@@ -287,8 +287,8 @@ class MongoWrappedPropertyTest {
         final var label = Optional.of(new Label("outgoing", 42));
         final var expected = Optional.of(new Label(null, 42));
         assertEquals(expected, roundTrip(new Report(null, null, null, label), "label").label());
-        assertEquals(expected, MongoDB.toEntity(new Document("label", "{\"name\":\"outgoing\",\"alias\":42}"), Report.class).label());
+        assertEquals(expected, MongoDBBase.toEntity(new Document("label", "{\"name\":\"outgoing\",\"alias\":42}"), Report.class).label());
         final var nativeRow = new Document("label", new Document("name", "outgoing").append("count", 42));
-        assertEquals(label, MongoDB.toEntity(nativeRow, Report.class).label());
+        assertEquals(label, MongoDBBase.toEntity(nativeRow, Report.class).label());
     }
 }

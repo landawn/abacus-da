@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentMatchers;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -54,16 +55,16 @@ public class CassandraConstructorPoolRegressionTest extends TestBase {
         final com.datastax.oss.driver.api.core.cql.ColumnDefinitions noVariables = Mockito.mock(com.datastax.oss.driver.api.core.cql.ColumnDefinitions.class);
         Mockito.when(noVariables.size()).thenReturn(0);
         Mockito.when(prepared.getVariableDefinitions()).thenReturn(noVariables);
-        Mockito.when(prepared.bind(Mockito.any(Object[].class))).thenReturn(Mockito.mock(com.datastax.oss.driver.api.core.cql.BoundStatement.class));
-        Mockito.when(session.prepare(Mockito.anyString())).thenReturn(prepared);
+        Mockito.when(prepared.bind(ArgumentMatchers.any(Object[].class))).thenReturn(Mockito.mock(com.datastax.oss.driver.api.core.cql.BoundStatement.class));
+        Mockito.when(session.prepare(ArgumentMatchers.anyString())).thenReturn(prepared);
 
         final CassandraExecutor executor = new CassandraExecutor(session);
 
         try {
             executor.execute("SELECT * FROM sliceh_cache");
-            Mockito.verify(session, Mockito.times(1)).prepare(Mockito.anyString());
+            Mockito.verify(session, Mockito.times(1)).prepare(ArgumentMatchers.anyString());
             executor.execute("SELECT * FROM sliceh_cache");
-            Mockito.verify(session, Mockito.times(1)).prepare(Mockito.anyString()); // served from the cache
+            Mockito.verify(session, Mockito.times(1)).prepare(ArgumentMatchers.anyString()); // served from the cache
 
             final java.lang.reflect.Field poolField = CassandraExecutor.class.getDeclaredField("preparedStatementPool");
             poolField.setAccessible(true);
@@ -71,7 +72,7 @@ public class CassandraConstructorPoolRegressionTest extends TestBase {
 
             org.junit.jupiter.api.Assertions.assertAll(() -> executor.execute("SELECT * FROM sliceh_cache"),
                     () -> executor.execute("SELECT k FROM sliceh_cache", new Object[0]),
-                    () -> Mockito.verify(session, Mockito.times(3)).prepare(Mockito.anyString()));
+                    () -> Mockito.verify(session, Mockito.times(3)).prepare(ArgumentMatchers.anyString()));
         } finally {
             executor.close();
         }
@@ -92,8 +93,8 @@ public class CassandraConstructorPoolRegressionTest extends TestBase {
         final com.datastax.oss.driver.api.core.cql.ColumnDefinitions noVariables = Mockito.mock(com.datastax.oss.driver.api.core.cql.ColumnDefinitions.class);
         Mockito.when(noVariables.size()).thenReturn(0);
         Mockito.when(prepared.getVariableDefinitions()).thenReturn(noVariables);
-        Mockito.when(prepared.bind(Mockito.any(Object[].class))).thenReturn(Mockito.mock(com.datastax.oss.driver.api.core.cql.BoundStatement.class));
-        Mockito.when(session.prepare(Mockito.anyString())).thenReturn(prepared);
+        Mockito.when(prepared.bind(ArgumentMatchers.any(Object[].class))).thenReturn(Mockito.mock(com.datastax.oss.driver.api.core.cql.BoundStatement.class));
+        Mockito.when(session.prepare(ArgumentMatchers.anyString())).thenReturn(prepared);
 
         final CassandraExecutor executor = new CassandraExecutor(session);
         final java.lang.reflect.Field poolField = CassandraExecutor.class.getDeclaredField("preparedStatementPool");
@@ -110,35 +111,36 @@ public class CassandraConstructorPoolRegressionTest extends TestBase {
 
             // 1. Open pool, get() throws: propagates, nothing is prepared.
             Mockito.when(failingPool.isClosed()).thenReturn(false);
-            Mockito.when(failingPool.get(Mockito.anyString())).thenThrow(getFailure);
+            Mockito.when(failingPool.get(ArgumentMatchers.anyString())).thenThrow(getFailure);
             org.junit.jupiter.api.Assertions.assertSame(getFailure,
                     assertThrows(IllegalStateException.class, () -> executor.execute("SELECT * FROM cassfix_cache")));
-            Mockito.verify(session, Mockito.never()).prepare(Mockito.anyString());
+            Mockito.verify(session, Mockito.never()).prepare(ArgumentMatchers.anyString());
 
             // 2. Open pool, get() misses and put() throws: the statement was prepared, the failure still propagates.
             Mockito.reset(failingPool);
             Mockito.when(failingPool.isClosed()).thenReturn(false);
-            Mockito.when(failingPool.get(Mockito.anyString())).thenReturn(null);
-            Mockito.when(failingPool.put(Mockito.anyString(), Mockito.any())).thenThrow(putFailure);
+            Mockito.when(failingPool.get(ArgumentMatchers.anyString())).thenReturn(null);
+            Mockito.when(failingPool.put(ArgumentMatchers.anyString(), ArgumentMatchers.any())).thenThrow(putFailure);
             org.junit.jupiter.api.Assertions.assertSame(putFailure,
                     assertThrows(IllegalStateException.class, () -> executor.execute("SELECT * FROM cassfix_cache")));
-            Mockito.verify(session, Mockito.times(1)).prepare(Mockito.anyString());
+            Mockito.verify(session, Mockito.times(1)).prepare(ArgumentMatchers.anyString());
 
             // 3. Pool closed between the isClosed() precheck and get()/put(): a miss, the statement runs uncached.
             Mockito.reset(failingPool);
             Mockito.when(failingPool.isClosed()).thenReturn(false, true, true, true, true, true);
-            Mockito.when(failingPool.get(Mockito.anyString())).thenThrow(new IllegalStateException("GenericKeyedObjectPool has been closed"));
-            Mockito.when(failingPool.put(Mockito.anyString(), Mockito.any())).thenThrow(new IllegalStateException("GenericKeyedObjectPool has been closed"));
+            Mockito.when(failingPool.get(ArgumentMatchers.anyString())).thenThrow(new IllegalStateException("GenericKeyedObjectPool has been closed"));
+            Mockito.when(failingPool.put(ArgumentMatchers.anyString(), ArgumentMatchers.any()))
+                    .thenThrow(new IllegalStateException("GenericKeyedObjectPool has been closed"));
             executor.execute("SELECT * FROM cassfix_cache");
-            Mockito.verify(session, Mockito.times(2)).prepare(Mockito.anyString());
+            Mockito.verify(session, Mockito.times(2)).prepare(ArgumentMatchers.anyString());
 
             // 4. Pool already closed: prepared without touching the cache at all.
             Mockito.reset(failingPool);
             Mockito.when(failingPool.isClosed()).thenReturn(true);
             executor.execute("SELECT k FROM cassfix_cache", new Object[0]);
-            Mockito.verify(session, Mockito.times(3)).prepare(Mockito.anyString());
-            Mockito.verify(failingPool, Mockito.never()).get(Mockito.anyString());
-            Mockito.verify(failingPool, Mockito.never()).put(Mockito.anyString(), Mockito.any());
+            Mockito.verify(session, Mockito.times(3)).prepare(ArgumentMatchers.anyString());
+            Mockito.verify(failingPool, Mockito.never()).get(ArgumentMatchers.anyString());
+            Mockito.verify(failingPool, Mockito.never()).put(ArgumentMatchers.anyString(), ArgumentMatchers.any());
         } finally {
             poolField.set(executor, realPool);
             executor.close();
@@ -150,9 +152,8 @@ public class CassandraConstructorPoolRegressionTest extends TestBase {
     @Test
     @SuppressWarnings({ "unchecked", "deprecation" })
     void legacyOnlyAClosedStatementCacheIsAMiss_rounify() throws Exception {
-        // Driver 3 twin of onlyAClosedStatementCacheIsAMiss_cassfix: getCachedStatement/cacheStatement rethrow an open cache's
-        // IllegalStateException (the same instance) and treat only a closed cache as a miss. The driver 3 executor has no
-        // isClosed() precheck, so "closed between precheck and get()/put()" is a get()/put() that throws while isClosed() is true.
+        // Driver 3 twin of onlyAClosedStatementCacheIsAMiss_cassfix: an open cache's IllegalStateException is rethrown (the same
+        // instance) and only a closed cache is a miss.
         final com.datastax.driver.core.Session session = Mockito.mock(com.datastax.driver.core.Session.class);
         final com.datastax.driver.core.Cluster cluster = Mockito.mock(com.datastax.driver.core.Cluster.class);
         final com.datastax.driver.core.Configuration configuration = Mockito.mock(com.datastax.driver.core.Configuration.class);
@@ -167,9 +168,9 @@ public class CassandraConstructorPoolRegressionTest extends TestBase {
         final com.datastax.driver.core.ColumnDefinitions noVariables = Mockito.mock(com.datastax.driver.core.ColumnDefinitions.class);
         Mockito.when(noVariables.size()).thenReturn(0);
         Mockito.when(prepared.getVariables()).thenReturn(noVariables);
-        Mockito.when(prepared.bind(Mockito.any(Object[].class)))
+        Mockito.when(prepared.bind(ArgumentMatchers.any(Object[].class)))
                 .thenAnswer(invocation -> Mockito.mock(com.datastax.driver.core.BoundStatement.class, Mockito.RETURNS_SELF));
-        Mockito.when(session.prepare(Mockito.anyString())).thenReturn(prepared);
+        Mockito.when(session.prepare(ArgumentMatchers.anyString())).thenReturn(prepared);
 
         final com.landawn.abacus.da.cassandra.v3.CassandraExecutor executor = new com.landawn.abacus.da.cassandra.v3.CassandraExecutor(session);
         final java.lang.reflect.Field poolField = com.landawn.abacus.da.cassandra.v3.CassandraExecutor.class.getDeclaredField("preparedStatementPool");
@@ -186,35 +187,36 @@ public class CassandraConstructorPoolRegressionTest extends TestBase {
 
             // 1. Open pool, get() throws: the same instance propagates, nothing is prepared.
             Mockito.when(failingPool.isClosed()).thenReturn(false);
-            Mockito.when(failingPool.get(Mockito.anyString())).thenThrow(getFailure);
+            Mockito.when(failingPool.get(ArgumentMatchers.anyString())).thenThrow(getFailure);
             org.junit.jupiter.api.Assertions.assertSame(getFailure,
                     assertThrows(IllegalStateException.class, () -> executor.execute("SELECT * FROM rounify_cache")));
-            Mockito.verify(session, Mockito.never()).prepare(Mockito.anyString());
+            Mockito.verify(session, Mockito.never()).prepare(ArgumentMatchers.anyString());
 
             // 2. Open pool, get() misses and put() throws: the statement was prepared, the failure still propagates.
             Mockito.reset(failingPool);
             Mockito.when(failingPool.isClosed()).thenReturn(false);
-            Mockito.when(failingPool.get(Mockito.anyString())).thenReturn(null);
-            Mockito.when(failingPool.put(Mockito.anyString(), Mockito.any())).thenThrow(putFailure);
+            Mockito.when(failingPool.get(ArgumentMatchers.anyString())).thenReturn(null);
+            Mockito.when(failingPool.put(ArgumentMatchers.anyString(), ArgumentMatchers.any())).thenThrow(putFailure);
             org.junit.jupiter.api.Assertions.assertSame(putFailure,
                     assertThrows(IllegalStateException.class, () -> executor.execute("SELECT * FROM rounify_cache")));
-            Mockito.verify(session, Mockito.times(1)).prepare(Mockito.anyString());
+            Mockito.verify(session, Mockito.times(1)).prepare(ArgumentMatchers.anyString());
 
             // 3. Pool closed between the isClosed() precheck and get()/put(): a miss, the statement runs uncached.
             Mockito.reset(failingPool);
             Mockito.when(failingPool.isClosed()).thenReturn(false, true, true, true, true, true);
-            Mockito.when(failingPool.get(Mockito.anyString())).thenThrow(new IllegalStateException("GenericKeyedObjectPool has been closed"));
-            Mockito.when(failingPool.put(Mockito.anyString(), Mockito.any())).thenThrow(new IllegalStateException("GenericKeyedObjectPool has been closed"));
+            Mockito.when(failingPool.get(ArgumentMatchers.anyString())).thenThrow(new IllegalStateException("GenericKeyedObjectPool has been closed"));
+            Mockito.when(failingPool.put(ArgumentMatchers.anyString(), ArgumentMatchers.any()))
+                    .thenThrow(new IllegalStateException("GenericKeyedObjectPool has been closed"));
             executor.execute("SELECT * FROM rounify_cache");
-            Mockito.verify(session, Mockito.times(2)).prepare(Mockito.anyString());
+            Mockito.verify(session, Mockito.times(2)).prepare(ArgumentMatchers.anyString());
 
             // 4. Pool already closed: prepared without touching the cache at all (matches driver 4).
             Mockito.reset(failingPool);
             Mockito.when(failingPool.isClosed()).thenReturn(true);
             executor.execute("SELECT k FROM rounify_cache", new Object[0]);
-            Mockito.verify(session, Mockito.times(3)).prepare(Mockito.anyString());
-            Mockito.verify(failingPool, Mockito.never()).get(Mockito.anyString());
-            Mockito.verify(failingPool, Mockito.never()).put(Mockito.anyString(), Mockito.any());
+            Mockito.verify(session, Mockito.times(3)).prepare(ArgumentMatchers.anyString());
+            Mockito.verify(failingPool, Mockito.never()).get(ArgumentMatchers.anyString());
+            Mockito.verify(failingPool, Mockito.never()).put(ArgumentMatchers.anyString(), ArgumentMatchers.any());
         } finally {
             poolField.set(executor, realPool);
             executor.close();

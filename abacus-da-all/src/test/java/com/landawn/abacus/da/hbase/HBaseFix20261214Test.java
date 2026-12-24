@@ -570,8 +570,8 @@ class HBaseFix20261214Test extends TestBase {
         final AnyPut put = AnyPut.create(entity);
 
         assertFalse(put.has("s", QUALIFIER, 7L, Optional.of(array)));
-        assertFalse(put.has("s", QUALIFIER, 7L, (Object) array));
-        assertTrue(put.has("s", QUALIFIER, 7L, (Object) Bytes.toBytes(N.stringOf(array))));
+        assertFalse(put.has("s", QUALIFIER, 7L, array));
+        assertTrue(put.has("s", QUALIFIER, 7L, Bytes.toBytes(N.stringOf(array))));
     }
 
     // ---------------------------------------------------------------------------------------------------------------------

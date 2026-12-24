@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.time.DateTimeException;
@@ -33,6 +34,7 @@ import java.util.stream.Stream;
 import org.bson.BsonDocument;
 import org.bson.BsonDocumentReader;
 import org.bson.BsonDocumentWriter;
+import org.bson.BsonJavaScript;
 import org.bson.BsonJavaScriptWithScope;
 import org.bson.BsonString;
 import org.bson.Document;
@@ -63,13 +65,13 @@ class MongoBsonConversionBoundaryTest {
         final String text = "{\"n\":7}";
         final var embedded = new Document("n", 7).append("missing", null);
         final var input = new Document("document", embedded).append("wrapped", embedded).append("counts", text);
-        final var result = MongoDB.toEntity(input, Documents.class);
+        final var result = MongoDBBase.toEntity(input, Documents.class);
         assertEquals(Map.of("n", 7L), result.counts());
         assertEquals(7, result.document().getInt32("n").getValue());
         assertTrue(result.document().isNull("missing"));
         assertEquals(result.document(), result.wrapped().orElseThrow());
         for (final var name : List.of("document", "wrapped")) {
-            final var error = assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(new Document(name, text), Documents.class));
+            final var error = assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document(name, text), Documents.class));
             assertTrue(error.getMessage().contains("BSON STRING"), error::getMessage);
         }
     }
@@ -95,7 +97,7 @@ class MongoBsonConversionBoundaryTest {
             assertTrue(error.getMessage().contains("not a number of epoch milliseconds a long can hold"), error::getMessage);
             // Mutable properties and wrapped instants must reject overflow before the bean mapper can narrow the value.
             for (final String key : List.of("instant", "wrapped")) {
-                assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(new Document(key, number), TemporalFields.class), key);
+                assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document(key, number), TemporalFields.class), key);
             }
         }
     }
@@ -109,9 +111,9 @@ class MongoBsonConversionBoundaryTest {
     @Test
     void timeZoneSubclassPropertiesOnlyAcceptAnAlreadyCompatibleValue() {
         final var zone = new SimpleTimeZone(0, "local");
-        assertSame(zone, MongoDB.toEntity(new Document("zone", zone), TemporalFields.class).zone);
+        assertSame(zone, MongoDBBase.toEntity(new Document("zone", zone), TemporalFields.class).zone);
         for (final Object input : List.of("UTC", true, new Document("rawOffset", 0).append("_id", "UTC"))) {
-            assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(new Document("zone", input), TemporalFields.class));
+            assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("zone", input), TemporalFields.class));
         }
     }
 
@@ -405,7 +407,7 @@ class MongoBsonConversionBoundaryTest {
         assertEquals(true, scope.getEmbedded(List.of("settings", "enabled"), Boolean.class));
 
         assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(legacy, ChangingScope.class));
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(new Document("value", legacy), Script.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("value", legacy), Script.class));
         assertThrows(IllegalArgumentException.class, () -> decodeLegacy(legacy, ChangingScope.class));
         assertEquals(true, scope.getEmbedded(List.of("settings", "enabled"), Boolean.class));
     }
@@ -447,6 +449,42 @@ class MongoBsonConversionBoundaryTest {
         assertEquals(List.of(8L), dataset.getColumn("b"));
         assertEquals(List.of(9L), dataset.getColumn("c"));
         assertEquals(8, doc.get("b"));
+    }
+
+    /** An Error is no conversion failure: only an exception of the constructor may surface as an IllegalArgumentException. */
+    @Test
+    void anErrorThrownByASubclassConstructorIsNotReportedAsAConversionFailure() {
+        final var document = new BsonDocument("v", new BsonJavaScript("x"));
+
+        assertThrows(StackOverflowError.class, () -> decodeValue(document, ErrorCode.class));
+        assertInstanceOf(IOException.class, assertThrows(IllegalArgumentException.class, () -> decodeValue(document, CheckedCode.class)).getCause());
+    }
+
+    private static <T> T decodeValue(final BsonDocument document, final Class<T> type) {
+        try (var reader = new BsonDocumentReader(document)) {
+            reader.readStartDocument();
+            reader.readBsonType();
+            reader.readName();
+            return new MongoDBBase.GeneralCodec<>(type).decode(reader, DecoderContext.builder().build());
+        }
+    }
+
+    public static class ErrorCode extends Code {
+        private static final long serialVersionUID = 1L;
+
+        public ErrorCode(final String code) {
+            super(code);
+            throw new StackOverflowError();
+        }
+    }
+
+    public static class CheckedCode extends Code {
+        private static final long serialVersionUID = 1L;
+
+        public CheckedCode(final String code) throws IOException {
+            super(code);
+            throw new IOException("checked");
+        }
     }
 
     @Test

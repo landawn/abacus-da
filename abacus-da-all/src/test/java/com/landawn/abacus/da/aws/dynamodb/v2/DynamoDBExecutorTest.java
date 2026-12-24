@@ -203,8 +203,6 @@ public class DynamoDBExecutorTest extends DynamoDBExecutorTestSupport {
         assertNotNull(result);
     }
 
-    // TODO: v2 toItem(Collection), toUpdateItem(Collection), putItem(String, Object) are package-private
-    // and inaccessible from this test package - exercised indirectly via Mapper.batchPutItem/batchPutItem
     @Test
     public void testPutItem_StringMap_PackagePrivate() {
         when(mockDynamoDbClient.putItem(any(PutItemRequest.class))).thenReturn(PutItemResponse.builder().build());
@@ -1247,7 +1245,7 @@ public class DynamoDBExecutorTest extends DynamoDBExecutorTestSupport {
         when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(QueryResponse.builder().items(List.of(expected)).build());
 
         final AnnotatedMapRow_applyDdb readBack = executor.list(QueryRequest.builder().tableName("TestTable").build(), AnnotatedMapRow_applyDdb.class).get(0);
-        executor.putItem("TestTable", (Object) entity);
+        executor.putItem("TestTable", DynamoDBExecutor.toItem(entity));
 
         final ArgumentCaptor<PutItemRequest> putCaptor = ArgumentCaptor.forClass(PutItemRequest.class);
         verify(mockDynamoDbClient).putItem(putCaptor.capture());

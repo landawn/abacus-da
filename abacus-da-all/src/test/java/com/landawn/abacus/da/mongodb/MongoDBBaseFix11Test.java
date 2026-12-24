@@ -613,7 +613,7 @@ public class MongoDBBaseFix11Test {
                                 new Document("code", "y").append("scope", null))).append("ls", List.of(new Document())).append("lw", List.of(new Document())),
                 LegacyBean.class);
         final LegacyRecord record = MongoDBBase.toEntity(new Document("c", new Document()).append("s", new Document()), LegacyRecord.class);
-        final BsonValueBean decodedProps = (BsonValueBean) new MongoDBBase.GeneralCodec<>(BsonValueBean.class).decode(
+        final BsonValueBean decodedProps = new MongoDBBase.GeneralCodec<>(BsonValueBean.class).decode(
                 new BsonDocumentReader(new BsonDocument("c", new BsonDocument()).append("s", new BsonDocument()).append("w", new BsonDocument())),
                 DecoderContext.builder().build());
         final LegacyBean decodedElements = (LegacyBean) decodeLegacyBean(

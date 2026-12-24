@@ -1,9 +1,11 @@
 package com.landawn.abacus.da.mongodb;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 
 import java.util.Arrays;
@@ -15,11 +17,14 @@ import java.util.Map;
 import java.util.TreeMap;
 
 import org.bson.Document;
+import org.bson.types.Binary;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.Test;
 
+import com.landawn.abacus.annotation.Column;
 import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.da.TestBase;
+import com.landawn.abacus.util.Dataset;
 import com.mongodb.BasicDBObject;
 import com.mongodb.client.MongoIterable;
 
@@ -237,6 +242,71 @@ public class MongoMixedRowRegressionTest extends TestBase {
         assertEquals(2, source.size());
     }
 
+    /** A bean row next to a map row, or read for a map class binding its value type, lost every column not named by its Java property. */
+    @Test
+    public void beanRowsOfAMapTargetAreReadByIdentifierColumnAndAliasNames() {
+        final CountRow bean = new CountRow();
+        bean.setKey("1");
+        bean.setCount(2);
+        final Document document = new Document("_id", 3L).append("row_count", 4L).append("KEY", 5L);
+        final List<String> columns = List.of("_id", "row_count", "KEY", "count", "unknown");
+
+        for (final Class<?> target : List.of(Map.class, Document.class, LongValues.class)) {
+            for (final List<?> rows : List.of(List.of(bean, document), List.of(document, bean))) {
+                final Dataset data = MongoDBBase.extractData(columns, rows, target);
+                final int beanRow = rows.indexOf(bean);
+
+                assertEquals(columns, data.columnNames());
+                assertEquals("[1, 2, 1, 2, null]", data.getRow(beanRow).toString(), target.getName());
+                assertEquals("[3, 4, 5, null, null]", data.getRow(1 - beanRow).toString(), target.getName());
+            }
+
+            assertEquals("[1, 2, 1, 2, null]", MongoDBBase.extractData(columns, List.of(bean), target).getRow(0).toString(), target.getName());
+        }
+
+        // the values of a bean row are converted to the value type its map class binds
+        assertEquals(List.of(1L), MongoDBBase.extractData(List.of("_id"), List.of(bean), LongValues.class).getColumn("_id"));
+    }
+
+    /** A null value for the only non-_id column made a null row, so the selected _id was silently read as null. */
+    @Test
+    public void scalarRowsNeedOneSelectedColumnWhateverTheirValuesAre() {
+        final List<Document> rows = List.of(new Document("_id", "d1").append("name", null));
+
+        for (final List<String> columns : List.of(List.of("name", "_id"), List.of("_id", "name"), List.of("_id", "unknown"))) {
+            for (final Class<?> target : List.of(String.class, Integer.class, int.class, Comparable.class)) {
+                final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> MongoDBBase.extractData(columns, rows, target));
+                assertTrue(e.getMessage().contains(columns.toString()), e.getMessage());
+            }
+        }
+
+        assertEquals(Arrays.asList((Object) null), MongoDBBase.extractData(List.of("name"), rows, String.class).getColumn("name"));
+        // a null row itself is still a row of null values
+        assertEquals(1, MongoDBBase.extractData(List.of("name", "_id"), Arrays.asList((Object) null), String.class).size());
+    }
+
+    /** The elements of the array read for a primitive array row filled the columns by position: _id was 1 and v was 2. */
+    @Test
+    public void aPrimitiveArrayRowIsTheCellOfItsOneSelectedColumn() {
+        final List<Document> rows = List.of(new Document("_id", 9).append("v", List.of(1, 2)), new Document("_id", 8).append("v", null),
+                new Document("_id", 7).append("v", 3));
+
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.extractData(List.of("_id", "v"), rows.subList(0, 1), int[].class));
+
+        final List<Object> cells = MongoDBBase.extractData(List.of("v"), rows, int[].class).getColumn("v");
+        assertArrayEquals(new int[] { 1, 2 }, (int[]) cells.get(0));
+        assertNull(cells.get(1));
+        assertArrayEquals(new int[] { 3 }, (int[]) cells.get(2));
+
+        final List<Document> binaries = List.of(new Document("_id", 9).append("v", new Binary(new byte[] { 4, 5 })));
+        assertArrayEquals(new byte[] { 4, 5 }, (byte[]) MongoDBBase.extractData(List.of("v"), binaries, byte[].class).getColumn("v").get(0));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.extractData(List.of("_id", "v"), binaries, byte[].class));
+
+        // an object array row still holds one value per column
+        assertEquals("[9, 5]",
+                MongoDBBase.extractData(List.of("_id", "v"), List.of(new Document("v", 5).append("_id", 9)), Integer[].class).getRow(0).toString());
+    }
+
     // ---- 2026-10-19 mongomem ----
 
     @Test
@@ -301,6 +371,33 @@ public class MongoMixedRowRegressionTest extends TestBase {
         public void setName(final String name) {
             this.name = name;
         }
+    }
+
+    public static class CountRow {
+        @Id
+        private String key;
+        @Column("row_count")
+        private int count;
+
+        public String getKey() {
+            return key;
+        }
+
+        public void setKey(final String key) {
+            this.key = key;
+        }
+
+        public int getCount() {
+            return count;
+        }
+
+        public void setCount(final int count) {
+            this.count = count;
+        }
+    }
+
+    public static class LongValues extends LinkedHashMap<String, Long> {
+        private static final long serialVersionUID = 1L;
     }
 
     public static class AnnotatedRow {

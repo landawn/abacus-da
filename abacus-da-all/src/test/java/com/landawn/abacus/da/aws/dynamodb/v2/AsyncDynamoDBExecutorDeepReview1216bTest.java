@@ -23,6 +23,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -34,8 +35,17 @@ import com.landawn.abacus.util.stream.Stream;
 import software.amazon.awssdk.services.dynamodb.DynamoDbAsyncClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeAction;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.BatchGetItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.BatchGetItemResponse;
 import software.amazon.awssdk.services.dynamodb.model.BatchWriteItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.BatchWriteItemResponse;
+import software.amazon.awssdk.services.dynamodb.model.DeleteItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.DeleteItemResponse;
+import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.GetItemResponse;
+import software.amazon.awssdk.services.dynamodb.model.KeysAndAttributes;
+import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.PutItemResponse;
 import software.amazon.awssdk.services.dynamodb.model.PutRequest;
 import software.amazon.awssdk.services.dynamodb.model.QueryRequest;
 import software.amazon.awssdk.services.dynamodb.model.QueryResponse;
@@ -171,6 +181,92 @@ public class AsyncDynamoDBExecutorDeepReview1216bTest {
         assertTrue(singleFuture.cancel(true));
         assertTrue(singlePage.isCancelled());
         singlePage.awaitPageChain();
+    }
+
+    /** A converted read future is a dependent of the SDK future, so its early completion has to be passed on explicitly. */
+    @Test
+    public void getItemAndBatchGetItem_cancelAndTimeoutCancelInFlightRequest() throws Exception {
+        final Map<String, AttributeValue> key = Map.of("id", AttributeValue.fromS("1"));
+        final Map<String, KeysAndAttributes> keys = Map.of(TABLE, KeysAndAttributes.builder().keys(key).build());
+        final Item item = new Item();
+        item.setId("1");
+
+        final List<Function<AsyncDynamoDBExecutor, CompletableFuture<?>>> reads = List.of( //
+                executor -> executor.getItem(TABLE, key), //
+                executor -> executor.getItem(TABLE, key, true, Item.class), //
+                executor -> executor.batchGetItem(keys), //
+                executor -> executor.batchGetItem(keys, "TOTAL", Item.class), //
+                executor -> executor.mapper(Item.class, TABLE, NamingPolicy.CAMEL_CASE).getItem(item), //
+                executor -> executor.mapper(Item.class, TABLE, NamingPolicy.CAMEL_CASE).batchGetItem(List.of(item)), //
+                executor -> executor.mapper(Item.class, TABLE, NamingPolicy.CAMEL_CASE).batchGetItem(List.of(item), "TOTAL"), //
+                executor -> executor.mapper(Item.class, TABLE, NamingPolicy.CAMEL_CASE).batchGetItem(BatchGetItemRequest.builder().requestItems(keys).build()));
+
+        for (int i = 0; i < reads.size(); i++) {
+            for (final boolean timeout : new boolean[] { false, true }) {
+                final DynamoDbAsyncClient client = mock(DynamoDbAsyncClient.class);
+                final CompletableFuture<GetItemResponse> get = new CompletableFuture<>();
+                final CompletableFuture<BatchGetItemResponse> batch = new CompletableFuture<>();
+                when(client.getItem(any(GetItemRequest.class))).thenReturn(get);
+                when(client.batchGetItem(any(BatchGetItemRequest.class))).thenReturn(batch);
+
+                final CompletableFuture<?> result = reads.get(i).apply(new AsyncDynamoDBExecutor(client));
+
+                if (timeout) {
+                    final ExecutionException failure = assertThrows(ExecutionException.class,
+                            () -> result.orTimeout(1, TimeUnit.MILLISECONDS).get(5, TimeUnit.SECONDS));
+                    assertTrue(failure.getCause() instanceof TimeoutException);
+                    // The waiting thread can wake up just before the timeout thread runs the dependent action.
+                    CompletableFuture.anyOf(get, batch).handle((response, error) -> null).get(5, TimeUnit.SECONDS);
+                } else {
+                    assertTrue(result.cancel(true));
+                }
+
+                assertTrue(get.isCancelled() ^ batch.isCancelled(), "read " + i);
+            }
+        }
+    }
+
+    @Test
+    void writesPropagateCancellationTimeoutAndSdkFailure() throws Exception {
+        for (final String mode : List.of("cancel", "timeout", "failure")) {
+            final DynamoDbAsyncClient client = mock(DynamoDbAsyncClient.class);
+            final CompletableFuture<PutItemResponse> put = new CompletableFuture<>();
+            final CompletableFuture<BatchWriteItemResponse> batch = new CompletableFuture<>();
+            final CompletableFuture<UpdateItemResponse> update = new CompletableFuture<>();
+            final CompletableFuture<DeleteItemResponse> delete = new CompletableFuture<>();
+            when(client.putItem(any(PutItemRequest.class))).thenReturn(put);
+            when(client.batchWriteItem(any(BatchWriteItemRequest.class))).thenReturn(batch);
+            when(client.updateItem(any(UpdateItemRequest.class))).thenReturn(update);
+            when(client.deleteItem(any(DeleteItemRequest.class))).thenReturn(delete);
+
+            final AsyncDynamoDBExecutor executor = new AsyncDynamoDBExecutor(client);
+            final List<CompletableFuture<?>> requests = List.of(put, batch, update, delete);
+            final List<CompletableFuture<?>> results = List.of(executor.putItem(PutItemRequest.builder().tableName(TABLE).build()),
+                    executor.batchWriteItem(BatchWriteItemRequest.builder().build()), executor.updateItem(UpdateItemRequest.builder().tableName(TABLE).build()),
+                    executor.deleteItem(DeleteItemRequest.builder().tableName(TABLE).build()));
+
+            for (int i = 0; i < requests.size(); i++) {
+                final CompletableFuture<?> request = requests.get(i);
+                final CompletableFuture<?> result = results.get(i);
+                if (mode.equals("failure")) {
+                    final RuntimeException failure = new IllegalStateException("write failed");
+                    request.completeExceptionally(failure);
+                    assertSame(failure, assertThrows(ExecutionException.class, () -> result.get(5, TimeUnit.SECONDS)).getCause());
+                    assertFalse(request.isCancelled());
+                    continue;
+                }
+
+                if (mode.equals("timeout")) {
+                    final ExecutionException failure = assertThrows(ExecutionException.class,
+                            () -> result.orTimeout(1, TimeUnit.MILLISECONDS).get(5, TimeUnit.SECONDS));
+                    assertTrue(failure.getCause() instanceof TimeoutException);
+                    request.handle((response, error) -> null).get(5, TimeUnit.SECONDS);
+                } else {
+                    assertTrue(result.cancel(true));
+                }
+                assertTrue(request.isCancelled(), mode + " for write " + i);
+            }
+        }
     }
 
     @Test

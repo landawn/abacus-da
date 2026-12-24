@@ -14,7 +14,9 @@
 
 package com.landawn.abacus.da;
 
+import java.lang.reflect.ParameterizedType;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.text.DecimalFormat;
 import java.text.DecimalFormatSymbols;
 import java.text.ParsePosition;
@@ -38,6 +40,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.function.BiFunction;
 import java.util.function.IntFunction;
+import java.util.function.Predicate;
 
 import com.landawn.abacus.annotation.Internal;
 import com.landawn.abacus.annotation.JsonXmlConfig;
@@ -90,6 +93,9 @@ public final class TypedJson {
     // resolving the key as an untyped List or Map first would already have rounded its numbers.
     private static final JsonDeserConfig STRING_MAP_VALUE_DESER_CONFIG = JsonDeserConfig.create().setMapKeyType(String.class).setMapValueType(String.class);
     private static final JsonDeserConfig STRING_ELEMENT_DESER_CONFIG = JsonDeserConfig.create().setElementType(String.class);
+    private static final Type<?> TEXT_TYPE = N.typeOf(String.class);
+    private static final Type<?> DATE_TYPE = N.typeOf(java.util.Date.class);
+    private static final Type<?> TIMESTAMP_TYPE = N.typeOf(java.sql.Timestamp.class);
     private static final Type<HBaseColumn<String>> TEXT_COLUMN = Type.of("HBaseColumn<String>");
     private static final String[] OPTIONAL_DATE_FORMAT_ANNOTATIONS = { "com.alibaba.fastjson2.annotation.JSONField",
             "com.fasterxml.jackson.annotation.JsonFormat" };
@@ -389,6 +395,11 @@ public final class TypedJson {
         if (type.javaType() != Iterable.class) {
             return type;
         }
+        // JSON<Iterable<T>> has Iterable<T> as its argument, not T. Keep the text codec around the rewritten List<T>.
+        if (ContainerTypes.isTextCodec(type)) {
+            return ContainerTypes.iterableAsList(type);
+        }
+
         return type.parameterTypes().isEmpty() ? N.typeOf(List.class) : ContainerTypes.listOf(type.parameterTypes().getFirst());
     }
 
@@ -694,13 +705,10 @@ public final class TypedJson {
     public Object readToken(final StoredJson token, final Type<?> type) {
         final Class<?> target = type.javaType();
         final boolean structured = token.isObject() || token.isArray();
-        // Primitives, their wrappers, text, big numbers and epoch types are never wrappers, containers, beans or
-        // untyped slots, and requiresTypedRead is false for them. Without an adapter none of the checks below can
-        // claim such a scalar, so skip them for the values that fill most bean properties.
-        final boolean primitive = type.isPrimitive() || type.isPrimitiveWrapper();
-        final boolean plain = !structured && adapter == null && (primitive || target == String.class || target == BigDecimal.class
-                || target == java.math.BigInteger.class || target == java.util.Date.class || target == java.sql.Timestamp.class);
-        if (!plain) {
+        // Leaf types are never wrappers, containers, beans or untyped slots, and requiresTypedRead is false for them.
+        // Unless the adapter claims the type, none of the checks below can apply to the values that fill most properties.
+        final boolean leaf = !structured && isLeaf(type);
+        if (!leaf || adapted(type)) {
             if (!token.isNull() && isGenericWrapper(type) && unwrappedClass(type) == Object.class) {
                 // Wrapping the token's source string erases the difference between 1 and "1"
                 // or a list and text beginning with a bracket.
@@ -717,11 +725,11 @@ public final class TypedJson {
             }
 
             if (!structured && !token.isNull()) {
-                final Class<?> leaf = unwrappedClass(type);
+                final Class<?> element = unwrappedClass(type);
                 // Keep a scalar inside the token reader until the nested element type is known.
                 // A quoted serialized array still uses its explicit array shape. A bare stored NaN or
                 // infinity in an untyped collection must stay a Double, as it does in an explicit array.
-                if ((leaf == Iterable.class || Collection.class.isAssignableFrom(leaf) || Object[].class.isAssignableFrom(leaf))
+                if ((element == Iterable.class || Collection.class.isAssignableFrom(element) || Object[].class.isAssignableFrom(element))
                         && (readsTokens(type) || !token.isQuoted() && hasDynamicTokens(type, token.text()))
                         && (!token.isQuoted() || !token.text().stripLeading().startsWith("["))) {
                     return readStructure(token, type, null);
@@ -740,50 +748,22 @@ public final class TypedJson {
                 return readValue(token.text(), type, null);
             }
         }
-        if (!structured) {
-            // The array-slot fallback below returns these results unchanged: decoded text for
-            // a quoted String, including "null", and the type's default value for a bare null.
-            if (target == String.class && token.isQuoted()) {
-                return token.text();
-            }
-            if (token.isNull() && (primitive || target == String.class || target == BigDecimal.class || target == java.math.BigInteger.class
-                    || target == java.util.Date.class || target == java.sql.Timestamp.class)) {
+        if (leaf) {
+            // These are the results of the array slot below, without a parser call for each value.
+            if (token.isNull()) {
                 return type.defaultValue();
             }
-        }
-        if (!structured && !token.isQuoted() && (primitive || target == java.util.Date.class || target == java.sql.Timestamp.class)) {
-            final Object scalar = token.scalar();
-            if (scalar != null && (type.isPrimitive() ? ClassUtil.wrap(target) : target) == scalar.getClass()) {
-                return scalar;
+            if (token.isQuoted()) {
+                final String text = token.text();
+                if (target == String.class) {
+                    return text;
+                }
+                final char[] chars = text.toCharArray();
+                return type.valueOf(chars, 0, chars.length);
             }
-            // Avoid reparsing an array for integral tokens. Keep the codec's range
-            // diagnostics for short overflow and its type-specific handling of -0.
-            if (scalar instanceof Integer || scalar instanceof Long) {
-                final long integer = ((Number) scalar).longValue();
-                if (target == long.class || target == Long.class) {
-                    return integer;
-                }
-                if ((target == short.class || target == Short.class) && integer >= Short.MIN_VALUE && integer <= Short.MAX_VALUE) {
-                    return (short) integer;
-                }
-                // The untyped scalar reader also yields integers for hexadecimal spellings such as 0x10 or #10,
-                // which the floating-point, Date and Timestamp codecs reject, as the Date codec rejects -0.
-                // Convert decimal spellings only. A small integer is decimal and never -0, so the common case
-                // scans no substring.
-                if (token.isSmallInteger() || NumberText.isDecimalLiteral(token.text()) && (integer != 0 || !token.text().startsWith("-"))) {
-                    if (target == java.util.Date.class) {
-                        return new java.util.Date(integer);
-                    }
-                    if (target == double.class || target == Double.class) {
-                        return (double) integer;
-                    }
-                    if (target == float.class || target == Float.class) {
-                        return (float) integer;
-                    }
-                    if (target == java.sql.Timestamp.class) {
-                        return new java.sql.Timestamp(integer);
-                    }
-                }
+            final Object scalar = readBareLeaf(token, type);
+            if (scalar != null) {
+                return scalar;
             }
         }
 
@@ -791,6 +771,59 @@ public final class TypedJson {
         // epoch or a character code point, whereas its quoted counterpart is text.
         final List<?> result = N.fromJson("[" + token.source() + "]", JsonDeserConfig.create().setElementType(type), List.class);
         return result.get(0);
+    }
+
+    private static boolean isLeaf(final Type<?> type) {
+        final Class<?> target = type.javaType();
+        // Text and unquoted dates are read without their codec. Another codec for the same class, such as an application's
+        // epoch seconds declared with @Type, still has to read its own value.
+        return type.isPrimitive() || type.isPrimitiveWrapper() || type == TEXT_TYPE || type == DATE_TYPE || type == TIMESTAMP_TYPE || target == BigDecimal.class
+                || target == BigInteger.class;
+    }
+
+    /**
+     * Reads the usual unquoted spellings of a leaf value directly from the token.
+     *
+     * @param token an unquoted scalar other than null
+     * @param type a leaf type
+     * @return the value, or {@code null} if the codec has to read the spelling or report its range or format error
+     */
+    private static Object readBareLeaf(final StoredJson token, final Type<?> type) {
+        final Class<?> target = type.isPrimitive() ? ClassUtil.wrap(type.javaType()) : type.javaType();
+        final boolean small = token.isSmallInteger();
+        if (target == BigDecimal.class || target == Double.class && !small || target == Float.class && !small) {
+            // Hexadecimal and suffixed spellings are not decimal literals. The codec has its own rules for them.
+            final String text = token.text();
+            return small || NumberText.isDecimalLiteral(text) ? type.valueOf(text) : null;
+        }
+        if (small) {
+            final long value = token.smallIntegerValue();
+            if (target == Long.class) {
+                return value;
+            } else if (target == Integer.class) {
+                return (int) value == value ? (Object) (int) value : null;
+            } else if (target == Double.class) {
+                return (double) value;
+            } else if (target == Float.class) {
+                return (float) value;
+            } else if (target == Short.class) {
+                return (short) value == value ? (Object) (short) value : null;
+            } else if (target == java.util.Date.class) {
+                return new java.util.Date(value);
+            } else if (target == java.sql.Timestamp.class) {
+                return new java.sql.Timestamp(value);
+            } else if (target == BigInteger.class) {
+                return type.valueOf(token.text());
+            }
+        } else if (target == Long.class) {
+            // Identifiers can have 19 digits.
+            return token.scalar() instanceof final Long value ? value : null;
+        } else if (target == Boolean.class) {
+            // Strict: other spellings such as 1 or True keep the codec's own rules.
+            final String text = token.text();
+            return "true".equals(text) ? Boolean.TRUE : "false".equals(text) ? Boolean.FALSE : null;
+        }
+        return null;
     }
 
     /**
@@ -885,13 +918,9 @@ public final class TypedJson {
         // A subclass can fix, rearrange or nest its parameters. Stop at this boundary. Following
         // the resolved argument here could expand Tree extends ArrayList<Tree> forever. A read
         // resolves the next level only when there is a corresponding child in the stored data.
-        if (ContainerTypes.hasAdjustedArguments(type, arguments)) {
-            return true;
-        }
-
         // Identity-sensitive positions can be hidden in another collection or a bean.
         // The ordinary parser can collapse 1.00 and 1.000 anywhere in an untyped key.
-        if (usesKeyIdentity(type) && needsKeyTokens(arguments.getLast())) {
+        if (ContainerTypes.hasAdjustedArguments(type, arguments) || (usesKeyIdentity(type) && needsKeyTokens(arguments.getLast()))) {
             return true;
         }
 
@@ -991,23 +1020,8 @@ public final class TypedJson {
             }
         }
 
-        // Non-static member beans can also read type variables declared by their parameterized owner.
-        java.lang.reflect.Type owner = type.reflectType() instanceof final java.lang.reflect.ParameterizedType parameterized ? parameterized.getOwnerType()
-                : null;
-        while (owner instanceof final java.lang.reflect.ParameterizedType parameterizedOwner) {
-            for (final java.lang.reflect.Type argument : parameterizedOwner.getActualTypeArguments()) {
-                final Type<?> argType;
-                try {
-                    argType = Type.of(argument);
-                } catch (final RuntimeException e) {
-                    // Unexpressible owner arguments (e.g. a 1-parameter Map subclass) conservatively keep the typed read.
-                    return true;
-                }
-                if (hasReachableJsonNumberFormat(argType, visited)) {
-                    return true;
-                }
-            }
-            owner = parameterizedOwner.getOwnerType();
+        if (anyOwnerArgument(type, argument -> hasReachableJsonNumberFormat(argument, visited))) {
+            return true;
         }
 
         if (!type.isBean() || !visited.add(type.javaType())) {
@@ -1027,6 +1041,34 @@ public final class TypedJson {
             }
         }
 
+        return false;
+    }
+
+    /**
+     * Tests the type arguments of the parameterized classes enclosing a type. A non-static member
+     * class can use these arguments although its own declaration does not list them.
+     *
+     * @param type the possibly nested type
+     * @param test check applied to each argument, innermost owner first
+     * @return whether an argument passes the check, or cannot be expressed as a {@link Type} and must be assumed to pass
+     */
+    static boolean anyOwnerArgument(final Type<?> type, final Predicate<Type<?>> test) {
+        java.lang.reflect.Type owner = type.reflectType() instanceof final ParameterizedType parameterized ? parameterized.getOwnerType() : null;
+        while (owner instanceof final ParameterizedType parameterizedOwner) {
+            for (final java.lang.reflect.Type argument : parameterizedOwner.getActualTypeArguments()) {
+                final Type<?> argumentType;
+                try {
+                    argumentType = Type.of(argument);
+                } catch (final RuntimeException e) {
+                    // For example a Map subclass with a single type parameter.
+                    return true;
+                }
+                if (test.test(argumentType)) {
+                    return true;
+                }
+            }
+            owner = parameterizedOwner.getOwnerType();
+        }
         return false;
     }
 
@@ -1126,16 +1168,8 @@ public final class TypedJson {
     }
 
     /** Returns whether a supported generic wrapper chain ends in a {@link Number} subtype. */
-    private static boolean isNumericWrapper(Type<?> type) {
-        if (!isGenericWrapper(type)) {
-            return false;
-        }
-
-        do {
-            type = type.parameterTypes().get(0);
-        } while (isGenericWrapper(type));
-
-        return Number.class.isAssignableFrom(type.javaType());
+    private static boolean isNumericWrapper(final Type<?> type) {
+        return isGenericWrapper(type) && Number.class.isAssignableFrom(unwrappedClass(type));
     }
 
     /**
@@ -1143,13 +1177,8 @@ public final class TypedJson {
      * Long or Double when it preserves the value and use BigDecimal when scaling or conversion would round it.
      */
     private static Object parseFormattedNumber(final String value, final String numberFormat, final Type<?> targetType) {
-        Type<?> elementType = targetType;
-        while (isGenericWrapper(elementType)) {
-            elementType = elementType.parameterTypes().get(0);
-        }
-
-        final Class<?> numberClass = elementType.javaType();
-        final boolean parseBigDecimal = numberClass == BigDecimal.class || numberClass == java.math.BigInteger.class || numberClass == int.class
+        final Class<?> numberClass = unwrappedClass(targetType);
+        final boolean parseBigDecimal = numberClass == BigDecimal.class || numberClass == BigInteger.class || numberClass == int.class
                 || numberClass == Integer.class || numberClass == long.class || numberClass == Long.class || numberClass == short.class
                 || numberClass == Short.class || numberClass == byte.class || numberClass == Byte.class;
         final DecimalFormat format = formatter(numberFormat, parseBigDecimal);
@@ -1352,7 +1381,7 @@ public final class TypedJson {
 
         final Map<Object, Object> result;
         if (targetClass == EnumMap.class) {
-            result = new EnumMap((Class<Enum>) keyType.javaType());
+            result = new EnumMap(keyType.javaType());
         } else if (preserveKeyText && (targetClass == BiMap.class || targetClass == ImmutableBiMap.class)) {
             // Both directions participate in key lookups. A default BiMap can reorder
             // the forward entries, changing the bytes of a decoded HBase row key.

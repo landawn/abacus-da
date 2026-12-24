@@ -67,7 +67,7 @@ public class AsyncDynamoDBExecutorReview20261102Test {
         final Map<String, AttributeValue> key = DynamoDBExecutor.asKey("pk", "a");
 
         assertSame(response, executor.updateItem("T", key, null).get());
-        assertSame(response, executor.updateItem("T", key, new HashMap<String, AttributeValueUpdate>(), "ALL_NEW").get());
+        assertSame(response, executor.updateItem("T", key, new HashMap<>(), "ALL_NEW").get());
 
         final ArgumentCaptor<UpdateItemRequest> captor = ArgumentCaptor.forClass(UpdateItemRequest.class);
         verify(client, times(2)).updateItem(captor.capture());

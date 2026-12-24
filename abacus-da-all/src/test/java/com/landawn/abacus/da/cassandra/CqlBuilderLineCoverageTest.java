@@ -1,7 +1,7 @@
 package com.landawn.abacus.da.cassandra;
 
-import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.PSC;
 import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.PSB;
+import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.PSC;
 import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.SCCB;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;

@@ -25,6 +25,10 @@ import com.landawn.abacus.util.u;
 /** Shared conversion of nested object wrappers for the database adapters. */
 @Internal
 public final class ValueWrappers {
+
+    /** Answers that a value is no wrapper, where {@code null} means an empty one. */
+    public static final Object NOT_A_WRAPPER = new Object();
+
     private ValueWrappers() {
     }
 
@@ -56,6 +60,40 @@ public final class ValueWrappers {
      */
     public static boolean isObjectWrapper(final Object value) {
         return value != null && isObjectWrapperClass(value.getClass());
+    }
+
+    /**
+     * Extracts the boxed value of a JDK or Abacus primitive optional.
+     *
+     * @param value candidate wrapper
+     * @return the content, {@code null} for an empty primitive optional or {@link #NOT_A_WRAPPER} for any other input
+     */
+    public static Object primitiveOptionalValue(final Object value) {
+        if (value instanceof final java.util.OptionalInt optional) {
+            return optional.isPresent() ? optional.getAsInt() : null;
+        } else if (value instanceof final java.util.OptionalLong optional) {
+            return optional.isPresent() ? optional.getAsLong() : null;
+        } else if (value instanceof final java.util.OptionalDouble optional) {
+            return optional.isPresent() ? optional.getAsDouble() : null;
+        } else if (value instanceof final u.OptionalBoolean optional) {
+            return optional.isPresent() ? optional.get() : null;
+        } else if (value instanceof final u.OptionalChar optional) {
+            return optional.isPresent() ? optional.get() : null;
+        } else if (value instanceof final u.OptionalByte optional) {
+            return optional.isPresent() ? optional.get() : null;
+        } else if (value instanceof final u.OptionalShort optional) {
+            return optional.isPresent() ? optional.get() : null;
+        } else if (value instanceof final u.OptionalInt optional) {
+            return optional.isPresent() ? optional.get() : null;
+        } else if (value instanceof final u.OptionalLong optional) {
+            return optional.isPresent() ? optional.get() : null;
+        } else if (value instanceof final u.OptionalFloat optional) {
+            return optional.isPresent() ? optional.get() : null;
+        } else if (value instanceof final u.OptionalDouble optional) {
+            return optional.isPresent() ? optional.get() : null;
+        }
+
+        return NOT_A_WRAPPER;
     }
 
     /**

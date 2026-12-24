@@ -238,21 +238,23 @@ public class CosmosContainerExecutorLineCoverageTest extends MockitoTestBase {
         verify(pages).close();
     }
 
-    // Only a word in clause position may be restored if the SQL builder rendered it as a property.
-    @ParameterizedTest(name = "{0} in {1}")
-    @CsvSource(delimiter = '|', quoteCharacter = '~', value = { "SELECT | ( /* projection */ SELECT id FROM t) | true",
-            "SELECT | (SELECT SELECT FROM t) | false", "BY | (SELECT id FROM t ORDER BY id) | true", "BY | (SELECT id FROM t GROUP   BY id) | true",
-            "BY | (SELECT BY FROM t) | false", "BY | (SELECT t.ORDER BY FROM t) | false", "BY | (SELECT @GROUP BY FROM t) | false",
-            "FROM | (SELECT * FROM t) | true", "FROM | (SELECT price * FROM) | false", "FROM | (SELECT ? FROM t) | true", "FROM | (SELECT TOP ? FROM) | false",
-            "FROM | (SELECT flag ? FROM : id) | false", "FROM | (SELECT flag ?? FROM) | false", "FROM | (SELECT t.id FROM t) | true",
-            "FROM | (SELECT @name FROM t) | true", "FROM | (SELECT t[0] FROM t) | true", "FROM | (SELECT {id: 1} FROM t) | true",
-            "FROM | (SELECT 'name' FROM t) | true", "FROM | (SELECT \"name\" FROM t) | true", "FROM | (SELECT COUNT(1) FROM t) | true", "FROM | (FROM) | false",
-            "DISTINCT | (SELECT DISTINCT id FROM t) | true", "TOP | (SELECT TOP 3 id FROM t) | true", "VALUE | (SELECT TOP 1 VALUE FROM t) | false" })
-    void keywordRecognitionDependsOnTheSurroundingExpression(final String word, final String text, final boolean expected) throws Exception {
-        final Method keyword = CosmosContainerExecutor.class.getDeclaredMethod("isCosmosSubQueryClauseKeyword", String.class, int.class, String.class,
-                int.class, boolean.class);
-        keyword.setAccessible(true);
-        assertEquals(expected, keyword.invoke(null, text, text.lastIndexOf(word), word, 0, true));
+    /**
+     * In a sub-query of a raw expression every keyword and every other unqualified name is sent as written, wherever it stands and
+     * although the entity has a property of that name. Only the qualified name is the property.
+     */
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', quoteCharacter = '~', value = { "(select id from t)", "(select select from t)", "(select id from t order by id)",
+            "(select id from t group by id)", "(select by from t)", "(select t.x by from t)", "(select @group by from t)", "(select * from t)",
+            "(select ? from t)", "(select top ? id from t)", "(select t.id from t)", "(select @name from t)", "(select t[0] from t)", "(select {id: 1} from t)",
+            "(select 'name' from t)", "(select ~~name~~ from t)", "(select COUNT(1) from t)", "(select distinct id from t)", "(select top 3 id from t)",
+            "(select top 1 value from t)", "(select value value from t)", "(select value from from t)" })
+    void unqualifiedNamesOfRawSubQueryAreSentAsWritten(final String quoted) {
+        final String subQuery = quoted.replace("~~", "\"");
+        final CosmosContainerExecutor camelCase = new CosmosContainerExecutor(container, NamingPolicy.CAMEL_CASE);
+        camelCase.streamItems(Filters.expr("from = 1 AND EXISTS" + subQuery + " AND EXISTS(select value c.from from t)"), KeywordItem.class).toList();
+
+        assertEquals("SELECT * FROM keywordItem c WHERE c[\"from\"] = 1 AND EXISTS" + subQuery + " AND EXISTS(select value c[\"from\"] from t)",
+                query.getValue().getQueryText());
     }
 
     @ParameterizedTest
@@ -378,5 +380,17 @@ public class CosmosContainerExecutorLineCoverageTest extends MockitoTestBase {
     @Table("sales orders")
     public static class SpacedTableItem {
         public String id;
+    }
+
+    public static class KeywordItem {
+        public String id;
+        public String select;
+        public String by;
+        public String from;
+        public String distinct;
+        public String top;
+        public String value;
+        public String order;
+        public String group;
     }
 }

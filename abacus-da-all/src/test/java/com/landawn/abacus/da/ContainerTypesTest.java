@@ -4,6 +4,7 @@
 
 package com.landawn.abacus.da;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -20,8 +21,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import org.bson.Document;
 import org.junit.jupiter.api.Test;
 
+import com.landawn.abacus.da.mongodb.MongoDBBase;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.type.TypeFactory;
 import com.landawn.abacus.util.N;
@@ -248,6 +251,63 @@ class ContainerTypesTest {
     }
 
     @Test
+    void listsKeepTheCodecNamedForTheirElement() {
+        final String ordinal = Level.class.getName() + "(ORDINAL)";
+        for (final String element : List.of("Base64Encoded", "Bytes", ordinal, "JSON<List<Long>>", "JSON<Map<String, Long>>", "XML<List<Long>>", "JSON<Object>",
+                "XML<Object>", "Map<String, Base64Encoded>", "Base64Encoded[]")) {
+            final Type<?> type = N.typeOf(element);
+            final Type<?> list = N.typeOf("List<" + element + ">");
+            assertEquals(list, ContainerTypes.listOf(type));
+            assertEquals(type, ContainerTypes.element(list));
+            assertEquals(list, ContainerTypes.iterableAsList(N.typeOf("Iterable<" + element + ">")));
+            assertEquals(N.typeOf("Map<String, List<" + element + ">>"), ContainerTypes.iterableAsList(N.typeOf("Map<String, Iterable<" + element + ">>")));
+        }
+        // only this level of the element changes
+        assertEquals(N.typeOf("List<Iterable<Base64Encoded>>"), ContainerTypes.listOf(N.typeOf("Iterable<Base64Encoded>")));
+
+        assertArrayEquals(new byte[] { 1, 2 }, (byte[]) ((List<?>) TypedJson.read("[\"AQI=\"]", N.typeOf("Iterable<Base64Encoded>"))).getFirst());
+        assertEquals(List.of(List.of(1L, 2L)), TypedJson.read("[\"[1,2]\"]", N.typeOf("Iterable<JSON<List<Long>>>")));
+        assertEquals(List.of(Map.of("a", 1L)), TypedJson.read("[\"{\\\"a\\\":1}\"]", N.typeOf("Iterable<JSON<Map<String, Long>>>")));
+
+        for (final String codec : List.of("JSON", "XML")) {
+            assertEquals(N.typeOf("List<" + codec + "<List<Long>>>"), ContainerTypes.iterableAsList(N.typeOf("Iterable<" + codec + "<Iterable<Long>>>")));
+        }
+        assertEquals(List.of(List.of(1L, 2L)), TypedJson.read("[\"[1,2]\"]", N.typeOf("Iterable<JSON<Iterable<Long>>>")));
+        assertEquals(List.of(List.of(1L, 2L)), TypedJson.read("[\"[1,2]\"]", N.typeOf("List<JSON<Iterable<Long>>>")));
+        assertEquals(List.of(List.of(1, 2)), TypedJson.read("[\"[1,2]\"]", N.typeOf("Iterable<JSON<Object>>")));
+    }
+
+    /** A wildcard Type is not the Type of its class either, but names no codec. */
+    @Test
+    void aWildcardIsNotANamedCodec() {
+        assertEquals("List<Number>", ContainerTypes.iterableAsList(N.typeOf("Iterable<? extends Number>")).name());
+        assertEquals("List<Set<Number>>", ContainerTypes.listOf(N.typeOf("Set<? extends Number>")).name());
+        assertEquals(List.of(N.typeOf(String.class), N.typeOf(Number.class)),
+                ContainerTypes.arguments(N.typeOf(Flip.class.getCanonicalName() + "<? extends Number, String>")));
+    }
+
+    @Test
+    void aStoredArrayKeepsTheNestingOfAnIterablePropertyWithANamedCodec() {
+        final JsonRows entity = MongoDBBase.toEntity(new Document("rows", List.of(List.of(1, 2))), JsonRows.class);
+        assertEquals("[[1, 2]]", entity.getRows().toString());
+    }
+
+    @Test
+    void reorderedArgumentsKeepTheirNamedCodecs() {
+        final String flip = Flip.class.getCanonicalName();
+        final Type<?> encoded = N.typeOf("Base64Encoded");
+        assertEquals(List.of(N.typeOf(String.class), encoded), ContainerTypes.arguments(N.typeOf(flip + "<Base64Encoded, String>")));
+        assertEquals(List.of(N.typeOf(String.class), N.typeOf("JSON<List<Long>>")), ContainerTypes.arguments(N.typeOf(flip + "<JSON<List<Long>>, String>")));
+        for (final String codec : List.of("JSON<Object>", "XML<Object>")) {
+            final Type<?> reversed = N.typeOf(flip + "<" + codec + ", Object>");
+            assertEquals(List.of(N.typeOf(Object.class), N.typeOf(codec)), ContainerTypes.arguments(reversed));
+            assertTrue(ContainerTypes.hasAdjustedArguments(reversed));
+        }
+        // the position of the codec is not an argument of its own here, so only the Java class remains
+        assertEquals(N.typeOf("List<List<Long>>"), ContainerTypes.element(N.typeOf(Nested.class.getCanonicalName() + "<JSON<List<Long>>>")));
+    }
+
+    @Test
     void iterableBindingsOfAnEnclosingClassAreNormalizedToo() throws Exception {
         final var actual = Declarations.class.getDeclaredField("iterableOwner").getGenericType();
         final var expected = Declarations.class.getDeclaredField("listOwner").getGenericType();
@@ -288,6 +348,23 @@ class ContainerTypesTest {
         // The recursion can be in the enclosing type even if Rows has no type arguments of its own.
         final var innerBound = RecursiveOwner.class.getTypeParameters()[0];
         assertEquals(GenericFields.Rows.class, ContainerTypes.substituteTypeVariables(innerBound, Map.of(), true));
+    }
+
+    public enum Level {
+        LOW, HIGH
+    }
+
+    public static class JsonRows {
+        @com.landawn.abacus.annotation.Type("Iterable<JSON<List<Long>>>")
+        private Iterable<List<Long>> rows;
+
+        public Iterable<List<Long>> getRows() {
+            return rows;
+        }
+
+        public void setRows(final Iterable<List<Long>> rows) {
+            this.rows = rows;
+        }
     }
 
     static class Fixed extends ArrayList<Number> {

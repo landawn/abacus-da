@@ -3,19 +3,26 @@ package com.landawn.abacus.da.hbase;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.AdditionalMatchers.aryEq;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.concurrent.ExecutionException;
 
 import org.apache.hadoop.hbase.KeyValue;
 import org.apache.hadoop.hbase.TableName;
@@ -24,16 +31,23 @@ import org.apache.hadoop.hbase.client.Connection;
 import org.apache.hadoop.hbase.client.Delete;
 import org.apache.hadoop.hbase.client.Get;
 import org.apache.hadoop.hbase.client.Result;
+import org.apache.hadoop.hbase.client.ResultScanner;
+import org.apache.hadoop.hbase.client.RowMutations;
+import org.apache.hadoop.hbase.client.Scan;
 import org.apache.hadoop.hbase.client.Table;
 import org.apache.hadoop.hbase.client.coprocessor.Batch;
+import org.apache.hadoop.hbase.ipc.CoprocessorRpcChannel;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
 import com.google.protobuf.Descriptors;
 import com.google.protobuf.Service;
+import com.google.protobuf.ServiceException;
 import com.google.protobuf.StringValue;
 import com.landawn.abacus.util.NamingPolicy;
+import com.landawn.abacus.util.u;
+import com.landawn.abacus.util.stream.Stream;
 
 class HBaseTableDelegationTest {
     private static final byte[] START = Bytes.toBytes("start");
@@ -128,6 +142,151 @@ class HBaseTableDelegationTest {
         } finally {
             executor.close();
         }
+    }
+
+    @Test
+    void mutateRowReturnsTheValuesOfItsIncrementsAndAppends() throws Exception {
+        final Table table = mock(Table.class);
+        final HBaseExecutor executor = executor(table);
+        final byte[] row = Bytes.toBytes("row");
+        final Result counters = Result.create(List.of(new KeyValue(row, Bytes.toBytes("stats"), Bytes.toBytes("visits"), Bytes.toBytes(8L))));
+        final RowMutations mutations = new RowMutations(row);
+        final AnyRowMutations anyMutations = AnyRowMutations.of(mutations);
+        when(table.mutateRow(mutations)).thenReturn(counters);
+        try {
+            assertSame(counters, executor.mutateRow("people", mutations));
+            assertSame(counters, executor.mutateRow("people", anyMutations));
+            assertSame(counters, executor.mapper(HBaseMapperTest.Profile.class, "people", NamingPolicy.CAMEL_CASE).mutateRow(anyMutations));
+            assertSame(counters, executor.async().mutateRow("people", mutations).get());
+            assertSame(counters, executor.async().mutateRow("people", anyMutations).get());
+            verify(table, times(5)).close();
+        } finally {
+            executor.close();
+        }
+    }
+
+    @Test
+    void scanRejectsAMalformedTableNameAtTheCallLikeEveryOtherOperation() throws Exception {
+        final Table table = mock(Table.class);
+        final HBaseExecutor executor = executor(table);
+        final byte[] family = Bytes.toBytes("info");
+        try {
+            for (final String malformed : List.of("", "bad:ns:table")) {
+                assertThrows(IllegalArgumentException.class, () -> executor.scan(malformed, "info"));
+                assertThrows(IllegalArgumentException.class, () -> executor.scan(malformed, family, family));
+                assertThrows(IllegalArgumentException.class, () -> executor.scan(malformed, new Scan()));
+                assertThrows(IllegalArgumentException.class, () -> executor.scan(malformed, AnyScan.create(), String.class));
+
+                final ExecutionException failure = assertThrows(ExecutionException.class, () -> executor.async().scan(malformed, new Scan()).get());
+                assertEquals(IllegalArgumentException.class, failure.getCause().getClass());
+            }
+        } finally {
+            executor.close();
+        }
+    }
+
+    @Test
+    void anExhaustedScanIteratorFailsInsteadOfReturningNull() throws Exception {
+        final Result row = Result.create(List.of(new KeyValue(Bytes.toBytes("row"), Bytes.toBytes("info"), Bytes.toBytes("value"), Bytes.toBytes("Ada"))));
+        final ResultScanner scanner = mock(ResultScanner.class);
+        // The client's own iterator, whose next() returns null at the end.
+        when(scanner.iterator()).thenCallRealMethod();
+        when(scanner.next()).thenReturn(row, (Result) null);
+        final Table table = mock(Table.class);
+        when(table.getScanner(any(Scan.class))).thenReturn(scanner);
+        final HBaseExecutor executor = executor(table);
+        try (Stream<Result> rows = executor.scan("people", new Scan())) {
+            final Iterator<Result> iterator = rows.iterator();
+            assertSame(row, iterator.next());
+            assertThrows(NoSuchElementException.class, iterator::next);
+        } finally {
+            executor.close();
+        }
+        verify(scanner).close();
+        verify(table).close();
+    }
+
+    @Test
+    void coprocessorChannelNeedsARowKey() throws Exception {
+        final Table table = mock(Table.class);
+        final HBaseExecutor executor = executor(table);
+        final CoprocessorRpcChannel channel = mock(CoprocessorRpcChannel.class);
+        when(table.coprocessorService(aryEq(START))).thenReturn(channel);
+        try {
+            final var mapper = executor.mapper(HBaseMapperTest.Profile.class, "people", NamingPolicy.CAMEL_CASE);
+            assertThrows(IllegalArgumentException.class, () -> executor.coprocessorService("people", null));
+            assertThrows(IllegalArgumentException.class, () -> executor.coprocessorService("people", u.Optional.empty()));
+            assertThrows(IllegalArgumentException.class, () -> mapper.coprocessorService(null));
+            assertThrows(IllegalArgumentException.class, () -> executor.async().coprocessorService("people", null));
+            verify(table, never()).coprocessorService(any(byte[].class));
+
+            assertSame(channel, executor.coprocessorService("people", "start"));
+            assertSame(channel, executor.async().coprocessorService("people", "start").get());
+            verify(table, times(2)).close();
+        } finally {
+            executor.close();
+        }
+    }
+
+    @Test
+    void coprocessorFailuresOtherThanIoKeepTheirKindAndCloseTheTable() throws Throwable {
+        for (final Throwable failure : List.of(new IllegalStateException("runtime"), new AssertionError("error"), new ServiceException("checked"))) {
+            final Table table = mock(Table.class);
+            final HBaseExecutor executor = executor(table);
+            doAnswer(invocation -> {
+                throw failure;
+            }).when(table).coprocessorService(eq(Service.class), any(), any(), any());
+            try {
+                final Throwable actual = assertThrows(Throwable.class, () -> executor.coprocessorService("people", Service.class, null, null, service -> 1L));
+                if (failure instanceof ServiceException) {
+                    assertTrue(actual instanceof RuntimeException);
+                    assertSame(failure, actual.getCause());
+                } else {
+                    assertSame(failure, actual);
+                }
+                verify(table).close();
+            } finally {
+                executor.close();
+            }
+        }
+    }
+
+    @Test
+    void aScanReleasesItsScannerAndTableHoweverItEnds() throws Exception {
+        final Result good = scalarRow("1");
+        final Result bad = scalarRow("not a number");
+        final IOException fetchFailure = new IOException("region moved");
+        final HBaseExecutor[] executors = new HBaseExecutor[4];
+        final ResultScanner[] scanners = new ResultScanner[4];
+        final Table[] tables = new Table[4];
+        for (int i = 0; i < executors.length; i++) {
+            scanners[i] = mock(ResultScanner.class);
+            when(scanners[i].iterator()).thenCallRealMethod();
+            tables[i] = mock(Table.class);
+            when(tables[i].getScanner(any(Scan.class))).thenReturn(scanners[i]);
+            executors[i] = executor(tables[i]);
+        }
+        when(scanners[0].next()).thenReturn(good, good, null);
+        when(scanners[1].next()).thenReturn(good);
+        when(scanners[2].next()).thenReturn(good, bad);
+        when(scanners[3].next()).thenReturn(good).thenThrow(fetchFailure);
+
+        // No try-with-resources: a terminal operation has to close the stream by itself.
+        assertEquals(List.of(1, 1), executors[0].scan("people", new Scan(), Integer.class).toList()); // read to the end
+        assertEquals(List.of(1), executors[1].scan("people", new Scan(), Integer.class).limit(1).toList()); // stopped early
+        assertThrows(NumberFormatException.class, () -> executors[2].scan("people", new Scan(), Integer.class).toList()); // failed while mapping
+        final UncheckedIOException failure = assertThrows(UncheckedIOException.class, () -> executors[3].scan("people", new Scan(), Integer.class).toList());
+        assertSame(fetchFailure, failure.getCause());
+
+        for (int i = 0; i < executors.length; i++) {
+            verify(scanners[i]).close();
+            verify(tables[i]).close();
+            executors[i].close();
+        }
+    }
+
+    private static Result scalarRow(final String value) {
+        return Result.create(List.of(new KeyValue(Bytes.toBytes("row"), Bytes.toBytes("info"), Bytes.toBytes("value"), Bytes.toBytes(value))));
     }
 
     private static HBaseExecutor executor(final Table table) throws Exception {

@@ -81,6 +81,30 @@ final class CqlText {
         return closingIndex < 0 ? toIndex - 1 : closingIndex + 1;
     }
 
+    /**
+     * Returns the last index of the quoted literal, quoted identifier, {@code $$} string or comment that starts at
+     * {@code index} (an unclosed one runs to the end of the range), or {@code -1} if none starts there.
+     */
+    static int skipQuotedOrComment(final CharSequence cql, final int index, final int toIndex) {
+        final char ch = cql.charAt(index);
+
+        if (ch == '\'' || ch == '"') {
+            return skipQuoted(cql, index, toIndex, ch);
+        }
+
+        if ((ch != '$' && ch != '-' && ch != '/') || index + 1 >= toIndex) {
+            return -1;
+        }
+
+        final char next = cql.charAt(index + 1);
+
+        if (ch == next) {
+            return ch == '$' ? skipDollarQuoted(cql, index, toIndex) : skipLineComment(cql, index, toIndex);
+        }
+
+        return ch == '/' && next == '*' ? skipBlockComment(cql, index, toIndex) : -1;
+    }
+
     static int indexOf(final CharSequence cql, final String token, final int fromIndex, final int toIndex) {
         if (cql instanceof final String text) {
             return text.indexOf(token, fromIndex, toIndex);

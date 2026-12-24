@@ -6,7 +6,6 @@ package com.landawn.abacus.da.hbase;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -457,19 +456,19 @@ class HBaseReview20261120Test extends TestBase {
         final R20LongKey longKey = new R20LongKey();
         longKey.setKey(Optional.of(42L));
         longKey.setName("n");
-        final Object longValue = ((Optional) roundTrip(longKey, R20LongKey.class).getKey()).get();
+        final Object longValue = roundTrip(longKey, R20LongKey.class).getKey().get();
         assertEquals(Long.valueOf(42L), longValue);
 
         final R20HolderKey holderKey = new R20HolderKey();
         holderKey.setKey(Holder.of(Optional.of(7)));
         holderKey.setName("n");
-        final Object holderValue = ((Holder) roundTrip(holderKey, R20HolderKey.class).getKey()).value();
+        final Object holderValue = roundTrip(holderKey, R20HolderKey.class).getKey().value();
         assertEquals(Optional.of(7), holderValue);
 
         final R20UOptionalKey uOptionalKey = new R20UOptionalKey();
         uOptionalKey.setKey(u.Optional.of(5L));
         uOptionalKey.setName("n");
-        final Object uOptionalValue = ((u.Optional) roundTrip(uOptionalKey, R20UOptionalKey.class).getKey()).get();
+        final Object uOptionalValue = roundTrip(uOptionalKey, R20UOptionalKey.class).getKey().get();
         assertEquals(Long.valueOf(5L), uOptionalValue);
 
         final R20RawOptionalKey rawKey = new R20RawOptionalKey();

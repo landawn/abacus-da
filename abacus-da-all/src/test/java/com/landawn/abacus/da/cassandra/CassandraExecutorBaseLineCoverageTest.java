@@ -24,6 +24,7 @@ import com.landawn.abacus.da.MockitoTestBase;
 import com.landawn.abacus.da.cassandra.CassandraExecutorBaseTestSupport.SliceNKeylessEntity;
 import com.landawn.abacus.da.cassandra.CassandraExecutorBaseTestSupport.TestCassandraExecutor;
 import com.landawn.abacus.util.ClassUtil;
+import com.landawn.abacus.util.NamingPolicy;
 
 /**
  * Covers key registration, batch guards, UDT field order and read-only mapping in {@link CassandraExecutorBase}.
@@ -117,6 +118,17 @@ class CassandraExecutorBaseLineCoverageTest extends MockitoTestBase {
         }
     }
 
+    /** Every entry point reports a class without a key alike: which class, and how to declare its key. */
+    private static void assertNoKeyNames(final IllegalArgumentException exception) {
+        assertEquals("No key names defined for entity class: " + ClassUtil.getCanonicalClassName(SliceNKeylessEntity.class)
+                + " (annotate the key properties with @Id or register them via registerKeys)", exception.getMessage());
+    }
+
+    @Test
+    void idsToConditionRejectsABeanThatDeclaresNoKey() {
+        assertNoKeyNames(assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.idsToCondition(SliceNKeylessEntity.class, 1)));
+    }
+
     @Test
     void entityToConditionRejectsABeanThatDeclaresNoKey() {
         final SliceNKeylessEntity entity = new SliceNKeylessEntity();
@@ -124,7 +136,7 @@ class CassandraExecutorBaseLineCoverageTest extends MockitoTestBase {
 
         final IllegalArgumentException exception = assertThrows(IllegalArgumentException.class, () -> TestCassandraExecutor.exposedEntityToCondition(entity));
 
-        assertEquals("No key names defined for entity class: SliceNKeylessEntity", exception.getMessage());
+        assertNoKeyNames(exception);
     }
 
     @Test
@@ -135,7 +147,7 @@ class CassandraExecutorBaseLineCoverageTest extends MockitoTestBase {
         final IllegalArgumentException exception = assertThrows(IllegalArgumentException.class,
                 () -> TestCassandraExecutor.exposedEntityToConditionCollection(SliceNKeylessEntity.class, List.of(entity)));
 
-        assertEquals("No key names defined for entity class: SliceNKeylessEntity", exception.getMessage());
+        assertNoKeyNames(exception);
     }
 
     @Test
@@ -158,7 +170,8 @@ class CassandraExecutorBaseLineCoverageTest extends MockitoTestBase {
         final IntegerKeyedMapEntity entity = new IntegerKeyedMapEntity();
         entity.put(7, "x");
 
-        final IllegalArgumentException exception = assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.defaultUpdatePropNamesOf(entity));
+        final IllegalArgumentException exception = assertThrows(IllegalArgumentException.class,
+                () -> CassandraExecutorBase.defaultUpdatePropNamesOf(entity, NamingPolicy.SNAKE_CASE));
 
         assertEquals(
                 "Map entity keys must be property names, but found: 7 in Map entity of class: " + ClassUtil.getCanonicalClassName(IntegerKeyedMapEntity.class),
@@ -170,7 +183,7 @@ class CassandraExecutorBaseLineCoverageTest extends MockitoTestBase {
         final IllegalArgumentException exception = assertThrows(IllegalArgumentException.class,
                 () -> new TestCassandraExecutor().prepareBatchMapUpdateForTest(SliceNKeylessEntity.class, Map.of("name", "ada")));
 
-        assertEquals("No key names defined for entity class: SliceNKeylessEntity", exception.getMessage());
+        assertNoKeyNames(exception);
     }
 
     @Test

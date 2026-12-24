@@ -50,7 +50,7 @@ class MongoContainerOrderTest {
         final var doc = new Document("ids", ids).append("more", once("4", 5))
                 .append("groups", List.of(once("6", 7)))
                 .append("byName", new Document("team", once(8, "9")));
-        final var result = MongoDB.toEntity(doc, Sequences.class);
+        final var result = MongoDBBase.toEntity(doc, Sequences.class);
         assertSame(ids, doc.get("ids"));
         final var expected = Arrays.asList(1L, 2L, null, 3L);
         assertIterableEquals(expected, result.ids());
@@ -63,7 +63,7 @@ class MongoContainerOrderTest {
     @Test
     void mutablePropertiesAcceptBareIterablesForDeclaredCollectionsAndReferenceArrays() {
         final var doc = new Document("ids", once("1")).append("numbers", once(2L, "3")).append("array", once("4", null, 5)).append("unique", once(6, "7", "6"));
-        final var result = MongoDB.toEntity(doc, MutableSequences.class);
+        final var result = MongoDBBase.toEntity(doc, MutableSequences.class);
         assertIterableEquals(List.of(1L), result.ids);
         assertEquals(List.of(2L, 3L), result.numbers);
         assertArrayEquals(new Long[] { 4L, null, 5L }, result.array);
@@ -73,10 +73,10 @@ class MongoContainerOrderTest {
     @Test
     void nestedIterableValuesDoNotBypassTheDeclaredMemberType() {
         final var doc = new Document("groups", List.of(once("1", 2))).append("byName", new Document("team", once("3")));
-        final var result = MongoDB.toEntity(doc, Sequences.class);
+        final var result = MongoDBBase.toEntity(doc, Sequences.class);
         assertIterableEquals(List.of(1L, 2L), result.groups().getFirst());
         assertIterableEquals(List.of(3L), result.byName().get("team"));
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(new Document("groups", List.of(once("bad"))), Sequences.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("groups", List.of(once("bad"))), Sequences.class));
     }
 
     public record Untyped(Object value, List<Object> items) {
@@ -85,7 +85,7 @@ class MongoContainerOrderTest {
     @Test
     void opaqueValuesAreNotIterated() {
         final var source = once("original");
-        final var result = MongoDB.toEntity(new Document("value", source).append("items", List.of(source)), Untyped.class);
+        final var result = MongoDBBase.toEntity(new Document("value", source).append("items", List.of(source)), Untyped.class);
         assertSame(source, result.value());
         assertSame(source, result.items().getFirst());
         assertIterableEquals(List.of("original"), source);
@@ -97,7 +97,7 @@ class MongoContainerOrderTest {
     @Test
     void oneShotValuesUseTheUsualPrimitiveAndBsonArrayDecoders() {
         final var doc = new Document("longs", once(1, "2")).append("bytes", once(3, 4)).append("values", once("1", 2, null)).append("raw", once("1", 2, null));
-        final var result = MongoDB.toEntity(doc, TypedArrays.class);
+        final var result = MongoDBBase.toEntity(doc, TypedArrays.class);
         assertArrayEquals(new long[] { 1, 2 }, result.longs());
         assertArrayEquals(new byte[] { 3, 4 }, result.bytes());
         assertEquals("1", result.values().get(0).asString().getValue());
@@ -114,12 +114,12 @@ class MongoContainerOrderTest {
         final var ready = Holder.<Iterable<Long>> of(List.of(7L, 8L));
         final var doc = new Document("ids", Optional.of(once("1", 2))).append("groups", List.of(Holder.of(once("3", 4)), ready))
                 .append("names", Map.of(once("5", 6), "group"));
-        final var result = MongoDB.toEntity(doc, Wrapped.class);
+        final var result = MongoDBBase.toEntity(doc, Wrapped.class);
         assertIterableEquals(List.of(1L, 2L), result.ids().orElseThrow());
         assertIterableEquals(List.of(3L, 4L), result.groups().getFirst().value());
         assertSame(ready, result.groups().getLast());
         assertEquals("group", result.names().get(List.of(5L, 6L)));
-        assertEquals(Optional.empty(), MongoDB.toEntity(new Document("ids", Optional.empty()), Wrapped.class).ids());
+        assertEquals(Optional.empty(), MongoDBBase.toEntity(new Document("ids", Optional.empty()), Wrapped.class).ids());
     }
 
     @Test
@@ -136,7 +136,7 @@ class MongoContainerOrderTest {
                 return Collections.<Object> singletonList(this).iterator();
             }
         };
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(new Document("groups", cyclic), Sequences.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("groups", cyclic), Sequences.class));
     }
 
     private static Iterable<Object> once(final Object... items) {
@@ -156,8 +156,8 @@ class MongoContainerOrderTest {
 
     @Test
     void convertingALaterSetMemberNeverReplaysThePrefix() {
-        final var members = new AlternatingSet<Object>(List.of(1L, "2", 3L, 4));
-        final var result = MongoDB.toEntity(new Document("ids", members), Values.class);
+        final var members = new AlternatingSet<>(List.of(1L, "2", 3L, 4));
+        final var result = MongoDBBase.toEntity(new Document("ids", members), Values.class);
         assertEquals(List.of(1L, 2L, 3L, 4L), List.copyOf(result.ids()));
         assertEquals(1, members.visits);
     }
@@ -165,7 +165,7 @@ class MongoContainerOrderTest {
     @Test
     void convertingALaterKeyOrValueKeepsEarlierEntriesAndTheirTypes() {
         final var elements = new AlternatingMap<>(List.of(Map.entry(1L, 10L), Map.entry("2", 20L), Map.entry(3L, "30")));
-        final var result = MongoDB.toEntity(new Document("counts", elements), Values.class);
+        final var result = MongoDBBase.toEntity(new Document("counts", elements), Values.class);
         assertEquals(Map.of(1L, 10L, 2L, 20L, 3L, 30L), result.counts());
         assertEquals(List.of(1L, 2L, 3L), List.copyOf(result.counts().keySet()));
         assertEquals(1, elements.entries.visits);
@@ -174,14 +174,14 @@ class MongoContainerOrderTest {
     @Test
     void distinctStoredKeysCannotCollideWithAnEarlierUnchangedEntry() {
         final var entries = new AlternatingMap<>(List.of(Map.entry(1L, 10L), Map.entry("01", 20L)));
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(new Document("counts", entries), Values.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("counts", entries), Values.class));
     }
 
     @Test
     void unchangedCustomContainersRetainTheirIdentity() {
         final var members = new AlternatingSet<>(List.of(1L, 2L));
         final var entries = new AlternatingMap<>(List.of(Map.entry(1L, 10L), Map.entry(2L, 20L)));
-        final var result = MongoDB.toEntity(new Document("ids", members).append("counts", entries), Values.class);
+        final var result = MongoDBBase.toEntity(new Document("ids", members).append("counts", entries), Values.class);
         assertSame(members, result.ids());
         assertSame(entries, result.counts());
     }
@@ -189,7 +189,7 @@ class MongoContainerOrderTest {
     @Test
     void everyPositionalRowUsesTheSameSnapshotOfAnUnorderedSelection() {
         final var names = new AlternatingSet<>(List.of("b", "a"));
-        final var result = MongoDB.extractData(names, List.of(new Document("a", 1).append("b", 2), new Document("a", 3).append("b", 4)), List.class);
+        final var result = MongoDBBase.extractData(names, List.of(new Document("a", 1).append("b", 2), new Document("a", 3).append("b", 4)), List.class);
         assertEquals(List.of("b", "a"), result.columnNames());
         assertEquals(List.of(1, 3), result.getColumn("a"));
         assertEquals(List.of(2, 4), result.getColumn("b"));
@@ -204,18 +204,18 @@ class MongoContainerOrderTest {
         row.put("price", 3);
         final var names = List.copyOf(row.keySet());
 
-        assertEquals("key", MongoDB.toEntity(new Document("inner", row), Outer.class).inner().key());
+        assertEquals("key", MongoDBBase.toEntity(new Document("inner", row), Outer.class).inner().key());
         assertEquals(names, List.copyOf(row.keySet()));
-        assertEquals(List.of(2), MongoDB.extractData(List.of("code"), List.of(row), Map.class).getColumn("code"));
+        assertEquals(List.of(2), MongoDBBase.extractData(List.of("code"), List.of(row), Map.class).getColumn("code"));
         assertEquals(names, List.copyOf(row.keySet()));
-        assertEquals(List.of(2), MongoDB.extractData(List.of("item.code"), List.of(new Document("item", row)), Object.class).getColumn("item.code"));
+        assertEquals(List.of(2), MongoDBBase.extractData(List.of("item.code"), List.of(new Document("item", row)), Object.class).getColumn("item.code"));
         assertEquals(names, List.copyOf(row.keySet()));
     }
 
     @Test
     void boundDatasetValuesAreDecodedInOneTraversal() {
         final var row = new AlternatingMap<>(List.of(Map.entry("a", 1L), Map.entry("b", 2)));
-        final var result = MongoDB.extractData(List.of("a", "b"), List.of(row), LongFields.class);
+        final var result = MongoDBBase.extractData(List.of("a", "b"), List.of(row), LongFields.class);
         assertEquals(List.of(1L), result.getColumn("a"));
         assertEquals(List.of(2L), result.getColumn("b"));
         assertEquals(1, row.entries.visits);
@@ -226,8 +226,8 @@ class MongoContainerOrderTest {
         final var row = new IdentityHashMap<String, Object>();
         row.put(new String("amount"), 1);
         row.put(new String("amount"), 2);
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.extractData(List.of("amount"), List.of(row), LongFields.class));
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.extractData(null, List.of(row), LongFields.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.extractData(List.of("amount"), List.of(row), LongFields.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.extractData(null, List.of(row), LongFields.class));
         assertEquals(2, row.size());
     }
 
@@ -235,14 +235,14 @@ class MongoContainerOrderTest {
     void mapComparatorsCannotMakeDistinctBsonFieldNamesInterchangeable() {
         final Map<String, Object> row = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         row.put("CODE", 1);
-        final var exact = MongoDB.extractData(List.of("code", "CODE"), List.of(row), LongFields.class);
+        final var exact = MongoDBBase.extractData(List.of("code", "CODE"), List.of(row), LongFields.class);
         assertNull(exact.getColumn("code").getFirst());
         assertEquals(1L, exact.getColumn("CODE").getFirst());
-        assertNull(MongoDB.extractData(List.of("code"), List.of(row), Map.class).getColumn("code").getFirst());
-        assertNull(MongoDB.extractData(List.of("code"), List.of(row), Object.class).getColumn("code").getFirst());
+        assertNull(MongoDBBase.extractData(List.of("code"), List.of(row), Map.class).getColumn("code").getFirst());
+        assertNull(MongoDBBase.extractData(List.of("code"), List.of(row), Object.class).getColumn("code").getFirst());
         final var nested = new Document("item", row);
-        assertNull(MongoDB.extractData(List.of("item.code"), List.of(nested), Object.class).getColumn("item.code").getFirst());
-        assertEquals(1, MongoDB.extractData(List.of("item.CODE"), List.of(nested), Object.class).getColumn("item.CODE").getFirst());
+        assertNull(MongoDBBase.extractData(List.of("item.code"), List.of(nested), Object.class).getColumn("item.code").getFirst());
+        assertEquals(1, MongoDBBase.extractData(List.of("item.CODE"), List.of(nested), Object.class).getColumn("item.CODE").getFirst());
     }
 
     @Test
@@ -251,17 +251,17 @@ class MongoContainerOrderTest {
         final ObjectId id = new ObjectId();
         identityKeys.put(new String("_id"), id);
 
-        final var result = MongoDB.toEntity(new Document("inner", Collections.unmodifiableMap(identityKeys)), Outer.class);
+        final var result = MongoDBBase.toEntity(new Document("inner", Collections.unmodifiableMap(identityKeys)), Outer.class);
         assertEquals(id.toHexString(), result.inner().key());
         assertSame(id, identityKeys.values().iterator().next());
 
         identityKeys.put(new String("_id"), new ObjectId());
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(new Document("inner", identityKeys), Outer.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("inner", identityKeys), Outer.class));
 
         final Map<String, Object> differentCase = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         differentCase.put("_ID", id);
-        assertNull(MongoDB.toEntity(new Document("inner", differentCase), Outer.class).inner().key());
-        assertNull(MongoDB.extractData(List.of("_id"), List.of(Collections.unmodifiableMap(differentCase)), Map.class).getColumn("_id").getFirst());
+        assertNull(MongoDBBase.toEntity(new Document("inner", differentCase), Outer.class).inner().key());
+        assertNull(MongoDBBase.extractData(List.of("_id"), List.of(Collections.unmodifiableMap(differentCase)), Map.class).getColumn("_id").getFirst());
     }
 
     @Test
@@ -285,7 +285,7 @@ class MongoContainerOrderTest {
         assertEquals(scoped, MongoDBBase.convertBsonValue(code, Code.class));
         assertEquals(expected, MongoDBBase.convertBsonValue(zone, TimeZone.class));
         final Document values = new Document("binaries", List.of(data)).append("scripts", List.of(code)).append("zones", List.of(zone));
-        assertEquals(new LegacyValues(List.of(binary), List.of(scoped), List.of(expected)), MongoDB.toEntity(values, LegacyValues.class));
+        assertEquals(new LegacyValues(List.of(binary), List.of(scoped), List.of(expected)), MongoDBBase.toEntity(values, LegacyValues.class));
     }
 
     @Test
@@ -296,7 +296,7 @@ class MongoContainerOrderTest {
         assertEquals("Asia/Tokyo", MongoDBBase.convertBsonValue(Collections.unmodifiableMap(zone), TimeZone.class).getID());
         assertEquals(List.of("_id", "rawOffset"), List.copyOf(zone.keySet()));
 
-        final var insensitive = new TreeMap<String, Object>(String.CASE_INSENSITIVE_ORDER);
+        final var insensitive = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         insensitive.put("_ID", "Asia/Tokyo");
         insensitive.put("rawOffset", 32400000);
         assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(insensitive, TimeZone.class));
@@ -309,7 +309,7 @@ class MongoContainerOrderTest {
         scope.put(new String("n"), 2);
         final Document value = new Document("code", "f()").append("scope", scope);
         assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(value, Code.class));
-        assertThrows(IllegalArgumentException.class, () -> MongoDB.toEntity(new Document("scripts", List.of(value)), LegacyValues.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("scripts", List.of(value)), LegacyValues.class));
         assertEquals(2, scope.size());
     }
 

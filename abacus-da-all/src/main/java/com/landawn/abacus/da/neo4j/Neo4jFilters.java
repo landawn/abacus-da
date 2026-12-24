@@ -110,8 +110,11 @@ final class Neo4jFilters {
         final Filter copy = copyOf(filter, false, target != null, new DistanceNames());
         if (copy instanceof final MappedFilter mapped) {
             mapped.resolve(target, metadata);
-            if (mapped.isNested() && !mapped.atStart() && target.isRelationshipEntity()) {
-                bindEndpoint(mapped);
+            if (target.isRelationshipEntity()) {
+                if (mapped.isNested() && !mapped.atStart()) {
+                    bindEndpoint(mapped);
+                }
+                checkNarrowedEndpoints(List.of(mapped));
             }
         }
 
@@ -311,6 +314,7 @@ final class Neo4jFilters {
                     bindEndpoint(copy);
                 }
             }
+            checkNarrowedEndpoints(copies);
         }
 
         if (!endFirst || firstStart == null) {
@@ -330,6 +334,45 @@ final class Neo4jFilters {
         }
 
         return ordered;
+    }
+
+    /**
+     * OGM takes the label of an endpoint from a one-step path and drops the first step of a longer one. An endpoint with
+     * longer paths only would match every type of its field that has the relationship of the second step to the same label.
+     */
+    private static void checkNarrowedEndpoints(final Iterable<? extends Filter> copies) {
+        boolean startLabelled = false;
+        boolean endLabelled = false;
+        MappedFilter start = null;
+        MappedFilter end = null;
+
+        for (final Filter copy : copies) {
+            if (!copy.isDeepNested()) {
+                continue;
+            }
+
+            final MappedFilter mapped = (MappedFilter) copy;
+            // A longer path supplies the label too if the mapping gives its relationship only to types that have it.
+            final boolean labelled = copy.getNestedPath().size() == 1 || !mapped.narrowsEndpoint() && mapped.endpointLabel() != null;
+            if (mapped.atStart()) {
+                startLabelled |= labelled;
+                start = mapped.narrowsEndpoint() ? mapped : start;
+            } else {
+                endLabelled |= labelled;
+                end = mapped.narrowsEndpoint() ? mapped : end;
+            }
+        }
+
+        // No other filter can supply the label of an unannotated abstract class, which has none.
+        final MappedFilter dropped = start != null && (!startLabelled || start.endpointLabel() == null) ? start
+                : end != null && (!endLabelled || end.endpointLabel() == null) ? end : null;
+        if (dropped != null) {
+            final String label = dropped.endpointLabel();
+            final String endpoint = dropped.getNestedPath().getFirst().getPropertyName();
+            throw new UnsupportedOperationException(label == null
+                    ? "Use explicit Cypher to restrict '" + endpoint + "' to an unlabelled type in a multi-hop path"
+                    : "Use explicit Cypher, or add a filter on the endpoint itself, to restrict '" + endpoint + "' to '" + label + "' in a multi-hop path");
+        }
     }
 
     private static void checkEndpointLabels(final Filters copies, final boolean checkStart, final boolean checkEnd) {

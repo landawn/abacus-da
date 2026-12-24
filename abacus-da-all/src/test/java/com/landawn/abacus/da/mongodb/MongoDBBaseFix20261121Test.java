@@ -305,7 +305,7 @@ public class MongoDBBaseFix20261121Test {
         final LongLists converted = MongoDBBase.convertBsonValue(int32Lists(), LongLists.class);
         final LongLists row = MongoDBBase.readRow(new Document("a", List.of(1)), LongLists.class);
         // toList reads the single field of a document as the collection itself (readRow: each field as an element)
-        final List<?> listed = (List<?>) MongoDBBase.toList(iterable(List.of(new Document("a", int32Lists()))), LongLists.class).get(0);
+        final List<?> listed = MongoDBBase.toList(iterable(List.of(new Document("a", int32Lists()))), LongLists.class).get(0);
         final LongLevels levels = MongoDBBase.convertBsonValue(int32Lists(), LongLevels.class);
         final LongListMap map = MongoDBBase.convertBsonValue(new Document("k", List.of(1)), LongListMap.class);
         final LongListMap mapRow = MongoDBBase.readRow(new Document("k", List.of(1)), LongListMap.class);

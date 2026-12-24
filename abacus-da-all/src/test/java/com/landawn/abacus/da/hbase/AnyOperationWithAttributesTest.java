@@ -226,7 +226,7 @@ public class AnyOperationWithAttributesTest extends TestBase {
         assertNull(get.getAttribute("bin"));
 
         assertThrows(IllegalArgumentException.class, () -> get.setAttribute(null, raw));
-        assertThrows(IllegalArgumentException.class, () -> get.setAttribute(null, (Object) "value"));
+        assertThrows(IllegalArgumentException.class, () -> get.setAttribute(null, "value"));
         assertThrows(IllegalArgumentException.class, () -> AnyScan.create().setAttribute(null, raw));
         assertThrows(IllegalArgumentException.class, () -> AnyDelete.of("row").setAttribute(null, raw));
         assertThrows(IllegalArgumentException.class, () -> AnyAppend.of("row").setAttribute(null, raw));

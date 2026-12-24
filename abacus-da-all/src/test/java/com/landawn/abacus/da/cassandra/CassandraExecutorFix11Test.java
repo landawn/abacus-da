@@ -181,12 +181,12 @@ public class CassandraExecutorFix11Test {
     }
 
     /**
-     * An empty collection or map of the wrong kind for a collection field fails with the documented
-     * {@code CodecNotFoundException}, as the same value with elements does, not with ClassCastException when encoded; except a
-     * collection of the other kind for a {@code list} or {@code set} of a UDT, which is copied into the field's kind.
+     * An empty container of the wrong kind for a collection field is handled as the same container with elements: a Set for a
+     * list field and a List for a set field are copied into the field's kind, in iteration order, and a Map for a list or set
+     * field, or a List for a map field, fails with {@code CodecNotFoundException}.
      */
     @Test
-    public void testAnEmptyContainerOfTheWrongKindForACollectionFieldFailsWithCodecNotFound() throws Throwable {
+    public void testAContainerOfTheWrongKindForACollectionField() throws Throwable {
         final UserDefinedType udt = new UserDefinedTypeBuilder(CqlIdentifier.fromInternal("ks"), CqlIdentifier.fromInternal("u"))
                 .withField(CqlIdentifier.fromInternal("lt"), DataTypes.listOf(DataTypes.TEXT))
                 .withField(CqlIdentifier.fromInternal("si"), DataTypes.setOf(DataTypes.INT))
@@ -194,22 +194,28 @@ public class CassandraExecutorFix11Test {
                 .withField(CqlIdentifier.fromInternal("lu"), DataTypes.listOf(inner()))
                 .build();
 
-        assertThrows(CodecNotFoundException.class, () -> setUdtField(udt, udt.newValue(), 0, new LinkedHashSet<>()));
         assertThrows(CodecNotFoundException.class, () -> setUdtField(udt, udt.newValue(), 0, new HashMap<>()));
-        assertThrows(CodecNotFoundException.class, () -> setUdtField(udt, udt.newValue(), 0, Optional.of(new LinkedHashSet<>())));
-        assertThrows(CodecNotFoundException.class, () -> setUdtField(udt, udt.newValue(), 1, new ArrayList<>()));
+        assertThrows(CodecNotFoundException.class, () -> setUdtField(udt, udt.newValue(), 1, new HashMap<>()));
         assertThrows(CodecNotFoundException.class, () -> setUdtField(udt, udt.newValue(), 2, new ArrayList<>()));
         assertThrows(CodecNotFoundException.class, () -> setUdtField(udt, udt.newValue(), 3, new HashMap<>()));
 
-        // A collection of the other kind for a list or set field of a UDT is copied into the field's kind (as the UDT field maps
-        // in it are converted), an empty one too.
+        assertThrows(CodecNotFoundException.class, () -> setUdtField(udt, udt.newValue(), 2, new ArrayList<>(List.of("x"))));
+
         final UdtValue copied = udt.newValue();
+        setUdtField(udt, copied, 0, new LinkedHashSet<>());
+        setUdtField(udt, copied, 1, new ArrayList<>());
+        assertTrue(copied.getList(0, String.class).isEmpty());
+        assertTrue(copied.getSet(1, Integer.class).isEmpty());
+        setUdtField(udt, copied, 0, Optional.of(new LinkedHashSet<>(List.of("y", "x"))));
+        setUdtField(udt, copied, 1, new ArrayList<>(List.of(2, 1, 2)));
+        assertEquals(List.of("y", "x"), copied.getList(0, String.class));
+        assertEquals(List.of(2, 1), new ArrayList<>(copied.getSet(1, Integer.class)));
         setUdtField(udt, copied, 3, new LinkedHashSet<>());
         assertTrue(copied.getList(3, UdtValue.class).isEmpty());
 
-        // The same values with elements fail the same way.
-        assertThrows(CodecNotFoundException.class, () -> setUdtField(udt, udt.newValue(), 0, new LinkedHashSet<>(List.of("x"))));
-        assertThrows(CodecNotFoundException.class, () -> setUdtField(udt, udt.newValue(), 1, new ArrayList<>(List.of(1))));
+        // The elements must still have the element type.
+        assertThrows(CodecNotFoundException.class, () -> setUdtField(udt, udt.newValue(), 0, new LinkedHashSet<>(List.of(1))));
+        assertThrows(CodecNotFoundException.class, () -> setUdtField(udt, udt.newValue(), 1, new ArrayList<>(List.of("x"))));
 
         // Neighbours: empty containers of the field's own kind are set.
         final UdtValue value = udt.newValue();
@@ -403,7 +409,7 @@ public class CassandraExecutorFix11Test {
                 .frozen()
                 .withAttachmentPoint(attachmentPoint(listRegistry))
                 .build();
-        listRegistry.register(new MappingCodec<List<UdtValue>, List<String>>(TypeCodecs.listOf(TypeCodecs.udtOf(listInner)), GenericType.listOf(String.class)) {
+        listRegistry.register(new MappingCodec<>(TypeCodecs.listOf(TypeCodecs.udtOf(listInner)), GenericType.listOf(String.class)) {
             @Override
             protected List<String> innerToOuter(final List<UdtValue> v) {
                 return v == null ? null : v.stream().map(u -> String.valueOf(u.getInt(0))).toList();

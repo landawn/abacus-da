@@ -29,6 +29,7 @@ import java.util.UUID;
 
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.CellUtil;
+import org.apache.hadoop.hbase.HConstants;
 import org.apache.hadoop.hbase.KeyValue;
 import org.apache.hadoop.hbase.client.Delete;
 import org.apache.hadoop.hbase.client.Durability;
@@ -61,11 +62,11 @@ import com.landawn.abacus.util.N;
  * <pre>{@code
  * // Delete entire row
  * AnyDelete deleteRow = AnyDelete.of("user123");
- * 
+ *
  * // Delete specific column
  * AnyDelete deleteColumn = AnyDelete.of("user123")
  *                                   .addColumn("info", "email");
- * 
+ *
  * // Delete all versions of a column
  * AnyDelete deleteAllVersions = AnyDelete.of("user123")
  *                                        .addColumns("info", "name");
@@ -201,14 +202,14 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * @param rowOffset the starting position (0-based) within the row key bytes
      * @param rowLength the number of bytes to use from the row key, starting at offset
      * @throws IllegalArgumentException if {@code rowKey} converts to {@code null} or is an HBase operation or {@code Any*} wrapper, bare or held by a
-     *         present value wrapper (see {@link HBaseExecutor}), or {@code rowLength} is zero or exceeds 32,767 bytes
+     *         present value wrapper, collection or array (see {@link HBaseExecutor}), or {@code rowLength} is zero or exceeds 32,767 bytes
      * @throws NegativeArraySizeException if {@code rowLength} is negative
      * @throws ArrayIndexOutOfBoundsException if {@code rowOffset} is negative or the selected slice extends beyond the converted row bytes
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      */
     AnyDelete(final Object rowKey, final int rowOffset, final int rowLength)
             throws IllegalArgumentException, NegativeArraySizeException, ArrayIndexOutOfBoundsException, RuntimeException {
-        super(createSlicedDelete(rowKey, rowOffset, rowLength));
+        super(createSlicedDelete(rowKey, rowOffset, rowLength, HConstants.LATEST_TIMESTAMP));
     }
 
     /**
@@ -220,7 +221,7 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * @param rowLength the number of bytes to use from the row key, starting at offset
      * @param timestamp the maximum timestamp for versions to delete (inclusive)
      * @throws IllegalArgumentException if {@code rowKey} converts to {@code null} or is an HBase operation or {@code Any*} wrapper, bare or held by a
-     *         present value wrapper (see {@link HBaseExecutor}), {@code rowLength} is zero or exceeds 32,767 bytes,
+     *         present value wrapper, collection or array (see {@link HBaseExecutor}), {@code rowLength} is zero or exceeds 32,767 bytes,
      *         or {@code timestamp} is negative
      * @throws NegativeArraySizeException if {@code rowLength} is negative
      * @throws ArrayIndexOutOfBoundsException if {@code rowOffset} is negative or the selected slice extends beyond the converted row bytes
@@ -232,15 +233,6 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
     }
 
     // Slice a ByteBuffer row key directly without materializing all remaining bytes first.
-    private static Delete createSlicedDelete(final Object rowKey, final int rowOffset, final int rowLength) {
-        final Object held = ValueWrappers.unwrap(rowKey);
-        if (held instanceof final ByteBuffer buf) {
-            return new Delete(sliceByteBufferOrThrow(buf, rowOffset, rowLength), 0, rowLength);
-        }
-
-        return new Delete(toRowKeyBytesFromUnwrapped(rowKey, held), rowOffset, rowLength);
-    }
-
     private static Delete createSlicedDelete(final Object rowKey, final int rowOffset, final int rowLength, final long timestamp) {
         final Object held = ValueWrappers.unwrap(rowKey);
         if (held instanceof final ByteBuffer buf) {
@@ -253,7 +245,7 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
     /**
      * Constructs a new AnyDelete instance with a pre-populated family map.
      * Used for reconstructing delete operations from existing data structures. The map is retained
-     * by reference, and its existing cells keep their own timestamps.
+     * by reference, and its existing cells keep their own timestamps. The row key is copied.
      *
      * @param rowKey the row key object for the delete operation
      * @param timestamp the non-negative default timestamp for new cells. Existing cells keep their own timestamps.
@@ -263,12 +255,12 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      *                  argument checks: a negative timestamp, for example, is still an {@code IllegalArgumentException})
      * @throws IllegalArgumentException if the timestamp is negative, a family key is null, empty or longer than 127 bytes,
      *         {@code rowKey} or {@code familyMap} is {@code null}, or {@code rowKey} is an empty value wrapper (which
-     *         converts to no bytes), an HBase operation or {@code Any*} wrapper, bare or held by a present value wrapper
+     *         converts to no bytes), an HBase operation or {@code Any*} wrapper, bare or held by a present value wrapper, collection or array
      *         (see {@link HBaseExecutor}), or converts to an empty byte array or one longer than 32,767 bytes
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      */
     AnyDelete(final Object rowKey, final long timestamp, final NavigableMap<byte[], List<Cell>> familyMap) throws IllegalArgumentException, RuntimeException {
-        super(new Delete(checkRowLength(toNonNullRowKeyBytes(rowKey)), checkTimestamp(timestamp), checkFamilyMap(familyMap)));
+        super(new Delete(copyRow(toNonNullRowKeyBytes(rowKey)), checkTimestamp(timestamp), checkFamilyMap(familyMap)));
     }
 
     /**
@@ -394,7 +386,7 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * @param rowLength the number of bytes to use from the row key, starting at offset
      * @return a new AnyDelete instance configured with the partial row key
      * @throws IllegalArgumentException if {@code rowKey} converts to {@code null} or is an HBase operation or {@code Any*} wrapper, bare or held by a
-     *         present value wrapper (see {@link HBaseExecutor}), or {@code rowLength} is zero or exceeds 32,767 bytes
+     *         present value wrapper, collection or array (see {@link HBaseExecutor}), or {@code rowLength} is zero or exceeds 32,767 bytes
      * @throws NegativeArraySizeException if {@code rowLength} is negative
      * @throws ArrayIndexOutOfBoundsException if {@code rowOffset} is negative or the selected slice extends beyond the converted row bytes
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
@@ -437,7 +429,7 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * @param timestamp the maximum timestamp for versions to delete (inclusive)
      * @return a new AnyDelete instance configured with partial row key and timestamp control
      * @throws IllegalArgumentException if {@code rowKey} converts to {@code null} or is an HBase operation or {@code Any*} wrapper, bare or held by a
-     *         present value wrapper (see {@link HBaseExecutor}), {@code rowLength} is zero or exceeds 32,767 bytes,
+     *         present value wrapper, collection or array (see {@link HBaseExecutor}), {@code rowLength} is zero or exceeds 32,767 bytes,
      *         or {@code timestamp} is negative
      * @throws NegativeArraySizeException if {@code rowLength} is negative
      * @throws ArrayIndexOutOfBoundsException if {@code rowOffset} is negative or the selected slice extends beyond the converted row bytes
@@ -457,7 +449,11 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * operations from existing data structures or when implementing custom deletion logic that requires
      * precise control over the delete markers. The family map contains the specific cells to be deleted,
      * organized by column families, with the timestamp providing version control. The map is retained
-     * by reference (not copied), and its existing cells keep their own timestamps.</p>
+     * by reference (not copied), and its existing cells keep their own timestamps. The row key is copied.</p>
+     *
+     * <p><strong>Caution:</strong> only cells are sent to the server. A family entry with an empty list is not, so a map
+     * that holds no cell at all deletes the whole row, exactly as an empty map does, although {@link #isEmpty()} returns
+     * {@code false}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -485,7 +481,7 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * @return a new AnyDelete instance with the specified configuration
      * @throws IllegalArgumentException if the timestamp is negative, a family key is null, empty or longer than 127 bytes,
      *         {@code rowKey} or {@code familyMap} is {@code null}, or {@code rowKey} is an empty value wrapper (which
-     *         converts to no bytes), an HBase operation or {@code Any*} wrapper, bare or held by a present value wrapper
+     *         converts to no bytes), an HBase operation or {@code Any*} wrapper, bare or held by a present value wrapper, collection or array
      *         (see {@link HBaseExecutor}), or converts to an empty byte array or one longer than 32,767 bytes
      * @throws RuntimeException if converting {@code rowKey} to bytes invokes a failing string conversion
      * @see #of(Object)
@@ -561,10 +557,8 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
         return delete();
     }
 
-    // Covariant overrides for fluent setters inherited from package-private AnyOperationWithAttributes / AnyMutation.
-    // Chaining already worked without them (javac synthesises public bridge methods on this public subclass); declaring
-    // them gives these setters public, non-erased return types of this class for Javadoc, IDEs and reflection, without
-    // relying on compiler-synthesised bridges. Binary compatible: bridges with the old erased descriptors are still emitted.
+    // Covariant overrides: the declaring base classes are package-private, so these give the inherited fluent setters a
+    // public, non-erased return type for Javadoc, IDEs and reflection.
 
     @Override
     public AnyDelete setAttribute(final String name, final Object value) throws IllegalArgumentException, RuntimeException {
@@ -701,9 +695,8 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * that covers all columns and all versions of the family with timestamps up to the row's
      * default timestamp (i.e. the timestamp passed to the factory or last set via
      * {@link #setTimestamp(long)}, or {@code HConstants.LATEST_TIMESTAMP} when none was supplied).
-     * Per HBase semantics, this
-     * call overrides any previous {@code addColumn}/{@code addColumns} entries for the same
-     * family on this delete.</p>
+     * Per HBase semantics, this call replaces every marker already queued for the same family on this
+     * delete, including those of an earlier {@code addFamily} or {@code addFamilyVersion}.</p>
      *
      * <p>The actual storage cleanup happens lazily during major compaction; until then, the
      * tombstone masks matching cells from reads.</p>
@@ -738,8 +731,8 @@ public final class AnyDelete extends AnyMutation<AnyDelete> {
      * <p>Delegates to {@link Delete#addFamily(byte[], long)}. Writes a family-level tombstone
      * covering all columns and all versions whose timestamps are less than or equal to
      * {@code timestamp}. Useful for time-based retention strategies at the family level. Per
-     * HBase semantics this call overrides any previous {@code addColumn}/{@code addColumns}
-     * entries for the same family on this delete.</p>
+     * HBase semantics this call replaces every marker already queued for the same family on this
+     * delete, including those of an earlier {@code addFamily} or {@code addFamilyVersion}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

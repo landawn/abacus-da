@@ -68,7 +68,7 @@ public class MongoCollectionExecutorDeepReview2026GroupNullKeyLiveTest {
 
                 // The null-key group is one row whose key holds b explicitly (not a row without b, and not two rows).
                 final List<Document> nullKeyRows = executor.groupByAndCount(FIELDS, Map.class)
-                        .map(row -> new Document((Map<String, Object>) row))
+                        .map(row -> new Document(row))
                         .filter(row -> !Integer.valueOf(2).equals(row.get("b")))
                         .toList();
                 assertEquals(1, nullKeyRows.size());

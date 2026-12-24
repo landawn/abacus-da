@@ -1,19 +1,25 @@
 package com.landawn.abacus.da.gcp;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.nio.ByteBuffer;
 import java.util.AbstractMap;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.GregorianCalendar;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 
 import org.junit.jupiter.api.Test;
@@ -218,6 +224,103 @@ public class BigQueryScalarMappingRegressionTest extends TestBase {
         when(result.getTotalRows()).thenReturn(1L);
         when(result.getNumDmlAffectedRows()).thenReturn(null); // a SELECT result (Mockito would answer 0L)
         when(result.iterateAll()).thenReturn(List.of(row));
+        return result;
+    }
+
+    /**
+     * A JSON array read into a List or object-array value class was a single element holding the whole text, while a Set, an
+     * Iterable, an int[] and a List bean property read its elements.
+     */
+    @Test
+    void jsonArrayIsReadAsItsElementsIntoSequenceClasses() throws Exception {
+        final BigQuery client = mock(BigQuery.class);
+        final BigQueryExecutor executor = new BigQueryExecutor(client);
+        final TableResult array = pagedResult(StandardSQLTypeName.JSON, " [1, \"x\", {\"b\": 2}]");
+        when(client.query(any(QueryJobConfiguration.class))).thenReturn(array);
+        final List<Object> expected = List.of(1, "x", Map.of("b", 2));
+
+        assertEquals(expected, executor.queryForSingleValue(List.class, "SELECT payload FROM t").get());
+        assertEquals(expected, executor.queryForSingleNonNull(Collection.class, "SELECT payload FROM t").get());
+        assertEquals(Set.copyOf(expected), executor.queryForSingleValue(Set.class, "SELECT payload FROM t").get());
+        assertEquals(expected, List.copyOf(executor.queryForSingleValue(ArrayDeque.class, "SELECT payload FROM t").get()));
+        assertArrayEquals(expected.toArray(), executor.queryForSingleValue(Object[].class, "SELECT payload FROM t").get());
+        assertArrayEquals(new Object[] { expected }, BigQueryExecutor.toList(array, List[].class).get(0));
+        // Text and Object targets keep the document itself.
+        assertEquals(" [1, \"x\", {\"b\": 2}]", executor.queryForSingleValue(Object.class, "SELECT payload FROM t").get());
+
+        doReturn(pagedResult(StandardSQLTypeName.JSON, "[1, 2]")).when(client).query(any(QueryJobConfiguration.class));
+        assertArrayEquals(new String[] { "1", "2" }, executor.queryForSingleValue(String[].class, "SELECT payload FROM t").get());
+
+        doReturn(pagedResult(StandardSQLTypeName.JSON, "[]")).when(client).query(any(QueryJobConfiguration.class));
+        assertEquals(List.of(), executor.queryForSingleValue(List.class, "SELECT payload FROM t").get());
+
+        // The collection's own rejection names the column.
+        doReturn(pagedResult(StandardSQLTypeName.JSON, "[1, null]")).when(client).query(any(QueryJobConfiguration.class));
+        final IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                () -> executor.queryForSingleValue(ArrayDeque.class, "SELECT payload FROM t"));
+        assertTrue(e.getMessage().contains("payload"), e.getMessage());
+    }
+
+    public static class LongList extends ArrayList<Long> {
+    }
+
+    public static class ObjectListRow {
+        public List<Object> payload;
+        public Object[] array;
+        public LongList longs;
+        public List<ByteBuffer> buffers;
+    }
+
+    /**
+     * A JSON value that is no array is the only element, decoded as for a bean property. Its raw text put a String into a
+     * LongList, kept the quotes of a JSON string, and left a ByteBuffer[] element with no remaining bytes.
+     */
+    @Test
+    void otherJsonValueIsTheOnlyDecodedElement() throws Exception {
+        final BigQuery client = mock(BigQuery.class);
+        final BigQueryExecutor executor = new BigQueryExecutor(client);
+
+        for (final String json : List.of("7", "\"q\"", "\"[1]\"", "true", "1.5", "{\"b\": 2}", "[]", " [1, null]", "null")) {
+            doReturn(pagedResult(StandardSQLTypeName.JSON, json)).when(client).query(any(QueryJobConfiguration.class));
+            final ObjectListRow row = rowOf("payload", json);
+
+            assertEquals(row.payload, executor.queryForSingleValue(List.class, "SELECT payload FROM t").orElse(null), json);
+            assertArrayEquals(rowOf("array", json).array, executor.queryForSingleValue(Object[].class, "SELECT payload FROM t").orElse(null), json);
+        }
+
+        assertEquals(List.of("q"), rowOf("payload", "\"q\"").payload);
+
+        doReturn(pagedResult(StandardSQLTypeName.JSON, "7")).when(client).query(any(QueryJobConfiguration.class));
+        assertEquals(List.of(7L), executor.queryForSingleValue(LongList.class, "SELECT payload FROM t").get());
+
+        doReturn(pagedResult(StandardSQLTypeName.JSON, "\"AQI=\"")).when(client).query(any(QueryJobConfiguration.class));
+        assertEquals(ByteBuffer.wrap(new byte[] { 1, 2 }), executor.queryForSingleValue(ByteBuffer[].class, "SELECT payload FROM t").get()[0]);
+    }
+
+    private static ObjectListRow rowOf(final String name, final String json) {
+        final FieldList fields = FieldList.of(Field.of(name, StandardSQLTypeName.JSON));
+        return BigQueryExecutor.toEntity(fields, FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, json)), fields), ObjectListRow.class);
+    }
+
+    /** STRING text that merely starts with a bracket is not a document. It stays the only element. */
+    @Test
+    void bracketedStringTextStaysOneElement() throws Exception {
+        final BigQuery client = mock(BigQuery.class);
+        final BigQueryExecutor executor = new BigQueryExecutor(client);
+
+        for (final String text : List.of("[draft] note", "[1, 2]")) {
+            doReturn(pagedResult(StandardSQLTypeName.STRING, text)).when(client).query(any(QueryJobConfiguration.class));
+
+            assertEquals(List.of(text), executor.queryForSingleValue(List.class, "SELECT payload FROM t").get());
+            assertArrayEquals(new String[] { text }, executor.queryForSingleValue(String[].class, "SELECT payload FROM t").get());
+        }
+    }
+
+    // A single-value query reads the first page, not the row iterator that toList uses.
+    private static TableResult pagedResult(final StandardSQLTypeName type, final String value) {
+        final TableResult result = scalarResult(type, value);
+        final Iterable<FieldValueList> rows = result.iterateAll();
+        when(result.getValues()).thenReturn(rows);
         return result;
     }
 }

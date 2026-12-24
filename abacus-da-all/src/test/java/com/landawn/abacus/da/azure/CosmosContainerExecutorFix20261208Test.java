@@ -58,7 +58,7 @@ public class CosmosContainerExecutorFix20261208Test extends MockitoTestBase {
         final CosmosPagedIterable<Object> rows = mock(CosmosPagedIterable.class);
         query = ArgumentCaptor.forClass(SqlQuerySpec.class);
         when(rows.streamByPage()).thenAnswer(CosmosPagedTestSupport.noPages());
-        when(container.queryItems(query.capture(), any(), any())).thenReturn((CosmosPagedIterable) rows);
+        when(container.queryItems(query.capture(), any(), any())).thenReturn(rows);
     }
 
     // ---- 1. names inside an array literal ---------------------------------------------------------------------------------------
@@ -349,7 +349,7 @@ public class CosmosContainerExecutorFix20261208Test extends MockitoTestBase {
         assertEquals(
                 "SELECT * FROM item c WHERE EXISTS(SELECT value t FROM t IN c.tags WHERE t = 'fooBar baz' AND t != c.first_name) AND [c.first_name] = c.tags",
                 where(SNAKE, Item.class,
-                        Filters.expr("EXISTS(SELECT VALUE t FROM t IN c.tags WHERE t = 'fooBar baz' AND t != firstName) AND [firstName] = tags")));
+                        Filters.expr("EXISTS(SELECT VALUE t FROM t IN c.tags WHERE t = 'fooBar baz' AND t != c.firstName) AND [firstName] = tags")));
         // A quote glued to a name opens no literal: a column name holding one, written in a raw expression, is read as that column
         // (the SQL builder converts the text after it, which Cosmos DB would read as a literal without the column name).
         assertEquals("SELECT * FROM CLOCK c WHERE [c[\"o'clock\"]] = c.TAGS AND c.ID = 'x'",
@@ -480,7 +480,7 @@ public class CosmosContainerExecutorFix20261208Test extends MockitoTestBase {
     /**
      * Regression: reading a sub-query side by side with its generated text, the bracket accessor the SQL builder writes itself for
      * some columns (a number-like {@code @Column("2.5")}, a stored name written as {@code @Column("c[\"geo.city\"]")}) was compared
-     * as if it were the quoted key after it, so {@code geo["k"] = 'x'} inside {@code EXISTS(...)} was rejected as a changed literal;
+     * as if it were the quoted key after it, so {@code c.geo["k"] = 'x'} inside {@code EXISTS(...)} was rejected as a changed literal;
      * and a sub-query whose {@code SELECT} follows a comment was not taken for one, so its keywords were mapped as columns named like
      * them ({@code EXISTS( c["SELECT"] c["VALUE"] 1 ...)}). Both are sent as generated again, under every naming policy, in
      * conditions and selections.
@@ -493,7 +493,7 @@ public class CosmosContainerExecutorFix20261208Test extends MockitoTestBase {
             final String sub = screaming ? "SELECT VALUE T FROM T IN c.TAGS" : "SELECT value t FROM t IN c.tags";
             final String brkCol = policy == CAMEL ? "brkCol" : screaming ? "BRK_COL" : "brk_col";
             final String kwCol = policy == CAMEL ? "kwCol" : screaming ? "KW_COL" : "kw_col";
-            final String geoCondition = "[x] = tags AND EXISTS(SELECT VALUE t FROM t IN c.tags WHERE geo[\"k\"] = 'x')";
+            final String geoCondition = "[x] = tags AND EXISTS(SELECT VALUE t FROM t IN c.tags WHERE c.geo[\"k\"] = 'x')";
             final String geoRendered = "[" + (screaming ? "c.X" : "c.x") + "] = " + tags + " AND EXISTS(" + sub + " WHERE c[\"geo.city\"][\"k\"] = 'x')";
 
             assertAll(policy.name(),
@@ -504,7 +504,8 @@ public class CosmosContainerExecutorFix20261208Test extends MockitoTestBase {
                             "SELECT * FROM " + (screaming ? "NUM" : "num") + " c WHERE ["
                                     + (policy == CAMEL ? "c.firstName" : screaming ? "c.FIRST_NAME" : "c.first_name") + "] = " + tags + " AND EXISTS(" + sub
                                     + " WHERE c[\"2.5\"][\"k\"] = 'x')",
-                            where(policy, Num.class, Filters.expr("[firstName] = tags AND EXISTS(SELECT VALUE t FROM t IN c.tags WHERE score[\"k\"] = 'x')"))),
+                            where(policy, Num.class,
+                                    Filters.expr("[firstName] = tags AND EXISTS(SELECT VALUE t FROM t IN c.tags WHERE c.score[\"k\"] = 'x')"))),
                     // a sub-query after a comment, inside an array literal and after one, for an entity with a column named VALUE
                     () -> assertEquals("SELECT * FROM " + kwCol + " c WHERE [EXISTS( SELECT VALUE 1 FROM t IN c.tags)] = [true]",
                             where(policy, KwCol.class, Filters.expr("[EXISTS(/*c*/SELECT VALUE 1 FROM t IN c.tags)] = [true]"))),

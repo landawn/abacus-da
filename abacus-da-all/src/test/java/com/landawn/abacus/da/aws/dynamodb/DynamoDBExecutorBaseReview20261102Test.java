@@ -553,7 +553,7 @@ public class DynamoDBExecutorBaseReview20261102Test {
 
         final IllegalStateException e = assertThrows(IllegalStateException.class,
                 () -> DynamoDBExecutorBase.fillMapRow(Map.of("id", "1"), new ConcurrentHashMap<>(), v -> {
-                    decoded.add((String) v);
+                    decoded.add(v);
                     throw failure;
                 }));
 

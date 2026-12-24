@@ -43,7 +43,7 @@ public class DynamoDBLegacyExamples extends TestBase {
         Account account = createAccount2();
         N.println(dbExecutor.dynamoDBClient().listTables());
 
-        dbExecutor.putItem("account", account);
+        dbExecutor.putItem("account", DynamoDBExecutor.toItem(account));
 
         Account dbAccount = dbExecutor.getItem("account", DynamoDBExecutor.asKey("id", account.getId()), Account.class);
         N.println(dbAccount);
@@ -156,7 +156,7 @@ public class DynamoDBLegacyExamples extends TestBase {
     public void test_02() {
         List<Account> accountList = N.asList(createAccount2());
 
-        List<Map<String, AttributeValue>> itemList = DynamoDBExecutor.toItem(accountList);
+        List<Map<String, AttributeValue>> itemList = N.map(accountList, DynamoDBExecutor::toItem);
         N.println(itemList);
 
         List<Account> accountList2 = DynamoDBExecutor.toList(itemList, Account.class);
@@ -170,7 +170,7 @@ public class DynamoDBLegacyExamples extends TestBase {
     public void test_03() {
         List<Account> accountList = N.asList(createAccount(), createAccount2(), createAccount2());
 
-        List<Map<String, AttributeValue>> itemList = DynamoDBExecutor.toItem(accountList);
+        List<Map<String, AttributeValue>> itemList = N.map(accountList, DynamoDBExecutor::toItem);
         N.println(itemList);
 
         List<Account> accountList2 = DynamoDBExecutor.toList(itemList, Account.class);

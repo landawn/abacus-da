@@ -85,7 +85,7 @@ class CosmosContainerExecutorReview20261102Test {
         assertEquals("SELECT * FROM item c WHERE c.active = NOT c[\"$type\"] AND NOT IS_NULL(c[\"$type\"])",
                 query(namingPolicy, Filters.expr("active = NOT $type AND $type IS NOT NULL")));
         assertEquals("SELECT * FROM item c WHERE EXISTS(SELECT value t FROM t IN c.tags WHERE t[\"$type\"] = 1) AND c[\"$x\"] = 2",
-                query(namingPolicy, Filters.expr("EXISTS(SELECT VALUE t FROM t IN tags WHERE t.$type = 1) AND $x = 2")));
+                query(namingPolicy, Filters.expr("EXISTS(SELECT VALUE t FROM t IN c.tags WHERE t.$type = 1) AND $x = 2")));
     }
 
     // ---- page-by-page streaming ----

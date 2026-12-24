@@ -607,7 +607,7 @@ public class BigQueryGenericMappingTest extends BigQueryExecutorTestSupport {
         final var supplied = FieldValueList.of(List.of(verifyCell(text)), field);
         assertEquals(text, BigQueryExecutor.toEntity(field, supplied, TextRow.class).raw());
         assertEquals(text, BigQueryExecutor.toEntity(field, supplied, RawText.class).raw);
-        final var list = new ArrayList<Object>();
+        final var list = new ArrayList<>();
         list.add(Optional.of(list));
         final var loop = FieldValue.of(FieldValue.Attribute.PRIMITIVE, Map.of("nested", list));
         final var input = FieldValueList.of(List.of(loop), field);

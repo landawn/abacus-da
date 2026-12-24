@@ -99,6 +99,25 @@ class ValueWrappersTest {
     }
 
     @Test
+    void primitiveOptionalsGiveTheirBoxedContentOrNull() {
+        final List<Object> present = List.of(OptionalInt.of(1), java.util.OptionalLong.of(2), java.util.OptionalDouble.of(2.5), u.OptionalBoolean.of(true),
+                u.OptionalChar.of('c'), u.OptionalByte.of((byte) 3), u.OptionalShort.of((short) 4), u.OptionalInt.of(5), u.OptionalLong.of(6),
+                u.OptionalFloat.of(1.5f), u.OptionalDouble.of(3.5));
+        assertEquals(List.of(1, 2L, 2.5, true, 'c', (byte) 3, (short) 4, 5, 6L, 1.5f, 3.5),
+                present.stream().map(ValueWrappers::primitiveOptionalValue).toList());
+
+        for (final Object empty : List.of(OptionalInt.empty(), java.util.OptionalLong.empty(), java.util.OptionalDouble.empty(), u.OptionalBoolean.empty(),
+                u.OptionalChar.empty(), u.OptionalByte.empty(), u.OptionalShort.empty(), u.OptionalInt.empty(), u.OptionalLong.empty(), u.OptionalFloat.empty(),
+                u.OptionalDouble.empty())) {
+            assertNull(ValueWrappers.primitiveOptionalValue(empty));
+        }
+
+        assertSame(ValueWrappers.NOT_A_WRAPPER, ValueWrappers.primitiveOptionalValue(null));
+        assertSame(ValueWrappers.NOT_A_WRAPPER, ValueWrappers.primitiveOptionalValue(1));
+        assertSame(ValueWrappers.NOT_A_WRAPPER, ValueWrappers.primitiveOptionalValue(Optional.of(1)));
+    }
+
+    @Test
     void codecFailuresPassThroughUnmodified() {
         final IllegalArgumentException failure = new IllegalArgumentException("codec error");
         assertSame(failure, assertThrows(IllegalArgumentException.class, () -> ValueWrappers.unwrap(Holder.of("a"), v -> {

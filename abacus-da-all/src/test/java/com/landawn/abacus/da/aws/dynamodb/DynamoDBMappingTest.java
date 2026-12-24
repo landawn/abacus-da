@@ -38,28 +38,6 @@ public class DynamoDBMappingTest extends DynamoDBExecutorTestSupport {
     // Construction and configuration
 
     @Test
-    public void testToItem_CollectionDefaultNamingPolicy() {
-        TestEntity e1 = new TestEntity();
-        e1.setId("1");
-        TestEntity e2 = new TestEntity();
-        e2.setId("2");
-
-        List<Map<String, AttributeValue>> result = DynamoDBExecutor.toItem(List.of(e1, e2));
-        assertEquals(2, result.size());
-        assertEquals("1", result.get(0).get("id").getS());
-        assertEquals("2", result.get(1).get("id").getS());
-    }
-
-    @Test
-    public void testToItem_CollectionWithNamingPolicy_SnakeCase() {
-        TestEntity e = new TestEntity();
-        e.setFirstName("John");
-        List<Map<String, AttributeValue>> result = DynamoDBExecutor.toItem(List.of(e), NamingPolicy.SNAKE_CASE);
-        assertEquals(1, result.size());
-        assertEquals("John", result.get(0).get("first_name").getS());
-    }
-
-    @Test
     public void testToItemWithNamingPolicy() {
         TestEntity entity = new TestEntity();
         entity.setFirstName("John");
@@ -67,28 +45,6 @@ public class DynamoDBMappingTest extends DynamoDBExecutorTestSupport {
 
         assertNotNull(result);
         assertEquals("John", result.get("first_name").getS());
-    }
-
-    @Test
-    public void testToUpdateItem_CollectionDefaultNamingPolicy() {
-        TestEntity e1 = new TestEntity();
-        e1.setId("1");
-        TestEntity e2 = new TestEntity();
-        e2.setId("2");
-
-        List<Map<String, AttributeValueUpdate>> result = DynamoDBExecutor.toUpdateItem(List.of(e1, e2));
-        assertEquals(2, result.size());
-        assertEquals("1", result.get(0).get("id").getValue().getS());
-        assertEquals("2", result.get(1).get("id").getValue().getS());
-    }
-
-    @Test
-    public void testToUpdateItem_CollectionWithNamingPolicy_SnakeCase() {
-        TestEntity e = new TestEntity();
-        e.setFirstName("John");
-        List<Map<String, AttributeValueUpdate>> result = DynamoDBExecutor.toUpdateItem(List.of(e), NamingPolicy.SNAKE_CASE);
-        assertEquals(1, result.size());
-        assertEquals("John", result.get(0).get("first_name").getValue().getS());
     }
 
     // Attribute and key conversion

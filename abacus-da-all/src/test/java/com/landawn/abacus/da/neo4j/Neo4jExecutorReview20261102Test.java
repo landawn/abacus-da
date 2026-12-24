@@ -3,6 +3,8 @@ package com.landawn.abacus.da.neo4j;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -24,6 +26,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.neo4j.ogm.annotation.Id;
 import org.neo4j.ogm.annotation.NodeEntity;
+import org.neo4j.ogm.context.MappedRelationship;
 import org.neo4j.ogm.context.MappingContext;
 import org.neo4j.ogm.driver.Driver;
 import org.neo4j.ogm.model.GraphModel;
@@ -177,6 +180,43 @@ public class Neo4jExecutorReview20261102Test {
         session.clear();
 
         assertEquals(Arrays.asList(42L), new ArrayList<>(primaryIdToNativeId(session).values()));
+    }
+
+    /** The maps of a mapping context keep the size they grew to, so a session that held a large graph is not worth keeping. */
+    @Test
+    public void testSessionThatHeldALargeGraphIsNotPooled() {
+        final Session first = loadNodes(1024);
+        assertSame(first, loadNodes(1025));
+        assertNotSame(first, executor.call(session -> session));
+        assertTrue(((Neo4jSession) first).context().getRelationships().isEmpty());
+        assertNull(((Neo4jSession) first).context().getNodeEntity(1L));
+    }
+
+    @Test
+    public void testSessionThatHeldManyRelationshipsIsNotPooled() {
+        final Session first = executor.call(session -> {
+            for (long i = 0; i < 1025; i++) {
+                ((Neo4jSession) session).context().addRelationship(new MappedRelationship(i, "KNOWS", i + 1, null, KeyedNode.class, KeyedNode.class));
+            }
+
+            return session;
+        });
+
+        assertNotSame(first, executor.call(session -> session));
+    }
+
+    private Session loadNodes(final int count) {
+        final GraphModel[] rows = new GraphModel[count];
+        for (int i = 0; i < count; i++) {
+            rows[i] = graphRow(keyedNodeModel(i, "u-" + i, "n"));
+        }
+        when(request.execute(any(GraphModelRequest.class))).thenAnswer(invocation -> responseOf(rows));
+
+        return executor.call(session -> {
+            session.query(KeyedNode.class, "MATCH (n) RETURN n", Map.of()).forEach(node -> assertNotNull(node.uuid));
+
+            return session;
+        });
     }
 
     private static Map<?, ?> primaryIdToNativeId(final Session session) throws Exception {

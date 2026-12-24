@@ -14,7 +14,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 
 import org.apache.hadoop.hbase.client.Append;
 import org.apache.hadoop.hbase.client.Delete;
@@ -326,17 +328,51 @@ public class AnyRowMutationsTest extends TestBase {
         assertSame(append.val(), wrapped.getMutations().get(2));
         assertSame(inc.val(), wrapped.getMutations().get(3));
 
-        // Package-private generic AnyMutation<?> overload
-        final AnyMutation<?> generic = AnyPut.of("row1").addColumn("cf", "q5", "v5");
-        assertSame(wrapped, wrapped.add(generic));
-        assertEquals(5, wrapped.getMutations().size());
-
         // Null guards & row mismatch
         assertThrows(IllegalArgumentException.class, () -> wrapped.add((AnyPut) null));
         assertThrows(IllegalArgumentException.class, () -> wrapped.add((AnyDelete) null));
         assertThrows(IllegalArgumentException.class, () -> wrapped.add((AnyAppend) null));
         assertThrows(IllegalArgumentException.class, () -> wrapped.add((AnyIncrement) null));
-        assertThrows(IllegalArgumentException.class, () -> wrapped.add((AnyMutation<?>) null));
         assertThrows(IOException.class, () -> wrapped.add(AnyPut.of("other").addColumn("cf", "q", "v")));
+    }
+
+    @Test
+    public void testOfMutationList_batchesTheMutationsForTheirRow() throws IOException {
+        final Put put = new Put(Bytes.toBytes("row1")).addColumn(Bytes.toBytes("cf"), Bytes.toBytes("q"), Bytes.toBytes("v"));
+        final Delete delete = new Delete(Bytes.toBytes("row1")).addColumns(Bytes.toBytes("cf"), Bytes.toBytes("q2"));
+        final List<Mutation> source = new ArrayList<>(List.of(put, delete));
+
+        final AnyRowMutations batch = AnyRowMutations.of(source);
+        source.clear();
+
+        assertArrayEquals(Bytes.toBytes("row1"), batch.getRow());
+        assertEquals(2, batch.getMutations().size());
+        assertSame(put, batch.getMutations().get(0));
+        assertSame(delete, batch.getMutations().get(1));
+
+        assertThrows(IllegalArgumentException.class, () -> AnyRowMutations.of((List<Put>) null));
+        assertThrows(IllegalArgumentException.class, () -> AnyRowMutations.of(new ArrayList<>()));
+        assertThrows(IllegalArgumentException.class, () -> AnyRowMutations.of(Arrays.asList((Put) null, put)));
+        assertThrows(IllegalArgumentException.class, () -> AnyRowMutations.of(Arrays.asList(put, null)));
+        assertThrows(IOException.class, () -> AnyRowMutations.of(List.of(put, new Put(Bytes.toBytes("row2")))));
+    }
+
+    @Test
+    public void testOfNonMutationList_isStillARowKeyValue() {
+        final List<String> key = List.of("a", "b");
+        assertArrayEquals(Bytes.toBytes(com.landawn.abacus.util.N.stringOf(key)), AnyRowMutations.of(key).getRow());
+
+        final List<?> unknown = key;
+        assertArrayEquals(AnyRowMutations.of(key).getRow(), AnyRowMutations.of(unknown).getRow());
+        final List<?> batch = List.of(new Put(Bytes.toBytes("row1")));
+        assertThrows(IllegalArgumentException.class, () -> AnyRowMutations.of(batch));
+
+        // The elements are wrappers, not mutations: a batch passed by mistake must not become a text row key.
+        assertThrows(IllegalArgumentException.class, () -> AnyRowMutations.of(List.of(AnyPut.of("row1"))));
+
+        // A raw list binds to of(List<? extends Mutation>) unless it is cast.
+        @SuppressWarnings("rawtypes")
+        final List raw = key;
+        assertArrayEquals(AnyRowMutations.of(key).getRow(), AnyRowMutations.of((Object) raw).getRow());
     }
 }

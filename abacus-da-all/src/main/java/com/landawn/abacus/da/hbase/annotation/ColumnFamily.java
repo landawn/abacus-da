@@ -25,8 +25,9 @@ import java.lang.annotation.Target;
 /**
  * Chooses the HBase column family for a mapped class or field. The mapper uses a nonempty field
  * annotation first, then a nonempty class annotation. Without either, the formatted property name
- * becomes the family. A row key is stored separately from the cells. Its property needs both a
- * getter and a setter.
+ * becomes the family. A subclass uses the class annotation of its supertypes unless it has its own;
+ * an empty one on the subclass hides the inherited family. A row key is stored separately from the
+ * cells. Its property needs both a getter and a setter.
  *
  * <h2>Qualifiers</h2>
  * <ul>
@@ -42,8 +43,8 @@ import java.lang.annotation.Target;
  * <p>The default naming policy preserves camel case. With
  * {@link com.landawn.abacus.util.NamingPolicy#SNAKE_CASE}, a property named {@code emailAddress}
  * maps to {@code email_address:} without a family annotation and {@code info:email_address} in
- * family {@code info}. Give each writer a distinct family and qualifier. If two fields share a
- * cell, a reader cannot tell which field supplied the value.</p>
+ * family {@code info}. Give each field a distinct family and qualifier. Writing an entity whose
+ * fields put two values in the same cell throws an {@code IllegalArgumentException}.</p>
  *
  * <h2>Example</h2>
  * <p>This example builds a put in memory. The class-level family applies to the scalar fields.
