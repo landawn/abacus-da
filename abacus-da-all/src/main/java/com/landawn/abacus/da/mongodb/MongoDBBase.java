@@ -1056,8 +1056,11 @@ public abstract class MongoDBBase {
      * <p>This method converts a BSON object to a JSON string using MongoDB's codec registry.
      * For a plain map such as a {@link Document}, it reads the map and its nested maps and collections once in iteration order.
      * Ordinary map and collection values shared with a driver codec (for example, the value of {@code Filters.eq})
-     * use the same snapshot. For builders that iterate arguments directly, such as {@code Filters.in}, sharing requires
-     * the driver to expose its inputs to reflection. Circular or excessively nested filters raise a {@link ParsingException}.
+     * use the same snapshot. This also applies to a filter nested in a comparison or in the values of
+     * {@code Filters.in}, {@code Filters.nin}, {@code Filters.all}, {@code Updates.pushEach},
+     * {@code Updates.addEachToSet} or {@code Updates.pullAll}.
+     * Builders that iterate arguments directly, such as {@code Filters.in}, require reflective access to the driver's
+     * inputs for sharing. Circular or excessively nested filters raise a {@link ParsingException}.
      * It decodes a {@link BsonDocument} or the BSON produced by a driver-built filter, update, sort or projection
      * to a {@link Document} of plain Java values before conversion. A {@link BsonValue} or a
      * driver-built filter nested in a plain Map ({@code new Document("$or", List.of(Filters.eq("a", 1)))}) is rendered as the
@@ -1129,6 +1132,7 @@ public abstract class MongoDBBase {
         private static final Class<?> NOT = Filters.not(Filters.eq("x", 1)).getClass();
         private static final Class<?> ELEM_MATCH = Filters.elemMatch("x", Filters.eq("y", 1)).getClass();
         private static final Class<?> SIMPLE_ENCODING = Filters.eq("x", 1).getClass();
+        private static final Class<?> COMPARISON = Filters.ne("x", 1).getClass();
         private static final Class<?> PUSH_EACH = Updates.pushEach("x", List.of()).getClass();
         private static final Class<?> WITH_EACH = Updates.addEachToSet("x", List.of()).getClass();
         private static final Class<?> PULL_ALL = Updates.pullAll("x", List.of()).getClass();
@@ -1149,6 +1153,9 @@ public abstract class MongoDBBase {
         private static final Field ELEM_MATCH_FILTER = field(ELEM_MATCH, "val$filter");
         private static final Field ENCODING_NAME = field(SIMPLE_ENCODING, "fieldName");
         private static final Field ENCODING_VALUE = field(SIMPLE_ENCODING, "value");
+        private static final Field COMPARISON_NAME = field(COMPARISON, "fieldName");
+        private static final Field COMPARISON_OPERATOR = field(COMPARISON, "operatorName");
+        private static final Field COMPARISON_VALUE = field(COMPARISON, "value");
         // PushUpdate inherits fieldName, values and operator from WithEachUpdate; options is its own field.
         private static final Field EACH_NAME = fieldFromHierarchy(PUSH_EACH, "fieldName");
         private static final Field EACH_VALUES = fieldFromHierarchy(PUSH_EACH, "values");
@@ -1365,9 +1372,9 @@ public abstract class MongoDBBase {
             final Class<?> type = filter.getClass();
 
             if (type != FilterInputs.ITEMS && type != FilterInputs.AND && type != FilterInputs.OR_NOR && type != FilterInputs.NOT
-                    && type != FilterInputs.ELEM_MATCH && type != FilterInputs.SIMPLE_ENCODING && type != FilterInputs.PUSH_EACH
-                    && type != FilterInputs.WITH_EACH && type != FilterInputs.PULL_ALL && type != FilterInputs.COMPOSITE && type != FilterInputs.SIMPLE_UPDATE
-                    && type != FilterInputs.SIMPLE_BSON_KEY_VALUE && type != FilterInputs.PIPELINE_STAGE) {
+                    && type != FilterInputs.ELEM_MATCH && type != FilterInputs.SIMPLE_ENCODING && type != FilterInputs.COMPARISON
+                    && type != FilterInputs.PUSH_EACH && type != FilterInputs.WITH_EACH && type != FilterInputs.PULL_ALL && type != FilterInputs.COMPOSITE
+                    && type != FilterInputs.SIMPLE_UPDATE && type != FilterInputs.SIMPLE_BSON_KEY_VALUE && type != FilterInputs.PIPELINE_STAGE) {
                 return filter;
             }
 
@@ -1387,15 +1394,39 @@ public abstract class MongoDBBase {
             return result;
         }
 
+        private List<Object> builderValues(final Iterable<?> values, final int depth) {
+            // The driver calls toBsonDocument directly on Bson elements, bypassing the codec that shares their inputs.
+            // A plain field can share this list, so leave its original elements in the source snapshot.
+            final List<Object> source = elements(values);
+            List<Object> copy = source;
+
+            for (int i = 0; i < source.size(); i++) {
+                if (source.get(i) instanceof final Bson child) {
+                    final Bson snapshot = snapshotFilter(child, depth + 1);
+                    if (cut) {
+                        return List.of();
+                    }
+                    if (snapshot != child) {
+                        if (copy == source) {
+                            copy = new ArrayList<>(source);
+                        }
+                        copy.set(i, snapshot);
+                    }
+                }
+            }
+
+            return copy;
+        }
+
         private Bson copyFilter(final Bson filter, final Class<?> type, final int depth) {
             if (type == FilterInputs.ITEMS) {
                 if (FilterInputs.read(FilterInputs.NAME, filter) instanceof final String name
                         && FilterInputs.read(FilterInputs.OPERATOR, filter) instanceof final String operator
                         && FilterInputs.read(FilterInputs.VALUES, filter) instanceof final Iterable<?> values) {
                     return switch (operator) {
-                        case "$in" -> Filters.in(name, elements(values));
-                        case "$nin" -> Filters.nin(name, elements(values));
-                        case "$all" -> Filters.all(name, elements(values));
+                        case "$in" -> Filters.in(name, builderValues(values, depth));
+                        case "$nin" -> Filters.nin(name, builderValues(values, depth));
+                        case "$all" -> Filters.all(name, builderValues(values, depth));
                         default -> filter;
                     };
                 }
@@ -1434,23 +1465,29 @@ public abstract class MongoDBBase {
                         && FilterInputs.read(FilterInputs.ENCODING_VALUE, filter) instanceof final Bson child) {
                     return Filters.eq(name, snapshotFilter(child, depth + 1));
                 }
+            } else if (type == FilterInputs.COMPARISON) {
+                if (FilterInputs.read(FilterInputs.COMPARISON_NAME, filter) instanceof final String name
+                        && FilterInputs.read(FilterInputs.COMPARISON_OPERATOR, filter) instanceof final String operator
+                        && FilterInputs.read(FilterInputs.COMPARISON_VALUE, filter) instanceof final Bson child) {
+                    return encodeNestedValue(name, operator, snapshotFilter(child, depth + 1));
+                }
             } else if (type == FilterInputs.PUSH_EACH) {
                 final Object options = FilterInputs.read(FilterInputs.EACH_OPTIONS, filter);
 
                 if (FilterInputs.read(FilterInputs.EACH_NAME, filter) instanceof final String name
                         && FilterInputs.read(FilterInputs.EACH_VALUES, filter) instanceof final Iterable<?> values && options != null) {
-                    return Updates.pushEach(name, elements(values), (com.mongodb.client.model.PushOptions) options);
+                    return Updates.pushEach(name, builderValues(values, depth), (com.mongodb.client.model.PushOptions) options);
                 }
             } else if (type == FilterInputs.WITH_EACH) {
                 if (FilterInputs.read(FilterInputs.EACH_NAME, filter) instanceof final String name
                         && FilterInputs.read(FilterInputs.EACH_VALUES, filter) instanceof final Iterable<?> values
                         && "$addToSet".equals(FilterInputs.read(FilterInputs.EACH_OPERATOR, filter))) {
-                    return Updates.addEachToSet(name, elements(values));
+                    return Updates.addEachToSet(name, builderValues(values, depth));
                 }
             } else if (type == FilterInputs.PULL_ALL) {
                 if (FilterInputs.read(FilterInputs.PULL_ALL_NAME, filter) instanceof final String name
                         && FilterInputs.read(FilterInputs.PULL_ALL_VALUES, filter) instanceof final Iterable<?> values) {
-                    return Updates.pullAll(name, elements(values));
+                    return Updates.pullAll(name, builderValues(values, depth));
                 }
             } else if (type == FilterInputs.COMPOSITE) {
                 if (FilterInputs.read(FilterInputs.COMPOSITE_UPDATES, filter) instanceof final Iterable<?> updates) {
@@ -1470,7 +1507,7 @@ public abstract class MongoDBBase {
                 if (FilterInputs.read(FilterInputs.UPDATE_NAME, filter) instanceof final String name
                         && FilterInputs.read(FilterInputs.UPDATE_OPERATOR, filter) instanceof final String operator
                         && FilterInputs.read(FilterInputs.UPDATE_VALUE, filter) instanceof final Bson child) {
-                    return encodeSimpleUpdate(name, operator, snapshotFilter(child, depth + 1));
+                    return encodeNestedValue(operator, name, snapshotFilter(child, depth + 1));
                 }
             } else if (type == FilterInputs.SIMPLE_BSON_KEY_VALUE) {
                 if (FilterInputs.read(FilterInputs.KEY_VALUE_NAME, filter) instanceof final String name
@@ -1494,16 +1531,16 @@ public abstract class MongoDBBase {
             return filter;
         }
 
-        /** A SimpleUpdate (for example {@code Updates.pull(field, Bson)}) whose Bson value must be snapshotted. */
-        private Bson encodeSimpleUpdate(final String fieldName, final String operator, final Bson value) {
+        /** Comparisons nest the operator under the field, while updates nest the field under the operator. */
+        private Bson encodeNestedValue(final String outerName, final String innerName, final Bson value) {
             return new Bson() {
                 @Override
                 public <TDocument> BsonDocument toBsonDocument(final Class<TDocument> documentClass, final CodecRegistry registry) {
                     final BsonDocumentWriter writer = new BsonDocumentWriter(new BsonDocument());
                     writer.writeStartDocument();
-                    writer.writeName(operator);
+                    writer.writeName(outerName);
                     writer.writeStartDocument();
-                    writer.writeName(fieldName);
+                    writer.writeName(innerName);
                     writeEncodedValue(writer, value, registry);
                     writer.writeEndDocument();
                     writer.writeEndDocument();
@@ -1596,7 +1633,9 @@ public abstract class MongoDBBase {
     }
 
     private static ParsingException parsingCause(final Throwable error) {
-        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+        // Third-party codecs may throw exceptions whose cause chain loops back to an earlier exception.
+        final Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>(4));
+        for (Throwable cause = error; cause != null && seen.add(cause); cause = cause.getCause()) {
             if (cause instanceof final ParsingException parsing) {
                 return parsing;
             }
@@ -2742,15 +2781,24 @@ public abstract class MongoDBBase {
      * A property, element or record component of a {@link BsonValue} class (such as {@code BsonInt64}, {@code BsonString},
      * {@code BsonValue} or {@code BsonDocument}, which the driver stores as the plain BSON value it holds) receives the stored
      * value encoded into that class, as by {@link #convertBsonValue(Object, Class)}
-     * (an int32 read into a {@code BsonInt64} property becomes a {@code BsonInt64}). Embedded documents,
-     * including typed container elements, use the same String or ObjectId identifier mapping as the outer
-     * document. A mutable bean uses the identifier setter selected by the writer, including an explicit
-     * registration or a conventional {@code id} setter. If the class has no such setter, the declared
+     * (an int32 read into a {@code BsonInt64} property becomes a {@code BsonInt64}).</p>
+     *
+     * <p>When an embedded {@link BsonDocument} or {@link RawBsonDocument} supplies a bean or record,
+     * each field is decoded according to the declared property type. A {@code BsonString} cannot supply a bean
+     * or map even when its text resembles JSON. Native values in properties and typed containers such as
+     * {@code Map<String, Integer>} and {@code List<String>} supply their Java values, with BSON null mapped to
+     * {@code null}. Positions that accept the native value, such as {@code BsonDocument}, {@code Object},
+     * {@code List<BsonValue>} (including {@code BsonNull}), {@code Map<String, Object>} or
+     * {@code Document}, hold it unchanged. Embedded documents, including typed container elements, use the same
+     * String or ObjectId identifier mapping as the outer document. A mutable bean uses the identifier
+     * setter selected by the writer, including an explicit registration or a conventional {@code id} setter.
+     * If the class has no such setter, the declared
      * type argument of an embedded {@code Product<T>} with an {@code @Id T code} property determines
      * whether {@code _id} supplies a String or an ObjectId. The embedded document's own field for that
      * property, including an alias or an explicit null, takes precedence over {@code _id}.
      * For a String or ObjectId identifier, a value wrapper in a supplied document contributes
-     * its content. An empty wrapper supplies no identifier. Documents and arrays are rejected as
+     * its content. A native scalar such as {@link BsonString} supplies its decoded value.
+     * An empty wrapper or a BSON null supplies no identifier. Documents and arrays are rejected as
      * scalar identifiers, except that a 12-byte array is read as the {@code ObjectId} it holds. A {@link Binary}
      * {@code _id} (such as a stored UUID) supplies a String identifier with the text a String property
      * receives for it. Use a document or map row to retain a structured identifier.
@@ -2867,7 +2915,7 @@ public abstract class MongoDBBase {
     private static <T> T toEntity(final Map<?, ?> fields, final Class<T> rowType, final PropConversions propConversions, final boolean embedded,
             final ReadPath path) throws IllegalArgumentException, RuntimeException {
         final ParserUtil.BeanInfo beanInfo = ParserUtil.getBeanInfo(rowType);
-        final Map<String, Object> doc = documentFields(fields);
+        final Map<String, Object> doc = beanFields(fields, rowType);
         final Object storedId = doc.get(_ID);
         // A specialized String or ObjectId identifier takes precedence over a formatted _id alias.
         // Ordinary property assignment still receives the original field from doc.
@@ -2975,7 +3023,10 @@ public abstract class MongoDBBase {
     // _id. Calling toString on a document would depend on the map implementation and can recurse forever.
     private static Object scalarIdentifier(final Object value, final Class<?> idClass) {
         final Object content = ValueWrappers.unwrap(value);
-        final Object stored = content instanceof final BsonObjectId nativeId ? nativeId.getValue() : content;
+        // BsonString.toString() includes the wrapper's class name and is not the stored identifier.
+        final Object stored = content instanceof final BsonObjectId nativeId ? nativeId.getValue()
+                : content instanceof final BsonValue nativeValue && !nativeValue.isDocument() && !nativeValue.isArray() ? decodedField(nativeValue, idClass)
+                        : content;
         if (stored == null) {
             return null;
         }
@@ -3222,11 +3273,18 @@ public abstract class MongoDBBase {
 
     /**
      * Applies MongoDB conversions before the property setter's ordinary Java type conversion.
+     * A native scalar or structure is first decoded as the driver would decode it, see {@link #decodedNativeValue}.
      * A direct property can use the root's cached rule. A dotted leaf needs the path's own
      * resolved type, since the declaring class alone can lose an inherited binding.
      */
-    private static Object convertProperty(final Object value, final PropInfo propInfo, final PropertyBinding binding, final PropertyRead rule,
+    private static Object convertProperty(final Object source, final PropInfo propInfo, final PropertyBinding binding, final PropertyRead rule,
             final boolean nestedProperty, final boolean constructorArgument, final ReadPath path) {
+        // The setter would read a BsonString through its getters, as the text {"value": "x"}.
+        final Object value = decodedNativeValue(source, binding != null ? binding.type() : propInfo.jsonXmlType);
+        if (value == null) {
+            return null;
+        }
+
         final java.lang.reflect.Type declaredType = ownerDeclaration(binding, rule);
         final Type<?> propType = nestedProperty ? ContainerTypes.iterableAsList(propInfo.jsonXmlType)
                 : rule != null && rule.iterableListType() != null ? rule.iterableListType() : propInfo.jsonXmlType;
@@ -4436,9 +4494,11 @@ public abstract class MongoDBBase {
         return toDeclaredElement(element, type, reflectType, null);
     }
 
-    private static Object toDeclaredElement(final Object element, final Type<?> type, final java.lang.reflect.Type reflectType, final ReadPath parent)
+    private static Object toDeclaredElement(final Object source, final Type<?> type, final java.lang.reflect.Type reflectType, final ReadPath parent)
             throws IllegalArgumentException, RuntimeException {
         final Class<?> cls = type.javaType();
+        // The entries of a BsonDocument read as a Map<String, Integer> are still native here.
+        final Object element = decodedNativeValue(source, type);
 
         if (element == null || cls == Object.class) {
             return element;
@@ -4478,7 +4538,7 @@ public abstract class MongoDBBase {
             if (cls.isInstance(element)) {
                 return element;
             }
-            final Map<String, Object> map = documentFields(fields);
+            final Map<String, Object> map = beanFields(fields, cls);
             // Mapped as a bean, the legacy {code, scope} document of a Code or CodeWithScope would lose its scope.
             final CodeWithScope codeWithScope = legacyCodeWithScope(map, cls);
 
@@ -5127,8 +5187,9 @@ public abstract class MongoDBBase {
      *       value that is no decimal number, or one out of range ({@code "1e6145"}), is rejected.</li>
      *   <li><b>Driver values.</b> A {@link BsonRegularExpression} requested as a {@link Pattern} is compiled with its options as
      *       flags, and a {@link BsonTimestamp} requested as a {@link BSONTimestamp} keeps its seconds and increment. Other BSON
-     *       values ({@link Code}, {@link Symbol}, a {@link BsonValue}) are not unwrapped, and a single BSON value requested as
-     *       a map or a bean class, or as an array of one, is rejected.</li>
+     *       values ({@link Code}, {@link Symbol}, a {@link BsonValue}) are not unwrapped, except that a native scalar in a
+     *       typed container, or requested as an object array of a Java type, is read as the Java value it represents. A
+     *       single BSON value requested as a map or a bean class, or as an array of one, is rejected.</li>
      *   <li><b>{@link BsonValue} classes.</b> A Java value is encoded as a {@link Document} field holding it is written, and the
      *       result is returned when it is of the requested class. A number also converts between the numeric BSON classes by the
      *       rules of the corresponding Java type: a fraction is dropped ({@code 5.5} as {@code BsonInt64} is {@code 5}), and a
@@ -5197,6 +5258,15 @@ public abstract class MongoDBBase {
                 // does for a Long[]. An Object[] holds the wrapper itself.
                 final Object content = ValueWrappers.unwrap(value);
                 return content == null ? null : convertBsonValue(content, targetType, path);
+            }
+            if (value instanceof BsonValue && isBsonValueType(value) && Object[].class.isAssignableFrom(targetType)) {
+                // The one element of a typed array. Wrapping the native value first would let the element
+                // conversion drop the fraction of a BsonDouble that an Integer[] rejects as a Double.
+                final Object decoded = decodedNativeValue(value, N.typeOf(targetType));
+                // A BsonTimestamp or BsonUndefined has no Java form: the driver decodes it to an equal native value.
+                if (!(decoded instanceof BsonValue)) {
+                    return convertBsonValue(decoded, targetType, path);
+                }
             }
             // Before any other rule, so that an unreadable TimeZone subclass (SimpleTimeZone) is rejected alike whatever the
             // value.
@@ -6333,6 +6403,22 @@ public abstract class MongoDBBase {
         }
     }
 
+    private static Map<String, Object> beanFields(final Map<?, ?> fields, final Class<?> rowType) {
+        if (fields instanceof final BsonDocument nativeRow) {
+            if (!isBeanRowType(rowType)) {
+                // Legacy scalar documents (e.g. CodeWithScope) have their own Java field readers.
+                return decodedRow(nativeRow, rowType);
+            }
+            // Validate even unmapped fields, but let each property decide whether to decode its value.
+            // Decoding the whole document would erase BsonNull and let JSON-looking BsonStrings
+            // masquerade as documents. Raw BSON bytes cannot contain a reference cycle.
+            if (!(nativeRow instanceof RawBsonDocument)) {
+                checkAcyclicBsonValue(nativeRow, rowType);
+            }
+        }
+        return documentFields(fields);
+    }
+
     /**
      * Decodes a native row like the Document the driver returns by default. Its BsonValue fields would otherwise be read
      * through their getters, a BsonString as the text {@code {"value": "x"}} of a String property.
@@ -6369,6 +6455,34 @@ public abstract class MongoDBBase {
         }
 
         return field;
+    }
+
+    /**
+     * Decodes a native value for a property, element or map value of the declared {@code type}, so that it is converted
+     * like the Java value the driver's Document holds for it. A {@code BSON null} becomes {@code null}.
+     *
+     * <p>A value the type accepts as it is stays native (an {@code Object} or {@code BsonValue} position). So does a
+     * document or array read into a map, collection, object array or bean, and the content of a value wrapper: these are
+     * converted one entry at a time, by the declared type of each entry, which may itself be a BSON class.</p>
+     */
+    private static Object decodedNativeValue(final Object value, final Type<?> type) {
+        if (!(value instanceof final BsonValue nativeValue)) {
+            return value;
+        } else if (ValueWrappers.isObjectWrapperClass(type.javaType())) {
+            // A stored null leaves a Nullable<Long> absent, unless the wrapper can hold the BsonNull itself.
+            return nativeValue.isNull() && isDeclaredWrapper(type) && !unwrapValueWrappers(type).javaType().isAssignableFrom(BsonNull.class) ? null : value;
+        }
+
+        final boolean structure = nativeValue.isDocument() || nativeValue.isArray();
+        if (!structure && !nativeValue.isNull()) {
+            // Keep the BSON kind until document validation, including for a singleton list of beans.
+            // Unwrapping a BsonString first would let JSON-looking text supply a document.
+            final Type<?> target = TypedJson.singletonTarget(type);
+            if (target != null && (Map.class.isAssignableFrom(target.javaType()) || isBeanRowType(target.javaType()))) {
+                return value;
+            }
+        }
+        return structure && (type.isMap() || type.isCollection() || type.isObjectArray() || type.isBean()) ? value : decodedField(nativeValue, type.javaType());
     }
 
     /**

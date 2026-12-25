@@ -26,8 +26,11 @@ import com.landawn.abacus.annotation.Internal;
 public final class UdtFieldValueException extends IllegalArgumentException {
     private static final long serialVersionUID = 1L;
 
-    private final String fieldPath; // null: the rejection itself, not yet a field's
-    private final String detail; // the rejection's own message
+    /** Dotted path from the enclosing UDT to the rejected value, or {@code null} before a field is associated with it. */
+    private final String fieldPath;
+
+    /** Original reason for rejection, without the field path or bind parameter description. */
+    private final String detail;
 
     /**
      * Creates the rejection of a value whose field path is not known yet.

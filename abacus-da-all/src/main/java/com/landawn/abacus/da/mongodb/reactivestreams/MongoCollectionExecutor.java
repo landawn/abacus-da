@@ -118,8 +118,8 @@ import reactor.core.publisher.Mono;
  *   <li><strong>Long-lived Streams:</strong> {@link #watch()} returns a cold but long-lived
  *       {@link ChangeStreamPublisher} that opens its change-stream cursor on subscription and does not
  *       naturally complete; cancel the subscription to close the cursor.</li>
- *   <li><strong>Single-Value Operations:</strong> {@code Mono} for at-most-one result; empty Mono indicates
- *       "no match"</li>
+ *   <li><strong>Single-Value Operations:</strong> A {@code Mono} emits at most one result. A field lookup can
+ *       complete empty both when no document matches and when the selected value converts to {@code null}.</li>
  *   <li><strong>Multi-Value Streams:</strong> {@code Flux} for result sets, backed by a server-side cursor</li>
  *   <li><strong>No {@code null} Elements:</strong> Reactive Streams forbids {@code null} elements, so a row or value that
  *       converts to {@code null} is skipped by a {@code Flux} and makes a {@code Mono} complete empty (the blocking
@@ -1982,17 +1982,15 @@ public final class MongoCollectionExecutor {
      * {@linkplain MongoDBBase##date-time Date-Time Conversion});
      * text enclosed in {@code [...]} requested as an array type whose elements accept text (such as {@code String[]} or
      * {@code Object[]}) is parsed as the JSON array text earlier versions stored for an array ({@code "[a, b]"} becomes
-     * {@code {"a", "b"}} and {@code "[]"} an empty array; text that does not parse becomes the single element);
-     * an embedded document requested as a bean class is read as the embedded document of a bean property is read (the
-     * elements of a {@code List<Long>} property become {@code Long}s, a {@code LocalDate} property is read in UTC, a
-     * {@code String} or {@code ObjectId} id property takes the document's own {@code id} field, if any, over its {@code _id}),
-     * and an array of embedded documents requested as a bean array likewise element by element; other values use
-     * {@link com.landawn.abacus.util.N#convert(Object, Class)}.
-     * This is the underlying method delegated to by the
-     * primitive-wrapper convenience overloads ({@link #queryForBoolean}, {@link #queryForInt}, etc.).
-     * A dotted {@code propName} such as {@code "address.city"} reads the nested value; a dotted path that traverses a
-     * non-null value that is not a {@link Document} (such as an array) fails with a {@link ClassCastException} signalled
-     * through the publisher.</p>
+     * {@code {"a", "b"}} and {@code "[]"} an empty array; text that does not parse becomes the single element).</p>
+     *
+     * <p>For a bean or bean array, each document follows the
+     * {@linkplain MongoDBBase#toEntity(Document, Class) embedded-document rules}. These convert typed properties
+     * such as {@code List<Long>} and give an embedded bean's own {@code id} field precedence over {@code _id}
+     * for String or ObjectId identifiers. Other values use {@link com.landawn.abacus.util.N#convert(Object, Class)}.</p>
+     *
+     * <p>A dotted {@code propName} such as {@code "address.city"} reads a nested value. If a path crosses a
+     * non-null value other than a {@link Document}, such as an array, the publisher signals {@link ClassCastException}.</p>
      *
      * <p><b>Empty vs. present semantics:</b> the returned {@code Mono} completes <i>empty</i> when no
      * document matches the filter, or when a matching document's named field is absent or BSON null (or

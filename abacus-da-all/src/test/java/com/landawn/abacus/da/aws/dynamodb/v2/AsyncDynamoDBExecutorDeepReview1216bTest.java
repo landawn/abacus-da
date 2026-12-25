@@ -62,6 +62,29 @@ public class AsyncDynamoDBExecutorDeepReview1216bTest {
 
     private static final String TABLE = "T";
 
+    @Test
+    void cancellationDuringTheNextDispatchAlsoCancelsTheNewRequest() {
+        final var client = mock(DynamoDbAsyncClient.class);
+        final var request = QueryRequest.builder().tableName(TABLE).build();
+        final var next = Map.of("id", AttributeValue.fromS("cursor"));
+        final var first = new CompletableFuture<QueryResponse>();
+        final var second = new CompletableFuture<QueryResponse>();
+        when(client.query(request)).thenReturn(first);
+        try (var executor = new AsyncDynamoDBExecutor(client, Runnable::run)) {
+            final var rows = executor.list(request);
+            // The first page is finished, but query() has not yet handed back the next page's future.
+            // Cancelling here exercises that interval deterministically without a thread or a sleep.
+            when(client.query(request.copy(builder -> builder.exclusiveStartKey(next)))).thenAnswer(call -> {
+                rows.cancel(true);
+                return second;
+            });
+            first.complete(QueryResponse.builder().lastEvaluatedKey(next).build());
+            assertTrue(rows.isCancelled());
+            assertTrue(second.isCancelled());
+            verify(client, times(2)).query(any(QueryRequest.class));
+        }
+    }
+
     /**
      * {@code Mapper.updateItem(T)} and {@code updateItem(T, String)} are upserts, as the v1 mapper documents: the request carries
      * no condition, so DynamoDB creates the item when no item has the key.

@@ -25,6 +25,7 @@ import org.junit.jupiter.api.Test;
 import com.amazonaws.services.dynamodbv2.model.AttributeValue;
 import com.amazonaws.services.dynamodbv2.model.QueryResult;
 import com.landawn.abacus.annotation.Entity;
+import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.ImmutableCollection;
 
 import software.amazon.awssdk.core.SdkBytes;
@@ -173,6 +174,70 @@ public class DynamoDBInheritedContainerTest {
     }
 
     @Test
+    void repeatedGenericMapClassesStillReachTheirSdkLeafType() {
+        final LegacyValues legacy = new LegacyValues(new Reversed<>());
+        final AttributeValue binary = new AttributeValue().withB(ByteBuffer.wrap(new byte[] { 1, 2 }));
+        legacy.attributes().computeIfAbsent("group", key -> new Reversed<>()).put("reading", binary);
+        assertEquals(legacy, DynamoDBExecutor.toEntity(DynamoDBExecutor.toItem(legacy), LegacyValues.class));
+
+        final SdkValues sdk = new SdkValues(new Reversed<>(), new Reversed<>());
+        final var number = software.amazon.awssdk.services.dynamodb.model.AttributeValue.fromN("1.00");
+        sdk.attributes().computeIfAbsent("group", key -> new Reversed<>()).put("reading", number);
+        sdk.binaries().computeIfAbsent("group", key -> new Reversed<>()).put("reading", SdkBytes.fromByteArray(new byte[] { 1, 2 }));
+        final var item = com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toItem(sdk);
+        assertEquals(sdk, com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toEntity(item, SdkValues.class));
+    }
+
+    public static class Groups<T> extends ArrayList<Reversed<T, String>> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public static class LegacyReadings extends ArrayList<Reversed<AttributeValue, String>> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public record LegacyGroups(Reversed<LegacyReadings, String> values) {
+    }
+
+    public record SdkGroups(Reversed<Groups<software.amazon.awssdk.services.dynamodb.model.AttributeValue>, String> values,
+            Reversed<Groups<SdkBytes>, String> bytes) {
+    }
+
+    private static <T> Reversed<Groups<T>, String> grouped(final T value) {
+        final Reversed<Groups<T>, String> result = new Reversed<>();
+        final Reversed<T, String> reading = new Reversed<>();
+        reading.put("reading", value);
+        result.computeIfAbsent("group", key -> new Groups<>()).add(reading);
+        return result;
+    }
+
+    @Test
+    void inheritedListElementsCanIntroduceTheSameMapClassAgain() {
+        final LegacyGroups legacy = new LegacyGroups(new Reversed<>());
+        final Reversed<AttributeValue, String> reading = new Reversed<>();
+        reading.put("reading", new AttributeValue().withB(ByteBuffer.wrap(new byte[] { 1, 2 })));
+        legacy.values().computeIfAbsent("group", key -> new LegacyReadings()).add(reading);
+        assertEquals(legacy, DynamoDBExecutor.toEntity(DynamoDBExecutor.toItem(legacy), LegacyGroups.class));
+
+        final var number = software.amazon.awssdk.services.dynamodb.model.AttributeValue.fromN("1.00");
+        final SdkGroups sdk = new SdkGroups(grouped(number), grouped(SdkBytes.fromByteArray(new byte[] { 1, 2 })));
+        final var item = com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toItem(sdk);
+        final var result = com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toEntity(item, SdkGroups.class);
+        assertEquals("1.00", result.values().get("group").getFirst().get("reading").n());
+        assertEquals(sdk, result);
+    }
+
+    public static class Expanding<T> extends ArrayList<Expanding<List<T>>> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    @Test
+    void recursiveAndExpandingContainersHaveNoStoredScalarType() {
+        assertEquals(Object.class, DynamoDBExecutorBase.storedElementClass(Type.of(Nodes.class)));
+        assertEquals(Object.class, DynamoDBExecutorBase.storedElementClass(Type.of(Expanding.class)));
+    }
+
+    @Test
     void aSingleBlobInATypedArrayRowSuppliesOneWholeBinaryElement() {
         final byte[] bytes = { 0, 11, 22, 0 };
         final ByteBuffer source = ByteBuffer.wrap(bytes, 1, 2).asReadOnlyBuffer();
@@ -256,6 +321,13 @@ public class DynamoDBInheritedContainerTest {
     }
 
     public record Repeated(Wrapped<Wrapped<Member>> values) {
+    }
+
+    public record LegacyValues(Reversed<Reversed<AttributeValue, String>, String> attributes) {
+    }
+
+    public record SdkValues(Reversed<Reversed<software.amazon.awssdk.services.dynamodb.model.AttributeValue, String>, String> attributes,
+            Reversed<Reversed<SdkBytes, String>, String> binaries) {
     }
 
     public static class Wrapped<T> extends ArrayList<Optional<T>> {

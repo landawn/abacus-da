@@ -2363,7 +2363,7 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
 
         final ScanRequest scanRequest = ScanRequest.builder()
                 .tableName(tableName)
-                .attributesToGet(N.isEmpty(attributesToGet) ? null : attributesToGet)
+                .attributesToGet(scanAttributes(attributesToGet))
                 .scanFilter(scanFilter)
                 .build();
 

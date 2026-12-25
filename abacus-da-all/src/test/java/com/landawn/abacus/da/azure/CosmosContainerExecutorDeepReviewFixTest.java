@@ -188,8 +188,11 @@ public class CosmosContainerExecutorDeepReviewFixTest extends MockitoTestBase {
                         where(SNAKE, PlainItem.class, Filters.expr("[fn(x).firstName] = ['y']"))),
                 () -> assertEquals("SELECT * FROM PLAIN_ITEM c WHERE [fn(c.X).FIRST_NAME] = ['y']",
                         where(SCREAMING, PlainItem.class, Filters.expr("[fn(x).firstName] = ['y']"))),
-                () -> assertEquals("SELECT * FROM plain_item c WHERE [{a: 1}.first_name] = ['y']",
+                // A member of an object literal keeps its spelling, like the literal's keys and like the same text outside an array
+                () -> assertEquals("SELECT * FROM plain_item c WHERE [{a: 1}.firstName] = ['y']",
                         where(SNAKE, PlainItem.class, Filters.expr("[{a: 1}.firstName] = ['y']"))),
+                () -> assertEquals("SELECT * FROM plain_item c WHERE {a: 1}.firstName = 'y'",
+                        where(SNAKE, PlainItem.class, Filters.expr("{a: 1}.firstName = 'y'"))),
                 () -> assertEquals("SELECT * FROM plain_item c WHERE [[1]] = c.matrix AND (c.x).first_name = 'y'",
                         where(SNAKE, PlainItem.class, Filters.expr("[[1]] = matrix AND (x).firstName = 'y'"))),
                 // Selected array literal containing fn(x).firstName gets mapped and keyed by its selected text

@@ -37,6 +37,9 @@ class BigQuerySuppliedIterableTest extends BigQueryExecutorTestSupport {
     public record Numbers(Iterable<Long> values) {
     }
 
+    public record Untyped(List<Object> values) {
+    }
+
     public record Wrapped(Optional<Iterable<Long>> values) {
     }
 
@@ -230,11 +233,9 @@ class BigQuerySuppliedIterableTest extends BigQueryExecutorTestSupport {
         assertEquals(3, source.limit());
     }
 
-    @Test
-    void detectingDecodedBytesDoesNotTraverseTheOriginalListTwice() {
-        final var data = ByteBuffer.wrap(new byte[] { 1, 2 });
-        final Iterable<Object> values = once(data, null);
-        final List<Object> supplied = new AbstractList<>() {
+    private static List<Object> sequentialList(final Object... items) {
+        final Iterable<Object> values = once(items);
+        return new AbstractList<>() {
             @Override
             public Object get(final int index) {
                 throw new AssertionError("Expected sequential reads");
@@ -242,7 +243,7 @@ class BigQuerySuppliedIterableTest extends BigQueryExecutorTestSupport {
 
             @Override
             public int size() {
-                return 2;
+                return items.length;
             }
 
             @Override
@@ -250,8 +251,27 @@ class BigQuerySuppliedIterableTest extends BigQueryExecutorTestSupport {
                 return values.iterator();
             }
         };
-        final var result = BigQueryExecutor.toEntity(REPEATED, row(supplied), Blobs.class);
+    }
+
+    @Test
+    void detectingDecodedBytesDoesNotTraverseTheOriginalListTwice() {
+        final var data = ByteBuffer.wrap(new byte[] { 1, 2 });
+        final var result = BigQueryExecutor.toEntity(REPEATED, row(sequentialList(data, null)), Blobs.class);
         assertIterableEquals(Arrays.asList(data, null), result.values());
+    }
+
+    @Test
+    void repeatedNumbersKeepTheirPrefixWhenTheFastPathEncountersAManualValue() {
+        final var fields = FieldList.of(fixBqRepeatedField("values", StandardSQLTypeName.INT64));
+        final var values = sequentialList(verifyCell("1"), 2L, verifyCell("3"));
+        assertIterableEquals(List.of(1L, 2L, 3L), BigQueryExecutor.toEntity(fields, row(values), Numbers.class).values());
+    }
+
+    @Test
+    void repeatedRecordsAreValidatedDuringTheOnlyTraversal() {
+        final var fields = FieldList.of(verifyRepeatedStruct("values", FieldList.of(Field.of("n", StandardSQLTypeName.INT64))));
+        final var values = sequentialList(fixBqRecord(verifyCell("1")), fixBqRecord(verifyCell("2")));
+        assertEquals(List.of(Map.of("n", "1"), Map.of("n", "2")), BigQueryExecutor.toEntity(fields, row(values), Untyped.class).values());
     }
 
     @Test

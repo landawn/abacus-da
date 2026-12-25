@@ -298,6 +298,7 @@ class StoredJsonTest {
         assertFalse(StoredJson.hasDynamicTokens("It is NaN"));
         assertFalse(StoredJson.hasDynamicTokens("InfinityPool"));
         assertFalse(StoredJson.hasDynamicTokens("{\"text\":\"unclosed"));
+        assertFalse(StoredJson.hasDynamicTokens("{\"text\":\"NaN\\"));
         assertTrue(StoredJson.hasDynamicTokens("[NaN]"));
         assertTrue(StoredJson.hasDynamicTokens("[-Infinity]"));
         assertTrue(StoredJson.hasDynamicTokens("{a:NaN}"));

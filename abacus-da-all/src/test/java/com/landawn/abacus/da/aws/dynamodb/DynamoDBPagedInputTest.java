@@ -2,6 +2,9 @@ package com.landawn.abacus.da.aws.dynamodb;
 
 import static com.amazonaws.services.dynamodbv2.datamodeling.DynamoDBMapperConfig.PaginationLoadingStrategy.ITERATION_ONLY;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -65,6 +68,29 @@ class DynamoDBPagedInputTest {
         };
     }
 
+    @Test
+    void legacyInConditionsConsumeIterationOnlyValuesOnce() {
+        final List<String> ids = List.of("a", "b");
+        final var expected = List.of(new AttributeValue("a"), new AttributeValue("b"));
+        assertEquals(expected, DynamoDBExecutor.Filters.in("id", page(ITERATION_ONLY, ids, false)).get("id").getAttributeValueList());
+
+        final var builder = DynamoDBExecutor.Filters.builder().in("id", page(ITERATION_ONLY, ids, false));
+        assertThrows(IllegalArgumentException.class, () -> builder.in("id", page(ITERATION_ONLY, List.of(), false)));
+        assertEquals(expected, builder.build().get("id").getAttributeValueList());
+    }
+
+    @Test
+    void sdkV2InConditionsConsumeIterationOnlyValuesOnce() {
+        final List<String> ids = List.of("a", "b");
+        final var expected = List.of(fromS("a"), fromS("b"));
+        final var filter = com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.Filters.in("id", page(ITERATION_ONLY, ids, false));
+        assertEquals(expected, filter.get("id").attributeValueList());
+
+        final var builder = com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.Filters.builder().in("id", page(ITERATION_ONLY, ids, false));
+        assertThrows(IllegalArgumentException.class, () -> builder.in("id", page(ITERATION_ONLY, List.of(), false)));
+        assertEquals(expected, builder.build().get("id").attributeValueList());
+    }
+
     @ParameterizedTest
     @EnumSource(PaginationLoadingStrategy.class)
     void aWindowSkipsWithoutDecodingAndDoesNotRequestTheNextPage(final PaginationLoadingStrategy strategy) {
@@ -78,6 +104,38 @@ class DynamoDBPagedInputTest {
         when(result.getItems()).thenReturn(page(strategy, items, true));
         assertTrue(DynamoDBExecutor.extractData(result, 0, 0).isEmpty());
         assertEquals(List.of("a"), DynamoDBExecutor.extractData(result, 1, 1).getColumn("id"));
+    }
+
+    @Test
+    void scanConsumesAnIterationOnlyProjectionOnceAndOmitsAnEmptyProjection() throws Exception {
+        final List<String> names = List.of("id", "name");
+        final AmazonDynamoDBClient legacy = mock(AmazonDynamoDBClient.class);
+        final DynamoDbClient sync = mock(DynamoDbClient.class);
+        final DynamoDbAsyncClient async = mock(DynamoDbAsyncClient.class);
+        when(async.scan(any(software.amazon.awssdk.services.dynamodb.model.ScanRequest.class)))
+                .thenReturn(CompletableFuture.completedFuture(software.amazon.awssdk.services.dynamodb.model.ScanResponse.builder().build()));
+
+        try (DynamoDBExecutor db = new DynamoDBExecutor(legacy);
+             var sdk = new com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor(sync);
+             var futureDb = sdk.async(async)) {
+            for (final List<String> projection : List.of(names, List.<String> of())) {
+                assertTrue(db.scan("users", page(ITERATION_ONLY, projection, false)).toList().isEmpty());
+                assertTrue(sdk.scan("users", page(ITERATION_ONLY, projection, false)).toList().isEmpty());
+                assertTrue(futureDb.scan("users", page(ITERATION_ONLY, projection, false)).get(5, TimeUnit.SECONDS).toList().isEmpty());
+            }
+
+            final ArgumentCaptor<ScanRequest> legacyRequests = ArgumentCaptor.captor();
+            verify(legacy, times(2)).scan(legacyRequests.capture());
+            assertEquals(names, legacyRequests.getAllValues().getFirst().getAttributesToGet());
+            assertNull(legacyRequests.getAllValues().getLast().getAttributesToGet());
+
+            final ArgumentCaptor<software.amazon.awssdk.services.dynamodb.model.ScanRequest> requests = ArgumentCaptor.captor();
+            verify(sync, times(2)).scan(requests.capture());
+            verify(async, times(2)).scan(requests.capture());
+            assertEquals(names, requests.getAllValues().getFirst().attributesToGet());
+            assertFalse(requests.getAllValues().get(1).hasAttributesToGet());
+            assertEquals(requests.getAllValues().subList(0, 2), requests.getAllValues().subList(2, 4));
+        }
     }
 
     @Test

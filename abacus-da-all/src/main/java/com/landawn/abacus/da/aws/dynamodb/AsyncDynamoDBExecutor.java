@@ -1754,9 +1754,8 @@ public final class AsyncDynamoDBExecutor {
      *                    attribute becomes a column whose values are converted as by {@link DynamoDBExecutor#toMap(Map)}
      *                    (for example, numbers are materialized as Strings), and an item without attributes is a row of
      *                    {@code null}s beside items with attributes (a result whose items all lack attributes is an empty
-     *                    Dataset). A bean class maps each item to an entity whose properties are the columns. No other row type
-     *                    (an array, a collection or a single-value type) can be turned into a Dataset, so this method throws
-     *                    for it before the task is submitted
+     *                    Dataset). A bean class maps each item to an entity whose properties are the columns. Arrays, collections
+     *                    and single-value rows, including {@link AttributeValue}, are rejected before submitting the task
      * @return a {@link ContinuableFuture} containing a {@link Dataset} with the query results
      *         and associated type information for type-safe operations. When the query matches nothing the Dataset is empty
      *         and has no columns, for an entity class too, so {@code getColumn} throws {@link IllegalArgumentException} on it
@@ -1771,7 +1770,7 @@ public final class AsyncDynamoDBExecutor {
             throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
         N.checkArgNotNull(queryRequest, cs.queryRequest);
         // Fail at the call, like the other argument checks: N.newDataset would reject the row type only after every page was read.
-        DynamoDBExecutorBase.checkDatasetRowType(targetClass);
+        DynamoDBExecutorBase.checkDatasetRowType(targetClass, AttributeValue.class);
 
         return asyncExecutor.execute(() -> dbExecutor.query(queryRequest, targetClass));
     }

@@ -18,6 +18,7 @@ import static com.landawn.abacus.query.Dsl.PLC;
 import static com.landawn.abacus.query.Dsl.PSC;
 
 import java.net.HttpURLConnection;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -2093,7 +2094,8 @@ public class CosmosContainerExecutor {
      *
      * <p><b>Reserved words.</b> A property or path segment named like a Cosmos DB reserved word ({@code value}, {@code order},
      * {@code group}, {@code top}, ...), or whose name is not a plain ASCII identifier, is written with the bracket accessor
-     * ({@code c["value"]}), also inside subqueries. Two kinds of words need care in a raw expression:</p>
+     * ({@code c["value"]}), also inside subqueries and after object literals. For example,
+     * {@code {"order": id}.order} becomes {@code {"order": c.id}["order"]}. Two kinds of words need care in a raw expression:</p>
      * <ul>
      * <li>{@code true}, {@code false}, {@code null} and {@code undefined} (in lower case, or in any case under
      *     {@link NamingPolicy#SCREAMING_SNAKE_CASE}) are literals unless the entity has a property of that name or a {@code .} or {@code [}
@@ -2126,7 +2128,11 @@ public class CosmosContainerExecutor {
      * <p><b>Member names.</b> Except on a path of nested members (below), a name after a {@code .} is a member name even if it is spelled
      * like a property. Only the naming policy applies to it: {@code meta . firstName} becomes {@code c.meta . first_name} under
      * {@link NamingPolicy#SNAKE_CASE}. A member literally named {@code c} after a spaced {@code .} is taken for the item alias and dropped;
-     * write {@code meta["c"].y}.</p>
+     * write {@code meta["c"].y}. The members named directly after an object literal are written as spelled, like its keys, with or
+     * without whitespace around the {@code .}: {@code {"firstName": id} . firstName} keeps {@code firstName} under every naming policy.
+     * Nested object literals keep their keys as well. Once a key selects an entity property, subsequent members follow
+     * the naming policy, so {@code {"p": profile}.p.firstName} selects {@code first_name} under {@link NamingPolicy#SNAKE_CASE}.
+     * Inside a subquery written in a raw expression the literal-key rule holds only without whitespace.</p>
      *
      * <p><b>FROM source.</b> The source is the entity's table name if that is a plain identifier and no reserved word, or a {@code @Table}
      * name that is a subquery in parentheses, {@code (SELECT VALUE ...)}. Any other name, such as {@code Order} or {@code sales.orders}, is
@@ -2166,11 +2172,11 @@ public class CosmosContainerExecutor {
      *     conditions such as {@code Filters.eq}, or keep the array literal in an expression of its own.</li>
      * <li>Property names after a backslash-escaped quote ({@code name = 'O\'Brien' AND bonusPoints > 1}) are qualified but not converted
      *     by the naming policy. Supply such a value through a value condition too.</li>
-     * <li>A keyword spelled like a property or column of the entity is read as that property, under
-     *     {@link NamingPolicy#SCREAMING_SNAKE_CASE} in any letter case. The keywords of a subquery stay keywords, and so does every
-     *     keyword directly before a {@code (}, as in {@code x IN (1, 2)}. Elsewhere, an entity with a property named {@code not},
-     *     {@code in}, {@code as} or {@code escape} cannot use that keyword in that spelling in a raw expression: use the structured
-     *     conditions ({@code Filters.isNotNull}, {@code Filters.not}, {@code Filters.like}) or {@code Filters.subQuery(...)}.</li>
+     * <li>A keyword spelled like a property or column can be read as that property, under
+     *     {@link NamingPolicy#SCREAMING_SNAKE_CASE} in any letter case. Keywords in a subquery or a predicate such as
+     *     {@code x IS NOT NULL} or {@code x NOT IN (1, 2)} keep their operator meaning. A standalone {@code NOT} in
+     *     {@code NOT flag} can still refer to a property named {@code not}. Use {@code Filters.not} to express negation
+     *     unambiguously and the bracket accessor for a property named like a keyword.</li>
      * <li>A property named {@code select} right after a {@code (} is read as the start of a subquery, so the names after it lose their
      *     {@code @Column} names. Write {@code (c.select = 1 OR firstName = 'x')}.</li>
      * <li>Inside an array literal and after a glued {@code :}, an upper-case operator or literal keyword ({@code NOT}, {@code AND},
@@ -3347,8 +3353,8 @@ public class CosmosContainerExecutor {
         final String in = asWritten.query();
         final String aliasStart = " AS \"";
         final boolean subQuery = subQueryDepth > 0;
-        // the '(', '[' and '{' open at the current position outside string literals and sub-queries, innermost last
-        final StringBuilder open = new StringBuilder(8);
+        // Track opening positions so a closing brace can resolve a path against its own literal.
+        final ArrayDeque<Integer> open = new ArrayDeque<>(8);
         int arrayDepth = 0;
         // Set after an array literal that the builder's bracket-quoted reading ends elsewhere than Cosmos DB's ("[[a], [b]]",
         // "[[a]]", "['a]b']"): the builder copies as written from there on, up to the end of the raw expression ("in" index; the
@@ -3357,6 +3363,12 @@ public class CosmosContainerExecutor {
         // LIKE ? in the same junction). Read as copied, its keywords were mapped as the properties named like them
         // (BETWEEN ? c["AND"] ?), a query Cosmos DB rejects, or rejected as unmappable.
         int copiedTailEnd = -1;
+        // Where a path directly after an object literal stands: 0 outside one, 1 after the literal or a member, 2 after a '.'.
+        // WHY: the keys of the literal stay as the user wrote them, so its members have to as well. The builder leaves only a member
+        // glued to the '}' alone: '{"firstName": id} . firstName' became the member first_name, which that object does not have. A
+        // subscript ends the path, as it does for the builder: '.a[0].firstName' is converted with or without spaces.
+        int objectLiteralPath = 0;
+        int literalKeyEnd = -1;
         // the current selection of a select list: where it starts in out and in sb
         int itemStart = outStart;
         int itemMappedStart = sb.length();
@@ -3368,7 +3380,7 @@ public class CosmosContainerExecutor {
         while (i < inEnd) {
             final char ch = in.charAt(i);
 
-            if (selectList && open.length() == 0 && out.startsWith(aliasStart, j)) {
+            if (selectList && open.isEmpty() && out.startsWith(aliasStart, j)) {
                 final int aliasEnd = sqlQuotedIdentifierEnd(out, j + aliasStart.length() - 1, outEnd);
 
                 if (aliasEnd == outEnd || out.charAt(aliasEnd) == ',' || out.startsWith(" FROM ", aliasEnd)) {
@@ -3386,8 +3398,12 @@ public class CosmosContainerExecutor {
                 }
             }
 
+            final boolean objectLiteralMember = !subQuery && objectLiteralPath == 2;
+
             if (ch == '\'' || ch == '"') {
                 final int end = cosmosStringEnd(in, i, inEnd);
+
+                objectLiteralPath = 0;
 
                 if (j + end - i > outEnd || !out.regionMatches(j, in, i, end - i)) {
                     // A quote glued to a name opens no literal of a valid query: it is part of a column name that the column-name
@@ -3421,6 +3437,8 @@ public class CosmosContainerExecutor {
                 j += end - i;
                 i = end;
             } else if (ch == '(' && startsWithCosmosKeyword(in, skipCosmosWhitespaceAndComments(in, i + 1), "SELECT")) {
+                objectLiteralPath = 0;
+
                 if (j >= outEnd || out.charAt(j) != '(') {
                     return -1;
                 }
@@ -3473,6 +3491,7 @@ public class CosmosContainerExecutor {
             } else if (isSqlNameStart(in, i) && (i == inStart || !isCosmosNamePart(in, i - 1) && in.charAt(i - 1) != '.' && in.charAt(i - 1) != '@')) {
                 final int wordEnd = sqlNameEnd(in, i, inEnd);
                 final String word = in.substring(i, wordEnd);
+                final String member = objectLiteralMember ? renderCosmosLiteralMember(word, literalKeyEnd - i, namingPolicy) : word;
                 final int length = word.length();
                 final int next = Math.min(skipCosmosWhitespace(in, wordEnd), inEnd);
                 final char nextChar = next < inEnd ? in.charAt(next) : 0;
@@ -3481,19 +3500,20 @@ public class CosmosContainerExecutor {
                 final boolean same = j + length <= outEnd && out.startsWith(word, j) && (j + length == outEnd || !isSqlNameChar(out.charAt(j + length)));
                 final boolean keptByBuilder = isKeptBySqlBuilder(word, nextChar, gluedChar);
                 // A name before ':' right after '{' or ',' of an object literal is a key (elsewhere ':' is the ternary else-delimiter).
-                final boolean objectKey = nextChar == ':' && (next + 1 >= inEnd || in.charAt(next + 1) != ':') && word.indexOf('.') < 0 && open.length() > 0
-                        && open.charAt(open.length() - 1) == '{' && isAtCosmosObjectMemberStart(in, i, inStart);
+                final boolean objectKey = nextChar == ':' && (next + 1 >= inEnd || in.charAt(next + 1) != ':') && word.indexOf('.') < 0 && !open.isEmpty()
+                        && in.charAt(open.peek()) == '{' && isAtCosmosObjectMemberStart(in, i, inStart);
                 final boolean gluedToColon = i > inStart && in.charAt(i - 1) == ':' && (i - 1 == inStart || in.charAt(i - 2) != ':');
 
                 if (same) {
                     // inside a sub-query written in a raw expression a name the builder copied stays as written (documented)
-                    if (!subQuery && !objectKey && !keptByBuilder && (arrayDepth > 0 || i < copiedTailEnd || gluedToColon)) {
+                    if (!subQuery && !objectKey && !objectLiteralMember && !keptByBuilder && (arrayDepth > 0 || i < copiedTailEnd || gluedToColon)) {
                         final String rendered = mappedCosmosName(word, nextChar, targetClass, propColumnInfoMap, namingPolicy);
 
                         sb.append(rendered);
                         itemChanged |= !rendered.equals(word);
                     } else {
-                        sb.append(word);
+                        sb.append(member);
+                        itemChanged |= !member.equals(word);
                     }
 
                     j += length;
@@ -3547,11 +3567,10 @@ public class CosmosContainerExecutor {
                         return -1;
                     }
 
-                    if (objectKey) {
-                        // WHY: a key is a member name of the object the query compares or returns, not a property reference, so it
-                        // is written exactly as the user wrote it under every naming policy, after '{' and after ',' alike.
-                        sb.append(word);
-                        itemChanged = true;
+                    if (objectKey || objectLiteralMember) {
+                        // Object keys and references to them must have the same spelling.
+                        sb.append(member);
+                        itemChanged |= !member.equals(rendered);
                     } else {
                         sb.append(rendered);
                     }
@@ -3559,10 +3578,13 @@ public class CosmosContainerExecutor {
                     j += rendered.length();
                 }
 
+                // (a name is read with the '.' glued to its end: "a. firstName")
+                objectLiteralPath = !objectLiteralMember ? 0 : word.endsWith(".") ? 2 : 1;
                 i = wordEnd;
             } else if (i > inStart && in.charAt(i - 1) == '.' && isSqlNameStart(in, i)) {
                 final int wordEnd = sqlNameEnd(in, i, inEnd);
                 final String word = in.substring(i, wordEnd);
+                final String member = objectLiteralMember ? renderCosmosLiteralMember(word, literalKeyEnd - i, namingPolicy) : word;
                 final int length = word.length();
                 final boolean same = j + length <= outEnd && out.startsWith(word, j) && (j + length == outEnd || !isSqlNameChar(out.charAt(j + length)));
 
@@ -3573,15 +3595,17 @@ public class CosmosContainerExecutor {
 
                     // Inside an array literal or copied tail, the SQL builder copied ".member" verbatim after ')', ']' or '}'
                     // (e.g. "[[1]] = matrix AND tags[0].firstName = 'y'", "[fn(x).firstName] = ['y']"). Convert it by the
-                    // naming policy alone, matching how the builder renders the same member outside the copied region.
-                    if (!subQuery && (arrayDepth > 0 || i < copiedTailEnd) && !isKeptBySqlBuilder(word, nextChar, gluedChar)
+                    // naming policy alone, matching how the builder renders the same member outside the copied region (which
+                    // leaves a member of an object literal as written).
+                    if (!subQuery && !objectLiteralMember && (arrayDepth > 0 || i < copiedTailEnd) && !isKeptBySqlBuilder(word, nextChar, gluedChar)
                             && isMemberAfterCosmosDelimiter(in, i, inStart)) {
                         final String rendered = CosmosSqlBuilder.renderedName(null, word, namingPolicy);
 
                         sb.append(rendered);
                         itemChanged |= !rendered.equals(word);
                     } else {
-                        sb.append(word);
+                        sb.append(member);
+                        itemChanged |= !member.equals(word);
                     }
 
                     j += length;
@@ -3594,18 +3618,24 @@ public class CosmosContainerExecutor {
                         return -1;
                     }
 
-                    sb.append(rendered);
+                    sb.append(objectLiteralMember ? member : rendered);
+                    itemChanged |= objectLiteralMember && !rendered.equals(member);
                     j += rendered.length();
                 }
 
+                objectLiteralPath = !objectLiteralMember ? 0 : word.endsWith(".") ? 2 : 1;
                 i = wordEnd;
             } else {
                 if (j >= outEnd || out.charAt(j) != ch) {
                     return -1;
                 }
 
+                if (!Character.isWhitespace(ch)) {
+                    objectLiteralPath = ch == '}' ? 1 : ch == '.' && objectLiteralPath == 1 ? 2 : 0;
+                }
+
                 if (ch == '(' || ch == '[' || ch == '{') {
-                    open.append(ch);
+                    open.push(i);
 
                     if (ch == '[') {
                         arrayDepth++;
@@ -3622,14 +3652,16 @@ public class CosmosContainerExecutor {
                             }
                         }
                     }
-                } else if ((ch == ')' || ch == ']' || ch == '}') && open.length() > 0
-                        && open.charAt(open.length() - 1) == (ch == ')' ? '(' : ch == ']' ? '[' : '{')) {
-                    open.setLength(open.length() - 1);
+                } else if ((ch == ')' || ch == ']' || ch == '}') && !open.isEmpty() && in.charAt(open.peek()) == (ch == ')' ? '(' : ch == ']' ? '[' : '{')) {
+                    final int opening = open.pop();
+                    if (ch == '}' && !subQuery) {
+                        literalKeyEnd = cosmosLiteralKeyEnd(in, opening, i, inEnd);
+                    }
 
                     if (ch == ']') {
                         arrayDepth--;
                     }
-                } else if (selectList && ch == ',' && open.length() == 0) {
+                } else if (selectList && ch == ',' && open.isEmpty()) {
                     // the end of a selection: the builder renders each on its own
                     if (itemChanged && !itemAliased) {
                         keySelectionByItsText(sb, itemMappedStart, out, itemStart, j);
@@ -3949,6 +3981,74 @@ public class CosmosContainerExecutor {
         }
 
         return end;
+    }
+
+    // Follow the path only while it selects literal keys. For {"a": {"b": profile}}.a.b.firstName,
+    // "a" and "b" are keys but "firstName" is a member of the stored profile.
+    private static int cosmosLiteralKeyEnd(final String text, int opening, final int closing, final int end) {
+        int keyEnd = closing + 1;
+        int dot = skipCosmosWhitespaceAndComments(text, keyEnd);
+        while (dot < end && text.charAt(dot) == '.') {
+            final int key = skipCosmosWhitespaceAndComments(text, dot + 1);
+            if (key >= end || !isCosmosNameStart(text, key)) {
+                break;
+            }
+            keyEnd = skipCosmosName(text, key);
+            dot = skipCosmosWhitespaceAndComments(text, keyEnd);
+            if (dot >= end || text.charAt(dot) != '.') {
+                break;
+            }
+            opening = nestedCosmosObject(text, opening, closing, key, keyEnd);
+            if (opening < 0) {
+                break;
+            }
+        }
+        return keyEnd;
+    }
+
+    // Search direct keys only. Skip strings and balanced expressions in unrelated values,
+    // so a comma in a function call or a key in a sibling object cannot change the path.
+    private static int nestedCosmosObject(final String text, final int opening, final int closing, final int key, final int keyEnd) {
+        int i = skipCosmosWhitespaceAndComments(text, opening + 1);
+        while (i < closing && text.charAt(i) != '}') {
+            final boolean quoted = text.charAt(i) == '"' || text.charAt(i) == '\'';
+            final int end = quoted ? cosmosStringEnd(text, i, closing) : skipCosmosName(text, i);
+            final int colon = skipCosmosWhitespaceAndComments(text, end);
+            if (colon >= closing || text.charAt(colon) != ':') {
+                return -1;
+            }
+            final int name = quoted ? i + 1 : i;
+            final int length = (quoted ? end - 1 : end) - name;
+            i = skipCosmosWhitespaceAndComments(text, colon + 1);
+            if (length == keyEnd - key && text.regionMatches(name, text, key, length)) {
+                return i < closing && text.charAt(i) == '{' ? i : -1;
+            }
+            while (i < closing && text.charAt(i) != ',' && text.charAt(i) != '}') {
+                final char ch = text.charAt(i);
+                if (ch == '"' || ch == '\'') {
+                    i = cosmosStringEnd(text, i, closing);
+                } else if (ch == '(' || ch == '[' || ch == '{') {
+                    final int close = closingDelimiter(text, i, closing, ch, ch == '(' ? ')' : ch == '[' ? ']' : '}', true);
+                    if (close < 0) {
+                        return -1;
+                    }
+                    i = close + 1;
+                } else {
+                    i++;
+                }
+                i = skipCosmosWhitespaceAndComments(text, i);
+            }
+            if (i < closing && text.charAt(i) == ',') {
+                i = skipCosmosWhitespaceAndComments(text, i + 1);
+            }
+        }
+        return -1;
+    }
+
+    // The SQL builder may group several dotted members into one word, including a trailing dot.
+    private static String renderCosmosLiteralMember(final String word, final int keyEnd, final NamingPolicy namingPolicy) {
+        final int suffix = Math.max(0, keyEnd + 1);
+        return suffix >= word.length() ? word : word.substring(0, suffix) + CosmosSqlBuilder.renderedName(null, word.substring(suffix), namingPolicy);
     }
 
     /** The index after the Cosmos DB string literal (backslash escapes, doubled quotes) that opens at {@code quoteIndex}, or {@code end}. */
@@ -4819,7 +4919,7 @@ public class CosmosContainerExecutor {
     private static boolean isCosmosMemberAccessTarget(final CharSequence text, final int previousIndex, final boolean spacedDot) {
         final char previousChar = text.charAt(previousIndex);
 
-        if (previousChar == ']' || previousChar == ')') {
+        if (previousChar == ']' || previousChar == ')' || previousChar == '}') {
             return true;
         } else if (!isCosmosNamePart(text, previousIndex)) {
             return false;
@@ -4839,7 +4939,10 @@ public class CosmosContainerExecutor {
             return false;
         }
 
-        if (tokenStart > 0 && text.charAt(tokenStart - 1) == '.') {
+        // A preceding reserved word can itself be a member, including in a chain like
+        // obj . order . value. The preceding dot may be separated from it by whitespace.
+        final int beforeToken = skipBackCosmosWhitespace(text, tokenStart, 0);
+        if (beforeToken > 0 && text.charAt(beforeToken - 1) == '.') {
             return true;
         }
 
@@ -5268,7 +5371,7 @@ public class CosmosContainerExecutor {
         return sb.toString();
     }
 
-    /** Whether the {@code .} at {@code dotIndex} is a member access: it follows (possibly after whitespace) a name, {@code ]} or {@code )}. */
+    /** Whether the {@code .} at {@code dotIndex} is a member access: it follows (possibly after whitespace) a name, {@code ]}, {@code )} or <code>}</code>. */
     private static boolean isSpacedCosmosMemberAccess(final CharSequence query, final int dotIndex, final int conditionStart) {
         final int targetEnd = skipBackCosmosWhitespace(query, dotIndex, conditionStart) - 1;
 

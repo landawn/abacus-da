@@ -814,7 +814,8 @@ public class AsyncDynamoDBExecutorTest extends MockitoTestBase {
         final QueryRequest queryRequest = new QueryRequest().withTableName("T");
         final List<org.junit.jupiter.api.function.Executable> checks = new ArrayList<>();
 
-        for (final Class<?> rowType : List.of(String.class, int.class, Object.class, Object[].class, List.class, com.landawn.abacus.util.Holder.class)) {
+        for (final Class<?> rowType : List.of(String.class, int.class, Object.class, Object[].class, List.class, com.landawn.abacus.util.Holder.class,
+                AttributeValue.class)) {
             checks.add(() -> assertTrue(
                     assertThrows(IllegalArgumentException.class, () -> asyncExecutor.query(queryRequest, rowType), rowType.getName()).getMessage()
                             .startsWith("Unsupported row type: "),

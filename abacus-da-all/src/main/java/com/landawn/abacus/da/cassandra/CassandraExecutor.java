@@ -331,6 +331,15 @@ import lombok.experimental.Accessors;
  * {@link BigDecimal}. Map keys, inverse keys of bidirectional maps and set members use {@link NumberText#parseStoredKey(String)} to preserve
  * distinct decimal scales. For a UDT used in any of those positions, the rule also applies to its fields,
  * including nested containers and beans. Declare a concrete numeric type when the representation matters.</p>
+ * <p>When reading a {@code list} or {@code set} column into an object array, each element uses the same
+ * conversion as an individual column. For example, use {@code queryForSingleValue(byte[][].class, ...)}
+ * for a {@code list<blob>} and {@code queryForSingleValue(String[].class, ...)} for its base64 strings.
+ * In {@link #toList(ResultSet, Class)}, an outer object array represents the whole row, so use
+ * {@code String[][].class} for a row of such string arrays.
+ * A codec-supplied array follows the same rule unless the target can hold that array as one inner array.
+ * For example, a {@code String[]} read as {@code String[][]} supplies one inner array. A {@code byte[]} blob
+ * read as {@code byte[][]} also supplies one inner array, even for an empty blob. An incompatible element,
+ * such as a {@code blob} for a numeric or date array, causes an {@link IllegalArgumentException}.</p>
  * <p>A property declared as {@code Iterable<T>} uses its declared element type for native and JSON
  * collections, including inherited bindings. Vector elements are converted when necessary, and scalar
  * and array values follow the collection rules.</p>
@@ -1675,6 +1684,9 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * {@link CqlVector}) read into a text target
      * is the vector's text with each element's text ({@code [1.5, 2.0, 3.25]}; a blob element as its base64 text), and one read into
      * a collection or array class it is not an instance of is the list of its elements, converted to that class.
+     * An object array target converts each element of a list or set using the array component type, and so for an array
+     * that a codec supplied, except that an array assignable to the component array type is the one element: a {@code String[]} read as
+     * {@code String[][]} gives one inner array, where the {@code List} of the same strings gives one for each string.
      * Every other value is converted by {@link #convertValue(Object, Class)}. A null value becomes the default value of
      * {@code targetClass}: the primitive default, an empty value for Optional/Nullable/OptionalInt-like types, and null
      * for wrappers and other reference types.
@@ -1741,6 +1753,15 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             // WHY: a list, set or map holding UDT or tuple values read into a text target without a declared type reached
             // N.convert and failed the same way; a property of that type holds the CQL literal (toElementValue), and so does this
             // target. Every collection, map or vector takes that route, for its other text rules (see textElements).
+            return targetClass.cast(toElementValue(N.typeOf(targetClass), value));
+        } else if (value instanceof final byte[] bytes && targetClass == byte[][].class) {
+            // A codec can return a blob as byte[]. Generic array conversion splits it into
+            // one array per byte and drops an empty blob altogether.
+            return targetClass.cast(new byte[][] { bytes });
+        } else if (targetClass.isArray() && (value instanceof Collection || isNonByteArray(value)) && hasElementType(N.typeOf(targetClass))) {
+            // Convert the elements of driver collections and codec arrays by the rules of a property of this type. Generic
+            // conversion reads a blob's written prefix instead of its remaining bytes and skips the CQL-specific handling of
+            // nested values. By those rules an array that already is a component (String[] for String[][]) is the one element.
             return targetClass.cast(toElementValue(N.typeOf(targetClass), value));
         } else if (value instanceof Map && targetClass.isArray() && isMapAsOneElementOf(N.typeOf(targetClass), value)) {
             // A map read into String[] or Map[] (a single-value row class): the map as the one element, as for a property of that type.

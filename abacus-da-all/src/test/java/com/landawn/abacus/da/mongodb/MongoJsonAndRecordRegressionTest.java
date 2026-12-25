@@ -6,6 +6,7 @@ package com.landawn.abacus.da.mongodb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.util.AbstractMap;
@@ -17,6 +18,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 
 import org.bson.BSONObject;
 import org.bson.BasicBSONEncoder;
@@ -28,6 +30,7 @@ import org.bson.Document;
 import org.bson.LazyBSONCallback;
 import org.bson.LazyBSONObject;
 import org.bson.codecs.configuration.CodecConfigurationException;
+import org.bson.codecs.configuration.CodecRegistry;
 import org.bson.codecs.pojo.annotations.BsonId;
 import org.bson.codecs.pojo.annotations.BsonIgnore;
 import org.bson.codecs.pojo.annotations.BsonProperty;
@@ -39,6 +42,7 @@ import org.junit.jupiter.api.Test;
 import com.landawn.abacus.exception.ParsingException;
 import com.mongodb.BasicDBObject;
 import com.mongodb.client.model.Filters;
+import com.mongodb.client.model.Updates;
 
 public class MongoJsonAndRecordRegressionTest {
 
@@ -110,6 +114,56 @@ public class MongoJsonAndRecordRegressionTest {
         assertEquals("{\"a\": [1, 2], \"f\": {\"x\": [1, 2]}}", MongoDBBase.toJson(new Document("a", first).append("f", Filters.eq("x", first))));
         assertEquals("{\"f\": {\"x\": [1, 2]}, \"a\": [1, 2]}", MongoDBBase.toJson(new Document("f", Filters.eq("x", second)).append("a", second)));
         assertEquals("{\"$and\": [{\"x\": [1, 2]}, {\"y\": [1, 2]}]}", MongoDBBase.toJson(Filters.and(Filters.eq("x", third), Filters.eq("y", third))));
+    }
+
+    @Test
+    void sharesInputsWithComparisonsAndArrayElementsThatBypassTheCodecRegistry() {
+        final List<Function<Bson, Bson>> builders = List.of(child -> Filters.ne("f", child), child -> Filters.gte("f", child),
+                child -> Filters.in("f", List.of(child)), child -> Filters.nin("f", List.of(child)),
+                child -> Filters.all("f", List.of(Filters.elemMatch("codes", child))), child -> Updates.pushEach("f", List.of(child)),
+                child -> Updates.addEachToSet("f", List.of(child)), child -> Updates.pullAll("f", List.of(child)));
+
+        for (final Function<Bson, Bson> builder : builders) {
+            final Bson expected = builder.apply(Filters.in("x", List.of(1, 2)));
+            final BsonDocument rendered = expected.toBsonDocument(Document.class, MongoDBBase.codecRegistry);
+            final List<Object> values = onePassList();
+            final Bson actual = builder.apply(Filters.in("x", values));
+            assertEquals(MongoDBBase.toJson(new Document("v", List.of(1, 2)).append("f", rendered)),
+                    MongoDBBase.toJson(new Document("v", values).append("f", actual)));
+        }
+    }
+
+    @Test
+    void rejectsRecursiveFilterValues() {
+        final List<Bson> elements = new ArrayList<>();
+        final Bson cyclic = Filters.in("x", elements);
+        elements.add(cyclic);
+        assertThrows(ParsingException.class, () -> MongoDBBase.toJson(cyclic));
+    }
+
+    @Test
+    void cyclicExceptionCausesPreserveTheOriginalFailure() {
+        final RuntimeException failure = new IllegalStateException("Cannot encode value") {
+            private static final long serialVersionUID = 1L;
+            private boolean visited;
+
+            @Override
+            public synchronized Throwable getCause() {
+                // Fail promptly if a regression would otherwise loop indefinitely.
+                assertFalse(visited, "Repeated visit to the same exception");
+                visited = true;
+                return super.getCause();
+            }
+        };
+        failure.initCause(new IllegalArgumentException(failure));
+        final Bson failing = new Bson() {
+            @Override
+            public <TDocument> BsonDocument toBsonDocument(final Class<TDocument> documentClass, final CodecRegistry registry) {
+                throw failure;
+            }
+        };
+
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> MongoDBBase.toJson(failing)));
     }
 
     @Test

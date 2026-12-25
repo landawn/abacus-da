@@ -1850,15 +1850,11 @@ public final class MongoCollectionMapper<T> {
     /**
      * Returns the value of {@code propName} from the first document matching {@code filter}, as the specified type.
      *
-     * <p>Only the value of {@code propName} on the first matching document is read; any remaining documents or fields are ignored.
-     * Dotted property paths (e.g. {@code "address.city"}) are supported and resolve to the nested value. An embedded document
-     * requested as a bean class is read as the embedded document of a bean property is read (the elements of a
-     * {@code List<Long>} property become {@code Long}s, a {@code LocalDate} property is read in UTC, a {@code String} or
-     * {@code ObjectId} id property takes the document's own {@code id} field, if any, over its {@code _id}), and an array of
-     * embedded documents requested as a bean array likewise element by element. A value requested as a date-time class is
-     * read by the rules of {@linkplain MongoDBBase##date-time Date-Time Conversion}: a BSON date, and a number as its epoch
-     * milliseconds (other than as an {@code OffsetTime}, which rejects a number), in UTC (also as a {@code Calendar} or
-     * {@code XMLGregorianCalendar}), text by the library's text conversion.</p>
+     * <p>Only the first match contributes a value. A dotted path such as {@code "address.city"} selects a nested
+     * field. The supplied {@code valueType} controls conversion independently of this mapper's row type.
+     * For bean arrays, the {@linkplain MongoDBBase#toEntity(Document, Class) embedded-document rules} apply to each
+     * element. See {@link MongoCollectionExecutor#queryForSingleValue(String, Bson, Class)} for date-time and
+     * identifier conversion.</p>
      *
      * <p><b>Empty vs. present semantics:</b> this method returns {@code Nullable.empty()} when no nonempty document is found.
      * For a matched document, the {@code Nullable} holds the converted field value. A missing or BSON {@code null} field
@@ -1904,10 +1900,9 @@ public final class MongoCollectionMapper<T> {
     /**
      * Returns the non-null value of {@code propName} from the first document matching {@code filter}, as the specified type.
      *
-     * <p>Only the value of {@code propName} on the first matching document is read; any remaining documents or fields are ignored.
-     * Dotted property paths (e.g. {@code "address.city"}) are supported and resolve to the nested value. An embedded document
-     * requested as a bean class is read as the embedded document of a bean property is read, as by
-     * {@link #queryForSingleValue(String, Bson, Class)}.</p>
+     * <p>Only the first match contributes a value. Dotted paths and embedded documents follow
+     * {@link #queryForSingleValue(String, Bson, Class)}. If the converted value is null, this method fails
+     * even when a later document has a value.</p>
      *
      * <p><b>Empty vs. present semantics:</b> this method returns {@code Optional.empty()} when no nonempty document is found.
      * For a matched document, its selected field is converted before {@link Optional#of(Object)} wraps the result.

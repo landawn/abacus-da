@@ -9,6 +9,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.math.BigDecimal;
+import java.nio.ByteBuffer;
 import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -16,6 +18,7 @@ import java.time.LocalTime;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -31,10 +34,108 @@ import com.datastax.driver.core.ResultSetFuture;
 import com.datastax.driver.core.Row;
 import com.datastax.driver.core.SimpleStatement;
 import com.datastax.driver.core.Statement;
+import com.datastax.driver.core.UDTValue;
 import com.datastax.driver.core.UserType;
 import com.landawn.abacus.query.Filters;
 
 class CassandraRowMappingTest {
+
+    public record Street(String street) {
+    }
+
+    public record TextFields(Map<String, String> event) {
+    }
+
+    @Test
+    void alreadyDecodedTimeKeysInUdtFieldsKeepTheirPrecision() {
+        final LocalTime time = LocalTime.of(1, 2, 3, 456_789_123);
+        final var type = CassandraBindingTestSupport.userType(CassandraBindingTestSupport.REGISTRY, "event", "visits",
+                DataType.map(DataType.time(), CassandraBindingTestSupport.ADDR));
+        final var event = mock(UDTValue.class);
+        when(event.getType()).thenReturn(type);
+        // A custom codec may already have converted both the time and the UDT in each entry.
+        when(event.getObject(0)).thenReturn(Map.of(time, new Street("Main")));
+        final var text = CassandraExecutor.toEntity(row(new String[] { "event" }, event), TextFields.class).event().get("visits");
+        assertEquals("{\"01:02:03.456789123\": {\"street\": \"Main\"}}", text);
+    }
+
+    @Test
+    void customCodecBeansInNestedArraysUseTheirOwnFieldsForText() {
+        // A registered codec can replace the inner list and its UDT values with an array of domain objects.
+        final Row row = row(new String[] { "places" }, List.of((Object) new Street[] { new Street("Main") }));
+        when(row.getColumnDefinitions().getType(0)).thenReturn(DataType.list(DataType.list(CassandraBindingTestSupport.ADDR)));
+        assertEquals("[[{\"street\": \"Main\"}]]", CassandraExecutor.toList(result(row), String.class).getFirst());
+    }
+
+    @Test
+    void udtListWithAnEmptySlotRetainsItsCqlLiteralInText() {
+        final var address = CassandraBindingTestSupport.addr("Main", 123);
+        final Row row = row(new String[] { "places" }, Arrays.asList(null, address));
+        when(row.getColumnDefinitions().getType(0)).thenReturn(DataType.list(CassandraBindingTestSupport.ADDR));
+        assertEquals("[NULL," + address + "]", CassandraExecutor.toList(result(row), String.class).getFirst());
+    }
+
+    @Test
+    void mutableTextReceivesTheSameCqlLiteralAsAString() {
+        final var address = CassandraBindingTestSupport.addr("Main", 123);
+        final Row row = row(new String[] { "place" }, address);
+        when(row.getColumnDefinitions().getType(0)).thenReturn(CassandraBindingTestSupport.ADDR);
+        assertEquals(address.toString(), CassandraExecutor.toList(result(row), StringBuilder[].class).getFirst()[0].toString());
+    }
+
+    @Test
+    void timeCollectionsKeepNanosecondsWhenReadAsArrays() {
+        final LocalTime time = LocalTime.of(12, 34, 56, 123_456_789);
+        final Row row = row(new String[] { "times" }, List.of(0L, time.toNanoOfDay()));
+        when(row.getColumnDefinitions().getType(0)).thenReturn(DataType.list(DataType.time()));
+        final ResultSet rows = result(row);
+        try (var fixture = new CassandraTestFixture()) {
+            when(fixture.session.execute(any(Statement.class))).thenReturn(rows);
+            assertArrayEquals(new LocalTime[] { LocalTime.MIDNIGHT, time },
+                    fixture.executor.queryForSingleValue(LocalTime[].class, "SELECT times FROM t").get());
+        }
+
+        assertArrayEquals(new String[] { "00:00", "12:34:56.123456789" }, CassandraExecutor.toList(rows, String[][].class).getFirst()[0]);
+        when(row.getObject(0)).thenReturn(new long[] { 0L, time.toNanoOfDay() });
+        assertArrayEquals(new LocalTime[] { LocalTime.MIDNIGHT, time }, CassandraExecutor.toList(rows, LocalTime[][].class).getFirst()[0]);
+        when(row.getColumnDefinitions().getType(0)).thenReturn(DataType.list(DataType.bigint()));
+        assertArrayEquals(new String[] { "0", Long.toString(time.toNanoOfDay()) }, CassandraExecutor.toList(rows, String[][].class).getFirst()[0]);
+    }
+
+    @Test
+    void aCodecSuppliedBlobKeepsItsArrayDimensionEvenWhenEmpty() {
+        for (final byte[] bytes : List.of(new byte[] { 65, 66 }, new byte[0])) {
+            final Row row = row(new String[] { "blob" }, (Object) bytes);
+            assertArrayEquals(new byte[][] { bytes }, CassandraExecutor.toList(result(row), byte[][][].class).getFirst()[0]);
+        }
+    }
+
+    @Test
+    void anArrayThatIsAlreadyAComponentIsTheOnlyElement() {
+        final String[] texts = { "1", "2" };
+        final Row row = row(new String[] { "a" }, (Object) texts);
+        when(row.getColumnDefinitions().getType(0)).thenReturn(DataType.list(DataType.text()));
+        final ResultSet rows = result(row);
+        // The class of the codec's array is the component type: the array is the one element, as for a property.
+        assertArrayEquals(new String[][] { texts }, CassandraExecutor.toList(rows, String[][][].class).getFirst()[0]);
+        assertArrayEquals(new CharSequence[][] { texts }, CassandraExecutor.toList(rows, CharSequence[][][].class).getFirst()[0]);
+        assertArrayEquals(new Integer[][] { { 1 }, { 2 } }, CassandraExecutor.toList(rows, Integer[][][].class).getFirst()[0]);
+        // The list the driver decodes supplies one element for each member.
+        when(row.getObject(0)).thenReturn(List.of("1", "2"));
+        assertArrayEquals(new String[][] { { "1" }, { "2" } }, CassandraExecutor.toList(rows, String[][][].class).getFirst()[0]);
+    }
+
+    @Test
+    void blobElementsAreRejectedForNumbersAndDates() {
+        final Row row = row(new String[] { "blobs" }, List.of(ByteBuffer.wrap(new byte[] { 65, 66 })));
+        when(row.getColumnDefinitions().getType(0)).thenReturn(DataType.list(DataType.blob()));
+        final ResultSet rows = result(row);
+        assertArrayEquals(new String[] { "QUI=" }, CassandraExecutor.toList(rows, String[][].class).getFirst()[0]);
+        // They used to become null without an error.
+        for (final Class<?> type : List.of(Integer[][].class, BigDecimal[][].class, Date[][].class, Instant[][].class)) {
+            assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.toList(rows, type), type::getSimpleName);
+        }
+    }
 
     @Test
     void nestedRowsKeepTheirRequestedMapListAndArrayShapes() {

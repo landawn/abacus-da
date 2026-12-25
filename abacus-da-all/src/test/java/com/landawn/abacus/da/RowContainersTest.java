@@ -47,6 +47,15 @@ import com.landawn.abacus.util.ImmutableSortedSet;
 
 class RowContainersTest {
     @Test
+    void finishConvertsAListToTheRequestedConcreteCollection() {
+        final List<Integer> filled = List.of(3, 1, 3);
+        final java.util.LinkedList<?> result = RowContainers.finish(filled, java.util.LinkedList.class);
+        assertEquals(filled, result);
+        result.clear();
+        assertEquals(3, filled.size());
+    }
+
+    @Test
     void rejectedValuesShowScalarTextWithoutWalkingObjectGraphs() {
         assertEquals("null", RowContainers.describeRejected(null));
         for (final Object value : List.of("field", true, 'a', (byte) 5, (short) 3, 1, 2L, 1.25f, 9.5d, BigInteger.TEN, new BigDecimal("1.20"))) {

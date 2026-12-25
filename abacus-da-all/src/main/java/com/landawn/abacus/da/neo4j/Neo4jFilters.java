@@ -22,6 +22,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.UnaryOperator;
 
@@ -378,8 +379,10 @@ final class Neo4jFilters {
     private static void checkEndpointLabels(final Filters copies, final boolean checkStart, final boolean checkEnd) {
         // Converting direct filters to paths, demoting paths to direct, or swapping OR terms can
         // change which label OGM selects. An endpoint can have just one anchor in its generated MATCH.
-        String start = null;
-        String end = null;
+        // An abstract endpoint may have a null label. Keep the filter so it still counts as a
+        // previous match when an explicitly labelled filter follows it.
+        MappedFilter start = null;
+        MappedFilter end = null;
 
         for (final Filter copy : copies) {
             final MappedFilter mapped = (MappedFilter) copy;
@@ -392,15 +395,14 @@ final class Neo4jFilters {
                 continue;
             }
 
-            final String label = mapped.endpointLabel();
-            final String previous = atStart ? start : end;
-            if (previous != null && !previous.equals(label)) {
+            final MappedFilter previous = atStart ? start : end;
+            if (previous != null && !Objects.equals(previous.endpointLabel(), mapped.endpointLabel())) {
                 throw new UnsupportedOperationException("Use explicit Cypher for multiple labels on the same relationship endpoint");
             }
             if (atStart) {
-                start = label;
+                start = mapped;
             } else {
-                end = label;
+                end = mapped;
             }
         }
     }

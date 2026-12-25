@@ -385,6 +385,21 @@ public class Neo4jNarrowedEndpointTest {
                 () -> executor.count(Invites.class, new Filters(path("from", Society.class, "founder")).and(direct("from", Party.class))));
     }
 
+    @Test
+    public void aMissingEndpointLabelConflictsWithAnExplicitLabelInEitherOrder() {
+        executor = executor(Company.class, Party.class, Society.class, Guild.class, Union.class, Invites.class);
+        for (final String endpoint : List.of("from", "to")) {
+            for (final boolean unlabelledFirst : List.of(true, false)) {
+                final Filter first = direct(endpoint, unlabelledFirst ? Society.class : Union.class);
+                final Filter second = direct(endpoint, unlabelledFirst ? Union.class : Society.class);
+                final Filters alternatives = new Filters(first).or(second);
+                assertThrows(UnsupportedOperationException.class, () -> executor.count(Invites.class, alternatives));
+                assertThrows(UnsupportedOperationException.class, () -> executor.loadAll(Invites.class, alternatives));
+            }
+        }
+        assertTrue(statements.isEmpty(), statements::toString);
+    }
+
     /** No restriction is lost if every type the endpoint field can hold has the label of the first step. */
     @Test
     public void aSubclassThatItsLabelCannotTellApartIsAccepted() {

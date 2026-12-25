@@ -26,7 +26,6 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumMap;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -111,7 +110,7 @@ import com.landawn.abacus.util.stream.Stream;
  */
 public abstract class DynamoDBExecutorBase {
 
-    // Default rows use LinkedHashMap, but callers receive the Map interface. Class tokens are invariant.
+    /** Default row type for requests without an explicit result class. Attribute names retain their encounter order. */
     @SuppressWarnings("unchecked")
     protected static final Class<Map<String, Object>> PROP_MAP_TYPE = (Class<Map<String, Object>>) (Class<?>) Clazz.PROPS_MAP;
 
@@ -123,7 +122,12 @@ public abstract class DynamoDBExecutorBase {
 
     /** Distinguishes outer item mapping, native Map-to-bean conversion, and JSON property-read rules. */
     protected enum MappingContext {
-        ITEM, MAPPED_BEAN, JSON
+        /** An item whose attributes populate the top-level properties of a result bean. */
+        ITEM,
+        /** A native {@code M} attribute read directly as a bean, using map-to-bean conversion rules. */
+        MAPPED_BEAN,
+        /** A nested value read with JSON property formats and exposure rules. */
+        JSON
     }
 
     // BeanInfo prefers Java property names and folds case. An item contains the case-sensitive names
@@ -461,6 +465,11 @@ public abstract class DynamoDBExecutorBase {
 
     /**
      * Reads a nested property with the scalar and wrapper rules shared by the JSON adapters.
+     *
+     * @param beanInfo metadata for the bean declaring the property
+     * @param propInfo the property's type and formatting rules
+     * @param value the text to decode, possibly {@code null}
+     * @return the value to assign to the property
      */
     protected static Object readNestedPropValue(final BeanInfo beanInfo, final PropInfo propInfo, final String value) {
         final Type<?> type = propInfo.jsonXmlType;
@@ -478,7 +487,13 @@ public abstract class DynamoDBExecutorBase {
         return TypedJson.requiresTypedRead(type);
     }
 
-    /** Reads a JSON attribute without losing its numeric precision or its generic element types. */
+    /**
+     * Reads stored JSON using the full declared type, preserving numeric precision in map keys and set members.
+     *
+     * @param value JSON text from a string attribute
+     * @param targetType the requested type, including generic arguments
+     * @return the decoded value
+     */
     protected static Object readJsonText(final String value, final Type<?> targetType) {
         // The S writer uses the Abacus codec, whose map keys and set members can differ by scale.
         return TypedJson.readStored(value, targetType);
@@ -864,7 +879,10 @@ public abstract class DynamoDBExecutorBase {
     }
 
     /**
-     * Returns whether {@code text}, ignoring surrounding whitespace, is bracketed like a JSON array.
+     * Checks only the outer delimiters of a possible JSON array. The caller must still parse its contents.
+     *
+     * @param text the non-null string attribute
+     * @return {@code true} if the stripped text begins with {@code [} and ends with {@code ]}
      */
     protected static boolean isJsonArrayText(final String text) {
         final String trimmed = text.strip();
@@ -872,7 +890,12 @@ public abstract class DynamoDBExecutorBase {
         return trimmed.length() >= 2 && trimmed.charAt(0) == '[' && trimmed.charAt(trimmed.length() - 1) == ']';
     }
 
-    /** Checks the rendered value so mutable and atomic numeric types follow the same rule as Float and Double. */
+    /**
+     * Checks a number's rendered form so mutable and atomic numbers follow the same rule as floating-point values.
+     *
+     * @param text the rendered number, possibly {@code null}
+     * @return {@code true} for exactly {@code NaN}, {@code Infinity} or {@code -Infinity}
+     */
     protected static boolean isNonFiniteNumberText(final String text) {
         return NumberText.isNonFiniteLiteral(text);
     }
@@ -894,7 +917,13 @@ public abstract class DynamoDBExecutorBase {
         return text;
     }
 
-    /** Copies an NS attribute for a typed read, checking each element in the same pass. */
+    /**
+     * Copies a number set for a typed read, checking each member in the same pass.
+     *
+     * @param numbers the SDK's {@code NS} payload
+     * @return a mutable list of the original strings in encounter order
+     * @throws NumberFormatException if a member is a non-finite literal
+     */
     protected static List<String> nativeNumberSet(final List<String> numbers) {
         final List<String> result = new ArrayList<>(numbers.size());
         for (final String text : numbers) {
@@ -932,11 +961,17 @@ public abstract class DynamoDBExecutorBase {
      * @throws IllegalArgumentException if {@code targetClass} is not {@code null} and is neither a {@link Map} type nor a bean class
      */
     protected static void checkDatasetRowType(final Class<?> targetClass) throws IllegalArgumentException {
+        checkDatasetRowType(targetClass, null);
+    }
+
+    // SDK v1's AttributeValue has bean accessors but rowMapper treats it as a single column.
+    // Check that exception here without introducing a dependency on SDK v1 for the v2 executors.
+    static void checkDatasetRowType(final Class<?> targetClass, final Class<?> attributeType) throws IllegalArgumentException {
         // Map first: an @Entity-annotated Map subclass takes the Map path of query(QueryRequest, Class). Otherwise the rows
         // reach N.newDataset(Collection), which accepts only Map or bean rows; Type.isBean() is the test the row mappers use to
         // produce bean rows, so every other type would fail there once an item is returned (or, for a single-value type, at
         // the first item that does not have exactly one attribute).
-        if (targetClass != null && !Map.class.isAssignableFrom(targetClass) && !N.typeOf(targetClass).isBean()) {
+        if (targetClass != null && (targetClass == attributeType || !Map.class.isAssignableFrom(targetClass) && !N.typeOf(targetClass).isBean())) {
             throw new IllegalArgumentException("Unsupported row type: " + ClassUtil.getCanonicalClassName(targetClass)
                     + ". query(QueryRequest, Class) builds a Dataset only from a Map type or a bean class; use list(QueryRequest, Class) for other row types");
         }
@@ -945,9 +980,24 @@ public abstract class DynamoDBExecutorBase {
     /**
      * SDK-specific decoders for raw rows, scalar targets and properties with complete generic declarations.
      * The property decoder preserves native SDK values before the ordinary Java conversions run.
+     *
+     * @param <V> the SDK's attribute-value type
+     * @param attributeType the SDK class treated as a scalar even when it has bean accessors, or {@code null} for no special case
+     * @param raw decoder for untyped map and collection rows
+     * @param typed decoder for scalar rows and array components
+     * @param property decoder for a property's complete declared type, or {@code null} to use {@code typed} with {@code Object.class}
      */
     protected record ItemDecoder<V>(Class<V> attributeType, Function<V, ?> raw, BiFunction<V, Class<?>, Object> typed,
             BiFunction<V, Type<?>, Object> property) {
+        /**
+         * Supplies a default property decoder when only class-based conversion is available.
+         *
+         * @param attributeType the native SDK scalar class, if known
+         * @param raw decoder for untyped rows
+         * @param typed decoder for class-based targets
+         * @param property optional decoder for generic targets
+         * @throws IllegalArgumentException if {@code typed} is {@code null}
+         */
         public ItemDecoder {
             N.checkArgNotNull(typed, "typed");
             if (property == null) {
@@ -955,13 +1005,26 @@ public abstract class DynamoDBExecutorBase {
             }
         }
 
+        /**
+         * Maps an item to a bean, decoding only attributes that have a writable destination.
+         *
+         * @param <T> the bean type
+         * @param item the returned attributes, or {@code null} for a missing item
+         * @param targetType the bean declaration, including any generic arguments
+         * @return the populated bean or {@code null} for a missing item
+         */
         public <T> T toEntity(final Map<String, V> item, final Type<T> targetType) {
             return readBean(item, targetType, property, MappingContext.ITEM);
         }
     }
 
-    // Unwrapping here selects the SDK representation only. convertContainerElement constructs
-    // the wrappers later, with the original declaration and the correct null/JSON semantics.
+    /**
+     * Resolves the type the SDK decoder should supply. The mapping step uses the original
+     * declaration to restore optional and holder wrappers after decoding.
+     *
+     * @param type the declared type, possibly wrapped or unknown
+     * @return the unwrapped native target, or {@code null} for an unknown or unconstrained target
+     */
     protected static Type<?> attributeTarget(Type<?> type) {
         if (type == null) {
             return null;
@@ -972,14 +1035,26 @@ public abstract class DynamoDBExecutorBase {
         return type.javaType() == Object.class ? null : nativeType(type);
     }
 
-    // Resolve one level per native container. A bound collection may refer back to its own type.
+    /**
+     * Resolves one level of a native container. A collection subclass may itself be its element type.
+     *
+     * @param target the container declaration, or {@code null} if unknown
+     * @param map whether to resolve a map value instead of a collection or object-array element
+     * @return the unwrapped element type, or {@code null} for an unconstrained element or a different container shape
+     */
     protected static Type<?> attributeElement(final Type<?> target, final boolean map) {
         return target != null && (map ? target.isMap() : target.isCollection() || target.isObjectArray()) ? attributeTarget(ContainerTypes.element(target))
                 : null;
     }
 
-    // An M supplied without its enclosing L must reach the same map/bean decoder as an
-    // explicit list element. Waiting until convertMismatchedValue loses the SDK types.
+    /**
+     * Checks whether a single {@code M} attribute needs the same decoding as a member of an explicit {@code L}.
+     * This decision must precede conversion to ordinary Java values to preserve the SDK types.
+     *
+     * @param element the unwrapped element declaration
+     * @return {@code true} for a map, bean, collection or object array
+     * @throws IllegalArgumentException if singleton conversion would recurse indefinitely
+     */
     protected static boolean isSingletonMapTarget(final Type<?> element) {
         if (element.isCollection() || element.isObjectArray()) {
             TypedJson.checkSingletonTarget(element);
@@ -988,26 +1063,46 @@ public abstract class DynamoDBExecutorBase {
         return element.isMap() || element.isBean();
     }
 
-    // Follow the declared values (never the keys) of stored containers. Bound subclasses
-    // may refer back to themselves, including with an expanding type argument.
+    /**
+     * Follows the declared elements and map values of nested containers to identify the stored scalar type.
+     * A bound subclass may refer back to itself with an expanding type argument.
+     *
+     * @param type the unwrapped declaration of the stored value, possibly {@code null}
+     * @return the innermost value class, or {@code Object.class} for an unknown or recursive declaration
+     */
     protected static Class<?> storedElementClass(Type<?> type) {
-        Set<Class<?>> expanded = null;
+        Map<Class<?>, Type<?>> expanded = null;
         while (type != null && (type.isCollection() || type.isMap() || type.isObjectArray())) {
-            if (!type.isObjectArray() && ContainerTypes.hasAdjustedArguments(type)) {
+            final Type<?> element = attributeTarget(ContainerTypes.element(type));
+            // A reordered map can simply forward V, possibly through a wrapper. Descending to
+            // that argument is finite even when V's inherited element introduces the same map.
+            if (element != null && !type.isObjectArray() && !type.parameterTypes().contains(element) && ContainerTypes.hasAdjustedArguments(type)) {
                 if (expanded == null) {
-                    expanded = new HashSet<>();
+                    expanded = new HashMap<>();
                 }
-                if (!expanded.add(type.javaType())) {
+                // An inherited element can introduce a new binding on every step, as in
+                // Tree<T> extending List<Tree<List<T>>>. Only allow a repetition that shrinks.
+                final Type<?> previous = expanded.put(type.javaType(), type);
+                if (previous != null && !TypedJson.containsArgument(previous, type)) {
                     return Object.class;
                 }
             }
-            type = attributeTarget(ContainerTypes.element(type));
+            type = element;
         }
         return type == null ? Object.class : type.javaType();
     }
 
-    // Ordinary S attributes, even text such as "[1,2]", can be the sole AttributeValue.
-    // Only the writer's array of tagged objects (or its empty array) denotes a sequence.
+    /**
+     * Reads a container of SDK attribute values stored as JSON. For a sequence of attributes,
+     * an ordinary string such as {@code "[1,2]"} is one attribute. An array of tagged objects
+     * or nulls, including an empty array, represents a sequence.
+     *
+     * @param text the string payload
+     * @param original the SDK attribute that carried the text
+     * @param type the requested container type
+     * @param decode decoder for a tagged attribute
+     * @return a list or map containing SDK values for subsequent typed conversion
+     */
     protected static Object storedAttributes(final String text, final Object original, final Type<?> type, final Function<StoredJson, ?> decode) {
         if (!type.isMap() && attributeElement(type, false).javaType().isInstance(original)) {
             if (!isJsonArrayText(text)) {
@@ -1030,8 +1125,15 @@ public abstract class DynamoDBExecutorBase {
         return readSdkContainer(StoredJson.parse(text), type, decode);
     }
 
-    // The generic JSON reader treats immutable SDK classes as Object. Decode their tokens
-    // before type erasure, then let the normal native reader build wrappers and containers.
+    /**
+     * Decodes SDK values before the generic JSON reader can lose their types. The native
+     * reader subsequently builds the declared wrappers and containers.
+     *
+     * @param token the stored subtree
+     * @param target its unwrapped target type
+     * @param decode decoder for a leaf token
+     * @return a list, a map, a decoded leaf, or {@code null} for a JSON null
+     */
     protected static Object readSdkContainer(final StoredJson token, final Type<?> target, final Function<StoredJson, ?> decode) {
         if (token.isNull()) {
             return null;
@@ -1047,6 +1149,15 @@ public abstract class DynamoDBExecutorBase {
         return decode.apply(token);
     }
 
+    /**
+     * Decodes every element of a stored JSON array in order.
+     *
+     * @param <V> the decoded element type
+     * @param token the stored array
+     * @param decode decoder for one element
+     * @return a mutable list of decoded elements
+     * @throws IllegalArgumentException if the token is not an array
+     */
     protected static <V> List<V> storedList(final StoredJson token, final Function<StoredJson, V> decode) {
         if (!token.isArray()) {
             throw new IllegalArgumentException("Expected a JSON array for DynamoDB values");
@@ -1058,6 +1169,15 @@ public abstract class DynamoDBExecutorBase {
         return values;
     }
 
+    /**
+     * Decodes a stored JSON object without silently merging duplicate attribute names.
+     *
+     * @param <V> the decoded value type
+     * @param token the stored object
+     * @param decode decoder for one value
+     * @return a mutable map in member order
+     * @throws IllegalArgumentException if the token is not an object or a name is unquoted or repeated
+     */
     protected static <V> Map<String, V> storedMap(final StoredJson token, final Function<StoredJson, V> decode) {
         if (!token.isObject()) {
             throw new IllegalArgumentException("Expected a JSON object for DynamoDB values");
@@ -1073,6 +1193,13 @@ public abstract class DynamoDBExecutorBase {
         return values;
     }
 
+    /**
+     * Extracts the attribute tag used by either SDK's stored representation.
+     *
+     * @param token a JSON object containing a single tagged value
+     * @return the tag in upper case, for example {@code BOOL}
+     * @throws IllegalArgumentException if the object does not have exactly one quoted name
+     */
     protected static String storedKind(final StoredJson token) {
         if (!token.isObject() || token.size() != 1) {
             throw new IllegalArgumentException("Expected a single DynamoDB attribute kind");
@@ -1081,6 +1208,13 @@ public abstract class DynamoDBExecutorBase {
         return storedText(token.key(0)).toUpperCase(Locale.ROOT);
     }
 
+    /**
+     * Reads a quoted string without coercing other JSON scalars to text.
+     *
+     * @param token the stored value
+     * @return the unescaped string
+     * @throws IllegalArgumentException if the token is not quoted
+     */
     protected static String storedText(final StoredJson token) {
         if (!token.isQuoted()) {
             throw new IllegalArgumentException("Expected JSON string for DynamoDB value");
@@ -1088,16 +1222,36 @@ public abstract class DynamoDBExecutorBase {
         return token.text();
     }
 
+    /**
+     * Decodes a stored binary attribute or binary set member.
+     *
+     * @param token a quoted Base64 string
+     * @return the decoded bytes
+     * @throws IllegalArgumentException if the token is unquoted or its contents are invalid Base64
+     */
     protected static byte[] storedBytes(final StoredJson token) {
         // A number such as 42 can also be syntactically valid Base64.
         return Base64.getDecoder().decode(storedText(token));
     }
 
+    /**
+     * Reads a stored number without numeric inference or rounding.
+     *
+     * @param token the quoted decimal payload of an {@code N} attribute or {@code NS} member
+     * @return the original decimal spelling
+     * @throws IllegalArgumentException if the token is not a quoted decimal literal
+     */
     protected static String storedNumber(final StoredJson token) {
         return checkedStoredNumber(storedText(token));
     }
 
-    /** Keep the tagged JSON writer and reader on the same decimal grammar, including every NS member. */
+    /**
+     * Checks the decimal syntax shared by the tagged JSON writer and reader.
+     *
+     * @param text the number or number-set member
+     * @return the unchanged decimal text
+     * @throws IllegalArgumentException if the text is not a decimal literal
+     */
     protected static String checkedStoredNumber(final String text) {
         if (!isDecimalNumberText(text)) {
             throw new IllegalArgumentException("Expected decimal text for DynamoDB number");
@@ -1105,7 +1259,16 @@ public abstract class DynamoDBExecutorBase {
         return text;
     }
 
-    /** A tagged list or set requires a payload for each member. A DynamoDB null is itself a tagged attribute. */
+    /**
+     * Encodes a tagged list or set. A DynamoDB null is itself a tagged attribute.
+     *
+     * @param <E> the SDK member type
+     * @param <V> the stored member type
+     * @param members the SDK list or set payload
+     * @param encode encoder for a non-null member
+     * @return the encoded members in encounter order
+     * @throws IllegalArgumentException if the input contains a Java null
+     */
     protected static <E, V> List<V> storedMembers(final List<E> members, final Function<? super E, V> encode) {
         final List<V> result = new ArrayList<>(members.size());
         for (final E member : members) {
@@ -1115,6 +1278,13 @@ public abstract class DynamoDBExecutorBase {
         return result;
     }
 
+    /**
+     * Reads the flag of a stored {@code BOOL} or {@code NULL} attribute.
+     *
+     * @param token the stored payload
+     * @return the boolean value
+     * @throws IllegalArgumentException if the payload is not a JSON boolean
+     */
     protected static boolean storedBoolean(final StoredJson token) {
         if (!token.isObject() && !token.isArray() && token.scalar() instanceof final Boolean value) {
             return value;
@@ -1122,8 +1292,15 @@ public abstract class DynamoDBExecutorBase {
         throw new IllegalArgumentException("Expected JSON boolean for DynamoDB value");
     }
 
-    // A native set stores payloads without per-member AttributeValues. Recreate the corresponding
-    // scalar member only for SDK-typed elements, keeping ordinary set reads allocation-free per member.
+    /**
+     * Restores individual SDK values when a native set stores only the member payloads.
+     *
+     * @param <E> the payload type
+     * @param <V> the requested SDK value type
+     * @param values the native set members
+     * @param decoder decoder for each non-null payload
+     * @return the decoded members in encounter order, preserving nulls
+     */
     protected static <E, V> List<V> decodeSetMembers(final List<E> values, final Function<E, V> decoder) {
         final List<V> result = new ArrayList<>(values.size());
         for (final E value : values) {
@@ -1135,8 +1312,19 @@ public abstract class DynamoDBExecutorBase {
     /**
      * Defers an M attribute's bean properties until readBean resolves their names, generic types
      * and mapping context. Eagerly decoding the map would lose attribute kinds and native SDK bytes.
+     *
+     * @param <V> the SDK's attribute-value type
+     * @param attributes the native map payload
+     * @param decoder decoder for the resolved property type
      */
     protected record NativeBean<V>(Map<String, V> attributes, BiFunction<V, Type<?>, Object> decoder) {
+        /**
+         * Retains the native attributes until the destination bean type is known.
+         *
+         * @param attributes the native map payload
+         * @param decoder decoder for one property
+         * @throws IllegalArgumentException if either argument is {@code null}
+         */
         public NativeBean {
             N.checkArgNotNull(attributes, "attributes");
             N.checkArgNotNull(decoder, "decoder");
@@ -1164,7 +1352,16 @@ public abstract class DynamoDBExecutorBase {
         return readItem(item, rowClass, new ItemDecoder<>(null, decoder, typedDecoder, null));
     }
 
-    /** Reads a single item using the same SDK-specific property handling as paged results. */
+    /**
+     * Reads a single item using the same SDK-specific property handling as paged results.
+     *
+     * @param <V> the SDK's attribute-value type
+     * @param <T> the requested row type
+     * @param item the returned attributes, or {@code null} for a missing item
+     * @param rowClass the row type, or {@code null} for an {@code Object[]} row
+     * @param codec the SDK's attribute decoders
+     * @return the converted row or its type's default value for a missing item
+     */
     protected static <V, T> T readItem(final Map<String, V> item, final Class<T> rowClass, final ItemDecoder<V> codec) {
         if (item == null) {
             return rowClass == null ? null : N.defaultValueOf(rowClass);
@@ -1195,7 +1392,16 @@ public abstract class DynamoDBExecutorBase {
         return rowMapper(rowClass, new ItemDecoder<>(null, decoder, typedDecoder, null));
     }
 
-    /** Builds a mapper that preserves SDK attributes and binary values requested by their exact type. */
+    /**
+     * Builds a mapper that preserves SDK attributes and binary values requested by their exact type.
+     *
+     * @param <V> the SDK's attribute-value type
+     * @param <T> the requested row type
+     * @param rowClass the required row class
+     * @param codec the SDK's attribute decoders
+     * @return an item mapper reusable across pages
+     * @throws IllegalArgumentException if {@code rowClass} is {@code null}
+     */
     protected static <V, T> Function<Map<String, V>, T> rowMapper(final Class<T> rowClass, final ItemDecoder<V> codec) {
         N.checkArgNotNull(rowClass, cs.rowClass);
         final Type<T> rowType = N.typeOf(rowClass);
@@ -1319,6 +1525,10 @@ public abstract class DynamoDBExecutorBase {
      */
     protected record ContainerPath(Object container, ContainerPath parent) {
         /**
+         * Extends the active path by one container, checking for cycles by identity.
+         *
+         * @param container the container being entered
+         * @param parent the enclosing path, or {@code null} at the root
          * @throws IllegalArgumentException if the container encloses itself
          */
         public ContainerPath {
@@ -1505,6 +1715,25 @@ public abstract class DynamoDBExecutorBase {
      */
     protected static <T> ArrayList<T> batchBuffer(final Collection<?> entities) {
         return entities instanceof RandomAccess ? new ArrayList<>(entities.size()) : new ArrayList<>();
+    }
+
+    /**
+     * Prepares an optional scan projection for the SDK request builder. A sequential list may
+     * support only one iterator, while the builder can use {@code size()} or {@code toArray()}.
+     *
+     * @param names the requested attribute names, or {@code null} to retrieve all attributes
+     * @return the names in encounter order, or {@code null} for a missing or empty projection
+     */
+    protected static List<String> scanAttributes(final List<String> names) {
+        if (names == null || names instanceof RandomAccess) {
+            return N.isEmpty(names) ? null : names;
+        }
+
+        final List<String> copy = new ArrayList<>();
+        for (final String name : names) {
+            copy.add(name);
+        }
+        return copy.isEmpty() ? null : copy;
     }
 
     /**
@@ -2077,7 +2306,10 @@ public abstract class DynamoDBExecutorBase {
     }
 
     /**
-     * Returns a mutable list holding only {@code value}, the input for converting a single value as a container's element.
+     * Prepares a single value for conversion as a container element.
+     *
+     * @param value the only element, possibly {@code null}
+     * @return a mutable one-element list
      */
     protected static List<Object> singletonList(final Object value) {
         final List<Object> result = new ArrayList<>(1);
@@ -2137,7 +2369,14 @@ public abstract class DynamoDBExecutorBase {
      * Encodes a bean, a String-keyed map or alternating name/value pairs for a put or update. The SDK-specific
      * encoder returns a non-null attribute even for an explicit null. Null bean properties are omitted.
      *
-     * @throws IllegalArgumentException if an attribute name is empty or two source names resolve to the same attribute
+     * @param <V> the encoded attribute or update type
+     * @param entity the bean, map or alternating name/value array
+     * @param namingPolicy the transformation for names without an explicit column mapping
+     * @param encoder the SDK-specific value encoder
+     * @return a mutable map keyed by the resolved attribute names
+     * @throws IllegalArgumentException if the source or naming policy is missing, the source is unsupported,
+     *         a name is empty, the name/value array is invalid, or distinct names resolve to the same attribute
+     * @throws ClassCastException if a non-null map key is not a string
      */
     protected static <V> Map<String, V> encodeAttributes(final Object entity, final NamingPolicy namingPolicy, final Function<Object, V> encoder) {
         N.checkArgNotNull(entity, cs.entity);

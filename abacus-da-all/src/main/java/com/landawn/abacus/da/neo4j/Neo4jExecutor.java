@@ -225,8 +225,9 @@ import com.landawn.abacus.util.stream.Stream;
  *   <li>A disjunction across labels that Neo4j-OGM rejects, such as a start-node criterion
  *       joined by {@code OR} to an end-node criterion of a different type.</li>
  *   <li>Different labels for the same endpoint when OGM needs to bind a path or the
- *       executor needs to reorder alternatives. With direct conjunctions OGM uses
- *       the label of the first filter for each endpoint.</li>
+ *       executor needs to reorder alternatives. This includes mixing a type with a label and an
+ *       abstract type without one, in either order. With direct conjunctions OGM uses the
+ *       label of the first filter for each endpoint.</li>
  *   <li>Distinct paths from one endpoint that OGM groups under the same terminal alias.</li>
  *   <li>A path of more than one step whose first step names a type narrower than the endpoint field's own type (such as
  *       {@code Employee} for a {@code Person} field), if another mapped type of that field lacks the label of the step but

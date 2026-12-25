@@ -14,6 +14,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
+import org.bson.BsonArray;
+import org.bson.BsonInt32;
+import org.bson.BsonNull;
+import org.bson.BsonString;
 import org.bson.Document;
 import org.bson.types.Binary;
 import org.bson.types.ObjectId;
@@ -144,6 +148,19 @@ class MongoScalarIdentifierTest {
         assertSame(ID, MongoDBBase.toEntity(new Document("_id", ID), Reference.class).id());
         assertEquals(ID, MongoDBBase.toEntity(MongoDBBase.toDocument(Map.of("_id", ID.toByteArray())), Reference.class).id());
         assertNull(MongoDBBase.toEntity(new Document("_id", null), Mutable.class).getKey());
+    }
+
+    @Test
+    void nativeIdentifiersUseTheStoredValueAcrossMutableAndImmutableTargets() {
+        final BsonString hex = new BsonString(ID.toHexString());
+        final Document source = new Document("_id", hex);
+        assertEquals(ID.toHexString(), MongoDBBase.toEntity(source, Mutable.class).getKey());
+        assertEquals(ID, MongoDBBase.toEntity(source, Reference.class).id());
+        assertSame(hex, source.get("_id"));
+        assertEquals("17", MongoDBBase.toEntity(new Document("_id", Optional.of(new BsonInt32(17))), Item.class).id());
+        assertNull(MongoDBBase.toEntity(new Document("_id", BsonNull.VALUE), Mutable.class).getKey());
+        assertNull(MongoDBBase.toEntity(new Document("_id", BsonNull.VALUE), Reference.class).id());
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("_id", new BsonArray()), Item.class));
     }
 
     public static class Label {

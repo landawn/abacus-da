@@ -828,6 +828,18 @@ class BigQuerySuppliedRecordTest extends BigQueryExecutorTestSupport {
     }
 
     @Test
+    void quotedTimestampFieldsInEncodedRecordsUseTheSameUnitsAsClientText() {
+        final var member = records("{\"event\":\"1.000001\",\"data\":\"AQI=\",\"n\":7}");
+        assertEquals(List.of(new Member<>(BYTES, WHEN, 7)), BigQueryExecutor.toEntity(SCHEMA, member, Members.class).rows());
+
+        final var times = FieldList.of(verifyRepeatedStruct("rows", FieldList.of(EVENT)));
+        final var positions = records("[\"1.000001\"]", "[\"-0.000001\"]", "[1000]", "[\"1970-01-01T00:00:02Z\"]");
+        assertEquals(
+                List.of(List.of(WHEN), List.of(Instant.ofEpochSecond(-1, 999_999_000)), List.of(Instant.ofEpochMilli(1000)), List.of(Instant.ofEpochSecond(2))),
+                BigQueryExecutor.toEntity(times, positions, Instants.class).rows());
+    }
+
+    @Test
     void suppliedNumbersAreNeitherBase64TextNorTimestampCells() {
         final var data = FieldList.of(verifyRepeatedStruct("rows", FieldList.of(DATA)));
         for (final Object member : List.of(64, true, Holder.of(64))) {

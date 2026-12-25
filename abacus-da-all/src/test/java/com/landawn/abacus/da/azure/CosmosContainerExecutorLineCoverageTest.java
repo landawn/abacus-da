@@ -260,7 +260,7 @@ public class CosmosContainerExecutorLineCoverageTest extends MockitoTestBase {
     @ParameterizedTest
     @CsvSource(delimiter = '|', quoteCharacter = '~', value = { "c.address[0].city | true", "c['a\\'b'] | true", "c['a''b'] | true", "c[\"a]b\"].x | true",
             "c[a[b]] | false", "c[0 | false", "c[] | false", "c['unterminated] | false", "c['a''] | false", "c['a' 'b'] | false", "latency[ms] | false",
-            "latency[in ms] | false", "latency[0ms] | false", "c[-1] | false", "c. | false", "c.[0] | false" })
+            "latency[in ms] | false", "latency[0ms] | false", "c[-1] | false", "c. | false", "c.[0] | false", "c[ | false" })
     void columnPathsRequireCompleteNonNestedSubscripts(final String path, final boolean expected) throws Exception {
         final Method check = CosmosContainerExecutor.class.getDeclaredMethod("isCosmosPathExpression", String.class);
         check.setAccessible(true);
@@ -306,6 +306,12 @@ public class CosmosContainerExecutorLineCoverageTest extends MockitoTestBase {
         final SP actual = (SP) project.invoke(null, named, List.of("id", "name"), null, NamingPolicy.CAMEL_CASE);
         assertEquals("SELECT VALUE { \"id\": c.id, \"name\": c.name } FROM users c WHERE c.id = ?", actual.query());
         assertEquals(List.of(7), actual.parameters());
+
+        final var extra = assertThrows(InvocationTargetException.class, () -> project.invoke(null, named, List.of("id"), null, NamingPolicy.CAMEL_CASE));
+        assertEquals("Unexpected generated projection:  name  ", assertInstanceOf(IllegalStateException.class, extra.getCause()).getMessage());
+        final var missing = assertThrows(InvocationTargetException.class,
+                () -> project.invoke(null, named, List.of("id", "name", "email"), null, NamingPolicy.CAMEL_CASE));
+        assertEquals("Missing generated projection: email", assertInstanceOf(IllegalStateException.class, missing.getCause()).getMessage());
     }
 
     @Test
@@ -321,9 +327,15 @@ public class CosmosContainerExecutorLineCoverageTest extends MockitoTestBase {
         final ColumnInfo fallback = new ColumnInfo("fallback", true);
 
         assertSame(fallback, paths.getOrDefault("unknown", fallback));
+        assertSame(fallback, paths.getOrDefault("items..id", fallback));
         assertEquals("id", paths.getOrDefault("id", fallback).columnName());
         assertEquals("c.m.city", paths.getOrDefault("meta.city", fallback).columnName());
         assertTrue(assertThrows(IllegalArgumentException.class, () -> paths.getOrDefault("items.id", fallback)).getMessage().contains("items.id"));
+        final Method nonPath = CosmosContainerExecutor.class.getDeclaredMethod("nonPathCosmosColumnNames", Class.class, NamingPolicy.class);
+        nonPath.setAccessible(true);
+        for (final Class<?> type : new Class<?>[] { Map.class, String.class }) {
+            assertNull(nonPath.invoke(null, type, NamingPolicy.CAMEL_CASE));
+        }
         for (final Class<?> type : new Class<?>[] { null, Map.class, String.class }) {
             assertNull(arrayPathMap.invoke(mapping.invoke(null, type, NamingPolicy.CAMEL_CASE)));
         }
@@ -334,10 +346,30 @@ public class CosmosContainerExecutorLineCoverageTest extends MockitoTestBase {
         final Method render = CosmosContainerExecutor.class.getDeclaredMethod("asWrittenCosmosQuery", Collection.class, Condition.class);
         render.setAccessible(true);
         assertNull(render.invoke(null, List.of("id", " "), null));
+        assertNull(render.invoke(null, List.of("id = 'unfinished"), Filters.eq("id", 1)));
+        assertNull(render.invoke(null, List.of("id"), Filters.expr("id = 'unfinished")));
         final Object result = render.invoke(null, List.of("id"), Filters.eq("name", "Ada"));
         final Method text = result.getClass().getDeclaredMethod("query");
         text.setAccessible(true);
         assertEquals("SELECT id FROM t c WHERE name = ?", text.invoke(result));
+        final Method tails = result.getClass().getDeclaredMethod("copiedTails");
+        final Method rawEnd = result.getClass().getDeclaredMethod("rawExpressionEnd", int.class);
+        tails.setAccessible(true);
+        rawEnd.setAccessible(true);
+        assertEquals(List.of(), tails.invoke(result));
+        final var withoutRanges = result.getClass().getDeclaredConstructor(String.class, int[].class);
+        withoutRanges.setAccessible(true);
+        final Object unindexed = withoutRanges.newInstance(text.invoke(result), null);
+        assertNull(tails.invoke(unindexed));
+        assertEquals(-1, rawEnd.invoke(unindexed, 0));
+
+        final var raw = render.invoke(null, null, Filters.expr("id = '[[x]]' /* [[y]] */ AND EXISTS(SELECT VALUE [id] FROM c) AND [[id]] = 1"));
+        assertEquals(List.of("[[id]] = 1"), tails.invoke(raw));
+
+        // A builder that keeps SQL comments must still ignore their brackets when locating the array.
+        final String withComment = "SELECT * FROM t c WHERE /* [[x]] */ [[id]] = 2";
+        final int[] range = { withComment.indexOf("/*"), withComment.length() };
+        assertEquals(List.of("[[id]] = 2"), tails.invoke(withoutRanges.newInstance(withComment, range)));
     }
 
     @Test
@@ -355,6 +387,103 @@ public class CosmosContainerExecutorLineCoverageTest extends MockitoTestBase {
                 () -> check.invoke(null, written, 0, written.length(), changed, 0, changed.length(), names, NamingPolicy.SNAKE_CASE));
         final IllegalArgumentException error = assertInstanceOf(IllegalArgumentException.class, thrown.getCause());
         assertTrue(error.getMessage().contains("the string literal 'New York': the SQL builder changed it to 'new_york'"), error::getMessage);
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', quoteCharacter = '~', value = { "'x' | 7", "o'clock | o'store", "/* note */ | /* changed */", "word | ?", "id + 1 | id - 1" })
+    void incompatibleSubqueryTokensStopComparisonBeforeUnrelatedLiterals(final String before, final String after) throws Exception {
+        final Method check = CosmosContainerExecutor.class.getDeclaredMethod("checkNoCosmosLiteralChangedInSubQuery", String.class, int.class, int.class,
+                String.class, int.class, int.class, ImmutableMap.class, NamingPolicy.class);
+        check.setAccessible(true);
+        final String written = "(SELECT " + before + ", 'first' FROM c)";
+        final String generated = "(SELECT " + after + ", 'second' FROM c)";
+        assertNull(check.invoke(null, written, 0, written.length(), generated, 0, generated.length(), null, NamingPolicy.SNAKE_CASE));
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', quoteCharacter = '~', value = { "? 'x:y' | false", "? ['x:y', 1] : 2 | true", "? [1, 2], other : 3 | false",
+            "? x] : other | false", "? {'k':1} : other | true", "? x} : other | false", "? field | false", "? f(x, y) : other | true" })
+    void ternaryColonMustBeOutsideTheTrueBranchAndInTheSameExpression(final String expression, final boolean expected) throws Exception {
+        final Method match = CosmosContainerExecutor.class.getDeclaredMethod("hasMatchingTernaryColon", String.class, int.class);
+        match.setAccessible(true);
+        assertEquals(expected, match.invoke(null, expression, 0));
+    }
+
+    @Test
+    void malformedAliasesAndIdentifierBoundariesAreRecognized() throws Exception {
+        final Method single = CosmosContainerExecutor.class.getDeclaredMethod("isSingleSqlQuotedIdentifier", String.class, int.class, int.class);
+        final Method quoteEnd = CosmosContainerExecutor.class.getDeclaredMethod("sqlQuotedIdentifierEnd", String.class, int.class, int.class);
+        final Method nameEnd = CosmosContainerExecutor.class.getDeclaredMethod("sqlNameEnd", String.class, int.class, int.class);
+        single.setAccessible(true);
+        quoteEnd.setAccessible(true);
+        nameEnd.setAccessible(true);
+        final String malformed = "\"one\"two\"";
+        assertEquals(false, single.invoke(null, malformed, 0, malformed.length()));
+        final String unfinished = "\"one\"\"two";
+        assertEquals(unfinished.length(), quoteEnd.invoke(null, unfinished, 0, unfinished.length()));
+        for (final String text : List.of("col.[id]", "col.\"id\"", "col.`id`", "col${name}")) {
+            assertEquals(3, nameEnd.invoke(null, text, 0, text.length()));
+        }
+    }
+
+    @Test
+    void selectModifiersRequireASelectAndAnIncompletePredicateStaysUnchanged() throws Exception {
+        final Method select = CosmosContainerExecutor.class.getDeclaredMethod("endsWithCosmosSelectClauseStart", CharSequence.class, int.class);
+        final Method qualified = CosmosContainerExecutor.class.getDeclaredMethod("isQualifiedCosmosName", CharSequence.class, int.class);
+        final Method endsWith = CosmosContainerExecutor.class.getDeclaredMethod("endsWith", StringBuilder.class, int.class, String.class);
+        final Method rewrite = CosmosContainerExecutor.class.getDeclaredMethod("toCosmosConditionSyntax", SP.class, NamingPolicy.class);
+        select.setAccessible(true);
+        qualified.setAccessible(true);
+        endsWith.setAccessible(true);
+        rewrite.setAccessible(true);
+        for (final String text : List.of("", "TOP 1 ", "DISTINCT ", "(DISTINCT ")) {
+            assertEquals(false, select.invoke(null, text, text.length()), text);
+        }
+        assertEquals(false, qualified.invoke(null, "city", 0));
+        assertEquals(false, endsWith.invoke(null, new StringBuilder("OR"), 2, "XOR"));
+        final SP fragment = new SP("x IS NULL", ImmutableList.empty());
+        assertEquals(fragment.query(), ((SP) rewrite.invoke(null, fragment, NamingPolicy.CAMEL_CASE)).query());
+        assertEquals("SELECT * FROM item c WHERE {IS_NULL(c.id)}", capture(Filters.expr("{id IS NULL}")));
+    }
+
+    @Test
+    void aSubEntityCannotBeUsedInAnExplicitWhereClauseEither() throws Exception {
+        final var error = assertThrows(IllegalArgumentException.class, () -> capture(Filters.where(Filters.isNull("items")), Shipment.class));
+        assertTrue(error.getMessage().contains("items"), error::getMessage);
+        final Method check = CosmosContainerExecutor.class.getDeclaredMethod("checkNoSubEntityCondition", Class.class, Condition.class);
+        check.setAccessible(true);
+        assertNull(check.invoke(null, Shipment.class, Filters.where(Filters.isNull("id"))));
+    }
+
+    @Test
+    void aQuotedArrayPathIsDataAndDoesNotRequireAJoin() {
+        for (final String literal : List.of("'it''s items.id'", "'it\\'s items.id'")) {
+            executor.streamItems(List.of("CONCAT(" + literal + ", id)"), null, Shipment.class).toList();
+            assertTrue(query.getValue().getQueryText().contains("CONCAT(" + literal + ", c.id)"), query.getValue()::getQueryText);
+        }
+    }
+
+    public static class QuotedItem {
+        public String id;
+        @Column("c[\"a\\\"b]c\"]")
+        public String city;
+    }
+
+    @Test
+    void malformedStringAfterAMappedPathIsRejectedEvenOnRetry() {
+        final String expr = "city = id AND id = 'unfinished __cosmos_mapped_name_";
+        final var error = assertThrows(IllegalArgumentException.class, () -> capture(Filters.expr(expr), QuotedItem.class));
+        assertTrue(error.getMessage().contains("unterminated quoted literal or identifier"), error::getMessage);
+        assertTrue(capture(Filters.expr("city = 'Oslo'"), QuotedItem.class).endsWith("WHERE c[\"a\\\"b]c\"] = 'Oslo'"));
+    }
+
+    @Test
+    void mixedQuotedPathsAndSqlEscapesAreRestoredAfterRendering() {
+        final String sql = capture(Filters.expr("city = '\\'"), QuotedItem.class);
+        assertTrue(sql.endsWith("WHERE c[\"a\\\"b]c\"] = '\\'"), sql);
+        final String pair = capture(Filters.and(Filters.expr("city = '\\'"), Filters.expr("city != '\\'")), QuotedItem.class);
+        assertTrue(pair.contains("c[\"a\\\"b]c\"] = '\\'"), pair);
+        assertTrue(pair.contains("c[\"a\\\"b]c\"] != '\\'"), pair);
     }
 
     private String capture(final Condition condition) {

@@ -263,6 +263,27 @@ class MongoSingleValueConversionTest {
         }
     }
 
+    public record Embedded(Address address, List<Address> addresses, BsonDocument raw) {
+    }
+
+    @Test
+    void embeddedNativeDocumentsSupplyDecodedBeanPropertiesAndPreserveNativeTargets() {
+        final BsonDocument address = new BsonDocument("city", new BsonString("Paris")).append("zip", new BsonInt64(7));
+        for (final BsonDocument nativeRow : List.of(address, new RawBsonDocument(address, new BsonDocumentCodec()))) {
+            final Document source = new Document("address", nativeRow).append("addresses", List.of(nativeRow)).append("raw", nativeRow);
+            final Embedded bean = MongoDBBase.toEntity(source, Embedded.class);
+            assertEquals("Paris", bean.address().city);
+            assertEquals(7, bean.addresses().getFirst().zip);
+            assertSame(nativeRow, bean.raw());
+            assertSame(nativeRow, source.get("address"));
+            assertEquals("Paris", MongoDBBase.convertBsonValue(nativeRow, Address.class).city);
+        }
+
+        final BsonDocument cycle = new BsonDocument();
+        cycle.put("self", cycle);
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("address", cycle), Embedded.class));
+    }
+
     @Test
     void theSelectedFieldOfANativeRowIsDecoded() {
         final BsonDocument name = new BsonDocument("_id", new BsonInt32(1)).append("v", new BsonString("bob"));
@@ -504,6 +525,16 @@ class MongoSingleValueConversionTest {
         final var error = assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toDeclaredElement(values, N.typeOf("Map<Integer, Integer>"), null));
 
         assertTrue(error.getMessage().contains("\"1\" and \"01\""), error.getMessage());
+    }
+
+    @Test
+    void jsonLookingNativeStringsCannotSupplyADocument() {
+        final var text = new BsonString("{\"city\":\"Paris\"}");
+        for (final String name : List.of("map", "address", "addresses", "array", "nested", "json")) {
+            final Document source = new Document(name, text);
+            assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(source, Properties.class), name);
+            assertSame(text, source.get(name));
+        }
     }
 
     @Test

@@ -20,6 +20,7 @@ import static com.landawn.abacus.da.ValueWrappers.wrapElement;
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.math.RoundingMode;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -33,7 +34,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.RandomAccess;
 import java.util.Set;
+import java.util.TimeZone;
 import java.util.TreeSet;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CopyOnWriteArraySet;
@@ -45,6 +48,7 @@ import java.util.concurrent.atomic.DoubleAdder;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.IntFunction;
+import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
 import com.google.cloud.bigquery.BigQuery;
@@ -89,6 +93,7 @@ import com.landawn.abacus.util.BiMap;
 import com.landawn.abacus.util.ByteList;
 import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.Dataset;
+import com.landawn.abacus.util.Dates;
 import com.landawn.abacus.util.ExceptionUtil;
 import com.landawn.abacus.util.Fraction;
 import com.landawn.abacus.util.IntFunctions;
@@ -195,7 +200,26 @@ import com.landawn.abacus.util.stream.Stream;
  * <p>BigQuery returns every scalar cell as text. When a row is mapped to a bean property or a single-value
  * type, {@code BYTES} cells (base64 text) are decoded for {@code byte[]}/{@link java.nio.ByteBuffer} targets and
  * {@code TIMESTAMP} cells (epoch seconds or microseconds) are decoded for date/time targets. Microsecond precision
- * is retained where the target supports it. {@code java.util.Date} and {@code Calendar} retain milliseconds.
+ * is retained where the target supports it. Decimal seconds round to the nearest microsecond, with ties rounded
+ * away from zero. Values outside the signed 64-bit microsecond range are rejected.
+ * {@code java.util.Date} and {@code Calendar} retain milliseconds.
+ * A scalar cell read into a collection or array of these classes supplies its only element, decoded the same way.
+ * For a hand-built {@code TIMESTAMP} cell read into a date/time collection or array property, blank text
+ * (including a JSON string containing only whitespace) leaves the property absent. SQL {@code NULL} also
+ * supplies no container. The text {@code null} supplies one null element, an empty optional in a
+ * {@code List<Optional<Instant>>}. Quoted decimal text retains the cell's epoch units, including explicit
+ * microseconds. A bare number inside a JSON array uses milliseconds. With no date pattern, a plain or
+ * JSON-quoted ISO timestamp supplies one element at each level of a nested container.
+ * <p>
+ * On a timestamp collection or array, {@link JsonXmlField#dateFormat()} and {@link JsonXmlField#timeZone()}
+ * apply to nonnumeric date text in each element. Supported element types are {@code java.util.Date},
+ * {@code java.util.Calendar}, {@code java.sql.Date}, {@code java.sql.Time}, {@code java.sql.Timestamp} and
+ * {@code java.time.Instant}. Unsupported formatted element types are rejected. An omitted time zone uses
+ * the enclosing bean's configured zone or the JVM default. A pattern declared with fastjson2's {@code JSONField}
+ * or Jackson's {@code JsonFormat} applies too, as it does to a single date property. A number format does not
+ * apply to these elements. If parsing a formatted timestamp in a {@code REPEATED} cell fails, the exception
+ * identifies the field and zero-based element index and retains the original cause.
+ * <p>
  * Base64 text from a BYTES, STRING or JSON column read into a {@link ByteBuffer}, including in a nested JSON value or key, produces
  * a readable buffer positioned at zero. The same source types are required when one scalar supplies
  * a buffer inside a collection, array or wrapper. In a JSON column, a quoted Base64 scalar is decoded after
@@ -257,6 +281,9 @@ import com.landawn.abacus.util.stream.Stream;
  * An object encoded as text can use a bean property name or its column alias. Each
  * writable property supplied this way must resolve to a field in the schema. A
  * case-insensitive name match cannot override a different property's mapping.
+ * When a typed map needs schema-based conversion, each name in the encoded object must be a schema field.
+ * For example, an unknown key in a {@code STRUCT} containing a {@code TIMESTAMP} read as
+ * {@code Map<String, Instant>} or {@code Map<String, List<Instant>>} causes an {@link IllegalArgumentException}.
  * A map with a typed key may use the converted
  * key in place of a field name. To decode cell text, a client cell, nested fields or numbers needing
  * integral conversion under that key, exactly one distinct schema name must convert to it.
@@ -327,13 +354,19 @@ import com.landawn.abacus.util.stream.Stream;
  * receives the instants represented by repeated {@code TIMESTAMP} fields. A {@code STRUCT} field read into such an
  * {@code Iterable} as an array element, or as the element of a collection or map read from a {@code STRUCT} cell, is rejected
  * as a {@code STRUCT} cell is. A scalar cell or field cannot supply an {@code Iterable} and fails with
- * {@link IllegalArgumentException}. Text containing a JSON array is read as that array.
+ * {@link IllegalArgumentException}. This also applies to a scalar {@code TIMESTAMP} in an encoded {@code STRUCT}.
+ * Text containing a JSON array is read as that array.
  * A manually supplied {@code Iterable} that provides only one iterator is materialized once for an
  * {@code Iterable<T>} target, including inside a typed map, collection, array or value wrapper. Conversion
  * preserves the caller's containers, even if a later element is invalid. Already compatible containers
  * can be returned by reference. A JSON array element keeps its JSON kind during conversion. For example,
- * a numeric epoch for an {@link java.time.Instant} is in milliseconds, while a client {@code TIMESTAMP} cell
- * follows the units of the BigQuery field.
+ * a bare JSON number for an {@link java.time.Instant} is an epoch in milliseconds. In an encoded {@code STRUCT},
+ * quoted decimal text in a {@code TIMESTAMP} field follows the BigQuery client's epoch seconds convention,
+ * including fractional seconds, also as the only element of a collection or array of a date/time class and for a
+ * property with a date format. The schema takes precedence even when the digits match {@code yyyyMMdd}
+ * or {@code long}. Use a {@code STRING} field for formatted digits such as {@code "20240102"} or a bare
+ * JSON number for epoch milliseconds. A blank timestamp member supplies no collection or array.
+ * In a repeated column each timestamp cell retains its own units, even alongside supplied Java date/time values.
  * A {@code REPEATED STRUCT} element mapped to
  * a collection or array element type, as in {@code List<List<Long>>}, becomes
  * a row of its field values in schema order. A nested {@code STRUCT} in a {@code List<Object>}
@@ -814,7 +847,7 @@ public class BigQueryExecutor {
         final ColumnOptions[] options;
         final NestedPlans nestedPlans;
         final boolean hasDottedColumns;
-        private volatile Map<String, Field> encodedFields;
+        private volatile Map<String, Integer> encodedColumns;
 
         BeanRowPlan(final BeanInfo entityInfo, final FieldList fields) {
             this.entityInfo = entityInfo;
@@ -875,7 +908,14 @@ public class BigQueryExecutor {
                     }
                     // Precompute format and plain-read flags once per schema column so unformatted
                     // scalar cells (especially INT64) skip per-cell TypedJson format and type-cache lookups.
-                    final boolean hasFormat = TypedJson.hasFormat(owner, propInfo);
+                    boolean hasFormat = TypedJson.hasFormat(owner, propInfo);
+                    TimestampFormat dateFormat = null;
+                    if (hasFormat && isTimestampSequence(field, contentType)) {
+                        dateFormat = TimestampFormat.of(owner, propInfo);
+                        // A number format says nothing about dates. Without a date pattern,
+                        // text follows the same ISO rules as an unformatted property.
+                        hasFormat = dateFormat != null;
+                    }
                     final boolean plainPropertyRead = !JsonBuffers.holdsByteBufferType(type) && !TypedJson.requiresTypedRead(type)
                             && contentType.javaType() != Number.class
                             && (!hasFormat || wrappedType == null || !Number.class.isAssignableFrom(contentType.javaType())) && !isEntityMapType(contentType);
@@ -887,7 +927,7 @@ public class BigQueryExecutor {
 
                         final Type<?> containerType = wrappedType != null && isRepeatedContentType(wrappedType) ? wrappedType : null;
                         columnOptions[i] = new ColumnOptions(propName, propInfoChain, wrappedType, containerType, bareIterable, rawJsonText, hasFormat,
-                                plainPropertyRead, owner);
+                                plainPropertyRead, owner, dateFormat);
                     }
                 }
             }
@@ -904,8 +944,8 @@ public class BigQueryExecutor {
         // Invert the plan only for encoded input and share it across the repeated records.
         // A name lookup that throws on every alias is costly even for narrow rows.
         Object readEncodedBean(final StoredJson row, final Type<?> type) {
-            final Map<String, Field> cached = encodedFields;
-            final Map<String, Field> byProperty;
+            final Map<String, Integer> cached = encodedColumns;
+            final Map<String, Integer> byProperty;
             if (cached != null) {
                 byProperty = cached;
             } else {
@@ -917,31 +957,42 @@ public class BigQueryExecutor {
                     }
                     // If two columns map to one property, only the original wire name
                     // can tell which field's numeric range or nested schema applies.
-                    byProperty.put(property.name, byProperty.containsKey(property.name) ? null : fields.get(i));
+                    byProperty.put(property.name, byProperty.containsKey(property.name) ? null : i);
                 }
                 // Concurrent readers can build equivalent indexes. Publish only a complete one.
-                encodedFields = byProperty;
+                encodedColumns = byProperty;
             }
             return JSON_READER.readObject(row, type, (name, input, property) -> {
-                Field member = byProperty.get(property.name);
-                if (member == null) {
+                final Integer column = byProperty.get(property.name);
+                final int index;
+                if (column == null) {
                     // SDK lookups ignore case. An unrelated case variant must never
                     // lend this property its type or its range checks.
-                    final int index = fields.getIndex(name);
+                    index = fields.getIndex(name);
                     if (propInfos[index] == null || !property.name.equals(propInfos[index].name)) {
                         throw new IllegalArgumentException("Field " + name + " does not map to " + property.name);
                     }
-                    member = fields.get(index);
+                } else {
+                    index = column;
                 }
+                final Field member = fields.get(index);
+                final ColumnOptions option = optionsAt(index);
                 final Type<?> declared = property.jsonXmlType;
                 final Type<?> wrapped = wrappedValueTypeOf(declared);
                 final Type<?> content = wrapped == null ? declared : wrapped;
-                if (!input.isArray() && !input.isObject() && TypedJson.hasFormat(entityInfo, property)) {
-                    // Use a bare decimal as the number itself. Quoted text and
-                    // stored forms such as 100% still need the property's pattern.
+                if (option != null && option.dateFormat != null) {
+                    // PropInfo parses a scalar date. Pass the format down to the actual date
+                    // elements instead of asking it to parse a collection or array as one date.
+                    return readEncodedMember(member, input, declared, content, false, option.dateFormat);
+                }
+                if (option != null && option.hasFormat && !input.isArray() && !input.isObject()) {
+                    // Even a format that accepts all digits (e.g. "long") must not reinterpret
+                    // client seconds as milliseconds. Only bare JSON numbers use milliseconds.
+                    // For INT64 only a bare number bypasses the format (quoted text can be a percentage).
                     final String text = input.text();
-                    if (input.isQuoted() || !LegacySQLTypeName.INTEGER.equals(member.getType()) || !isIntegralTarget(content.javaType())
-                            || !NumberText.isDecimalLiteral(text)) {
+                    final boolean timestamp = LegacySQLTypeName.TIMESTAMP.equals(member.getType()) && isDateTimeClass(content.javaType());
+                    final boolean integer = !input.isQuoted() && LegacySQLTypeName.INTEGER.equals(member.getType()) && isIntegralTarget(content.javaType());
+                    if (!(timestamp || integer) || !NumberText.isDecimalLiteral(text)) {
                         return readPropertyText(member, entityInfo, property, wrapped, text, true, false);
                     }
                 }
@@ -963,7 +1014,7 @@ public class BigQueryExecutor {
                 // FieldValueList implements List, but a property that requests the SDK type gets the original payload.
                 value = raw instanceof FieldValueList && FieldValueList.class.isAssignableFrom(prop.clazz) ? raw
                         : convertRepeatedProperty(field, (List<?>) raw, prop.jsonXmlType, option == null ? null : option.wrappedContainerType, nestedPlans,
-                                column);
+                                column, option == null ? null : option.dateFormat);
             } else if (isManualPayload(raw)
                     && (option != null && option.bareIterable || needsSuppliedConversion(field, raw, wrappedType == null ? prop.jsonXmlType : wrappedType))) {
                 if (field.getMode() != Field.Mode.REPEATED && LegacySQLTypeName.JSON.equals(field.getType())
@@ -982,9 +1033,7 @@ public class BigQueryExecutor {
                         return wrappedType == null ? decoded : wrapValue(prop.jsonXmlType, decoded);
                     }
                 }
-                final boolean hasFormat = option != null && option.hasFormat;
-                final boolean plainPropertyRead = option == null || option.plainPropertyRead;
-                value = decodePropertyValue(field, cell, option == null ? entityInfo : option.owner, prop, wrappedType, hasFormat, plainPropertyRead);
+                value = decodePropertyValue(field, cell, option == null ? entityInfo : option.owner, prop, option);
             }
 
             if (option != null && option.rawJsonText && value != null && !prop.clazz.isInstance(value)) {
@@ -1012,7 +1061,7 @@ public class BigQueryExecutor {
     }
 
     private record ColumnOptions(String name, List<PropInfo> path, Type<?> wrappedType, Type<?> wrappedContainerType, boolean bareIterable, boolean rawJsonText,
-            boolean hasFormat, boolean plainPropertyRead, BeanInfo owner) {
+            boolean hasFormat, boolean plainPropertyRead, BeanInfo owner, TimestampFormat dateFormat) {
     }
 
     // An @Entity-annotated Map subclass reports isBean() == true and isMap() == false,
@@ -1391,10 +1440,19 @@ public class BigQueryExecutor {
                                 && LegacySQLTypeName.INTEGER.equals(field.getType()) && (isIntegralTarget(cls) || isIntegralSequence(content))) {
                     return valueType;
                 }
+                // A JSON round trip would read the epoch seconds of a List<Instant> member as milliseconds.
+                // A list or date supplied by hand is no such cell and keeps the ordinary codec.
+                if (raw instanceof final String cell && !cell.isBlank() && isTimestampSequence(field, content)) {
+                    return valueType;
+                }
             }
         }
 
         return null;
+    }
+
+    private static boolean isTimestampSequence(final Field field, final Type<?> content) {
+        return LegacySQLTypeName.TIMESTAMP.equals(field.getType()) && isDateTimeSequence(content);
     }
 
     private static boolean isLongCell(final Field field, final Type<?> type) {
@@ -1414,6 +1472,16 @@ public class BigQueryExecutor {
         }
         final Type<?> target = TypedJson.singletonTarget(type);
         return target != null && isIntegralTarget(target.javaType());
+    }
+
+    // A scalar TIMESTAMP can occupy a List<Instant> or Date[] slot. The element codec knows nothing
+    // of epoch seconds, so the cell has to be decoded before it is wrapped.
+    private static boolean isDateTimeSequence(final Type<?> type) {
+        if (!isSequenceTarget(type)) {
+            return false;
+        }
+        final Type<?> target = TypedJson.singletonTarget(type);
+        return target != null && isDateTimeClass(target.javaType());
     }
 
     private static boolean isBufferSequence(final Type<?> type) {
@@ -1470,10 +1538,21 @@ public class BigQueryExecutor {
         return new BigDecimal(number.toString()).longValueExact();
     }
 
-    // A scalar can supply one element at each level of a nested collection.
     // Find the actual integer slot before narrowing. Converting to the raw outer
     // type first can silently round a decimal or bypass a signed range check.
     private static Object integerSingleton(final Number number, final Type<?> type) {
+        return singletonOf(type, BigQueryExecutor::isIntegralTarget, content -> N.convert(exactInt64(number), content));
+    }
+
+    /**
+     * Wraps one scalar in each level of a nested collection or array, decoding it for the innermost element type.
+     *
+     * @param type the collection or array to create
+     * @param isElement whether a class is the scalar slot {@code decoder} can fill
+     * @param decoder decodes the scalar for the element type it is given
+     * @return the container, or {@code null} if its innermost element is no such slot
+     */
+    private static Object singletonOf(final Type<?> type, final Predicate<Class<?>> isElement, final Function<Type<?>, Object> decoder) {
         // A recursive bound on a raw element can expand just like an inherited Tree<List<T>>.
         if (type.isCollection() && ContainerTypes.hasAdjustedArguments(type)) {
             TypedJson.checkSingletonTarget(type);
@@ -1482,12 +1561,15 @@ public class BigQueryExecutor {
         final Type<?> wrapped = wrappedValueTypeOf(element);
         final Type<?> content = wrapped == null ? element : wrapped;
         final Object decoded;
-        if (isIntegralTarget(content.javaType())) {
-            decoded = N.convert(exactInt64(number), content);
+        if (isElement.test(content.javaType())) {
+            decoded = decoder.apply(content);
         } else if (content.javaType().isArray() || isSequenceTarget(content)) {
+            if (content.javaType() == Iterable.class && isDateTimeSequence(content)) {
+                throw scalarIterableError();
+            }
             // An inner Iterable has no collection constructor. Keep its element type while
-            // descending to the integer slot, before the generic codec can truncate a fraction.
-            decoded = integerSingleton(number, content.javaType() == Iterable.class ? listTypeOf(content) : content);
+            // descending to the scalar slot, before the generic codec can truncate a fraction.
+            decoded = singletonOf(content.javaType() == Iterable.class ? listTypeOf(content) : content, isElement, decoder);
             if (decoded == null) {
                 return null;
             }
@@ -1806,7 +1888,7 @@ public class BigQueryExecutor {
                 element = wrapAroundInnermost(wrapperType, readStructValue(field, (FieldValueList) value, innermostType.javaType(), innermostType, null, -1));
             }
         } else if (isRepeatedCell(cell)) {
-            element = convertRepeatedProperty(field, (List<?>) value, wrapperType, isRepeatedContentType(contentType) ? contentType : null, null, -1);
+            element = convertRepeatedProperty(field, (List<?>) value, wrapperType, isRepeatedContentType(contentType) ? contentType : null, null, -1, null);
         } else {
             final Object decoded = decodeTypedValue(field, cell, contentClass, contentType);
             element = wrapDecodedValue(cell, decoded, wrapperType, contentType);
@@ -2068,6 +2150,10 @@ public class BigQueryExecutor {
             final FieldValue cell = candidate == null ? null : typedCell(candidate, elementClass);
             final Object value = cell == null ? supplied : cell.getValue();
             if (cell != null && isRecordCell(cell)) {
+                // Validate as we unwrap. A supplied list may only provide one traversal.
+                if (typed && !recordsAsValueLists && field != null && LegacySQLTypeName.RECORD.equals(field.getType())) {
+                    checkStructTarget(field, elementClass);
+                }
                 if (text) {
                     list.add(structuredJsonValue(field, cell, !recordsAsValueLists, null));
                 } else {
@@ -2116,34 +2202,35 @@ public class BigQueryExecutor {
      *         or the requested container cannot be constructed or populated
      */
     private static Object convertRepeatedValue(final Field field, final List<?> values, final Type<?> targetType) throws RuntimeException {
-        return convertRepeatedValue(field, values, targetType, null, -1);
+        return convertRepeatedValue(field, values, targetType, null, -1, null);
     }
 
     /**
      * Converts a repeated field for a bean property of type {@code targetType} like
-     * {@link #convertRepeatedValue(Field, List, Type, NestedPlans, int)}. A value-wrapper property whose content type is a
+     * {@link #convertRepeatedValue(Field, List, Type, NestedPlans, int, TimestampFormat)}. A value-wrapper property whose content type is a
      * container that a {@code REPEATED} value is read into ({@code Optional<List<Instant>>}, {@code Holder<byte[][]>},
      * {@code Nullable<List<Address>>}, {@code Optional<List<List<Long>>>}) or a {@link FieldValueList} holds what a property
      * of the content type is given, converted to the content type.
      *
      * @param wrappedContainerType the content type of a wrapper that can hold the decoded container, else {@code null}
+     * @param dateFormat the property format for textual TIMESTAMP elements, or {@code null} for native decoding
      * @throws RuntimeException if a repeated element cannot be decoded or converted, a nested record's schema is invalid,
      *         or the requested container cannot be constructed or populated
      */
     private static Object convertRepeatedProperty(final Field field, final List<?> values, final Type<?> targetType, final Type<?> wrappedContainerType,
-            final NestedPlans nestedPlans, final int column) throws RuntimeException {
+            final NestedPlans nestedPlans, final int column, final TimestampFormat dateFormat) throws RuntimeException {
         // The wrapper type has no element class and its JSON codec cannot decode the element text (base64, epoch seconds, a
         // RANGE literal), so the value is read for the content type. convertRepeatedValue returns the unwrapped List for a
         // content that is not parameterized (String[], Long[][]), which the wrapper must not hold: convert it first. Any other
         // wrapper property keeps the codec's result (JSON text for an Optional<String> or Optional<Object>).
         if (wrappedContainerType != null) {
-            final Object content = convertRepeatedValue(field, values, wrappedContainerType, nestedPlans, column);
+            final Object content = convertRepeatedValue(field, values, wrappedContainerType, nestedPlans, column, dateFormat);
 
             return wrapValue(targetType,
                     content == null || isInstanceOf(wrappedContainerType.javaType(), content) ? content : convertSupplied(content, wrappedContainerType));
         }
 
-        return convertRepeatedValue(field, values, targetType, nestedPlans, column);
+        return convertRepeatedValue(field, values, targetType, nestedPlans, column, dateFormat);
     }
 
     // Resolve the type supplied to Collection<E>, which can be fixed or nested in the superclass declaration.
@@ -2166,11 +2253,12 @@ public class BigQueryExecutor {
      * @param nestedPlans the nested plans of the enclosing row plan (or of extractData), whose column {@code column} has
      *        {@code field} and a property of {@code declaredType}, or {@code null} to build the element plan for this value only
      * @param column the column index of {@code field}; ignored when {@code nestedPlans} is {@code null}
+     * @param dateFormat the property format for textual TIMESTAMP elements, or {@code null} for native decoding
      * @throws RuntimeException if a repeated element cannot be decoded or converted, a nested record's schema is invalid,
      *         or the requested container cannot be constructed or populated
      */
     private static Object convertRepeatedValue(final Field field, final List<?> values, final Type<?> declaredType, final NestedPlans nestedPlans,
-            final int column) throws RuntimeException {
+            final int column, final TimestampFormat dateFormat) throws RuntimeException {
         // Requests for the SDK type can also arrive through a nested map or wrapper.
         if (declaredType.javaType() == FieldValueList.class) {
             return repeatedPayload(field, values);
@@ -2203,7 +2291,10 @@ public class BigQueryExecutor {
         // as an array of strings quotes nulls and scalar text again. Read structured elements
         // individually, including any iterators in hand-built cells.
         final boolean typedJson = field != null && LegacySQLTypeName.JSON.equals(field.getType()) && isTypedJsonTarget(decodedClass);
-        final boolean structuredElements = decodedClass == Iterable.class
+        // Decode nested TIMESTAMP containers in this same pass. A sequential or mixed list
+        // can hold both SDK cells with explicit units and already converted Java values.
+        final boolean structuredElements = dateFormat != null || decodedClass == Iterable.class
+                || field != null && elementType != null && isTimestampSequence(field, elementType)
                 || typedJson && (elementType.isBean() || elementType.isMap() || isSequenceTarget(elementType));
         if (rawRecords || structuredElements || elementType != null && isDecodedElementClass(field, elementType)) {
             final Object[] array = targetType.isObjectArray() ? N.newArray(elementClass, values.size()) : null;
@@ -2235,7 +2326,9 @@ public class BigQueryExecutor {
                 }
 
                 Object decoded;
-                if (typedJson && isJsonNull(fieldValue == null ? element : fieldValue.getValue())) {
+                if (dateFormat != null) {
+                    decoded = readFormattedTimestampElement(field, element, declaredElement, elementType, dateFormat, index);
+                } else if (typedJson && isJsonNull(fieldValue == null ? element : fieldValue.getValue())) {
                     decoded = null;
                 } else if (structuredElements) {
                     // A scalar is not a sequence, and a client STRUCT cannot be treated as
@@ -2300,18 +2393,6 @@ public class BigQueryExecutor {
         // is read before it is wrapped, so List<Optional<List<Long>>> elements are read as List<List<Long>> elements are.
         final boolean recordsAsValueLists = decodedClass != null && (Collection.class.isAssignableFrom(decodedClass) || decodedClass.isArray());
 
-        // A STRUCT element of an Iterable element type that is neither a Collection nor a bean (List<Iterable<Object>>) is
-        // rejected as a STRUCT cell of that type is (checkStructTarget). Unwrapped as a Map, it would fail with
-        // ClassCastException only where an element is read.
-        if (decodedClass != null && field != null && !recordsAsValueLists && LegacySQLTypeName.RECORD.equals(field.getType())) {
-            for (final Object element : values) {
-                final FieldValue fieldValue = repeatedCell(element);
-                if (fieldValue != null && isRecordCell(fieldValue)) {
-                    checkStructTarget(field, decodedClass);
-                    break;
-                }
-            }
-        }
         // A repeated column read into one String also needs binary values encoded
         // before the complete list is rendered as JSON.
         final Type<?> member;
@@ -2345,6 +2426,11 @@ public class BigQueryExecutor {
      *         a cell that does not hold text, or a number whose spelling only the type's codec can judge
      */
     private static Object readPlainElements(final Field field, final List<?> values, final Type<?> targetType, final Type<?> elementType) {
+        // A mixed payload can force a restart through the general decoder. Leave
+        // sequential inputs to that decoder so we never exhaust their iterator here.
+        if (!(values instanceof RandomAccess) && !(values instanceof FieldValueList)) {
+            return null;
+        }
         final Class<?> cls = targetType.javaType();
         final boolean array = cls.isArray();
         if (field == null || LegacySQLTypeName.RECORD.equals(field.getType()) || LegacySQLTypeName.RANGE.equals(field.getType())
@@ -2359,9 +2445,8 @@ public class BigQueryExecutor {
         final int size = values.size();
         final Object items = array ? Array.newInstance(member, size) : null;
         final List<Object> list = array ? null : new ArrayList<>(size);
-        int index = 0;
-        for (final Object element : values) {
-            if (!(element instanceof final FieldValue cell)) {
+        for (int index = 0; index < size; index++) {
+            if (!(values.get(index) instanceof final FieldValue cell)) {
                 return null;
             }
             final Object raw = cell.getValue();
@@ -2374,7 +2459,6 @@ public class BigQueryExecutor {
             } else if (value != null) {
                 Array.set(items, index, value);
             }
-            index++;
         }
         return array ? items : list;
     }
@@ -2426,6 +2510,10 @@ public class BigQueryExecutor {
         final Type<?> memberType = nativeType != null ? nativeType : ContainerTypes.element(elementType);
         // Other types retain their STRUCT codec.
         final boolean direct = nativeType != null || isDirectMember(memberType);
+        // Named and encoded records do not have the cells typedStructElementType inspects in a client record.
+        final Type<?> wrappedMember = wrappedValueTypeOf(memberType);
+        final Type<?> memberContent = wrappedMember == null ? memberType : wrappedMember;
+        final boolean suppliedByField = nativeType != null || fields.stream().anyMatch(member -> isTimestampSequence(member, memberContent));
 
         final Object[] array = targetType.isObjectArray() ? N.newArray(elementClass, values.size()) : null;
         final Collection<Object> collection = array == null ? RowContainers.newCollection(targetType.javaType(), values.size()) : null;
@@ -2457,7 +2545,7 @@ public class BigQueryExecutor {
                 decoded = wrapperElementType == null ? container : wrapValue(wrapperElementType, container);
             } else {
                 final Object raw = cell == null ? element : cell.getValue();
-                decoded = nativeType == null ? readPlainStruct(field, raw, target, elementType, index) : readSuppliedElement(field, raw, target, index, null);
+                decoded = suppliedByField ? readSuppliedElement(field, raw, target, index, null) : readPlainStruct(field, raw, target, elementType, index);
             }
 
             if (array == null) {
@@ -2589,16 +2677,18 @@ public class BigQueryExecutor {
             if (text == null || text.isBlank()) {
                 return null;
             }
-            return readEncodedSequence(StoredJson.parse(text), fields, null, type, element, content);
+            return readEncodedSequence(StoredJson.parse(text), fields, null, type, element, content, null);
         }
 
         if (positional) {
-            return readEncodedSequence(row, fields, null, type, element, content);
+            return readEncodedSequence(row, fields, null, type, element, content, null);
         }
 
         final Map<String, Object> entries = N.newLinkedHashMap(row.size());
         for (int i = 0; i < row.size(); i++) {
             final String name = row.key(i).text();
+            // Require a schema field for each entry. Guessing a codec for an unknown name
+            // could interpret the same timestamp text in different units within one map.
             entries.put(name, readEncodedMember(fields.get(name), row.get(i), element, content, false));
         }
         return convertFieldMap(entries, type);
@@ -2609,13 +2699,14 @@ public class BigQueryExecutor {
             return true;
         }
         final boolean integral = isIntegralTarget(content.javaType());
+        final boolean temporal = isDateTimeClass(content.javaType()) || isDateTimeSequence(content);
         final boolean nested = content.isBean() || isMapType(content) || isSequenceTarget(content) || content.javaType().isArray();
-        if (!integral && !nested) {
+        if (!integral && !nested && !temporal) {
             return false;
         }
         for (final Field field : fields) {
             final boolean structured = field.getMode() == Field.Mode.REPEATED || field.getSubFields() != null;
-            if (structured && nested || integral && field.getSubFields() != null
+            if (structured && nested || integral && field.getSubFields() != null || temporal && LegacySQLTypeName.TIMESTAMP.equals(field.getType())
                     || LegacySQLTypeName.INTEGER.equals(field.getType()) && (integral || isIntegralSequence(content))) {
                 return true;
             }
@@ -2626,7 +2717,7 @@ public class BigQueryExecutor {
     // A positional STRUCT uses the schema field at each index. A REPEATED
     // column uses the same field for every member, without grouping a second time.
     private static Object readEncodedSequence(final StoredJson row, final FieldList fields, final Field repeated, final Type<?> type, final Type<?> element,
-            final Type<?> content) {
+            final Type<?> content, final TimestampFormat format) {
         final boolean array = type.javaType().isArray();
         final boolean singleton = !row.isArray();
         final int size = singleton ? 1 : row.size();
@@ -2634,7 +2725,7 @@ public class BigQueryExecutor {
         final Collection<Object> elements = array ? null : RowContainers.newCollection(type.javaType(), size);
         for (int i = 0; i < size; i++) {
             final Field member = repeated == null ? fields.get(i) : repeated;
-            final Object decoded = readEncodedMember(member, singleton ? row : row.get(i), element, content, repeated != null);
+            final Object decoded = readEncodedMember(member, singleton ? row : row.get(i), element, content, repeated != null, format);
             if (array) {
                 Array.set(result, i, decoded);
             } else {
@@ -2646,7 +2737,15 @@ public class BigQueryExecutor {
 
     private static Object readEncodedMember(final Field member, final StoredJson input, final Type<?> type, final Type<?> content,
             final boolean repeatedElement) {
-        if (input.isNull()) {
+        return readEncodedMember(member, input, type, content, repeatedElement, null);
+    }
+
+    private static Object readEncodedMember(final Field member, final StoredJson input, final Type<?> type, final Type<?> content,
+            final boolean repeatedElement, final TimestampFormat format) {
+        // A blank timestamp member is absent. A fallback to the generic token reader can
+        // still construct a singleton containing null, which a sorted set may reject.
+        if (input.isNull()
+                || LegacySQLTypeName.TIMESTAMP.equals(member.getType()) && input.isQuoted() && input.text().isBlank() && isDateTimeSequence(content)) {
             return type.isOptionalOrNullable() || type.javaType().isPrimitive() ? type.defaultValue() : null;
         }
         if (member.getSubFields() == null) {
@@ -2655,15 +2754,16 @@ public class BigQueryExecutor {
 
         final Object value;
         if (!repeatedElement && member.getMode() == Field.Mode.REPEATED && (isSequenceTarget(content) || content.javaType().isArray())
-                || LegacySQLTypeName.INTEGER.equals(member.getType()) && isIntegralSequence(content)) {
+                || LegacySQLTypeName.INTEGER.equals(member.getType()) && isIntegralSequence(content)
+                || LegacySQLTypeName.TIMESTAMP.equals(member.getType()) && isDateTimeSequence(content)) {
             // An encoded sequence can also occupy a quoted cell or be a singleton.
             // Inspect its original token before a collection reader narrows the number.
             final String text = input.isQuoted() ? input.text() : null;
             final StoredJson values = text != null && text.stripLeading().startsWith("[") ? StoredJson.parse(text) : input;
-            final Type<?> sequence = content.javaType() == Iterable.class ? listTypeOf(content) : content;
-            final Type<?> element = arrayOrContainerElement(sequence);
-            final Type<?> wrapped = wrappedValueTypeOf(element);
-            value = readEncodedSequence(values, null, member, sequence, element, wrapped == null ? element : wrapped);
+            if (content.javaType() == Iterable.class && LegacySQLTypeName.TIMESTAMP.equals(member.getType()) && !values.isArray()) {
+                throw scalarIterableError();
+            }
+            value = readEncodedContainer(member, values, content, format);
         } else if (member.getSubFields() != null) {
             checkStructTarget(member, content.javaType());
             if (isIntegralTarget(content.javaType())) {
@@ -2676,6 +2776,16 @@ public class BigQueryExecutor {
             value = readEncodedRecord(member.getSubFields(), input, content);
         } else if (isIntegralTarget(content.javaType()) && !LegacySQLTypeName.JSON.equals(member.getType())) {
             return readEncodedInteger(member, input, type, content);
+        } else if (LegacySQLTypeName.TIMESTAMP.equals(member.getType()) && isDateTimeClass(content.javaType()) && input.isQuoted()) {
+            // Quoted numbers use the source cell's units, including an explicit microsecond
+            // flag. Bare JSON numbers stay with the ordinary millisecond reader below.
+            final String text = input.text();
+            if (NumberText.isDecimalLiteral(text)) {
+                final FieldValue cell = FieldValue.of(FieldValue.Attribute.PRIMITIVE, text, format != null && format.micros);
+                value = decodeTypedValue(member, cell, content.javaType(), content);
+            } else {
+                value = format == null ? null : format.parse(text, content);
+            }
         } else {
             value = null;
         }
@@ -2683,6 +2793,13 @@ public class BigQueryExecutor {
             return JSON_READER.readToken(input, type);
         }
         return type == content ? value : wrapValue(type, value);
+    }
+
+    private static Object readEncodedContainer(final Field field, final StoredJson values, final Type<?> content, final TimestampFormat format) {
+        final Type<?> sequence = content.javaType() == Iterable.class ? listTypeOf(content) : content;
+        final Type<?> element = arrayOrContainerElement(sequence);
+        final Type<?> wrapped = wrappedValueTypeOf(element);
+        return readEncodedSequence(values, null, field, sequence, element, wrapped == null ? element : wrapped, format);
     }
 
     private static Object readEncodedInteger(final Field member, final StoredJson input, final Type<?> element, final Type<?> content) {
@@ -2966,6 +3083,23 @@ public class BigQueryExecutor {
                 return readSuppliedValue(field, raw, type, position, ancestors, elementPlan);
             }
             return readTypedElement(field, cell, type);
+        }
+        if (repeatedElement && field != null && LegacySQLTypeName.TIMESTAMP.equals(field.getType())) {
+            // A supplied date or JSON number is already in Java units. A nested list may
+            // also contain ISO text, while decimal strings still represent client seconds.
+            if (isDateTimeClass(value.getClass()) || value instanceof Number) {
+                if (isDateTimeClass(cls)) {
+                    return cls.isInstance(value) ? value : N.convert(value, type);
+                }
+                if (isDateTimeSequence(type)) {
+                    if (cls == Iterable.class) {
+                        checkIterableValue(value);
+                    }
+                    return singletonOf(type, BigQueryExecutor::isDateTimeClass, target -> N.convert(value, target));
+                }
+            } else if (value instanceof final String text && isDateTimeClass(cls) && !NumberText.isDecimalLiteral(text)) {
+                return JSON_READER.decode(text, type);
+            }
         }
         if (value instanceof final String text && field != null) {
             if (isLongCell(field, type)) {
@@ -3719,6 +3853,13 @@ public class BigQueryExecutor {
                 return readEncodedMember(field, StoredJson.parse((String) value), type, type, false);
             }
         }
+        if (LegacySQLTypeName.TIMESTAMP.equals(fieldType)
+                && (targetClass.isArray() || targetClass == Iterable.class || Collection.class.isAssignableFrom(targetClass))) {
+            final Type<?> type = declaredType == null ? Type.of(targetClass) : declaredType;
+            if (isDateTimeSequence(type)) {
+                return readTimestampText(field, fieldValue, type, null);
+            }
+        }
         if (targetClass == Number.class && LegacySQLTypeName.FLOAT.equals(fieldType) && NumberText.isNonFiniteLiteral((String) value)) {
             // Only FLOAT64 admits these literals. Finite values still use the property's configured format.
             return fieldValue.getDoubleValue();
@@ -3740,7 +3881,7 @@ public class BigQueryExecutor {
             }
             return ByteBuffer.wrap(Strings.base64Decode(text));
         } else if (LegacySQLTypeName.TIMESTAMP.equals(fieldType) && isDateTimeClass(targetClass)) {
-            final long micros = fieldValue.getTimestampValue();
+            final long micros = timestampMicros(fieldValue);
 
             if (targetClass == com.google.cloud.Timestamp.class) {
                 return com.google.cloud.Timestamp.ofTimeMicroseconds(micros);
@@ -3806,18 +3947,26 @@ public class BigQueryExecutor {
      * that needs no native decoding, {@code NULL}) are read as for any other property.
      *
      * @param owner the bean that supplies class-level formats for the property
-     * @param wrappedType the content type of the property when it is a value wrapper (see wrappedValueTypeOf), else {@code null}
+     * @param option the column's wrapper and format metadata, or {@code null} for an ordinary property
      * @throws RuntimeException if BigQuery decoding or the property's configured conversion fails
      */
     private static Object decodePropertyValue(final Field field, final FieldValue cell, final BeanInfo owner, final PropInfo propInfo,
-            final Type<?> wrappedType, final boolean hasFormat, final boolean plainPropertyRead) throws RuntimeException {
+            final ColumnOptions option) throws RuntimeException {
+        final Type<?> wrappedType = option == null ? null : option.wrappedType;
+        final boolean hasFormat = option != null && option.hasFormat;
+        final boolean plainPropertyRead = option == null || option.plainPropertyRead;
         if (hasFormat && (wrappedType == null ? propInfo.clazz : wrappedType.javaType()) == BigInteger.class && cell.getValue() instanceof final String text
                 && field != null && LegacySQLTypeName.INTEGER.equals(field.getType())) {
             // Apply a configured scale before the range check, just as for Long.
             return readPropertyText(field, owner, propInfo, wrappedType, text, true, plainPropertyRead);
         }
-        final Object decoded = decodeTypedValue(field, cell, wrappedType == null ? propInfo.clazz : wrappedType.javaType(),
-                wrappedType == null ? propInfo.jsonXmlType : wrappedType);
+        final Type<?> content = wrappedType == null ? propInfo.jsonXmlType : wrappedType;
+        final Object decoded;
+        if (option != null && option.dateFormat != null && cell.getValue() instanceof String) {
+            decoded = readTimestampText(field, cell, content, option.dateFormat);
+        } else {
+            decoded = decodeTypedValue(field, cell, wrappedType == null ? propInfo.clazz : wrappedType.javaType(), content);
+        }
         final Object value = wrappedType == null ? decoded : wrapDecodedValue(cell, decoded, propInfo.jsonXmlType, wrappedType);
 
         // General N.convert ignores date/number formats, so read the text with the property's own reader after native
@@ -3862,6 +4011,116 @@ public class BigQueryExecutor {
             return wrappedType == null ? decoded : wrapValue(property.jsonXmlType, decoded);
         }
         return plainPropertyRead ? property.readPropValue(text) : JSON_READER.decodeProperty(owner, property, text);
+    }
+
+    // Keep a repeated property's date format on every textual element, even inside
+    // a supplied wrapper. Already decoded Java values use the regular conversion.
+    private static Object readFormattedTimestampElement(final Field field, final Object element, final Type<?> declared, final Type<?> content,
+            final TimestampFormat format, final int index) {
+        final Object supplied = ValueWrappers.unwrap(element);
+        final FieldValue cell = supplied instanceof final FieldValue original ? typedCell(original, content.javaType())
+                : supplied instanceof String ? FieldValue.of(FieldValue.Attribute.PRIMITIVE, supplied) : null;
+        if (cell == null || !(cell.getValue() instanceof String)) {
+            return readSuppliedElement(field, element, declared, index, null);
+        }
+
+        // Formatted text bypasses readSuppliedElement, so add the same field and index on failure.
+        try {
+            final Object value = readTimestampText(field, cell, content, format);
+            if (value == null) {
+                return declared.isOptionalOrNullable() ? declared.defaultValue() : null;
+            }
+            return declared == content ? value : wrapValue(declared, value);
+        } catch (final RuntimeException e) {
+            throw cannotDecodeElement(field, index, declared, e);
+        }
+    }
+
+    private static Object readTimestampText(final Field field, final FieldValue cell, final Type<?> type, final TimestampFormat format) {
+        final String literal = cell.getStringValue();
+        if (type.javaType() == Iterable.class) {
+            checkIterableValue(literal);
+        }
+        final String token = literal.stripLeading();
+        if (token.isEmpty()) {
+            return null;
+        }
+        if (token.startsWith("[") || token.startsWith("\"")) {
+            // Keep the token kind through nested containers. A generic property reader
+            // would interpret quoted decimal seconds as milliseconds.
+            final TimestampFormat source = Boolean.TRUE.equals(cell.getUseInt64Timestamps())
+                    ? format == null ? TimestampFormat.MICROSECONDS : new TimestampFormat(true, format.pattern, format.zone)
+                    : format;
+            return readEncodedMember(field, StoredJson.parse(literal), type, type, false, source);
+        }
+        final boolean scalar = isDateTimeClass(type.javaType());
+        if (isJsonNull(literal)) {
+            // SQL NULL has no container. The JSON token null is one element, whose
+            // declared wrapper (e.g. Optional<Instant>) determines the absent value.
+            return scalar ? null : readEncodedContainer(field, StoredJson.parse(literal), type, format);
+        }
+        // A REPEATED property already supplies the outer container. A scalar cell
+        // mapped to nested containers needs one singleton at each remaining level.
+        final Function<Type<?>, Object> decode = NumberText.isDecimalLiteral(literal) ? content -> decodeTypedValue(field, cell, content.javaType(), content)
+                : content -> format == null ? JSON_READER.decode(literal, content) : format.parse(literal, content);
+        return scalar ? decode.apply(type) : singletonOf(type, BigQueryExecutor::isDateTimeClass, decode);
+    }
+
+    // A quoted member no longer has its enclosing SDK cell or the property annotation.
+    // Carry both down through arrays and wrappers without changing bare JSON numbers.
+    private record TimestampFormat(boolean micros, String pattern, TimeZone zone) {
+        private static final TimestampFormat MICROSECONDS = new TimestampFormat(true, null, null);
+
+        // Resolve the pattern where hasFormat finds it. Reading only @JsonXmlField here would
+        // leave a Jackson or fastjson2 pattern empty and reject every date it describes.
+        static TimestampFormat of(final BeanInfo owner, final PropInfo property) {
+            final TypedJson.DateFormat format = TypedJson.elementDateFormat(owner, property);
+            return format == null ? null : new TimestampFormat(false, format.pattern(), format.timeZone());
+        }
+
+        Object parse(final String text, final Type<?> type) {
+            if (pattern == null) {
+                return JSON_READER.decode(text, type);
+            }
+            if ("long".equalsIgnoreCase(pattern)) {
+                throw new IllegalArgumentException("Expected a numeric TIMESTAMP for date format long and " + type.name());
+            }
+
+            final Class<?> cls = type.javaType();
+            if (cls == java.util.Date.class) {
+                return Dates.parseToJUDate(text, pattern, zone);
+            } else if (cls == java.sql.Timestamp.class) {
+                return Dates.parseToTimestamp(text, pattern, zone);
+            } else if (cls == java.sql.Date.class) {
+                return Dates.parseToDate(text, pattern, zone);
+            } else if (cls == java.sql.Time.class) {
+                return Dates.parseToTime(text, pattern, zone);
+            } else if (cls == java.util.Calendar.class) {
+                return Dates.parseToCalendar(text, pattern, zone);
+            } else if (cls == java.time.Instant.class) {
+                return Dates.parseToInstant(text, pattern, zone);
+            }
+            throw new IllegalArgumentException("Unsupported TIMESTAMP element type for date format " + pattern + ": " + type.name());
+        }
+    }
+
+    // The SDK narrows both representations with longValue(), which wraps overflowing epochs.
+    // Match its rounding without expanding a large exponent into a huge power of ten.
+    private static long timestampMicros(final FieldValue cell) {
+        final String text = cell.getStringValue();
+        if (Boolean.TRUE.equals(cell.getUseInt64Timestamps())) {
+            return Long.parseLong(text);
+        }
+
+        final BigDecimal seconds = new BigDecimal(text);
+        final long digits = (long) seconds.precision() - seconds.scale() + 6;
+        if (seconds.signum() == 0 || digits < 0) {
+            return 0;
+        }
+        if (digits > 19) {
+            throw new ArithmeticException("TIMESTAMP outside signed 64-bit microsecond range");
+        }
+        return seconds.scaleByPowerOfTen(6).setScale(0, RoundingMode.HALF_UP).longValueExact();
     }
 
     private static boolean isDateTimeClass(final Class<?> cls) {
@@ -4489,8 +4748,12 @@ public class BigQueryExecutor {
     // BigQuery scalar cannot supply an array dimension. Check before that distinction is lost.
     private static void checkIterableValue(final Object value) {
         if (value != null && !(value instanceof Iterable<?>) && !(value instanceof final String text && text.stripLeading().startsWith("["))) {
-            throw new IllegalArgumentException("A scalar value cannot be read into java.lang.Iterable");
+            throw scalarIterableError();
         }
+    }
+
+    private static IllegalArgumentException scalarIterableError() {
+        return new IllegalArgumentException("A scalar value cannot be read into java.lang.Iterable");
     }
 
     // An Iterable type that is neither a Collection nor a bean (Iterable itself, an Iterable sub-interface, java.nio.file.Path):

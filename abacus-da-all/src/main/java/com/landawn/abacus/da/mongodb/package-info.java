@@ -13,10 +13,19 @@
  */
 
 /**
- * Provides blocking MongoDB database, collection, and entity-mapping operations using the synchronous Java driver.
- * It also includes {@link com.landawn.abacus.util.ContinuableFuture}-based wrappers that execute blocking operations through an asynchronous
- * executor. Its {@link com.landawn.abacus.da.mongodb.MongoDBBase} holds the BSON conversion, ID-mapping and codec helpers
- * that the synchronous {@code MongoDB} shares with the Reactive Streams {@code MongoDB} of the {@code reactivestreams}
- * subpackage.
+ * Provides document queries, entity mapping and writes through the synchronous MongoDB driver.
+ *
+ * <p>Wrap a driver database in {@link com.landawn.abacus.da.mongodb.MongoDB}. Use
+ * {@link com.landawn.abacus.da.mongodb.MongoDB#collectionExecutor(String) collectionExecutor} to choose the result
+ * type per operation or {@link com.landawn.abacus.da.mongodb.MongoDB#collectionMapper(String, Class) collectionMapper}
+ * to reuse a row type. Both use stored field names for filters, sorts and projections. See
+ * {@link com.landawn.abacus.da.mongodb.MongoDBBase#toEntity(org.bson.Document, Class) toEntity} for identifier and
+ * embedded-document mapping.</p>
+ *
+ * <p>{@link com.landawn.abacus.da.mongodb.MongoCollectionExecutor#async() async()} schedules blocking operations
+ * on the configured executor. A future returning a stream completes when the stream is ready. Reading that
+ * stream can still block. Close it with try-with-resources and keep the owning client open until consumption ends.</p>
+ *
+ * @see com.landawn.abacus.da.mongodb.reactivestreams.MongoDB
  */
 package com.landawn.abacus.da.mongodb;

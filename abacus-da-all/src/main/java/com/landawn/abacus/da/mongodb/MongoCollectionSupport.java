@@ -564,6 +564,8 @@ public final class MongoCollectionSupport {
 
     /**
      * Resolves dotted Dataset columns from embedded documents, keeping ordinary columns converted by the row type.
+     * Bean rows must map successfully before the dotted columns are filled with their original nested values.
+     * For a map class with a declared value type, that type also applies to each dotted column.
      *
      * @param names the selected column names
      * @param rows the fetched documents in encounter order

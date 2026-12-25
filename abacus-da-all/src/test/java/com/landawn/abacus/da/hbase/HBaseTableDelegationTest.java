@@ -55,7 +55,7 @@ class HBaseTableDelegationTest {
     private static final byte[] REGION = Bytes.toBytes("region");
 
     @Test
-    void mapperCoprocessorsForwardRangesAndReturnRegionResults() throws Throwable {
+    void executorAndMapperForwardCoprocessorRangesAndReturnRegionResults() throws Throwable {
         final Table table = mock(Table.class);
         final HBaseExecutor executor = executor(table);
         try {
@@ -64,6 +64,7 @@ class HBaseTableDelegationTest {
             final Map<byte[], Long> expected = Map.of(REGION, 7L);
             when(table.coprocessorService(eq(Service.class), aryEq(START), aryEq(END), eq(callable))).thenReturn(expected);
             assertSame(expected, mapper.coprocessorService(Service.class, "start", "end", callable));
+            assertSame(expected, executor.coprocessorService("people", Service.class, "start", "end", callable));
 
             final Descriptors.MethodDescriptor method = mock(Descriptors.MethodDescriptor.class);
             final StringValue request = StringValue.of("request");
@@ -71,14 +72,15 @@ class HBaseTableDelegationTest {
             final Map<byte[], StringValue> batchExpected = Map.of(REGION, response);
             when(table.batchCoprocessorService(eq(method), eq(request), aryEq(START), aryEq(END), eq(response))).thenReturn(batchExpected);
             assertSame(batchExpected, mapper.batchCoprocessorService(method, request, "start", "end", response));
-            verify(table, times(2)).close();
+            assertSame(batchExpected, executor.batchCoprocessorService("people", method, request, "start", "end", response));
+            verify(table, times(4)).close();
         } finally {
             executor.close();
         }
     }
 
     @Test
-    void mapperCoprocessorCallbacksReceiveTheDriverRegionAndValues() throws Throwable {
+    void executorAndMapperCoprocessorCallbacksReceiveTheDriverRegionAndValues() throws Throwable {
         final Table table = mock(Table.class);
         final HBaseExecutor executor = executor(table);
         try {
@@ -110,7 +112,11 @@ class HBaseTableDelegationTest {
             }).when(table).batchCoprocessorService(eq(method), eq(request), aryEq(START), aryEq(END), eq(response), eq(batchCallback));
             mapper.batchCoprocessorService(method, request, "start", "end", response, batchCallback);
             assertEquals(List.of(7L, response), delivered);
-            verify(table, times(2)).close();
+            delivered.clear();
+            executor.coprocessorService("people", Service.class, "start", "end", callable, callback);
+            executor.batchCoprocessorService("people", method, request, "start", "end", response, batchCallback);
+            assertEquals(List.of(7L, response), delivered);
+            verify(table, times(4)).close();
         } finally {
             executor.close();
         }
@@ -183,6 +189,36 @@ class HBaseTableDelegationTest {
         } finally {
             executor.close();
         }
+    }
+
+    @Test
+    void columnScanOverloadsApplyProjectionsAndReleaseResources() throws Exception {
+        final byte[] family = Bytes.toBytes("info");
+        final byte[] qualifier = Bytes.toBytes("value");
+        final Table table = mock(Table.class);
+        final ResultScanner scanner = mock(ResultScanner.class);
+        when(table.getScanner(any(Scan.class))).thenReturn(scanner);
+        when(scanner.iterator()).thenCallRealMethod();
+        when(scanner.next()).thenReturn(scalarRow("7"), null, scalarRow("8"), null, scalarRow("9"), null);
+
+        try (HBaseExecutor executor = executor(table)) {
+            assertEquals(List.of(7), executor.scan("people", "info", "value", Integer.class).toList());
+            assertEquals(List.of(8), executor.scan("people", family, qualifier, Integer.class).toList());
+            assertEquals(List.of(9), executor.scan("people", family, Integer.class).toList());
+        }
+
+        final ArgumentCaptor<Scan> requests = ArgumentCaptor.forClass(Scan.class);
+        verify(table, times(3)).getScanner(requests.capture());
+        for (final Scan request : requests.getAllValues().subList(0, 2)) {
+            assertEquals(1, request.getFamilyMap().size());
+            assertEquals(1, request.getFamilyMap().get(family).size());
+            assertArrayEquals(qualifier, request.getFamilyMap().get(family).first());
+        }
+        final var families = requests.getValue().getFamilyMap();
+        assertTrue(families.containsKey(family));
+        assertTrue(families.get(family) == null || families.get(family).isEmpty());
+        verify(scanner, times(3)).close();
+        verify(table, times(3)).close();
     }
 
     @Test

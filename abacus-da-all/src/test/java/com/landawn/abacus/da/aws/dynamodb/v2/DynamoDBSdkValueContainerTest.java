@@ -46,6 +46,12 @@ import software.amazon.awssdk.services.dynamodb.model.Condition;
 class DynamoDBSdkValueContainerTest {
     private static final SdkBytes BYTES = SdkBytes.fromByteArray(new byte[] { 0, -1, 42 });
 
+    @Test
+    void byteListsCanBeReadIntoASingleSdkBuffer() {
+        final var bytes = AttributeValue.fromL(List.of(AttributeValue.fromN("0"), AttributeValue.fromN("-1"), AttributeValue.fromN("42")));
+        assertEquals(BYTES, DynamoDBExecutor.toValue(bytes, SdkBytes.class));
+    }
+
     public record Attributes(Map<String, AttributeValue> map, Set<AttributeValue> set, Deque<AttributeValue> deque, List<List<AttributeValue>> nested,
             Map<String, List<AttributeValue>> lists, List<Optional<AttributeValue>> wrapped, List<Map<String, Holder<Nullable<AttributeValue>>>> rows,
             Map<Integer, AttributeValue[]> arrays, Optional<List<AttributeValue>> held) {

@@ -1809,13 +1809,10 @@ public final class AsyncMongoCollectionExecutor {
      * Asynchronously queries for the given property of the first matching document, converted to the
      * specified type.
      *
-     * <p>Only the named property of the first matched document is read; any remaining documents or
-     * fields are ignored. Dotted property paths (e.g. {@code "address.city"}) are supported and resolve to the nested
-     * value. An embedded document requested as a bean class is read as the embedded document of a bean property is read
-     * (the elements of a {@code List<Long>} property become {@code Long}s, a {@code LocalDate} property is read in UTC, a
-     * {@code String} or {@code ObjectId} id property takes the document's own {@code id} field, if any, over its {@code _id}),
-     * and an array of embedded documents requested as a bean array likewise element by element. Any other value is converted to {@code valueType} via
-     * binary-aware scalar conversion: binary payloads can be read as byte arrays or readable {@link java.nio.ByteBuffer} values;
+     * <p>Only the first match contributes a value. A dotted path such as {@code "address.city"} selects a nested field.
+     * For a bean or bean array, each document follows the
+     * {@linkplain MongoDBBase#toEntity(Document, Class) embedded-document rules}, including typed properties
+     * and identifier mapping. Binary payloads can be read as byte arrays or readable {@link java.nio.ByteBuffer} values;
      * a BSON date requested as {@link java.time.LocalDate}, {@link java.time.LocalDateTime}, {@link java.time.LocalTime},
      * {@link java.time.ZonedDateTime}, {@link java.time.OffsetDateTime}, {@link java.time.OffsetTime}, {@link java.util.Calendar}
      * or {@link javax.xml.datatype.XMLGregorianCalendar} is read in UTC, and so is a number requested as one of them other than
@@ -1874,10 +1871,9 @@ public final class AsyncMongoCollectionExecutor {
      * Asynchronously queries for the given property of the first matching document, converted to the
      * specified type and wrapped in an {@link Optional} that is guaranteed non-null when present.
      *
-     * <p>Only the named property of the first matched document is read; any remaining documents or
-     * fields are ignored. Dotted property paths (e.g. {@code "address.city"}) are supported and resolve to the nested
-     * value, and the value is converted as by {@link #queryForSingleValue(String, Bson, Class)} (an embedded document
-     * requested as a bean class is read as the embedded document of a bean property is read).</p>
+     * <p>Only the first match contributes a value. Dotted paths and embedded documents follow
+     * {@link #queryForSingleValue(String, Bson, Class)}. If the converted value is null, the future fails
+     * even when a later document has a value.</p>
      *
      * <p><b>Empty vs. present semantics:</b> the future completes with {@code Optional.empty()} when no nonempty document is found.
      * For a matched document, its selected field is converted before {@link Optional#of(Object)} wraps the result.

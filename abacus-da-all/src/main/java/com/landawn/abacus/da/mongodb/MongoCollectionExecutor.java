@@ -1938,16 +1938,15 @@ public final class MongoCollectionExecutor {
     /**
      * Executes a query and returns the value of {@code propName} from the first matching document, converted to the specified type.
      *
-     * <p>Only the value of {@code propName} on the first matching document is read; any remaining documents
-     * or fields are ignored. This is the foundational method used by the primitive {@code queryForXxx}
-     * convenience methods. Dotted property paths (e.g. {@code "address.city"}) are supported and resolve
-     * to the nested value. An embedded document requested as a bean class is read as the embedded document of a bean property
-     * is read (the elements of a {@code List<Long>} property become {@code Long}s, a {@code LocalDate} property is read in UTC,
-     * a {@code String} or {@code ObjectId} id property takes the document's own {@code id} field, if any, over its {@code _id}),
-     * and an array of embedded documents requested as a bean array likewise element by element. A value requested as a
-     * date-time class is read by the rules of {@linkplain MongoDBBase##date-time Date-Time Conversion}: a BSON date, and a
-     * number as its epoch milliseconds (other than as an {@code OffsetTime}, which rejects a number), in UTC (also as a
-     * {@code Calendar} or {@code XMLGregorianCalendar}), text by the library's text conversion.</p>
+     * <p>Only the first match contributes a value. A dotted path such as {@code "address.city"} selects
+     * a nested field. For a bean or bean array, each document follows the
+     * {@linkplain MongoDBBase#toEntity(Document, Class) embedded-document rules}. These convert typed properties
+     * such as {@code List<Long>} and give an embedded bean's own {@code id} field precedence over {@code _id}
+     * for String or ObjectId identifiers.</p>
+     *
+     * <p>For local and zoned date-time types, BSON dates and numeric epoch milliseconds are read in UTC.
+     * {@code OffsetTime} accepts a BSON date but rejects a number. Text follows the
+     * {@linkplain MongoDBBase##date-time date-time conversion rules}.</p>
      *
      * <p><b>Empty vs. present semantics:</b> this method returns {@code Nullable.empty()} when no nonempty document is found.
      * For a matched document, the {@code Nullable} holds the converted field value. A missing or BSON {@code null} field
@@ -1996,10 +1995,9 @@ public final class MongoCollectionExecutor {
     /**
      * Executes a query and returns the value of {@code propName} from the first matching document, converted to the specified type and wrapped in an {@link Optional} that never carries a null payload.
      *
-     * <p>Only the value of {@code propName} on the first matching document is read; any remaining documents
-     * or fields are ignored. Dotted property paths (e.g. {@code "address.city"}) are supported and resolve
-     * to the nested value. An embedded document requested as a bean class is read as the embedded document of a bean property
-     * is read, as by {@link #queryForSingleValue(String, Bson, Class)}.</p>
+     * <p>Only the first match contributes a value. Dotted paths and embedded documents follow
+     * {@link #queryForSingleValue(String, Bson, Class)}. If the converted value is null, this method fails
+     * even when a later document has a value.</p>
      *
      * <p><b>Empty vs. present semantics:</b> this method returns {@code Optional.empty()} when no nonempty document is found.
      * For a matched document, its selected field is converted before {@link Optional#of(Object)} wraps the result.

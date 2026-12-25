@@ -35,6 +35,7 @@ import java.util.Objects;
 import java.util.Queue;
 import java.util.Set;
 import java.util.SortedMap;
+import java.util.TimeZone;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArraySet;
@@ -97,8 +98,10 @@ public final class TypedJson {
     private static final Type<?> DATE_TYPE = N.typeOf(java.util.Date.class);
     private static final Type<?> TIMESTAMP_TYPE = N.typeOf(java.sql.Timestamp.class);
     private static final Type<HBaseColumn<String>> TEXT_COLUMN = Type.of("HBaseColumn<String>");
-    private static final String[] OPTIONAL_DATE_FORMAT_ANNOTATIONS = { "com.alibaba.fastjson2.annotation.JSONField",
-            "com.fasterxml.jackson.annotation.JsonFormat" };
+    private static final String JACKSON_FORMAT_ANNOTATION = "com.fasterxml.jackson.annotation.JsonFormat";
+    // Jackson's marker for an omitted zone. As a zone ID it would silently select GMT.
+    private static final String JACKSON_DEFAULT_TIME_ZONE = "##default";
+    private static final String[] OPTIONAL_DATE_FORMAT_ANNOTATIONS = { "com.alibaba.fastjson2.annotation.JSONField", JACKSON_FORMAT_ANNOTATION };
 
     // Decoding can invoke user code that starts an unrelated read on the same thread.
     // Immutable readers keep the policies independent across nested and concurrent calls.
@@ -280,7 +283,16 @@ public final class TypedJson {
         return type;
     }
 
-    private static boolean containsArgument(final Type<?> owner, final Type<?> type) {
+    /**
+     * Checks whether a type occurs inside the declared type arguments or array components of an enclosing type.
+     * This lets a decoder distinguish finite nesting such as {@code List<List<Long>>} from a recursive
+     * container definition that keeps expanding as its element type is resolved.
+     *
+     * @param owner the enclosing type to inspect
+     * @param type the type to look for
+     * @return {@code true} if the type occurs at any depth below the enclosing type
+     */
+    public static boolean containsArgument(final Type<?> owner, final Type<?> type) {
         if (owner.isObjectArray()) {
             final Type<?> component = owner.elementType();
             return type.equals(component) || containsArgument(component, type);
@@ -838,6 +850,48 @@ public final class TypedJson {
     }
 
     /**
+     * Returns the date pattern declared on a property's field, for an adapter that formats the elements of a
+     * collection or array itself. {@link PropInfo} applies a date pattern only to a single date.
+     * The pattern can come from {@link JsonXmlField}, fastjson2's {@code JSONField} or Jackson's {@code JsonFormat},
+     * as for a single date. A class-level pattern does not apply to containers and is not returned.
+     *
+     * @param beanInfo metadata of the bean that declares the property
+     * @param propInfo destination property
+     * @return the pattern and its time zone, or {@code null} if the field declares no date pattern
+     */
+    public static DateFormat elementDateFormat(final BeanInfo beanInfo, final PropInfo propInfo) {
+        final JsonXmlField field = fieldJsonXmlAnnotation(propInfo);
+        final String pattern = Strings.trim(fieldDateFormat(field, propInfo));
+        if (Strings.isEmpty(pattern)) {
+            return null;
+        }
+
+        // Match PropInfo: the field's zone takes precedence over the class default before trimming.
+        String zone = field == null ? null : field.timeZone();
+        if (Strings.isEmpty(zone)) {
+            zone = optionalAttribute(propInfo, JACKSON_FORMAT_ANNOTATION, "timezone");
+            if (JACKSON_DEFAULT_TIME_ZONE.equals(zone)) {
+                zone = null;
+            }
+        }
+        if (Strings.isEmpty(zone)) {
+            final JsonXmlConfig bean = beanInfo.getAnnotation(JsonXmlConfig.class);
+            zone = bean == null ? null : bean.timeZone();
+        }
+        zone = Strings.trim(zone);
+        return new DateFormat(pattern, Strings.isEmpty(zone) ? TimeZone.getDefault() : TimeZone.getTimeZone(zone));
+    }
+
+    /**
+     * A date pattern and the time zone it is read in.
+     *
+     * @param pattern the pattern, or {@code "long"} for epoch milliseconds
+     * @param timeZone the field's or class's time zone, or the JVM default
+     */
+    public record DateFormat(String pattern, TimeZone timeZone) {
+    }
+
+    /**
      * Reads scalar text with the owning bean's format and the property's resolved generic type.
      *
      * @param beanInfo metadata for the complete owning bean type
@@ -1136,21 +1190,23 @@ public final class TypedJson {
             return field.dateFormat();
         }
 
-        // PropInfo also recognizes these optional annotation APIs. Inspect their pattern without
-        // making either JSON library a required runtime dependency of the adapters.
+        for (final String name : OPTIONAL_DATE_FORMAT_ANNOTATIONS) {
+            final String pattern = optionalAttribute(property, name, name.endsWith(".JSONField") ? "format" : "pattern");
+            if (Strings.isNotEmpty(pattern)) {
+                return pattern;
+            }
+        }
+        return null;
+    }
+
+    // PropInfo also recognizes these optional annotation APIs. Inspect their attributes without
+    // making either JSON library a required runtime dependency of the adapters.
+    private static String optionalAttribute(final PropInfo property, final String annotationName, final String attribute) {
         if (property.field != null) {
-            final java.lang.annotation.Annotation[] annotations = property.field.getAnnotations();
-            for (final String name : OPTIONAL_DATE_FORMAT_ANNOTATIONS) {
-                for (final java.lang.annotation.Annotation annotation : annotations) {
-                    if (!annotation.annotationType().getName().equals(name)) {
-                        continue;
-                    }
-                    final String method = name.endsWith(".JSONField") ? "format" : "pattern";
+            for (final java.lang.annotation.Annotation annotation : property.field.getAnnotations()) {
+                if (annotation.annotationType().getName().equals(annotationName)) {
                     try {
-                        final String pattern = (String) annotation.annotationType().getMethod(method).invoke(annotation);
-                        if (!pattern.isEmpty()) {
-                            return pattern;
-                        }
+                        return (String) annotation.annotationType().getMethod(attribute).invoke(annotation);
                     } catch (final ReflectiveOperationException e) {
                         throw new IllegalStateException("Cannot read property format: " + property.field, e);
                     }

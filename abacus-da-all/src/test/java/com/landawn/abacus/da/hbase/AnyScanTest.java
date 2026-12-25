@@ -1103,6 +1103,8 @@ public class AnyScanTest extends TestBase {
         assertSame(raw, scan.getAttribute("trace"));
         assertSame(scan, scan.setAttribute("trace", (byte[]) null));
         assertNull(scan.getAttribute("trace"));
+        assertSame(scan, scan.setAttribute("trace", "value"));
+        assertArrayEquals("value".getBytes(java.nio.charset.StandardCharsets.UTF_8), scan.getAttribute("trace"));
 
         assertThrows(IllegalArgumentException.class, () -> scan.setAttribute(null, raw));
         assertThrows(IllegalArgumentException.class, () -> scan.setAttribute(null, "v"));

@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -60,18 +61,20 @@ class MongoCollectionExecutorLineCoverageTest extends MongoCollectionExecutorTes
     @Test
     void executeQueryLogsWhenDebugIsEnabled() {
         final Level previous = DynamoDBExecutorLineCoverageTest.enableDebug(MongoCollectionExecutor.class);
-        when(mockCollection.getNamespace()).thenReturn(new MongoNamespace("demo", "people"));
-        when(mockFindIterable.first()).thenReturn(new Document("name", "Ada"));
+        when(mockCollection.getNamespace()).thenReturn(new MongoNamespace("demo", "people")).thenReturn(null);
+        when(mockFindIterable.first()).thenReturn(new Document("name", "Ada"), new Document("name", "Lin"));
 
         try {
             assertTrue(LoggerFactory.getLogger(MongoCollectionExecutor.class).isDebugEnabled());
             final Optional<String> found = executor.findFirst((Bson) null, new Document("id", "1"), (Bson) null, String.class);
             assertEquals("Ada", found.orElse(null));
+            // A collection wrapper without a namespace must also work with debug logging enabled.
+            assertEquals("Lin", executor.findFirst((Bson) null, new Document("id", "2"), (Bson) null, String.class).get());
         } finally {
             Logger.getLogger(MongoCollectionExecutor.class.getName()).setLevel(previous);
         }
 
-        verify(mockCollection).find(any(org.bson.conversions.Bson.class));
-        verify(mockCollection).getNamespace();
+        verify(mockCollection, times(2)).find(any(Bson.class));
+        verify(mockCollection, times(2)).getNamespace();
     }
 }

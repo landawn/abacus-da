@@ -3762,7 +3762,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
 
         final ScanRequest scanRequest = ScanRequest.builder()
                 .tableName(tableName)
-                .attributesToGet(N.isEmpty(attributesToGet) ? null : attributesToGet)
+                .attributesToGet(scanAttributes(attributesToGet))
                 .scanFilter(scanFilter)
                 .build();
 
@@ -5165,7 +5165,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          * }</pre>
          *
          * @param attrName the name of the attribute to check
-         * @param attrValues collection of values to match against
+         * @param attrValues non-empty collection of values to match against, consumed once in iteration order
          * @return a map containing the IN condition
          * @throws IllegalArgumentException if {@code attrName} or {@code attrValues} is null or empty, or if a value being converted is
          *         {@code Float.NaN}, {@code Double.NaN}, or a floating-point infinity
@@ -5210,10 +5210,10 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
         static void in(final Map<String, Condition> output, final String attrName, final Collection<?> attrValues)
                 throws IllegalArgumentException, RuntimeException {
             N.checkArgNotEmpty(attrName, cs.attrName);
-            N.checkArgNotEmpty(attrValues, cs.attrValues);
+            N.checkArgNotNull(attrValues, cs.attrValues);
 
-            // Build a List rather than a fixed-size array so concurrent collections that grow or shrink
-            // during iteration cannot trigger ArrayIndexOutOfBoundsException or leave trailing nulls.
+            // Iteration-only pages reject isEmpty(). Check the encoded list below so the check also
+            // reflects the values actually observed if the collection changes during iteration.
             final List<AttributeValue> attributeValueList = batchBuffer(attrValues);
 
             for (final Object attrValue : attrValues) {
@@ -5634,7 +5634,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          * }</pre>
          *
          * @param attrName the name of the attribute to check
-         * @param attrValues collection of values to match against
+         * @param attrValues non-empty collection of values to match against, consumed once in iteration order
          * @return this builder instance for method chaining
          * @throws IllegalStateException if {@link #build()} has already detached this builder's condition map
          * @throws IllegalArgumentException if {@code attrName} or {@code attrValues} is null or empty, or a condition value is a floating-point

@@ -271,6 +271,7 @@ class ContainerTypesTest {
 
         for (final String codec : List.of("JSON", "XML")) {
             assertEquals(N.typeOf("List<" + codec + "<List<Long>>>"), ContainerTypes.iterableAsList(N.typeOf("Iterable<" + codec + "<Iterable<Long>>>")));
+            assertEquals(N.typeOf("List<" + codec + "<List<Long>>>[]"), ContainerTypes.iterableAsList(N.typeOf("Iterable<" + codec + "<Iterable<Long>>>[]")));
         }
         assertEquals(List.of(List.of(1L, 2L)), TypedJson.read("[\"[1,2]\"]", N.typeOf("Iterable<JSON<Iterable<Long>>>")));
         assertEquals(List.of(List.of(1L, 2L)), TypedJson.read("[\"[1,2]\"]", N.typeOf("List<JSON<Iterable<Long>>>")));
@@ -465,6 +466,12 @@ class ContainerTypesTest {
         BoundToInner<?> openBoundToInner;
         GenericFields<Long>.Rows[] ownerRowsArray;
         List<? extends Iterable<Long>> wildcardIterables;
+        List<? extends List<Long>> wildcardLists;
+        List<? super Iterable<Long>[]> lowerIterableArrays;
+        List<? super List<Long>[]> lowerListArrays;
+        Envelope<? super Iterable<Long>[]>.Body lowerOwner;
+        Envelope<? extends Iterable<String>>.Body upperOwner;
+        Envelope<Iterable[]>.Body arrayOwner;
     }
 
     static class BoundToInner<R extends GenericFields<Long>.Rows> extends ArrayList<R> {
@@ -494,10 +501,46 @@ class ContainerTypesTest {
     @Test
     void ownerTypeVerifiesExactArrayComponentClassAndDimensions() throws Exception {
         final var rowsArray = Declarations.class.getDeclaredField("ownerRowsArray").getGenericType();
+        assertNull(ContainerTypes.boundOwnerType(rowsArray, GenericFields.Rows[].class, GenericFields.class.getTypeParameters()[0], GenericFields.class));
         assertEquals(rowsArray, ContainerTypes.ownerType(rowsArray, GenericFields.Rows[].class));
+        assertNull(ContainerTypes.ownerType(rowsArray, GenericFields.Rows.class));
         assertNull(ContainerTypes.ownerType(rowsArray, String[].class));
         assertNull(ContainerTypes.ownerType(rowsArray, int[].class));
         assertNull(ContainerTypes.ownerType(rowsArray, GenericFields.Rows[][].class));
+    }
+
+    @Test
+    void normalizedWildcardsCompareLikeJavaDeclarationsAndKeepTheirVariance() throws Exception {
+        for (final var pair : List.of(List.of("wildcardIterables", "wildcardLists"), List.of("lowerIterableArrays", "lowerListArrays"))) {
+            final var declared = Declarations.class.getDeclaredField(pair.getFirst()).getGenericType();
+            final var expected = Declarations.class.getDeclaredField(pair.getLast()).getGenericType();
+            final var actual = ContainerTypes.iterableAsList(declared);
+            assertEquals(actual, expected);
+            assertEquals(expected, actual);
+            assertEquals(expected.hashCode(), actual.hashCode());
+            assertEquals(expected.getTypeName(), actual.getTypeName());
+            assertFalse(actual.equals(declared));
+            assertSame(actual, ContainerTypes.iterableAsList(actual));
+        }
+    }
+
+    public static class Envelope<T> {
+        public class Body {
+            public T contents;
+        }
+    }
+
+    @Test
+    void enclosingArgumentsAreNormalizedEvenWhenTheNestedClassHasNoParameters() throws Exception {
+        for (final String name : List.of("lowerOwner", "upperOwner", "arrayOwner")) {
+            final var declaration = Declarations.class.getDeclaredField(name).getGenericType();
+            final Type<?> nested = TypeFactory.getType(declaration);
+            final Type<?> normalized = ContainerTypes.iterableAsList(nested);
+            assertEquals(Envelope.Body.class, normalized.javaType());
+            final var expected = ContainerTypes.iterableAsList(declaration);
+            assertFalse(expected.getTypeName().contains("java.lang.Iterable"));
+            assertEquals(ContainerTypes.ownerType(expected, Envelope.Body.class), normalized.reflectType(), name);
+        }
     }
 
     @Test

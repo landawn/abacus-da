@@ -310,6 +310,14 @@ import lombok.experimental.Accessors;
  * {@link BigDecimal}. Map keys, inverse keys of bidirectional maps and set members use {@link NumberText#parseStoredKey(String)} to preserve
  * distinct decimal scales. For a UDT used in any of those positions, the rule also applies to its fields,
  * including nested containers and beans. Declare a concrete numeric type when the representation matters.</p>
+ * <p>When reading a {@code list} or {@code set} column into an object array, each element uses the same
+ * conversion as an individual column. For example, {@code queryForSingleValue(LocalTime[].class, ...)}
+ * reads a {@code list<time>} as times of day with nanosecond precision. In {@link #toList(ResultSet, Class)},
+ * an outer object array represents the whole row, so use {@code LocalTime[][].class} for a row of such arrays.
+ * A codec-supplied array follows the same rule unless the target can hold that array as one inner array.
+ * For example, a {@code String[]} read as {@code String[][]} supplies one inner array. A {@code byte[]} blob
+ * read as {@code byte[][]} also supplies one inner array, even for an empty blob. An incompatible element,
+ * such as a {@code blob} for a numeric or date array, causes an {@link IllegalArgumentException}.</p>
  * <p>A property declared as {@code Iterable<T>} uses its declared element type for native and JSON
  * collections, including inherited bindings. Scalar and array values follow the collection rules.</p>
  * <p>When reading JSON objects and arrays from text, the declared type also governs nested numeric values
@@ -2457,7 +2465,10 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * {@code set} or {@code map} read into a text class is its text as a property of that class holds it (the CQL literal of one
      * holding driver UDT or tuple values, else the text of its elements' texts, see {@link #toElementValue(Type, Object, DataType)}),
      * and a map read into an array of text or of maps ({@code String[]}, {@code Map[]}) the array of the one element, the map's text
-     * or the map converted; any other value is converted by {@link #convertValue(Object, Class)}.
+     * or the map converted. An object array target converts each element of a list or set using its CQL element type
+     * and the array component type, and so for an array that a codec supplied, except that an array assignable to the component
+     * array type is the one element: a {@code String[]} read as {@code String[][]} gives one inner array, where the {@code List} of the
+     * same strings gives one for each string. Any other value is converted by {@link #convertValue(Object, Class)}.
      * @throws RuntimeException if {@code value} cannot be converted to {@code targetClass}
      */
     private static <T> T decodeValue(final Object value, final Class<T> targetClass, final ColumnDefinitions columnDefinitions, final int index)
@@ -2487,6 +2498,15 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             // unrelated ParsingException. A property of that class holds the UDT's field map or the bean (toStructValue), and so
             // does this target; a tuple is rejected for a map or bean there, as everywhere. So does an object array of them
             // (queryForSingleValue(Map[].class)): the array of the one value so converted. Same rule as the 4.x executor.
+            return targetClass.cast(toElementValue(N.typeOf(targetClass), value, columnDefinitions == null ? null : columnDefinitions.getType(index)));
+        } else if (value instanceof final byte[] bytes && targetClass == byte[][].class) {
+            // A codec can return a blob as byte[]. Generic array conversion splits it into
+            // one array per byte and drops an empty blob altogether.
+            return targetClass.cast(new byte[][] { bytes });
+        } else if (targetClass.isArray() && (value instanceof Collection || isNonByteArray(value)) && hasElementType(N.typeOf(targetClass))) {
+            // Preserve the element's CQL type for both driver collections and codec arrays. Driver 3 decodes
+            // time and bigint as Long, but only time counts nanoseconds since midnight. As for a property of this type,
+            // an array that already is a component (String[] for String[][]) is the one element.
             return targetClass.cast(toElementValue(N.typeOf(targetClass), value, columnDefinitions == null ? null : columnDefinitions.getType(index)));
         } else if (value instanceof Map && targetClass.isArray() && isMapAsOneElementOf(N.typeOf(targetClass), value)) {
             // A map read into String[] or Map[] (a single-value row class): the map as the one element, as for a property of that type.

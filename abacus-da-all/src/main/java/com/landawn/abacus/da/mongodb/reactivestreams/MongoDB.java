@@ -95,14 +95,12 @@ public final class MongoDB extends MongoDBBase {
     private final MongoDatabase mongoDatabase;
 
     /**
-     * Constructs a reactive MongoDB executor with the specified reactive database instance.
+     * Wraps a Reactive Streams database with the framework codec registry.
      *
-     * <p>This constructor initializes the reactive MongoDB wrapper with the MongoDB reactive streams
-     * database. The database is configured with the framework's custom codec registry to support
-     * automatic POJO mapping and reactive BSON type conversions. That registry (the driver's default
-     * codecs plus the framework's general bean codec) <i>replaces</i> the registry the supplied database
-     * was configured with, so custom codecs registered on the client or database are not used by
-     * collections obtained through this instance.</p>
+     * <p>The handle returned by {@link #db()} uses the driver's default codecs and the framework's general
+     * bean codec. The original database handle keeps its own registry. To preserve a collection's custom
+     * registry, pass its handle directly to {@link #collectionExecutor(MongoCollection)} or
+     * {@link #collectionMapper(MongoCollection, Class)}.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

@@ -4382,6 +4382,10 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * expected to return at most one value. Parameters bind as described under <i>Parameter Binding</i> in the class documentation;
      * only the first column of the first row of the {@code ResultSet} is consumed.</p>
      *
+     * <p>An array type describes that one column. For example, {@code String[].class} reads a
+     * {@code list<blob>} column as an array of base64 strings, one per blob. Any additional columns
+     * in the result are ignored.</p>
+     *
      * <p><b>Empty vs. present semantics:</b> {@code Nullable.empty()} is returned <i>only</i> when the
      * query produces no rows. If a row exists but the column is {@code NULL}, a wrapper or other reference
      * {@code valueClass} yields a <i>present-but-null</i> {@code Nullable} ({@code Nullable.of(null)}).
@@ -5667,8 +5671,9 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
     /**
      * Reads the first column of the given row and converts it to the target type.
      *
-     * <p>Used by the single-value query paths (e.g. {@code queryForSingleValue}) to extract
-     * a scalar from the first column of the first row.</p>
+     * <p>The synchronous and asynchronous single-value queries use this method for both scalar
+     * and collection columns. If the target is an object array, the shipped executors convert
+     * each member of a CQL list or set to the component type.</p>
      *
      * @param <T> the target type
      * @param row the driver row to read from

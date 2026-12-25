@@ -19,6 +19,7 @@ import static com.landawn.abacus.da.ValueWrappers.isObjectWrapperClass;
 import java.io.IOException;
 import java.io.Serializable;
 import java.lang.reflect.Field;
+import java.lang.reflect.GenericArrayType;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.ParameterizedType;
@@ -1395,8 +1396,9 @@ public final class HBaseExecutor implements AutoCloseable {
      *       when the owning entity is mutable, the value it has in the instance the property already holds.</li>
      * </ul>
      * <p>A generic nested bean is read with the type arguments its property declares: the {@code R right} of a
-     * {@code Pair<String, Integer>} property is read as an {@code Integer}. One declared with a wildcard or an unresolved type
-     * variable is read as its class declares it.</p>
+     * {@code Pair<String, Integer>} property is read as an {@code Integer}. Array arguments such as {@code List<Long>[]}
+     * retain their component types. If a wildcard or type variable remains unresolved after applying the declared bounds,
+     * the mapper uses the nested class's own property declarations.</p>
      *
      * <p><b>Several cells for one property:</b> for a scalar or {@link HBaseColumn}, the first cell of each physical column is
      * its newest in HBase order. If several naming policies left cells for the same property, the greatest timestamp wins, with
@@ -2830,11 +2832,12 @@ public final class HBaseExecutor implements AutoCloseable {
                 : ParserUtil.getBeanInfo(propEntityClass);
     }
 
-    // Whether type is a class, or a parameterized type whose type arguments are all concrete (no wildcard, type variable or
-    // generic array type at any depth).
+    // Reflection reports List<Long>[] as a GenericArrayType even though its component is fully specified.
     private static boolean isConcreteType(final java.lang.reflect.Type type) {
         if (type instanceof Class) {
             return true;
+        } else if (type instanceof final GenericArrayType array) {
+            return isConcreteType(array.getGenericComponentType());
         } else if (type instanceof final ParameterizedType parameterizedType) {
             for (final java.lang.reflect.Type typeArgument : parameterizedType.getActualTypeArguments()) {
                 if (!isConcreteType(typeArgument)) {

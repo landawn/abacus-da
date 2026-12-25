@@ -45,6 +45,7 @@ import org.apache.hadoop.hbase.security.visibility.CellVisibility;
 
 import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.da.ContainerTypes;
+import com.landawn.abacus.da.DottedPaths;
 import com.landawn.abacus.da.ValueWrappers;
 import com.landawn.abacus.da.cs;
 import com.landawn.abacus.da.hbase.HBaseExecutor.WriteColumn;
@@ -203,6 +204,9 @@ import com.landawn.abacus.util.NamingPolicy;
  *     before anything is written. Version expansion requires a declared {@code HBaseColumn} argument
  *     that is also the actual element or map value type. A field declared with a fixed subclass such as
  *     {@code History extends ArrayList<HBaseColumn<Integer>>} keeps its single JSON cell.</li>
+ * <li><strong>Partial updates</strong> can select properties by Java name or column name. An exact Java property name
+ *     takes precedence, followed by an exact {@code @Column} name. For example, {@code "UPC"} and {@code "upc"}
+ *     select distinct columns when both are declared. Selecting the same property twice writes it once.</li>
  * <li><strong>Generic nested beans</strong>: a nested bean's properties are typed with the type arguments its property
  *     declares (when they are all concrete, as {@link HBaseExecutor#toEntity(org.apache.hadoop.hbase.client.Result, Class)}
  *     reads them), so the {@code T value} of a {@code Box<HBaseColumn<String>>} property is a versioned column too.</li>
@@ -1271,7 +1275,7 @@ public final class AnyPut extends AnyMutation<AnyPut> {
             final Set<PropInfo> selected = N.newLinkedHashSet(selectPropNames.size());
 
             for (final String propName : selectPropNames) {
-                final PropInfo propInfo = entityInfo.getPropInfo(propName);
+                final PropInfo propInfo = DottedPaths.property(entityInfo, propName);
 
                 if (propInfo == null) {
                     throw new IllegalArgumentException(

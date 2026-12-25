@@ -13,9 +13,20 @@
  */
 
 /**
- * Provides Publisher-based MongoDB database, collection, and entity-mapping operations using the Reactive Streams driver.
- * Most wrapper operations are exposed through cold Reactor {@link reactor.core.publisher.Mono} and
- * {@link reactor.core.publisher.Flux} publishers; change-stream watches expose the driver's
- * {@link com.mongodb.reactivestreams.client.ChangeStreamPublisher} directly.
+ * Provides document queries, entity mapping and writes through the MongoDB Reactive Streams driver.
+ *
+ * <p>Wrap a driver database in {@link com.landawn.abacus.da.mongodb.reactivestreams.MongoDB}.
+ * Use {@link com.landawn.abacus.da.mongodb.reactivestreams.MongoCollectionExecutor#list(org.bson.conversions.Bson) list}
+ * to stream rows as a {@link reactor.core.publisher.Flux} or
+ * {@link com.landawn.abacus.da.mongodb.reactivestreams.MongoCollectionExecutor#query(org.bson.conversions.Bson) query}
+ * to collect a dataset in a {@link reactor.core.publisher.Mono}. A field lookup completes empty if its selected
+ * value converts to {@code null}.</p>
+ *
+ * <p>Each subscription executes the operation again, including writes. Keep the owning client open while
+ * subscriptions are active. Cancel a long-lived {@link com.mongodb.reactivestreams.client.ChangeStreamPublisher}
+ * when its events are no longer needed.</p>
+ *
+ * @see com.landawn.abacus.da.mongodb.MongoDBBase
+ * @see com.landawn.abacus.da.mongodb.MongoDB
  */
 package com.landawn.abacus.da.mongodb.reactivestreams;

@@ -417,9 +417,8 @@ public class CosmosContainerExecutorFix20261208Test extends MockitoTestBase {
      * Regression: inside an array literal an upper-case keyword was mapped as a property named like it. Under SCREAMING_SNAKE_CASE
      * the column of a property {@code not}, {@code in} or {@code as} is the keyword itself and a key of the SQL builder's mapping,
      * so {@code [x IS NOT NULL]} became {@code [c.X IS c["NOT"] null]}. A keyword in its upper-case spelling stays the keyword there
-     * unless a property is named exactly so; the property is the property where it is written by its own name. Outside an array
-     * literal the SQL builder itself maps the keyword of such an entity, which is documented; the structured conditions are not
-     * affected.
+     * unless a property is named exactly so. A property written by its own name still resolves to its column.
+     * The builder also recognizes the complete IS NOT NULL predicate outside an array.
      */
     @Test
     public void testUpperCaseKeywordInArrayLiteralIsNotMappedAsPropertyNamedLikeIt() {
@@ -435,9 +434,9 @@ public class CosmosContainerExecutorFix20261208Test extends MockitoTestBase {
                         where(SCREAMING, KeywordItem.class, Filters.expr("[not - 1, in, as] = tags"))),
                 () -> assertEquals("SELECT * FROM keyword_item c WHERE [c[\"not\"] - 1, c[\"in\"], c[\"as\"], NOT c.flag] = c.tags",
                         where(SNAKE, KeywordItem.class, Filters.expr("[not - 1, in, as, NOT flag] = tags"))),
-                // documented: outside an array literal the SQL builder maps the keyword of such an entity; structured conditions work
-                () -> assertEquals("SELECT * FROM KEYWORD_ITEM c WHERE c.X IS c[\"NOT\"] null",
-                        where(SCREAMING, KeywordItem.class, Filters.expr("x IS NOT NULL"))),
+                // The builder recognizes NOT in the predicate even when the entity also has a column named NOT.
+                () -> assertEquals("SELECT * FROM KEYWORD_ITEM c WHERE NOT IS_NULL(c.X)", where(SCREAMING, KeywordItem.class, Filters.expr("x IS NOT NULL"))),
+                () -> assertEquals("SELECT * FROM KEYWORD_ITEM c WHERE c[\"NOT\"] - 1 = 0", where(SCREAMING, KeywordItem.class, Filters.expr("not - 1 = 0"))),
                 () -> assertEquals("SELECT * FROM KEYWORD_ITEM c WHERE (NOT IS_NULL(c.X)) AND (NOT (c.FLAG = @p0)) AND ([NOT IS_NULL(c.X)] = c.TAGS)",
                         where(SCREAMING, KeywordItem.class,
                                 Filters.and(Filters.isNotNull("x"), Filters.not(Filters.eq("flag", true)), Filters.expr("[x IS NOT NULL] = tags")))));

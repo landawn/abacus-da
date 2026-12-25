@@ -3282,6 +3282,10 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      * Asynchronously executes the supplied CQL query and returns the first column of the first
      * row coerced to {@code valueClass}.
      *
+     * <p>An array type applies to that one column. For example, {@code String[].class} reads a
+     * {@code list<blob>} column as one base64 string per blob. Conversion follows the same rules
+     * as {@link CassandraExecutorBase#queryForSingleValue(Class, String, Object...)}.</p>
+     *
      * <p>A {@code NULL} column maps to the default value of {@code valueClass}: the primitive default for a primitive
      * class token (for example, {@code 0} for {@code int.class}), an empty value for {@code Optional}, {@code Nullable},
      * {@code OptionalInt} and similar types, and {@code null} for wrappers and other reference types.</p>

@@ -141,6 +141,17 @@ public class Neo4jExecutorReview20261102Test {
     }
 
     @Test
+    public void sessionPoolLookupRejectsMissingAndNonMapRegisters() throws Exception {
+        // Probe the compatibility check without replacing the cached fields shared by all sessions.
+        final Class<?> maps = Class.forName(Neo4jExecutor.class.getName() + "$ContextMaps");
+        final var lookup = maps.getDeclaredMethod("mapField", String.class, String.class);
+        lookup.setAccessible(true);
+        assertNull(lookup.invoke(null, "absentRegister", "cannot inspect this OGM version"));
+        assertNull(lookup.invoke(null, "relationshipRegister", "relationships are stored in a set"));
+        assertEquals(MappingContext.class.getDeclaredField("primaryIdToNativeId"), lookup.invoke(null, "primaryIdToNativeId", "sessions are not pooled"));
+    }
+
+    @Test
     public void testNeo4jSessionIsStillPooledWithAnEmptyPrimaryIndexCache() throws Exception {
         loadU1AsGraphId42();
 

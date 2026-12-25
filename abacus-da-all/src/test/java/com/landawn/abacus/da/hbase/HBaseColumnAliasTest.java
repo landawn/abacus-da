@@ -4,6 +4,7 @@
 
 package com.landawn.abacus.da.hbase;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -18,6 +19,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.CellComparator;
@@ -36,6 +38,93 @@ import com.landawn.abacus.util.NamingPolicy;
 
 /** The entity reader must recover every unambiguous cell written by the entity writer. */
 class HBaseColumnAliasTest {
+    @ColumnFamily("cf")
+    public static class PartitionedRow extends Keyed {
+        @ColumnFamily("previous")
+        public String display_name;
+        public Display current;
+        public String displayName;
+    }
+
+    public static class Display {
+        @Column(name = "display_name")
+        public String text;
+    }
+
+    @Test
+    void aNestedQualifierInTheDefaultFamilyBeatsANamingVariantFromAnotherFamily() {
+        final Result data = sorted(
+                List.of(cell("previous", "display_name", 1, "old"), cell("cf", "display_name", 2, "nested"), cell("cf", "displayName", 1, "current")));
+        final PartitionedRow row = HBaseExecutor.toEntity(data, PartitionedRow.class);
+        assertEquals("old", row.display_name);
+        assertEquals("current", row.displayName);
+        assertEquals("nested", row.current.text);
+    }
+
+    @ColumnFamily("cf")
+    public static class History extends Keyed {
+        public Set<HBaseColumn<String>> changes;
+    }
+
+    @Test
+    void versionSetsAcceptAnExactDuplicateButPreserveAnotherTimestamp() {
+        final Result data = sorted(List.of(cell("cf", "changes", 2, "A"), cell("cf", "changes", 2, "A"), cell("cf", "changes", 1, "A")));
+        assertEquals(Set.of(HBaseColumn.valueOf("A", 2L), HBaseColumn.valueOf("A", 1L)), HBaseExecutor.toEntity(data, History.class).changes);
+    }
+
+    @Test
+    void partialPutsDistinguishExactColumnNamesThatDifferOnlyInCase() {
+        final CaseColumns row = new CaseColumns();
+        final AnyPut lower = AnyPut.create(row, List.of("upc"));
+        assertTrue(lower.has("cf", "upc", "lower"));
+        assertEquals(1, lower.size());
+        final AnyPut both = AnyPut.create(List.of(row), List.of("UPC", "upc", "upper")).getFirst();
+        assertTrue(both.has("cf", "UPC", "upper"));
+        assertTrue(both.has("cf", "upc", "lower"));
+        assertEquals(2, both.size());
+    }
+
+    @ColumnFamily("cf")
+    public static class CaseColumns extends Keyed {
+        @Column(name = "UPC")
+        public String upper = "upper";
+        @Column(name = "upc")
+        public String lower = "lower";
+    }
+
+    @Test
+    void aConcreteGenericArrayArgumentRetainsItsElementType() {
+        final Result row = sorted(List.of(cell("data", "value", 1, "[[1,2]]")));
+        final ArrayParent read = HBaseExecutor.toEntity(row, ArrayParent.class);
+        assertEquals(List.of(1L, 2L), read.data.value[0]);
+    }
+
+    @Test
+    void genericArrayArgumentsSurviveAWriteAndRead() {
+        final ArrayParent row = new ArrayParent();
+        row.data = new Box<>();
+        row.data.value = new List[] { List.of(1L, 2L), List.of(), List.of(3L) };
+        final ArrayParent read = roundTrip(row, ArrayParent.class, NamingPolicy.CAMEL_CASE);
+        // The stored JSON must become an array again, with Long and not Integer elements.
+        assertArrayEquals(row.data.value, read.data.value);
+
+        final MapArrayParent maps = new MapArrayParent();
+        maps.data = new Box<>();
+        maps.data.value = new Map[][] { { Map.of("a", 1L) }, { Map.of("b", 2L), Map.of() } };
+        assertArrayEquals(maps.data.value, roundTrip(maps, MapArrayParent.class, NamingPolicy.SNAKE_CASE).data.value);
+    }
+
+    public static class MapArrayParent extends Keyed {
+        public Box<Map<String, Long>[][]> data;
+    }
+
+    public static class Box<T> {
+        public T value;
+    }
+
+    public static class ArrayParent extends Keyed {
+        public Box<List<Long>[]> data;
+    }
 
     @Test
     void nestedColumnsCanBeNamedAfterTheRowKeyAndAnotherFlattenedProperty() {

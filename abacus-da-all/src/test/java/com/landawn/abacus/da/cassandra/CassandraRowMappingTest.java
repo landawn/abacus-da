@@ -4,15 +4,21 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.math.BigDecimal;
+import java.nio.ByteBuffer;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 import org.junit.jupiter.api.Test;
 
@@ -21,9 +27,108 @@ import com.datastax.oss.driver.api.core.cql.ColumnDefinition;
 import com.datastax.oss.driver.api.core.cql.ColumnDefinitions;
 import com.datastax.oss.driver.api.core.cql.ResultSet;
 import com.datastax.oss.driver.api.core.cql.Row;
+import com.datastax.oss.driver.api.core.cql.Statement;
+import com.datastax.oss.driver.api.core.data.CqlVector;
 import com.datastax.oss.driver.api.core.type.DataTypes;
+import com.datastax.oss.driver.api.core.type.codec.registry.CodecRegistry;
 
 class CassandraRowMappingTest {
+
+    @Test
+    void laterPageReusesItsColumnOrderForEveryRow() {
+        final Row first = row(new String[] { "id", "name" }, 1, "Ada");
+        final Row second = row(new String[] { "name", "id" }, "Grace", 2);
+        final Row third = row(new String[] { "name", "id" }, "Linus", 3);
+        final var pageMetadata = second.getColumnDefinitions();
+        when(third.getColumnDefinitions()).thenReturn(pageMetadata);
+        final var data = CassandraExecutor.extractData(result(first, second, third));
+        assertEquals(List.of(1, 2, 3), data.getColumn("id"));
+        assertEquals(List.of("Ada", "Grace", "Linus"), data.getColumn("name"));
+    }
+
+    @SuppressWarnings("rawtypes")
+    public record RawContainers(List numbers, Map attributes) {
+    }
+
+    @Test
+    void rawContainerPropertiesRetainElementsAndUnpackVectors() {
+        final Map<String, Integer> attributes = Map.of("a", 11);
+        final Row raw = row(new String[] { "numbers", "attributes" }, List.of(1, 2), attributes);
+        assertEquals(new RawContainers(List.of(1, 2), attributes), CassandraExecutor.toEntity(raw, RawContainers.class));
+        final Row vector = row(new String[] { "numbers", "attributes" }, CqlVector.newInstance(List.of(1f, 2f)), attributes);
+        assertEquals(new RawContainers(List.of(1f, 2f), attributes), CassandraExecutor.toEntity(vector, RawContainers.class));
+    }
+
+    @Test
+    void blobListsUseTheRemainingBytesOfEachBufferForArrayTargets() {
+        final ByteBuffer slice = ByteBuffer.wrap(new byte[] { 0, 65, 66, 0 }, 1, 2).asReadOnlyBuffer();
+        final Row row = row(new String[] { "blobs" }, List.of(slice, ByteBuffer.allocate(0)));
+        when(row.getColumnDefinitions().get(0).getType()).thenReturn(DataTypes.listOf(DataTypes.BLOB));
+
+        // An array row has an outer dimension for columns, even for a single list column.
+        assertArrayEquals(new byte[][] { { 65, 66 }, {} }, CassandraExecutor.toList(result(row), byte[][][].class).getFirst()[0]);
+        assertArrayEquals(new String[] { "QUI=", "" }, CassandraExecutor.toList(result(row), String[][].class).getFirst()[0]);
+
+        // A registered array codec can supply an array in place of the driver's usual List.
+        when(row.getObject(0)).thenReturn(new ByteBuffer[] { slice });
+        assertArrayEquals(new String[] { "QUI=" }, CassandraExecutor.toList(result(row), String[][].class).getFirst()[0]);
+        assertEquals(1, slice.position());
+        assertEquals(3, slice.limit());
+    }
+
+    @Test
+    void aCodecSuppliedBlobKeepsItsArrayDimensionEvenWhenEmpty() {
+        for (final byte[] bytes : List.of(new byte[] { 65, 66 }, new byte[0])) {
+            final Row row = row(new String[] { "blob" }, (Object) bytes);
+            assertArrayEquals(new byte[][] { bytes }, CassandraExecutor.toList(result(row), byte[][][].class).getFirst()[0]);
+        }
+    }
+
+    @Test
+    void anArrayThatIsAlreadyAComponentIsTheOnlyElement() {
+        final String[] texts = { "1", "2" };
+        final Row row = row(new String[] { "a" }, (Object) texts);
+        // The class of the codec's array is the component type: the array is the one element, as for a property.
+        assertArrayEquals(new String[][] { texts }, CassandraExecutor.toList(result(row), String[][][].class).getFirst()[0]);
+        assertArrayEquals(new CharSequence[][] { texts }, CassandraExecutor.toList(result(row), CharSequence[][][].class).getFirst()[0]);
+        when(row.getObject(0)).thenReturn(new int[] { 1, 2 });
+        assertArrayEquals(new int[][] { { 1, 2 } }, CassandraExecutor.toList(result(row), int[][][].class).getFirst()[0]);
+
+        // Any other array, and the list the driver decodes, supplies one element for each member.
+        assertArrayEquals(new String[][] { { "1" }, { "2" } }, CassandraExecutor.toList(result(row), String[][][].class).getFirst()[0]);
+        when(row.getObject(0)).thenReturn(List.of("1", "2"));
+        assertArrayEquals(new String[][] { { "1" }, { "2" } }, CassandraExecutor.toList(result(row), String[][][].class).getFirst()[0]);
+    }
+
+    @Test
+    void singleValueQueriesConvertTheElementsOfAnArrayTarget() {
+        try (var fixture = new CassandraBindingTestSupport.Fixture(CodecRegistry.DEFAULT, false, new String[] { "id" }, DataTypes.INT)) {
+            final CassandraExecutor executor = fixture.executor;
+            final Row row = row(new String[] { "a" }, List.of(ByteBuffer.wrap(new byte[] { 65, 66 }), ByteBuffer.allocate(0)));
+            final ResultSet rows = result(row);
+            when(rows.one()).thenReturn(row);
+            when(executor.session().execute(any(Statement.class))).thenReturn(rows);
+            final String cql = "SELECT a FROM t WHERE id = ?";
+            assertArrayEquals(new String[] { "QUI=", "" }, executor.queryForSingleValue(String[].class, cql, 1).get());
+            assertArrayEquals(new byte[][] { { 65, 66 }, {} }, executor.queryForSingleValue(byte[][].class, cql, 1).get());
+
+            // A blob is no number or date. It used to become null without an error.
+            for (final Class<?> type : List.of(Integer[].class, BigDecimal[].class, Date[].class, Instant[].class)) {
+                assertThrows(IllegalArgumentException.class, () -> executor.queryForSingleValue(type, cql, 1), type::getSimpleName);
+            }
+
+            when(row.getObject(0)).thenReturn(new String[] { "1", "2" });
+            assertArrayEquals(new Integer[] { 1, 2 }, executor.queryForSingleValue(Integer[].class, cql, 1).get());
+            assertArrayEquals(new String[][] { { "1", "2" } }, executor.queryForSingleValue(String[][].class, cql, 1).get());
+        }
+    }
+
+    @Test
+    void udtSetElementsBecomeFieldMapsInTypedArrays() {
+        final Row row = row(new String[] { "addresses" }, Set.of(CassandraBindingTestSupport.addr("Main", 123)));
+        when(row.getColumnDefinitions().get(0).getType()).thenReturn(DataTypes.setOf(CassandraBindingTestSupport.ADDR));
+        assertArrayEquals(new Object[] { Map.of("street", "Main", "zip", 123) }, CassandraExecutor.toList(result(row), Map[][].class).getFirst()[0]);
+    }
 
     @Test
     void nestedRowsKeepTheirRequestedMapListAndArrayShapes() {

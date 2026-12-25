@@ -1916,19 +1916,14 @@ public final class MongoCollectionMapper<T> {
      * Returns a {@code Mono} that, on subscription, queries for the given property of the first
      * matching document in this mapper's collection, converted to the specified type.
      *
-     * <p>Only the named property of the first matched document is read; any remaining documents or
-     * fields are ignored. This is the underlying method delegated to by the primitive-wrapper
-     * convenience overloads ({@link #queryForBoolean}, {@link #queryForInt}, etc.). Delegates to
-     * {@link MongoCollectionExecutor#queryForSingleValue(String, Bson, Class)}. A dotted {@code propName} such as
-     * {@code "address.city"} reads the nested value; a dotted path that traverses a non-null value that is not a
-     * {@link Document} (such as an array) fails with a {@link ClassCastException} signalled through the publisher. An
-     * embedded document requested as a bean class is read as the embedded document of a bean property is read (the elements
-     * of a {@code List<Long>} property become {@code Long}s, a {@code LocalDate} property is read in UTC, a {@code String} or
-     * {@code ObjectId} id property takes the document's own {@code id} field, if any, over its {@code _id}), and an array of
-     * embedded documents requested as a bean array likewise element by element. A value requested as a date-time class is
-     * read by the rules of {@linkplain com.landawn.abacus.da.mongodb.MongoDBBase##date-time Date-Time Conversion}: a BSON date, and a number as its epoch
-     * milliseconds (other than as an {@code OffsetTime}, which rejects a number), in UTC (also as a {@code Calendar} or
-     * {@code XMLGregorianCalendar}), text by the library's text conversion.</p>
+     * <p>Only the first match contributes a value. A dotted path such as {@code "address.city"} selects a nested
+     * field. If the path crosses a non-null value other than a {@link Document}, such as an array, the publisher
+     * signals {@link ClassCastException}.</p>
+     *
+     * <p>The supplied {@code valueType} controls conversion independently of this mapper's row type.
+     * For bean arrays, the {@linkplain com.landawn.abacus.da.mongodb.MongoDBBase#toEntity(Document, Class) embedded-document rules}
+     * apply to each element. See {@link MongoCollectionExecutor#queryForSingleValue(String, Bson, Class)} for
+     * date-time and identifier conversion.</p>
      *
      * <p><b>Empty vs. present semantics:</b> the returned {@code Mono} completes <i>empty</i> when no
      * document matches the filter, or when a matching document's named field is absent or BSON null (or

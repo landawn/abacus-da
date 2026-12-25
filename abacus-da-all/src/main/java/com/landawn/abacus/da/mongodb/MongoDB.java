@@ -65,8 +65,9 @@ public final class MongoDB extends MongoDBBase {
 
     /**
      * Wraps the database using the shared default {@link AsyncExecutor}.
-     * The supplied database's codec registry is replaced by the driver's default codecs and the framework's
-     * general bean codec. To preserve a collection's custom registry, pass its handle directly to
+     * The handle returned by {@link #db()} uses the driver's default codecs and the framework's general
+     * bean codec. The original database handle keeps its own registry. To preserve a collection's custom registry,
+     * pass its handle directly to
      * {@link #collectionExecutor(MongoCollection)} or {@link #collectionMapper(MongoCollection, Class)}.
      *
      * <p><b>Usage Examples:</b></p>
@@ -93,11 +94,9 @@ public final class MongoDB extends MongoDBBase {
     /**
      * Constructs a MongoDB executor with the specified database and custom async executor.
      *
-     * <p>This constructor allows specification of a custom AsyncExecutor for controlling
-     * asynchronous operation characteristics such as thread pool size, timeout behavior,
-     * and execution policies. The database is configured with POJO codec support; as with
-     * {@link #MongoDB(MongoDatabase)}, the framework codec registry replaces the supplied database's
-     * own registry.</p>
+     * <p>The supplied executor controls how {@link MongoCollectionExecutor#async()} schedules calls.
+     * The caller manages its lifetime. As with {@link #MongoDB(MongoDatabase)}, the wrapped database
+     * uses the framework codec registry and the original handle keeps its own registry.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

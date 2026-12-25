@@ -19,10 +19,28 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
 import org.neo4j.ogm.cypher.ComparisonOperator;
 import org.neo4j.ogm.cypher.Filter;
+import org.neo4j.ogm.cypher.function.DistanceComparison;
+import org.neo4j.ogm.cypher.function.DistanceFromPoint;
+import org.neo4j.ogm.cypher.function.FilterFunction;
 import org.neo4j.ogm.session.Session;
 import org.neo4j.ogm.session.SessionFactory;
 
 class Neo4jFilterIterableRegressionTest {
+    @Test
+    void indexingDistanceParametersPreservesTheComparisonValueForCustomSessions() throws Exception {
+        final DistanceFromPoint first = new DistanceFromPoint(1d, 2d, 3d);
+        final DistanceFromPoint second = new DistanceFromPoint(4d, 5d, 6d);
+        final List<Filter> copied = passedFilters(List.of(new Filter(new DistanceComparison(first)), new Filter(new DistanceComparison(second))));
+
+        // OGM exposes the rendered parameters but provides no public accessor for the function.
+        final var field = Filter.class.getDeclaredField("function");
+        field.setAccessible(true);
+        final FilterFunction<?> indexed = (FilterFunction<?>) field.get(copied.get(1));
+        assertSame(second, indexed.getValue());
+        assertEquals(Map.of("d1_lat", 4d, "d1_lon", 5d, "d1_distance", 6d), copied.get(1).parameters());
+        assertEquals(Map.of("lat", 1d, "lon", 2d, "distance", 3d), copied.get(0).parameters());
+    }
+
     @Test
     void singleUseIterablePreservesPrefixAndSuffixWhenAFilterCannotBeCopied() {
         final Filter first = new Filter("age", ComparisonOperator.GREATER_THAN, 18);

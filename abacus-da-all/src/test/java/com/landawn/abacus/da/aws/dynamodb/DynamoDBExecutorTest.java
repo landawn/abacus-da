@@ -1539,7 +1539,8 @@ public class DynamoDBExecutorTest extends DynamoDBExecutorTestSupport {
         final QueryResult oneItem = new QueryResult().withItems(List.of(Map.of("id", new AttributeValue().withS("1"))));
         when(mockDynamoDBClient.query(any(QueryRequest.class))).thenReturn(oneItem, new QueryResult().withItems(new ArrayList<>()));
         final List<Class<?>> unsupported = List.of(String.class, Integer.class, int.class, Object.class, Object[].class, String[].class, List.class,
-                java.util.Set.class, java.util.Optional.class, com.landawn.abacus.util.Holder.class, com.landawn.abacus.util.MutableBoolean.class);
+                java.util.Set.class, java.util.Optional.class, com.landawn.abacus.util.Holder.class, com.landawn.abacus.util.MutableBoolean.class,
+                AttributeValue.class);
         final List<org.junit.jupiter.api.function.Executable> checks = new ArrayList<>();
 
         for (final Class<?> rowType : unsupported) {
