@@ -42,6 +42,7 @@ import com.datastax.oss.driver.api.core.type.codec.TypeCodecs;
 import com.datastax.oss.driver.api.core.type.codec.registry.CodecRegistry;
 import com.datastax.oss.driver.api.core.type.reflect.GenericType;
 import com.datastax.oss.driver.internal.core.type.UserDefinedTypeBuilder;
+import com.landawn.abacus.annotation.Id;
 
 /**
  * Shared offline schema, codecs and driver 4 statement fixtures for the executor regression tests.
@@ -202,6 +203,36 @@ final class CassandraBindingTestSupport {
         @Override
         public void close() {
             executor.close();
+        }
+    }
+
+    public static final class BatchItem {
+        @Id
+        private long id;
+        private long value;
+
+        public BatchItem() {
+        }
+
+        BatchItem(final long id, final long value) {
+            this.id = id;
+            this.value = value;
+        }
+
+        public long getId() {
+            return id;
+        }
+
+        public void setId(final long id) {
+            this.id = id;
+        }
+
+        public long getValue() {
+            return value;
+        }
+
+        public void setValue(final long value) {
+            this.value = value;
         }
     }
 }

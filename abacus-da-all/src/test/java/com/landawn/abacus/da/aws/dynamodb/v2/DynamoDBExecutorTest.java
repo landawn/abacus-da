@@ -1,33 +1,79 @@
+/*
+ * Copyright (c) 2026, Haiyang Li. All rights reserved.
+ */
+
 package com.landawn.abacus.da.aws.dynamodb.v2;
 
+import static com.landawn.abacus.da.AllocationAssertions.assertLinearAllocation;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import java.math.BigDecimal;
 import java.nio.ByteBuffer;
+import java.util.AbstractQueue;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.mockito.ArgumentCaptor;
 
+import com.landawn.abacus.annotation.Entity;
+import com.landawn.abacus.da.TestLogging;
 import com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.Filters;
+import com.landawn.abacus.logging.LoggerFactory;
+import com.landawn.abacus.util.ClassUtil;
 import com.landawn.abacus.util.Clazz;
 import com.landawn.abacus.util.Dataset;
+import com.landawn.abacus.util.Holder;
+import com.landawn.abacus.util.ImmutableBiMap;
+import com.landawn.abacus.util.ImmutableCollection;
+import com.landawn.abacus.util.ImmutableList;
+import com.landawn.abacus.util.ImmutableMap;
+import com.landawn.abacus.util.ImmutableNavigableMap;
+import com.landawn.abacus.util.ImmutableNavigableSet;
+import com.landawn.abacus.util.ImmutableSet;
+import com.landawn.abacus.util.ImmutableSortedMap;
+import com.landawn.abacus.util.ImmutableSortedSet;
+import com.landawn.abacus.util.MutableBoolean;
 import com.landawn.abacus.util.stream.Stream;
+import com.landawn.abacus.util.u;
 
+import software.amazon.awssdk.core.SdkBytes;
+import software.amazon.awssdk.services.dynamodb.DynamoDbAsyncClient;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeAction;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
@@ -39,6 +85,7 @@ import software.amazon.awssdk.services.dynamodb.model.BatchWriteItemResponse;
 import software.amazon.awssdk.services.dynamodb.model.Condition;
 import software.amazon.awssdk.services.dynamodb.model.DeleteItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.DeleteItemResponse;
+import software.amazon.awssdk.services.dynamodb.model.DynamoDbException;
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.GetItemResponse;
 import software.amazon.awssdk.services.dynamodb.model.KeysAndAttributes;
@@ -53,391 +100,84 @@ import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.UpdateItemResponse;
 import software.amazon.awssdk.services.dynamodb.model.WriteRequest;
 
+/**
+ * Verifies SDK v2 {@link DynamoDBExecutor} instance operations: construction, bridges, CRUD, batch, query, scan, stream,
+ * collection/immutable rows, and lifecycle.
+ */
 public class DynamoDBExecutorTest extends DynamoDBExecutorTestSupport {
 
-    // Construction and configuration
+    // ---- Construction, client accessor & async bridge ----
 
     @Test
-    public void testConstructor_NullClientThrows() {
+    public void testConstructorAndClientAccessors() {
         assertThrows(IllegalArgumentException.class, () -> new DynamoDBExecutor(null));
+
+        final DynamoDbClient client = executor.dynamoDBClient();
+        assertSame(mockDynamoDbClient, client);
+
+        final DynamoDbAsyncClient asyncClient = mock(DynamoDbAsyncClient.class);
+        assertSame(asyncClient, executor.async(asyncClient).dynamoDBAsyncClient());
+
+        final IllegalArgumentException nullAsync = assertThrows(IllegalArgumentException.class, () -> executor.async(null));
+        assertTrue(nullAsync.getMessage().contains("dynamoDBAsyncClient"), nullAsync.getMessage());
     }
 
-    @Test
-    public void testDynamoDBClient() {
-        DynamoDbClient client = executor.dynamoDBClient();
-        assertNotNull(client);
-        assertEquals(mockDynamoDbClient, client);
-    }
-
-    // Metadata and validation
+    // ---- getItem ----
 
     @Test
-    public void testRegisteredAttributeValueConverter_StringArrayTargetParsesJsonText() {
-        assertNotNull(executor); // the executor class (and so its AttributeValue converter) is initialized
-
-        assertArrayEquals(new String[] { "p", "q" }, com.landawn.abacus.util.N.convert(AttributeValue.fromS("[\"p\", \"q\"]"), String[].class));
-    }
-
-    // Row and entity mapping
-
-    @Test
-    public void testGetItemRequest_ReadRowEmptyResponse_DefaultForPrimitive() {
-        when(mockDynamoDbClient.getItem(any(GetItemRequest.class))).thenReturn(GetItemResponse.builder().build());
-
-        GetItemRequest req = GetItemRequest.builder().tableName("T").key(Map.of("id", AttributeValue.builder().s("x").build())).build();
-        Integer result = executor.getItem(req, int.class);
-        assertEquals(0, result);
-    }
-
-    @Test
-    public void testGetItemRequest_ReadRowEmptyResponse_NullForBean() {
-        // GetItemResponse with no item triggers the "row == null" branch on readRow
-        when(mockDynamoDbClient.getItem(any(GetItemRequest.class))).thenReturn(GetItemResponse.builder().build());
-
-        GetItemRequest req = GetItemRequest.builder().tableName("T").key(Map.of("id", AttributeValue.builder().s("x").build())).build();
-        TestEntity result = executor.getItem(req, TestEntity.class);
-        assertNull(result);
-    }
-
-    @Test
-    public void testGetItemRequest_ReadRowAsCollectionClass() {
-        Map<String, AttributeValue> item = new LinkedHashMap<>();
-        item.put("a", AttributeValue.builder().s("x").build());
-        item.put("b", AttributeValue.builder().s("y").build());
-        when(mockDynamoDbClient.getItem(any(GetItemRequest.class))).thenReturn(GetItemResponse.builder().item(item).build());
-
-        GetItemRequest req = GetItemRequest.builder().tableName("T").key(Map.of("id", AttributeValue.builder().s("1").build())).build();
-        List<?> result = executor.<List<?>> getItem(req, (Class<List<?>>) (Class<?>) List.class);
-        assertNotNull(result);
-        assertEquals(2, result.size());
-    }
-
-    @Test
-    public void testGetItemRequest_ReadRowAsMapClass() {
-        Map<String, AttributeValue> item = new LinkedHashMap<>();
-        item.put("a", AttributeValue.builder().s("x").build());
-        when(mockDynamoDbClient.getItem(any(GetItemRequest.class))).thenReturn(GetItemResponse.builder().item(item).build());
-
-        GetItemRequest req = GetItemRequest.builder().tableName("T").key(Map.of("id", AttributeValue.builder().s("1").build())).build();
-        Map<?, ?> result = executor.<Map<?, ?>> getItem(req, (Class<Map<?, ?>>) (Class<?>) Map.class);
-        assertNotNull(result);
-        assertEquals("x", result.get("a"));
-    }
-
-    @Test
-    public void testGetItemRequest_ReadRowAsObjectArrayClass() {
-        Map<String, AttributeValue> item = new LinkedHashMap<>();
-        item.put("a", AttributeValue.builder().s("x").build());
-        item.put("b", AttributeValue.builder().s("y").build());
-        when(mockDynamoDbClient.getItem(any(GetItemRequest.class))).thenReturn(GetItemResponse.builder().item(item).build());
-
-        GetItemRequest req = GetItemRequest.builder().tableName("T").key(Map.of("id", AttributeValue.builder().s("1").build())).build();
-        Object[] result = executor.getItem(req, Object[].class);
-        assertNotNull(result);
-        assertEquals(2, result.length);
-    }
-
-    @Test
-    public void testGetItemRequest_ReadRowAsSingleValueClass() {
-        Map<String, AttributeValue> item = new LinkedHashMap<>();
-        item.put("v", AttributeValue.builder().s("hello").build());
-        when(mockDynamoDbClient.getItem(any(GetItemRequest.class))).thenReturn(GetItemResponse.builder().item(item).build());
-
-        GetItemRequest req = GetItemRequest.builder().tableName("T").key(Map.of("id", AttributeValue.builder().s("1").build())).build();
-        String result = executor.getItem(req, String.class);
-        assertEquals("hello", result);
-    }
-
-    @Test
-    public void testGetItemRequest_ReadRowAsSingleValueClass_MultiColumnThrows() {
-        Map<String, AttributeValue> item = new LinkedHashMap<>();
-        item.put("a", AttributeValue.builder().s("1").build());
-        item.put("b", AttributeValue.builder().s("2").build());
-        when(mockDynamoDbClient.getItem(any(GetItemRequest.class))).thenReturn(GetItemResponse.builder().item(item).build());
-
-        GetItemRequest req = GetItemRequest.builder().tableName("T").key(Map.of("id", AttributeValue.builder().s("1").build())).build();
-        assertThrows(IllegalArgumentException.class, () -> executor.getItem(req, String.class));
-    }
-
-    @Test
-    public void testNumericAttributesDecodeAsRawStringsAndConvertForTypedTargets() {
-        final Map<String, AttributeValue> item = new LinkedHashMap<>();
-        item.put("count", AttributeValue.fromN("30"));
-        item.put("price", AttributeValue.fromN("1.50"));
-        item.put("ids", AttributeValue.fromNs(List.of("7", "8")));
-
-        // Untyped: the raw decimal Strings are preserved exactly (no precision loss / reformatting)
-        final Map<String, Object> map = DynamoDBExecutor.toMap(item);
-        assertEquals("30", map.get("count"));
-        assertEquals("1.50", map.get("price"));
-        assertEquals(List.of("7", "8"), map.get("ids"));
-
-        // Typed single-column rows convert the N String to the requested Java number type
-        when(mockDynamoDbClient.getItem(any(GetItemRequest.class)))
-                .thenReturn(GetItemResponse.builder().item(Map.of("count", AttributeValue.fromN("30"))).build());
-        final GetItemRequest request = GetItemRequest.builder().tableName("TestTable").key(DynamoDBExecutor.asKey("id", "1")).build();
-        assertEquals(Long.valueOf(30L), executor.getItem(request, Long.class));
-        assertEquals(new java.math.BigDecimal("30"), executor.getItem(request, java.math.BigDecimal.class));
-        assertEquals("30", executor.getItem(request, String.class));
-
-        // Entity properties convert too, including the elements of a native NS set
-        final TypedCollectionEntity entity = DynamoDBExecutor
-                .toEntity(Map.of("id", AttributeValue.fromS("1"), "tags", AttributeValue.fromNs(List.of("7", "8"))), TypedCollectionEntity.class);
-        assertNotNull(entity.getTags());
-        assertTrue(entity.getTags().containsAll(List.of(7L, 8L)), "expected typed elements, got " + entity.getTags());
-    }
-
-    // Factories and insert operations
-
-    @Test
-    public void testPutItem() {
-        String tableName = "TestTable";
-        Map<String, AttributeValue> item = Map.of("id", AttributeValue.builder().s("123").build());
-
-        PutItemResponse response = PutItemResponse.builder().build();
-
-        when(mockDynamoDbClient.putItem(any(PutItemRequest.class))).thenReturn(response);
-
-        PutItemResponse result = executor.putItem(tableName, item);
-
-        assertNotNull(result);
-    }
-
-    @Test
-    public void testPutItem_StringMap_PackagePrivate() {
-        when(mockDynamoDbClient.putItem(any(PutItemRequest.class))).thenReturn(PutItemResponse.builder().build());
-        PutItemResponse result = executor.putItem("T", Map.of("id", AttributeValue.builder().s("1").build()));
-        assertNotNull(result);
-    }
-
-    // put/update/delete overloads
-    @Test
-    public void testPutItemWithRequest() {
-        PutItemRequest req = PutItemRequest.builder().tableName("TestTable").item(Map.of("id", AttributeValue.builder().s("1").build())).build();
-        PutItemResponse res = PutItemResponse.builder().build();
-        when(mockDynamoDbClient.putItem(req)).thenReturn(res);
-
-        PutItemResponse result = executor.putItem(req);
-        assertNotNull(result);
-    }
-
-    @Test
-    public void testPutItemWithReturnValues() {
-        Map<String, AttributeValue> item = Map.of("id", AttributeValue.builder().s("1").build());
-        PutItemResponse res = PutItemResponse.builder().build();
-        when(mockDynamoDbClient.putItem(any(PutItemRequest.class))).thenReturn(res);
-
-        PutItemResponse result = executor.putItem("TestTable", item, "ALL_OLD");
-        assertNotNull(result);
-    }
-
-    // Updates and deletes
-
-    @Test
-    public void testDeleteItem() {
-        String tableName = "TestTable";
-        Map<String, AttributeValue> key = Map.of("id", AttributeValue.builder().s("123").build());
-
-        DeleteItemResponse response = DeleteItemResponse.builder().build();
-
-        when(mockDynamoDbClient.deleteItem(any(DeleteItemRequest.class))).thenReturn(response);
-
-        DeleteItemResponse result = executor.deleteItem(tableName, key);
-
-        assertNotNull(result);
-    }
-
-    @Test
-    public void testDeleteItem_StringMap_PackagePrivate() {
-        when(mockDynamoDbClient.deleteItem(any(DeleteItemRequest.class))).thenReturn(DeleteItemResponse.builder().build());
-        DeleteItemResponse result = executor.deleteItem("T", Map.of("id", AttributeValue.builder().s("1").build()));
-        assertNotNull(result);
-    }
-
-    @Test
-    public void testDeleteItemWithRequest() {
-        DeleteItemRequest req = DeleteItemRequest.builder().tableName("TestTable").key(Map.of("id", AttributeValue.builder().s("1").build())).build();
-        DeleteItemResponse res = DeleteItemResponse.builder().build();
-        when(mockDynamoDbClient.deleteItem(req)).thenReturn(res);
-
-        DeleteItemResponse result = executor.deleteItem(req);
-        assertNotNull(result);
-    }
-
-    @Test
-    public void testDeleteItemWithReturnValues() {
-        Map<String, AttributeValue> key = Map.of("id", AttributeValue.builder().s("1").build());
-        DeleteItemResponse res = DeleteItemResponse.builder().build();
-        when(mockDynamoDbClient.deleteItem(any(DeleteItemRequest.class))).thenReturn(res);
-
-        DeleteItemResponse result = executor.deleteItem("TestTable", key, "ALL_OLD");
-        assertNotNull(result);
-    }
-
-    @Test
-    public void testUpdateItem() {
-        String tableName = "TestTable";
-        Map<String, AttributeValue> key = Map.of("id", AttributeValue.builder().s("123").build());
-        Map<String, AttributeValueUpdate> attributeUpdates = Map.of("name",
-                AttributeValueUpdate.builder().value(AttributeValue.builder().s("updated").build()).action(AttributeAction.PUT).build());
-
-        UpdateItemResponse response = UpdateItemResponse.builder().build();
-
-        when(mockDynamoDbClient.updateItem(any(UpdateItemRequest.class))).thenReturn(response);
-
-        UpdateItemResponse result = executor.updateItem(tableName, key, attributeUpdates);
-
-        assertNotNull(result);
-    }
-
-    @Test
-    public void testUpdateItem_StringMapMap_PackagePrivate() {
-        when(mockDynamoDbClient.updateItem(any(UpdateItemRequest.class))).thenReturn(UpdateItemResponse.builder().build());
-        UpdateItemResponse result = executor.updateItem("T", Map.of("id", AttributeValue.builder().s("1").build()),
-                Map.of("name", AttributeValueUpdate.builder().value(AttributeValue.builder().s("x").build()).build()));
-        assertNotNull(result);
-    }
-
-    @Test
-    public void testUpdateItemWithRequest() {
-        UpdateItemRequest req = UpdateItemRequest.builder().tableName("TestTable").key(Map.of("id", AttributeValue.builder().s("1").build())).build();
-        UpdateItemResponse res = UpdateItemResponse.builder().build();
-        when(mockDynamoDbClient.updateItem(req)).thenReturn(res);
-
-        UpdateItemResponse result = executor.updateItem(req);
-        assertNotNull(result);
-    }
-
-    @Test
-    public void testUpdateItemWithReturnValues() {
-        Map<String, AttributeValue> key = Map.of("id", AttributeValue.builder().s("1").build());
-        Map<String, AttributeValueUpdate> upd = Map.of("name",
-                AttributeValueUpdate.builder().value(AttributeValue.builder().s("x").build()).action(AttributeAction.PUT).build());
-        UpdateItemResponse res = UpdateItemResponse.builder().build();
-        when(mockDynamoDbClient.updateItem(any(UpdateItemRequest.class))).thenReturn(res);
-
-        UpdateItemResponse result = executor.updateItem("TestTable", key, upd, "ALL_NEW");
-        assertNotNull(result);
-    }
-
-    // Queries and results
-
-    @Test
-    public void testBatchGetItem() {
-        Map<String, KeysAndAttributes> requestItems = new HashMap<>();
-        requestItems.put("TestTable", KeysAndAttributes.builder().keys(List.of(Map.of("id", AttributeValue.builder().s("1").build()))).build());
-
-        BatchGetItemResponse response = BatchGetItemResponse.builder()
-                .responses(Map.of("TestTable", List.of(Map.of("id", AttributeValue.builder().s("1").build()))))
+    public void testGetItemOverloads() {
+        final Map<String, AttributeValue> key = Map.of("id", AttributeValue.fromS("123"));
+        final GetItemResponse response = GetItemResponse.builder()
+                .item(Map.of("id", AttributeValue.fromS("123"), "name", AttributeValue.fromS("test")))
                 .build();
-
-        when(mockDynamoDbClient.batchGetItem(any(BatchGetItemRequest.class))).thenReturn(response);
-
-        Map<String, List<Map<String, Object>>> result = executor.batchGetItem(requestItems);
-
-        assertNotNull(result);
-        assertEquals(1, result.size());
-        assertEquals(1, result.get("TestTable").size());
-    }
-
-    // TODO: putItem(String, Object) overloads are package-private and cannot be invoked from this test package.
-
-    // batchGetItem with empty response paths
-    @Test
-    public void testBatchGetItem_NullResponses() {
-        Map<String, KeysAndAttributes> req = Map.of("TestTable",
-                KeysAndAttributes.builder().keys(List.of(Map.of("id", AttributeValue.builder().s("1").build()))).build());
-        when(mockDynamoDbClient.batchGetItem(any(BatchGetItemRequest.class))).thenReturn(BatchGetItemResponse.builder().build());
-
-        Map<String, List<TestEntity>> result = executor.batchGetItem(req, TestEntity.class);
-        assertNotNull(result);
-        assertEquals(0, result.size());
-    }
-
-    @Test
-    public void testBatchGetItemWithRequest() {
-        BatchGetItemRequest req = BatchGetItemRequest.builder()
-                .requestItems(Map.of("TestTable", KeysAndAttributes.builder().keys(List.of(Map.of("id", AttributeValue.builder().s("1").build()))).build()))
-                .build();
-        BatchGetItemResponse res = BatchGetItemResponse.builder()
-                .responses(Map.of("TestTable", List.of(Map.of("id", AttributeValue.builder().s("1").build()))))
-                .build();
-        when(mockDynamoDbClient.batchGetItem(req)).thenReturn(res);
-
-        Map<String, List<Map<String, Object>>> result = executor.batchGetItem(req);
-        assertNotNull(result);
-        assertEquals(1, result.get("TestTable").size());
-    }
-
-    @Test
-    public void testBatchGetItemWithRequestAndClass() {
-        BatchGetItemRequest req = BatchGetItemRequest.builder()
-                .requestItems(Map.of("TestTable", KeysAndAttributes.builder().keys(List.of(Map.of("id", AttributeValue.builder().s("1").build()))).build()))
-                .build();
-        BatchGetItemResponse res = BatchGetItemResponse.builder()
-                .responses(Map.of("TestTable", List.of(Map.of("id", AttributeValue.builder().s("1").build()))))
-                .build();
-        when(mockDynamoDbClient.batchGetItem(req)).thenReturn(res);
-
-        Map<String, List<TestEntity>> result = executor.batchGetItem(req, TestEntity.class);
-        assertNotNull(result);
-        assertEquals(1, result.get("TestTable").size());
-        assertEquals("1", result.get("TestTable").get(0).getId());
-    }
-
-    @Test
-    public void testBatchGetItemWithRequestAndClass_NullArgsThrowEagerly() {
-        // Regression: batchGetItem(BatchGetItemRequest, Class) validated targetClass only lazily
-        // (inside createRowMapper), AFTER the billable network call had already been issued — and
-        // not at all when the response carried no Responses field. Both args are now guarded
-        // eagerly, matching the scan/list/query/stream family.
-        BatchGetItemRequest req = BatchGetItemRequest.builder().build();
-        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> executor.batchGetItem((BatchGetItemRequest) null, Map.class));
-        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> executor.batchGetItem(req, (Class<?>) null));
-        org.mockito.Mockito.verify(mockDynamoDbClient, org.mockito.Mockito.never()).batchGetItem(any(BatchGetItemRequest.class));
-    }
-
-    // batchGetItem overloads
-    @Test
-    public void testBatchGetItemWithReturnConsumedCapacity() {
-        Map<String, KeysAndAttributes> requestItems = Map.of("TestTable",
-                KeysAndAttributes.builder().keys(List.of(Map.of("id", AttributeValue.builder().s("1").build()))).build());
-        BatchGetItemResponse res = BatchGetItemResponse.builder()
-                .responses(Map.of("TestTable", List.of(Map.of("id", AttributeValue.builder().s("1").build()))))
-                .build();
-        when(mockDynamoDbClient.batchGetItem(any(BatchGetItemRequest.class))).thenReturn(res);
-
-        Map<String, List<Map<String, Object>>> result = executor.batchGetItem(requestItems, "TOTAL");
-        assertNotNull(result);
-        assertEquals(1, result.get("TestTable").size());
-    }
-
-    @Test
-    public void testGetItem() {
-        String tableName = "TestTable";
-        Map<String, AttributeValue> key = Map.of("id", AttributeValue.builder().s("123").build());
-
-        GetItemResponse response = GetItemResponse.builder()
-                .item(Map.of("id", AttributeValue.builder().s("123").build(), "name", AttributeValue.builder().s("test").build()))
-                .build();
-
+        final GetItemRequest request = GetItemRequest.builder().tableName("TestTable").key(key).build();
         when(mockDynamoDbClient.getItem(any(GetItemRequest.class))).thenReturn(response);
 
-        Map<String, Object> result = executor.getItem(tableName, key);
+        final Map<String, Object> byKey = executor.getItem("TestTable", key);
+        assertEquals("123", byKey.get("id"));
+        assertEquals("test", byKey.get("name"));
 
-        assertNotNull(result);
-        assertEquals("123", result.get("id"));
-        assertEquals("test", result.get("name"));
+        final Map<String, Object> byConsistentRead = executor.getItem("TestTable", key, Boolean.TRUE);
+        assertEquals("123", byConsistentRead.get("id"));
+
+        final Map<String, Object> byRequest = executor.getItem(request);
+        assertEquals("123", byRequest.get("id"));
+        assertEquals("test", byRequest.get("name"));
+
+        final TestEntity entityByKey = executor.getItem("TestTable", key, TestEntity.class);
+        assertEquals("123", entityByKey.getId());
+        assertEquals("test", entityByKey.getName());
+
+        final TestEntity entityByConsistentRead = executor.getItem("TestTable", key, true, TestEntity.class);
+        assertEquals("123", entityByConsistentRead.getId());
+
+        final TestEntity entityByRequest = executor.getItem(request, TestEntity.class);
+        assertEquals("123", entityByRequest.getId());
+        assertEquals("test", entityByRequest.getName());
     }
 
     @Test
-    public void testGetItem_ByteBufferTargetClass_IsReadable() {
-        final Map<String, AttributeValue> item = new LinkedHashMap<>();
-        item.put("buf", AttributeValue.fromB(software.amazon.awssdk.core.SdkBytes.fromByteArray(new byte[] { 4, 5 })));
-        when(mockDynamoDbClient.getItem(any(GetItemRequest.class))).thenReturn(GetItemResponse.builder().item(item).build());
+    @SuppressWarnings("unchecked")
+    public void testGetItemRequestRowTargetShapes() {
+        final GetItemRequest req = GetItemRequest.builder().tableName("T").key(Map.of("id", AttributeValue.fromS("1"))).build();
 
-        final ByteBuffer buf = executor.getItem(GetItemRequest.builder().tableName("t").key(DynamoDBExecutor.asKey("id", "1")).build(), ByteBuffer.class);
+        final Map<String, AttributeValue> twoCol = new LinkedHashMap<>();
+        twoCol.put("a", AttributeValue.fromS("x"));
+        twoCol.put("b", AttributeValue.fromS("y"));
+        when(mockDynamoDbClient.getItem(any(GetItemRequest.class))).thenReturn(GetItemResponse.builder().item(twoCol).build());
 
+        assertEquals(2, executor.<List<?>> getItem(req, (Class<List<?>>) (Class<?>) List.class).size());
+        assertEquals("x", executor.<Map<?, ?>> getItem(req, (Class<Map<?, ?>>) (Class<?>) Map.class).get("a"));
+        assertEquals(2, executor.getItem(req, Object[].class).length);
+        assertThrows(IllegalArgumentException.class, () -> executor.getItem(req, String.class));
+
+        when(mockDynamoDbClient.getItem(any(GetItemRequest.class)))
+                .thenReturn(GetItemResponse.builder().item(Map.of("v", AttributeValue.fromS("hello"))).build());
+        assertEquals("hello", executor.getItem(req, String.class));
+
+        final Map<String, AttributeValue> bufItem = Map.of("buf", AttributeValue.fromB(SdkBytes.fromByteArray(new byte[] { 4, 5 })));
+        when(mockDynamoDbClient.getItem(any(GetItemRequest.class))).thenReturn(GetItemResponse.builder().item(bufItem).build());
+        final ByteBuffer buf = executor.getItem(req, ByteBuffer.class);
         assertEquals(0, buf.position());
         assertEquals(2, buf.remaining());
         assertEquals(4, buf.get(0));
@@ -445,249 +185,362 @@ public class DynamoDBExecutorTest extends DynamoDBExecutorTestSupport {
     }
 
     @Test
-    public void testGetItem_StringMapWithConsistentRead_PackagePrivate() {
-        Map<String, AttributeValue> item = Map.of("id", AttributeValue.builder().s("1").build());
-        when(mockDynamoDbClient.getItem(any(GetItemRequest.class))).thenReturn(GetItemResponse.builder().item(item).build());
-        Map<String, Object> result = executor.getItem("T", Map.of("id", AttributeValue.builder().s("1").build()), Boolean.TRUE);
-        assertNotNull(result);
+    public void testGetItemNumericAttributesDecodeAsStringsAndConvertForTypedTargets() {
+        final Map<String, AttributeValue> item = new LinkedHashMap<>();
+        item.put("count", AttributeValue.fromN("30"));
+        item.put("price", AttributeValue.fromN("1.50"));
+        item.put("ids", AttributeValue.fromNs(List.of("7", "8")));
+
+        final Map<String, Object> map = DynamoDBExecutor.toMap(item);
+        assertEquals("30", map.get("count"));
+        assertEquals("1.50", map.get("price"));
+        assertEquals(List.of("7", "8"), map.get("ids"));
+
+        when(mockDynamoDbClient.getItem(any(GetItemRequest.class)))
+                .thenReturn(GetItemResponse.builder().item(Map.of("count", AttributeValue.fromN("30"))).build());
+        final GetItemRequest request = GetItemRequest.builder().tableName("TestTable").key(DynamoDBExecutor.asKey("id", "1")).build();
+        assertEquals(Long.valueOf(30L), executor.getItem(request, Long.class));
+        assertEquals(new BigDecimal("30"), executor.getItem(request, BigDecimal.class));
+        assertEquals("30", executor.getItem(request, String.class));
+
+        final TypedCollectionEntity entity = DynamoDBExecutor
+                .toEntity(Map.of("id", AttributeValue.fromS("1"), "tags", AttributeValue.fromNs(List.of("7", "8"))), TypedCollectionEntity.class);
+        assertTrue(entity.getTags().containsAll(List.of(7L, 8L)), "expected typed elements, got " + entity.getTags());
     }
 
     @Test
-    public void testGetItemByKeyMissingItemReturnsDefaultForPrimitiveTargetClass() {
-        when(mockDynamoDbClient.getItem(any(GetItemRequest.class))).thenReturn(GetItemResponse.builder().build());
+    public void testGetItemMissingAndNullResponsesYieldTargetDefaults() {
         final Map<String, AttributeValue> key = DynamoDBExecutor.asKey("id", "missing");
+        final GetItemRequest request = GetItemRequest.builder().tableName("TestTable").key(key).build();
 
-        assertEquals(0, (int) executor.getItem("TestTable", key, int.class));
-        assertEquals(false, executor.getItem("TestTable", key, true, boolean.class));
-        assertNull(executor.getItem("TestTable", key, Integer.class));
-        assertNull(executor.getItem("TestTable", key, false, TestEntity.class));
-        assertNull(executor.getItem("TestTable", key));
-        verify(mockDynamoDbClient, times(5)).getItem(any(GetItemRequest.class));
+        // Empty GetItemResponse
+        when(mockDynamoDbClient.getItem(any(GetItemRequest.class))).thenReturn(GetItemResponse.builder().build());
+        assertAll(() -> assertNull(executor.getItem("TestTable", key)), () -> assertNull(executor.getItem("TestTable", key, TestEntity.class)),
+                () -> assertNull(executor.getItem("TestTable", key, false, TestEntity.class)),
+                () -> assertNull(executor.getItem("TestTable", key, Integer.class)), () -> assertNull(executor.getItem(request, TestEntity.class)),
+                () -> assertEquals(0, (int) executor.getItem("TestTable", key, int.class)), () -> assertEquals(0, (int) executor.getItem(request, int.class)),
+                () -> assertEquals(false, executor.getItem("TestTable", key, true, boolean.class)),
+                () -> assertEquals(Optional.empty(), executor.getItem("TestTable", key, Optional.class)),
+                () -> assertEquals(OptionalInt.empty(), executor.getItem("TestTable", key, true, OptionalInt.class)),
+                () -> assertFalse(executor.getItem("TestTable", key, u.Optional.class).isPresent()),
+                () -> assertFalse(executor.getItem(request, u.Nullable.class).isPresent()), () -> assertNull(executor.getItem(request, Holder.class).value()));
+
+        // Null client response
+        when(mockDynamoDbClient.getItem(any(GetItemRequest.class))).thenReturn(null);
+        assertAll(() -> assertNull(executor.getItem("TestTable", key)), () -> assertNull(executor.getItem("TestTable", key, TestEntity.class)),
+                () -> assertNull(executor.getItem(request, TestEntity.class)), () -> assertEquals(0, (int) executor.getItem("TestTable", key, int.class)));
     }
 
     @Test
-    public void testGetItemRequest_NullTargetClassThrowsIAE() {
-        // Regression: getItem(GetItemRequest, Class) documents "@throws IllegalArgumentException if
-        // any parameter is null" and every sibling read API guards targetClass, but this chokepoint
-        // silently fell through to readRow's null-tolerant Object[] branch.
-        GetItemRequest req = GetItemRequest.builder().tableName("T").key(Map.of("id", AttributeValue.builder().s("1").build())).build();
+    public void testGetItemNullArgumentsThrowEagerly() {
+        final GetItemRequest req = GetItemRequest.builder().tableName("T").key(Map.of("id", AttributeValue.fromS("1"))).build();
+
+        assertThrows(IllegalArgumentException.class, () -> executor.getItem((GetItemRequest) null));
+        assertThrows(IllegalArgumentException.class, () -> executor.getItem((GetItemRequest) null, TestEntity.class));
         assertThrows(IllegalArgumentException.class, () -> executor.getItem(req, null));
-        verify(mockDynamoDbClient, never()).getItem(any(GetItemRequest.class));
+        verifyNoInteractions(mockDynamoDbClient);
     }
 
-    @Test
-    public void testGetItemWithConsistentRead() {
-        String tableName = "TestTable";
-        Map<String, AttributeValue> key = Map.of("id", AttributeValue.builder().s("123").build());
-        Boolean consistentRead = true;
-
-        GetItemResponse response = GetItemResponse.builder().item(Map.of("id", AttributeValue.builder().s("123").build())).build();
-
-        when(mockDynamoDbClient.getItem(any(GetItemRequest.class))).thenReturn(response);
-
-        Map<String, Object> result = executor.getItem(tableName, key, consistentRead);
-
-        assertNotNull(result);
-        assertEquals("123", result.get("id"));
-    }
+    // ---- batchGetItem ----
 
     @Test
-    public void testGetItemWithConsistentReadAndClass() {
-        Map<String, AttributeValue> key = Map.of("id", AttributeValue.builder().s("1").build());
-        GetItemResponse res = GetItemResponse.builder().item(Map.of("id", AttributeValue.builder().s("1").build())).build();
-        when(mockDynamoDbClient.getItem(any(GetItemRequest.class))).thenReturn(res);
-
-        TestEntity result = executor.getItem("TestTable", key, true, TestEntity.class);
-        assertNotNull(result);
-        assertEquals("1", result.getId());
-    }
-
-    // GetItemRequest entry points
-    @Test
-    public void testGetItemWithGetItemRequest() {
-        GetItemRequest req = GetItemRequest.builder().tableName("TestTable").key(Map.of("id", AttributeValue.builder().s("1").build())).build();
-        GetItemResponse res = GetItemResponse.builder()
-                .item(Map.of("id", AttributeValue.builder().s("1").build(), "name", AttributeValue.builder().s("n").build()))
+    public void testBatchGetItemOverloadsAndEmptyResponses() {
+        final Map<String, KeysAndAttributes> requestItems = Map.of("TestTable",
+                KeysAndAttributes.builder().keys(List.of(Map.of("id", AttributeValue.fromS("1")))).build());
+        final BatchGetItemRequest request = BatchGetItemRequest.builder().requestItems(requestItems).build();
+        final BatchGetItemResponse populated = BatchGetItemResponse.builder()
+                .responses(Map.of("TestTable", List.of(Map.of("id", AttributeValue.fromS("1")))))
                 .build();
-        when(mockDynamoDbClient.getItem(req)).thenReturn(res);
+        when(mockDynamoDbClient.batchGetItem(any(BatchGetItemRequest.class))).thenReturn(populated);
 
-        Map<String, Object> result = executor.getItem(req);
-        assertNotNull(result);
-        assertEquals("1", result.get("id"));
-        assertEquals("n", result.get("name"));
+        assertEquals(1, executor.batchGetItem(requestItems).get("TestTable").size());
+        assertEquals(1, executor.batchGetItem(requestItems, "TOTAL").get("TestTable").size());
+        assertEquals(1, executor.batchGetItem(request).get("TestTable").size());
+        assertEquals("1", executor.batchGetItem(requestItems, TestEntity.class).get("TestTable").get(0).getId());
+        assertEquals("1", executor.batchGetItem(requestItems, "TOTAL", TestEntity.class).get("TestTable").get(0).getId());
+        assertEquals("1", executor.batchGetItem(request, TestEntity.class).get("TestTable").get(0).getId());
+
+        when(mockDynamoDbClient.batchGetItem(any(BatchGetItemRequest.class))).thenReturn(BatchGetItemResponse.builder().build());
+        assertEquals(Map.of(), executor.batchGetItem(requestItems, TestEntity.class));
+
+        when(mockDynamoDbClient.batchGetItem(any(BatchGetItemRequest.class))).thenReturn(null);
+        assertEquals(Map.of(), executor.batchGetItem(requestItems, TestEntity.class));
+        assertEquals(Map.of(), executor.batchGetItem(request));
     }
 
     @Test
-    public void testGetItemWithGetItemRequestAndClass() {
-        GetItemRequest req = GetItemRequest.builder().tableName("TestTable").key(Map.of("id", AttributeValue.builder().s("1").build())).build();
-        GetItemResponse res = GetItemResponse.builder()
-                .item(Map.of("id", AttributeValue.builder().s("1").build(), "name", AttributeValue.builder().s("n").build()))
+    public void testBatchGetItemNullArgumentsThrowEagerly() {
+        final BatchGetItemRequest req = BatchGetItemRequest.builder().build();
+        assertThrows(IllegalArgumentException.class, () -> executor.batchGetItem((BatchGetItemRequest) null, Map.class));
+        assertThrows(IllegalArgumentException.class, () -> executor.batchGetItem(req, (Class<?>) null));
+        verify(mockDynamoDbClient, never()).batchGetItem(any(BatchGetItemRequest.class));
+    }
+
+    // ---- putItem, batchWriteItem, updateItem, deleteItem ----
+
+    @Test
+    public void testPutItemOverloadsAndReturnValues() {
+        final PutItemResponse response = PutItemResponse.builder().build();
+        when(mockDynamoDbClient.putItem(any(PutItemRequest.class))).thenReturn(response);
+
+        final Map<String, AttributeValue> item = DynamoDBExecutor.toItem(Map.of("id", "a", "firstName", "Ada"));
+        assertSame(response, executor.putItem("people", item));
+        assertSame(response, executor.putItem("people", item, "ALL_OLD"));
+
+        final PutItemRequest explicitRequest = PutItemRequest.builder().tableName("TestTable").item(Map.of("id", AttributeValue.fromS("1"))).build();
+        assertSame(response, executor.putItem(explicitRequest));
+
+        final ArgumentCaptor<PutItemRequest> requests = ArgumentCaptor.forClass(PutItemRequest.class);
+        verify(mockDynamoDbClient, times(3)).putItem(requests.capture());
+        assertEquals("people", requests.getAllValues().get(0).tableName());
+        assertEquals(item, requests.getAllValues().get(0).item());
+        assertEquals("ALL_OLD", requests.getAllValues().get(1).returnValuesAsString());
+        assertSame(explicitRequest, requests.getAllValues().get(2));
+    }
+
+    @Test
+    public void testBatchWriteItemMapDelegatesToRequest() {
+        final BatchWriteItemResponse expected = BatchWriteItemResponse.builder().build();
+        when(mockDynamoDbClient.batchWriteItem(any(BatchWriteItemRequest.class))).thenReturn(expected);
+
+        final Map<String, List<WriteRequest>> items = Map.of("TestTable",
+                List.of(WriteRequest.builder().putRequest(PutRequest.builder().item(DynamoDBExecutor.asItem("id", "1")).build()).build()));
+        assertSame(expected, executor.batchWriteItem(items));
+
+        final ArgumentCaptor<BatchWriteItemRequest> captor = ArgumentCaptor.forClass(BatchWriteItemRequest.class);
+        verify(mockDynamoDbClient).batchWriteItem(captor.capture());
+        assertEquals(items, captor.getValue().requestItems());
+    }
+
+    @Test
+    public void testUpdateItemOverloadsAndNullOrEmptyAttributeUpdates() {
+        final UpdateItemResponse response = UpdateItemResponse.builder().build();
+        when(mockDynamoDbClient.updateItem(any(UpdateItemRequest.class))).thenReturn(response);
+
+        final Map<String, AttributeValue> key = DynamoDBExecutor.asKey("pk", "a");
+        final Map<String, AttributeValueUpdate> updates = Map.of("name",
+                AttributeValueUpdate.builder().value(AttributeValue.fromS("updated")).action(AttributeAction.PUT).build());
+        final UpdateItemRequest explicitRequest = UpdateItemRequest.builder().tableName("TestTable").key(key).build();
+
+        assertSame(response, executor.updateItem("TestTable", key, updates));
+        assertSame(response, executor.updateItem("TestTable", key, updates, "ALL_NEW"));
+        assertSame(response, executor.updateItem(explicitRequest));
+        assertSame(response, executor.updateItem("T", key, null));
+        assertSame(response, executor.updateItem("T", key, new HashMap<>(), "ALL_NEW"));
+
+        final ArgumentCaptor<UpdateItemRequest> captor = ArgumentCaptor.forClass(UpdateItemRequest.class);
+        verify(mockDynamoDbClient, times(5)).updateItem(captor.capture());
+
+        final UpdateItemRequest nullUpdates = captor.getAllValues().get(3);
+        assertEquals("T", nullUpdates.tableName());
+        assertEquals(key, nullUpdates.key());
+        assertFalse(nullUpdates.hasAttributeUpdates());
+        assertNull(nullUpdates.updateExpression());
+
+        final UpdateItemRequest emptyUpdates = captor.getAllValues().get(4);
+        assertEquals(0, emptyUpdates.attributeUpdates().size());
+        assertEquals("ALL_NEW", emptyUpdates.returnValuesAsString());
+    }
+
+    @Test
+    public void testDeleteItemOverloads() {
+        final DeleteItemResponse response = DeleteItemResponse.builder().build();
+        when(mockDynamoDbClient.deleteItem(any(DeleteItemRequest.class))).thenReturn(response);
+
+        final Map<String, AttributeValue> key = Map.of("id", AttributeValue.fromS("123"));
+        final DeleteItemRequest request = DeleteItemRequest.builder().tableName("TestTable").key(key).build();
+
+        assertSame(response, executor.deleteItem("TestTable", key));
+        assertSame(response, executor.deleteItem("TestTable", key, "ALL_OLD"));
+        assertSame(response, executor.deleteItem(request));
+    }
+
+    @Test
+    public void testNullMutationRequestObjectsThrowEagerly() {
+        assertThrows(IllegalArgumentException.class, () -> executor.putItem((PutItemRequest) null));
+        assertThrows(IllegalArgumentException.class, () -> executor.batchWriteItem((BatchWriteItemRequest) null));
+        assertThrows(IllegalArgumentException.class, () -> executor.updateItem((UpdateItemRequest) null));
+        assertThrows(IllegalArgumentException.class, () -> executor.deleteItem((DeleteItemRequest) null));
+        verifyNoInteractions(mockDynamoDbClient);
+    }
+
+    @Test
+    public void testItemOperationsLogWhenDebugIsEnabled() throws Exception {
+        final GetItemResponse getResponse = GetItemResponse.builder().build();
+        final PutItemResponse putResponse = PutItemResponse.builder().build();
+        final UpdateItemResponse updateResponse = UpdateItemResponse.builder().build();
+        final DeleteItemResponse deleteResponse = DeleteItemResponse.builder().build();
+        final Map<String, AttributeValue> key = DynamoDBExecutor.asKey("id", "1");
+        final Map<String, AttributeValue> item = DynamoDBExecutor.asItem("id", "1");
+        final Map<String, AttributeValueUpdate> updates = Map.of("name", AttributeValueUpdate.builder().value(AttributeValue.fromS("Ada")).build());
+
+        when(mockDynamoDbClient.getItem(any(GetItemRequest.class))).thenReturn(getResponse);
+        when(mockDynamoDbClient.putItem(any(PutItemRequest.class))).thenReturn(putResponse);
+        when(mockDynamoDbClient.updateItem(any(UpdateItemRequest.class))).thenReturn(updateResponse);
+        when(mockDynamoDbClient.deleteItem(any(DeleteItemRequest.class))).thenReturn(deleteResponse);
+
+        try (AutoCloseable ignored = TestLogging.enableDebug(DynamoDBExecutor.class)) {
+            assertTrue(LoggerFactory.getLogger(DynamoDBExecutor.class).isDebugEnabled());
+            assertNull(executor.getItem("Users", key));
+            assertSame(putResponse, executor.putItem("Users", item));
+            assertSame(updateResponse, executor.updateItem("Users", key, updates));
+            assertSame(deleteResponse, executor.deleteItem("Users", key));
+        }
+
+        verify(mockDynamoDbClient).getItem(any(GetItemRequest.class));
+        verify(mockDynamoDbClient).putItem(any(PutItemRequest.class));
+        verify(mockDynamoDbClient).updateItem(any(UpdateItemRequest.class));
+        verify(mockDynamoDbClient).deleteItem(any(DeleteItemRequest.class));
+    }
+
+    // ---- list & query ----
+
+    @Test
+    public void testListBasicAndMultiPageIncludingItemlessPages() {
+        final QueryRequest req = QueryRequest.builder().tableName("TestTable").build();
+        when(mockDynamoDbClient.query(req)).thenReturn(QueryResponse.builder().items(List.of(Map.of("id", AttributeValue.fromS("123")))).build());
+        assertEquals(1, executor.list(req).size());
+
+        final QueryResponse page1 = QueryResponse.builder()
+                .items(List.of(Map.of("id", AttributeValue.fromS("1")), Map.of("id", AttributeValue.fromS("2"))))
+                .lastEvaluatedKey(Map.of("id", AttributeValue.fromS("2")))
                 .build();
-        when(mockDynamoDbClient.getItem(req)).thenReturn(res);
+        final QueryResponse page2 = QueryResponse.builder().lastEvaluatedKey(Map.of("id", AttributeValue.fromS("2b"))).build();
+        final QueryResponse page3 = QueryResponse.builder().items(List.of()).lastEvaluatedKey(Map.of("id", AttributeValue.fromS("2c"))).build();
+        final QueryResponse page4 = QueryResponse.builder().items(List.of(Map.of("id", AttributeValue.fromS("3")))).build();
 
-        TestEntity result = executor.getItem(req, TestEntity.class);
-        assertNotNull(result);
-        assertEquals("1", result.getId());
-        assertEquals("n", result.getName());
+        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(page1, page2, page3, page4);
+        final List<TestEntity> entities = executor.list(req, TestEntity.class);
+        final ArgumentCaptor<QueryRequest> captor = ArgumentCaptor.forClass(QueryRequest.class);
+        verify(mockDynamoDbClient, times(5)).query(captor.capture());
+
+        assertAll(() -> assertEquals(List.of("1", "2", "3"), entities.stream().map(TestEntity::getId).toList()),
+                () -> assertDoesNotThrow(() -> entities.add(new TestEntity())), () -> assertNull(captor.getAllValues().get(1).exclusiveStartKey().get("id")),
+                () -> assertEquals("2", captor.getAllValues().get(2).exclusiveStartKey().get("id").s()),
+                () -> assertEquals("2b", captor.getAllValues().get(3).exclusiveStartKey().get("id").s()),
+                () -> assertEquals("2c", captor.getAllValues().get(4).exclusiveStartKey().get("id").s()));
+
+        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(page1, page2, page3, page4);
+        assertEquals(List.of("1", "2", "3"), executor.list(req, String.class));
     }
 
     @Test
-    public void testGetItemWithTargetClass() {
-        String tableName = "TestTable";
-        Map<String, AttributeValue> key = Map.of("id", AttributeValue.builder().s("123").build());
+    public void testListNullResponseAndNullLaterPageEndPaginationCleanly() {
+        final QueryRequest req = QueryRequest.builder().tableName("TestTable").build();
+        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(null);
 
-        GetItemResponse response = GetItemResponse.builder()
-                .item(Map.of("id", AttributeValue.builder().s("123").build(), "name", AttributeValue.builder().s("test").build()))
+        final List<TestEntity> emptyResult = executor.list(req, TestEntity.class);
+        assertTrue(emptyResult.isEmpty());
+        assertDoesNotThrow(() -> emptyResult.add(new TestEntity()));
+        verify(mockDynamoDbClient, times(1)).query(any(QueryRequest.class));
+
+        final QueryResponse page1 = QueryResponse.builder()
+                .items(List.of(Map.of("id", AttributeValue.fromS("1")), Map.of("id", AttributeValue.fromS("2"))))
+                .lastEvaluatedKey(Map.of("id", AttributeValue.fromS("2")))
                 .build();
+        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(page1, (QueryResponse) null);
 
-        when(mockDynamoDbClient.getItem(any(GetItemRequest.class))).thenReturn(response);
-
-        TestEntity result = executor.getItem(tableName, key, TestEntity.class);
-
-        assertNotNull(result);
-        assertEquals("123", result.getId());
-        assertEquals("test", result.getName());
+        final List<TestEntity> partial = executor.list(req, TestEntity.class);
+        assertEquals(List.of("1", "2"), partial.stream().map(TestEntity::getId).toList());
+        final ArgumentCaptor<QueryRequest> captor = ArgumentCaptor.forClass(QueryRequest.class);
+        verify(mockDynamoDbClient, times(3)).query(captor.capture());
+        assertTrue(captor.getAllValues().get(1).exclusiveStartKey().isEmpty());
+        assertEquals("2", captor.getAllValues().get(2).exclusiveStartKey().get("id").s());
     }
 
     @Test
-    public void testList() {
-        QueryRequest queryRequest = QueryRequest.builder().tableName("TestTable").build();
-
-        QueryResponse response = QueryResponse.builder().items(List.of(Map.of("id", AttributeValue.builder().s("123").build()))).build();
-
-        when(mockDynamoDbClient.query(queryRequest)).thenReturn(response);
-
-        List<Map<String, Object>> result = executor.list(queryRequest);
-
-        assertNotNull(result);
-        assertEquals(1, result.size());
-    }
-
-    @Test
-    public void testListWithClassPaginates() {
-        QueryRequest req = QueryRequest.builder().tableName("TestTable").build();
-        QueryResponse page1 = QueryResponse.builder()
-                .items(List.of(Map.of("id", AttributeValue.builder().s("1").build())))
-                .lastEvaluatedKey(Map.of("id", AttributeValue.builder().s("1").build()))
+    public void testQueryPaginationImmutableItemsAndNullPages() {
+        final QueryRequest req = QueryRequest.builder().tableName("TestTable").build();
+        final QueryResponse page1 = QueryResponse.builder()
+                .items(List.of(Map.of("id", AttributeValue.fromS("a"))))
+                .lastEvaluatedKey(Map.of("id", AttributeValue.fromS("a")))
                 .build();
-        QueryResponse page2 = QueryResponse.builder().items(List.of(Map.of("id", AttributeValue.builder().s("2").build()))).build();
+        final QueryResponse page2 = QueryResponse.builder()
+                .items(List.of(Map.of("id", AttributeValue.fromS("b")), Map.of("id", AttributeValue.fromS("c"))))
+                .build();
 
         when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(page1, page2);
-
-        List<TestEntity> result = executor.list(req, TestEntity.class);
-        assertNotNull(result);
-        assertEquals(2, result.size());
-    }
-
-    @Test
-    public void testQuery() {
-        QueryRequest queryRequest = QueryRequest.builder().tableName("TestTable").build();
-
-        QueryResponse response = QueryResponse.builder().items(List.of(Map.of("id", AttributeValue.builder().s("123").build()))).build();
-
-        when(mockDynamoDbClient.query(queryRequest)).thenReturn(response);
-
-        Dataset result = executor.query(queryRequest);
-
-        assertNotNull(result);
-        assertEquals(1, result.size());
-    }
-
-    @Test
-    public void testQuery_NullQueryRequestThrows() {
-        // query(QueryRequest, Class) eagerly rejects a null request (matches its documented @throws IAE).
-        assertThrows(IllegalArgumentException.class, () -> executor.query(null, TestEntity.class));
-        // The no-class overload delegates to the same path.
-        assertThrows(IllegalArgumentException.class, () -> executor.query((QueryRequest) null));
-    }
-
-    @Test
-    public void testQuery_NullTargetClassThrows() {
-        // targetClass must not be null; pass a Map subtype for raw-attribute rows (matches list/stream + async twin).
-        QueryRequest queryRequest = QueryRequest.builder().tableName("TestTable").build();
-        assertThrows(IllegalArgumentException.class, () -> executor.query(queryRequest, (Class<?>) null));
-    }
-
-    /**
-     * Regression test mirroring {@link #testQueryWithPaginationDoesNotThrowOnImmutableItems()} for
-     * the untyped {@code query(QueryRequest)} entry point.
-     */
-    @Test
-    public void testQueryUntypedWithPaginationDoesNotThrowOnImmutableItems() {
-        QueryRequest queryRequest = QueryRequest.builder().tableName("TestTable").build();
-
-        QueryResponse page1 = QueryResponse.builder()
-                .items(List.of(Map.of("id", AttributeValue.builder().s("a").build())))
-                .lastEvaluatedKey(Map.of("id", AttributeValue.builder().s("a").build()))
-                .build();
-
-        QueryResponse page2 = QueryResponse.builder()
-                .items(List.of(Map.of("id", AttributeValue.builder().s("b").build()), Map.of("id", AttributeValue.builder().s("c").build())))
-                .build();
+        assertEquals(3, executor.query(req).size());
 
         when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(page1, page2);
+        assertEquals(3, executor.query(req, Map.class).size());
 
-        Dataset result = executor.query(queryRequest);
+        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(page2);
+        assertEquals(2, executor.query(req, Clazz.PROPS_MAP).size());
 
-        assertNotNull(result);
-        assertEquals(3, result.size());
-    }
+        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(null);
+        assertTrue(executor.query(req, Map.class).isEmpty());
 
-    // query(QueryRequest, Class) with a non-bean (Map) class
-    @Test
-    public void testQueryWithClass_MapBranch() {
-        QueryRequest req = QueryRequest.builder().tableName("TestTable").build();
-        QueryResponse res = QueryResponse.builder().items(List.of(Map.of("id", AttributeValue.builder().s("1").build()))).build();
-        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(res);
+        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(page1, (QueryResponse) null);
+        final Dataset partial = executor.query(req, Map.class);
+        assertEquals(1, partial.size());
+        assertEquals("a", partial.get(0, partial.getColumnIndex("id")));
 
-        Dataset ds = executor.query(req, Clazz.PROPS_MAP);
-        assertNotNull(ds);
-        assertEquals(1, ds.size());
-    }
-
-    /**
-     * Regression test: when a Query result is paginated (has a non-empty LastEvaluatedKey) the
-     * {@code query(QueryRequest, Class)} Map branch must aggregate subsequent pages. AWS SDK v2's
-     * {@code QueryResponse.items()} returns an immutable list, so the previous implementation threw
-     * {@link UnsupportedOperationException} when calling {@code addAll} on it. The fix copies the
-     * items into a mutable list before aggregating additional pages.
-     */
-    @Test
-    public void testQueryWithPaginationDoesNotThrowOnImmutableItems() {
-        QueryRequest queryRequest = QueryRequest.builder().tableName("TestTable").build();
-
-        QueryResponse page1 = QueryResponse.builder()
-                .items(List.of(Map.of("id", AttributeValue.builder().s("1").build())))
-                .lastEvaluatedKey(Map.of("id", AttributeValue.builder().s("1").build()))
-                .build();
-
-        QueryResponse page2 = QueryResponse.builder().items(List.of(Map.of("id", AttributeValue.builder().s("2").build()))).build();
-
-        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(page1, page2);
-
-        Dataset result = executor.query(queryRequest, Map.class);
-
-        assertNotNull(result);
-        assertEquals(2, result.size());
+        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(QueryResponse.builder().build());
+        final Dataset emptyBean = executor.query(req, TestEntity.class);
+        assertEquals(0, emptyBean.size());
+        assertTrue(emptyBean.columnNames().isEmpty());
+        assertThrows(IllegalArgumentException.class, () -> emptyBean.getColumn("name"));
     }
 
     @Test
-    public void testScan() {
-        String tableName = "TestTable";
-        List<String> attributesToGet = List.of("id", "name");
+    public void testQueryRejectsNullArgumentsAndUnsupportedRowTypesBeforeAnyRequest() {
+        final QueryRequest req = QueryRequest.builder().tableName("TestTable").build();
+        final List<Class<?>> unsupported = List.of(String.class, Integer.class, int.class, Object.class, Object[].class, String[].class, List.class, Set.class,
+                Optional.class, Holder.class, MutableBoolean.class);
+        final List<Executable> checks = new ArrayList<>();
 
-        ScanResponse response = ScanResponse.builder().items(List.of(Map.of("id", AttributeValue.builder().s("123").build()))).build();
+        for (final Class<?> rowType : unsupported) {
+            checks.add(() -> {
+                final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> executor.query(req, rowType), rowType.getName());
+                assertTrue(e.getMessage().startsWith("Unsupported row type: " + ClassUtil.getCanonicalClassName(rowType)), e.getMessage());
+            });
+        }
 
-        when(mockDynamoDbClient.scan(any(ScanRequest.class))).thenReturn(response);
+        checks.add(() -> assertThrows(IllegalArgumentException.class, () -> executor.query((QueryRequest) null)));
+        checks.add(() -> assertThrows(IllegalArgumentException.class, () -> executor.query(null, TestEntity.class)));
+        checks.add(() -> assertThrows(IllegalArgumentException.class, () -> executor.query(req, (Class<?>) null)));
 
-        Stream<Map<String, Object>> stream = executor.scan(tableName, attributesToGet);
+        assertAll(checks);
+        verifyNoInteractions(mockDynamoDbClient);
 
-        assertNotNull(stream);
-        assertEquals(1, stream.count());
+        final Map<String, AttributeValue> twoCol = new LinkedHashMap<>();
+        twoCol.put("id", AttributeValue.fromS("1"));
+        twoCol.put("name", AttributeValue.fromS("n"));
+        final QueryResponse oneItem = QueryResponse.builder().items(List.of(twoCol)).build();
+        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(oneItem);
+
+        assertAll(() -> assertEquals(List.of("id", "name"), executor.query(req, Map.class).columnNames()),
+                () -> assertEquals(1, executor.query(req, AnnotatedMapRow.class).size()),
+                () -> assertEquals("n", executor.query(req, TestEntity.class).toList(TestEntity.class).get(0).getName()),
+                () -> assertEquals(1, executor.list(req, Object[].class).size()));
+        verify(mockDynamoDbClient, times(4)).query(any(QueryRequest.class));
+    }
+
+    // ---- stream & scan ----
+
+    @Test
+    public void testStreamAndScanOverloads() {
+        final QueryRequest queryReq = QueryRequest.builder().tableName("TestTable").build();
+        final ScanRequest scanReq = ScanRequest.builder().tableName("TestTable").build();
+        final QueryResponse queryRes = QueryResponse.builder().items(List.of(Map.of("id", AttributeValue.fromS("1")))).build();
+        final ScanResponse scanRes = ScanResponse.builder().items(List.of(Map.of("id", AttributeValue.fromS("1")))).build();
+        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(queryRes);
+        when(mockDynamoDbClient.scan(any(ScanRequest.class))).thenReturn(scanRes);
+
+        final Map<String, Condition> filter = Filters.eq("status", "active");
+        assertAll(() -> assertEquals(1, executor.stream(queryReq).count()), () -> assertEquals(1, executor.stream(queryReq, TestEntity.class).count()),
+                () -> assertEquals(1, executor.scan("TestTable", List.of("id", "name")).count()),
+                () -> assertEquals(1, executor.scan("TestTable", filter).count()),
+                () -> assertEquals(1, executor.scan("TestTable", List.of("id"), filter).count()), () -> assertEquals(1, executor.scan(scanReq).count()),
+                () -> assertEquals(1, executor.scan("TestTable", List.of("id"), TestEntity.class).count()),
+                () -> assertEquals(1, executor.scan("TestTable", filter, TestEntity.class).count()),
+                () -> assertEquals(1, executor.scan("TestTable", List.of("id"), filter, TestEntity.class).count()),
+                () -> assertEquals(1, executor.scan(scanReq, TestEntity.class).count()));
     }
 
     @Test
-    public void testScan_emptyAttributesToGetOmitsLegacyProjection() {
+    public void testScanEmptyAttributesToGetOmitsLegacyProjection() {
         when(mockDynamoDbClient.scan(any(ScanRequest.class))).thenReturn(ScanResponse.builder().items(List.of()).build());
 
         assertEquals(0, executor.scan("TestTable", List.of()).count());
@@ -697,153 +550,267 @@ public class DynamoDBExecutorTest extends DynamoDBExecutorTestSupport {
         assertFalse(requestCaptor.getValue().hasAttributesToGet());
     }
 
-    // scan overloads
     @Test
-    public void testScanByTableNameAndScanFilter() {
-        ScanResponse res = ScanResponse.builder().items(List.of(Map.of("id", AttributeValue.builder().s("1").build()))).build();
-        when(mockDynamoDbClient.scan(any(ScanRequest.class))).thenReturn(res);
+    public void testStreamAndScanSkipEmptyIntermediatePagesAndContinueFromExclusiveStartKey() {
+        final Map<String, AttributeValue> startKey = Map.of("id", AttributeValue.fromS("0"));
+        final QueryRequest queryReq = QueryRequest.builder().tableName("TestTable").limit(1).exclusiveStartKey(startKey).build();
+        final ScanRequest scanReq = ScanRequest.builder().tableName("TestTable").limit(1).exclusiveStartKey(startKey).build();
 
-        Stream<Map<String, Object>> stream = executor.scan("TestTable", Filters.eq("status", "active"));
-        assertNotNull(stream);
-        assertEquals(1, stream.count());
-    }
-
-    @Test
-    public void testScanByTableNameAttrsAndScanFilter() {
-        ScanResponse res = ScanResponse.builder().items(List.of(Map.of("id", AttributeValue.builder().s("1").build()))).build();
-        when(mockDynamoDbClient.scan(any(ScanRequest.class))).thenReturn(res);
-
-        Stream<Map<String, Object>> stream = executor.scan("TestTable", List.of("id"), Filters.eq("status", "active"));
-        assertNotNull(stream);
-        assertEquals(1, stream.count());
-    }
-
-    /**
-     * Regression test mirroring {@link #testStreamSkipsEmptyIntermediatePageAndContinuesPagination()}
-     * for the scan stream pagination path.
-     */
-    @Test
-    public void testScanStreamSkipsEmptyIntermediatePageAndContinuesPagination() {
-        ScanRequest scanRequest = ScanRequest.builder().tableName("TestTable").build();
-
-        ScanResponse page1 = ScanResponse.builder().items(List.of()).lastEvaluatedKey(Map.of("id", AttributeValue.builder().s("k1").build())).build();
-        ScanResponse page2 = ScanResponse.builder()
-                .items(List.of(Map.of("id", AttributeValue.builder().s("1").build()), Map.of("id", AttributeValue.builder().s("2").build()),
-                        Map.of("id", AttributeValue.builder().s("3").build())))
+        final QueryResponse emptyQueryPage = QueryResponse.builder().items(List.of()).lastEvaluatedKey(Map.of("id", AttributeValue.fromS("k1"))).build();
+        final QueryResponse dataQueryPage = QueryResponse.builder()
+                .items(List.of(Map.of("id", AttributeValue.fromS("1")), Map.of("id", AttributeValue.fromS("2"))))
                 .build();
+        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(emptyQueryPage, dataQueryPage);
+        assertEquals(2, executor.stream(QueryRequest.builder().tableName("TestTable").build()).count());
 
-        when(mockDynamoDbClient.scan(any(ScanRequest.class))).thenReturn(page1, page2);
-
-        Stream<Map<String, Object>> stream = executor.scan(scanRequest);
-
-        assertNotNull(stream);
-        assertEquals(3, stream.count());
-    }
-
-    @Test
-    public void testScanWithAttrsAndClass() {
-        ScanResponse res = ScanResponse.builder().items(List.of(Map.of("id", AttributeValue.builder().s("1").build()))).build();
-        when(mockDynamoDbClient.scan(any(ScanRequest.class))).thenReturn(res);
-
-        Stream<TestEntity> stream = executor.scan("TestTable", List.of("id"), TestEntity.class);
-        assertNotNull(stream);
-        assertEquals(1, stream.count());
-    }
-
-    @Test
-    public void testScanWithAttrsFilterAndClass() {
-        ScanResponse res = ScanResponse.builder().items(List.of(Map.of("id", AttributeValue.builder().s("1").build()))).build();
-        when(mockDynamoDbClient.scan(any(ScanRequest.class))).thenReturn(res);
-
-        Stream<TestEntity> stream = executor.scan("TestTable", List.of("id"), Filters.eq("status", "active"), TestEntity.class);
-        assertNotNull(stream);
-        assertEquals(1, stream.count());
-    }
-
-    @Test
-    public void testScanWithFilterAndClass() {
-        ScanResponse res = ScanResponse.builder().items(List.of(Map.of("id", AttributeValue.builder().s("1").build()))).build();
-        when(mockDynamoDbClient.scan(any(ScanRequest.class))).thenReturn(res);
-
-        Stream<TestEntity> stream = executor.scan("TestTable", Filters.eq("status", "active"), TestEntity.class);
-        assertNotNull(stream);
-        assertEquals(1, stream.count());
-    }
-
-    @Test
-    public void testStream() {
-        QueryRequest queryRequest = QueryRequest.builder().tableName("TestTable").build();
-
-        QueryResponse response = QueryResponse.builder().items(List.of(Map.of("id", AttributeValue.builder().s("123").build()))).build();
-
-        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(response);
-
-        Stream<Map<String, Object>> stream = executor.stream(queryRequest);
-
-        assertNotNull(stream);
-        assertEquals(1, stream.count());
-    }
-
-    @Test
-    public void testStreamAndScan_NullArgsThrow() {
-        QueryRequest queryRequest = QueryRequest.builder().tableName("TestTable").build();
-        ScanRequest scanRequest = ScanRequest.builder().tableName("TestTable").build();
-
-        assertThrows(IllegalArgumentException.class, () -> executor.stream((QueryRequest) null, Map.class));
-        assertThrows(IllegalArgumentException.class, () -> executor.stream(queryRequest, (Class<?>) null));
-        assertThrows(IllegalArgumentException.class, () -> executor.scan((ScanRequest) null, Map.class));
-        assertThrows(IllegalArgumentException.class, () -> executor.scan(scanRequest, (Class<?>) null));
-
-        assertThrows(IllegalArgumentException.class, () -> executor.scan((String) null, List.of("id")));
-        assertThrows(IllegalArgumentException.class, () -> executor.scan((String) null, Map.<String, Condition> of()));
-        assertThrows(IllegalArgumentException.class, () -> executor.scan((String) null, List.of("id"), Map.<String, Condition> of()));
-        assertThrows(IllegalArgumentException.class, () -> executor.scan((String) null, List.of("id"), Map.class));
-        assertThrows(IllegalArgumentException.class, () -> executor.scan((String) null, Map.<String, Condition> of(), Map.class));
-        assertThrows(IllegalArgumentException.class, () -> executor.scan((String) null, List.of("id"), Map.<String, Condition> of(), Map.class));
-
-        assertThrows(IllegalArgumentException.class, () -> executor.scan("TestTable", List.of("id"), (Class<?>) null));
-        assertThrows(IllegalArgumentException.class, () -> executor.scan("TestTable", Map.<String, Condition> of(), (Class<?>) null));
-        assertThrows(IllegalArgumentException.class, () -> executor.scan("TestTable", List.of("id"), Map.<String, Condition> of(), (Class<?>) null));
-    }
-
-    /**
-     * Regression test: {@code stream(QueryRequest, Class)} must not terminate prematurely when an
-     * intermediate page returns zero items but a non-empty LastEvaluatedKey (common with filter
-     * expressions). AWS SDK v2's {@code QueryResponse.hasItems()} returns {@code true} even for an
-     * empty (but present) items list, so the previous {@code if (queryResult.hasItems())} check
-     * broke out of the pagination loop and dropped all subsequent pages.
-     */
-    @Test
-    public void testStreamSkipsEmptyIntermediatePageAndContinuesPagination() {
-        QueryRequest queryRequest = QueryRequest.builder().tableName("TestTable").build();
-
-        // Page 1: empty items but has LastEvaluatedKey -> must continue paginating, not stop.
-        QueryResponse page1 = QueryResponse.builder().items(List.of()).lastEvaluatedKey(Map.of("id", AttributeValue.builder().s("k1").build())).build();
-        // Page 2: real data, no more pages.
-        QueryResponse page2 = QueryResponse.builder()
-                .items(List.of(Map.of("id", AttributeValue.builder().s("1").build()), Map.of("id", AttributeValue.builder().s("2").build())))
+        final ScanResponse emptyScanPage = ScanResponse.builder().items(List.of()).lastEvaluatedKey(Map.of("id", AttributeValue.fromS("k1"))).build();
+        final ScanResponse dataScanPage = ScanResponse.builder()
+                .items(List.of(Map.of("id", AttributeValue.fromS("1")), Map.of("id", AttributeValue.fromS("2")), Map.of("id", AttributeValue.fromS("3"))))
                 .build();
+        when(mockDynamoDbClient.scan(any(ScanRequest.class))).thenReturn(emptyScanPage, dataScanPage);
+        assertEquals(3, executor.scan(ScanRequest.builder().tableName("TestTable").build()).count());
 
-        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(page1, page2);
+        final QueryResponse qp1 = QueryResponse.builder()
+                .items(List.of(Map.of("id", AttributeValue.fromS("1"))))
+                .lastEvaluatedKey(Map.of("id", AttributeValue.fromS("1")))
+                .build();
+        final QueryResponse qp2 = QueryResponse.builder().items(List.of(Map.of("id", AttributeValue.fromS("2")))).build();
+        final ScanResponse sp1 = ScanResponse.builder()
+                .items(List.of(Map.of("id", AttributeValue.fromS("1"))))
+                .lastEvaluatedKey(Map.of("id", AttributeValue.fromS("1")))
+                .build();
+        final ScanResponse sp2 = ScanResponse.builder().items(List.of(Map.of("id", AttributeValue.fromS("2")))).build();
 
-        Stream<Map<String, Object>> stream = executor.stream(queryRequest);
+        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(qp1, qp2);
+        final List<String> listed = executor.list(queryReq, String.class);
+        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(qp1, qp2);
+        final List<String> streamed = executor.stream(queryReq, String.class).toList();
+        when(mockDynamoDbClient.scan(any(ScanRequest.class))).thenReturn(sp1, sp2);
+        final List<String> scanned = executor.scan(scanReq, String.class).toList();
 
-        assertNotNull(stream);
-        assertEquals(2, stream.count());
+        assertEquals(List.of("1"), listed);
+        assertEquals(List.of("1", "2"), streamed);
+        assertEquals(List.of("1", "2"), scanned);
     }
 
     @Test
-    public void testStreamWithClass() {
-        QueryRequest req = QueryRequest.builder().tableName("TestTable").build();
-        QueryResponse res = QueryResponse.builder().items(List.of(Map.of("id", AttributeValue.builder().s("1").build()))).build();
-        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(res);
+    @SuppressWarnings("rawtypes")
+    public void testStreamAndScanNullResponsesExhaustedIteratorsAndFirstPageRetry() {
+        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(null);
+        when(mockDynamoDbClient.scan(any(ScanRequest.class))).thenReturn(null);
+        try (Stream<TestEntity> qs = executor.stream(QueryRequest.builder().tableName("TestTable").build(), TestEntity.class);
+             Stream<TestEntity> ss = executor.scan(ScanRequest.builder().tableName("TestTable").build(), TestEntity.class)) {
+            assertTrue(qs.toList().isEmpty());
+            assertTrue(ss.toList().isEmpty());
+        }
 
-        Stream<TestEntity> stream = executor.stream(req, TestEntity.class);
-        assertNotNull(stream);
-        assertEquals(1, stream.count());
+        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(QueryResponse.builder().build());
+        when(mockDynamoDbClient.scan(any(ScanRequest.class))).thenReturn(ScanResponse.builder().build());
+        try (Stream<?> query = executor.stream(QueryRequest.builder().tableName("Users").build());
+             Stream<?> scan = executor.scan(ScanRequest.builder().tableName("Users").build())) {
+            final Iterator<?> queryRows = query.iterator();
+            final Iterator<?> scanRows = scan.iterator();
+            assertFalse(queryRows.hasNext());
+            assertFalse(scanRows.hasNext());
+            assertThrows(NoSuchElementException.class, queryRows::next);
+            assertThrows(NoSuchElementException.class, scanRows::next);
+        }
+
+        final List<Map<String, AttributeValue>> rows = List.of(Map.of("id", AttributeValue.fromS("1")));
+        final DynamoDbException throttled = (DynamoDbException) DynamoDbException.builder().message("throttled").build();
+        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenThrow(throttled).thenReturn(QueryResponse.builder().items(rows).build());
+        try (Stream<Map> s = executor.stream(QueryRequest.builder().tableName("TestTable").build(), Map.class)) {
+            final Iterator<Map> iter = s.iterator();
+            assertThrows(DynamoDbException.class, iter::hasNext);
+            assertTrue(iter.hasNext());
+            assertEquals("1", iter.next().get("id"));
+            assertFalse(iter.hasNext());
+        }
+
+        when(mockDynamoDbClient.scan(any(ScanRequest.class))).thenThrow(throttled).thenReturn(ScanResponse.builder().items(rows).build());
+        try (Stream<Map> s = executor.scan(ScanRequest.builder().tableName("TestTable").build(), Map.class)) {
+            final Iterator<Map> iter = s.iterator();
+            assertThrows(DynamoDbException.class, iter::hasNext);
+            assertTrue(iter.hasNext());
+            assertEquals("1", iter.next().get("id"));
+            assertFalse(iter.hasNext());
+        }
     }
 
-    // Resource lifecycle
+    @Test
+    public void testUnconstructibleMapRowClassFailsLazilyOnRowConversion() {
+        final QueryRequest queryRequest = QueryRequest.builder().tableName("TestTable").build();
+        final ScanRequest scanRequest = ScanRequest.builder().tableName("TestTable").build();
+        final QueryResponse emptyQuery = QueryResponse.builder().items(List.of()).build();
+        final QueryResponse oneRow = QueryResponse.builder().items(List.of(Map.of("id", AttributeValue.fromS("1")))).build();
+
+        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(emptyQuery);
+        when(mockDynamoDbClient.scan(any(ScanRequest.class))).thenReturn(ScanResponse.builder().items(List.of()).build());
+
+        assertTrue(executor.list(queryRequest, AbstractRowMap.class).isEmpty());
+        try (Stream<AbstractRowMap> s = executor.stream(queryRequest, AbstractRowMap.class)) {
+            assertTrue(s.toList().isEmpty());
+        }
+        try (Stream<AbstractRowMap> s = executor.scan(scanRequest, AbstractRowMap.class)) {
+            assertTrue(s.toList().isEmpty());
+        }
+
+        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(oneRow);
+        assertThrows(IllegalArgumentException.class, () -> executor.list(queryRequest, AbstractRowMap.class));
+        try (Stream<AbstractRowMap> s = executor.stream(queryRequest, AbstractRowMap.class)) {
+            assertThrows(IllegalArgumentException.class, s::toList);
+        }
+    }
+
+    @Test
+    public void testStreamAndScanNullArgsThrowEagerly() {
+        final QueryRequest queryRequest = QueryRequest.builder().tableName("TestTable").build();
+        final ScanRequest scanRequest = ScanRequest.builder().tableName("TestTable").build();
+
+        assertAll(() -> assertThrows(IllegalArgumentException.class, () -> executor.stream((QueryRequest) null, Map.class)),
+                () -> assertThrows(IllegalArgumentException.class, () -> executor.stream(queryRequest, (Class<?>) null)),
+                () -> assertThrows(IllegalArgumentException.class, () -> executor.scan((ScanRequest) null, Map.class)),
+                () -> assertThrows(IllegalArgumentException.class, () -> executor.scan(scanRequest, (Class<?>) null)),
+                () -> assertThrows(IllegalArgumentException.class, () -> executor.scan((String) null, List.of("id"))),
+                () -> assertThrows(IllegalArgumentException.class, () -> executor.scan((String) null, Map.<String, Condition> of())),
+                () -> assertThrows(IllegalArgumentException.class, () -> executor.scan((String) null, List.of("id"), Map.<String, Condition> of())),
+                () -> assertThrows(IllegalArgumentException.class, () -> executor.scan((String) null, List.of("id"), Map.class)),
+                () -> assertThrows(IllegalArgumentException.class, () -> executor.scan((String) null, Map.<String, Condition> of(), Map.class)),
+                () -> assertThrows(IllegalArgumentException.class, () -> executor.scan((String) null, List.of("id"), Map.<String, Condition> of(), Map.class)),
+                () -> assertThrows(IllegalArgumentException.class, () -> executor.scan("TestTable", List.of("id"), (Class<?>) null)),
+                () -> assertThrows(IllegalArgumentException.class, () -> executor.scan("TestTable", Map.<String, Condition> of(), (Class<?>) null)),
+                () -> assertThrows(IllegalArgumentException.class,
+                        () -> executor.scan("TestTable", List.of("id"), Map.<String, Condition> of(), (Class<?>) null)));
+        verifyNoInteractions(mockDynamoDbClient);
+    }
+
+    // ---- Collection & immutable row types ----
+
+    @Test
+    public void testCollectionRowTypesPreserveOrderBinaryValuesAndRejectQueueNulls() {
+        final Map<String, AttributeValue> item = syntheticRow(3);
+        item.put("column1", AttributeValue.fromN("2"));
+        final GetItemRequest request = GetItemRequest.builder().tableName("test").build();
+        when(mockDynamoDbClient.getItem(request)).thenReturn(GetItemResponse.builder().item(item).build());
+
+        final ArrayBlockingQueue<?> queue = executor.getItem(request, ArrayBlockingQueue.class);
+        assertEquals(List.of("value", "2", "value"), new ArrayList<>(queue));
+        assertEquals(0, queue.remainingCapacity());
+        assertEquals(List.of("value", "2", "value"), new ArrayList<>(DynamoDBExecutor.toList(List.of(item), ArrayBlockingQueue.class).getFirst()));
+
+        final ArrayBlockingQueue<?> emptyQueue = DynamoDBExecutor.toList(List.of(Map.<String, AttributeValue> of()), ArrayBlockingQueue.class).getFirst();
+        assertTrue(emptyQueue.isEmpty());
+        assertEquals(1, emptyQueue.remainingCapacity());
+
+        final Map<String, AttributeValue> withNull = syntheticRow(2);
+        withNull.put("missing", AttributeValue.fromNul(true));
+        when(mockDynamoDbClient.getItem(request)).thenReturn(GetItemResponse.builder().item(withNull).build());
+        final CopyOnWriteArrayList<?> cow = executor.getItem(request, CopyOnWriteArrayList.class);
+        assertInstanceOf(CopyOnWriteArrayList.class, cow);
+        assertEquals(Arrays.asList("value", "value", null), cow);
+        assertNull(cow.get(2));
+        assertEquals(cow, DynamoDBExecutor.toList(List.of(withNull), CopyOnWriteArrayList.class).getFirst());
+        cow.clear();
+        assertEquals(3, withNull.size());
+
+        final byte[] bytes = { 1, 2, 3 };
+        final Map<String, AttributeValue> binaryItem = Map.of("binary", AttributeValue.fromB(SdkBytes.fromByteArray(bytes)));
+        assertArrayEquals(bytes,
+                assertInstanceOf(byte[].class, DynamoDBExecutor.toList(List.of(binaryItem), CopyOnWriteArrayList.class).getFirst().getFirst()));
+        assertArrayEquals(bytes, assertInstanceOf(byte[].class, DynamoDBExecutor.toList(List.of(binaryItem), ArrayBlockingQueue.class).getFirst().element()));
+
+        final Map<String, AttributeValue> nullOnly = Map.of("missing", AttributeValue.fromNul(true));
+        final IllegalArgumentException nullQueueEx = assertThrows(IllegalArgumentException.class,
+                () -> DynamoDBExecutor.toList(List.of(nullOnly), ArrayBlockingQueue.class));
+        assertTrue(nullQueueEx.getMessage().startsWith("Attribute (missing, null)"), nullQueueEx.getMessage());
+        assertInstanceOf(NullPointerException.class, nullQueueEx.getCause());
+    }
+
+    @Test
+    public void testCopyOnWriteRowAllocationGrowsLinearlyWithAttributeCount() {
+        final List<Map<String, AttributeValue>> small = List.of(syntheticRow(512));
+        final List<Map<String, AttributeValue>> large = List.of(syntheticRow(2048));
+        assertEquals(Collections.nCopies(2048, "value"), DynamoDBExecutor.toList(large, CopyOnWriteArrayList.class).getFirst());
+        assertLinearAllocation("DynamoDB v2 CopyOnWriteArrayList rows", () -> DynamoDBExecutor.toList(small, CopyOnWriteArrayList.class),
+                () -> DynamoDBExecutor.toList(large, CopyOnWriteArrayList.class));
+    }
+
+    @Test
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public void testEveryRowReaderReturnsTheRequestedImmutableOrMutableRowClass() {
+        final Map<String, AttributeValue> item = new LinkedHashMap<>();
+        item.put("id", AttributeValue.fromS("a"));
+        item.put("n", AttributeValue.fromN("2"));
+        final Map<String, Object> expectedMap = new HashMap<>();
+        expectedMap.put("id", "a");
+        expectedMap.put("n", "2");
+        final Map<String, KeysAndAttributes> keys = Map.of("TestTable", KeysAndAttributes.builder().keys(List.of(DynamoDBExecutor.asKey("id", "a"))).build());
+        final QueryResponse queryResponse = QueryResponse.builder().items(List.of(item)).build();
+        final QueryRequest queryRequest = QueryRequest.builder().tableName("TestTable").build();
+        final GetItemRequest getItemRequest = GetItemRequest.builder().tableName("TestTable").key(DynamoDBExecutor.asKey("id", "a")).build();
+        final List<Map<String, AttributeValue>> itemsWithNull = new ArrayList<>();
+        itemsWithNull.add(null);
+
+        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(queryResponse);
+        when(mockDynamoDbClient.scan(any(ScanRequest.class))).thenReturn(ScanResponse.builder().items(List.of(item)).build());
+        when(mockDynamoDbClient.getItem(any(GetItemRequest.class))).thenReturn(GetItemResponse.builder().item(item).build());
+        when(mockDynamoDbClient.batchGetItem(any(BatchGetItemRequest.class)))
+                .thenReturn(BatchGetItemResponse.builder().responses(Map.of("TestTable", List.of(item))).build());
+
+        assertAll(() -> {
+            final Object row = DynamoDBExecutor.toList(queryResponse, ImmutableMap.class).get(0);
+            assertTrue(row instanceof ImmutableMap, row.getClass().getName());
+            assertEquals(expectedMap, row);
+        }, () -> {
+            final Object row = executor.list(queryRequest, ImmutableList.class).get(0);
+            assertTrue(row instanceof ImmutableList, row.getClass().getName());
+            assertEquals(List.of("a", "2"), row);
+        }, () -> {
+            final Object row = DynamoDBExecutor.toList(queryResponse, ImmutableSet.class).get(0);
+            assertTrue(row instanceof ImmutableSet, row.getClass().getName());
+            assertEquals(Set.of("a", "2"), row);
+        }, () -> {
+            final Object row = executor.list(queryRequest, ImmutableSortedMap.class).get(0);
+            assertTrue(row instanceof ImmutableSortedMap, row.getClass().getName());
+            assertEquals(expectedMap, row);
+        }, () -> assertTrue(executor.getItem("TestTable", DynamoDBExecutor.asKey("id", "a"), ImmutableMap.class) instanceof ImmutableMap),
+                () -> assertTrue(executor.getItem("TestTable", DynamoDBExecutor.asKey("id", "a"), ImmutableList.class) instanceof ImmutableList),
+                () -> assertEquals(LinkedHashMap.class, DynamoDBExecutor.toList(queryResponse, LinkedHashMap.class).get(0).getClass()), () -> {
+                    final Object row = executor.stream(queryRequest, ImmutableMap.class).first().orElseNull();
+                    assertTrue(row instanceof ImmutableMap, row.getClass().getName());
+                    assertEquals(expectedMap, row);
+                }, () -> {
+                    final Object row = executor.scan(ScanRequest.builder().tableName("TestTable").build(), ImmutableSet.class).first().orElseNull();
+                    assertTrue(row instanceof ImmutableSet, row.getClass().getName());
+                    assertEquals(Set.of("a", "2"), row);
+                }, () -> {
+                    final Object row = executor.batchGetItem(keys, ImmutableList.class).get("TestTable").get(0);
+                    assertTrue(row instanceof ImmutableList, row.getClass().getName());
+                    assertEquals(List.of("a", "2"), row);
+                }, () -> {
+                    final Object row = DynamoDBExecutor.toList(ScanResponse.builder().items(List.of(item)).build(), ImmutableNavigableMap.class).get(0);
+                    assertTrue(row instanceof ImmutableNavigableMap, row.getClass().getName());
+                    assertEquals(List.of("id", "n"), new ArrayList<>(((Map<?, ?>) row).keySet()));
+                }, () -> {
+                    final Object row = executor.getItem(getItemRequest, ImmutableSortedSet.class);
+                    assertTrue(row instanceof ImmutableSortedSet, row.getClass().getName());
+                    assertEquals(List.of("2", "a"), new ArrayList<>((Collection<?>) row));
+                }, () -> {
+                    final Object row = DynamoDBExecutor.toList(queryResponse, 0, 1, ImmutableNavigableSet.class).get(0);
+                    assertTrue(row instanceof ImmutableNavigableSet, row.getClass().getName());
+                    assertEquals(List.of("2", "a"), new ArrayList<>((Collection<?>) row));
+                }, () -> assertEquals(TreeMap.class, executor.getItem(getItemRequest, TreeMap.class).getClass()),
+                () -> assertEquals(LinkedList.class, DynamoDBExecutor.toList(queryResponse, LinkedList.class).get(0).getClass()),
+                () -> assertEquals(TreeSet.class, executor.list(queryRequest, TreeSet.class).get(0).getClass()),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toList(queryResponse, EnumMap.class)),
+                () -> assertThrows(IllegalArgumentException.class, () -> executor.getItem(getItemRequest, AbstractQueue.class)),
+                () -> assertEquals(expectedMap, DynamoDBExecutor.toList(queryResponse, ImmutableBiMap.class).getFirst()),
+                () -> assertEquals(List.of("a", "2"), new ArrayList<>(DynamoDBExecutor.toList(queryResponse, ImmutableCollection.class).getFirst())),
+                () -> assertNull(DynamoDBExecutor.toList(itemsWithNull, 0, 1, ImmutableMap.class).get(0)),
+                () -> assertNull(DynamoDBExecutor.toList(itemsWithNull, 0, 1, LinkedHashMap.class).get(0)));
+    }
+
+    // ---- close ----
 
     @Test
     public void testClose() {
@@ -851,687 +818,22 @@ public class DynamoDBExecutorTest extends DynamoDBExecutorTestSupport {
         verify(mockDynamoDbClient, times(1)).close();
     }
 
-    // close() should not throw when client is non-null
-    @Test
-    public void testClose_NoThrow() {
-        DynamoDBExecutor exec = new DynamoDBExecutor(mockDynamoDbClient);
-        assertDoesNotThrow(exec::close);
-    }
+    // ---- Helpers & fixtures ----
 
-    @Test
-    public void testExecutorNullRequestObjectsThrowIllegalArgumentExceptionBeforeCallingClient() {
-        assertThrows(IllegalArgumentException.class, () -> executor.getItem((GetItemRequest) null));
-        assertThrows(IllegalArgumentException.class, () -> executor.getItem((GetItemRequest) null, TestEntity.class));
-        assertThrows(IllegalArgumentException.class, () -> executor.putItem((PutItemRequest) null));
-        assertThrows(IllegalArgumentException.class, () -> executor.batchWriteItem((BatchWriteItemRequest) null));
-        assertThrows(IllegalArgumentException.class, () -> executor.updateItem((UpdateItemRequest) null));
-        assertThrows(IllegalArgumentException.class, () -> executor.deleteItem((DeleteItemRequest) null));
-
-        org.mockito.Mockito.verifyNoInteractions(mockDynamoDbClient);
-    }
-
-    // Additional contracts
-
-    @Test
-    public void testBatchWriteItem() {
-        Map<String, List<WriteRequest>> requestItems = new HashMap<>();
-        List<WriteRequest> writeRequests = List
-                .of(WriteRequest.builder().putRequest(PutRequest.builder().item(Map.of("id", AttributeValue.builder().s("123").build())).build()).build());
-        requestItems.put("TestTable", writeRequests);
-
-        BatchWriteItemResponse response = BatchWriteItemResponse.builder().build();
-
-        when(mockDynamoDbClient.batchWriteItem(any(BatchWriteItemRequest.class))).thenReturn(response);
-
-        BatchWriteItemResponse result = executor.batchWriteItem(requestItems);
-
-        assertNotNull(result);
-    }
-
-    // ---- 2026-10-19 sliceC ----
-
-    @Test
-    public void testList_ConvertsEveryPageInOrderIncludingItemlessPages_sliceC() {
-        final QueryRequest req = QueryRequest.builder().tableName("TestTable").build();
-        final QueryResponse page1 = QueryResponse.builder()
-                .items(List.of(Map.of("id", AttributeValue.fromS("1")), Map.of("id", AttributeValue.fromS("2"))))
-                .lastEvaluatedKey(Map.of("id", AttributeValue.fromS("2")))
-                .build();
-        // An item-less page (no items member at all) that still continues the pagination.
-        final QueryResponse page2 = QueryResponse.builder().lastEvaluatedKey(Map.of("id", AttributeValue.fromS("2b"))).build();
-        final QueryResponse page3 = QueryResponse.builder().items(List.of()).lastEvaluatedKey(Map.of("id", AttributeValue.fromS("2c"))).build();
-        final QueryResponse page4 = QueryResponse.builder().items(List.of(Map.of("id", AttributeValue.fromS("3")))).build();
-
-        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(page1, page2, page3, page4);
-
-        final List<TestEntity> entities = executor.list(req, TestEntity.class);
-        final ArgumentCaptor<QueryRequest> captor = ArgumentCaptor.forClass(QueryRequest.class);
-        verify(mockDynamoDbClient, times(4)).query(captor.capture());
-
-        org.junit.jupiter.api.Assertions.assertAll(() -> assertEquals(List.of("1", "2", "3"), entities.stream().map(TestEntity::getId).toList()),
-                () -> assertDoesNotThrow(() -> entities.add(new TestEntity())), // the aggregated result stays mutable
-                () -> assertNull(captor.getAllValues().get(0).exclusiveStartKey().get("id")),
-                () -> assertEquals("2", captor.getAllValues().get(1).exclusiveStartKey().get("id").s()),
-                () -> assertEquals("2b", captor.getAllValues().get(2).exclusiveStartKey().get("id").s()),
-                () -> assertEquals("2c", captor.getAllValues().get(3).exclusiveStartKey().get("id").s()));
-
-        // A non-bean row type uses the same per-page conversion.
-        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(page1, page2, page3, page4);
-        assertEquals(List.of("1", "2", "3"), executor.list(req, String.class));
-    }
-
-    // ---- 2026-10-20 fixC ----
-
-    /**
-     * list(QueryRequest, Class) converts each response page directly instead of through toList(QueryResponse, Class). A null
-     * response, which only an un-stubbed client produces, must keep the former toList behaviour: an empty (mutable) list, and
-     * no further page is requested.
-     */
-    @Test
-    public void testListWithClass_NullResponseIsEmptyAndRequestsNoFurtherPage_fixC() {
-        QueryRequest req = QueryRequest.builder().tableName("TestTable").build();
-        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(null);
-
-        List<TestEntity> result = executor.list(req, TestEntity.class);
-
-        assertNotNull(result);
-        assertTrue(result.isEmpty());
-        assertDoesNotThrow(() -> result.add(new TestEntity()));
-        verify(mockDynamoDbClient, times(1)).query(any(QueryRequest.class));
-    }
-
-    // ---- 2026-10-21 fixP ----
-
-    /**
-     * A null LATER page (page 1 has rows and a lastEvaluatedKey, page 2 is null) must end the pagination the same way a null
-     * first page does: the result holds page 1's rows, exactly two requests are made and nothing is thrown (the do/while loop
-     * used to dereference the null page and fail with a NullPointerException).
-     */
-    @Test
-    public void testListWithClass_NullLaterPageEndsPaginationWithRowsSoFar_fixP() {
-        QueryRequest req = QueryRequest.builder().tableName("TestTable").build();
-        QueryResponse page1 = QueryResponse.builder()
-                .items(List.of(Map.of("id", AttributeValue.fromS("1")), Map.of("id", AttributeValue.fromS("2"))))
-                .lastEvaluatedKey(Map.of("id", AttributeValue.fromS("2")))
-                .build();
-        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(page1, (QueryResponse) null);
-
-        List<TestEntity> result = executor.list(req, TestEntity.class);
-
-        assertEquals(List.of("1", "2"), result.stream().map(TestEntity::getId).toList());
-        ArgumentCaptor<QueryRequest> captor = ArgumentCaptor.forClass(QueryRequest.class);
-        verify(mockDynamoDbClient, times(2)).query(captor.capture());
-        assertTrue(captor.getAllValues().get(0).exclusiveStartKey().isEmpty());
-        assertEquals("2", captor.getAllValues().get(1).exclusiveStartKey().get("id").s());
-    }
-
-    // ---- 2026-10-24 sliceC ----
-
-    /**
-     * Pins the documented row-type rule of query(QueryRequest, Class): a Map type builds the Dataset from the raw items and a
-     * bean class from its properties, but an array, collection or single-value row type has no column names, so it is rejected
-     * before the request is sent (since the 2026-10-24 apply round; it used to be rejected once the query returned an item),
-     * while list(QueryRequest, Class) accepts it. An item-less result no longer makes such a type succeed.
-     */
-    @Test
-    public void testQueryWithClass_NonBeanNonMapRowTypeRejectedBeforeAnyRequest_sliceC() {
-        final QueryRequest req = QueryRequest.builder().tableName("TestTable").build();
+    private static Map<String, AttributeValue> syntheticRow(final int size) {
         final Map<String, AttributeValue> item = new LinkedHashMap<>();
-        item.put("id", AttributeValue.fromS("1"));
-        item.put("name", AttributeValue.fromS("n"));
-        final QueryResponse twoColumns = QueryResponse.builder().items(List.of(item)).build();
-        final QueryResponse oneColumn = QueryResponse.builder().items(List.of(Map.of("id", AttributeValue.fromS("1")))).build();
-
-        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(twoColumns);
-        org.junit.jupiter.api.Assertions.assertAll(() -> assertThrows(IllegalArgumentException.class, () -> executor.query(req, Object[].class)),
-                () -> assertThrows(IllegalArgumentException.class, () -> executor.query(req, List.class)),
-                () -> assertEquals(1, executor.list(req, Object[].class).size()),
-                () -> assertEquals(List.of("id", "name"), executor.query(req, Map.class).columnNames()),
-                () -> assertEquals("n", executor.query(req, TestEntity.class).toList(TestEntity.class).get(0).getName()));
-
-        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(oneColumn);
-        org.junit.jupiter.api.Assertions.assertAll(() -> assertThrows(IllegalArgumentException.class, () -> executor.query(req, String.class)),
-                () -> assertEquals(List.of("1"), executor.list(req, String.class)));
-
-        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(QueryResponse.builder().build());
-        assertThrows(IllegalArgumentException.class, () -> executor.query(req, Object[].class));
+        for (int i = 0; i < size; i++) {
+            item.put("column" + i, AttributeValue.fromS("value"));
+        }
+        return item;
     }
 
-    /**
-     * Pins the documented Dataset rule for items without attributes (a projection of attributes the items lack): such an item
-     * is a row of nulls next to an item that has an attribute, but when no selected item has one the Dataset has no column and
-     * therefore no row, although the list conversions still return one (empty) map per item.
-     */
-    @Test
-    public void testExtractData_ItemsWithoutAttributesHaveNoRowsUnlessAnItemHasOne_sliceC() {
-        final QueryResponse allEmpty = QueryResponse.builder().items(List.of(new HashMap<>(), new HashMap<>())).build();
-        final QueryResponse mixed = QueryResponse.builder().items(List.of(Map.of("a", AttributeValue.fromS("x")), new HashMap<>())).build();
-        final ScanResponse scanAllEmpty = ScanResponse.builder().items(List.of(new HashMap<>())).build();
-        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(allEmpty);
-
-        final Dataset mixedDataset = DynamoDBExecutor.extractData(mixed);
-
-        org.junit.jupiter.api.Assertions.assertAll(() -> assertEquals(0, DynamoDBExecutor.extractData(allEmpty).size()),
-                () -> assertEquals(0, DynamoDBExecutor.extractData(scanAllEmpty, 0, 1).size()),
-                () -> assertEquals(0, executor.query(QueryRequest.builder().tableName("TestTable").build()).size()),
-                () -> assertEquals(2, DynamoDBExecutor.toList(allEmpty, Map.class).size()), () -> assertEquals(2, mixedDataset.size()),
-                () -> assertEquals(java.util.Arrays.asList("x", null), new java.util.ArrayList<>(mixedDataset.getColumn("a"))));
-    }
-
-    /**
-     * Pins the documented difference between the paging entry points: list(QueryRequest, Class) returns only the requested page
-     * when the request sets exclusiveStartKey, while stream(QueryRequest, Class) and scan(ScanRequest, Class) start from that key
-     * and continue to the last page; a limit on the request is the page size, not a cap on the streamed rows.
-     */
-    @Test
-    public void testStreamAndScanWithExclusiveStartKey_ContinueToTheLastPage_sliceC() {
-        final Map<String, AttributeValue> startKey = Map.of("id", AttributeValue.fromS("0"));
-        final QueryRequest queryRequest = QueryRequest.builder().tableName("TestTable").limit(1).exclusiveStartKey(startKey).build();
-        final QueryResponse queryPage1 = QueryResponse.builder()
-                .items(List.of(Map.of("id", AttributeValue.fromS("1"))))
-                .lastEvaluatedKey(Map.of("id", AttributeValue.fromS("1")))
-                .build();
-        final QueryResponse queryPage2 = QueryResponse.builder().items(List.of(Map.of("id", AttributeValue.fromS("2")))).build();
-        final ScanRequest scanRequest = ScanRequest.builder().tableName("TestTable").limit(1).exclusiveStartKey(startKey).build();
-        final ScanResponse scanPage1 = ScanResponse.builder()
-                .items(List.of(Map.of("id", AttributeValue.fromS("1"))))
-                .lastEvaluatedKey(Map.of("id", AttributeValue.fromS("1")))
-                .build();
-        final ScanResponse scanPage2 = ScanResponse.builder().items(List.of(Map.of("id", AttributeValue.fromS("2")))).build();
-
-        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(queryPage1, queryPage2);
-        final List<String> listed = executor.list(queryRequest, String.class);
-        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(queryPage1, queryPage2);
-        final List<String> streamed = executor.stream(queryRequest, String.class).toList();
-        when(mockDynamoDbClient.scan(any(ScanRequest.class))).thenReturn(scanPage1, scanPage2);
-        final List<String> scanned = executor.scan(scanRequest, String.class).toList();
-
-        final ArgumentCaptor<QueryRequest> captor = ArgumentCaptor.forClass(QueryRequest.class);
-        verify(mockDynamoDbClient, times(3)).query(captor.capture());
-
-        org.junit.jupiter.api.Assertions.assertAll(() -> assertEquals(List.of("1"), listed), () -> assertEquals(List.of("1", "2"), streamed),
-                () -> assertEquals(List.of("1", "2"), scanned), () -> assertEquals("0", captor.getAllValues().get(1).exclusiveStartKey().get("id").s()),
-                () -> assertEquals("1", captor.getAllValues().get(2).exclusiveStartKey().get("id").s()),
-                () -> verify(mockDynamoDbClient, times(2)).scan(any(ScanRequest.class)));
-    }
-
-    /**
-     * Pins the documented missing-item result of the typed getItem overloads: the default value of the target type, which is an
-     * empty value (not null) for Optional-like wrappers and a Holder holding null, besides null for reference types and the
-     * primitive default.
-     */
-    @Test
-    public void testTypedGetItem_MissingItemYieldsTargetTypeDefaultIncludingEmptyWrappers_sliceC() {
-        when(mockDynamoDbClient.getItem(any(GetItemRequest.class))).thenReturn(GetItemResponse.builder().build());
-        final Map<String, AttributeValue> key = Map.of("id", AttributeValue.fromS("missing"));
-        final GetItemRequest request = GetItemRequest.builder().tableName("TestTable").key(key).build();
-
-        org.junit.jupiter.api.Assertions.assertAll(() -> assertNull(executor.getItem("TestTable", key, TestEntity.class)),
-                () -> assertNull(executor.getItem("TestTable", key, Integer.class)), () -> assertEquals(0, executor.getItem("TestTable", key, int.class)),
-                () -> assertEquals(java.util.Optional.empty(), executor.getItem("TestTable", key, java.util.Optional.class)),
-                () -> assertEquals(java.util.OptionalInt.empty(), executor.getItem("TestTable", key, true, java.util.OptionalInt.class)),
-                () -> assertFalse(executor.getItem("TestTable", key, com.landawn.abacus.util.u.Optional.class).isPresent()),
-                () -> assertFalse(executor.getItem(request, com.landawn.abacus.util.u.Nullable.class).isPresent()),
-                () -> assertNull(executor.getItem(request, com.landawn.abacus.util.Holder.class).value()));
-    }
-
-    /**
-     * Pins the documented null scanFilter of Mapper.scan(Map) and Mapper.scan(List, Map): it means no filter, so the request is
-     * sent without a scan filter instead of failing.
-     */
-    @Test
-    public void testMapperScan_NullScanFilterSendsNoFilter_sliceC() {
-        when(mockDynamoDbClient.scan(any(ScanRequest.class)))
-                .thenReturn(ScanResponse.builder().items(List.of(Map.of("id", AttributeValue.fromS("1")))).build());
-        final DynamoDBExecutor.Mapper<TestEntity> mapper = executor.mapper(TestEntity.class);
-
-        final List<TestEntity> byFilter = mapper.scan((Map<String, Condition>) null).toList();
-        final List<TestEntity> byAttributesAndFilter = mapper.scan(List.of("id"), (Map<String, Condition>) null).toList();
-
-        final ArgumentCaptor<ScanRequest> captor = ArgumentCaptor.forClass(ScanRequest.class);
-        verify(mockDynamoDbClient, times(2)).scan(captor.capture());
-        org.junit.jupiter.api.Assertions.assertAll(() -> assertEquals("1", byFilter.get(0).getId()),
-                () -> assertEquals("1", byAttributesAndFilter.get(0).getId()), () -> assertFalse(captor.getAllValues().get(0).hasScanFilter()),
-                () -> assertFalse(captor.getAllValues().get(1).hasScanFilter()),
-                () -> assertEquals(List.of("id"), captor.getAllValues().get(1).attributesToGet()));
-    }
-
-    // ---- 2026-10-24 apply-ddb ----
-
-    /**
-     * A number type whose text is not a decimal number (abacus Fraction renders "3/4"; DynamoDB rejects such an N value) is
-     * written as S holding that text, by every write path (toAttributeValue, asKey, asItem, toAttributeValueUpdate, toItem),
-     * and the S text reads back into the Fraction property and a Fraction single value unchanged.
-     */
-    @Test
-    public void testToAttributeValue_NonDecimalNumberTextIsStoredAsSAndReadsBack_applyDdb() {
-        final com.landawn.abacus.util.Fraction threeQuarters = com.landawn.abacus.util.Fraction.of(3, 4);
-        final com.landawn.abacus.util.Fraction oneThird = com.landawn.abacus.util.Fraction.of(1, 3);
-        final AttributeValue fraction = DynamoDBExecutor.toAttributeValue(threeQuarters);
-        final FractionEntity_applyDdb entity = new FractionEntity_applyDdb();
-        entity.setId(oneThird);
-        entity.setRatio(threeQuarters);
-        entity.setCount(5);
-        final Map<String, AttributeValue> item = DynamoDBExecutor.toItem(entity);
-
-        org.junit.jupiter.api.Assertions.assertAll(() -> assertEquals(AttributeValue.fromS("3/4"), fraction),
-                () -> assertEquals(AttributeValue.fromS("2/1"), DynamoDBExecutor.toAttributeValue(com.landawn.abacus.util.Fraction.of(2, 1))),
-                () -> assertEquals(AttributeValue.fromS("1/3"), DynamoDBExecutor.asKey("id", oneThird).get("id")),
-                () -> assertEquals(AttributeValue.fromS("3/4"), DynamoDBExecutor.asItem("ratio", threeQuarters).get("ratio")),
-                () -> assertEquals(AttributeValue.fromS("3/4"), DynamoDBExecutor.toAttributeValueUpdate(threeQuarters).value()),
-                () -> assertEquals(AttributeValue.fromS("1,234"), DynamoDBExecutor.toAttributeValue(new GroupedDigitsNumber_applyDdb())),
-                () -> assertEquals(AttributeValue.fromS("1/3"), item.get("id")), () -> assertEquals(AttributeValue.fromS("3/4"), item.get("ratio")),
-                () -> assertEquals(AttributeValue.fromN("5"), item.get("count")),
-                () -> assertEquals(threeQuarters, DynamoDBExecutor.toEntity(item, FractionEntity_applyDdb.class).getRatio()),
-                () -> assertEquals(oneThird, DynamoDBExecutor.toEntity(item, FractionEntity_applyDdb.class).getId()),
-                () -> assertEquals(threeQuarters, DynamoDBExecutor.toValue(fraction, com.landawn.abacus.util.Fraction.class)));
-    }
-
-    /**
-     * Mapper keys and items go through the same conversion: a Fraction key is sent as S, the stored item is written with S, and
-     * an item stored that way maps back to the entity's Fraction properties.
-     */
-    @Test
-    public void testMapperFractionKeyAndItemUseSAndReadBack_applyDdb() {
-        final DynamoDBExecutor.Mapper<FractionEntity_applyDdb> mapper = executor.mapper(FractionEntity_applyDdb.class, "FractionTable",
-                com.landawn.abacus.util.NamingPolicy.CAMEL_CASE);
-        final FractionEntity_applyDdb entity = new FractionEntity_applyDdb();
-        entity.setId(com.landawn.abacus.util.Fraction.of(1, 3));
-        entity.setRatio(com.landawn.abacus.util.Fraction.of(3, 4));
-        final Map<String, AttributeValue> stored = new LinkedHashMap<>();
-        stored.put("id", AttributeValue.fromS("1/3"));
-        stored.put("ratio", AttributeValue.fromS("3/4"));
-        when(mockDynamoDbClient.getItem(any(GetItemRequest.class))).thenReturn(GetItemResponse.builder().item(stored).build());
-
-        final FractionEntity_applyDdb read = mapper.getItem(entity);
-        mapper.putItem(entity);
-
-        final ArgumentCaptor<GetItemRequest> getCaptor = ArgumentCaptor.forClass(GetItemRequest.class);
-        verify(mockDynamoDbClient).getItem(getCaptor.capture());
-        final ArgumentCaptor<PutItemRequest> putCaptor = ArgumentCaptor.forClass(PutItemRequest.class);
-        verify(mockDynamoDbClient).putItem(putCaptor.capture());
-        org.junit.jupiter.api.Assertions.assertAll(() -> assertEquals(AttributeValue.fromS("1/3"), getCaptor.getValue().key().get("id")),
-                () -> assertEquals(AttributeValue.fromS("1/3"), putCaptor.getValue().item().get("id")),
-                () -> assertEquals(AttributeValue.fromS("3/4"), putCaptor.getValue().item().get("ratio")),
-                () -> assertEquals(com.landawn.abacus.util.Fraction.of(1, 3), read.getId()),
-                () -> assertEquals(com.landawn.abacus.util.Fraction.of(3, 4), read.getRatio()));
-    }
-
-    /**
-     * Guard for the Fraction change: every number type whose text is a decimal number is still written as N with exactly the
-     * text it had before (the type's own string form, exponent forms included), and non-finite values are still rejected.
-     */
-    @Test
-    public void testToAttributeValue_DecimalNumbersUnchangedAndNonFiniteRejected_applyDdb() {
-        final java.util.concurrent.atomic.DoubleAdder adder = new java.util.concurrent.atomic.DoubleAdder();
-        adder.add(0.25);
-        final List<Object> decimals = List.of((byte) -1, (short) 7, 42, Integer.MIN_VALUE, -42L, Long.MAX_VALUE, 1.5f, Float.MIN_VALUE, -0.0, 1.0E-7, 1.0E21,
-                Double.MIN_VALUE, -Double.MAX_VALUE, new java.math.BigInteger("123456789012345678901234567890"), new java.math.BigDecimal("1E+10"),
-                new java.math.BigDecimal("0E-10"), new java.math.BigDecimal("-0.000001"), new java.math.BigDecimal("12345678901234567890.123456789"),
-                java.math.BigDecimal.valueOf(1e-7), java.math.BigDecimal.valueOf(12, -5), com.landawn.abacus.util.MutableInt.of(3),
-                com.landawn.abacus.util.MutableLong.of(-9L), com.landawn.abacus.util.MutableDouble.of(2.5), com.landawn.abacus.util.MutableFloat.of(0.1f),
-                adder);
-        final List<org.junit.jupiter.api.function.Executable> checks = new java.util.ArrayList<>();
-
-        for (final Object number : decimals) {
-            @SuppressWarnings("unchecked")
-            final String text = com.landawn.abacus.util.N.typeOf((Class<Object>) number.getClass()).stringOf(number);
-            checks.add(() -> assertEquals(AttributeValue.fromN(text), DynamoDBExecutor.toAttributeValue(number), text));
-            checks.add(() -> assertEquals(AttributeValue.fromN(text), DynamoDBExecutor.asKey("k", number).get("k"), text));
-        }
-
-        for (final Object nonFinite : List.of(Double.NaN, Double.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY,
-                com.landawn.abacus.util.MutableDouble.of(Double.NaN), com.landawn.abacus.util.MutableFloat.of(Float.POSITIVE_INFINITY))) {
-            checks.add(() -> assertTrue(assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toAttributeValue(nonFinite)).getMessage()
-                    .startsWith("DynamoDB numbers must be finite"), String.valueOf(nonFinite)));
-        }
-
-        org.junit.jupiter.api.Assertions.assertAll(checks);
-    }
-
-    /**
-     * query(QueryRequest, Class) builds a Dataset only from Map or bean rows. Any other row type is rejected with an
-     * IllegalArgumentException before the request is sent - no page is read or paid for - whatever the query would return,
-     * an empty result included. Map types (an @Entity-annotated Map subclass too) and bean classes still query; null is still
-     * rejected as a null argument.
-     */
-    @Test
-    public void testQueryWithClass_UnsupportedRowTypeRejectedBeforeAnyRequest_applyDdb() {
-        final QueryRequest req = QueryRequest.builder().tableName("TestTable").build();
-        final QueryResponse oneItem = QueryResponse.builder().items(List.of(Map.of("id", AttributeValue.fromS("1")))).build();
-        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(oneItem, QueryResponse.builder().items(List.of()).build());
-        final List<Class<?>> unsupported = List.of(String.class, Integer.class, int.class, Object.class, Object[].class, String[].class, List.class,
-                java.util.Set.class, java.util.Optional.class, com.landawn.abacus.util.Holder.class, com.landawn.abacus.util.MutableBoolean.class);
-        final List<org.junit.jupiter.api.function.Executable> checks = new java.util.ArrayList<>();
-
-        for (final Class<?> rowType : unsupported) {
-            checks.add(() -> {
-                final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> executor.query(req, rowType), rowType.getName());
-                assertTrue(e.getMessage().startsWith("Unsupported row type: " + com.landawn.abacus.util.ClassUtil.getCanonicalClassName(rowType)),
-                        e.getMessage());
-            });
-        }
-
-        org.junit.jupiter.api.Assertions.assertAll(checks);
-        assertThrows(IllegalArgumentException.class, () -> executor.query(req, (Class<?>) null));
-        verify(mockDynamoDbClient, never()).query(any(QueryRequest.class));
-
-        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(oneItem);
-        org.junit.jupiter.api.Assertions.assertAll(() -> assertEquals(1, executor.query(req, Map.class).size()),
-                () -> assertEquals(1, executor.query(req, AnnotatedMapRow_applyDdb.class).size()),
-                () -> assertEquals(1, executor.query(req, TestEntity.class).size()));
-        verify(mockDynamoDbClient, times(3)).query(any(QueryRequest.class));
-    }
-
-    // ---- 2026-10-24 r2 sliceC ----
-
-    /**
-     * An @Entity-annotated Map subclass (Beans.isBeanClass accepts it) is written as the Map it is by toItem and toUpdateItem, in
-     * both naming-policy forms, and by putItem(String, Object). It used to take the bean path, whose only properties are the Map
-     * getters, so every entry was dropped and keySet/values/entrySet/size/empty were written instead. A row that
-     * list(QueryRequest, Class) reads into that class (as a Map of the item's attributes) now writes back the item it came from.
-     */
-    @Test
-    public void testToItem_EntityAnnotatedMapSubclassIsWrittenAsMap_r2sliceC() {
-        final AnnotatedMapRow_applyDdb entity = new AnnotatedMapRow_applyDdb();
-        entity.put("id", "a1");
-        entity.put("userName", "n");
-        final Map<String, AttributeValue> expected = new LinkedHashMap<>();
-        expected.put("id", AttributeValue.fromS("a1"));
-        expected.put("userName", AttributeValue.fromS("n"));
-        final Map<String, AttributeValue> snakeExpected = new LinkedHashMap<>();
-        snakeExpected.put("id", AttributeValue.fromS("a1"));
-        snakeExpected.put("user_name", AttributeValue.fromS("n"));
-        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(QueryResponse.builder().items(List.of(expected)).build());
-
-        final AnnotatedMapRow_applyDdb readBack = executor.list(QueryRequest.builder().tableName("TestTable").build(), AnnotatedMapRow_applyDdb.class).get(0);
-        executor.putItem("TestTable", DynamoDBExecutor.toItem(entity));
-
-        final ArgumentCaptor<PutItemRequest> putCaptor = ArgumentCaptor.forClass(PutItemRequest.class);
-        verify(mockDynamoDbClient).putItem(putCaptor.capture());
-        final Map<String, AttributeValueUpdate> update = DynamoDBExecutor.toUpdateItem(entity);
-        org.junit.jupiter.api.Assertions.assertAll(() -> assertEquals(expected, DynamoDBExecutor.toItem(entity)),
-                () -> assertEquals(snakeExpected, DynamoDBExecutor.toItem(entity, com.landawn.abacus.util.NamingPolicy.SNAKE_CASE)),
-                () -> assertEquals(List.of("id", "userName"), new java.util.ArrayList<>(update.keySet())),
-                () -> assertEquals(AttributeValue.fromS("n"), update.get("userName").value()),
-                () -> assertEquals(List.of("id", "user_name"),
-                        new java.util.ArrayList<>(DynamoDBExecutor.toUpdateItem(entity, com.landawn.abacus.util.NamingPolicy.SNAKE_CASE).keySet())),
-                () -> assertEquals(expected, putCaptor.getValue().item()), () -> assertEquals(expected, DynamoDBExecutor.toItem(readBack)));
-    }
-
-    @com.landawn.abacus.annotation.Table(name = "FractionTable")
-    public static class FractionEntity_applyDdb {
-        @com.landawn.abacus.annotation.Id
-        private com.landawn.abacus.util.Fraction id;
-        private com.landawn.abacus.util.Fraction ratio;
-        private Integer count;
-
-        public com.landawn.abacus.util.Fraction getId() {
-            return id;
-        }
-
-        public void setId(final com.landawn.abacus.util.Fraction id) {
-            this.id = id;
-        }
-
-        public com.landawn.abacus.util.Fraction getRatio() {
-            return ratio;
-        }
-
-        public void setRatio(final com.landawn.abacus.util.Fraction ratio) {
-            this.ratio = ratio;
-        }
-
-        public Integer getCount() {
-            return count;
-        }
-
-        public void setCount(final Integer count) {
-            this.count = count;
-        }
-    }
-
-    /** A number type whose text is not a decimal literal. */
-    public static final class GroupedDigitsNumber_applyDdb extends Number {
-        private static final long serialVersionUID = 1L;
-
-        @Override
-        public int intValue() {
-            return 1234;
-        }
-
-        @Override
-        public long longValue() {
-            return 1234;
-        }
-
-        @Override
-        public float floatValue() {
-            return 1234;
-        }
-
-        @Override
-        public double doubleValue() {
-            return 1234;
-        }
-
-        @Override
-        public String toString() {
-            return "1,234";
-        }
-    }
-
-    @com.landawn.abacus.annotation.Entity
-    public static class AnnotatedMapRow_applyDdb extends LinkedHashMap<String, Object> {
+    @Entity
+    public static class AnnotatedMapRow extends LinkedHashMap<String, Object> {
         private static final long serialVersionUID = 1L;
     }
 
-    // ---- 2026-10-24 r2verify1 ----
-
-    /**
-     * Beans.isBeanClass accepts an @Entity-annotated Map subclass, so both public toEntity overloads mapped an item to it as a
-     * bean whose only properties are its Map accessors (and its own fields): every attribute was silently dropped and an empty
-     * map returned (or UnsupportedOperationException for a class without fields). They now reject every Map type with the
-     * IllegalArgumentException a plain Map already got; a missing item still returns null, and the row readers still fill such a
-     * class with the item's attributes.
-     */
-    @Test
-    public void testToEntityRejectsEntityAnnotatedMapSubclass_r2verify1() {
-        final Map<String, AttributeValue> item = new LinkedHashMap<>();
-        item.put("id", AttributeValue.fromS("1"));
-        item.put("name", AttributeValue.fromS("x"));
-        final Map<String, Object> expectedRow = new LinkedHashMap<>();
-        expectedRow.put("id", "1");
-        expectedRow.put("name", "x");
-        final String reason = " - Map implementations are never treated as beans";
-        final String withIdMessage = "Not a bean class: " + EntityMapWithId_r2verify1.class.getCanonicalName() + reason;
-
-        final Object row = DynamoDBExecutor.toList(QueryResponse.builder().items(List.of(item)).build(), EntityMapWithId_r2verify1.class).get(0);
-
-        org.junit.jupiter.api.Assertions.assertAll(
-                () -> assertEquals(withIdMessage,
-                        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toEntity(item, EntityMapWithId_r2verify1.class)).getMessage()),
-                () -> assertEquals(withIdMessage,
-                        assertThrows(IllegalArgumentException.class,
-                                () -> DynamoDBExecutor.toEntity(GetItemResponse.builder().item(item).build(), EntityMapWithId_r2verify1.class)).getMessage()),
-                () -> assertEquals("Not a bean class: " + AnnotatedMapRow_applyDdb.class.getCanonicalName() + reason,
-                        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toEntity(item, AnnotatedMapRow_applyDdb.class)).getMessage()),
-                // Unchanged: a plain Map type fails alike, and a missing item is null.
-                () -> assertEquals("Not a bean class: java.util.LinkedHashMap" + reason,
-                        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toEntity(item, LinkedHashMap.class)).getMessage()),
-                () -> assertNull(DynamoDBExecutor.toEntity((Map<String, AttributeValue>) null, EntityMapWithId_r2verify1.class)),
-                () -> assertNull(DynamoDBExecutor.toEntity(GetItemResponse.builder().build(), EntityMapWithId_r2verify1.class)),
-                () -> assertTrue(row instanceof EntityMapWithId_r2verify1, String.valueOf(row)), () -> assertEquals(expectedRow, row));
-    }
-
-    @com.landawn.abacus.annotation.Entity
-    public static class EntityMapWithId_r2verify1 extends LinkedHashMap<String, Object> {
+    public abstract static class AbstractRowMap extends HashMap<String, Object> {
         private static final long serialVersionUID = 1L;
-
-        @com.landawn.abacus.annotation.Id
-        private String id;
-
-        public String getId() {
-            return id;
-        }
-
-        public void setId(final String id) {
-            this.id = id;
-        }
-    }
-
-    // ---- 2026-10-27 sliceC ----
-
-    /**
-     * Pins three documented contracts (doc-only changes, GREEN before and after): Mapper.batchGetItem silently omits the items of
-     * keys DynamoDB returns as unprocessed; query(QueryRequest, beanClass) and Mapper.query return a Dataset without any columns
-     * when nothing matches; and toAttributeValueUpdate never builds a set value, so a Java Set for ADD/DELETE becomes S JSON text.
-     */
-    @Test
-    public void testMapperBatchGetUnprocessedKeysEmptyBeanDatasetAndSetUpdates_sliceC() {
-        final Map<String, AttributeValue> found = new LinkedHashMap<>();
-        found.put("id", AttributeValue.fromS("2"));
-        final Map<String, AttributeValue> unprocessed = new LinkedHashMap<>();
-        unprocessed.put("id", AttributeValue.fromS("1"));
-        when(mockDynamoDbClient.batchGetItem(any(BatchGetItemRequest.class))).thenReturn(BatchGetItemResponse.builder()
-                .responses(Map.of("TestTable", List.of(found)))
-                .unprocessedKeys(Map.of("TestTable", KeysAndAttributes.builder().keys(List.of(unprocessed)).build()))
-                .build());
-        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(QueryResponse.builder().build());
-
-        final TestEntity first = new TestEntity();
-        first.setId("1");
-        final TestEntity second = new TestEntity();
-        second.setId("2");
-        final List<TestEntity> fetched = executor.mapper(TestEntity.class).batchGetItem(List.of(first, second));
-        final Dataset empty = executor.query(QueryRequest.builder().tableName("TestTable").build(), TestEntity.class);
-        final Dataset emptyFromMapper = executor.mapper(TestEntity.class).query(QueryRequest.builder().build());
-        final AttributeValueUpdate add = DynamoDBExecutor.toAttributeValueUpdate(new java.util.LinkedHashSet<>(List.of("a", "b")), AttributeAction.ADD);
-        final AttributeValueUpdate delete = DynamoDBExecutor.toAttributeValueUpdate(new java.util.LinkedHashSet<>(List.of("a")), AttributeAction.DELETE);
-
-        org.junit.jupiter.api.Assertions.assertAll(() -> assertEquals(1, fetched.size()), () -> assertEquals("2", fetched.get(0).getId()),
-                () -> assertEquals(0, empty.size()), () -> assertTrue(empty.columnNames().isEmpty(), String.valueOf(empty.columnNames())),
-                () -> assertThrows(IllegalArgumentException.class, () -> empty.getColumn("name")),
-                () -> assertTrue(emptyFromMapper.columnNames().isEmpty(), String.valueOf(emptyFromMapper.columnNames())),
-                () -> assertEquals(AttributeValue.fromS("[\"a\", \"b\"]"), add.value()), () -> assertFalse(add.value().hasSs()),
-                () -> assertEquals(AttributeValue.fromS("[\"a\"]"), delete.value()));
-    }
-
-    /** async(null) used to report the async executor constructor's parameter ("dynamoDBClient"), which this method does not have. */
-    @Test
-    public void testAsyncBridgeNullClientMessageNamesItsOwnParameter_sliceC() {
-        final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> executor.async(null));
-
-        assertTrue(e.getMessage().contains("dynamoDBAsyncClient"), e.getMessage());
-    }
-
-    /**
-     * An immutable row class (abacus ImmutableMap/ImmutableList/ImmutableSet/ImmutableSortedMap) used to get the mutable stand-in
-     * that N.newCollection/IntFunctions.ofMap create for it (HashMap, ArrayList, HashSet, TreeMap), so a List of that row type held
-     * rows of another class. Every reader (toList, list, getItem) now returns rows of the requested class with unchanged values;
-     * a mutable row class still gets its own instance.
-     */
-    @Test
-    public void testImmutableRowClassesGetRowsOfThatClass_sliceC() {
-        final Map<String, AttributeValue> item = new LinkedHashMap<>();
-        item.put("a", AttributeValue.fromS("1"));
-        item.put("b", AttributeValue.fromN("2"));
-        final QueryResponse response = QueryResponse.builder().items(List.of(item)).build();
-        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(response);
-        when(mockDynamoDbClient.getItem(any(GetItemRequest.class))).thenReturn(GetItemResponse.builder().item(item).build());
-        final QueryRequest request = QueryRequest.builder().tableName("TestTable").build();
-        final Map<String, AttributeValue> key = DynamoDBExecutor.asKey("a", "1");
-
-        final Object mapRow = DynamoDBExecutor.toList(response, com.landawn.abacus.util.ImmutableMap.class).get(0);
-        final Object listRow = executor.list(request, com.landawn.abacus.util.ImmutableList.class).get(0);
-        final Object setRow = DynamoDBExecutor.toList(response, com.landawn.abacus.util.ImmutableSet.class).get(0);
-        final Object sortedRow = executor.list(request, com.landawn.abacus.util.ImmutableSortedMap.class).get(0);
-        final Object fetched = executor.getItem("TestTable", key, com.landawn.abacus.util.ImmutableMap.class);
-        final Object fetchedList = executor.getItem("TestTable", key, com.landawn.abacus.util.ImmutableList.class);
-        final Object mutableRow = DynamoDBExecutor.toList(response, LinkedHashMap.class).get(0);
-
-        org.junit.jupiter.api.Assertions.assertAll(() -> assertTrue(mapRow instanceof com.landawn.abacus.util.ImmutableMap, mapRow.getClass().getName()),
-                () -> assertEquals(Map.of("a", "1", "b", "2"), mapRow),
-                () -> assertTrue(listRow instanceof com.landawn.abacus.util.ImmutableList, listRow.getClass().getName()),
-                () -> assertEquals(List.of("1", "2"), listRow),
-                () -> assertTrue(setRow instanceof com.landawn.abacus.util.ImmutableSet, setRow.getClass().getName()),
-                () -> assertEquals(java.util.Set.of("1", "2"), setRow),
-                () -> assertTrue(sortedRow instanceof com.landawn.abacus.util.ImmutableSortedMap, sortedRow.getClass().getName()),
-                () -> assertEquals(Map.of("a", "1", "b", "2"), sortedRow),
-                () -> assertTrue(fetched instanceof com.landawn.abacus.util.ImmutableMap, fetched.getClass().getName()),
-                () -> assertTrue(fetchedList instanceof com.landawn.abacus.util.ImmutableList, fetchedList.getClass().getName()),
-                () -> assertEquals(LinkedHashMap.class, mutableRow.getClass()));
-    }
-
-    // ---- 2026-10-27 r2D ----
-
-    /**
-     * The immutable-row fix on the readers the sliceC test does not reach: stream and scan, batchGetItem, toList over a scan
-     * response, readRow's Collection branch with a request, and the sorted and navigable immutable kinds. A creatable row class
-     * keeps the factory's instance. EnumMap and AbstractQueue row classes, which the stand-in cannot be converted to, now fail with
-     * IllegalArgumentException. ImmutableBiMap and ImmutableCollection wrap populated buffers. A null
-     * element of a hand-built item list stays a null Map row, as in the v1 executor.
-     */
-    @Test
-    @SuppressWarnings({ "rawtypes", "unchecked" })
-    public void testEveryRowReaderReturnsTheRequestedRowClass_r2D() {
-        final Map<String, AttributeValue> item = new LinkedHashMap<>();
-        item.put("id", AttributeValue.fromS("a"));
-        item.put("n", AttributeValue.fromN("2"));
-        final Map<String, Object> expectedMap = new HashMap<>();
-        expectedMap.put("id", "a");
-        expectedMap.put("n", "2");
-        final Map<String, KeysAndAttributes> keys = new LinkedHashMap<>();
-        keys.put("TestTable", KeysAndAttributes.builder().keys(List.of(DynamoDBExecutor.asKey("id", "a"))).build());
-        final QueryResponse queryResponse = QueryResponse.builder().items(List.of(item)).build();
-        final GetItemRequest getItemRequest = GetItemRequest.builder().tableName("TestTable").key(DynamoDBExecutor.asKey("id", "a")).build();
-        final List<Map<String, AttributeValue>> itemsWithNull = new java.util.ArrayList<>();
-        itemsWithNull.add(null);
-        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(queryResponse);
-        when(mockDynamoDbClient.scan(any(ScanRequest.class))).thenReturn(ScanResponse.builder().items(List.of(item)).build());
-        when(mockDynamoDbClient.getItem(any(GetItemRequest.class))).thenReturn(GetItemResponse.builder().item(item).build());
-        when(mockDynamoDbClient.batchGetItem(any(BatchGetItemRequest.class)))
-                .thenReturn(BatchGetItemResponse.builder().responses(Map.of("TestTable", List.of(item))).build());
-
-        org.junit.jupiter.api.Assertions.assertAll(() -> {
-            final Object row = executor.stream(QueryRequest.builder().tableName("TestTable").build(), com.landawn.abacus.util.ImmutableMap.class)
-                    .first()
-                    .orElseNull();
-            assertTrue(row instanceof com.landawn.abacus.util.ImmutableMap, row.getClass().getName());
-            assertEquals(expectedMap, row);
-        }, () -> {
-            final Object row = executor.scan(ScanRequest.builder().tableName("TestTable").build(), com.landawn.abacus.util.ImmutableSet.class)
-                    .first()
-                    .orElseNull();
-            assertTrue(row instanceof com.landawn.abacus.util.ImmutableSet, row.getClass().getName());
-            assertEquals(java.util.Set.of("a", "2"), row);
-        }, () -> {
-            final Object row = executor.batchGetItem(keys, com.landawn.abacus.util.ImmutableList.class).get("TestTable").get(0);
-            assertTrue(row instanceof com.landawn.abacus.util.ImmutableList, row.getClass().getName());
-            assertEquals(List.of("a", "2"), row);
-        }, () -> {
-            final Object row = DynamoDBExecutor.toList(ScanResponse.builder().items(List.of(item)).build(), com.landawn.abacus.util.ImmutableNavigableMap.class)
-                    .get(0);
-            assertTrue(row instanceof com.landawn.abacus.util.ImmutableNavigableMap, row.getClass().getName());
-            assertEquals(List.of("id", "n"), new java.util.ArrayList<>(((Map<?, ?>) row).keySet()));
-        }, () -> {
-            final Object row = executor.getItem(getItemRequest, com.landawn.abacus.util.ImmutableSortedSet.class);
-            assertTrue(row instanceof com.landawn.abacus.util.ImmutableSortedSet, row.getClass().getName());
-            assertEquals(List.of("2", "a"), new java.util.ArrayList<>((java.util.Collection<?>) row));
-        }, () -> {
-            final Object row = DynamoDBExecutor.toList(queryResponse, 0, 1, com.landawn.abacus.util.ImmutableNavigableSet.class).get(0);
-            assertTrue(row instanceof com.landawn.abacus.util.ImmutableNavigableSet, row.getClass().getName());
-            assertEquals(List.of("2", "a"), new java.util.ArrayList<>((java.util.Collection<?>) row));
-        }, () -> assertEquals(java.util.TreeMap.class, executor.getItem(getItemRequest, java.util.TreeMap.class).getClass()),
-                () -> assertEquals(java.util.LinkedList.class, DynamoDBExecutor.toList(queryResponse, java.util.LinkedList.class).get(0).getClass()),
-                () -> assertEquals(java.util.TreeSet.class,
-                        executor.list(QueryRequest.builder().tableName("TestTable").build(), java.util.TreeSet.class).get(0).getClass()),
-                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toList(queryResponse, java.util.EnumMap.class)),
-                () -> assertThrows(IllegalArgumentException.class, () -> executor.getItem(getItemRequest, java.util.AbstractQueue.class)),
-                () -> assertEquals(expectedMap, DynamoDBExecutor.toList(queryResponse, com.landawn.abacus.util.ImmutableBiMap.class).getFirst()),
-                () -> assertEquals(List.of("a", "2"),
-                        new java.util.ArrayList<>(DynamoDBExecutor.toList(queryResponse, com.landawn.abacus.util.ImmutableCollection.class).getFirst())),
-                () -> assertNull(DynamoDBExecutor.toList(itemsWithNull, 0, 1, com.landawn.abacus.util.ImmutableMap.class).get(0)),
-                () -> assertNull(DynamoDBExecutor.toList(itemsWithNull, 0, 1, LinkedHashMap.class).get(0)));
     }
 }

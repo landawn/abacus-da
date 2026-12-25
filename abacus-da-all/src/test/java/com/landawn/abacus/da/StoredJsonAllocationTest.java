@@ -18,12 +18,6 @@ import com.landawn.abacus.type.Type;
 class StoredJsonAllocationTest {
     private static final BigDecimal AMOUNT = new BigDecimal("9007199254740993.1234567890");
 
-    public record Node(Number amount, Node child) {
-    }
-
-    public record Batch(List<Node> nodes) {
-    }
-
     @Test
     void typedJsonDoesNotReparseNestedBeans() {
         final Type<?> type = Type.of(Batch.class);
@@ -37,11 +31,6 @@ class StoredJsonAllocationTest {
         final Document small = new Document("nodes", values(12));
         final Document large = new Document("nodes", values(48));
         assertGrowth("MongoDB embedded JSON", () -> MongoDBBase.toEntity(small, Batch.class), () -> MongoDBBase.toEntity(large, Batch.class));
-    }
-
-    public static class Key {
-        public Number amount;
-        public Map<Key, Number> children;
     }
 
     @Test
@@ -104,5 +93,16 @@ class StoredJsonAllocationTest {
             depth++;
         }
         assertEquals(expected, depth);
+    }
+
+    public record Node(Number amount, Node child) {
+    }
+
+    public record Batch(List<Node> nodes) {
+    }
+
+    public static class Key {
+        public Number amount;
+        public Map<Key, Number> children;
     }
 }

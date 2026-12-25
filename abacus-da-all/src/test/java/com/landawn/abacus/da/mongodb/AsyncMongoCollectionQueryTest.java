@@ -4,6 +4,8 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
+import java.sql.Timestamp;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
@@ -28,53 +30,83 @@ import com.landawn.abacus.util.u.OptionalInt;
 import com.landawn.abacus.util.u.OptionalLong;
 import com.landawn.abacus.util.u.OptionalShort;
 import com.mongodb.client.model.CountOptions;
+import com.mongodb.client.model.EstimatedDocumentCountOptions;
 
 public class AsyncMongoCollectionQueryTest extends AsyncMongoCollectionExecutorTestSupport {
 
+    // ---- exists, count, estimatedDocumentCount ----
+
+    @Test
+    public void testExistsWithStringObjectIdDelegatesArgumentsAndResult() throws Exception {
+        final String objectId = "507f1f77bcf86cd799439011";
+        when(mockCollExecutor.exists(objectId)).thenReturn(true);
+
+        Assertions.assertEquals(true, asyncExecutor.exists(objectId).get());
+
+        verify(mockCollExecutor).exists(objectId);
+        verifyNoMoreInteractions(mockCollExecutor);
+    }
+
+    @Test
+    public void testExistsWithObjectIdDelegatesArgumentsAndResult() throws Exception {
+        final ObjectId objectId = new ObjectId();
+        when(mockCollExecutor.exists(objectId)).thenReturn(false);
+
+        Assertions.assertEquals(false, asyncExecutor.exists(objectId).get());
+
+        verify(mockCollExecutor).exists(objectId);
+        verifyNoMoreInteractions(mockCollExecutor);
+    }
+
+    @Test
+    public void testExistsWithFilterDelegatesArgumentsAndResult() throws Exception {
+        final Document filter = new Document("name", "test");
+        when(mockCollExecutor.exists(filter)).thenReturn(true);
+
+        Assertions.assertEquals(true, asyncExecutor.exists(filter).get());
+
+        verify(mockCollExecutor).exists(filter);
+        verifyNoMoreInteractions(mockCollExecutor);
+    }
+
     @Test
     public void testCountDelegatesArgumentsAndResult() throws Exception {
+        when(mockCollExecutor.count()).thenReturn(42L);
 
-        final var expected = 42L;
-        when(mockCollExecutor.count()).thenReturn(expected);
-
-        Assertions.assertEquals(expected, asyncExecutor.count().get());
+        Assertions.assertEquals(42L, asyncExecutor.count().get());
 
         verify(mockCollExecutor).count();
         verifyNoMoreInteractions(mockCollExecutor);
     }
 
     @Test
-    public void testCountWithFilterAndOptionsDelegatesArgumentsAndResult() throws Exception {
-        Document filter = new Document("x", 1);
-        CountOptions options = new CountOptions();
-        final var expected = 3L;
-        when(mockCollExecutor.count(filter, options)).thenReturn(expected);
-
-        Assertions.assertEquals(expected, asyncExecutor.count(filter, options).get());
-
-        verify(mockCollExecutor).count(filter, options);
-        verifyNoMoreInteractions(mockCollExecutor);
-    }
-
-    @Test
     public void testCountWithFilterDelegatesArgumentsAndResult() throws Exception {
-        Document filter = new Document("x", 1);
-        final var expected = 7L;
-        when(mockCollExecutor.count(filter)).thenReturn(expected);
+        final Document filter = new Document("x", 1);
+        when(mockCollExecutor.count(filter)).thenReturn(7L);
 
-        Assertions.assertEquals(expected, asyncExecutor.count(filter).get());
+        Assertions.assertEquals(7L, asyncExecutor.count(filter).get());
 
         verify(mockCollExecutor).count(filter);
         verifyNoMoreInteractions(mockCollExecutor);
     }
 
     @Test
+    public void testCountWithFilterAndOptionsDelegatesArgumentsAndResult() throws Exception {
+        final Document filter = new Document("x", 1);
+        final CountOptions options = new CountOptions();
+        when(mockCollExecutor.count(filter, options)).thenReturn(3L);
+
+        Assertions.assertEquals(3L, asyncExecutor.count(filter, options).get());
+
+        verify(mockCollExecutor).count(filter, options);
+        verifyNoMoreInteractions(mockCollExecutor);
+    }
+
+    @Test
     public void testEstimatedDocumentCountDelegatesArgumentsAndResult() throws Exception {
+        when(mockCollExecutor.estimatedDocumentCount()).thenReturn(1000L);
 
-        final var expected = 1000L;
-        when(mockCollExecutor.estimatedDocumentCount()).thenReturn(expected);
-
-        Assertions.assertEquals(expected, asyncExecutor.estimatedDocumentCount().get());
+        Assertions.assertEquals(1000L, asyncExecutor.estimatedDocumentCount().get());
 
         verify(mockCollExecutor).estimatedDocumentCount();
         verifyNoMoreInteractions(mockCollExecutor);
@@ -82,125 +114,21 @@ public class AsyncMongoCollectionQueryTest extends AsyncMongoCollectionExecutorT
 
     @Test
     public void testEstimatedDocumentCountWithOptionsDelegatesArgumentsAndResult() throws Exception {
-        com.mongodb.client.model.EstimatedDocumentCountOptions options = new com.mongodb.client.model.EstimatedDocumentCountOptions();
-        final var expected = 2000L;
-        when(mockCollExecutor.estimatedDocumentCount(options)).thenReturn(expected);
+        final EstimatedDocumentCountOptions options = new EstimatedDocumentCountOptions();
+        when(mockCollExecutor.estimatedDocumentCount(options)).thenReturn(2000L);
 
-        Assertions.assertEquals(expected, asyncExecutor.estimatedDocumentCount(options).get());
+        Assertions.assertEquals(2000L, asyncExecutor.estimatedDocumentCount(options).get());
 
         verify(mockCollExecutor).estimatedDocumentCount(options);
         verifyNoMoreInteractions(mockCollExecutor);
     }
 
-    @Test
-    public void testExistsWithFilterDelegatesArgumentsAndResult() throws Exception {
-        Document filter = new Document("name", "test");
-        final var expected = true;
-        when(mockCollExecutor.exists(filter)).thenReturn(expected);
-
-        Assertions.assertEquals(expected, asyncExecutor.exists(filter).get());
-
-        verify(mockCollExecutor).exists(filter);
-        verifyNoMoreInteractions(mockCollExecutor);
-    }
-
-    @Test
-    public void testExistsWithObjectIdDelegatesArgumentsAndResult() throws Exception {
-        ObjectId objectId = new ObjectId();
-        final var expected = false;
-        when(mockCollExecutor.exists(objectId)).thenReturn(expected);
-
-        Assertions.assertEquals(expected, asyncExecutor.exists(objectId).get());
-
-        verify(mockCollExecutor).exists(objectId);
-        verifyNoMoreInteractions(mockCollExecutor);
-    }
-
-    @Test
-    public void testExistsWithStringObjectIdDelegatesArgumentsAndResult() throws Exception {
-        String objectId = "507f1f77bcf86cd799439011";
-        final var expected = true;
-        when(mockCollExecutor.exists(objectId)).thenReturn(expected);
-
-        Assertions.assertEquals(expected, asyncExecutor.exists(objectId).get());
-
-        verify(mockCollExecutor).exists(objectId);
-        verifyNoMoreInteractions(mockCollExecutor);
-    }
-
-    @Test
-    public void testFindFirstFilterDelegatesArgumentsAndResult() throws Exception {
-        Document filter = new Document("status", "active");
-        final var expected = Optional.of(new Document());
-        when(mockCollExecutor.findFirst(filter)).thenReturn(expected);
-
-        Assertions.assertSame(expected, asyncExecutor.findFirst(filter).get());
-
-        verify(mockCollExecutor).findFirst(filter);
-        verifyNoMoreInteractions(mockCollExecutor);
-    }
-
-    @Test
-    public void testFindFirstFilterRowTypeDelegatesArgumentsAndResult() throws Exception {
-        Document filter = new Document("status", "active");
-        TestEntity te = new TestEntity();
-        final var expected = Optional.of(te);
-        when(mockCollExecutor.findFirst(filter, TestEntity.class)).thenReturn(expected);
-
-        Assertions.assertSame(expected, asyncExecutor.findFirst(filter, TestEntity.class).get());
-
-        verify(mockCollExecutor).findFirst(filter, TestEntity.class);
-        verifyNoMoreInteractions(mockCollExecutor);
-    }
-
-    @Test
-    public void testFindFirstProjFilterSortRowTypeDelegatesArgumentsAndResult() throws Exception {
-        Document proj = new Document("a", 1);
-        Document filter = new Document("status", "active");
-        Document sort = new Document("name", -1);
-        TestEntity te = new TestEntity();
-        final var expected = Optional.of(te);
-        when(mockCollExecutor.findFirst(proj, filter, sort, TestEntity.class)).thenReturn(expected);
-
-        Assertions.assertSame(expected, asyncExecutor.findFirst(proj, filter, sort, TestEntity.class).get());
-
-        verify(mockCollExecutor).findFirst(proj, filter, sort, TestEntity.class);
-        verifyNoMoreInteractions(mockCollExecutor);
-    }
-
-    @Test
-    public void testFindFirstSelectFilterRowTypeDelegatesArgumentsAndResult() throws Exception {
-        Document filter = new Document("status", "active");
-        List<String> sel = Arrays.asList("a");
-        TestEntity te = new TestEntity();
-        final var expected = Optional.of(te);
-        when(mockCollExecutor.findFirst(sel, filter, TestEntity.class)).thenReturn(expected);
-
-        Assertions.assertSame(expected, asyncExecutor.findFirst(sel, filter, TestEntity.class).get());
-
-        verify(mockCollExecutor).findFirst(sel, filter, TestEntity.class);
-        verifyNoMoreInteractions(mockCollExecutor);
-    }
-
-    @Test
-    public void testFindFirstSelectFilterSortRowTypeDelegatesArgumentsAndResult() throws Exception {
-        Document filter = new Document("status", "active");
-        Document sort = new Document("name", -1);
-        List<String> sel = Arrays.asList("a");
-        TestEntity te = new TestEntity();
-        final var expected = Optional.of(te);
-        when(mockCollExecutor.findFirst(sel, filter, sort, TestEntity.class)).thenReturn(expected);
-
-        Assertions.assertSame(expected, asyncExecutor.findFirst(sel, filter, sort, TestEntity.class).get());
-
-        verify(mockCollExecutor).findFirst(sel, filter, sort, TestEntity.class);
-        verifyNoMoreInteractions(mockCollExecutor);
-    }
+    // ---- get, gett, findFirst, list ----
 
     @ParameterizedTest(name = "present={0}")
     @ValueSource(booleans = { true, false })
-    public void testGetObjectIdDelegatesArgumentsAndResult(boolean present) throws Exception {
-        ObjectId objectId = new ObjectId();
+    public void testGetStringObjectIdDelegatesArgumentsAndResult(final boolean present) throws Exception {
+        final String objectId = "507f1f77bcf86cd799439011";
         final var expected = present ? Optional.of(new Document("value", 7)) : Optional.<Document> empty();
         when(mockCollExecutor.get(objectId)).thenReturn(expected);
 
@@ -212,35 +140,8 @@ public class AsyncMongoCollectionQueryTest extends AsyncMongoCollectionExecutorT
 
     @ParameterizedTest(name = "present={0}")
     @ValueSource(booleans = { true, false })
-    public void testGetObjectIdRowTypeDelegatesArgumentsAndResult(boolean present) throws Exception {
-        ObjectId objectId = new ObjectId();
-        final var expected = present ? Optional.of(new TestEntity()) : Optional.<TestEntity> empty();
-        when(mockCollExecutor.get(objectId, TestEntity.class)).thenReturn(expected);
-
-        Assertions.assertSame(expected, asyncExecutor.get(objectId, TestEntity.class).get());
-
-        verify(mockCollExecutor).get(objectId, TestEntity.class);
-        verifyNoMoreInteractions(mockCollExecutor);
-    }
-
-    @ParameterizedTest(name = "present={0}")
-    @ValueSource(booleans = { true, false })
-    public void testGetObjectIdSelectPropsRowTypeDelegatesArgumentsAndResult(boolean present) throws Exception {
-        ObjectId objectId = new ObjectId();
-        List<String> selectProps = Arrays.asList("name");
-        final var expected = present ? Optional.of(new TestEntity()) : Optional.<TestEntity> empty();
-        when(mockCollExecutor.get(objectId, selectProps, TestEntity.class)).thenReturn(expected);
-
-        Assertions.assertSame(expected, asyncExecutor.get(objectId, selectProps, TestEntity.class).get());
-
-        verify(mockCollExecutor).get(objectId, selectProps, TestEntity.class);
-        verifyNoMoreInteractions(mockCollExecutor);
-    }
-
-    @ParameterizedTest(name = "present={0}")
-    @ValueSource(booleans = { true, false })
-    public void testGetStringObjectIdDelegatesArgumentsAndResult(boolean present) throws Exception {
-        String objectId = "507f1f77bcf86cd799439011";
+    public void testGetObjectIdDelegatesArgumentsAndResult(final boolean present) throws Exception {
+        final ObjectId objectId = new ObjectId();
         final var expected = present ? Optional.of(new Document("value", 7)) : Optional.<Document> empty();
         when(mockCollExecutor.get(objectId)).thenReturn(expected);
 
@@ -252,8 +153,8 @@ public class AsyncMongoCollectionQueryTest extends AsyncMongoCollectionExecutorT
 
     @ParameterizedTest(name = "present={0}")
     @ValueSource(booleans = { true, false })
-    public void testGetStringObjectIdRowTypeDelegatesArgumentsAndResult(boolean present) throws Exception {
-        String objectId = "507f1f77bcf86cd799439011";
+    public void testGetStringObjectIdRowTypeDelegatesArgumentsAndResult(final boolean present) throws Exception {
+        final String objectId = "507f1f77bcf86cd799439011";
         final var expected = present ? Optional.of(new TestEntity()) : Optional.<TestEntity> empty();
         when(mockCollExecutor.get(objectId, TestEntity.class)).thenReturn(expected);
 
@@ -265,9 +166,22 @@ public class AsyncMongoCollectionQueryTest extends AsyncMongoCollectionExecutorT
 
     @ParameterizedTest(name = "present={0}")
     @ValueSource(booleans = { true, false })
-    public void testGetStringObjectIdSelectPropsRowTypeDelegatesArgumentsAndResult(boolean present) throws Exception {
-        String objectId = "507f1f77bcf86cd799439011";
-        List<String> selectProps = Arrays.asList("name");
+    public void testGetObjectIdRowTypeDelegatesArgumentsAndResult(final boolean present) throws Exception {
+        final ObjectId objectId = new ObjectId();
+        final var expected = present ? Optional.of(new TestEntity()) : Optional.<TestEntity> empty();
+        when(mockCollExecutor.get(objectId, TestEntity.class)).thenReturn(expected);
+
+        Assertions.assertSame(expected, asyncExecutor.get(objectId, TestEntity.class).get());
+
+        verify(mockCollExecutor).get(objectId, TestEntity.class);
+        verifyNoMoreInteractions(mockCollExecutor);
+    }
+
+    @ParameterizedTest(name = "present={0}")
+    @ValueSource(booleans = { true, false })
+    public void testGetStringObjectIdSelectPropsRowTypeDelegatesArgumentsAndResult(final boolean present) throws Exception {
+        final String objectId = "507f1f77bcf86cd799439011";
+        final List<String> selectProps = Arrays.asList("name");
         final var expected = present ? Optional.of(new TestEntity()) : Optional.<TestEntity> empty();
         when(mockCollExecutor.get(objectId, selectProps, TestEntity.class)).thenReturn(expected);
 
@@ -279,8 +193,22 @@ public class AsyncMongoCollectionQueryTest extends AsyncMongoCollectionExecutorT
 
     @ParameterizedTest(name = "present={0}")
     @ValueSource(booleans = { true, false })
-    public void testGettObjectIdDelegatesArgumentsAndResult(boolean present) throws Exception {
-        ObjectId objectId = new ObjectId();
+    public void testGetObjectIdSelectPropsRowTypeDelegatesArgumentsAndResult(final boolean present) throws Exception {
+        final ObjectId objectId = new ObjectId();
+        final List<String> selectProps = Arrays.asList("name");
+        final var expected = present ? Optional.of(new TestEntity()) : Optional.<TestEntity> empty();
+        when(mockCollExecutor.get(objectId, selectProps, TestEntity.class)).thenReturn(expected);
+
+        Assertions.assertSame(expected, asyncExecutor.get(objectId, selectProps, TestEntity.class).get());
+
+        verify(mockCollExecutor).get(objectId, selectProps, TestEntity.class);
+        verifyNoMoreInteractions(mockCollExecutor);
+    }
+
+    @ParameterizedTest(name = "present={0}")
+    @ValueSource(booleans = { true, false })
+    public void testGettStringObjectIdDelegatesArgumentsAndResult(final boolean present) throws Exception {
+        final String objectId = "507f1f77bcf86cd799439011";
         final Document expected = present ? new Document("value", 7) : null;
         when(mockCollExecutor.gett(objectId)).thenReturn(expected);
 
@@ -290,37 +218,10 @@ public class AsyncMongoCollectionQueryTest extends AsyncMongoCollectionExecutorT
         verifyNoMoreInteractions(mockCollExecutor);
     }
 
-    @Test
-    public void testGettObjectIdRowTypeDelegatesArgumentsAndResult() throws Exception {
-        ObjectId objectId = new ObjectId();
-        TestEntity entity = new TestEntity();
-        final var expected = entity;
-        when(mockCollExecutor.gett(objectId, TestEntity.class)).thenReturn(expected);
-
-        Assertions.assertSame(expected, asyncExecutor.gett(objectId, TestEntity.class).get());
-
-        verify(mockCollExecutor).gett(objectId, TestEntity.class);
-        verifyNoMoreInteractions(mockCollExecutor);
-    }
-
-    @Test
-    public void testGettObjectIdSelectPropsRowTypeDelegatesArgumentsAndResult() throws Exception {
-        ObjectId objectId = new ObjectId();
-        List<String> selectProps = Arrays.asList("name");
-        TestEntity entity = new TestEntity();
-        final var expected = entity;
-        when(mockCollExecutor.gett(objectId, selectProps, TestEntity.class)).thenReturn(expected);
-
-        Assertions.assertSame(expected, asyncExecutor.gett(objectId, selectProps, TestEntity.class).get());
-
-        verify(mockCollExecutor).gett(objectId, selectProps, TestEntity.class);
-        verifyNoMoreInteractions(mockCollExecutor);
-    }
-
     @ParameterizedTest(name = "present={0}")
     @ValueSource(booleans = { true, false })
-    public void testGettStringObjectIdDelegatesArgumentsAndResult(boolean present) throws Exception {
-        String objectId = "507f1f77bcf86cd799439011";
+    public void testGettObjectIdDelegatesArgumentsAndResult(final boolean present) throws Exception {
+        final ObjectId objectId = new ObjectId();
         final Document expected = present ? new Document("value", 7) : null;
         when(mockCollExecutor.gett(objectId)).thenReturn(expected);
 
@@ -332,9 +233,20 @@ public class AsyncMongoCollectionQueryTest extends AsyncMongoCollectionExecutorT
 
     @Test
     public void testGettStringObjectIdRowTypeDelegatesArgumentsAndResult() throws Exception {
-        String objectId = "507f1f77bcf86cd799439011";
-        TestEntity entity = new TestEntity();
-        final var expected = entity;
+        final String objectId = "507f1f77bcf86cd799439011";
+        final TestEntity expected = new TestEntity();
+        when(mockCollExecutor.gett(objectId, TestEntity.class)).thenReturn(expected);
+
+        Assertions.assertSame(expected, asyncExecutor.gett(objectId, TestEntity.class).get());
+
+        verify(mockCollExecutor).gett(objectId, TestEntity.class);
+        verifyNoMoreInteractions(mockCollExecutor);
+    }
+
+    @Test
+    public void testGettObjectIdRowTypeDelegatesArgumentsAndResult() throws Exception {
+        final ObjectId objectId = new ObjectId();
+        final TestEntity expected = new TestEntity();
         when(mockCollExecutor.gett(objectId, TestEntity.class)).thenReturn(expected);
 
         Assertions.assertSame(expected, asyncExecutor.gett(objectId, TestEntity.class).get());
@@ -345,10 +257,9 @@ public class AsyncMongoCollectionQueryTest extends AsyncMongoCollectionExecutorT
 
     @Test
     public void testGettStringObjectIdSelectPropsRowTypeDelegatesArgumentsAndResult() throws Exception {
-        String objectId = "507f1f77bcf86cd799439011";
-        List<String> selectProps = Arrays.asList("name");
-        TestEntity entity = new TestEntity();
-        final var expected = entity;
+        final String objectId = "507f1f77bcf86cd799439011";
+        final List<String> selectProps = Arrays.asList("name");
+        final TestEntity expected = new TestEntity();
         when(mockCollExecutor.gett(objectId, selectProps, TestEntity.class)).thenReturn(expected);
 
         Assertions.assertSame(expected, asyncExecutor.gett(objectId, selectProps, TestEntity.class).get());
@@ -358,10 +269,87 @@ public class AsyncMongoCollectionQueryTest extends AsyncMongoCollectionExecutorT
     }
 
     @Test
+    public void testGettObjectIdSelectPropsRowTypeDelegatesArgumentsAndResult() throws Exception {
+        final ObjectId objectId = new ObjectId();
+        final List<String> selectProps = Arrays.asList("name");
+        final TestEntity expected = new TestEntity();
+        when(mockCollExecutor.gett(objectId, selectProps, TestEntity.class)).thenReturn(expected);
+
+        Assertions.assertSame(expected, asyncExecutor.gett(objectId, selectProps, TestEntity.class).get());
+
+        verify(mockCollExecutor).gett(objectId, selectProps, TestEntity.class);
+        verifyNoMoreInteractions(mockCollExecutor);
+    }
+
+    @Test
+    public void testFindFirstFilterDelegatesArgumentsAndResult() throws Exception {
+        final Document filter = new Document("status", "active");
+        final var expected = Optional.of(new Document());
+        when(mockCollExecutor.findFirst(filter)).thenReturn(expected);
+
+        Assertions.assertSame(expected, asyncExecutor.findFirst(filter).get());
+
+        verify(mockCollExecutor).findFirst(filter);
+        verifyNoMoreInteractions(mockCollExecutor);
+    }
+
+    @Test
+    public void testFindFirstFilterRowTypeDelegatesArgumentsAndResult() throws Exception {
+        final Document filter = new Document("status", "active");
+        final var expected = Optional.of(new TestEntity());
+        when(mockCollExecutor.findFirst(filter, TestEntity.class)).thenReturn(expected);
+
+        Assertions.assertSame(expected, asyncExecutor.findFirst(filter, TestEntity.class).get());
+
+        verify(mockCollExecutor).findFirst(filter, TestEntity.class);
+        verifyNoMoreInteractions(mockCollExecutor);
+    }
+
+    @Test
+    public void testFindFirstSelectFilterRowTypeDelegatesArgumentsAndResult() throws Exception {
+        final Document filter = new Document("status", "active");
+        final List<String> sel = Arrays.asList("a");
+        final var expected = Optional.of(new TestEntity());
+        when(mockCollExecutor.findFirst(sel, filter, TestEntity.class)).thenReturn(expected);
+
+        Assertions.assertSame(expected, asyncExecutor.findFirst(sel, filter, TestEntity.class).get());
+
+        verify(mockCollExecutor).findFirst(sel, filter, TestEntity.class);
+        verifyNoMoreInteractions(mockCollExecutor);
+    }
+
+    @Test
+    public void testFindFirstSelectFilterSortRowTypeDelegatesArgumentsAndResult() throws Exception {
+        final Document filter = new Document("status", "active");
+        final Document sort = new Document("name", -1);
+        final List<String> sel = Arrays.asList("a");
+        final var expected = Optional.of(new TestEntity());
+        when(mockCollExecutor.findFirst(sel, filter, sort, TestEntity.class)).thenReturn(expected);
+
+        Assertions.assertSame(expected, asyncExecutor.findFirst(sel, filter, sort, TestEntity.class).get());
+
+        verify(mockCollExecutor).findFirst(sel, filter, sort, TestEntity.class);
+        verifyNoMoreInteractions(mockCollExecutor);
+    }
+
+    @Test
+    public void testFindFirstProjFilterSortRowTypeDelegatesArgumentsAndResult() throws Exception {
+        final Document proj = new Document("a", 1);
+        final Document filter = new Document("status", "active");
+        final Document sort = new Document("name", -1);
+        final var expected = Optional.of(new TestEntity());
+        when(mockCollExecutor.findFirst(proj, filter, sort, TestEntity.class)).thenReturn(expected);
+
+        Assertions.assertSame(expected, asyncExecutor.findFirst(proj, filter, sort, TestEntity.class).get());
+
+        verify(mockCollExecutor).findFirst(proj, filter, sort, TestEntity.class);
+        verifyNoMoreInteractions(mockCollExecutor);
+    }
+
+    @Test
     public void testListFilterDelegatesArgumentsAndResult() throws Exception {
-        Document filter = new Document("status", "active");
-        List<Document> docs = Arrays.asList(new Document("a", 1));
-        final var expected = docs;
+        final Document filter = new Document("status", "active");
+        final List<Document> expected = Arrays.asList(new Document("a", 1));
         when(mockCollExecutor.list(filter)).thenReturn(expected);
 
         Assertions.assertSame(expected, asyncExecutor.list(filter).get());
@@ -371,23 +359,9 @@ public class AsyncMongoCollectionQueryTest extends AsyncMongoCollectionExecutorT
     }
 
     @Test
-    public void testListFilterOffsetCountRowTypeDelegatesArgumentsAndResult() throws Exception {
-        Document filter = new Document("status", "active");
-        List<TestEntity> es = Arrays.asList(new TestEntity());
-        final var expected = es;
-        when(mockCollExecutor.list(filter, 0, 10, TestEntity.class)).thenReturn(expected);
-
-        Assertions.assertSame(expected, asyncExecutor.list(filter, 0, 10, TestEntity.class).get());
-
-        verify(mockCollExecutor).list(filter, 0, 10, TestEntity.class);
-        verifyNoMoreInteractions(mockCollExecutor);
-    }
-
-    @Test
     public void testListFilterRowTypeDelegatesArgumentsAndResult() throws Exception {
-        Document filter = new Document("status", "active");
-        List<TestEntity> es = Arrays.asList(new TestEntity());
-        final var expected = es;
+        final Document filter = new Document("status", "active");
+        final List<TestEntity> expected = Arrays.asList(new TestEntity());
         when(mockCollExecutor.list(filter, TestEntity.class)).thenReturn(expected);
 
         Assertions.assertSame(expected, asyncExecutor.list(filter, TestEntity.class).get());
@@ -397,55 +371,22 @@ public class AsyncMongoCollectionQueryTest extends AsyncMongoCollectionExecutorT
     }
 
     @Test
-    public void testListProjFilterSortOffsetCountRowTypeDelegatesArgumentsAndResult() throws Exception {
-        Document proj = new Document("a", 1);
-        Document filter = new Document("status", "active");
-        Document sort = new Document("name", -1);
-        List<TestEntity> es = Arrays.asList(new TestEntity());
-        final var expected = es;
-        when(mockCollExecutor.list(proj, filter, sort, 0, 10, TestEntity.class)).thenReturn(expected);
+    public void testListFilterOffsetCountRowTypeDelegatesArgumentsAndResult() throws Exception {
+        final Document filter = new Document("status", "active");
+        final List<TestEntity> expected = Arrays.asList(new TestEntity());
+        when(mockCollExecutor.list(filter, 0, 10, TestEntity.class)).thenReturn(expected);
 
-        Assertions.assertSame(expected, asyncExecutor.list(proj, filter, sort, 0, 10, TestEntity.class).get());
+        Assertions.assertSame(expected, asyncExecutor.list(filter, 0, 10, TestEntity.class).get());
 
-        verify(mockCollExecutor).list(proj, filter, sort, 0, 10, TestEntity.class);
-        verifyNoMoreInteractions(mockCollExecutor);
-    }
-
-    @Test
-    public void testListProjFilterSortRowTypeDelegatesArgumentsAndResult() throws Exception {
-        Document proj = new Document("a", 1);
-        Document filter = new Document("status", "active");
-        Document sort = new Document("name", -1);
-        List<TestEntity> es = Arrays.asList(new TestEntity());
-        final var expected = es;
-        when(mockCollExecutor.list(proj, filter, sort, TestEntity.class)).thenReturn(expected);
-
-        Assertions.assertSame(expected, asyncExecutor.list(proj, filter, sort, TestEntity.class).get());
-
-        verify(mockCollExecutor).list(proj, filter, sort, TestEntity.class);
-        verifyNoMoreInteractions(mockCollExecutor);
-    }
-
-    @Test
-    public void testListSelectFilterOffsetCountRowTypeDelegatesArgumentsAndResult() throws Exception {
-        Document filter = new Document("status", "active");
-        List<String> sel = Arrays.asList("a");
-        List<TestEntity> es = Arrays.asList(new TestEntity());
-        final var expected = es;
-        when(mockCollExecutor.list(sel, filter, 0, 10, TestEntity.class)).thenReturn(expected);
-
-        Assertions.assertSame(expected, asyncExecutor.list(sel, filter, 0, 10, TestEntity.class).get());
-
-        verify(mockCollExecutor).list(sel, filter, 0, 10, TestEntity.class);
+        verify(mockCollExecutor).list(filter, 0, 10, TestEntity.class);
         verifyNoMoreInteractions(mockCollExecutor);
     }
 
     @Test
     public void testListSelectFilterRowTypeDelegatesArgumentsAndResult() throws Exception {
-        Document filter = new Document("status", "active");
-        List<String> sel = Arrays.asList("a");
-        List<TestEntity> es = Arrays.asList(new TestEntity());
-        final var expected = es;
+        final Document filter = new Document("status", "active");
+        final List<String> sel = Arrays.asList("a");
+        final List<TestEntity> expected = Arrays.asList(new TestEntity());
         when(mockCollExecutor.list(sel, filter, TestEntity.class)).thenReturn(expected);
 
         Assertions.assertSame(expected, asyncExecutor.list(sel, filter, TestEntity.class).get());
@@ -455,27 +396,24 @@ public class AsyncMongoCollectionQueryTest extends AsyncMongoCollectionExecutorT
     }
 
     @Test
-    public void testListSelectFilterSortOffsetCountRowTypeDelegatesArgumentsAndResult() throws Exception {
-        Document filter = new Document("status", "active");
-        Document sort = new Document("name", -1);
-        List<String> sel = Arrays.asList("a");
-        List<TestEntity> es = Arrays.asList(new TestEntity());
-        final var expected = es;
-        when(mockCollExecutor.list(sel, filter, sort, 0, 10, TestEntity.class)).thenReturn(expected);
+    public void testListSelectFilterOffsetCountRowTypeDelegatesArgumentsAndResult() throws Exception {
+        final Document filter = new Document("status", "active");
+        final List<String> sel = Arrays.asList("a");
+        final List<TestEntity> expected = Arrays.asList(new TestEntity());
+        when(mockCollExecutor.list(sel, filter, 0, 10, TestEntity.class)).thenReturn(expected);
 
-        Assertions.assertSame(expected, asyncExecutor.list(sel, filter, sort, 0, 10, TestEntity.class).get());
+        Assertions.assertSame(expected, asyncExecutor.list(sel, filter, 0, 10, TestEntity.class).get());
 
-        verify(mockCollExecutor).list(sel, filter, sort, 0, 10, TestEntity.class);
+        verify(mockCollExecutor).list(sel, filter, 0, 10, TestEntity.class);
         verifyNoMoreInteractions(mockCollExecutor);
     }
 
     @Test
     public void testListSelectFilterSortRowTypeDelegatesArgumentsAndResult() throws Exception {
-        Document filter = new Document("status", "active");
-        Document sort = new Document("name", -1);
-        List<String> sel = Arrays.asList("a");
-        List<TestEntity> es = Arrays.asList(new TestEntity());
-        final var expected = es;
+        final Document filter = new Document("status", "active");
+        final Document sort = new Document("name", -1);
+        final List<String> sel = Arrays.asList("a");
+        final List<TestEntity> expected = Arrays.asList(new TestEntity());
         when(mockCollExecutor.list(sel, filter, sort, TestEntity.class)).thenReturn(expected);
 
         Assertions.assertSame(expected, asyncExecutor.list(sel, filter, sort, TestEntity.class).get());
@@ -485,135 +423,52 @@ public class AsyncMongoCollectionQueryTest extends AsyncMongoCollectionExecutorT
     }
 
     @Test
-    public void testQueryFilterDelegatesArgumentsAndResult() throws Exception {
-        Document filter = new Document("status", "active");
-        Dataset ds = N.newEmptyDataset(Arrays.asList("a"));
-        final var expected = ds;
-        when(mockCollExecutor.query(filter)).thenReturn(expected);
+    public void testListSelectFilterSortOffsetCountRowTypeDelegatesArgumentsAndResult() throws Exception {
+        final Document filter = new Document("status", "active");
+        final Document sort = new Document("name", -1);
+        final List<String> sel = Arrays.asList("a");
+        final List<TestEntity> expected = Arrays.asList(new TestEntity());
+        when(mockCollExecutor.list(sel, filter, sort, 0, 10, TestEntity.class)).thenReturn(expected);
 
-        Assertions.assertSame(expected, asyncExecutor.query(filter).get());
+        Assertions.assertSame(expected, asyncExecutor.list(sel, filter, sort, 0, 10, TestEntity.class).get());
 
-        verify(mockCollExecutor).query(filter);
+        verify(mockCollExecutor).list(sel, filter, sort, 0, 10, TestEntity.class);
         verifyNoMoreInteractions(mockCollExecutor);
     }
 
     @Test
-    public void testQueryFilterOffsetCountRowTypeDelegatesArgumentsAndResult() throws Exception {
-        Document filter = new Document("status", "active");
-        Dataset ds = N.newEmptyDataset(Arrays.asList("a"));
-        final var expected = ds;
-        when(mockCollExecutor.query(filter, 0, 10, TestEntity.class)).thenReturn(expected);
+    public void testListProjFilterSortRowTypeDelegatesArgumentsAndResult() throws Exception {
+        final Document proj = new Document("a", 1);
+        final Document filter = new Document("status", "active");
+        final Document sort = new Document("name", -1);
+        final List<TestEntity> expected = Arrays.asList(new TestEntity());
+        when(mockCollExecutor.list(proj, filter, sort, TestEntity.class)).thenReturn(expected);
 
-        Assertions.assertSame(expected, asyncExecutor.query(filter, 0, 10, TestEntity.class).get());
+        Assertions.assertSame(expected, asyncExecutor.list(proj, filter, sort, TestEntity.class).get());
 
-        verify(mockCollExecutor).query(filter, 0, 10, TestEntity.class);
+        verify(mockCollExecutor).list(proj, filter, sort, TestEntity.class);
         verifyNoMoreInteractions(mockCollExecutor);
     }
 
     @Test
-    public void testQueryFilterRowTypeDelegatesArgumentsAndResult() throws Exception {
-        Document filter = new Document("status", "active");
-        Dataset ds = N.newEmptyDataset(Arrays.asList("a"));
-        final var expected = ds;
-        when(mockCollExecutor.query(filter, TestEntity.class)).thenReturn(expected);
+    public void testListProjFilterSortOffsetCountRowTypeDelegatesArgumentsAndResult() throws Exception {
+        final Document proj = new Document("a", 1);
+        final Document filter = new Document("status", "active");
+        final Document sort = new Document("name", -1);
+        final List<TestEntity> expected = Arrays.asList(new TestEntity());
+        when(mockCollExecutor.list(proj, filter, sort, 0, 10, TestEntity.class)).thenReturn(expected);
 
-        Assertions.assertSame(expected, asyncExecutor.query(filter, TestEntity.class).get());
+        Assertions.assertSame(expected, asyncExecutor.list(proj, filter, sort, 0, 10, TestEntity.class).get());
 
-        verify(mockCollExecutor).query(filter, TestEntity.class);
+        verify(mockCollExecutor).list(proj, filter, sort, 0, 10, TestEntity.class);
         verifyNoMoreInteractions(mockCollExecutor);
     }
 
-    @Test
-    public void testQueryWithProjFilterSortOffsetCountRowTypeDelegatesArgumentsAndResult() throws Exception {
-        Document proj = new Document("name", 1);
-        Document filter = new Document("k", "v");
-        Document sort = new Document("name", 1);
-        Dataset dataset = N.newEmptyDataset(Arrays.asList("id"));
-        final var expected = dataset;
-        when(mockCollExecutor.query(proj, filter, sort, 0, 5, TestEntity.class)).thenReturn(expected);
-
-        Assertions.assertSame(expected, asyncExecutor.query(proj, filter, sort, 0, 5, TestEntity.class).get());
-
-        verify(mockCollExecutor).query(proj, filter, sort, 0, 5, TestEntity.class);
-        verifyNoMoreInteractions(mockCollExecutor);
-    }
-
-    @Test
-    public void testQueryWithProjFilterSortRowTypeDelegatesArgumentsAndResult() throws Exception {
-        Document proj = new Document("name", 1);
-        Document filter = new Document("k", "v");
-        Document sort = new Document("name", 1);
-        Dataset dataset = N.newEmptyDataset(Arrays.asList("id"));
-        final var expected = dataset;
-        when(mockCollExecutor.query(proj, filter, sort, TestEntity.class)).thenReturn(expected);
-
-        Assertions.assertSame(expected, asyncExecutor.query(proj, filter, sort, TestEntity.class).get());
-
-        verify(mockCollExecutor).query(proj, filter, sort, TestEntity.class);
-        verifyNoMoreInteractions(mockCollExecutor);
-    }
-
-    @Test
-    public void testQueryWithSelectFilterOffsetCountRowTypeDelegatesArgumentsAndResult() throws Exception {
-        List<String> select = Arrays.asList("id");
-        Document filter = new Document("k", "v");
-        Dataset dataset = N.newEmptyDataset(Arrays.asList("id"));
-        final var expected = dataset;
-        when(mockCollExecutor.query(select, filter, 0, 5, TestEntity.class)).thenReturn(expected);
-
-        Assertions.assertSame(expected, asyncExecutor.query(select, filter, 0, 5, TestEntity.class).get());
-
-        verify(mockCollExecutor).query(select, filter, 0, 5, TestEntity.class);
-        verifyNoMoreInteractions(mockCollExecutor);
-    }
-
-    @Test
-    public void testQueryWithSelectFilterRowTypeDelegatesArgumentsAndResult() throws Exception {
-        List<String> select = Arrays.asList("id");
-        Document filter = new Document("k", "v");
-        Dataset dataset = N.newEmptyDataset(Arrays.asList("id"));
-        final var expected = dataset;
-        when(mockCollExecutor.query(select, filter, TestEntity.class)).thenReturn(expected);
-
-        Assertions.assertSame(expected, asyncExecutor.query(select, filter, TestEntity.class).get());
-
-        verify(mockCollExecutor).query(select, filter, TestEntity.class);
-        verifyNoMoreInteractions(mockCollExecutor);
-    }
-
-    @Test
-    public void testQueryWithSelectFilterSortOffsetCountRowTypeDelegatesArgumentsAndResult() throws Exception {
-        List<String> select = Arrays.asList("id");
-        Document filter = new Document("k", "v");
-        Document sort = new Document("k", 1);
-        Dataset dataset = N.newEmptyDataset(Arrays.asList("id"));
-        final var expected = dataset;
-        when(mockCollExecutor.query(select, filter, sort, 0, 5, TestEntity.class)).thenReturn(expected);
-
-        Assertions.assertSame(expected, asyncExecutor.query(select, filter, sort, 0, 5, TestEntity.class).get());
-
-        verify(mockCollExecutor).query(select, filter, sort, 0, 5, TestEntity.class);
-        verifyNoMoreInteractions(mockCollExecutor);
-    }
-
-    @Test
-    public void testQueryWithSelectFilterSortRowTypeDelegatesArgumentsAndResult() throws Exception {
-        List<String> select = Arrays.asList("id");
-        Document filter = new Document("k", "v");
-        Document sort = new Document("k", 1);
-        Dataset dataset = N.newEmptyDataset(Arrays.asList("id"));
-        final var expected = dataset;
-        when(mockCollExecutor.query(select, filter, sort, TestEntity.class)).thenReturn(expected);
-
-        Assertions.assertSame(expected, asyncExecutor.query(select, filter, sort, TestEntity.class).get());
-
-        verify(mockCollExecutor).query(select, filter, sort, TestEntity.class);
-        verifyNoMoreInteractions(mockCollExecutor);
-    }
+    // ---- queryFor* scalar queries ----
 
     @Test
     public void testQueryForPrimitivesDelegatesArgumentsAndResult() throws Exception {
-        Document filter = new Document("k", "v");
+        final Document filter = new Document("k", "v");
         when(mockCollExecutor.queryForBoolean("p", filter)).thenReturn(OptionalBoolean.of(true));
         when(mockCollExecutor.queryForChar("p", filter)).thenReturn(OptionalChar.of('a'));
         when(mockCollExecutor.queryForByte("p", filter)).thenReturn(OptionalByte.of((byte) 1));
@@ -648,9 +503,8 @@ public class AsyncMongoCollectionQueryTest extends AsyncMongoCollectionExecutorT
 
     @Test
     public void testQueryForDateDelegatesArgumentsAndResult() throws Exception {
-        Document filter = new Document("k", "v");
-        Date d = new Date();
-        final var expected = Nullable.of(d);
+        final Document filter = new Document("k", "v");
+        final var expected = Nullable.of(new Date());
         when(mockCollExecutor.queryForDate("p", filter)).thenReturn(expected);
 
         Assertions.assertSame(expected, asyncExecutor.queryForDate("p", filter).get());
@@ -661,20 +515,31 @@ public class AsyncMongoCollectionQueryTest extends AsyncMongoCollectionExecutorT
 
     @Test
     public void testQueryForDateWithValueTypeDelegatesArgumentsAndResult() throws Exception {
-        Document filter = new Document("k", "v");
-        java.sql.Timestamp ts = java.sql.Timestamp.from(java.time.Instant.parse("2026-01-02T03:04:05Z"));
-        final var expected = Nullable.of(ts);
-        when(mockCollExecutor.queryForDate("p", filter, java.sql.Timestamp.class)).thenReturn(expected);
+        final Document filter = new Document("k", "v");
+        final var expected = Nullable.of(Timestamp.from(Instant.parse("2026-01-02T03:04:05Z")));
+        when(mockCollExecutor.queryForDate("p", filter, Timestamp.class)).thenReturn(expected);
 
-        Assertions.assertSame(expected, asyncExecutor.queryForDate("p", filter, java.sql.Timestamp.class).get());
+        Assertions.assertSame(expected, asyncExecutor.queryForDate("p", filter, Timestamp.class).get());
 
-        verify(mockCollExecutor).queryForDate("p", filter, java.sql.Timestamp.class);
+        verify(mockCollExecutor).queryForDate("p", filter, Timestamp.class);
+        verifyNoMoreInteractions(mockCollExecutor);
+    }
+
+    @Test
+    public void testQueryForSingleValueDelegatesArgumentsAndResult() throws Exception {
+        final Document filter = new Document("k", "v");
+        final var expected = Nullable.of("hello");
+        when(mockCollExecutor.queryForSingleValue("p", filter, String.class)).thenReturn(expected);
+
+        Assertions.assertSame(expected, asyncExecutor.queryForSingleValue("p", filter, String.class).get());
+
+        verify(mockCollExecutor).queryForSingleValue("p", filter, String.class);
         verifyNoMoreInteractions(mockCollExecutor);
     }
 
     @Test
     public void testQueryForSingleNonNullDelegatesArgumentsAndResult() throws Exception {
-        Document filter = new Document("k", "v");
+        final Document filter = new Document("k", "v");
         final var expected = Optional.of("hello");
         when(mockCollExecutor.queryForSingleNonNull("p", filter, String.class)).thenReturn(expected);
 
@@ -684,15 +549,123 @@ public class AsyncMongoCollectionQueryTest extends AsyncMongoCollectionExecutorT
         verifyNoMoreInteractions(mockCollExecutor);
     }
 
+    // ---- query (Dataset) ----
+
     @Test
-    public void testQueryForSingleValueDelegatesArgumentsAndResult() throws Exception {
-        Document filter = new Document("k", "v");
-        final var expected = Nullable.of("hello");
-        when(mockCollExecutor.queryForSingleValue("p", filter, String.class)).thenReturn(expected);
+    public void testQueryFilterDelegatesArgumentsAndResult() throws Exception {
+        final Document filter = new Document("status", "active");
+        final Dataset expected = N.newEmptyDataset(Arrays.asList("a"));
+        when(mockCollExecutor.query(filter)).thenReturn(expected);
 
-        Assertions.assertSame(expected, asyncExecutor.queryForSingleValue("p", filter, String.class).get());
+        Assertions.assertSame(expected, asyncExecutor.query(filter).get());
 
-        verify(mockCollExecutor).queryForSingleValue("p", filter, String.class);
+        verify(mockCollExecutor).query(filter);
+        verifyNoMoreInteractions(mockCollExecutor);
+    }
+
+    @Test
+    public void testQueryFilterRowTypeDelegatesArgumentsAndResult() throws Exception {
+        final Document filter = new Document("status", "active");
+        final Dataset expected = N.newEmptyDataset(Arrays.asList("a"));
+        when(mockCollExecutor.query(filter, TestEntity.class)).thenReturn(expected);
+
+        Assertions.assertSame(expected, asyncExecutor.query(filter, TestEntity.class).get());
+
+        verify(mockCollExecutor).query(filter, TestEntity.class);
+        verifyNoMoreInteractions(mockCollExecutor);
+    }
+
+    @Test
+    public void testQueryFilterOffsetCountRowTypeDelegatesArgumentsAndResult() throws Exception {
+        final Document filter = new Document("status", "active");
+        final Dataset expected = N.newEmptyDataset(Arrays.asList("a"));
+        when(mockCollExecutor.query(filter, 0, 10, TestEntity.class)).thenReturn(expected);
+
+        Assertions.assertSame(expected, asyncExecutor.query(filter, 0, 10, TestEntity.class).get());
+
+        verify(mockCollExecutor).query(filter, 0, 10, TestEntity.class);
+        verifyNoMoreInteractions(mockCollExecutor);
+    }
+
+    @Test
+    public void testQueryWithSelectFilterRowTypeDelegatesArgumentsAndResult() throws Exception {
+        final List<String> select = Arrays.asList("id");
+        final Document filter = new Document("k", "v");
+        final Dataset expected = N.newEmptyDataset(Arrays.asList("id"));
+        when(mockCollExecutor.query(select, filter, TestEntity.class)).thenReturn(expected);
+
+        Assertions.assertSame(expected, asyncExecutor.query(select, filter, TestEntity.class).get());
+
+        verify(mockCollExecutor).query(select, filter, TestEntity.class);
+        verifyNoMoreInteractions(mockCollExecutor);
+    }
+
+    @Test
+    public void testQueryWithSelectFilterOffsetCountRowTypeDelegatesArgumentsAndResult() throws Exception {
+        final List<String> select = Arrays.asList("id");
+        final Document filter = new Document("k", "v");
+        final Dataset expected = N.newEmptyDataset(Arrays.asList("id"));
+        when(mockCollExecutor.query(select, filter, 0, 5, TestEntity.class)).thenReturn(expected);
+
+        Assertions.assertSame(expected, asyncExecutor.query(select, filter, 0, 5, TestEntity.class).get());
+
+        verify(mockCollExecutor).query(select, filter, 0, 5, TestEntity.class);
+        verifyNoMoreInteractions(mockCollExecutor);
+    }
+
+    @Test
+    public void testQueryWithSelectFilterSortRowTypeDelegatesArgumentsAndResult() throws Exception {
+        final List<String> select = Arrays.asList("id");
+        final Document filter = new Document("k", "v");
+        final Document sort = new Document("k", 1);
+        final Dataset expected = N.newEmptyDataset(Arrays.asList("id"));
+        when(mockCollExecutor.query(select, filter, sort, TestEntity.class)).thenReturn(expected);
+
+        Assertions.assertSame(expected, asyncExecutor.query(select, filter, sort, TestEntity.class).get());
+
+        verify(mockCollExecutor).query(select, filter, sort, TestEntity.class);
+        verifyNoMoreInteractions(mockCollExecutor);
+    }
+
+    @Test
+    public void testQueryWithSelectFilterSortOffsetCountRowTypeDelegatesArgumentsAndResult() throws Exception {
+        final List<String> select = Arrays.asList("id");
+        final Document filter = new Document("k", "v");
+        final Document sort = new Document("k", 1);
+        final Dataset expected = N.newEmptyDataset(Arrays.asList("id"));
+        when(mockCollExecutor.query(select, filter, sort, 0, 5, TestEntity.class)).thenReturn(expected);
+
+        Assertions.assertSame(expected, asyncExecutor.query(select, filter, sort, 0, 5, TestEntity.class).get());
+
+        verify(mockCollExecutor).query(select, filter, sort, 0, 5, TestEntity.class);
+        verifyNoMoreInteractions(mockCollExecutor);
+    }
+
+    @Test
+    public void testQueryWithProjFilterSortRowTypeDelegatesArgumentsAndResult() throws Exception {
+        final Document proj = new Document("name", 1);
+        final Document filter = new Document("k", "v");
+        final Document sort = new Document("name", 1);
+        final Dataset expected = N.newEmptyDataset(Arrays.asList("id"));
+        when(mockCollExecutor.query(proj, filter, sort, TestEntity.class)).thenReturn(expected);
+
+        Assertions.assertSame(expected, asyncExecutor.query(proj, filter, sort, TestEntity.class).get());
+
+        verify(mockCollExecutor).query(proj, filter, sort, TestEntity.class);
+        verifyNoMoreInteractions(mockCollExecutor);
+    }
+
+    @Test
+    public void testQueryWithProjFilterSortOffsetCountRowTypeDelegatesArgumentsAndResult() throws Exception {
+        final Document proj = new Document("name", 1);
+        final Document filter = new Document("k", "v");
+        final Document sort = new Document("name", 1);
+        final Dataset expected = N.newEmptyDataset(Arrays.asList("id"));
+        when(mockCollExecutor.query(proj, filter, sort, 0, 5, TestEntity.class)).thenReturn(expected);
+
+        Assertions.assertSame(expected, asyncExecutor.query(proj, filter, sort, 0, 5, TestEntity.class).get());
+
+        verify(mockCollExecutor).query(proj, filter, sort, 0, 5, TestEntity.class);
         verifyNoMoreInteractions(mockCollExecutor);
     }
 }

@@ -78,18 +78,6 @@ public class ExceptionContractTest extends TestBase {
         verifyNoInteractions(v1Client, v2Client);
     }
 
-    public static class EntityWithoutId {
-        private String name;
-
-        public String getName() {
-            return name;
-        }
-
-        public void setName(final String name) {
-            this.name = name;
-        }
-    }
-
     @Test
     void consumedV1BuilderChecksStateBeforeArgumentsOrValueConversion() {
         final var builder = com.landawn.abacus.da.aws.dynamodb.DynamoDBExecutor.Filters.builder();
@@ -163,5 +151,17 @@ public class ExceptionContractTest extends TestBase {
         when(result.getSchema()).thenReturn(Schema.of(Field.of("value", StandardSQLTypeName.INT64)));
         assertThrows(ArithmeticException.class, () -> BigQueryExecutor.toList(result, Object[].class));
         assertThrows(ArithmeticException.class, () -> BigQueryExecutor.extractData(result, Object[].class));
+    }
+
+    public static class EntityWithoutId {
+        private String name;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
     }
 }

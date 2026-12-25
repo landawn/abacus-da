@@ -1,3 +1,17 @@
+/*
+ * Copyright (C) 2026 HaiYang Li
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except
+ * in compliance with the License. You may obtain a copy of the License at
+ *
+ * https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software distributed under the License
+ * is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
+ * or implied. See the License for the specific language governing permissions and limitations under
+ * the License.
+ */
+
 package com.landawn.abacus.da.cassandra;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -7,7 +21,10 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
+import java.lang.reflect.ParameterizedType;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.time.LocalTime;
@@ -22,59 +39,45 @@ import java.util.Optional;
 import java.util.SequencedCollection;
 import java.util.SequencedMap;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CopyOnWriteArraySet;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import com.datastax.oss.driver.api.core.CqlIdentifier;
+import com.datastax.oss.driver.api.core.cql.ColumnDefinition;
+import com.datastax.oss.driver.api.core.cql.ColumnDefinitions;
+import com.datastax.oss.driver.api.core.cql.Row;
+import com.datastax.oss.driver.api.core.type.DataTypes;
 import com.landawn.abacus.da.JsonBuffers;
 import com.landawn.abacus.exception.ParsingException;
+import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.type.TypeFactory;
 import com.landawn.abacus.util.ImmutableCollection;
 
 class CassandraContainersTest {
 
-    private record CodecValues<T>(Map<Integer, List<? extends Number>> groups, Set<ByteBuffer> tokens, Iterable<String> text, ArrayList<String> names,
-            List<T> unknown) {
+    // ---- singleElementType, asDeclaredContainer ----
+
+    @Test
+    void optionalDoesNotHideUnboundedSingletonRecursion() {
+        assertThrows(IllegalArgumentException.class, () -> CassandraContainers.singleElementType(Type.of(Recursive.class)));
     }
 
     @Test
-    void registeredCodecTypeChecksInspectAllKnownArgumentsWithoutConsumingAnIterable() throws NoSuchFieldException {
-        final var groups = CodecValues.class.getDeclaredField("groups").getGenericType();
-        final var tokens = CodecValues.class.getDeclaredField("tokens").getGenericType();
-        final var text = CodecValues.class.getDeclaredField("text").getGenericType();
-        assertTrue(CassandraContainers.membersMatch(groups, Map.of(1, List.of(), 2, List.of(1, 2L))));
-        assertFalse(CassandraContainers.membersMatch(groups, Map.of(1L, List.of(1))));
-        assertFalse(CassandraContainers.membersMatch(groups, Map.of(1, List.of(2, "3"))));
-        assertFalse(CassandraContainers.membersMatch(groups, Map.of(1, Set.of(2))));
-        assertTrue(CassandraContainers.membersMatch(tokens, Set.of(ByteBuffer.allocate(0))));
-        assertFalse(CassandraContainers.membersMatch(tokens, Set.of("x")));
-        assertTrue(CassandraContainers.membersMatch(List.class, List.of("x", 2)));
-        assertTrue(CassandraContainers.membersMatch(text, (Iterable<String>) () -> {
-            throw new AssertionError("Unexpected traversal");
-        }));
-        assertFalse(CassandraContainers.membersMatch(text, List.of(3)));
-        assertTrue(CassandraContainers.membersMatch(tokens, null));
+    void asDeclaredContainerDetectsForwardingTreeMapCollisions() {
+        final Map<String, Object> distinctCaseKeys = new LinkedHashMap<>();
+        distinctCaseKeys.put("abc", 1);
+        distinctCaseKeys.put("ABC", 2);
+        final Type<?> targetType = ParserUtil.getBeanInfo(ForwardingMapHolder.class).getPropInfo("map").type;
+        assertThrows(IllegalArgumentException.class, () -> CassandraContainers.asDeclaredContainer(targetType, distinctCaseKeys));
     }
 
-    @Test
-    void concreteCollectionCodecsCheckTheirDeclaredElementTypeAndLeaveOpenArgumentsToTheCodec() throws NoSuchFieldException {
-        final var names = CodecValues.class.getDeclaredField("names").getGenericType();
-        final var unknown = CodecValues.class.getDeclaredField("unknown").getGenericType();
-        assertTrue(CassandraContainers.membersMatch(names, new ArrayList<>(List.of("Elm"))));
-        assertFalse(CassandraContainers.membersMatch(names, new ArrayList<>(List.of("Elm", 7))));
-        assertFalse(CassandraContainers.membersMatch(names, List.of("Elm")));
-        assertTrue(CassandraContainers.membersMatch(unknown, List.of(7, "Elm")));
-        assertFalse(CassandraContainers.membersMatch(unknown, Set.of("Elm")));
-    }
-
-    public record UntypedValues(List<Object> data) {
-    }
-
-    @SuppressWarnings("serial")
-    public static class AmountList extends ArrayList<Number> {
-    }
+    // ---- readDeclaredText, readDeclaredJson ----
 
     @Test
     void stringCodecPreservesBareNonFiniteValuesAndBlankCollectionInput() {
@@ -94,12 +97,6 @@ class CassandraContainersTest {
         final var times = new CassandraExecutor.StringCodec<>(LocalTime.class);
         final var time = LocalTime.of(2, 3);
         assertEquals(time, times.parse(times.format(time)));
-    }
-
-    public record Part(ByteBuffer blob, byte[] bytes) {
-    }
-
-    public record Parts(Set<Part> entries, CopyOnWriteArraySet<Part> copied) {
     }
 
     @Test
@@ -131,13 +128,24 @@ class CassandraContainersTest {
         assertArrayEquals(new byte[] { 65 }, bytes.array());
     }
 
-    public record NumberFields(Map<String, Number> values, List<List<Number>> nested) {
+    @ParameterizedTest
+    @ValueSource(strings = { "a,b", "12:30:00", "http://x/y" })
+    void rawSetsKeepPlainTextAsASingleMember(final String item) {
+        assertEquals(Set.of(item), CassandraContainers.readDeclaredText(Set.class, item));
     }
 
-    @Test
-    void rawSetsKeepPlainTextAsASingleMember() {
-        for (final String item : List.of("a,b", "12:30:00", "http://x/y")) {
-            assertEquals(Set.of(item), CassandraContainers.readDeclaredText(Set.class, item));
+    @ParameterizedTest
+    @ValueSource(strings = { "[\"a\",\"b\"]", "[draft]", "[prod,us]", "[draft] notes", "[1, 2", "[1,2]", "[{}]", "[]" })
+    void bracketedTextInATextColumnStaysOneVerbatimElement(final String text) {
+        final TextColumns entity = CassandraExecutor.toEntity(textRow(text, text, text), TextColumns.class);
+
+        assertEquals(List.of(text), entity.getLs(), "List<String> <- " + text);
+        assertArrayEquals(new String[] { text }, entity.getSa(), "String[] <- " + text);
+        assertEquals(List.of(text), entity.getLc(), "List<CharSequence> <- " + text);
+
+        // Every element really has the declared element type.
+        for (final Object element : entity.getLc()) {
+            assertEquals(String.class, element.getClass(), "List<CharSequence> element <- " + text);
         }
     }
 
@@ -153,12 +161,6 @@ class CassandraContainersTest {
         assertEquals(Map.of("x", amount), CassandraContainers.readDeclaredText(Type.of("Map<String,Number>"), "x:" + exact));
         assertThrows(IllegalArgumentException.class, () -> CassandraContainers.readDeclaredText(Type.of("Map<Long,Number>"), "1:3,01:4"));
         assertThrows(IllegalArgumentException.class, () -> CassandraContainers.readDeclaredText(Type.of(Recursive.class), "[7]"));
-    }
-
-    public record FileKey(ByteBuffer data, Number amount) {
-    }
-
-    public record KeysByValue(FileKey file, Map<ByteBuffer, String> labels) {
     }
 
     @Test
@@ -181,9 +183,6 @@ class CassandraContainersTest {
         // Written buffers have no remaining bytes, so accepting both keys would discard one label.
         assertThrows(IllegalArgumentException.class, () -> CassandraContainers.readDeclaredJson(KeysByValue.class, input));
         assertThrows(IllegalArgumentException.class, () -> CassandraContainers.readDeclaredText(Type.of("Map<Long, ByteBuffer>"), "1:QQ==,01:Qg=="));
-    }
-
-    public record ScalarMembers(List<ByteBuffer> data, Optional<List<Optional<ByteBuffer>>> wrapped, ByteBuffer[] array, Set<ByteBuffer> members) {
     }
 
     @Test
@@ -237,9 +236,6 @@ class CassandraContainersTest {
         assertEquals(List.of(ByteBuffer.wrap(new byte[] { 1 }), ByteBuffer.wrap(new byte[] { 2 })), value.data());
     }
 
-    public record BinaryKeys(Map<List<ByteBuffer>, String> lists, Map<Optional<List<ByteBuffer>>, String> wrapped, Map<Optional<ByteBuffer>, String> values) {
-    }
-
     @Test
     void binaryLeafKeysKeepLiteralBase64WhileNullCompositeKeysStayAbsent() {
         final String json = """
@@ -258,9 +254,6 @@ class CassandraContainersTest {
             assertEquals(written ? 3 : 0, bytes.position());
             assertArrayEquals(Base64.getDecoder().decode("null"), bytes.array());
         }
-    }
-
-    public record BinarySet(Set<ByteBuffer> values) {
     }
 
     @Test
@@ -310,28 +303,12 @@ class CassandraContainersTest {
         assertThrows(IllegalArgumentException.class, () -> CassandraContainers.readDeclaredText(list, "[\"not base64!\"]"));
     }
 
-    public static class Parent {
-        public Child child;
-        public ByteBuffer data;
-    }
-
-    public static class Child {
-        public Parent parent;
-    }
-
     @Test
     void aCycleDoesNotPublishANegativeResultForAChildThatCanReachItsParent() {
         assertTrue(JsonBuffers.holdsByteBufferType(Type.of(Parent.class)));
         assertTrue(JsonBuffers.holdsByteBufferType(Type.of(Child.class)));
         final Child child = (Child) CassandraContainers.readDeclaredText(Child.class, "{\"parent\":{\"data\":\"QQ==\"}}");
         assertEquals(ByteBuffer.wrap(new byte[] { 65 }), child.parent.data);
-    }
-
-    @SuppressWarnings("serial")
-    public static class Shift<K, V> extends LinkedHashMap<K, Shift<V, ByteBuffer>> {
-    }
-
-    public record Layers(Shift<String, String> tree) {
     }
 
     @Test
@@ -358,15 +335,6 @@ class CassandraContainersTest {
         assertEquals(ByteBuffer.wrap(new byte[] { 65, 66 }), decoded);
     }
 
-    @SuppressWarnings("serial")
-    public static class Recursive extends ArrayList<Optional<Recursive>> {
-    }
-
-    @Test
-    void optionalDoesNotHideUnboundedSingletonRecursion() {
-        assertThrows(IllegalArgumentException.class, () -> CassandraContainers.singleElementType(Type.of(Recursive.class)));
-    }
-
     @Test
     void setsInsideAnArrayHashEachReadableBufferBeforeInsertion() {
         final Type<?> type = TypeFactory.getType("Map<String, Set<ByteBuffer>>[]");
@@ -379,17 +347,6 @@ class CassandraContainersTest {
     void aNestedGenericMapBehindAnArrayKeepsItsOwnBinaryElementType() {
         final var nested = (NestedArray) CassandraContainers.readDeclaredText(NestedArray.class, "{\"arrays\":{\"1\":[{\"2\":\"QQ==\"}]}}");
         assertEquals(ByteBuffer.wrap(new byte[] { 65 }), nested.arrays().get(1L)[0].get(2L));
-    }
-
-    @SuppressWarnings("serial")
-    public static class Flip<V, K> extends LinkedHashMap<K, V> {
-    }
-
-    public record NestedArray(Flip<Flip<ByteBuffer, Long>[], Long> arrays) {
-    }
-
-    public record BinaryContainers(ArrayBlockingQueue<ByteBuffer> queue, CopyOnWriteArraySet<ByteBuffer> unique, ImmutableCollection<ByteBuffer> immutable,
-            SequencedCollection<ByteBuffer> ordered, SequencedMap<Long, ByteBuffer> indexed) {
     }
 
     @Test
@@ -407,27 +364,60 @@ class CassandraContainersTest {
         assertEquals(values, List.copyOf(data.indexed().values()));
     }
 
+    // ---- membersMatch ----
+
     @Test
-    void blobTextAndByteConversionPreserveSlicesAndMarks() {
-        final byte[] bytes = { 0, 65, 66, 0 };
-        final ByteBuffer direct = ByteBuffer.allocateDirect(bytes.length).put(bytes).flip();
-
-        for (final ByteBuffer buffer : List.of(direct, ByteBuffer.wrap(bytes), ByteBuffer.wrap(bytes).asReadOnlyBuffer())) {
-            buffer.position(1).mark().limit(3);
-            assertEquals("QUI=", CassandraValues.blobText(buffer));
-            assertEquals("QUI=", CassandraValues.blobText(buffer.slice()));
-            assertArrayEquals(new byte[] { 65, 66 }, CassandraValues.convertBlob(buffer, byte[].class));
-            assertEquals(1, buffer.position());
-            assertEquals(3, buffer.limit());
-            assertEquals(1, buffer.reset().position());
-        }
-
-        final byte[] full = { 65, 66 };
-        assertEquals("QUI=", CassandraValues.blobText(ByteBuffer.wrap(full)));
-        final byte[] copy = CassandraValues.convertBlob(ByteBuffer.wrap(full), byte[].class);
-        copy[0] = 0;
-        assertEquals(65, full[0]);
+    void registeredCodecTypeChecksInspectAllKnownArgumentsWithoutConsumingAnIterable() throws NoSuchFieldException {
+        final var groups = CodecValues.class.getDeclaredField("groups").getGenericType();
+        final var tokens = CodecValues.class.getDeclaredField("tokens").getGenericType();
+        final var text = CodecValues.class.getDeclaredField("text").getGenericType();
+        assertTrue(CassandraContainers.membersMatch(groups, Map.of(1, List.of(), 2, List.of(1, 2L))));
+        assertFalse(CassandraContainers.membersMatch(groups, Map.of(1L, List.of(1))));
+        assertFalse(CassandraContainers.membersMatch(groups, Map.of(1, List.of(2, "3"))));
+        assertFalse(CassandraContainers.membersMatch(groups, Map.of(1, Set.of(2))));
+        assertTrue(CassandraContainers.membersMatch(tokens, Set.of(ByteBuffer.allocate(0))));
+        assertFalse(CassandraContainers.membersMatch(tokens, Set.of("x")));
+        assertTrue(CassandraContainers.membersMatch(List.class, List.of("x", 2)));
+        assertTrue(CassandraContainers.membersMatch(text, (Iterable<String>) () -> {
+            throw new AssertionError("Unexpected traversal");
+        }));
+        assertFalse(CassandraContainers.membersMatch(text, List.of(3)));
+        assertTrue(CassandraContainers.membersMatch(tokens, null));
     }
+
+    @Test
+    void concreteCollectionCodecsCheckTheirDeclaredElementTypeAndLeaveOpenArgumentsToTheCodec() throws NoSuchFieldException {
+        final var names = CodecValues.class.getDeclaredField("names").getGenericType();
+        final var unknown = CodecValues.class.getDeclaredField("unknown").getGenericType();
+        assertTrue(CassandraContainers.membersMatch(names, new ArrayList<>(List.of("Elm"))));
+        assertFalse(CassandraContainers.membersMatch(names, new ArrayList<>(List.of("Elm", 7))));
+        assertFalse(CassandraContainers.membersMatch(names, List.of("Elm")));
+        assertTrue(CassandraContainers.membersMatch(unknown, List.of(7, "Elm")));
+        assertFalse(CassandraContainers.membersMatch(unknown, Set.of("Elm")));
+    }
+
+    @Test
+    void membersMatchShortCircuitsObjectObjectMap() {
+        final ParameterizedType objectMap = new ParameterizedType() {
+            @Override
+            public java.lang.reflect.Type[] getActualTypeArguments() {
+                return new java.lang.reflect.Type[] { Object.class, Object.class };
+            }
+
+            @Override
+            public java.lang.reflect.Type getRawType() {
+                return Map.class;
+            }
+
+            @Override
+            public java.lang.reflect.Type getOwnerType() {
+                return null;
+            }
+        };
+        assertTrue(CassandraContainers.membersMatch(objectMap, Map.of("k", 1, 2, "v")));
+    }
+
+    // ---- convertElements, convertEntries, checkMapSize ----
 
     @Test
     void unchangedInputsAreReusedAndChangedMapsPreserveAllDistinctKeys() {
@@ -445,19 +435,7 @@ class CassandraContainersTest {
         assertEquals(2, map.size());
     }
 
-    @Test
-    void arraysAndIterablesAreCopiedIntoAListOfTheirElements() {
-        assertEquals(List.of(1, 2), CassandraContainers.listOfElements(new int[] { 1, 2 }));
-        assertEquals(List.of("a", "b"), CassandraContainers.listOfElements(new String[] { "a", "b" }));
-        assertEquals(List.of("a", "b"), CassandraContainers.listOfElements((Iterable<String>) () -> List.of("a", "b").iterator()));
-        assertEquals(List.of(), CassandraContainers.listOfElements(new Object[0]));
-        final List<Object> withNull = CassandraContainers.listOfElements(new String[] { null });
-        assertTrue(withNull.add("b"));
-        assertEquals(Arrays.asList(null, "b"), withNull);
-        assertTrue(CassandraContainers.isNonByteArray(new int[0]));
-        assertFalse(CassandraContainers.isNonByteArray(new byte[0]));
-        assertFalse(CassandraContainers.isNonByteArray(null));
-    }
+    // ---- isMapAsOneElementOf, isNonByteArray, listOfElements, appendCqlLiteral ----
 
     @Test
     void aMapIsTheOneElementOfATextOrMapContainerOnly() {
@@ -474,6 +452,20 @@ class CassandraContainersTest {
     }
 
     @Test
+    void arraysAndIterablesAreCopiedIntoAListOfTheirElements() {
+        assertEquals(List.of(1, 2), CassandraContainers.listOfElements(new int[] { 1, 2 }));
+        assertEquals(List.of("a", "b"), CassandraContainers.listOfElements(new String[] { "a", "b" }));
+        assertEquals(List.of("a", "b"), CassandraContainers.listOfElements((Iterable<String>) () -> List.of("a", "b").iterator()));
+        assertEquals(List.of(), CassandraContainers.listOfElements(new Object[0]));
+        final List<Object> withNull = CassandraContainers.listOfElements(new String[] { null });
+        assertTrue(withNull.add("b"));
+        assertEquals(Arrays.asList(null, "b"), withNull);
+        assertTrue(CassandraContainers.isNonByteArray(new int[0]));
+        assertFalse(CassandraContainers.isNonByteArray(new byte[0]));
+        assertFalse(CassandraContainers.isNonByteArray(null));
+    }
+
+    @Test
     void cqlLiteralSyntaxFollowsTheContainerKindAndFormatsScalarsWithTheCallback() {
         final Map<Object, Object> map = new LinkedHashMap<>();
         map.put("k", Collections.singletonList(null));
@@ -484,5 +476,146 @@ class CassandraContainersTest {
         CassandraContainers.appendCqlLiteral(sb, value, scalar -> "<" + scalar + ">");
 
         assertEquals("=[[],{<k>:[NULL],<2>:{<s>}},{},{},<3>]", sb.toString());
+    }
+
+    // ---- Helpers & fixtures ----
+
+    private static Row textRow(final String... values) {
+        final String[] names = { "ls", "sa", "lc" };
+        final ColumnDefinitions definitions = mock(ColumnDefinitions.class);
+        when(definitions.size()).thenReturn(values.length);
+
+        for (int i = 0; i < values.length; i++) {
+            final ColumnDefinition column = mock(ColumnDefinition.class);
+            when(definitions.get(i)).thenReturn(column);
+            when(column.getName()).thenReturn(CqlIdentifier.fromInternal(names[i]));
+            when(column.getType()).thenReturn(DataTypes.TEXT);
+        }
+
+        final Row row = mock(Row.class);
+        when(row.getColumnDefinitions()).thenReturn(definitions);
+
+        for (int i = 0; i < values.length; i++) {
+            when(row.getObject(i)).thenReturn(values[i]);
+        }
+
+        return row;
+    }
+
+    private record CodecValues<T>(Map<Integer, List<? extends Number>> groups, Set<ByteBuffer> tokens, Iterable<String> text, ArrayList<String> names,
+            List<T> unknown) {
+    }
+
+    public record UntypedValues(List<Object> data) {
+    }
+
+    @SuppressWarnings("serial")
+    public static class AmountList extends ArrayList<Number> {
+    }
+
+    public record Part(ByteBuffer blob, byte[] bytes) {
+    }
+
+    public record Parts(Set<Part> entries, CopyOnWriteArraySet<Part> copied) {
+    }
+
+    public record NumberFields(Map<String, Number> values, List<List<Number>> nested) {
+    }
+
+    public record FileKey(ByteBuffer data, Number amount) {
+    }
+
+    public record KeysByValue(FileKey file, Map<ByteBuffer, String> labels) {
+    }
+
+    public record ScalarMembers(List<ByteBuffer> data, Optional<List<Optional<ByteBuffer>>> wrapped, ByteBuffer[] array, Set<ByteBuffer> members) {
+    }
+
+    public record BinaryKeys(Map<List<ByteBuffer>, String> lists, Map<Optional<List<ByteBuffer>>, String> wrapped, Map<Optional<ByteBuffer>, String> values) {
+    }
+
+    public record BinarySet(Set<ByteBuffer> values) {
+    }
+
+    public static class Parent {
+        public Child child;
+        public ByteBuffer data;
+    }
+
+    public static class Child {
+        public Parent parent;
+    }
+
+    @SuppressWarnings("serial")
+    public static class Shift<K, V> extends LinkedHashMap<K, Shift<V, ByteBuffer>> {
+    }
+
+    public record Layers(Shift<String, String> tree) {
+    }
+
+    @SuppressWarnings("serial")
+    public static class Recursive extends ArrayList<Optional<Recursive>> {
+    }
+
+    @SuppressWarnings("serial")
+    public static class Flip<V, K> extends LinkedHashMap<K, V> {
+    }
+
+    public record NestedArray(Flip<Flip<ByteBuffer, Long>[], Long> arrays) {
+    }
+
+    public record BinaryContainers(ArrayBlockingQueue<ByteBuffer> queue, CopyOnWriteArraySet<ByteBuffer> unique, ImmutableCollection<ByteBuffer> immutable,
+            SequencedCollection<ByteBuffer> ordered, SequencedMap<Long, ByteBuffer> indexed) {
+    }
+
+    public static class TextColumns {
+        private List<String> ls;
+        private String[] sa;
+        private List<CharSequence> lc;
+
+        public List<String> getLs() {
+            return ls;
+        }
+
+        public void setLs(final List<String> ls) {
+            this.ls = ls;
+        }
+
+        public String[] getSa() {
+            return sa;
+        }
+
+        public void setSa(final String[] sa) {
+            this.sa = sa;
+        }
+
+        public List<CharSequence> getLc() {
+            return lc;
+        }
+
+        public void setLc(final List<CharSequence> lc) {
+            this.lc = lc;
+        }
+    }
+
+    public static final class CaseInsensitiveForwardingMap<K, V> extends TreeMap<K, V> {
+        private static final long serialVersionUID = 1L;
+
+        @SuppressWarnings("unchecked")
+        public CaseInsensitiveForwardingMap() {
+            super((a, b) -> String.CASE_INSENSITIVE_ORDER.compare(String.valueOf(a), String.valueOf(b)));
+        }
+    }
+
+    public static class ForwardingMapHolder {
+        private CaseInsensitiveForwardingMap<String, Object> map;
+
+        public CaseInsensitiveForwardingMap<String, Object> getMap() {
+            return map;
+        }
+
+        public void setMap(final CaseInsensitiveForwardingMap<String, Object> map) {
+            this.map = map;
+        }
     }
 }

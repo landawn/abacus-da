@@ -4,6 +4,8 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -16,6 +18,8 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.util.AbstractCollection;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -33,12 +37,24 @@ import org.apache.hadoop.hbase.TableName;
 import org.apache.hadoop.hbase.client.Admin;
 import org.apache.hadoop.hbase.client.Connection;
 import org.apache.hadoop.hbase.client.Delete;
+import org.apache.hadoop.hbase.client.Durability;
+import org.apache.hadoop.hbase.client.Get;
+import org.apache.hadoop.hbase.client.Put;
 import org.apache.hadoop.hbase.client.Result;
 import org.apache.hadoop.hbase.client.ResultScanner;
+import org.apache.hadoop.hbase.client.RowMutations;
+import org.apache.hadoop.hbase.client.Scan;
 import org.apache.hadoop.hbase.client.Table;
+import org.apache.hadoop.hbase.client.coprocessor.Batch;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.mockito.ArgumentCaptor;
+
+import com.google.protobuf.Descriptors;
+import com.google.protobuf.Message;
+import com.google.protobuf.Service;
+import com.google.protobuf.StringValue;
 
 import com.landawn.abacus.annotation.AccessFieldByMethod;
 import com.landawn.abacus.annotation.Column;
@@ -46,9 +62,11 @@ import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.annotation.JsonXmlField;
 import com.landawn.abacus.da.hbase.annotation.ColumnFamily;
 import com.landawn.abacus.util.BiMap;
+import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.ImmutableBiMap;
 import com.landawn.abacus.util.ImmutableMap;
 import com.landawn.abacus.util.ImmutableSet;
+import com.landawn.abacus.util.u;
 
 class HBaseRowKeyIdentityTest {
     private static final BigDecimal EXACT = new BigDecimal("99999999999999999999.99999999");
@@ -98,6 +116,124 @@ class HBaseRowKeyIdentityTest {
         assertEquals("[\"a\", 1]", Bytes.toString(HBaseExecutor.toRowKeyBytes(List.of("a", 1))));
         assertEquals("[]", Bytes.toString(HBaseExecutor.toRowKeyBytes(new String[0])));
         assertEquals("[1, 2]", Bytes.toString(HBaseExecutor.toRowKeyBytes(new int[] { 1, 2 })));
+    }
+
+    @Test
+    void hbaseOperationPassedAsRowKeyIsRejected() {
+        final Object anyGet = AnyGet.of("r1");
+        final Object anyDelete = AnyDelete.of("r1");
+        final Object anyPut = AnyPut.of("r1").addColumn("cf", "q", "v");
+        final Object get = new Get(Bytes.toBytes("r1"));
+
+        final List<Executable> rejected = new ArrayList<>();
+        for (final Object op : Arrays.asList(anyGet, anyDelete, anyPut, AnyScan.create(), AnyRowMutations.of("r1"), get, new Delete(Bytes.toBytes("r1")),
+                new Scan(), new RowMutations(Bytes.toBytes("r1")))) {
+            rejected.add(() -> assertTrue(
+                    assertThrows(IllegalArgumentException.class, () -> HBaseExecutor.toRowKeyBytes(op)).getMessage().contains(op.getClass().getSimpleName()),
+                    op.getClass().getName()));
+        }
+
+        rejected.add(() -> assertThrows(IllegalArgumentException.class, () -> AnyGet.of(anyGet)));
+        rejected.add(() -> assertThrows(IllegalArgumentException.class, () -> AnyDelete.of(anyDelete)));
+        rejected.add(() -> assertThrows(IllegalArgumentException.class, () -> AnyPut.of(anyPut)));
+        rejected.add(() -> assertThrows(IllegalArgumentException.class, () -> AnyIncrement.of(get)));
+        rejected.add(() -> assertThrows(IllegalArgumentException.class, () -> AnyAppend.of(anyGet)));
+        rejected.add(() -> assertThrows(IllegalArgumentException.class, () -> AnyScan.create().withStartRow(anyGet)));
+        rejected.add(() -> assertThrows(IllegalArgumentException.class, () -> AnyScan.create().withStopRow(get)));
+        rejected.add(() -> assertThrows(IllegalArgumentException.class, () -> AnyScan.create().setRowPrefixFilter(anyPut)));
+        rejected.add(() -> assertEquals("r1", Bytes.toString(HBaseExecutor.toRowKeyBytes("r1"))));
+        rejected.add(() -> assertEquals("12", Bytes.toString(HBaseExecutor.toRowKeyBytes(12))));
+        assertAll(rejected);
+    }
+
+    @Test
+    void everyObjectRowKeyEntryPointRejectsAnOperation() throws Exception {
+        final Connection conn = mock(Connection.class);
+        final Table table = mock(Table.class);
+        when(conn.getTable(any(TableName.class))).thenReturn(table);
+
+        final HBaseExecutor executor = new HBaseExecutor(conn);
+        final HBaseExecutor.HBaseMapper<TextRow, Object> mapper = executor.mapper(TextRow.class, "t", null);
+        final Object op = AnyGet.of("r1");
+        final Object get = new Get(Bytes.toBytes("r1"));
+        final byte[] cf = Bytes.toBytes("cf");
+        final Durability durability = Durability.SYNC_WAL;
+        final Batch.Call<Service, Object> call = s -> null;
+        final Batch.Callback<Object> callback = (region, row, value) -> {
+        };
+        final Batch.Callback<Message> messageCallback = (region, row, value) -> {
+        };
+        final Descriptors.MethodDescriptor method = mock(Descriptors.MethodDescriptor.class);
+        final Message request = StringValue.of("req");
+        final Message prototype = StringValue.of("resp");
+
+        final List<Executable> entryPoints = Arrays.asList(() -> executor.exists("t", op), () -> executor.get("t", op),
+                () -> executor.get("t", get, TextRow.class), () -> executor.delete("t", get), () -> executor.incrementColumnValue("t", op, "cf", "q", 1L),
+                () -> executor.incrementColumnValue("t", get, "cf", "q", 1L, durability), () -> executor.incrementColumnValue("t", op, cf, cf, 1L),
+                () -> executor.incrementColumnValue("t", get, cf, cf, 1L, durability), () -> executor.coprocessorService("t", op),
+                () -> executor.coprocessorService("t", Service.class, op, "z", call),
+                () -> executor.coprocessorService("t", Service.class, "a", get, call, callback),
+                () -> executor.batchCoprocessorService("t", method, request, op, "z", prototype),
+                () -> executor.batchCoprocessorService("t", method, request, "a", get, prototype, messageCallback), () -> mapper.exists(op),
+                () -> mapper.exists(Arrays.asList("r0", get)), () -> mapper.get(op), () -> mapper.get(Arrays.asList("r0", get)),
+                () -> mapper.deleteByRowKey(op), () -> mapper.deleteByRowKey(Arrays.asList("r0", get)), () -> mapper.incrementColumnValue(op, "cf", "q", 1L),
+                () -> mapper.incrementColumnValue(get, "cf", "q", 1L, durability), () -> mapper.incrementColumnValue(op, cf, cf, 1L),
+                () -> mapper.incrementColumnValue(get, cf, cf, 1L, durability), () -> mapper.coprocessorService(op),
+                () -> mapper.coprocessorService(Service.class, op, "z", call), () -> mapper.coprocessorService(Service.class, "a", get, call, callback),
+                () -> mapper.batchCoprocessorService(method, request, op, "z", prototype),
+                () -> mapper.batchCoprocessorService(method, request, "a", get, prototype, messageCallback));
+
+        final byte[] raw = Bytes.toBytes("r1");
+        final List<Executable> checks = new ArrayList<>();
+        for (int i = 0; i < entryPoints.size(); i++) {
+            final Executable entryPoint = entryPoints.get(i);
+            final String name = "entry point #" + i;
+            checks.add(() -> assertTrue(assertThrows(IllegalArgumentException.class, entryPoint, name).getMessage().contains("as a row key"), name));
+        }
+        checks.add(() -> assertSame(raw, HBaseExecutor.toRowKeyBytes(raw)));
+        checks.add(() -> assertEquals("r1", Bytes.toString(HBaseExecutor.toRowKeyBytes(ByteBuffer.wrap(raw)))));
+        checks.add(() -> assertEquals("r1", Bytes.toString(HBaseExecutor.toRowKeyBytes(u.Optional.of("r1")))));
+        checks.add(() -> assertEquals("7", Bytes.toString(HBaseExecutor.toRowKeyBytes(7L))));
+        checks.add(() -> assertNull(HBaseExecutor.toRowKeyBytes(null)));
+        checks.add(() -> assertNull(HBaseExecutor.toRowKeyBytes(Optional.empty())));
+        assertAll(checks);
+    }
+
+    @Test
+    void presentValueWrapperHoldingOperationIsRejectedAsRowKey() {
+        final Object get = new Get(Bytes.toBytes("r1"));
+        final Object put = new Put(Bytes.toBytes("r1"));
+        final List<Object> wrapped = Arrays.asList(Optional.of(AnyGet.of("r1")), Optional.of(get), u.Optional.of(AnyPut.of("r1")), u.Nullable.of(put),
+                Holder.of(AnyDelete.of("r1")), Optional.of(u.Optional.of(AnyScan.create())), u.Nullable.of(Holder.of(new RowMutations(Bytes.toBytes("r1")))));
+
+        final List<Executable> checks = new ArrayList<>();
+        for (final Object key : wrapped) {
+            checks.add(() -> {
+                final String message = assertThrows(IllegalArgumentException.class, () -> HBaseExecutor.toRowKeyBytes(key), key.toString()).getMessage();
+                assertTrue(message.contains("as a row key") && message.contains(key.getClass().getSimpleName()), message);
+            });
+        }
+        checks.add(() -> assertThrows(IllegalArgumentException.class, () -> AnyGet.of(Optional.of(AnyGet.of("r1")))));
+        checks.add(() -> assertThrows(IllegalArgumentException.class, () -> AnyPut.of(u.Nullable.of(put))));
+        checks.add(() -> assertThrows(IllegalArgumentException.class, () -> AnyDelete.of(Holder.of(AnyDelete.of("r1")))));
+        checks.add(() -> assertThrows(IllegalArgumentException.class, () -> AnyScan.create().withStartRow(u.Optional.of(get))));
+        checks.add(() -> assertEquals("r1", Bytes.toString(HBaseExecutor.toRowKeyBytes(Optional.of("r1")))));
+        checks.add(() -> assertEquals("r1", Bytes.toString(HBaseExecutor.toRowKeyBytes(u.Nullable.of("r1")))));
+        checks.add(() -> assertEquals("r1", Bytes.toString(HBaseExecutor.toRowKeyBytes(Holder.of(Optional.of("r1"))))));
+        checks.add(() -> assertEquals("7", Bytes.toString(HBaseExecutor.toRowKeyBytes(u.Optional.of(7L)))));
+        checks.add(() -> assertEquals("r1", Bytes.toString(AnyGet.of(Optional.of("r1")).val().getRow())));
+        checks.add(() -> assertNull(HBaseExecutor.toRowKeyBytes(u.Nullable.of((Object) null))));
+        checks.add(() -> assertNull(HBaseExecutor.toRowKeyBytes(Holder.of(null))));
+        checks.add(() -> assertNull(HBaseExecutor.toRowKeyBytes(u.Optional.empty())));
+        assertAll(checks);
+    }
+
+    @Test
+    void wrappedByteArrayRowKeyIsCallersArray() {
+        final byte[] key = Bytes.toBytes("row1");
+        assertSame(key, AnyPut.of(Optional.of(key), true).getRow());
+        assertSame(key, AnyPut.of(Holder.of(u.Nullable.of(key)), 5L, true).getRow());
+        assertSame(key, AnyGet.of(Optional.of(key)).getRow());
     }
 
     @Test

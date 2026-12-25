@@ -1,36 +1,118 @@
+/*
+ * Copyright (C) 2026 HaiYang Li
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except
+ * in compliance with the License. You may obtain a copy of the License at
+ *
+ * https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software distributed under the License
+ * is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
+ * or implied. See the License for the specific language governing permissions and limitations under
+ * the License.
+ */
+
 package com.landawn.abacus.da.cassandra;
 
+import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.PSC;
+import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.net.InetAddress;
+import java.sql.Timestamp;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Calendar;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Date;
+import java.util.Deque;
 import java.util.HashMap;
+import java.util.Hashtable;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.PriorityQueue;
+import java.util.Queue;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.ConcurrentSkipListSet;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 
 import com.datastax.driver.core.LocalDate;
+import com.datastax.oss.driver.api.core.CqlSession;
+import com.datastax.oss.driver.api.core.context.DriverContext;
+import com.datastax.oss.driver.api.core.cql.AsyncResultSet;
+import com.datastax.oss.driver.api.core.cql.BoundStatement;
+import com.datastax.oss.driver.api.core.cql.ColumnDefinitions;
+import com.datastax.oss.driver.api.core.cql.PreparedStatement;
+import com.datastax.oss.driver.api.core.cql.Row;
+import com.datastax.oss.driver.api.core.cql.Statement;
+import com.datastax.oss.driver.api.core.type.codec.registry.CodecRegistry;
+import com.datastax.oss.driver.internal.core.cql.SinglePageResultSet;
+import com.landawn.abacus.annotation.AccessFieldByMethod;
 import com.landawn.abacus.annotation.Column;
+import com.landawn.abacus.annotation.Entity;
 import com.landawn.abacus.annotation.Id;
+import com.landawn.abacus.annotation.JsonXmlField;
+import com.landawn.abacus.annotation.Table;
+import com.landawn.abacus.da.DottedPaths;
 import com.landawn.abacus.da.entity.Users;
 import com.landawn.abacus.exception.DuplicateResultException;
+import com.landawn.abacus.parser.ParserUtil;
+import com.landawn.abacus.parser.ParserUtil.BeanInfo;
+import com.landawn.abacus.parser.ParserUtil.PropInfo;
 import com.landawn.abacus.query.AbstractQueryBuilder.SP;
 import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.condition.Condition;
+import com.landawn.abacus.query.condition.Criteria;
+import com.landawn.abacus.type.Type;
+import com.landawn.abacus.util.Beans;
+import com.landawn.abacus.util.ClassUtil;
+import com.landawn.abacus.util.ContinuableFuture;
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.ImmutableList;
+import com.landawn.abacus.util.ImmutableSet;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.NamingPolicy;
+import com.landawn.abacus.util.Tuple;
 import com.landawn.abacus.util.u.Nullable;
 import com.landawn.abacus.util.u.Optional;
 import com.landawn.abacus.util.u.OptionalBoolean;
@@ -45,340 +127,705 @@ import com.landawn.abacus.util.stream.Stream;
 
 public class CassandraExecutorBaseTest extends CassandraExecutorBaseTestSupport {
 
-    @Test
-    public void testBatchDelete() {
-        // Test batch delete entities
-        TestEntity e1 = new TestEntity();
-        e1.setId(1L);
-        TestEntity e2 = new TestEntity();
-        e2.setId(2L);
-        List<TestEntity> entities = Arrays.asList(e1, e2);
-        TestResultSet result1 = executor.batchDelete(entities);
-        assertNotNull(result1);
+    // ---- valueClassName & shared static mappers ----
 
-        // Test batch delete with propNamesToDelete
-        TestResultSet result2 = executor.batchDelete(entities, Arrays.asList("name"));
-        assertNotNull(result2);
+    @Test
+    public void valueClassNameNamesInternalJdkCollectionsByInterface() {
+        assertEquals("List", CassandraExecutorBase.valueClassName(List.of(1, 2)));
+        assertEquals("List", CassandraExecutorBase.valueClassName(Collections.unmodifiableList(new ArrayList<>())));
+        assertEquals("Set", CassandraExecutorBase.valueClassName(Set.of(1)));
+        assertEquals("Map", CassandraExecutorBase.valueClassName(Map.of("a", 1)));
+        assertEquals("Collection", CassandraExecutorBase.valueClassName(Map.of("a", 1).values()));
+
+        assertEquals("ArrayList", CassandraExecutorBase.valueClassName(new ArrayList<>()));
+        assertEquals("String", CassandraExecutorBase.valueClassName("x"));
+        assertEquals("Integer", CassandraExecutorBase.valueClassName(1));
     }
 
     @Test
-    public void testBatchInsert() {
-        // Test batch insert entities
-        List<TestEntity> entities = Arrays.asList(new TestEntity(), new TestEntity());
-        TestResultSet result1 = executor.batchInsert(entities, TestBatchType.LOGGED);
-        assertNotNull(result1);
+    public void sharedMappersCollapsePresentNullToPrimitiveDefault() {
+        assertEquals(0L, CassandraExecutorBase.long_secondMapper.apply(Nullable.of((Long) null)).longValue());
+        assertEquals(0L, CassandraExecutorBase.long_secondMapper.apply(Nullable.<Long> empty()).longValue());
+        assertEquals(7L, CassandraExecutorBase.long_secondMapper.apply(Nullable.of(7L)).longValue());
 
-        // Test batch insert with props list
-        List<Map<String, Object>> propsList = new ArrayList<>();
-        propsList.add(new HashMap<>());
-        propsList.add(new HashMap<>());
+        final OptionalBoolean presentNull = CassandraExecutorBase.boolean_mapper.apply(Nullable.of((Boolean) null));
+        assertTrue(presentNull.isPresent());
+        assertEquals(false, presentNull.get());
+        assertTrue(CassandraExecutorBase.boolean_mapper.apply(Nullable.<Boolean> empty()).isEmpty());
 
-        TestResultSet result2 = executor.batchInsert(TestEntity.class, propsList, TestBatchType.LOGGED);
-        assertNotNull(result2);
+        final OptionalLong presentNullLong = CassandraExecutorBase.long_mapper.apply(Nullable.of((Long) null));
+        assertTrue(presentNullLong.isPresent());
+        assertEquals(0L, presentNullLong.get());
+        assertTrue(CassandraExecutorBase.long_mapper.apply(Nullable.<Long> empty()).isEmpty());
+        assertTrue(CassandraExecutorBase.exists_mapper.apply(Arrays.asList(new Object())));
+        assertFalse(CassandraExecutorBase.exists_mapper.apply(new ArrayList<>()));
+    }
+
+    // ---- udtBeanBinding ----
+
+    @Test
+    public void udtBeanBindingCachesRawClassStronglyAndReusesBinding() {
+        final Object driverType = new Object();
+        final var first = CassandraExecutorBase.udtBeanBinding(KeyColumnBean.class, driverType, dt -> List.of("user_id", "display_name"));
+        final var second = CassandraExecutorBase.udtBeanBinding(KeyColumnBean.class, driverType, dt -> List.of("user_id", "display_name"));
+        assertSame(first, second);
+        assertEquals("userId", first.property(0).name);
+        assertEquals("displayName", first.property(1).name);
     }
 
     @Test
-    public void testBatchInsertClausesIgnoreSemicolonsInsideRawValues() {
-        final Map<String, Object> first = new LinkedHashMap<>();
-        first.put("id", 1);
-        first.put("value", "a;b");
-        final Map<String, Object> second = new LinkedHashMap<>();
-        second.put("id", 2);
-        second.put("value", "c USING d");
+    public void driverDefinitionsWithDifferentFieldOrderKeepIndependentMappings() {
+        final Object first = new Object();
+        final Object other = new Object();
+        final var binding = CassandraExecutorBase.udtBeanBinding(Projection.class, first, ignored -> List.of("name", "unknown"));
+        final var reordered = CassandraExecutorBase.udtBeanBinding(Projection.class, other, ignored -> List.of("unknown", "name"));
 
-        final String cql = CqlBuilder.Dsl.SCCB.batchInsert(Arrays.asList(first, second)).into("events").usingTTL(60).ifNotExists().build().query();
-
-        assertEquals("BEGIN BATCH INSERT INTO events (id, value) VALUES (1, 'a;b') IF NOT EXISTS USING TTL 60;"
-                + " INSERT INTO events (id, value) VALUES (2, 'c USING d') IF NOT EXISTS USING TTL 60; APPLY BATCH", cql);
+        assertEquals("name", binding.property(0).name);
+        assertNull(reordered.property(0));
+        assertSame(binding, CassandraExecutorBase.udtBeanBinding(Projection.class, first, ignored -> {
+            throw new AssertionError("A repeated driver definition should reuse its resolved properties");
+        }));
     }
 
+    // ---- Constructor & positional SP scope ----
+
     @Test
-    public void testBatchUpdate() {
-        // Test batch update entities
-        List<TestEntity> entities = Arrays.asList(new TestEntity(), new TestEntity());
-        TestResultSet result1 = executor.batchUpdate(entities, TestBatchType.LOGGED);
-        assertNotNull(result1);
-
-        // Test batch update with propNamesToUpdate
-        TestResultSet result2 = executor.batchUpdate(entities, Arrays.asList("name"), TestBatchType.LOGGED);
-        assertNotNull(result2);
-
-        // Test batch update with props list
-        List<Map<String, Object>> propsList = new ArrayList<>();
-        propsList.add(new HashMap<>());
-        propsList.add(new HashMap<>());
-
-        TestResultSet result3 = executor.batchUpdate(TestEntity.class, propsList, TestBatchType.LOGGED);
-        assertNotNull(result3);
-
-        // Test batch update with query and parameters list
-        List<Object[]> parametersList = Arrays.asList(new Object[] { "updated1", 1L }, new Object[] { "updated2", 2L });
-
-        TestResultSet result4 = executor.batchUpdate("UPDATE test SET name = ? WHERE id = ?", parametersList, TestBatchType.LOGGED);
-        assertNotNull(result4);
-    }
-
-    // The constructor fails fast on a naming policy the prepare* methods can't render.
-    @Test
-    public void testConstructor_unsupportedNamingPolicy_throwsIAE() {
+    public void constructorRejectsUnsupportedNamingPolicy() {
         assertThrows(IllegalArgumentException.class, () -> new TestCassandraExecutor(NamingPolicy.NO_CHANGE));
     }
 
     @Test
-    public void testCount() {
-        // Test count with condition
-        long result1 = executor.count(TestEntity.class, Filters.eq("status", "active"));
-        assertEquals(0L, result1);
-
-        // Test deprecated count with query
-        long result2 = executor.count("SELECT COUNT(*) FROM test WHERE status = ?", "active");
-        assertEquals(0L, result2);
+    public void consumePositionalSpParametersReadsAndClearsAtomically() {
+        assertFalse(CassandraExecutorBase.consumePositionalSpParameters());
+        CassandraExecutorBase.withPositionalSpParameters(() -> {
+            assertTrue(CassandraExecutorBase.consumePositionalSpParameters());
+            assertFalse(CassandraExecutorBase.isPositionalSpParameters());
+            assertFalse(CassandraExecutorBase.consumePositionalSpParameters());
+            return null;
+        });
+        assertFalse(CassandraExecutorBase.isPositionalSpParameters());
     }
 
     @Test
-    public void testDelete() {
-        // Test delete entity
-        TestEntity entity = new TestEntity();
-        entity.setId(1L);
+    public void getAndGettMapThroughFetchOnlyOneOutsidePositionalSpScope() throws Exception {
+        final ScopeProbeExecutor probe = new ScopeProbeExecutor();
+        final AsyncCassandraExecutorBase<TestRow, TestResultSet, TestStatement, TestPreparedStatement, TestBatchType> async = new ScopeProbeAsync(probe);
 
-        TestResultSet result1 = executor.delete(entity);
-        assertNotNull(result1);
-
-        // Test delete with propNamesToDelete
-        TestResultSet result2 = executor.delete(entity, Arrays.asList("name"));
-        assertNotNull(result2);
-
-        // Test delete by ids
-        TestResultSet result3 = executor.delete(TestEntity.class, 1L);
-        assertNotNull(result3);
-
-        // Test delete with propNamesToDelete and ids
-        TestResultSet result4 = executor.delete(TestEntity.class, Arrays.asList("name"), 1L);
-        assertNotNull(result4);
-
-        // Test delete with condition
-        TestResultSet result5 = executor.delete(TestEntity.class, Filters.eq("id", 1L));
-        assertNotNull(result5);
-
-        // Test delete with propNamesToDelete and condition
-        TestResultSet result6 = executor.delete(TestEntity.class, Arrays.asList("name"), Filters.eq("id", 1L));
-        assertNotNull(result6);
+        probe.gettLikeShippedExecutors(TestEntity.class, Filters.eq("id", 1L));
+        async.gett(TestEntity.class, List.of("name"), Filters.eq("id", 1L)).get();
+        async.get(TestEntity.class, List.of("name"), Filters.eq("id", 1L)).get();
+        assertEquals(List.of("bind true", "map false", "bind true", "map false", "bind true", "map false"), probe.events);
+        assertNull(positionalSpThreadLocal().get());
     }
 
     @Test
-    public void testDelete_nullEntity_throwsIAE() {
-        assertThrows(IllegalArgumentException.class, () -> executor.delete((Object) null));
+    public void conditionListAndQueryMapRowsOutsidePositionalSpScope() throws Exception {
+        final ScopeProbeExecutor probe = new ScopeProbeExecutor();
+
+        probe.list(TestEntity.class, Filters.eq("id", 1L));
+        assertEquals(List.of("bind true", "map false"), probe.events);
+
+        probe.events.clear();
+        probe.list(TestEntity.class, List.of("name"), Filters.eq("id", 1L));
+        assertEquals(List.of("bind true", "map false"), probe.events);
+
+        probe.events.clear();
+        probe.query(TestEntity.class, Filters.eq("id", 1L));
+        assertEquals(List.of("bind true", "map false"), probe.events);
+
+        probe.events.clear();
+        probe.query(TestEntity.class, List.of("name"), Filters.eq("id", 1L));
+        assertEquals(List.of("bind true", "map false"), probe.events);
+
+        probe.events.clear();
+        probe.list(TestEntity.class, "SELECT * FROM test_entity WHERE id = ?", List.of(1L));
+        probe.query(TestEntity.class, "SELECT * FROM test_entity WHERE id = ?", List.of(1L));
+        assertEquals(List.of("bind false", "map false", "bind false", "map false"), probe.events);
+        assertNull(positionalSpThreadLocal().get());
     }
 
     @Test
-    public void testDelete_nullEntityWithPropNames_throwsIAE() {
-        assertThrows(IllegalArgumentException.class, () -> executor.delete((Object) null, java.util.Arrays.asList("name")));
+    public void nestedCallDuringMappingAndMappingFailureKeepPositionalSpScopeConsistent() throws Exception {
+        final ScopeProbeExecutor probe = new ScopeProbeExecutor();
+        probe.duringMapping = () -> probe.list(TestEntity.class, Filters.eq("id", 2L));
+
+        probe.list(TestEntity.class, Filters.eq("id", 1L));
+        assertEquals(List.of("bind true", "map false", "bind true", "map false", "map-after-nested false"), probe.events);
+        assertNull(positionalSpThreadLocal().get());
+
+        probe.events.clear();
+        final IllegalStateException boom = new IllegalStateException("boom");
+        probe.mappingFailure = boom;
+        assertSame(boom, assertThrows(IllegalStateException.class, () -> probe.list(TestEntity.class, Filters.eq("id", 1L))));
+        assertEquals(List.of("bind true", "map false"), probe.events);
+        assertNull(positionalSpThreadLocal().get());
+
+        CassandraExecutorBase.withPositionalSpParameters(() -> {
+            assertThrows(IllegalStateException.class, () -> CassandraExecutorBase.withoutPositionalSpParameters(() -> {
+                assertFalse(CassandraExecutorBase.isPositionalSpParameters());
+                throw boom;
+            }));
+            assertTrue(CassandraExecutorBase.isPositionalSpParameters());
+            return null;
+        });
+        assertNull(positionalSpThreadLocal().get());
+
+        assertEquals("x", CassandraExecutorBase.withoutPositionalSpParameters(() -> "x"));
+        assertNull(positionalSpThreadLocal().get());
     }
 
     @Test
-    public void testEntityToCondition_collection_compositeKey() {
-        CompositeKeyEntity a = new CompositeKeyEntity();
-        a.setUserId("u1");
-        a.setSessionId("s1");
-        CompositeKeyEntity b = new CompositeKeyEntity();
-        b.setUserId("u2");
-        b.setSessionId("s2");
+    public void asyncConditionListAndQueryMapRowsOutsidePositionalSpScope() throws Exception {
+        final ScopeProbeExecutor probe = new ScopeProbeExecutor();
+        final AsyncCassandraExecutorBase<TestRow, TestResultSet, TestStatement, TestPreparedStatement, TestBatchType> async = new ScopeProbeAsync(probe);
 
-        assertThrows(IllegalArgumentException.class,
-                () -> TestCassandraExecutor.exposedEntityToConditionCollection(CompositeKeyEntity.class, Arrays.asList(a, b)));
+        async.list(TestEntity.class, Filters.eq("id", 1L)).get();
+        async.query(TestEntity.class, Filters.eq("id", 1L)).get();
+        assertEquals(List.of("bind true", "map false", "bind true", "map false"), probe.events);
+        assertNull(positionalSpThreadLocal().get());
+    }
+
+    // ---- registerKeys, getKeyNames, getKeyNameSet & canonical key cache ----
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void registerKeysStoresAndExposesKeyNames() {
+        CassandraExecutorBase.registerKeys(TestEntity.class, Arrays.asList("id", "name"));
+
+        ImmutableList<String> keyNames = CassandraExecutorBase.getKeyNames(TestEntity.class);
+        assertTrue(keyNames.contains("id"));
+        assertTrue(keyNames.contains("name"));
     }
 
     @Test
-    public void testEntityToCondition_collection_emptyCollection_throwsIAE() {
-        assertThrows(IllegalArgumentException.class, () -> TestCassandraExecutor.exposedEntityToConditionCollection(TestEntity.class, new ArrayList<>()));
+    @SuppressWarnings("deprecation")
+    public void registerKeysRejectsNullBlankAndNonBeanClass() {
+        assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.registerKeys(TestEntity.class, Arrays.asList("id", null)));
+        assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.registerKeys(TestEntity.class, Arrays.asList("")));
+        assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.registerKeys(String.class, Arrays.asList("length")));
     }
 
     @Test
-    public void testEntityToCondition_collection_nullNonFirstEntity_throwsIAE() {
-        // batchDelete validates only the first element eagerly; the per-element guard inside
-        // entityToCondition must still reject a null later in the collection.
-        TestEntity a = new TestEntity();
-        a.setId(1L);
+    @SuppressWarnings("deprecation")
+    public void registerKeysUnknownPropertyNameThrowsIllegalArgumentExceptionNamingKey() {
+        final IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                () -> CassandraExecutorBase.registerKeys(TestEntity.class, Arrays.asList("id", "noSuchProp")));
 
-        assertThrows(IllegalArgumentException.class, () -> TestCassandraExecutor.exposedEntityToConditionCollection(TestEntity.class, Arrays.asList(a, null)));
+        assertTrue(e.getMessage().contains("noSuchProp"), e.getMessage());
+        assertTrue(e.getMessage().contains(TestEntity.class.getCanonicalName()), e.getMessage());
+        assertFalse(CassandraExecutorBase.entityKeyNamesMap.containsKey(TestEntity.class));
     }
 
     @Test
-    public void testEntityToCondition_collection_singleKey() {
-        TestEntity a = new TestEntity();
-        a.setId(1L);
-        TestEntity b = new TestEntity();
-        b.setId(2L);
-        Condition cond = TestCassandraExecutor.exposedEntityToConditionCollection(TestEntity.class, Arrays.asList(a, b));
-        assertNotNull(cond);
-        assertTrue(cond.toString().toLowerCase(Locale.ROOT).contains("in"));
+    @SuppressWarnings("deprecation")
+    public void registerKeysAcceptsPublicFieldKeyProperty() {
+        try {
+            CassandraExecutorBase.registerKeys(FieldKeyEntity.class, List.of("tenant_id", "userId"));
+            CassandraExecutorBase.registerKeys(MixedKeyEntity.class, List.of("userId", "tenantId"));
+
+            final FieldKeyEntity entity = new FieldKeyEntity();
+            entity.tenantId = "t1";
+            entity.userId = "u1";
+
+            assertAll(() -> assertEquals(List.of("tenantId", "userId"), CassandraExecutorBase.getKeyNames(FieldKeyEntity.class)),
+                    () -> assertEquals(List.of("userId", "tenantId"), CassandraExecutorBase.getKeyNames(MixedKeyEntity.class)),
+                    () -> assertEquals(
+                            "SELECT user_id AS \"userId\", tenant_id AS \"tenantId\", name AS \"name\" FROM field_key_rows"
+                                    + " WHERE tenant_id = :tenantId AND user_id = :userId",
+                            executor.exposedPrepareQuery(FieldKeyEntity.class, null, CassandraExecutorBase.entityToCondition(entity), 0).query()),
+                    () -> assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.registerKeys(FieldKeyEntity.class, List.of("nope"))),
+                    () -> assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.registerKeys(ColumnKeyEntity.class, List.of("acct"))),
+                    () -> assertEquals(List.of("tenantId", "userId"), CassandraExecutorBase.getKeyNames(FieldKeyEntity.class)));
+        } finally {
+            CassandraExecutorBase.entityKeyNamesMap.remove(FieldKeyEntity.class);
+            CassandraExecutorBase.entityKeyNamesMap.remove(MixedKeyEntity.class);
+            CassandraExecutorBase.entityKeyNamesMap.remove(ColumnKeyEntity.class);
+        }
     }
 
     @Test
-    public void testEntityToCondition_collection_wrongEntityType_throwsIAE() {
-        TestEntity entity = new TestEntity();
-        entity.setId(1L);
-        CompositeKeyEntity wrongType = new CompositeKeyEntity();
-        wrongType.setUserId("u1");
-        wrongType.setSessionId("s1");
-
-        assertThrows(IllegalArgumentException.class,
-                () -> TestCassandraExecutor.exposedEntityToConditionCollection(TestEntity.class, Arrays.asList(entity, wrongType)));
+    @SuppressWarnings("deprecation")
+    public void registerKeysPrefersFieldOnlyPropertyOverPrefixedGetter() {
+        try {
+            assertAll(() -> {
+                CassandraExecutorBase.registerKeys(PrefixShadowKeyEntity.class, List.of("isActive", "haschildren"));
+                assertEquals(List.of("isActive", "hasChildren"), CassandraExecutorBase.getKeyNames(PrefixShadowKeyEntity.class));
+            }, () -> {
+                CassandraExecutorBase.registerKeys(PrefixShadowKeyEntity.class, List.of("active", "children"));
+                assertEquals(List.of("active", "children"), CassandraExecutorBase.getKeyNames(PrefixShadowKeyEntity.class));
+            }, () -> {
+                CassandraExecutorBase.registerKeys(MixedKeyEntity.class, List.of("getUserId"));
+                assertEquals(List.of("userId"), CassandraExecutorBase.getKeyNames(MixedKeyEntity.class));
+            }, () -> {
+                final IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                        () -> CassandraExecutorBase.registerKeys(AliasKeyEntity.class, List.of("nm")));
+                assertTrue(e.getMessage().startsWith("No readable property found for key name: nm"), e.getMessage());
+            });
+        } finally {
+            CassandraExecutorBase.entityKeyNamesMap.remove(PrefixShadowKeyEntity.class);
+            CassandraExecutorBase.entityKeyNamesMap.remove(MixedKeyEntity.class);
+            CassandraExecutorBase.entityKeyNamesMap.remove(AliasKeyEntity.class);
+        }
     }
 
     @Test
-    public void testEntityToCondition_compositeKey() {
-        CompositeKeyEntity e = new CompositeKeyEntity();
-        e.setUserId("u1");
-        e.setSessionId("s1");
-        Condition cond = TestCassandraExecutor.exposedEntityToCondition(e);
-        assertNotNull(cond);
-        assertTrue(cond.toString().toLowerCase(Locale.ROOT).contains("and"));
+    @SuppressWarnings("deprecation")
+    public void registerKeysTreatsAcronymGetterPropertiesAsGetterBacked() {
+        try {
+            assertAll(() -> {
+                final IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                        () -> CassandraExecutorBase.registerKeys(AcronymKeyEntity.class, List.of("theId")));
+                assertTrue(e.getMessage().startsWith("No readable property found for key name: theId"), e.getMessage());
+            }, () -> assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.registerKeys(AcronymKeyEntity.class, List.of("link"))), () -> {
+                CassandraExecutorBase.registerKeys(AcronymKeyEntity.class, List.of("URL", "ID"));
+                assertEquals(List.of("URL", "ID"), CassandraExecutorBase.getKeyNames(AcronymKeyEntity.class));
+                CassandraExecutorBase.registerKeys(AcronymKeyEntity.class, List.of("url", "id"));
+                assertEquals(List.of("URL", "ID"), CassandraExecutorBase.getKeyNames(AcronymKeyEntity.class));
+            }, () -> {
+                assertEquals("userID", ParserUtil.getBeanInfo(MismatchedGetterKeyEntity.class).getPropInfo("userID").name);
+                final IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                        () -> CassandraExecutorBase.registerKeys(MismatchedGetterKeyEntity.class, List.of("theUser")));
+                assertTrue(e.getMessage().startsWith("No readable property found for key name: theUser"), e.getMessage());
+                assertNull(CassandraExecutorBase.withoutOwnGetter(MismatchedGetterKeyEntity.class,
+                        ParserUtil.getBeanInfo(MismatchedGetterKeyEntity.class).getPropInfo("userID")));
+
+                CassandraExecutorBase.registerKeys(MismatchedGetterKeyEntity.class, List.of("userID"));
+                assertEquals(List.of("userID"), CassandraExecutorBase.getKeyNames(MismatchedGetterKeyEntity.class));
+                CassandraExecutorBase.registerKeys(MismatchedGetterKeyEntity.class, List.of("userId"));
+                assertEquals(List.of("userID"), CassandraExecutorBase.getKeyNames(MismatchedGetterKeyEntity.class));
+            }, () -> {
+                CassandraExecutorBase.registerKeys(CaseSiblingKeyEntity.class, List.of("ID"));
+                assertEquals(List.of("ID"), CassandraExecutorBase.getKeyNames(CaseSiblingKeyEntity.class));
+                CassandraExecutorBase.registerKeys(CaseSiblingKeyEntity.class, List.of("id"));
+                assertEquals(List.of("id"), CassandraExecutorBase.getKeyNames(CaseSiblingKeyEntity.class));
+            });
+        } finally {
+            CassandraExecutorBase.entityKeyNamesMap.remove(AcronymKeyEntity.class);
+            CassandraExecutorBase.entityKeyNamesMap.remove(MismatchedGetterKeyEntity.class);
+            CassandraExecutorBase.entityKeyNamesMap.remove(CaseSiblingKeyEntity.class);
+        }
     }
 
     @Test
-    public void testEntityToCondition_compositeKey_missingValue_throwsIAE() {
-        CompositeKeyEntity e = new CompositeKeyEntity();
-        e.setUserId("u1");
-        // sessionId is null -> IAE
-        assertThrows(IllegalArgumentException.class, () -> TestCassandraExecutor.exposedEntityToCondition(e));
+    @SuppressWarnings("deprecation")
+    public void exactNameFieldOnlyPropertyWinsOverAcronymGetterOfSameDerivedName() throws Exception {
+        final Method getURL = AcronymSiblingKeyEntity.class.getMethod("getURL");
+        final Method getUserId = MismatchedSiblingKeyEntity.class.getMethod("getUserId");
+
+        try {
+            assertAll(() -> {
+                final PropInfo propInfo = CassandraExecutorBase.fieldOnlyPropInfoShadowedByGetterAlias(AcronymSiblingKeyEntity.class, "url", getURL);
+                assertEquals("url", propInfo == null ? null : propInfo.name);
+                assertEquals(String.class, propInfo.clazz);
+            }, () -> assertNull(CassandraExecutorBase.fieldOnlyPropInfoShadowedByGetterAlias(AcronymSiblingKeyEntity.class, "URL", getURL)),
+                    () -> assertNull(CassandraExecutorBase.fieldOnlyPropInfoShadowedByGetterAlias(AcronymSiblingKeyEntity.class, "Url", getURL)), () -> {
+                        CassandraExecutorBase.registerKeys(AcronymSiblingKeyEntity.class, List.of("url"));
+                        assertEquals(List.of("url"), CassandraExecutorBase.getKeyNames(AcronymSiblingKeyEntity.class));
+                        CassandraExecutorBase.registerKeys(AcronymSiblingKeyEntity.class, List.of("URL"));
+                        assertEquals(List.of("URL"), CassandraExecutorBase.getKeyNames(AcronymSiblingKeyEntity.class));
+                    }, () -> {
+                        assertEquals("userId", Beans.getPropNameByMethod(getUserId));
+                        final PropInfo propInfo = CassandraExecutorBase.fieldOnlyPropInfoShadowedByGetterAlias(MismatchedSiblingKeyEntity.class, "userId",
+                                getUserId);
+                        assertEquals("userId", propInfo == null ? null : propInfo.name);
+                        assertEquals(String.class, propInfo.clazz);
+                    }, () -> assertNull(CassandraExecutorBase.fieldOnlyPropInfoShadowedByGetterAlias(MismatchedSiblingKeyEntity.class, "userID", getUserId)),
+                    () -> assertNull(CassandraExecutorBase.fieldOnlyPropInfoShadowedByGetterAlias(MismatchedSiblingKeyEntity.class, "UserId", getUserId)),
+                    () -> {
+                        CassandraExecutorBase.registerKeys(MismatchedSiblingKeyEntity.class, List.of("userId"));
+                        assertEquals(List.of("userId"), CassandraExecutorBase.getKeyNames(MismatchedSiblingKeyEntity.class));
+                        CassandraExecutorBase.registerKeys(MismatchedSiblingKeyEntity.class, List.of("userID"));
+                        assertEquals(List.of("userID"), CassandraExecutorBase.getKeyNames(MismatchedSiblingKeyEntity.class));
+
+                        final MismatchedSiblingKeyEntity entity = new MismatchedSiblingKeyEntity();
+                        entity.setUserId(7);
+                        entity.userId = "fieldVal";
+                        assertEquals(Filters.eq("userID", 7), CassandraExecutorBase.entityToCondition(entity));
+                    });
+        } finally {
+            CassandraExecutorBase.entityKeyNamesMap.remove(AcronymSiblingKeyEntity.class);
+            CassandraExecutorBase.entityKeyNamesMap.remove(MismatchedSiblingKeyEntity.class);
+        }
     }
 
     @Test
-    public void testEntityToCondition_singleKey() {
-        TestEntity e = new TestEntity();
-        e.setId(99L);
-        Condition cond = TestCassandraExecutor.exposedEntityToCondition(e);
-        assertNotNull(cond);
-        assertTrue(cond.toString().contains("id"));
+    public void getKeyNamesAndGetKeyNameSetReturnCachedValues() {
+        final ImmutableList<String> firstList = CassandraExecutorBase.getKeyNames(TestEntity.class);
+        final ImmutableList<String> secondList = CassandraExecutorBase.getKeyNames(TestEntity.class);
+        assertNotNull(firstList);
+        assertNotNull(secondList);
+        assertEquals(firstList.size(), secondList.size());
+
+        final Set<String> firstSet = CassandraExecutorBase.getKeyNameSet(TestEntity.class);
+        final Set<String> secondSet = CassandraExecutorBase.getKeyNameSet(TestEntity.class);
+        assertNotNull(firstSet);
+        assertTrue(firstSet.contains("id"));
+        assertEquals(firstSet.size(), secondSet.size());
     }
 
     @Test
-    public void testEntityToCondition_singleKey_nullValue_throwsIAE() {
-        TestEntity e = new TestEntity();
-        // id is null
-        assertThrows(IllegalArgumentException.class, () -> TestCassandraExecutor.exposedEntityToCondition(e));
+    public void getKeyNamesReturnsListPublishedByWinningThread() throws Exception {
+        final List<String> names = loadKeyNamesConcurrently(RaceKeyNamesEntity.class);
+        assertEquals(List.of("id"), names);
     }
 
     @Test
-    public void testExecute() {
-        // Test execute
-        TestResultSet result1 = executor.execute("SELECT * FROM test");
-        assertNotNull(result1);
+    public void getKeyNameSetReturnsSetPublishedByWinningThread() throws Exception {
+        CassandraExecutorBase.entityKeyNamesMap.remove(RaceKeyNameSetEntity.class);
+        final int threads = 8;
+        final CyclicBarrier start = new CyclicBarrier(threads);
+        final ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try {
+            final List<Future<Set<String>>> futures = new ArrayList<>(threads);
 
-        TestResultSet result2 = executor.execute("SELECT * FROM test WHERE id = ?", 1L);
-        assertNotNull(result2);
+            for (int i = 0; i < threads; i++) {
+                futures.add(pool.submit(() -> {
+                    start.await(10, TimeUnit.SECONDS);
+                    return CassandraExecutorBase.getKeyNameSet(RaceKeyNameSetEntity.class);
+                }));
+            }
 
-        Map<String, Object> params = new HashMap<>();
-        params.put("id", 1L);
-        TestResultSet result3 = executor.execute("SELECT * FROM test WHERE id = :id", params);
-        assertNotNull(result3);
+            final Set<String> winner = futures.get(0).get(30, TimeUnit.SECONDS);
 
-        TestStatement stmt = new TestStatement();
-        TestResultSet result4 = executor.execute(stmt);
-        assertNotNull(result4);
+            for (final Future<Set<String>> future : futures) {
+                assertSame(winner, future.get(30, TimeUnit.SECONDS));
+            }
+
+            assertEquals(Set.of("id"), winner);
+            assertNull(CassandraExecutorBase.entityKeyNamesMap.get(RaceKeyNameSetEntity.class),
+                    "An inferred key must not retain its class in the process-wide registry");
+        } finally {
+            pool.shutdownNow();
+            CassandraExecutorBase.entityKeyNamesMap.remove(RaceKeyNameSetEntity.class);
+        }
     }
 
     @Test
-    public void testExists() {
-        // Test exists by ids
-        boolean result1 = executor.exists(TestEntity.class, 1L);
-        assertTrue(result1);
+    @SuppressWarnings("deprecation")
+    public void canonicalKeyNamesAreCachedAndFollowRegisterKeys() {
+        try {
+            seedKey(UrlKeyRow.class, "url");
 
-        // Test exists by condition
-        boolean result2 = executor.exists(TestEntity.class, Filters.eq("id", 1L));
-        assertTrue(result2);
+            final List<String> first = CassandraExecutorBase.canonicalKeyPropNames(UrlKeyRow.class);
+            assertEquals(List.of("url"), CassandraExecutorBase.getKeyNames(UrlKeyRow.class));
+            assertEquals(List.of("url", "URL"), first);
+            assertEquals(Set.of("url", "URL"), CassandraExecutorBase.canonicalKeyPropNameSet(UrlKeyRow.class));
+            assertSame(first, CassandraExecutorBase.canonicalKeyPropNames(UrlKeyRow.class));
+            assertSame(CassandraExecutorBase.canonicalKeyPropNameSet(UrlKeyRow.class), CassandraExecutorBase.canonicalKeyPropNameSet(UrlKeyRow.class));
+            assertThrows(UnsupportedOperationException.class, () -> first.add("label"));
+            assertThrows(UnsupportedOperationException.class, () -> CassandraExecutorBase.canonicalKeyPropNameSet(UrlKeyRow.class).add("label"));
 
-        // Test exists with query
-        boolean result3 = executor.exists("SELECT * FROM test WHERE id = ? LIMIT 1", 1L);
-        assertTrue(result3);
+            assertEquals(Set.of("label", "note"), Set.copyOf(CassandraExecutorBase.defaultUpdatePropNames(UrlKeyRow.class)));
+            assertEquals("UPDATE url_key_row SET label = ?, note = ? WHERE url = ?", PSC.update(UrlKeyRow.class).where(Filters.eq("url", 1)).build().query());
+
+            CassandraExecutorBase.registerKeys(UrlKeyRow.class, List.of("label"));
+            assertEquals(List.of("label"), CassandraExecutorBase.canonicalKeyPropNames(UrlKeyRow.class));
+            assertEquals(Set.of("label"), CassandraExecutorBase.canonicalKeyPropNameSet(UrlKeyRow.class));
+            assertEquals(Set.of("URL", "note"), Set.copyOf(CassandraExecutorBase.defaultUpdatePropNames(UrlKeyRow.class)));
+            assertEquals("UPDATE url_key_row SET url = ?, note = ? WHERE label = ?", PSC.update(UrlKeyRow.class).where(Filters.eq("label", 1)).build().query());
+
+            CassandraExecutorBase.entityKeyNamesMap.remove(UrlKeyRow.class);
+            assertEquals(List.of(), CassandraExecutorBase.canonicalKeyPropNames(UrlKeyRow.class));
+
+            seedKey(UrlKeyRow.class, "url");
+            final List<String> again = CassandraExecutorBase.canonicalKeyPropNames(UrlKeyRow.class);
+            assertEquals(first, again);
+            assertNotSame(first, again);
+            assertSame(again, CassandraExecutorBase.canonicalKeyPropNames(UrlKeyRow.class));
+        } finally {
+            CassandraExecutorBase.entityKeyNamesMap.remove(UrlKeyRow.class);
+        }
     }
 
     @Test
-    public void testFindFirst() {
-        // Test findFirst with condition
-        Optional<TestEntity> result1 = executor.findFirst(TestEntity.class, Filters.eq("id", 1L));
-        assertTrue(result1.isPresent());
+    @SuppressWarnings("deprecation")
+    public void keyOfGetterSpelledDifferentlyFromFieldIsRegisteredUnderPropertyName() throws Exception {
+        try {
+            final String derived = Beans.getPropNameByMethod(MismatchedGetterKeyRow.class.getMethod("getUserId"));
+            assertEquals("userId", derived);
+            assertEquals("userID", ParserUtil.getBeanInfo(MismatchedGetterKeyRow.class).getPropInfo(derived).name);
 
-        // Test findFirst with selectPropNames and condition
-        Optional<TestEntity> result2 = executor.findFirst(TestEntity.class, Arrays.asList("id", "name"), Filters.eq("id", 1L));
-        assertTrue(result2.isPresent());
+            for (final String spelling : List.of("userID", "userId")) {
+                CassandraExecutorBase.registerKeys(MismatchedGetterKeyRow.class, List.of(spelling));
 
-        // Test findFirst with query
-        Optional<Map<String, Object>> result3 = executor.findFirst("SELECT * FROM test WHERE id = ?", 1L);
-        assertTrue(result3.isPresent());
+                final List<String> keyNames = CassandraExecutorBase.getKeyNames(MismatchedGetterKeyRow.class);
+                assertEquals(List.of("userID"), keyNames, spelling);
+                assertSame(keyNames, CassandraExecutorBase.canonicalKeyPropNames(MismatchedGetterKeyRow.class), spelling);
+                assertEquals(List.of("label"), List.copyOf(CassandraExecutorBase.defaultUpdatePropNames(MismatchedGetterKeyRow.class)));
+                assertEquals("UPDATE mismatched_getter_key_row SET label = ? WHERE user_id = ?",
+                        PSC.update(MismatchedGetterKeyRow.class).where(Filters.eq("userID", 1)).build().query());
+            }
 
-        // Test findFirst with targetClass and query
-        Optional<TestEntity> result4 = executor.findFirst(TestEntity.class, "SELECT * FROM test WHERE id = ?", 1L);
-        assertTrue(result4.isPresent());
+            seedKey(MismatchedGetterKeyRow.class, derived);
+
+            final List<String> keyNames = CassandraExecutorBase.getKeyNames(MismatchedGetterKeyRow.class);
+            final List<String> canonical = CassandraExecutorBase.canonicalKeyPropNames(MismatchedGetterKeyRow.class);
+            assertEquals(List.of("userId"), keyNames);
+            assertEquals(List.of("userId", "userID"), canonical);
+            assertNotSame(keyNames, canonical);
+            assertSame(canonical, CassandraExecutorBase.canonicalKeyPropNames(MismatchedGetterKeyRow.class));
+            assertEquals(List.of("label"), List.copyOf(CassandraExecutorBase.defaultUpdatePropNames(MismatchedGetterKeyRow.class)));
+            assertEquals("UPDATE mismatched_getter_key_row SET label = ? WHERE user_id = ?",
+                    PSC.update(MismatchedGetterKeyRow.class).where(Filters.eq("userId", 1)).build().query());
+        } finally {
+            CassandraExecutorBase.entityKeyNamesMap.remove(MismatchedGetterKeyRow.class);
+        }
     }
 
     @Test
-    public void testGetKeyNames_repeatedCallReturnsSameCached() {
-        ImmutableList<String> first = CassandraExecutorBase.getKeyNames(TestEntity.class);
-        ImmutableList<String> second = CassandraExecutorBase.getKeyNames(TestEntity.class);
-        assertNotNull(first);
-        assertNotNull(second);
-        assertEquals(first.size(), second.size());
+    public void canonicalKeyNamesWithoutAnotherSpellingAreKeyNamesThemselves() {
+        assertSame(CassandraExecutorBase.getKeyNames(IdRow.class), CassandraExecutorBase.canonicalKeyPropNames(IdRow.class));
+        assertEquals(List.of("id"), CassandraExecutorBase.canonicalKeyPropNames(IdRow.class));
+        assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.canonicalKeyPropNames(null));
     }
 
     @Test
-    public void testGetKeyNameSet_repeatedCallReturnsSameCached() {
-        java.util.Set<String> first = CassandraExecutorBase.getKeyNameSet(TestEntity.class);
-        java.util.Set<String> second = CassandraExecutorBase.getKeyNameSet(TestEntity.class);
-        assertEquals(first.size(), second.size());
+    @SuppressWarnings("deprecation")
+    public void namedKeysResolveAliasesOfRegistrationAndPreservePositionalOrder() {
+        final Class<?> type = MismatchedGetterKeyRow.class;
+        try {
+            for (final String registered : List.of("userId", "userID", "user_id")) {
+                for (final boolean direct : List.of(true, false)) {
+                    if (direct) {
+                        seedKey(type, registered);
+                    } else {
+                        CassandraExecutorBase.registerKeys(type, List.of(registered));
+                    }
+                    final var positional = CassandraExecutorBase.idsToCondition(type, "x");
+                    for (final String supplied : List.of("userId", "userID", "user_id")) {
+                        assertEquals(positional, CassandraExecutorBase.idsToCondition(type, Map.of(supplied, "x")));
+                    }
+                }
+            }
+
+            CassandraExecutorBase.entityKeyNamesMap.put(type, Tuple.of(ImmutableList.of("userId", "label"), ImmutableSet.of("userId", "label")));
+            assertEquals(CassandraExecutorBase.idsToCondition(type, "x", "y"),
+                    CassandraExecutorBase.idsToCondition(type, Map.of("label", "y", "user_id", "x")));
+            assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.idsToCondition(type, Map.of("userID", "x", "user_id", "y")));
+            assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.idsToCondition(type, Map.of("other", "x", "label", "y")));
+
+            CassandraExecutorBase.entityKeyNamesMap.put(type, Tuple.of(ImmutableList.of("userId", "userID"), ImmutableSet.of("userId", "userID")));
+            assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.idsToCondition(type, Map.of("userId", "x", "userID", "y")));
+        } finally {
+            CassandraExecutorBase.entityKeyNamesMap.remove(type);
+        }
+    }
+
+    // ---- Batch guards, row containers, UDT fields, mapping & dataset helpers ----
+
+    @Test
+    public void checkBatchRowsNamesArgumentForNullElementAndEmptyCollection() {
+        final IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                () -> CassandraExecutorBase.checkBatchRows(Arrays.asList(new TestEntity(), null), "entities"));
+        assertTrue(e.getMessage().contains("entities"), e.getMessage());
+
+        final IllegalArgumentException empty = assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.checkBatchRows(Set.of(), "propsList"));
+        assertTrue(empty.getMessage().contains("propsList"), empty.getMessage());
+
+        CassandraExecutorBase.checkBatchRows(List.of(new TestEntity()), "entities");
     }
 
     @Test
-    public void testGetKeyNameSet_returnsSet() {
-        // exercise getKeyNameSet (overlap with getKeyNames, but distinct accessor)
-        java.util.Set<String> set = CassandraExecutorBase.getKeyNameSet(TestEntity.class);
-        assertNotNull(set);
-        assertTrue(set.contains("id"));
+    public void exactUdtFieldsPreservesEmptyAndTwoEntryImmutableMapsWithoutCopying() {
+        final Map<String, Object> empty = Map.of();
+        final Map<String, Object> two = Map.of("a", 1, "b", 2);
+        assertSame(empty, CassandraExecutorBase.exactUdtFields(empty));
+        assertSame(two, CassandraExecutorBase.exactUdtFields(two));
     }
 
     @Test
-    public void testGettWithCondition() throws DuplicateResultException {
-        // Test gett with condition
-        TestEntity result1 = executor.gett(TestEntity.class, Filters.eq("id", 1L));
-        assertNotNull(result1);
-
-        // Test gett with selectPropNames and condition
-        TestEntity result2 = executor.gett(TestEntity.class, Arrays.asList("id", "name"), Filters.eq("id", 1L));
-        assertNotNull(result2);
+    public void nullColumnIntoNullRejectingRowCollectionNamesColumn() {
+        assertAll(() -> assertRejectsNull(ArrayBlockingQueue.class, ArrayBlockingQueue.class), () -> assertRejectsNull(ArrayDeque.class, ArrayDeque.class),
+                () -> assertRejectsNull(ConcurrentLinkedQueue.class, ConcurrentLinkedQueue.class), () -> assertRejectsNull(TreeSet.class, TreeSet.class),
+                () -> assertRejectsNull(PriorityQueue.class, PriorityQueue.class), () -> assertRejectsNull(BlockingQueue.class, LinkedBlockingQueue.class),
+                () -> assertKeepsNull(ArrayList.class, ArrayList.class), () -> assertKeepsNull(LinkedList.class, LinkedList.class),
+                () -> assertKeepsNull(Queue.class, LinkedList.class), () -> assertKeepsNull(Deque.class, LinkedList.class),
+                () -> assertEquals(3, ((ArrayBlockingQueue<?>) CassandraExecutorBase.newRowCollection(ArrayBlockingQueue.class, 3)).remainingCapacity()),
+                () -> assertEquals(1, ((ArrayBlockingQueue<?>) CassandraExecutorBase.newRowCollection(ArrayBlockingQueue.class, 0)).remainingCapacity()),
+                () -> {
+                    final Collection<Object> sorted = CassandraExecutorBase.newRowCollection(TreeSet.class, 2);
+                    CassandraExecutorBase.addRowValue(sorted, "Field", "a", "x");
+                    final IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                            () -> CassandraExecutorBase.addRowValue(sorted, "Field", "b", 5));
+                    assertEquals("Field (b, 5) is not accepted by the row collection java.util.TreeSet", e.getMessage());
+                    assertInstanceOf(ClassCastException.class, e.getCause());
+                });
     }
 
     @Test
-    public void testGettWithIds() throws DuplicateResultException {
-        // Test gett with single id
-        TestEntity result1 = executor.gett(TestEntity.class, 1L);
-        assertNotNull(result1);
-
-        // Test gett with selectPropNames
-        TestEntity result2 = executor.gett(TestEntity.class, Arrays.asList("id", "name"), 1L);
-        assertNotNull(result2);
+    public void everyNullRejectingRowContainerNamesColumn() {
+        assertAll(() -> assertMapRejectsNull(new ConcurrentSkipListMap<>()), () -> assertMapRejectsNull(new ConcurrentHashMap<>()),
+                () -> assertMapRejectsNull(new Hashtable<>()), () -> assertMapKeepsNull(new TreeMap<>()), () -> assertMapKeepsNull(new HashMap<>()),
+                () -> assertMapKeepsNull(new LinkedHashMap<>()), () -> assertRejectsNull(ConcurrentSkipListSet.class, ConcurrentSkipListSet.class), () -> {
+                    final Collection<Object> sorted = CassandraExecutorBase.newRowCollection(ConcurrentSkipListSet.class, 2);
+                    CassandraExecutorBase.addRowValue(sorted, "Column", "a", "x");
+                    final IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                            () -> CassandraExecutorBase.addRowValue(sorted, "Column", "b", 5));
+                    assertEquals("Column (b, 5) is not accepted by the row collection java.util.concurrent.ConcurrentSkipListSet", e.getMessage());
+                    assertInstanceOf(ClassCastException.class, e.getCause());
+                });
     }
 
     @Test
-    public void testGetWithCondition() throws DuplicateResultException {
-        // Test get with condition
-        Optional<TestEntity> result1 = executor.get(TestEntity.class, Filters.eq("id", 1L));
-        assertNotNull(result1);
+    public void addRowValueRethrowsNullPointerExceptionOfNullCollection() {
+        final NullPointerException e = assertThrows(NullPointerException.class, () -> CassandraExecutorBase.addRowValue(null, "Column", "a", "x"));
 
-        // Test get with selectPropNames and condition
-        Optional<TestEntity> result2 = executor.get(TestEntity.class, Arrays.asList("id", "name"), Filters.eq("id", 1L));
-        assertNotNull(result2);
+        assertAll(() -> assertTrue(String.valueOf(e.getMessage()).contains("add("), String.valueOf(e.getMessage())),
+                () -> assertFalse(String.valueOf(e.getMessage()).contains("getClass"), String.valueOf(e.getMessage())), () -> assertNull(e.getCause()));
     }
 
     @Test
-    public void testGetWithIds() throws DuplicateResultException {
-        // Test get with single id
-        Optional<TestEntity> result1 = executor.get(TestEntity.class, 1L);
-        assertNotNull(result1);
+    public void addRowValueAndPutRowValueDoNotInvokeThrowingToString() {
+        final Object hostile = new Object() {
+            @Override
+            public String toString() {
+                throw new IllegalStateException("toString exploded");
+            }
+        };
 
-        // Test get with selectPropNames
-        Optional<TestEntity> result2 = executor.get(TestEntity.class, Arrays.asList("id", "name"), 1L);
-        assertNotNull(result2);
+        final Collection<Object> sorted = new TreeSet<>();
+        sorted.add("first");
+        final IllegalArgumentException collEx = assertThrows(IllegalArgumentException.class,
+                () -> CassandraExecutorBase.addRowValue(sorted, "Column", "bad", hostile));
+        assertTrue(collEx.getMessage().contains(hostile.getClass().getTypeName()), collEx.getMessage());
+        assertInstanceOf(ClassCastException.class, collEx.getCause());
+
+        final Map<String, Object> rejectMap = new HashMap<>() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public Object put(final String key, final Object value) {
+                throw new ClassCastException("rejected");
+            }
+        };
+        final IllegalArgumentException mapEx = assertThrows(IllegalArgumentException.class,
+                () -> CassandraExecutorBase.putRowValue(rejectMap, "Column", "bad", hostile));
+        assertTrue(mapEx.getMessage().contains(hostile.getClass().getTypeName()), mapEx.getMessage());
+        assertInstanceOf(ClassCastException.class, mapEx.getCause());
+    }
+
+    @Test
+    public void checkRowMapNamesFastPathAcceptsUniqueAndDuplicateNamesInStandardMaps() {
+        final Map<String, Object> map = new HashMap<>();
+        map.put("a", 1);
+        final List<String> dupCols = List.of("a", "a");
+        CassandraExecutorBase.checkRowMapNames(map, dupCols.size(), dupCols::get);
+
+        final Map<String, Object> missingKey = new LinkedHashMap<>();
+        missingKey.put("a", 1);
+        final List<String> distinctCols = List.of("a", "b");
+        assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.checkRowMapNames(missingKey, distinctCols.size(), distinctCols::get));
+    }
+
+    @Test
+    public void dottedPathHelperEdgeCasesMatchPathSetter() {
+        final BeanInfo pointInfo = ParserUtil.getBeanInfo(PointOwner.class);
+        final BeanInfo bookInfo = ParserUtil.getBeanInfo(AddressBookOwner.class);
+        final AddressBookOwner bookOwner = new AddressBookOwner();
+        final BeanInfo homeInfo = ParserUtil.getBeanInfo(HomeOwner.class);
+        final HomeOwner homeOwner = new HomeOwner();
+        final Address home = new Address();
+        homeOwner.setHome(home);
+
+        assertAll(() -> assertThrows(IllegalArgumentException.class, () -> DottedPaths.set(new PointOwner(), pointInfo.getPropInfoChain("point.x"), 1, null)),
+                () -> assertThrows(IllegalArgumentException.class, () -> pointInfo.setPropValue(new PointOwner(), "point.x", 1, true)),
+                () -> assertTrue(DottedPaths.set(bookOwner, bookInfo.getPropInfoChain("addresses.city"), "Paris", null)),
+                () -> assertEquals("Paris", bookOwner.getAddresses().getFirst().getCity()),
+                () -> assertTrue(DottedPaths.set(homeOwner, homeInfo.getPropInfoChain("home.city"), "Paris", null)),
+                () -> assertSame(home, homeOwner.getHome()), () -> assertEquals("Paris", home.getCity()),
+                () -> assertEquals(List.of(), ParserUtil.getBeanInfo(GetterOnlyAddressOwner.class).getPropInfoChain("address.city")));
+    }
+
+    @Test
+    public void unavailableReadOnlyIntermediateSkipsConversionForBothMappingPaths() {
+        final CassandraExecutorBase.PropertyReader<String> reader = (property, value, index) -> {
+            if (index != 0) {
+                throw new AssertionError("Attempted to decode a value that cannot be assigned");
+            }
+
+            return value;
+        };
+
+        final List<String> columns = List.of("name", "parent.name");
+        final Projection single = CassandraExecutorBase.readEntity("one", Projection.class, 2, columns::get, reader);
+        final Projection mapped = CassandraExecutorBase.entityMapper(Projection.class, 2, columns::get, reader).apply("two");
+        assertEquals("one", single.getName());
+        assertEquals("two", mapped.getName());
+    }
+
+    @Test
+    public void datasetColumnTypesAppliesBoundedPropertyTypes() {
+        final Class<?>[] classes = new Class<?>[1];
+        final Type<?>[] types = CassandraExecutorBase.datasetColumnTypes(BoundedGenericRow.class, List.of("scores"), classes);
+        assertEquals(List.class, classes[0]);
+        assertEquals(1, types[0].parameterTypes().size());
+        assertEquals(Long.class, types[0].parameterTypes().get(0).javaType());
+    }
+
+    @Test
+    public void defaultUpdatePropNamesOfRejectsMapEntityWhoseKeyIsNotPropertyName() {
+        final IntegerKeyedMapEntity entity = new IntegerKeyedMapEntity();
+        entity.put(7, "x");
+
+        final IllegalArgumentException exception = assertThrows(IllegalArgumentException.class,
+                () -> CassandraExecutorBase.defaultUpdatePropNamesOf(entity, NamingPolicy.SNAKE_CASE));
+
+        assertEquals(
+                "Map entity keys must be property names, but found: 7 in Map entity of class: " + ClassUtil.getCanonicalClassName(IntegerKeyedMapEntity.class),
+                exception.getMessage());
+    }
+
+    // ---- idsToCondition & entityToCondition ----
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void nullClassOrEntityArgumentsThrowIllegalArgumentException() {
+        assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.registerKeys(null, Arrays.asList("id")));
+        assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.getKeyNames(null));
+        assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.getKeyNameSet(null));
+        assertThrows(IllegalArgumentException.class, () -> TestCassandraExecutor.exposedIdsToCondition(null, 1L));
+        assertThrows(IllegalArgumentException.class, () -> TestCassandraExecutor.exposedEntityToCondition(null));
+
+        assertThrows(IllegalArgumentException.class, () -> executor.get((Class<Object>) null, 1L));
+        assertThrows(IllegalArgumentException.class, () -> executor.get((Class<Object>) null, (Collection<String>) null, 1L));
+        assertThrows(IllegalArgumentException.class, () -> executor.gett((Class<Object>) null, 1L));
+        assertThrows(IllegalArgumentException.class, () -> executor.gett((Class<Object>) null, (Collection<String>) null, 1L));
+        assertThrows(IllegalArgumentException.class, () -> executor.delete((Class<?>) null, 1L));
+        assertThrows(IllegalArgumentException.class, () -> executor.delete((Class<?>) null, (Collection<String>) null, 1L));
+        assertThrows(IllegalArgumentException.class, () -> executor.exists((Class<?>) null, 1L));
+        assertThrows(IllegalArgumentException.class, () -> executor.exists((Class<?>) null, Filters.eq("id", 1L)));
+        assertThrows(IllegalArgumentException.class, () -> executor.execute((SP) null));
+    }
+
+    @Test
+    public void idsToConditionSingleAndCompositeKeys() {
+        final Condition single = TestCassandraExecutor.exposedIdsToCondition(TestEntity.class, 1L);
+        assertNotNull(single);
+        assertTrue(single.toString().contains("id"));
+
+        final Condition composite = TestCassandraExecutor.exposedIdsToCondition(CompositeKeyEntity.class, "u1", "s1");
+        assertNotNull(composite);
+        assertTrue(composite.toString().toLowerCase(Locale.ROOT).contains("and"));
+    }
+
+    @Test
+    public void idsToConditionValidationErrors() {
+        assertThrows(IllegalArgumentException.class, () -> TestCassandraExecutor.exposedIdsToCondition(TestEntity.class));
+        assertThrows(IllegalArgumentException.class, () -> TestCassandraExecutor.exposedIdsToCondition(TestEntity.class, 1L, 2L));
+        assertThrows(IllegalArgumentException.class, () -> TestCassandraExecutor.exposedIdsToCondition(CompositeKeyEntity.class, "onlyOne"));
+
+        final IllegalArgumentException nullComposite = assertThrows(IllegalArgumentException.class,
+                () -> TestCassandraExecutor.exposedIdsToCondition(CompositeKeyEntity.class, "u1", null));
+        assertTrue(nullComposite.getMessage().contains("sessionId"), nullComposite.getMessage());
+
+        final IllegalArgumentException emptyComposite = assertThrows(IllegalArgumentException.class,
+                () -> TestCassandraExecutor.exposedIdsToCondition(CompositeKeyEntity.class, "u1", ""));
+        assertTrue(emptyComposite.getMessage().contains("sessionId"), emptyComposite.getMessage());
+
+        final IllegalArgumentException keyless = assertThrows(IllegalArgumentException.class,
+                () -> TestCassandraExecutor.exposedIdsToCondition(SliceNKeylessEntity.class, "x"));
+        assertNoKeyNames(keyless);
+        assertFalse(keyless.getMessage().contains("[id]"), keyless.getMessage());
     }
 
     @Test
@@ -398,8 +845,7 @@ public class CassandraExecutorBaseTest extends CassandraExecutorBaseTestSupport 
 
     @Test
     @SuppressWarnings("deprecation")
-    public void namedScalarKeysFollowTheDeclaredColumnAfterReregistration() {
-        // One bean exercises different key declarations without relying on an inferred numeric id.
+    public void namedScalarKeysFollowDeclaredColumnAfterReregistration() {
         final Map<String, Object> values = Map.of("label", "key", "optionalLabel", "key", "counter", 7L, "jdkCount", 8L, "abacusCount", 9, "created", 10L,
                 "instant", 11L, "delay", "PT1S", "payload", new byte[] { 1, 2 }, "address", "127.0.0.1");
 
@@ -436,7 +882,7 @@ public class CassandraExecutorBaseTest extends CassandraExecutorBaseTestSupport 
     }
 
     @Test
-    public void aMapCanBeTheKeyItselfEvenIfItContainsAnIdField() {
+    public void mapCanBeKeyItselfEvenIfItContainsAnIdField() {
         final Map<String, String> fields = Map.of("id", "value");
         for (final Class<?> entity : List.of(MapKey.class, WrappedMapKey.class, UdtKey.class, ObjectKey.class)) {
             assertEquals(Filters.eq("id", fields), CassandraExecutorBase.idsToCondition(entity, fields), entity.getSimpleName());
@@ -459,6 +905,489 @@ public class CassandraExecutorBaseTest extends CassandraExecutorBaseTestSupport 
         assertNamedKeyMatchesPositionalKey(Driver3DateKey.class, date);
     }
 
+    @Test
+    public void keyValidationRejectsConditionValuesAcrossAllEntryPoints() {
+        final Condition cond = Filters.eq("x", 1);
+
+        final Map<String, Object> mapWithConditionKey = new LinkedHashMap<>();
+        mapWithConditionKey.put("id", cond);
+        mapWithConditionKey.put("name", "Ada");
+
+        assertAll(
+                () -> assertTrue(
+                        assertThrows(IllegalArgumentException.class, () -> TestCassandraExecutor.exposedIdsToCondition(TestEntity.class, cond)).getMessage()
+                                .contains("Condition")),
+                () -> assertTrue(
+                        assertThrows(IllegalArgumentException.class, () -> executor.prepareBatchMapUpdate(TestEntity.class, mapWithConditionKey)).getMessage()
+                                .contains("Condition")));
+    }
+
+    @Test
+    public void entityToConditionSingleCompositeAndValidation() {
+        final TestEntity single = new TestEntity();
+        single.setId(99L);
+        final Condition singleCond = TestCassandraExecutor.exposedEntityToCondition(single);
+        assertNotNull(singleCond);
+        assertTrue(singleCond.toString().contains("id"));
+
+        assertThrows(IllegalArgumentException.class, () -> TestCassandraExecutor.exposedEntityToCondition(new TestEntity()));
+
+        final CompositeKeyEntity composite = new CompositeKeyEntity();
+        composite.setUserId("u1");
+        composite.setSessionId("s1");
+        final Condition compositeCond = TestCassandraExecutor.exposedEntityToCondition(composite);
+        assertNotNull(compositeCond);
+        assertTrue(compositeCond.toString().toLowerCase(Locale.ROOT).contains("and"));
+
+        final CompositeKeyEntity missingSession = new CompositeKeyEntity();
+        missingSession.setUserId("u1");
+        assertThrows(IllegalArgumentException.class, () -> TestCassandraExecutor.exposedEntityToCondition(missingSession));
+
+        final SliceNKeylessEntity keyless = new SliceNKeylessEntity();
+        keyless.setName("ada");
+        assertNoKeyNames(assertThrows(IllegalArgumentException.class, () -> TestCassandraExecutor.exposedEntityToCondition(keyless)));
+    }
+
+    @Test
+    public void entityToConditionRejectsConditionValueInObjectKeyProperty() {
+        final ObjectKeyEntity entity = new ObjectKeyEntity();
+        entity.setId(Filters.eq("x", 1));
+        entity.setName("Ada");
+
+        assertAll(
+                () -> assertTrue(assertThrows(IllegalArgumentException.class, () -> TestCassandraExecutor.exposedEntityToCondition(entity)).getMessage()
+                        .contains("Condition")),
+                () -> assertTrue(assertThrows(IllegalArgumentException.class,
+                        () -> TestCassandraExecutor.exposedEntityToConditionCollection(ObjectKeyEntity.class, List.of(entity))).getMessage()
+                                .contains("Condition")));
+    }
+
+    @Test
+    public void entityToConditionCollectionSingleKeyAndValidation() {
+        final TestEntity a = new TestEntity();
+        a.setId(1L);
+        final TestEntity b = new TestEntity();
+        b.setId(2L);
+        final Condition cond = TestCassandraExecutor.exposedEntityToConditionCollection(TestEntity.class, Arrays.asList(a, b));
+        assertNotNull(cond);
+        assertTrue(cond.toString().toLowerCase(Locale.ROOT).contains("in"));
+
+        final CompositeKeyEntity c1 = new CompositeKeyEntity();
+        c1.setUserId("u1");
+        c1.setSessionId("s1");
+        final CompositeKeyEntity c2 = new CompositeKeyEntity();
+        c2.setUserId("u2");
+        c2.setSessionId("s2");
+
+        assertThrows(IllegalArgumentException.class,
+                () -> TestCassandraExecutor.exposedEntityToConditionCollection(CompositeKeyEntity.class, Arrays.asList(c1, c2)));
+        assertThrows(IllegalArgumentException.class, () -> TestCassandraExecutor.exposedEntityToConditionCollection(TestEntity.class, new ArrayList<>()));
+        assertThrows(IllegalArgumentException.class, () -> TestCassandraExecutor.exposedEntityToConditionCollection(TestEntity.class, Arrays.asList(a, null)));
+        assertThrows(IllegalArgumentException.class, () -> TestCassandraExecutor.exposedEntityToConditionCollection(TestEntity.class, Arrays.asList(a, c1)));
+
+        final SliceNKeylessEntity keyless = new SliceNKeylessEntity();
+        keyless.setName("ada");
+        assertNoKeyNames(assertThrows(IllegalArgumentException.class,
+                () -> TestCassandraExecutor.exposedEntityToConditionCollection(SliceNKeylessEntity.class, List.of(keyless))));
+
+        final BlankCodeEntity blank = new BlankCodeEntity();
+        blank.setCode("");
+        final BlankCodeEntity missing = new BlankCodeEntity();
+        final IllegalArgumentException blankKey = assertThrows(IllegalArgumentException.class,
+                () -> TestCassandraExecutor.exposedEntityToConditionCollection(BlankCodeEntity.class, List.of(blank)));
+        final IllegalArgumentException nullKey = assertThrows(IllegalArgumentException.class,
+                () -> TestCassandraExecutor.exposedEntityToConditionCollection(BlankCodeEntity.class, List.of(missing)));
+        assertEquals("No property value specified in entity for key name: code", blankKey.getMessage());
+        assertEquals("No property value specified in entity for key name: code", nullKey.getMessage());
+    }
+
+    @Test
+    public void entityToConditionCollectionReadsSubclassInstancesThroughTheirOwnBeanInfo() {
+        final FieldKeyParent parent = new FieldKeyParent();
+        parent.id = "p";
+        final HidingKeyChild child = new HidingKeyChild();
+        child.id = "c";
+        ((FieldKeyParent) child).id = "hidden";
+
+        final Condition childAlone = CassandraExecutorBase.entityToCondition(child);
+        assertEquals(Filters.eq("id", "c"), childAlone);
+        assertEquals(Filters.in("id", List.of("p", "c")), CassandraExecutorBase.entityToCondition(FieldKeyParent.class, List.of(parent, child)));
+        assertEquals(Filters.in("id", List.of("p")), CassandraExecutorBase.entityToCondition(FieldKeyParent.class, List.of(parent)));
+    }
+
+    @Test
+    public void entityToConditionCollectionReadsUnresolvedKeyNamePerEntity() {
+        CassandraExecutorBase.entityKeyNamesMap.put(NestedKeyHolder.class, Tuple.of(ImmutableList.of("home.code"), ImmutableSet.of("home.code")));
+
+        try {
+            final NestedKeyHolder first = new NestedKeyHolder();
+            first.setHome(new Home());
+            first.getHome().setCode("h1");
+            final NestedKeyHolder second = new NestedKeyHolder();
+            second.setHome(new Home());
+            second.getHome().setCode("h2");
+
+            assertNull(ParserUtil.getBeanInfo(NestedKeyHolder.class).getPropInfo("home.code"));
+            assertEquals(Filters.in("home.code", List.of("h1", "h2")), CassandraExecutorBase.entityToCondition(NestedKeyHolder.class, List.of(first, second)));
+
+            final NestedKeyHolder noKey = new NestedKeyHolder();
+            noKey.setHome(new Home());
+            assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.entityToCondition(NestedKeyHolder.class, List.of(first, noKey)));
+        } finally {
+            CassandraExecutorBase.entityKeyNamesMap.remove(NestedKeyHolder.class);
+        }
+    }
+
+    // ---- Synchronous CRUD operations ----
+
+    @Test
+    public void getAndGettOverloads() throws DuplicateResultException {
+        assertNotNull(executor.get(TestEntity.class, 1L));
+        assertNotNull(executor.get(TestEntity.class, Arrays.asList("id", "name"), 1L));
+        assertNotNull(executor.get(TestEntity.class, Filters.eq("id", 1L)));
+        assertNotNull(executor.get(TestEntity.class, Arrays.asList("id", "name"), Filters.eq("id", 1L)));
+
+        assertNotNull(executor.gett(TestEntity.class, 1L));
+        assertNotNull(executor.gett(TestEntity.class, Arrays.asList("id", "name"), 1L));
+        assertNotNull(executor.gett(TestEntity.class, Filters.eq("id", 1L)));
+        assertNotNull(executor.gett(TestEntity.class, Arrays.asList("id", "name"), Filters.eq("id", 1L)));
+    }
+
+    @Test
+    public void insertOverloadsAndNullEntityValidation() {
+        final TestEntity entity = new TestEntity();
+        entity.setId(1L);
+        entity.setName("test");
+        assertNotNull(executor.insert(entity));
+
+        final Map<String, Object> props = new HashMap<>();
+        props.put("id", 1L);
+        props.put("name", "test");
+        assertNotNull(executor.insert(TestEntity.class, props));
+
+        assertThrows(IllegalArgumentException.class, () -> executor.insert((Object) null));
+    }
+
+    @Test
+    public void batchInsertOverloads() {
+        final List<TestEntity> entities = Arrays.asList(new TestEntity(), new TestEntity());
+        assertNotNull(executor.batchInsert(entities, TestBatchType.LOGGED));
+
+        final List<Map<String, Object>> propsList = new ArrayList<>();
+        propsList.add(new HashMap<>());
+        propsList.add(new HashMap<>());
+        assertNotNull(executor.batchInsert(TestEntity.class, propsList, TestBatchType.LOGGED));
+    }
+
+    @Test
+    public void updateOverloadsAndNullEntityValidation() {
+        final TestEntity entity = new TestEntity();
+        entity.setId(1L);
+        entity.setName("test");
+
+        assertNotNull(executor.update(entity));
+        assertNotNull(executor.update(entity, Arrays.asList("name")));
+
+        final Map<String, Object> props = new HashMap<>();
+        props.put("name", "updated");
+        assertNotNull(executor.update(TestEntity.class, props, Filters.eq("id", 1L)));
+        assertNotNull(executor.update("UPDATE test SET name = ? WHERE id = ?", "updated", 1L));
+
+        assertThrows(IllegalArgumentException.class, () -> executor.update((Object) null));
+        assertThrows(IllegalArgumentException.class, () -> executor.update((Object) null, Arrays.asList("name")));
+    }
+
+    @Test
+    public void updateWithoutUpdatablePropertyReportsEntityClass() {
+        final KeyOnlyEntity entity = new KeyOnlyEntity();
+        entity.setId(1L);
+
+        final IllegalArgumentException single = assertThrows(IllegalArgumentException.class, () -> executor.update(entity));
+        final IllegalArgumentException batch = assertThrows(IllegalArgumentException.class, () -> executor.batchUpdate(List.of(entity), TestBatchType.LOGGED));
+
+        assertAll(() -> assertFalse(single.getMessage().contains("propNamesToUpdate"), single.getMessage()),
+                () -> assertTrue(single.getMessage().contains("No updatable non-key property"), single.getMessage()),
+                () -> assertTrue(single.getMessage().contains(KeyOnlyEntity.class.getSimpleName()), single.getMessage()),
+                () -> assertFalse(batch.getMessage().contains("propNamesToUpdate"), batch.getMessage()),
+                () -> assertTrue(batch.getMessage().contains("No updatable non-key property"), batch.getMessage()),
+                () -> assertTrue(batch.getMessage().contains(KeyOnlyEntity.class.getSimpleName()), batch.getMessage()));
+    }
+
+    @Test
+    public void updateWithEmptyExplicitPropNamesNamesArgument() {
+        final TestEntity entity = new TestEntity();
+        entity.setId(1L);
+
+        final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> executor.update(entity, new ArrayList<>()));
+
+        assertTrue(e.getMessage().contains("propNamesToUpdate"), e.getMessage());
+    }
+
+    @Test
+    public void batchUpdateOverloadsAndOversizedLimitOrder() {
+        final List<TestEntity> entities = Arrays.asList(new TestEntity(), new TestEntity());
+        assertNotNull(executor.batchUpdate(entities, TestBatchType.LOGGED));
+        assertNotNull(executor.batchUpdate(entities, Arrays.asList("name"), TestBatchType.LOGGED));
+
+        final List<Map<String, Object>> propsList = new ArrayList<>();
+        propsList.add(new HashMap<>());
+        propsList.add(new HashMap<>());
+        assertNotNull(executor.batchUpdate(TestEntity.class, propsList, TestBatchType.LOGGED));
+
+        final List<Object[]> parametersList = Arrays.asList(new Object[] { "updated1", 1L }, new Object[] { "updated2", 2L });
+        assertNotNull(executor.batchUpdate("UPDATE test SET name = ? WHERE id = ?", parametersList, TestBatchType.LOGGED));
+
+        final List<Object> oversizedWithLeadingNull = Collections.nCopies(65_536, null);
+        assertThrows(IllegalStateException.class, () -> executor.batchUpdate(oversizedWithLeadingNull, TestBatchType.UNLOGGED));
+    }
+
+    @Test
+    public void deleteOverloadsAndNullEntityValidation() {
+        final TestEntity entity = new TestEntity();
+        entity.setId(1L);
+
+        assertNotNull(executor.delete(entity));
+        assertNotNull(executor.delete(entity, Arrays.asList("name")));
+        assertNotNull(executor.delete(TestEntity.class, 1L));
+        assertNotNull(executor.delete(TestEntity.class, Arrays.asList("name"), 1L));
+        assertNotNull(executor.delete(TestEntity.class, Filters.eq("id", 1L)));
+        assertNotNull(executor.delete(TestEntity.class, Arrays.asList("name"), Filters.eq("id", 1L)));
+
+        assertThrows(IllegalArgumentException.class, () -> executor.delete((Object) null));
+        assertThrows(IllegalArgumentException.class, () -> executor.delete((Object) null, Arrays.asList("name")));
+    }
+
+    @Test
+    public void batchDeleteOverloads() {
+        final TestEntity e1 = new TestEntity();
+        e1.setId(1L);
+        final TestEntity e2 = new TestEntity();
+        e2.setId(2L);
+        final List<TestEntity> entities = Arrays.asList(e1, e2);
+
+        assertNotNull(executor.batchDelete(entities));
+        assertNotNull(executor.batchDelete(entities, Arrays.asList("name")));
+        assertNotNull(executor.batchDelete(List.of(e1)));
+    }
+
+    // ---- Synchronous query operations: exists, count, list, query, stream, findFirst, queryFor*, execute ----
+
+    @Test
+    public void existsOverloads() {
+        assertTrue(executor.exists(TestEntity.class, 1L));
+        assertTrue(executor.exists(TestEntity.class, Filters.eq("id", 1L)));
+        assertTrue(executor.exists("SELECT * FROM test WHERE id = ? LIMIT 1", 1L));
+    }
+
+    @Test
+    public void existsByConditionProjectsKeyColumnsOrEveryColumnWithoutKey() {
+        final RecordingExecutor recording = new RecordingExecutor();
+
+        recording.exists(CompositeKeyEntity.class, Filters.eq("value", "x"));
+        recording.exists(SliceNKeylessEntity.class, Filters.eq("name", "x"));
+
+        assertEquals(List.of("SELECT user_id AS \"userId\", session_id AS \"sessionId\" FROM composite_key_entity WHERE value = :value LIMIT 1 [x]",
+                "SELECT name AS \"name\" FROM slice_n_keyless_entity WHERE name = :name LIMIT 1 [x]"), recording.recorded);
+    }
+
+    @Test
+    public void countOverloads() {
+        assertEquals(0L, executor.count(TestEntity.class, Filters.eq("status", "active")));
+        assertEquals(0L, executor.count("SELECT COUNT(*) FROM test WHERE status = ?", "active"));
+    }
+
+    @Test
+    public void listOverloadsAndNullTargetClassValidation() {
+        assertNotNull(executor.list(TestEntity.class, Filters.eq("status", "active")));
+        assertNotNull(executor.list(TestEntity.class, Arrays.asList("id", "name"), Filters.eq("status", "active")));
+        assertNotNull(executor.list("SELECT * FROM test WHERE status = ?", "active"));
+        assertNotNull(executor.list(TestEntity.class, "SELECT * FROM test WHERE status = ?", "active"));
+
+        assertThrows(IllegalArgumentException.class, () -> executor.list((Class<Object>) null, "SELECT * FROM t"));
+    }
+
+    @Test
+    public void listReturnsMutableEmptyListForBaseHook() {
+        final List<Object> nonEmpty = new ArrayList<>(List.of("a"));
+        final TestCassandraExecutor emptyRows = new TestCassandraExecutor() {
+            @Override
+            @SuppressWarnings("unchecked")
+            protected <T> List<T> toList(final Class<T> targetClass, final TestResultSet resultSet) {
+                return (List<T>) Collections.emptyList();
+            }
+        };
+        final TestCassandraExecutor someRows = new TestCassandraExecutor() {
+            @Override
+            @SuppressWarnings("unchecked")
+            protected <T> List<T> toList(final Class<T> targetClass, final TestResultSet resultSet) {
+                return (List<T>) nonEmpty;
+            }
+        };
+
+        final List<String> empty = emptyRows.list(String.class, "SELECT name FROM t");
+
+        assertAll(() -> assertDoesNotThrow(() -> empty.add("x")), () -> assertEquals(List.of("x"), empty),
+                () -> assertSame(nonEmpty, someRows.list(Object.class, "SELECT name FROM t")));
+    }
+
+    @Test
+    public void emptyRawRowListIsMutableWithDriver4ResultSet() {
+        final CqlSession session = mock(CqlSession.class);
+        final DriverContext context = mock(DriverContext.class);
+        when(session.getContext()).thenReturn(context);
+        when(context.getCodecRegistry()).thenReturn(CodecRegistry.DEFAULT);
+        final ColumnDefinitions noVariables = mock(ColumnDefinitions.class);
+        when(noVariables.size()).thenReturn(0);
+        final PreparedStatement prepared = mock(PreparedStatement.class);
+        when(prepared.getVariableDefinitions()).thenReturn(noVariables);
+        when(prepared.bind(any(Object[].class))).thenReturn(mock(BoundStatement.class));
+        when(prepared.bind()).thenReturn(mock(BoundStatement.class));
+        when(session.prepare(anyString())).thenReturn(prepared);
+        final AsyncResultSet emptyPage = mock(AsyncResultSet.class);
+        when(emptyPage.currentPage()).thenReturn(Collections.emptyList());
+        when(emptyPage.hasMorePages()).thenReturn(false);
+        when(session.execute(any(Statement.class))).thenAnswer(invocation -> new SinglePageResultSet(emptyPage));
+
+        final CassandraExecutor v4Executor = new CassandraExecutor(session);
+        final List<Row> rows = v4Executor.list(Row.class, "SELECT * FROM t");
+        final List<Object> objects = v4Executor.list(Object.class, "SELECT * FROM t");
+
+        assertAll(() -> assertTrue(rows.isEmpty()), () -> assertDoesNotThrow(() -> rows.add(mock(Row.class))), () -> assertTrue(objects.isEmpty()),
+                () -> assertDoesNotThrow(() -> objects.add("x")));
+    }
+
+    @Test
+    public void queryOverloads() {
+        assertNotNull(executor.query(TestEntity.class, Filters.eq("status", "active")));
+        assertNotNull(executor.query(TestEntity.class, Arrays.asList("id", "name"), Filters.eq("status", "active")));
+        assertNotNull(executor.query("SELECT * FROM test WHERE status = ?", "active"));
+        assertNotNull(executor.query(TestEntity.class, "SELECT * FROM test WHERE status = ?", "active"));
+    }
+
+    @Test
+    public void streamOverloadsAndNullArgumentValidation() {
+        final Stream<TestEntity> stream1 = executor.stream(TestEntity.class, Filters.eq("status", "active"));
+        assertNotNull(stream1);
+        final Stream<TestEntity> stream2 = executor.stream(TestEntity.class, Arrays.asList("id", "name"), Filters.eq("status", "active"));
+        assertNotNull(stream2);
+        final Stream<Object[]> stream3 = executor.stream("SELECT * FROM test WHERE status = ?", "active");
+        assertNotNull(stream3);
+        final Stream<TestEntity> stream4 = executor.stream(TestEntity.class, "SELECT * FROM test WHERE status = ?", "active");
+        assertNotNull(stream4);
+        final Stream<TestEntity> stream5 = executor.stream(TestEntity.class, new TestStatement());
+        assertNotNull(stream5);
+
+        assertThrows(IllegalArgumentException.class, () -> executor.stream((Class<Object>) null, "SELECT * FROM t"));
+        assertThrows(IllegalArgumentException.class, () -> executor.stream((Class<Object>) null, new TestStatement()));
+        assertThrows(IllegalArgumentException.class, () -> executor.stream(TestEntity.class, (TestStatement) null));
+    }
+
+    @Test
+    public void findFirstOverloads() {
+        assertTrue(executor.findFirst(TestEntity.class, Filters.eq("id", 1L)).isPresent());
+        assertTrue(executor.findFirst(TestEntity.class, Arrays.asList("id", "name"), Filters.eq("id", 1L)).isPresent());
+        assertTrue(executor.findFirst("SELECT * FROM test WHERE id = ?", 1L).isPresent());
+        assertTrue(executor.findFirst(TestEntity.class, "SELECT * FROM test WHERE id = ?", 1L).isPresent());
+    }
+
+    @Test
+    public void queryForPrimitiveAndDateOverloadsWithCondition() {
+        final Condition condition = Filters.eq("id", 1L);
+
+        assertNotNull(executor.queryForBoolean(TestEntity.class, "active", condition));
+        assertNotNull(executor.queryForChar(TestEntity.class, "grade", condition));
+        assertNotNull(executor.queryForByte(TestEntity.class, "level", condition));
+        assertNotNull(executor.queryForShort(TestEntity.class, "count", condition));
+        assertNotNull(executor.queryForInt(TestEntity.class, "age", condition));
+        assertNotNull(executor.queryForLong(TestEntity.class, "id", condition));
+        assertNotNull(executor.queryForFloat(TestEntity.class, "score", condition));
+        assertNotNull(executor.queryForDouble(TestEntity.class, "price", condition));
+        assertNotNull(executor.queryForString(TestEntity.class, "name", condition));
+        assertNotNull(executor.queryForDate(TestEntity.class, "createdDate", condition));
+        assertNotNull(executor.queryForDate(TestEntity.class, java.sql.Date.class, "createdDate", condition));
+    }
+
+    @Test
+    public void queryForPrimitiveAndDateOverloadsWithQuery() {
+        assertNotNull(executor.queryForBoolean("SELECT active FROM test WHERE id = ?", 1L));
+        assertNotNull(executor.queryForChar("SELECT grade FROM test WHERE id = ?", 1L));
+        assertNotNull(executor.queryForByte("SELECT level FROM test WHERE id = ?", 1L));
+        assertNotNull(executor.queryForShort("SELECT count FROM test WHERE id = ?", 1L));
+        assertNotNull(executor.queryForInt("SELECT age FROM test WHERE id = ?", 1L));
+        assertNotNull(executor.queryForLong("SELECT id FROM test WHERE id = ?", 1L));
+        assertNotNull(executor.queryForFloat("SELECT score FROM test WHERE id = ?", 1L));
+        assertNotNull(executor.queryForDouble("SELECT price FROM test WHERE id = ?", 1L));
+        assertNotNull(executor.queryForString("SELECT name FROM test WHERE id = ?", 1L));
+        assertNotNull(executor.queryForDate("SELECT created_date FROM test WHERE id = ?", 1L));
+        assertNotNull(executor.queryForDate(java.sql.Date.class, "SELECT created_date FROM test WHERE id = ?", 1L));
+    }
+
+    @Test
+    public void queryForSingleValueAndNonNullOverloadsAndValidation() {
+        assertNotNull(executor.queryForSingleValue(TestEntity.class, String.class, "name", Filters.eq("id", 1L)));
+        assertNotNull(executor.queryForSingleNonNull(TestEntity.class, String.class, "name", Filters.eq("id", 1L)));
+
+        assertThrows(IllegalArgumentException.class, () -> executor.queryForSingleValue(TestEntity.class, String.class, null, Filters.eq("id", 1L)));
+        assertThrows(IllegalArgumentException.class, () -> executor.queryForSingleValue(TestEntity.class, String.class, "", Filters.eq("id", 1L)));
+        assertThrows(IllegalArgumentException.class, () -> executor.queryForSingleNonNull(TestEntity.class, String.class, null, Filters.eq("id", 1L)));
+        assertThrows(IllegalArgumentException.class, () -> executor.queryForSingleNonNull(TestEntity.class, String.class, "", Filters.eq("id", 1L)));
+    }
+
+    @Test
+    public void conditionWithLimitRejectedOnlyByMethodsThatAppendTheirOwn() {
+        final Condition limited = Criteria.builder().where(Filters.eq("accountId", 7L)).limit(5).build();
+        final RecordingExecutor recording = new RecordingExecutor();
+        final Class<LimitAccount> cls = LimitAccount.class;
+
+        final List<Executable> calls = Arrays.asList(() -> recording.exposedPrepareQuery(cls, null, limited, 2), () -> recording.findFirst(cls, limited),
+                () -> recording.findFirst(cls, List.of("name"), limited), () -> recording.exists(cls, limited), () -> recording.exists(cls, Filters.limit(1)),
+                () -> recording.queryForBoolean(cls, "name", limited), () -> recording.queryForChar(cls, "name", limited),
+                () -> recording.queryForByte(cls, "name", limited), () -> recording.queryForShort(cls, "name", limited),
+                () -> recording.queryForInt(cls, "name", limited), () -> recording.queryForLong(cls, "name", limited),
+                () -> recording.queryForFloat(cls, "name", limited), () -> recording.queryForDouble(cls, "name", limited),
+                () -> recording.queryForString(cls, "name", limited), () -> recording.queryForDate(cls, "name", limited),
+                () -> recording.queryForDate(cls, Timestamp.class, "name", limited), () -> recording.queryForSingleValue(cls, String.class, "name", limited),
+                () -> recording.queryForSingleNonNull(cls, String.class, "name", limited));
+
+        assertAll(calls.stream().map(call -> (Executable) () -> assertThrows(IllegalStateException.class, call)));
+        assertEquals(List.of(), recording.recorded);
+
+        recording.list(cls, List.of("name"), limited);
+        recording.count(cls, limited);
+
+        assertEquals(List.of("SELECT name AS \"name\" FROM limit_accounts WHERE account_id = :accountId LIMIT 5 [7]",
+                "SELECT count(*) FROM limit_accounts WHERE account_id = :accountId LIMIT 5 [7]"), recording.recorded);
+    }
+
+    @Test
+    public void executeOverloads() {
+        assertNotNull(executor.execute("SELECT * FROM test"));
+        assertNotNull(executor.execute("SELECT * FROM test WHERE id = ?", 1L));
+
+        final Map<String, Object> params = new HashMap<>();
+        params.put("id", 1L);
+        assertNotNull(executor.execute("SELECT * FROM test WHERE id = :id", params));
+        assertNotNull(executor.execute(new TestStatement()));
+    }
+
+    // ---- Helpers & fixtures ----
+
+    @SuppressWarnings("unchecked")
+    private static ThreadLocal<Boolean> positionalSpThreadLocal() throws Exception {
+        final Field field = CassandraExecutorBase.class.getDeclaredField("POSITIONAL_SP_PARAMETERS");
+        field.setAccessible(true);
+        return (ThreadLocal<Boolean>) field.get(null);
+    }
+
+    private static void seedKey(final Class<?> entityClass, final String keyName) {
+        CassandraExecutorBase.entityKeyNamesMap.put(entityClass, Tuple.of(ImmutableList.of(keyName), ImmutableSet.of(keyName)));
+    }
+
+    private static void assertNoKeyNames(final IllegalArgumentException exception) {
+        assertEquals("No key names defined for entity class: " + ClassUtil.getCanonicalClassName(SliceNKeylessEntity.class)
+                + " (annotate the key properties with @Id or register them via registerKeys)", exception.getMessage());
+    }
+
     private static void assertNamedKeyMatchesPositionalKey(final Class<?> entity, final Object id) throws Exception {
         final RecordingExecutor recording = new RecordingExecutor();
         final Map<String, Object> key = Map.of("id", id);
@@ -478,395 +1407,549 @@ public class CassandraExecutorBaseTest extends CassandraExecutorBaseTestSupport 
         assertEquals(recording.recorded.get(3), recording.recorded.get(5));
     }
 
-    @Test
-    public void testIdsToCondition_compositeKey() {
-        // Multi-key entity with matching id count -> AND condition
-        Condition cond = TestCassandraExecutor.exposedIdsToCondition(CompositeKeyEntity.class, "u1", "s1");
-        assertNotNull(cond);
-        assertTrue(cond.toString().toLowerCase(Locale.ROOT).contains("and"));
+    private static void assertRejectsNull(final Class<?> rowClass, final Class<?> createdClass) {
+        final Collection<Object> row = CassandraExecutorBase.newRowCollection(rowClass, 2);
+        assertEquals(createdClass, row.getClass());
+        CassandraExecutorBase.addRowValue(row, "Column", "a", "x");
+
+        final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.addRowValue(row, "Column", "b", null));
+
+        assertEquals("Column (b, null) is not accepted by the row collection " + createdClass.getName(), e.getMessage());
+        assertInstanceOf(NullPointerException.class, e.getCause());
+        assertEquals(List.of("x"), new ArrayList<>(row));
     }
 
-    @Test
-    public void testIdsToCondition_compositeKey_mismatch_throwsIAE() {
-        assertThrows(IllegalArgumentException.class, () -> TestCassandraExecutor.exposedIdsToCondition(CompositeKeyEntity.class, "onlyOne"));
+    private static void assertKeepsNull(final Class<?> rowClass, final Class<?> createdClass) {
+        final Collection<Object> row = CassandraExecutorBase.newRowCollection(rowClass, 2);
+        assertEquals(createdClass, row.getClass());
+        CassandraExecutorBase.addRowValue(row, "Column", "a", "x");
+        CassandraExecutorBase.addRowValue(row, "Column", "b", null);
+
+        assertEquals(Arrays.asList("x", null), new ArrayList<>(row));
     }
 
-    @Test
-    public void testIdsToCondition_emptyCompositeKeyValue_throwsIAE() {
-        final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
-                () -> TestCassandraExecutor.exposedIdsToCondition(CompositeKeyEntity.class, "u1", ""));
+    private static void assertMapRejectsNull(final Map<String, Object> map) {
+        CassandraExecutorBase.putRowValue(map, "Column", "a", "x");
 
-        assertTrue(ex.getMessage().contains("sessionId"), ex.getMessage());
+        final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.putRowValue(map, "Column", "b", null));
+
+        assertEquals("Column (b, null) is not accepted by the row map " + map.getClass().getName(), e.getMessage());
+        assertInstanceOf(NullPointerException.class, e.getCause());
+        assertEquals(Map.of("a", "x"), map);
     }
 
-    @Test
-    public void testIdsToCondition_emptyIds_throwsIAE() {
-        assertThrows(IllegalArgumentException.class, () -> TestCassandraExecutor.exposedIdsToCondition(TestEntity.class));
+    private static void assertMapKeepsNull(final Map<String, Object> map) {
+        CassandraExecutorBase.putRowValue(map, "Column", "a", "x");
+        CassandraExecutorBase.putRowValue(map, "Column", "b", null);
+
+        assertAll(() -> assertEquals(2, map.size()), () -> assertTrue(map.containsKey("b")), () -> assertNull(map.get("b")));
     }
 
-    @Test
-    public void testIdsToCondition_idCountMismatch_throwsIAE() {
-        // Provide more ids than registered keys (single-key entity) -> IAE
-        assertThrows(IllegalArgumentException.class, () -> TestCassandraExecutor.exposedIdsToCondition(TestEntity.class, 1L, 2L));
+    private static List<String> loadKeyNamesConcurrently(final Class<?> entityClass) throws Exception {
+        CassandraExecutorBase.entityKeyNamesMap.remove(entityClass);
+        final int threads = 8;
+        final CyclicBarrier start = new CyclicBarrier(threads);
+        final ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try {
+            final List<Future<List<String>>> futures = new ArrayList<>(threads);
+
+            for (int i = 0; i < threads; i++) {
+                futures.add(pool.submit(() -> {
+                    start.await(10, TimeUnit.SECONDS);
+                    return CassandraExecutorBase.getKeyNames(entityClass);
+                }));
+            }
+
+            final List<String> winner = futures.get(0).get(30, TimeUnit.SECONDS);
+
+            for (final Future<List<String>> future : futures) {
+                assertSame(winner, future.get(30, TimeUnit.SECONDS));
+            }
+
+            return winner;
+        } finally {
+            pool.shutdownNow();
+            CassandraExecutorBase.entityKeyNamesMap.remove(entityClass);
+        }
     }
 
-    @Test
-    public void testIdsToCondition_nullCompositeKeyValue_throwsIAE() {
-        final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
-                () -> TestCassandraExecutor.exposedIdsToCondition(CompositeKeyEntity.class, "u1", null));
+    static final class ScopeProbeExecutor extends TestCassandraExecutor {
+        final List<String> events = new ArrayList<>();
+        Runnable duringMapping = null;
+        RuntimeException mappingFailure = null;
 
-        assertTrue(ex.getMessage().contains("sessionId"), ex.getMessage());
+        @Override
+        public TestResultSet execute(final String query, final Object... parameters) {
+            events.add("bind " + isPositionalSpParameters());
+            return new TestResultSet();
+        }
+
+        private void mapping() {
+            events.add("map " + isPositionalSpParameters());
+
+            if (duringMapping != null) {
+                final Runnable r = duringMapping;
+                duringMapping = null;
+                r.run();
+                events.add("map-after-nested " + isPositionalSpParameters());
+            }
+
+            if (mappingFailure != null) {
+                throw mappingFailure;
+            }
+        }
+
+        @Override
+        protected <T> List<T> toList(final Class<T> targetClass, final TestResultSet resultSet) {
+            mapping();
+            return new ArrayList<>();
+        }
+
+        @Override
+        protected Dataset extractData(final Class<?> targetClass, final TestResultSet resultSet) {
+            mapping();
+            return Dataset.empty();
+        }
+
+        @Override
+        protected <T> T fetchOnlyOne(final Class<T> targetClass, final TestResultSet resultSet) {
+            mapping();
+            return null;
+        }
+
+        <T> T gettLikeShippedExecutors(final Class<T> targetClass, final Condition whereClause) {
+            final SP cp = prepareQuery(targetClass, null, whereClause, 2);
+            return fetchOnlyOne(targetClass, execute(cp));
+        }
     }
 
-    @Test
-    public void testIdsToCondition_singleKey() {
-        // Single key -> simple equality
-        Condition cond = TestCassandraExecutor.exposedIdsToCondition(TestEntity.class, 1L);
-        assertNotNull(cond);
-        assertTrue(cond.toString().contains("id"));
+    private static final class ScopeProbeAsync extends AsyncCassandraExecutorBase<TestRow, TestResultSet, TestStatement, TestPreparedStatement, TestBatchType> {
+        private final ScopeProbeExecutor probe;
+
+        private ScopeProbeAsync(final ScopeProbeExecutor probe) {
+            super(probe);
+            this.probe = probe;
+        }
+
+        @Override
+        public ContinuableFuture<TestResultSet> execute(final String query) {
+            return ContinuableFuture.completed(new TestResultSet());
+        }
+
+        @Override
+        public ContinuableFuture<TestResultSet> execute(final String query, final Object... parameters) {
+            probe.events.add("bind " + CassandraExecutorBase.isPositionalSpParameters());
+            return ContinuableFuture.completed(new TestResultSet());
+        }
+
+        @Override
+        public ContinuableFuture<TestResultSet> execute(final String query, final Map<String, Object> parameters) {
+            return ContinuableFuture.completed(new TestResultSet());
+        }
+
+        @Override
+        public ContinuableFuture<TestResultSet> execute(final TestStatement statement) {
+            return ContinuableFuture.completed(new TestResultSet());
+        }
     }
 
-    @Test
-    public void testInsert() {
-        // Test insert entity
-        TestEntity entity = new TestEntity();
-        entity.setId(1L);
-        entity.setName("test");
+    @Table("users")
+    public static class KeyColumnBean {
+        @Id
+        @Column("user_id")
+        private String userId;
+        private String displayName;
 
-        TestResultSet result1 = executor.insert(entity);
-        assertNotNull(result1);
+        public String getUserId() {
+            return userId;
+        }
 
-        // Test insert with props
-        Map<String, Object> props = new HashMap<>();
-        props.put("id", 1L);
-        props.put("name", "test");
+        public void setUserId(final String userId) {
+            this.userId = userId;
+        }
 
-        TestResultSet result2 = executor.insert(TestEntity.class, props);
-        assertNotNull(result2);
+        public String getDisplayName() {
+            return displayName;
+        }
+
+        public void setDisplayName(final String displayName) {
+            this.displayName = displayName;
+        }
     }
 
-    @Test
-    public void testInsert_nullEntity_throwsIAE() {
-        assertThrows(IllegalArgumentException.class, () -> executor.insert((Object) null));
+    @Entity
+    @AccessFieldByMethod
+    public static class Projection {
+        private String name;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public Projection getParent() {
+            return null;
+        }
     }
 
-    @Test
-    public void testList() {
-        // Test list with condition
-        List<TestEntity> result1 = executor.list(TestEntity.class, Filters.eq("status", "active"));
-        assertNotNull(result1);
+    public static class BoundedGenericRow<T extends List<Long>> {
+        private T scores;
 
-        // Test list with selectPropNames and condition
-        List<TestEntity> result2 = executor.list(TestEntity.class, Arrays.asList("id", "name"), Filters.eq("status", "active"));
-        assertNotNull(result2);
+        public T getScores() {
+            return scores;
+        }
 
-        // Test list with query
-        List<Map<String, Object>> result3 = executor.list("SELECT * FROM test WHERE status = ?", "active");
-        assertNotNull(result3);
-
-        // Test list with targetClass and query
-        List<TestEntity> result4 = executor.list(TestEntity.class, "SELECT * FROM test WHERE status = ?", "active");
-        assertNotNull(result4);
+        public void setScores(final T scores) {
+            this.scores = scores;
+        }
     }
 
-    @Test
-    public void testListAndStreamRejectNullTargetClassEagerly() {
-        assertThrows(IllegalArgumentException.class, () -> executor.list((Class<Object>) null, "SELECT * FROM t"));
-        assertThrows(IllegalArgumentException.class, () -> executor.stream((Class<Object>) null, "SELECT * FROM t"));
-        assertThrows(IllegalArgumentException.class, () -> executor.stream((Class<Object>) null, new TestStatement()));
+    public static class UrlKeyRow {
+        private String URL; //NOSONAR
+        private String label;
+        private String note;
+
+        public String getURL() {
+            return URL;
+        }
+
+        public void setURL(final String url) {
+            URL = url;
+        }
+
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(final String label) {
+            this.label = label;
+        }
+
+        public String getNote() {
+            return note;
+        }
+
+        public void setNote(final String note) {
+            this.note = note;
+        }
     }
 
-    /** A null entity class / entity / SP argument is rejected with IllegalArgumentException, not NullPointerException. */
-    @Test
-    @SuppressWarnings("deprecation")
-    public void testNullClassOrEntityArguments_throwIAE() {
-        assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.registerKeys(null, Arrays.asList("id")));
-        assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.getKeyNames(null));
-        assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.getKeyNameSet(null));
-        assertThrows(IllegalArgumentException.class, () -> TestCassandraExecutor.exposedIdsToCondition(null, 1L));
-        assertThrows(IllegalArgumentException.class, () -> TestCassandraExecutor.exposedEntityToCondition(null));
+    public static class IdRow {
+        @Id
+        private String id;
+        private String label;
 
-        assertThrows(IllegalArgumentException.class, () -> executor.get((Class<Object>) null, 1L));
-        assertThrows(IllegalArgumentException.class, () -> executor.get((Class<Object>) null, (Collection<String>) null, 1L));
-        assertThrows(IllegalArgumentException.class, () -> executor.gett((Class<Object>) null, 1L));
-        assertThrows(IllegalArgumentException.class, () -> executor.gett((Class<Object>) null, (Collection<String>) null, 1L));
-        assertThrows(IllegalArgumentException.class, () -> executor.delete((Class<?>) null, 1L));
-        assertThrows(IllegalArgumentException.class, () -> executor.delete((Class<?>) null, (Collection<String>) null, 1L));
-        assertThrows(IllegalArgumentException.class, () -> executor.exists((Class<?>) null, 1L));
-        assertThrows(IllegalArgumentException.class, () -> executor.exists((Class<?>) null, Filters.eq("id", 1L)));
-        assertThrows(IllegalArgumentException.class, () -> executor.execute((SP) null));
+        public String getId() {
+            return id;
+        }
+
+        public void setId(final String id) {
+            this.id = id;
+        }
+
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(final String label) {
+            this.label = label;
+        }
     }
 
-    @Test
-    public void testQuery() {
-        // Test query with condition
-        Dataset result1 = executor.query(TestEntity.class, Filters.eq("status", "active"));
-        assertNotNull(result1);
+    public static class MismatchedGetterKeyRow {
+        private String userID; //NOSONAR
+        private String label;
 
-        // Test query with selectPropNames and condition
-        Dataset result2 = executor.query(TestEntity.class, Arrays.asList("id", "name"), Filters.eq("status", "active"));
-        assertNotNull(result2);
+        public String getUserId() {
+            return userID;
+        }
 
-        // Test query with query string
-        Dataset result3 = executor.query("SELECT * FROM test WHERE status = ?", "active");
-        assertNotNull(result3);
+        public void setUserId(final String userId) {
+            userID = userId;
+        }
 
-        // Test query with targetClass and query string
-        Dataset result4 = executor.query(TestEntity.class, "SELECT * FROM test WHERE status = ?", "active");
-        assertNotNull(result4);
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(final String label) {
+            this.label = label;
+        }
     }
 
-    @Test
-    public void testQueryForPrimitiveTypes() {
-        Condition condition = Filters.eq("id", 1L);
+    public static class RaceKeyNamesEntity {
+        @Id
+        private Long id;
 
-        // Test queryForBoolean
-        OptionalBoolean boolResult = executor.queryForBoolean(TestEntity.class, "active", condition);
-        assertNotNull(boolResult);
+        public Long getId() {
+            return id;
+        }
 
-        // Test queryForChar
-        OptionalChar charResult = executor.queryForChar(TestEntity.class, "grade", condition);
-        assertNotNull(charResult);
-
-        // Test queryForByte
-        OptionalByte byteResult = executor.queryForByte(TestEntity.class, "level", condition);
-        assertNotNull(byteResult);
-
-        // Test queryForShort
-        OptionalShort shortResult = executor.queryForShort(TestEntity.class, "count", condition);
-        assertNotNull(shortResult);
-
-        // Test queryForInt
-        OptionalInt intResult = executor.queryForInt(TestEntity.class, "age", condition);
-        assertNotNull(intResult);
-
-        // Test queryForLong
-        OptionalLong longResult = executor.queryForLong(TestEntity.class, "id", condition);
-        assertNotNull(longResult);
-
-        // Test queryForFloat
-        OptionalFloat floatResult = executor.queryForFloat(TestEntity.class, "score", condition);
-        assertNotNull(floatResult);
-
-        // Test queryForDouble
-        OptionalDouble doubleResult = executor.queryForDouble(TestEntity.class, "price", condition);
-        assertNotNull(doubleResult);
-
-        // Test queryForString
-        Nullable<String> stringResult = executor.queryForString(TestEntity.class, "name", condition);
-        assertNotNull(stringResult);
-
-        // Test queryForDate
-        Nullable<Date> dateResult = executor.queryForDate(TestEntity.class, "createdDate", condition);
-        assertNotNull(dateResult);
-
-        // Test queryForDate with valueClass
-        Nullable<java.sql.Date> sqlDateResult = executor.queryForDate(TestEntity.class, java.sql.Date.class, "createdDate", condition);
-        assertNotNull(sqlDateResult);
+        public void setId(final Long id) {
+            this.id = id;
+        }
     }
 
-    @Test
-    public void testQueryForPrimitiveTypesWithQuery() {
-        // Test queryForBoolean with query
-        OptionalBoolean boolResult = executor.queryForBoolean("SELECT active FROM test WHERE id = ?", 1L);
-        assertNotNull(boolResult);
+    public static class RaceKeyNameSetEntity {
+        @Id
+        private Long id;
 
-        // Test queryForChar with query
-        OptionalChar charResult = executor.queryForChar("SELECT grade FROM test WHERE id = ?", 1L);
-        assertNotNull(charResult);
+        public Long getId() {
+            return id;
+        }
 
-        // Test queryForByte with query
-        OptionalByte byteResult = executor.queryForByte("SELECT level FROM test WHERE id = ?", 1L);
-        assertNotNull(byteResult);
-
-        // Test queryForShort with query
-        OptionalShort shortResult = executor.queryForShort("SELECT count FROM test WHERE id = ?", 1L);
-        assertNotNull(shortResult);
-
-        // Test queryForInt with query
-        OptionalInt intResult = executor.queryForInt("SELECT age FROM test WHERE id = ?", 1L);
-        assertNotNull(intResult);
-
-        // Test queryForLong with query
-        OptionalLong longResult = executor.queryForLong("SELECT id FROM test WHERE id = ?", 1L);
-        assertNotNull(longResult);
-
-        // Test queryForFloat with query
-        OptionalFloat floatResult = executor.queryForFloat("SELECT score FROM test WHERE id = ?", 1L);
-        assertNotNull(floatResult);
-
-        // Test queryForDouble with query
-        OptionalDouble doubleResult = executor.queryForDouble("SELECT price FROM test WHERE id = ?", 1L);
-        assertNotNull(doubleResult);
-
-        // Test queryForString with query
-        Nullable<String> stringResult = executor.queryForString("SELECT name FROM test WHERE id = ?", 1L);
-        assertNotNull(stringResult);
-
-        // Test queryForDate with query
-        Nullable<Date> dateResult = executor.queryForDate("SELECT created_date FROM test WHERE id = ?", 1L);
-        assertNotNull(dateResult);
-
-        // Test queryForDate with valueClass and query
-        Nullable<java.sql.Date> sqlDateResult = executor.queryForDate(java.sql.Date.class, "SELECT created_date FROM test WHERE id = ?", 1L);
-        assertNotNull(sqlDateResult);
+        public void setId(final Long id) {
+            this.id = id;
+        }
     }
 
-    @Test
-    public void testqueryForSingleValue() {
-        // Test queryForSingleValue with condition
-        Nullable<String> result1 = executor.queryForSingleValue(TestEntity.class, String.class, "name", Filters.eq("id", 1L));
-        assertNotNull(result1);
+    public static class BlankCodeEntity {
+        @Id
+        private String code;
 
-        // Test queryForSingleNonNull with condition
-        Optional<String> result2 = executor.queryForSingleNonNull(TestEntity.class, String.class, "name", Filters.eq("id", 1L));
-        assertNotNull(result2);
+        public String getCode() {
+            return code;
+        }
+
+        public void setCode(final String code) {
+            this.code = code;
+        }
     }
 
-    @Test
-    public void testqueryForSingleValueAndNonNull_nullOrEmptyPropName_throwsIAE() {
-        // Regression: both queryForSingleValue and queryForSingleNonNull document
-        // "@throws IllegalArgumentException if propName is null or empty". The sibling queryForSingleValue
-        // already guarded propName; queryForSingleNonNull was missing the guard and threw NPE (from List.of(null))
-        // for a null propName and silently built a malformed projection for an empty one.
-        assertThrows(IllegalArgumentException.class, () -> executor.queryForSingleValue(TestEntity.class, String.class, null, Filters.eq("id", 1L)));
-        assertThrows(IllegalArgumentException.class, () -> executor.queryForSingleValue(TestEntity.class, String.class, "", Filters.eq("id", 1L)));
-        assertThrows(IllegalArgumentException.class, () -> executor.queryForSingleNonNull(TestEntity.class, String.class, null, Filters.eq("id", 1L)));
-        assertThrows(IllegalArgumentException.class, () -> executor.queryForSingleNonNull(TestEntity.class, String.class, "", Filters.eq("id", 1L)));
+    @Entity
+    public static class IntegerKeyedMapEntity extends LinkedHashMap<Integer, Object> {
+        private static final long serialVersionUID = 1L;
+
+        public Long getId() {
+            return (Long) get(0);
+        }
+
+        public void setId(final Long id) {
+            put(0, id);
+        }
     }
 
-    @Test
-    public void testRegisterKeys() {
-        // Test deprecated registerKeys method
-        CassandraExecutorBase.registerKeys(TestEntity.class, Arrays.asList("id", "name"));
+    public static class AcronymSiblingKeyEntity {
+        public String url;
+        private Integer URL; //NOSONAR
 
-        // Verify keys are registered
-        ImmutableList<String> keyNames = CassandraExecutorBase.getKeyNames(TestEntity.class);
-        assertTrue(keyNames.contains("id"));
-        assertTrue(keyNames.contains("name"));
+        public Integer getURL() {
+            return URL;
+        }
+
+        public void setURL(final Integer url) {
+            URL = url;
+        }
     }
 
-    @Test
-    @SuppressWarnings("deprecation")
-    public void testRegisterKeys_nullOrBlankKeyName_throwsIAE() {
-        assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.registerKeys(TestEntity.class, Arrays.asList("id", null)));
-        assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.registerKeys(TestEntity.class, Arrays.asList("")));
-        assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.registerKeys(String.class, Arrays.asList("length")));
+    public static class MismatchedSiblingKeyEntity {
+        public String userId;
+        private Integer userID; //NOSONAR
+
+        public Integer getUserId() {
+            return userID;
+        }
+
+        public void setUserId(final Integer userId) {
+            userID = userId;
+        }
     }
 
-    // the failure used to surface as the unrelated "'getSetMethod' cannot be null" from Beans.getPropNameByMethod(null).
-    @Test
-    @SuppressWarnings("deprecation")
-    public void testRegisterKeys_unknownPropertyName_throwsIAENamingTheKey() {
-        final IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
-                () -> CassandraExecutorBase.registerKeys(TestEntity.class, Arrays.asList("id", "noSuchProp")));
+    public static class MismatchedGetterKeyEntity {
+        @JsonXmlField(name = "theUser")
+        private String userID; //NOSONAR
 
-        assertTrue(e.getMessage().contains("noSuchProp"), e.getMessage());
-        assertTrue(e.getMessage().contains(TestEntity.class.getCanonicalName()), e.getMessage());
-        // nothing was registered for the class
-        assertTrue(!CassandraExecutorBase.entityKeyNamesMap.containsKey(TestEntity.class));
+        public String getUserId() {
+            return userID;
+        }
+
+        public void setUserId(final String userId) {
+            userID = userId;
+        }
     }
 
-    // async count/queryForXxx façades agree with their synchronous counterparts.
-    @Test
-    public void testSharedMappers_presentNullCollapsesToPrimitiveDefault() {
-        assertEquals(0L, CassandraExecutorBase.long_secondMapper.apply(Nullable.of((Long) null)).longValue());
-        assertEquals(0L, CassandraExecutorBase.long_secondMapper.apply(Nullable.<Long> empty()).longValue());
-        assertEquals(7L, CassandraExecutorBase.long_secondMapper.apply(Nullable.of(7L)).longValue());
+    public static class AcronymKeyEntity {
+        @JsonXmlField(name = "theId")
+        private String ID; //NOSONAR
+        @JsonXmlField(aliases = "link")
+        private String URL; //NOSONAR
 
-        final OptionalBoolean presentNull = CassandraExecutorBase.boolean_mapper.apply(Nullable.of((Boolean) null));
-        assertTrue(presentNull.isPresent());
-        assertEquals(false, presentNull.get());
-        assertTrue(CassandraExecutorBase.boolean_mapper.apply(Nullable.<Boolean> empty()).isEmpty());
+        public String getID() {
+            return ID;
+        }
 
-        final OptionalLong presentNullLong = CassandraExecutorBase.long_mapper.apply(Nullable.of((Long) null));
-        assertTrue(presentNullLong.isPresent());
-        assertEquals(0L, presentNullLong.get());
-        assertTrue(CassandraExecutorBase.long_mapper.apply(Nullable.<Long> empty()).isEmpty());
-        assertTrue(CassandraExecutorBase.exists_mapper.apply(Arrays.asList(new Object())));
-        assertTrue(!CassandraExecutorBase.exists_mapper.apply(new ArrayList<>()));
+        public void setID(final String id) {
+            ID = id;
+        }
+
+        public String getURL() {
+            return URL;
+        }
+
+        public void setURL(final String url) {
+            URL = url;
+        }
     }
 
-    // A keyless class must not be reported as having the key "[id]".
-    @Test
-    public void testSliceN_idsToCondition_keylessClass_messageDoesNotInventIdKey() {
-        final IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
-                () -> TestCassandraExecutor.exposedIdsToCondition(SliceNKeylessEntity.class, "x"));
+    public static class CaseSiblingKeyEntity {
+        public String ID; //NOSONAR
+        private String id;
 
-        assertTrue(!e.getMessage().contains("[id]"), e.getMessage());
-        assertTrue(e.getMessage().contains("No key names defined"), e.getMessage());
+        public String getId() {
+            return id;
+        }
+
+        public void setId(final String id) {
+            this.id = id;
+        }
     }
 
-    @Test
-    public void testStream() {
-        // Test stream with condition
-        Stream<TestEntity> stream1 = executor.stream(TestEntity.class, Filters.eq("status", "active"));
-        assertNotNull(stream1);
+    public static class PrefixShadowKeyEntity {
+        private String active;
+        private Integer children;
+        public String isActive;
+        public String hasChildren;
 
-        // Test stream with selectPropNames and condition
-        Stream<TestEntity> stream2 = executor.stream(TestEntity.class, Arrays.asList("id", "name"), Filters.eq("status", "active"));
-        assertNotNull(stream2);
+        public String getActive() {
+            return active;
+        }
 
-        // Test stream with query
-        Stream<Object[]> stream3 = executor.stream("SELECT * FROM test WHERE status = ?", "active");
-        assertNotNull(stream3);
+        public void setActive(final String active) {
+            this.active = active;
+        }
 
-        // Test stream with targetClass and query
-        Stream<TestEntity> stream4 = executor.stream(TestEntity.class, "SELECT * FROM test WHERE status = ?", "active");
-        assertNotNull(stream4);
+        public Integer getChildren() {
+            return children;
+        }
 
-        // Test stream with statement
-        TestStatement stmt = new TestStatement();
-        Stream<TestEntity> stream5 = executor.stream(TestEntity.class, stmt);
-        assertNotNull(stream5);
+        public void setChildren(final Integer children) {
+            this.children = children;
+        }
     }
 
-    @Test
-    public void testUpdate() {
-        // Test update entity
-        TestEntity entity = new TestEntity();
-        entity.setId(1L);
-        entity.setName("test");
+    public static class AliasKeyEntity {
+        @JsonXmlField(aliases = "nm")
+        private String name;
 
-        TestResultSet result1 = executor.update(entity);
-        assertNotNull(result1);
+        public String getName() {
+            return name;
+        }
 
-        // Test update with propNamesToUpdate
-        TestResultSet result2 = executor.update(entity, Arrays.asList("name"));
-        assertNotNull(result2);
-
-        // Test update with props and condition
-        Map<String, Object> props = new HashMap<>();
-        props.put("name", "updated");
-
-        TestResultSet result3 = executor.update(TestEntity.class, props, Filters.eq("id", 1L));
-        assertNotNull(result3);
-
-        // Test update with query
-        TestResultSet result4 = executor.update("UPDATE test SET name = ? WHERE id = ?", "updated", 1L);
-        assertNotNull(result4);
+        public void setName(final String name) {
+            this.name = name;
+        }
     }
 
-    @Test
-    public void testUpdate_nullEntity_throwsIAE() {
-        assertThrows(IllegalArgumentException.class, () -> executor.update((Object) null));
+    @Table("field_key_rows")
+    public static class FieldKeyEntity {
+        public String userId;
+        public String tenantId;
+        public String name;
     }
 
-    @Test
-    public void testUpdate_nullEntityWithPropNames_throwsIAE() {
-        assertThrows(IllegalArgumentException.class, () -> executor.update((Object) null, java.util.Arrays.asList("name")));
+    public static class MixedKeyEntity {
+        public String tenantId;
+        private String userId;
+
+        public String getUserId() {
+            return userId;
+        }
+
+        public void setUserId(final String userId) {
+            this.userId = userId;
+        }
     }
 
-    @Test
-    public void testUsingTTLRejectsNegativeValue() {
-        assertThrows(IllegalArgumentException.class, () -> CqlBuilder.Dsl.PSC.insert("id").into("events").usingTTL(-1));
+    public static class ColumnKeyEntity {
+        @Column("acct")
+        private Long accountId;
+
+        public Long getAccountId() {
+            return accountId;
+        }
+
+        public void setAccountId(final Long accountId) {
+            this.accountId = accountId;
+        }
     }
 
-    // ---- 2026-10-19 sliceF ----
+    public static class FieldKeyParent {
+        public String id; //NOSONAR
+        private String label;
 
-    /** An entity whose only properties are its key (plus a computed getter-only one): nothing can be SET by an UPDATE. */
-    public static class SliceFKeyOnlyEntity {
-        @com.landawn.abacus.annotation.Id
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(final String label) {
+            this.label = label;
+        }
+    }
+
+    public static class HidingKeyChild extends FieldKeyParent {
+        public String id; //NOSONAR hides FieldKeyParent.id
+    }
+
+    public static class Home {
+        private String code;
+
+        public String getCode() {
+            return code;
+        }
+
+        public void setCode(final String code) {
+            this.code = code;
+        }
+    }
+
+    public static class NestedKeyHolder {
+        private Home home;
+        private String label;
+
+        public Home getHome() {
+            return home;
+        }
+
+        public void setHome(final Home home) {
+            this.home = home;
+        }
+
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(final String label) {
+            this.label = label;
+        }
+    }
+
+    public static class ObjectKeyEntity {
+        @Id
+        private Object id;
+        private String name;
+
+        public Object getId() {
+            return id;
+        }
+
+        public void setId(final Object id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    public static class KeyOnlyEntity {
+        @Id
         private Long id;
 
         public Long getId() {
@@ -882,49 +1965,109 @@ public class CassandraExecutorBaseTest extends CassandraExecutorBaseTestSupport 
         }
     }
 
-    /**
-     * update(entity) / batchUpdate(entities, type) derive the update properties themselves; when the entity class has no
-     * updatable non-key property they reported "'propNamesToUpdate' can't be null or empty", naming an argument the caller
-     * never passed.
-     */
-    @Test
-    public void testSliceF_updateWithoutUpdatableProperty_reportsTheEntityClass() {
-        final SliceFKeyOnlyEntity entity = new SliceFKeyOnlyEntity();
-        entity.setId(1L);
+    @Table("limit_accounts")
+    public static class LimitAccount {
+        @Id
+        private Long accountId;
+        private String name;
 
-        final IllegalArgumentException single = assertThrows(IllegalArgumentException.class, () -> executor.update(entity));
-        final IllegalArgumentException batch = assertThrows(IllegalArgumentException.class, () -> executor.batchUpdate(List.of(entity), TestBatchType.LOGGED));
+        public Long getAccountId() {
+            return accountId;
+        }
 
-        org.junit.jupiter.api.Assertions.assertAll(() -> assertTrue(!single.getMessage().contains("propNamesToUpdate"), single.getMessage()),
-                () -> assertTrue(single.getMessage().contains("No updatable non-key property"), single.getMessage()),
-                () -> assertTrue(single.getMessage().contains(SliceFKeyOnlyEntity.class.getSimpleName()), single.getMessage()),
-                () -> assertTrue(!batch.getMessage().contains("propNamesToUpdate"), batch.getMessage()),
-                () -> assertTrue(batch.getMessage().contains("No updatable non-key property"), batch.getMessage()),
-                () -> assertTrue(batch.getMessage().contains(SliceFKeyOnlyEntity.class.getSimpleName()), batch.getMessage()));
+        public void setAccountId(final Long accountId) {
+            this.accountId = accountId;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
     }
 
-    /** An explicitly empty propNamesToUpdate still reports that argument. */
-    @Test
-    public void testSliceF_updateWithEmptyExplicitPropNames_stillNamesTheArgument() {
-        final TestEntity entity = new TestEntity();
-        entity.setId(1L);
+    public static class Address {
+        private String city;
 
-        final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> executor.update(entity, new ArrayList<>()));
+        public String getCity() {
+            return city;
+        }
 
-        assertTrue(e.getMessage().contains("propNamesToUpdate"), e.getMessage());
+        public void setCity(final String city) {
+            this.city = city;
+        }
+    }
+
+    @AccessFieldByMethod
+    public static class GetterOnlyAddressOwner {
+        private Address address = new Address();
+        private String name;
+
+        public Address getAddress() {
+            return address;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    public static class HomeOwner {
+        private Address home;
+
+        public Address getHome() {
+            return home;
+        }
+
+        public void setHome(final Address home) {
+            this.home = home;
+        }
+    }
+
+    public record Point(int x) {
+    }
+
+    public static class PointOwner {
+        private Point point;
+
+        public Point getPoint() {
+            return point;
+        }
+
+        public void setPoint(final Point point) {
+            this.point = point;
+        }
+    }
+
+    public static class AddressBookOwner {
+        private List<Address> addresses;
+
+        public List<Address> getAddresses() {
+            return addresses;
+        }
+
+        public void setAddresses(final List<Address> addresses) {
+            this.addresses = addresses;
+        }
     }
 
     public static class ScalarKeys {
         public CharSequence label;
         public java.util.Optional<CharSequence> optionalLabel;
-        public java.util.concurrent.atomic.AtomicLong counter;
+        public AtomicLong counter;
         public java.util.OptionalLong jdkCount;
         public OptionalInt abacusCount;
-        public java.util.Calendar created;
-        public java.time.Instant instant;
-        public java.time.Duration delay;
+        public Calendar created;
+        public Instant instant;
+        public Duration delay;
         public byte[] payload;
-        public java.net.InetAddress address;
+        public InetAddress address;
     }
 
     public static class OptionalKey {

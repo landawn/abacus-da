@@ -1,3 +1,7 @@
+/*
+ * Copyright (c) 2026, Haiyang Li. All rights reserved.
+ */
+
 package com.landawn.abacus.da.cassandra;
 
 import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.ACCB;
@@ -11,316 +15,76 @@ import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.PLC;
 import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.PSB;
 import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.PSC;
 import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.SCCB;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import org.junit.jupiter.api.Test;
+import java.math.BigDecimal;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.stream.Stream;
 
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
+
+import com.landawn.abacus.annotation.Column;
+import com.landawn.abacus.annotation.Entity;
 import com.landawn.abacus.da.TestBase;
 import com.landawn.abacus.da.entity.Account;
 import com.landawn.abacus.da.entity.Users;
 import com.landawn.abacus.query.AbstractQueryBuilder.SP;
 import com.landawn.abacus.query.Filters;
+import com.landawn.abacus.util.ImmutableList;
+import com.landawn.abacus.util.ImmutableSet;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.Strings;
+import com.landawn.abacus.util.Tuple;
 
 public class CqlBuilderUpdateTest extends TestBase {
 
-    // Updates and deletes
+    private static final Set<String> ALL_ACCOUNT_PROPS_BUT_NAMES = N.asSet("gui", "emailAddress", "middleName", "birthDate", "status", "lastUpdateTime",
+            "createTime", "contact", "devices");
 
-    @Test
-    public void testACCB_updateClass() {
-        final String cql = ACCB.update(Account.class).set(N.asMap("firstName", "X")).where(Filters.eq("id", 1)).build().query();
-        assertTrue(cql.contains("FIRST_NAME"), cql);
+    // ---- DSL dialect matrix: update(...) ----
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("allDsls")
+    public void updateOverloadsRespectDialectNamingAndValues(final String name, final CqlBuilder.Dsl dsl, final boolean rawSql, final String firstCol,
+            final String idCol, final String firstRhs, final String idRhs) {
+        final String byTable = rawSql ? dsl.update("account").set("firstName = 'X'").where(Filters.eq("id", 1)).build().query()
+                : dsl.update("account").set("firstName").where(Filters.eq("id", 1)).build().query();
+        assertEquals("UPDATE account SET " + firstCol + " = " + firstRhs + " WHERE " + idCol + " = " + idRhs, byTable, name);
+
+        final String byTableAndClass = rawSql ? dsl.update("account", Account.class).set("firstName = 'X'").build().query()
+                : dsl.update("account", Account.class).set("firstName").build().query();
+        assertEquals("UPDATE account SET " + firstCol + " = " + firstRhs, byTableAndClass, name);
+
+        final String byClass = rawSql ? dsl.update(Account.class).set(N.asMap("firstName", "X")).where(Filters.eq("id", 1)).build().query()
+                : dsl.update(Account.class).set("firstName").where(Filters.eq("id", 1)).build().query();
+        assertTrue(byClass.startsWith("UPDATE ") && byClass.contains("SET " + firstCol + " = " + firstRhs), name + ": " + byClass);
+
+        final String byClassExcluded = rawSql ? dsl.update(Account.class, N.asSet("id")).set(N.asMap("firstName", "X")).build().query()
+                : dsl.update(Account.class, N.asSet("id", "createTime")).where(Filters.eq("id", 1)).build().query();
+        assertTrue(byClassExcluded.startsWith("UPDATE ") && !byClassExcluded.contains("SET " + idCol + " ="), name + ": " + byClassExcluded);
     }
 
-    @Test
-    public void testACCB_updateClassWithExcluded() {
-        final String cql = ACCB.update(Account.class, N.asSet("id")).set(N.asMap("firstName", "X")).build().query();
-        assertTrue(cql.contains("UPDATE"), cql);
-    }
+    // ---- set(...) overloads, key exclusion, validation & rollback ----
 
     @Test
-    public void testACCB_updateString() {
-        // RAW_SQL inlines values; identifiers in set() expressions are snake-cased per naming policy.
-        final String cql = ACCB.update("account").set("firstName = 'X'").where(Filters.eq("id", 1)).build().query();
-        assertEquals("UPDATE account SET FIRST_NAME = 'X' WHERE ID = 1", cql);
-    }
-
-    @Test
-    public void testACCB_updateStringClass() {
-        final String cql = ACCB.update("account", Account.class).set("firstName = 'X'").build().query();
-        assertEquals("UPDATE account SET FIRST_NAME = 'X'", cql);
-    }
-
-    @Test
-    public void testLCCB_updateClass() {
-        final String cql = LCCB.update(Account.class).set(N.asMap("firstName", "X")).where(Filters.eq("id", 1)).build().query();
-        assertTrue(cql.contains("firstName"), cql);
-    }
-
-    @Test
-    public void testLCCB_updateClassWithExcluded() {
-        final String cql = LCCB.update(Account.class, N.asSet("id")).set(N.asMap("firstName", "X")).build().query();
-        assertTrue(cql.contains("UPDATE"), cql);
-    }
-
-    @Test
-    public void testLCCB_updateString() {
-        // RAW_SQL inlines values; CAMEL_CASE keeps identifier casing.
-        final String cql = LCCB.update("account").set("firstName = 'X'").where(Filters.eq("id", 1)).build().query();
-        assertEquals("UPDATE account SET firstName = 'X' WHERE id = 1", cql);
-    }
-
-    @Test
-    public void testLCCB_updateStringClass() {
-        final String cql = LCCB.update("account", Account.class).set("firstName = 'X'").build().query();
-        assertEquals("UPDATE account SET firstName = 'X'", cql);
-    }
-
-    @Test
-    public void test_limit_offset() {
-        String cql = NSC.select("firstName", "lastName").from("account").where(Filters.eq("id", Filters.QME)).limit(9).build().query();
-        N.println(cql);
-        assertEquals("SELECT first_name AS \"firstName\", last_name AS \"lastName\" FROM account WHERE id = :id LIMIT 9", cql);
-    }
-
-    @Test
-    public void testNAC_updateClass() {
-        final String cql = NAC.update(Account.class).set("firstName").where(Filters.eq("id", 1)).build().query();
-        assertTrue(cql.contains("FIRST_NAME"), cql);
-    }
-
-    @Test
-    public void testNAC_updateClassWithExcluded() {
-        final String cql = NAC.update(Account.class, N.asSet("id")).where(Filters.eq("id", 1)).build().query();
-        assertTrue(cql.contains("UPDATE"), cql);
-    }
-
-    @Test
-    public void testNAC_updateString() {
-        final String cql = NAC.update("account").set("firstName").where(Filters.eq("id", 1)).build().query();
-        assertEquals("UPDATE account SET FIRST_NAME = :firstName WHERE ID = :id", cql);
-    }
-
-    @Test
-    public void testNAC_updateStringClass() {
-        final String cql = NAC.update("account", Account.class).set("firstName").build().query();
-        assertTrue(cql.contains("FIRST_NAME"), cql);
-    }
-
-    @Test
-    public void testNLC_updateClass() {
-        final String cql = NLC.update(Account.class).set("firstName").build().query();
-        assertTrue(cql.contains("firstName"), cql);
-    }
-
-    @Test
-    public void testNLC_updateClassWithExcluded() {
-        final String cql = NLC.update(Account.class, N.asSet("id")).build().query();
-        assertTrue(cql.contains("UPDATE"), cql);
-    }
-
-    @Test
-    public void testNLC_updateString() {
-        final String cql = NLC.update("account").set("firstName").where(Filters.eq("id", 1)).build().query();
-        assertEquals("UPDATE account SET firstName = :firstName WHERE id = :id", cql);
-    }
-
-    @Test
-    public void testNLC_updateStringClass() {
-        final String cql = NLC.update("account", Account.class).set("firstName").build().query();
-        assertTrue(cql.contains("firstName"), cql);
-    }
-
-    @Test
-    public void testNSB_updateClass() {
-        final String cql = NSB.update(Account.class).set("firstName").where(Filters.eq("id", 1)).build().query();
-        assertTrue(cql.contains("UPDATE"), cql);
-        assertTrue(cql.contains("firstName"), cql);
-    }
-
-    @Test
-    public void testNSB_updateClassWithExcluded() {
-        final String cql = NSB.update(Account.class, N.asSet("id", "createTime")).where(Filters.eq("id", 1)).build().query();
-        assertTrue(cql.contains("UPDATE"), cql);
-        assertTrue(!cql.contains("SET id"), cql);
-    }
-
-    @Test
-    public void testNSB_updateString() {
-        final String cql = NSB.update("account").set("firstName").where(Filters.eq("id", 1)).build().query();
-        assertEquals("UPDATE account SET firstName = :firstName WHERE id = :id", cql);
-    }
-
-    @Test
-    public void testNSB_updateStringClass() {
-        final String cql = NSB.update("account", Account.class).set("firstName").where(Filters.eq("id", 1)).build().query();
-        assertTrue(cql.startsWith("UPDATE account SET firstName"), cql);
-    }
-
-    @Test
-    public void testNSC_updateClass() {
-        final String cql = NSC.update(Account.class).set("firstName").where(Filters.eq("id", 1)).build().query();
-        assertTrue(cql.contains("UPDATE"), cql);
-        assertTrue(cql.contains("first_name"), cql);
-    }
-
-    @Test
-    public void testNSC_updateClassWithExcluded() {
-        final String cql = NSC.update(Account.class, N.asSet("id", "createTime")).where(Filters.eq("id", 1)).build().query();
-        assertTrue(cql.contains("UPDATE"), cql);
-        assertTrue(!cql.contains("SET id"), cql);
-    }
-
-    @Test
-    public void testNSC_updateString() {
-        final String cql = NSC.update("account").set("firstName").where(Filters.eq("id", 1)).build().query();
-        assertEquals("UPDATE account SET first_name = :firstName WHERE id = :id", cql);
-    }
-
-    @Test
-    public void testNSC_updateStringClass() {
-        final String cql = NSC.update("account", Account.class).set("firstName").where(Filters.eq("id", 1)).build().query();
-        assertTrue(cql.startsWith("UPDATE account SET first_name"), cql);
-    }
-
-    @Test
-    public void testPAC_updateClass() {
-        final String cql = PAC.update(Account.class).set("firstName").build().query();
-        assertTrue(cql.contains("FIRST_NAME"), cql);
-    }
-
-    @Test
-    public void testPAC_updateClassWithExcluded() {
-        final String cql = PAC.update(Account.class, N.asSet("id")).build().query();
-        assertTrue(cql.contains("UPDATE"), cql);
-    }
-
-    @Test
-    public void testPAC_updateString() {
-        final String cql = PAC.update("account").set("firstName").where(Filters.eq("id", 1)).build().query();
-        assertEquals("UPDATE account SET FIRST_NAME = ? WHERE ID = ?", cql);
-    }
-
-    @Test
-    public void testPAC_updateStringClass() {
-        final String cql = PAC.update("account", Account.class).set("firstName").build().query();
-        assertTrue(cql.contains("FIRST_NAME"), cql);
-    }
-
-    @Test
-    public void testPLC_updateClass() {
-        final String cql = PLC.update(Account.class).set("firstName").build().query();
-        assertTrue(cql.contains("firstName"), cql);
-    }
-
-    @Test
-    public void testPLC_updateClassWithExcluded() {
-        final String cql = PLC.update(Account.class, N.asSet("id")).build().query();
-        assertTrue(cql.contains("UPDATE"), cql);
-    }
-
-    @Test
-    public void testPLC_updateString() {
-        final String cql = PLC.update("account").set("firstName").where(Filters.eq("id", 1)).build().query();
-        assertEquals("UPDATE account SET firstName = ? WHERE id = ?", cql);
-    }
-
-    @Test
-    public void testPLC_updateStringClass() {
-        final String cql = PLC.update("account", Account.class).set("firstName").build().query();
-        assertTrue(cql.contains("firstName"), cql);
-    }
-
-    @Test
-    public void testPSB_updateClass() {
-        final String cql = PSB.update(Account.class).set("firstName").where(Filters.eq("id", 1)).build().query();
-        assertTrue(cql.contains("UPDATE"), cql);
-    }
-
-    @Test
-    public void testPSB_updateClassWithExcluded() {
-        final String cql = PSB.update(Account.class, N.asSet("id", "createTime")).where(Filters.eq("id", 1)).build().query();
-        assertTrue(cql.contains("UPDATE"), cql);
-    }
-
-    @Test
-    public void testPSB_updateString() {
-        final String cql = PSB.update("account").set("firstName").where(Filters.eq("id", 1)).build().query();
-        assertEquals("UPDATE account SET firstName = ? WHERE id = ?", cql);
-    }
-
-    @Test
-    public void testPSB_updateStringClass() {
-        final String cql = PSB.update("account", Account.class).set("firstName").where(Filters.eq("id", 1)).build().query();
-        assertTrue(cql.startsWith("UPDATE account"), cql);
-    }
-
-    @Test
-    public void testPSC_updateClass() {
-        final String cql = PSC.update(Account.class).set("firstName").where(Filters.eq("id", 1)).build().query();
-        assertTrue(cql.contains("UPDATE"), cql);
-        assertTrue(cql.contains("first_name"), cql);
-    }
-
-    @Test
-    public void testPSC_updateClassWithExcluded() {
-        final String cql = PSC.update(Account.class, N.asSet("id", "createTime")).where(Filters.eq("id", 1)).build().query();
-        assertTrue(cql.contains("UPDATE"), cql);
-        assertTrue(!cql.contains("SET id"), cql);
-    }
-
-    @Test
-    public void testPSC_updateString() {
-        final String cql = PSC.update("account").set("firstName").where(Filters.eq("id", 1)).build().query();
-        assertEquals("UPDATE account SET first_name = ? WHERE id = ?", cql);
-    }
-
-    @Test
-    public void testPSC_updateStringClass() {
-        final String cql = PSC.update("account", Account.class).set("firstName").where(Filters.eq("id", 1)).build().query();
-        assertTrue(cql.startsWith("UPDATE account SET first_name"), cql);
-    }
-
-    @Test
-    public void testSCCB_updateClass() {
-        final String cql = SCCB.update(Account.class).set(N.asMap("firstName", "X")).where(Filters.eq("id", 1)).build().query();
-        assertTrue(cql.contains("first_name"), cql);
-    }
-
-    @Test
-    public void testSCCB_updateClassWithExcluded() {
-        final String cql = SCCB.update(Account.class, N.asSet("id")).set(N.asMap("firstName", "X")).build().query();
-        assertTrue(cql.contains("UPDATE"), cql);
-    }
-
-    @Test
-    public void testSCCB_updateString() {
-        // RAW_SQL inlines values; identifiers in set() are snake-cased per naming policy.
-        final String cql = SCCB.update("account").set("firstName = 'X'").where(Filters.eq("id", 1)).build().query();
-        assertEquals("UPDATE account SET first_name = 'X' WHERE id = 1", cql);
-    }
-
-    @Test
-    public void testSCCB_updateStringClass() {
-        final String cql = SCCB.update("account", Account.class).set("firstName = 'X'").build().query();
-        assertEquals("UPDATE account SET first_name = 'X'", cql);
-    }
-
-    /**
-     * Same rule for the entity-based {@code set(...)} overloads: {@code set(entity)} / {@code set(Class)} previously
-     * put the id property into the SET list, which Cassandra rejects ("PRIMARY KEY part id found in SET part").
-     */
-    @Test
-    public void test_set_entityAndEntityClass_excludeIdPropsFromSetClause() {
+    public void setEntityAndClassExcludePrimaryKeyColumns() {
         final Account account = new Account();
         account.setId(7);
         account.setFirstName("f");
 
         final SP entitySp = NSC.update("account").set(account).where(Filters.eq("id", account.getId())).build();
-        N.println(entitySp.query());
         assertTrue(entitySp.query().startsWith("UPDATE account SET gui = :gui, "), entitySp.query());
         assertFalse(entitySp.query().contains("SET id = :id"), entitySp.query());
         assertTrue(entitySp.query().contains("first_name = :firstName"), entitySp.query());
@@ -346,49 +110,102 @@ public class CqlBuilderUpdateTest extends TestBase {
         assertTrue(users.startsWith("UPDATE simplex.users SET name = ?, "), users);
         assertFalse(users.contains("SET id = ?"), users);
 
-        // String / Map entities are handed to the parent unchanged; the parent's argument contract is preserved.
         assertEquals("UPDATE account SET first_name = ? WHERE id = ?",
                 PSC.update("account").set((Object) "firstName").where(Filters.eq("id", 7)).build().query());
         assertEquals("UPDATE account SET id = ? WHERE id = ?", PSC.update("account").set(N.asMap("id", 1)).where(Filters.eq("id", 7)).build().query());
-        assertThrows(IllegalArgumentException.class, () -> PSC.update("account").set((Object) null));
-        assertThrows(IllegalArgumentException.class, () -> PSC.update("account").set((Class<?>) null));
-        assertThrows(IllegalArgumentException.class, () -> PSC.update("account").set((Object) N.asList("firstName")));
-        assertThrows(IllegalStateException.class, () -> PSC.select("id").from("account").set(account));
-        assertThrows(IllegalStateException.class, () -> PSC.select("id").from("account").set(Account.class));
     }
 
-    /**
-     * The key-excluding {@code set(Class, Set)} / {@code set(Object, Set)} overrides validated the argument before the
-     * inherited state checks, so a closed or non-UPDATE builder reported IllegalArgumentException for a null class or a
-     * non-bean argument instead of the documented IllegalStateException (the parent checks state first).
-     */
     @Test
-    public void test_set_stateCheckedBeforeEntityArgument() {
+    public void setChecksBuilderStateBeforeEntityArgumentsAndLeavesBuilderUsableOnRejection() {
+        final Account account = new Account();
+        account.setFirstName("f");
         final CqlBuilder closed = PSC.update("account").set("firstName");
         closed.build();
 
         assertThrows(IllegalStateException.class, () -> closed.set((Class<?>) null));
         assertThrows(IllegalStateException.class, () -> closed.set(Integer.class));
         assertThrows(IllegalStateException.class, () -> closed.set(3));
+        assertThrows(IllegalStateException.class, () -> PSC.select("id").from("account").set(account));
+        assertThrows(IllegalStateException.class, () -> PSC.select("id").from("account").set(Account.class));
         assertThrows(IllegalStateException.class, () -> PSC.select("id").from("account").set(Integer.class));
         assertThrows(IllegalStateException.class, () -> PSC.select("id").from("account").set(3));
 
-        // Argument errors on a valid UPDATE builder are unchanged.
-        assertThrows(IllegalArgumentException.class, () -> PSC.update("account").set((Class<?>) null));
-        assertThrows(IllegalArgumentException.class, () -> PSC.update("account").set(Integer.class));
-        assertThrows(IllegalArgumentException.class, () -> PSC.update("account").set(3));
+        final CqlBuilder update = PSC.update("items");
+        assertEquals("'entityClass' cannot be null", assertThrows(IllegalArgumentException.class, () -> update.set((Class<?>) null, Set.of())).getMessage());
+        assertEquals("Not a bean class: java.lang.String - CharSequence implementations are never treated as beans",
+                assertThrows(IllegalArgumentException.class, () -> update.set(String.class, Set.of())).getMessage());
+        assertThrows(IllegalArgumentException.class, () -> update.set((Object) null, null));
+        assertThrows(IllegalArgumentException.class, () -> update.set(List.of("value"), null));
+        assertThrows(IllegalArgumentException.class, () -> update.set(new String[] { "value" }, null));
+        assertThrows(IllegalArgumentException.class, () -> update.set(BigDecimal.ONE, null));
+        assertThrows(IllegalArgumentException.class, () -> update.set(3));
+        assertEquals("UPDATE items SET value = ?", update.set(SimpleValue.class, Set.of()).build().query());
     }
 
-    /**
-     * {@code update(Class)} / {@code update(Class, Set)} expand an implicit SET list. Cassandra rejects SET on
-     * primary-key columns ("PRIMARY KEY part id found in SET part"), so — like {@code delete(Class)} — the id props
-     * must be left out of the SET list (they belong in the WHERE clause). Previously the list contained {@code id}.
-     */
     @Test
-    public void test_update_entityClass_excludesIdPropsFromSetClause() {
+    public void setMapTracksAssignmentsAndExclusionsAtomically() {
+        final CqlBuilder builder = PSC.update("items");
+        assertThrows(IllegalArgumentException.class, () -> builder.set(Map.of(), Set.of()));
+        builder.set(Map.of("firstName", "Ada"), Set.of());
+        assertThrows(IllegalArgumentException.class, () -> builder.set("first_name"));
+        final SP statement = builder.where(Filters.eq("id", 1)).build();
+        assertEquals("UPDATE items SET first_name = ? WHERE id = ?", statement.query());
+        assertEquals(List.of("Ada", 1), statement.parameters());
+
+        final Set<String> excludedOne = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        excludedOne.add("FIRSTNAME");
+        assertEquals("UPDATE items SET last_name = ? WHERE key = ?",
+                PSC.update("items").set(N.asMap("firstName", "a", "lastName", "b"), excludedOne).where(Filters.eq("key", 1)).build().query());
+
+        final Set<String> excludedTwo = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        excludedTwo.add("FIRSTNAME");
+        excludedTwo.add("LASTNAME");
+        assertEquals("UPDATE items SET status = ? WHERE key = ?",
+                PSC.update("items").set(N.asMap("firstName", "a", "lastName", "b", "status", 3), excludedTwo).where(Filters.eq("key", 1)).build().query());
+
+        final CqlBuilder mapped = PSC.update(MappedCost.class);
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> mapped.set(List.of("displayName", "cost")));
+        assertTrue(failure.getMessage().contains("dollar-quoted string"), failure.getMessage());
+        assertEquals("UPDATE mapped_cost SET display_name = ?", mapped.set("displayName").build().query());
+    }
+
+    @Test
+    public void setExpressionValuesAreRenderedVerbatim() {
+        final String cql = PSC.update(com.landawn.abacus.da.Account.class)
+                .set(N.asMap("firstName", Filters.expr("first_name + 'abc'")))
+                .where(Filters.eq("firstName", Filters.expr("first_name + 'abc'")))
+                .build()
+                .query();
+
+        assertEquals("UPDATE account SET first_name = first_name + 'abc' WHERE first_name = first_name + 'abc'", cql);
+    }
+
+    @Test
+    public void registeredAcronymKeyIsExcludedFromSetClassAndSetBean() {
+        CassandraExecutorBase.entityKeyNamesMap.put(AcronymKeyEntity.class, Tuple.of(ImmutableList.of("url"), ImmutableSet.of("url")));
+
+        try {
+            assertEquals(List.of("url", "URL"), CassandraExecutorBase.canonicalKeyPropNames(AcronymKeyEntity.class));
+            assertEquals("UPDATE acronym_key_entity SET label = ? WHERE url = ?",
+                    PSC.update(AcronymKeyEntity.class).set(AcronymKeyEntity.class).where(Filters.eq("url", "u")).build().query());
+
+            final AcronymKeyEntity entity = new AcronymKeyEntity();
+            entity.setURL("u");
+            entity.setLabel("l");
+            final SP sp = PSC.update(AcronymKeyEntity.class).set(entity).where(Filters.eq("url", "u")).build();
+            assertEquals("UPDATE acronym_key_entity SET label = ? WHERE url = ?", sp.query());
+            assertEquals(List.of("l", "u"), sp.parameters());
+        } finally {
+            CassandraExecutorBase.entityKeyNamesMap.remove(AcronymKeyEntity.class);
+        }
+    }
+
+    // ---- update(Class) implicit SET list & USING placement ----
+
+    @Test
+    public void updateEntityClassExcludesPrimaryKeysFromImplicitSetList() {
         final SP sp = PSC.update(Account.class).where(Filters.eq("id", 1)).build();
         final String cql = sp.query();
-        N.println(cql);
 
         assertTrue(cql.startsWith("UPDATE account SET "), cql);
         final String setClause = cql.substring(cql.indexOf(" SET ") + " SET ".length(), cql.indexOf(" WHERE "));
@@ -398,62 +215,241 @@ public class CqlBuilderUpdateTest extends TestBase {
         assertTrue(cql.endsWith(" WHERE id = ?"), cql);
         assertEquals(N.asList(1), sp.parameters());
 
-        // Same list when USING is appended before where() (implicit SET expansion path) and for named parameters.
         final String ttlCql = NSC.update(Account.class).usingTTL(60).where(Filters.eq("id", 1)).build().query();
         assertTrue(ttlCql.startsWith("UPDATE account USING TTL 60 SET gui = :gui, "), ttlCql);
         assertFalse(ttlCql.contains("id = :id,"), ttlCql);
         assertTrue(ttlCql.endsWith(" WHERE id = :id"), ttlCql);
 
-        // Explicit exclusions are applied on top of the id exclusion.
         final String excluded = PSC.update(Account.class, N.asSet("gui", "createTime")).where(Filters.eq("id", 1)).build().query();
         assertFalse(excluded.contains("gui = ?"), excluded);
         assertFalse(excluded.contains("create_time = ?"), excluded);
         assertFalse(excluded.contains("SET id = ?"), excluded);
         assertTrue(excluded.contains("first_name = ?"), excluded);
 
-        // An @Id-annotated key is excluded as well.
         final String users = PSC.update(Users.class).where(Filters.eq("id", 1)).build().query();
         assertTrue(users.startsWith("UPDATE simplex.users SET name = ?, "), users);
         assertFalse(users.contains("SET id = ?"), users);
 
-        // An explicit set(...) after update(Class) is unaffected.
         assertEquals("UPDATE account SET first_name = ? WHERE id = ?", PSC.update(Account.class).set("firstName").where(Filters.eq("id", 1)).build().query());
     }
 
     @Test
-    public void update_expressionValues_areRenderedVerbatim() {
-
-        String cql = PSC.update(com.landawn.abacus.da.Account.class)
-                .set(N.asMap("firstName", Filters.expr("first_name + 'abc'")))
-                .where(Filters.eq("firstName", Filters.expr("first_name + 'abc'")))
-                .build()
-                .query();
-
-        assertEquals("UPDATE account SET first_name = first_name + 'abc' WHERE first_name = first_name + 'abc'", cql);
+    public void usingClausesAreInsertedBeforeSetAndCombinedRegardlessOfCallOrder() {
+        assertAll(
+                () -> assertEquals("UPDATE account USING TTL 60 AND TIMESTAMP 42 SET first_name = ? WHERE id = ?",
+                        PSC.update("account").set("firstName").where(Filters.eq("id", 1)).usingTTL(60).usingTimestamp("42").build().query()),
+                () -> assertEquals("UPDATE items USING TTL 60 AND TIMESTAMP 123 SET value = ? WHERE key = ?",
+                        PSC.update("items").set("value").where(Filters.eq("key", 1)).usingTTL(60).usingTimestampMicros(123L).build().query()),
+                () -> assertEquals("UPDATE account USING TTL 5 AND TIMESTAMP 8000 SET first_name = ? WHERE id = ?",
+                        PSC.update(Account.class).set("firstName").usingTTL(5).where(Filters.eq("id", 1)).usingTimestamp(8).build().query()),
+                () -> assertEquals("UPDATE t USING TTL 5 SET a = ? WHERE id = ? IF EXISTS",
+                        PSC.update("t").set("a").where(Filters.eq("id", 1)).ifExists().usingTTL(5).build().query()),
+                () -> assertEquals("UPDATE simple_value USING TTL 60 SET value = ?", PSC.update(SimpleValue.class).usingTTL(60).build().query()));
     }
 
-    // Additional contracts
-
-    /**
-     * Regression guard for {@code onlyIf(Condition)} with an AND junction:
-     * Cassandra's LWT grammar is {@code IF columnCondition (AND columnCondition)*} and rejects
-     * parenthesized members, so junction members must render WITHOUT per-member parentheses in the
-     * IF clause. WHERE uses the same unparenthesized relation-junction grammar.
-     */
     @Test
-    public void test_onlyIf_andJunction_rendersWithoutParentheses() {
-        final String cql = PSC.update("account")
-                .set("firstName")
-                .where(Filters.eq("id", 1))
-                .onlyIf(Filters.and(Filters.eq("lastName", "x"), Filters.lt("id", 3)))
-                .build()
-                .query();
-        N.println(cql);
+    public void updateEntityClassUsingBeforeWherePreservesImplicitSetList() {
+        for (final SP sp : List.of(PSC.update(Account.class).usingTTL(3600).where(Filters.eq("id", 1)).build(),
+                PSC.update(Account.class).usingTimestamp("123").where(Filters.eq("id", 1)).build())) {
+            final String cql = sp.query();
+            final int setIdx = cql.indexOf(" SET ");
+            final int whereIdx = cql.indexOf(" WHERE ");
+            assertTrue(setIdx > 0 && whereIdx > setIdx, cql);
+            final String setClause = cql.substring(setIdx + " SET ".length(), whereIdx);
+            assertFalse(setClause.trim().isEmpty(), cql);
+            assertTrue(setClause.contains("first_name = ?"), cql);
+            assertEquals(setClause.split(", ").length + 1, Strings.countMatches(cql, '?'), cql);
+            assertEquals(N.asList(1), sp.parameters());
+        }
 
-        assertEquals("UPDATE account SET first_name = ? WHERE id = ? IF last_name = ? AND id < ?", cql);
+        assertEquals("UPDATE account USING TTL 5 SET first_name = ?, last_name = ? WHERE id = ?",
+                PSC.update(Account.class, ALL_ACCOUNT_PROPS_BUT_NAMES).usingTTL(5).where(Filters.eq("id", 1)).build().query());
 
-        // WHERE junctions use the same relation AND relation shape.
-        final String whereCql = PSC.select("id").from("account").where(Filters.and(Filters.eq("a", 1), Filters.eq("b", 2))).build().query();
-        assertEquals("SELECT id FROM account WHERE a = ? AND b = ?", whereCql);
+        SP sp = PSC.update(Account.class, ALL_ACCOUNT_PROPS_BUT_NAMES).usingTTL(5).where(Filters.eq("id", 1)).onlyIf(Filters.eq("firstName", "x")).build();
+        assertEquals("UPDATE account USING TTL 5 SET first_name = ?, last_name = ? WHERE id = ? IF first_name = ?", sp.query());
+        assertEquals(N.asList(1, "x"), sp.parameters());
+
+        assertEquals("UPDATE account USING TTL 5 SET first_name = ?, last_name = ? WHERE id = ? IF EXISTS",
+                PSC.update(Account.class, ALL_ACCOUNT_PROPS_BUT_NAMES).usingTTL(5).where(Filters.eq("id", 1)).ifExists().build().query());
+        assertEquals("UPDATE account USING TTL 5 SET first_name = ?, last_name = ? WHERE id = 1",
+                PSC.update(Account.class, ALL_ACCOUNT_PROPS_BUT_NAMES).usingTTL(5).append(" WHERE id = 1").build().query());
+        assertEquals("UPDATE account USING TTL 5 AND TIMESTAMP 7000 SET first_name = ?, last_name = ?",
+                PSC.update(Account.class, ALL_ACCOUNT_PROPS_BUT_NAMES).usingTTL(5).usingTimestamp(7L).build().query());
+        assertEquals("UPDATE account USING TIMESTAMP 7000 SET first_name = ?, last_name = ? WHERE id = 1",
+                SCCB.update(Account.class, ALL_ACCOUNT_PROPS_BUT_NAMES).usingTimestamp(7L).where(Filters.eq("id", 1)).build().query());
+
+        sp = NSC.update(Account.class, ALL_ACCOUNT_PROPS_BUT_NAMES).usingTTL(5).where(Filters.and(Filters.eq("firstName", "a"), Filters.eq("id", 1))).build();
+        assertEquals("UPDATE account USING TTL 5 SET first_name = :firstName, last_name = :lastName WHERE first_name = :firstName_2 AND id = :id", sp.query());
+        assertEquals(N.asList("a", 1), sp.parameters());
+
+        assertThrows(IllegalStateException.class, () -> PSC.update("account", Account.class).usingTTL(5));
+        assertThrows(IllegalStateException.class, () -> PSC.update(Account.class, N.asSet("gui", "emailAddress", "firstName", "middleName", "lastName",
+                "birthDate", "status", "lastUpdateTime", "createTime", "contact", "devices")).usingTimestamp(7L));
+    }
+
+    @Test
+    public void updateEntityClassUsingBeforeExplicitSetReplacesImplicitSetList() {
+        final Date date = new Date(7L);
+        final Set<String> allButFirstName = N.asSet("gui", "emailAddress", "middleName", "lastName", "birthDate", "status", "lastUpdateTime", "createTime",
+                "contact", "devices");
+        final Account account = new Account();
+        account.setFirstName("f");
+
+        assertAll(
+                () -> assertEquals("UPDATE account USING TTL 5 SET first_name = ? WHERE id = ?",
+                        PSC.update(Account.class).usingTTL(5).set("firstName").where(Filters.eq("id", 1)).build().query()),
+                () -> assertEquals("UPDATE account USING TTL 5 SET first_name = ? WHERE id = ?",
+                        PSC.update(Account.class).usingTTL("5").set("firstName").where(Filters.eq("id", 1)).build().query()),
+                () -> assertEquals("UPDATE account USING TIMESTAMP 7000 SET first_name = ? WHERE id = ?",
+                        PSC.update(Account.class).usingTimestamp(date).set("firstName").where(Filters.eq("id", 1)).build().query()),
+                () -> assertEquals("UPDATE account USING TIMESTAMP 7 SET first_name = ? WHERE id = ?",
+                        PSC.update(Account.class).usingTimestampMicros(7L).set("firstName").where(Filters.eq("id", 1)).build().query()),
+                () -> assertEquals("UPDATE account USING TIMESTAMP 7 AND TTL 5 SET first_name = ? WHERE id = ?",
+                        PSC.update(Account.class).usingTimestampMicros(7L).usingTTL("5").set("firstName").where(Filters.eq("id", 1)).build().query()),
+                () -> {
+                    final SP sp = PSC.update(Account.class)
+                            .usingTTL(5)
+                            .usingTimestamp(7L)
+                            .set(N.asMap("firstName", (Object) "f"))
+                            .where(Filters.eq("id", 1))
+                            .build();
+                    assertEquals("UPDATE account USING TTL 5 AND TIMESTAMP 7000 SET first_name = ? WHERE id = ?", sp.query());
+                    assertEquals(N.asList("f", 1), sp.parameters());
+                }, () -> {
+                    final String beanCql = PSC.update(Account.class).usingTTL(5).set(account).where(Filters.eq("id", 1)).build().query();
+                    assertTrue(beanCql.startsWith("UPDATE account USING TTL 5 SET gui = ?, "), beanCql);
+                    assertEquals(1, Strings.countMatches(beanCql, "first_name = ?"), beanCql);
+                }, () -> {
+                    final SP sp = NSC.update(Account.class, allButFirstName).usingTTL("5").set(account, allButFirstName).where(Filters.eq("id", 1)).build();
+                    assertEquals("UPDATE account USING TTL 5 SET first_name = :firstName WHERE id = :id", sp.query());
+                    assertEquals(N.asList("f", 1), sp.parameters());
+                }, () -> {
+                    final SP sp = PSC.update(Account.class).usingTTL(5).set(N.asList("firstName", "lastName")).where(Filters.eq("id", 1)).build();
+                    assertEquals("UPDATE account USING TTL 5 SET first_name = ?, last_name = ? WHERE id = ?", sp.query());
+                    assertEquals(N.asList(1), sp.parameters());
+                }, () -> {
+                    final SP sp = PSC.update(Account.class).usingTTL(5).set("firstName", "v").where(Filters.eq("id", 1)).build();
+                    assertEquals("UPDATE account USING TTL 5 SET first_name = ? WHERE id = ?", sp.query());
+                    assertEquals(N.asList("v", 1), sp.parameters());
+                },
+                () -> assertEquals("UPDATE account USING TTL 5 SET first_name = ?, last_name = ? WHERE id = ?",
+                        PSC.update(Account.class).usingTTL(5).set(Account.class, ALL_ACCOUNT_PROPS_BUT_NAMES).where(Filters.eq("id", 1)).build().query()),
+                () -> assertEquals("UPDATE account USING TIMESTAMP 7000 SET first_name = ?, last_name = ? WHERE id = ?",
+                        PSC.update(Account.class).usingTimestamp(7L).set("firstName").set("lastName").where(Filters.eq("id", 1)).build().query()),
+                () -> assertEquals("UPDATE account USING TTL 5 SET first_name = 'v' WHERE id = 1",
+                        SCCB.update(Account.class).usingTTL(5).set("firstName", "v").where(Filters.eq("id", 1)).build().query()),
+                () -> {
+                    final SP sp = NSC.update(Account.class)
+                            .usingTTL(5)
+                            .set(N.asList("firstName"))
+                            .where(Filters.and(Filters.eq("firstName", "a"), Filters.eq("id", 1)))
+                            .build();
+                    assertEquals("UPDATE account USING TTL 5 SET first_name = :firstName WHERE first_name = :firstName_2 AND id = :id", sp.query());
+                    assertEquals(N.asList("a", 1), sp.parameters());
+                },
+                () -> assertEquals("UPDATE ACCOUNT USING TTL 5 SET FIRST_NAME = :firstName WHERE FIRST_NAME = :firstName_2 AND ID = :id",
+                        NAC.update(Account.class)
+                                .usingTTL(5)
+                                .set(N.asList("firstName"))
+                                .where(Filters.and(Filters.eq("firstName", "a"), Filters.eq("id", 1)))
+                                .build()
+                                .query()),
+                () -> assertEquals("UPDATE account USING TIMESTAMP 7000 SET first_name = ? WHERE id = ?",
+                        PSC.update(Account.class, allButFirstName).usingTimestamp(date).where(Filters.eq("id", 1)).build().query()),
+                () -> {
+                    final CqlBuilder builder = PSC.update(Account.class, ALL_ACCOUNT_PROPS_BUT_NAMES).usingTTL(5);
+                    assertThrows(IllegalArgumentException.class, () -> builder.set(N.asList("firstName", "bad -- x")));
+                    assertEquals("UPDATE account USING TTL 5 SET first_name = ?, last_name = ? WHERE id = ?",
+                            builder.where(Filters.eq("id", 1)).build().query());
+                },
+                () -> assertEquals("UPDATE simple_value SET value = ? WHERE id = ?",
+                        PSC.update(SimpleValue.class, Set.of("other")).where(Filters.eq("id", 1)).build().query()),
+                () -> assertThrows(IllegalStateException.class, () -> PSC.update("account").usingTTL(5)));
+    }
+
+    @Test
+    public void updateTableWithBeanVsMapEntityUsingBeforeSetAsymmetry() {
+        assertAll(() -> assertThrows(IllegalStateException.class, () -> PSC.update("account", Account.class).usingTTL(10)),
+                () -> assertThrows(IllegalStateException.class, () -> PSC.update("account").usingTTL(10)),
+                () -> assertEquals("UPDATE account USING TTL 10 SET first_name = ? WHERE id = ?",
+                        PSC.update("account", Account.class).set("firstName").usingTTL(10).where(Filters.eq("id", 1)).build().query()),
+                () -> assertEquals("UPDATE map_rows USING TTL 10 SET a = ? WHERE id = ?",
+                        PSC.update("map_rows", MapRow.class).usingTTL(10).set("a").where(Filters.eq("id", 1)).build().query()),
+                () -> assertEquals("UPDATE map_row USING TTL 10 SET a = ? WHERE id = ?",
+                        PSC.update(MapRow.class).usingTTL(10).set("a").where(Filters.eq("id", 1)).build().query()),
+                () -> assertTrue(assertThrows(IllegalStateException.class, () -> PSC.update("map_rows", MapRow.class).usingTTL(10).build()).getMessage()
+                        .contains("set() must be called")),
+                () -> assertTrue(assertThrows(IllegalStateException.class, () -> PSC.update(MapRow.class).where(Filters.eq("id", 1))).getMessage()
+                        .contains("set() must be called")));
+    }
+
+    // ---- Conditional UPDATE (onlyIf / ifExists) ----
+
+    @Test
+    public void onlyIfAndJunctionRendersWithoutParentheses() {
+        assertEquals("UPDATE account SET first_name = ? WHERE id = ? IF last_name = ? AND id < ?",
+                PSC.update("account")
+                        .set("firstName")
+                        .where(Filters.eq("id", 1))
+                        .onlyIf(Filters.and(Filters.eq("lastName", "x"), Filters.lt("id", 3)))
+                        .build()
+                        .query());
+        assertEquals("UPDATE users SET status = ? WHERE id = ? IF status = 'inactive'",
+                PSC.update("users").set("status").where(Filters.eq("id", 123)).onlyIf("status = 'inactive'").build().query());
+        assertEquals("UPDATE users SET last_login = ? WHERE id = ? IF EXISTS",
+                PSC.update("users").set("lastLogin").where(Filters.eq("id", 123)).ifExists().build().query());
+    }
+
+    // ---- Helpers & fixtures ----
+
+    static Stream<Arguments> allDsls() {
+        return Stream.of(Arguments.of("NSB", NSB, false, "firstName", "id", ":firstName", ":id"),
+                Arguments.of("NSC", NSC, false, "first_name", "id", ":firstName", ":id"),
+                Arguments.of("NAC", NAC, false, "FIRST_NAME", "ID", ":firstName", ":id"),
+                Arguments.of("NLC", NLC, false, "firstName", "id", ":firstName", ":id"), Arguments.of("PSB", PSB, false, "firstName", "id", "?", "?"),
+                Arguments.of("PSC", PSC, false, "first_name", "id", "?", "?"), Arguments.of("PAC", PAC, false, "FIRST_NAME", "ID", "?", "?"),
+                Arguments.of("PLC", PLC, false, "firstName", "id", "?", "?"), Arguments.of("SCCB", SCCB, true, "first_name", "id", "'X'", "1"),
+                Arguments.of("ACCB", ACCB, true, "FIRST_NAME", "ID", "'X'", "1"), Arguments.of("LCCB", LCCB, true, "firstName", "id", "'X'", "1"));
+    }
+
+    public static class SimpleValue {
+        private String value;
+
+        public String getValue() {
+            return value;
+        }
+
+        public void setValue(final String value) {
+            this.value = value;
+        }
+    }
+
+    public record MappedCost(String displayName, @Column(name = "cost$$") String cost) {
+    }
+
+    public static class AcronymKeyEntity {
+        private String URL; //NOSONAR
+        private String label;
+
+        public String getURL() {
+            return URL;
+        }
+
+        public void setURL(final String url) {
+            URL = url;
+        }
+
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(final String label) {
+            this.label = label;
+        }
+    }
+
+    @Entity(name = "map_rows")
+    public static class MapRow extends HashMap<String, Object> {
+        private static final long serialVersionUID = 1L;
     }
 }

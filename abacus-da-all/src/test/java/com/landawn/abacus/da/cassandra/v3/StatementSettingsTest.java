@@ -15,12 +15,8 @@ import com.landawn.abacus.da.cassandra.v3.CassandraExecutor.StatementSettings;
 
 public class StatementSettingsTest extends TestBase {
 
-    // ---------------------------------------------------------------------
-    //  StatementSettings (v3) tests - no DB required
-    // ---------------------------------------------------------------------
-
     @Test
-    public void test_StatementSettings_defaultsAreNull() {
+    public void defaultsAreNull() {
         StatementSettings settings = new StatementSettings();
         assertNull(settings.consistency());
         assertNull(settings.serialConsistency());
@@ -31,7 +27,7 @@ public class StatementSettingsTest extends TestBase {
     }
 
     @Test
-    public void test_StatementSettings_allArgsConstructor() {
+    public void allArgsConstructorStoresEverySetting() {
         StatementSettings settings = new StatementSettings(ConsistencyLevel.QUORUM, ConsistencyLevel.SERIAL, DefaultRetryPolicy.INSTANCE, 500, 7000,
                 Boolean.TRUE);
         assertEquals(ConsistencyLevel.QUORUM, settings.consistency());
@@ -43,7 +39,7 @@ public class StatementSettingsTest extends TestBase {
     }
 
     @Test
-    public void test_StatementSettings_builderAndFluentSetters() {
+    public void builderAndFluentSettersPopulateAllFields() {
         StatementSettings settings = StatementSettings.builder()
                 .consistency(ConsistencyLevel.ONE)
                 .serialConsistency(ConsistencyLevel.LOCAL_SERIAL)
@@ -66,12 +62,8 @@ public class StatementSettingsTest extends TestBase {
         assertEquals(ConsistencyLevel.TWO, s2.consistency());
     }
 
-    // ---------------------------------------------------------------------
-    //  StatementSettings (v3) — extra equals/hashCode/toString coverage
-    // ---------------------------------------------------------------------
-
     @Test
-    public void test_v3_StatementSettings_equalsAndHashCode() {
+    public void equalsAndHashCodeReflectFieldValues() {
         StatementSettings a = new StatementSettings(ConsistencyLevel.ONE, ConsistencyLevel.SERIAL, DefaultRetryPolicy.INSTANCE, 5, 1000, Boolean.TRUE);
         StatementSettings b = new StatementSettings(ConsistencyLevel.ONE, ConsistencyLevel.SERIAL, DefaultRetryPolicy.INSTANCE, 5, 1000, Boolean.TRUE);
         StatementSettings c = new StatementSettings(ConsistencyLevel.TWO, ConsistencyLevel.SERIAL, DefaultRetryPolicy.INSTANCE, 5, 1000, Boolean.TRUE);
@@ -81,7 +73,7 @@ public class StatementSettingsTest extends TestBase {
     }
 
     @Test
-    public void test_v3_StatementSettings_toString_containsValues() {
+    public void toStringContainsConfiguredValues() {
         StatementSettings s = new StatementSettings();
         s.fetchSize(456);
         String str = s.toString();
@@ -90,7 +82,7 @@ public class StatementSettingsTest extends TestBase {
     }
 
     @Test
-    public void test_v3_StatementSettings_allFluentSetters_returnSelf() {
+    public void allFluentSettersReturnSelf() {
         StatementSettings s = new StatementSettings();
         assertTrue(s == s.consistency(ConsistencyLevel.ONE));
         assertTrue(s == s.serialConsistency(ConsistencyLevel.SERIAL));

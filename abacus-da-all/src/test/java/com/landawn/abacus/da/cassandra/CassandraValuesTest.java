@@ -1,5 +1,20 @@
+/*
+ * Copyright (C) 2026 HaiYang Li
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except
+ * in compliance with the License. You may obtain a copy of the License at
+ *
+ * https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software distributed under the License
+ * is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
+ * or implied. See the License for the specific language governing permissions and limitations under
+ * the License.
+ */
+
 package com.landawn.abacus.da.cassandra;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -18,28 +33,76 @@ import java.time.OffsetTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.SequencedCollection;
+import java.util.SequencedSet;
 import java.util.TimeZone;
 
 import org.junit.jupiter.api.Test;
 
+import com.landawn.abacus.util.ImmutableList;
+
 class CassandraValuesTest {
 
-    @Test
-    void theRangeOfACqlDateIncludesItsFirstAndLastDay() {
-        final LocalDate first = LocalDate.ofEpochDay(Integer.MIN_VALUE);
-        final LocalDate last = LocalDate.ofEpochDay(Integer.MAX_VALUE);
+    // ---- blobText, convertBlob ----
 
-        assertFalse(CassandraValues.isOutOfDateRange(first));
-        assertFalse(CassandraValues.isOutOfDateRange(last));
-        assertTrue(CassandraValues.isOutOfDateRange(first.minusDays(1)));
-        assertTrue(CassandraValues.isOutOfDateRange(last.plusDays(1)));
-        assertEquals("without changing it: its day +5881580-07-12 is outside the range of a CQL date (-5877641-06-23 to +5881580-07-11)",
-                CassandraValues.dateOutOfRangeReason(last.plusDays(1)));
+    @Test
+    void blobTextAndByteConversionPreserveSlicesAndMarks() {
+        final byte[] bytes = { 0, 65, 66, 0 };
+        final ByteBuffer direct = ByteBuffer.allocateDirect(bytes.length).put(bytes).flip();
+
+        for (final ByteBuffer buffer : List.of(direct, ByteBuffer.wrap(bytes), ByteBuffer.wrap(bytes).asReadOnlyBuffer())) {
+            buffer.position(1).mark().limit(3);
+            assertEquals("QUI=", CassandraValues.blobText(buffer));
+            assertEquals("QUI=", CassandraValues.blobText(buffer.slice()));
+            assertArrayEquals(new byte[] { 65, 66 }, CassandraValues.convertBlob(buffer, byte[].class));
+            assertEquals(1, buffer.position());
+            assertEquals(3, buffer.limit());
+            assertEquals(1, buffer.reset().position());
+        }
+
+        final byte[] full = { 65, 66 };
+        assertEquals("QUI=", CassandraValues.blobText(ByteBuffer.wrap(full)));
+        final byte[] copy = CassandraValues.convertBlob(ByteBuffer.wrap(full), byte[].class);
+        copy[0] = 0;
+        assertEquals(65, full[0]);
+    }
+
+    @Test
+    void convertBlobSupportsRowContainerCollectionFactoryAndRawIterable() {
+        final ByteBuffer blob = ByteBuffer.wrap(new byte[] { 1, 2, 3 });
+
+        final SequencedSet<?> sequencedSet = CassandraValues.convertBlob(blob, SequencedSet.class);
+        final SequencedCollection<?> sequencedCollection = CassandraValues.convertBlob(blob, SequencedCollection.class);
+        final ImmutableList<?> immutableList = CassandraValues.convertBlob(blob, ImmutableList.class);
+        final ArrayDeque<?> deque = CassandraValues.convertBlob(blob, ArrayDeque.class);
+        final Iterable<?> iterable = CassandraValues.convertBlob(blob, Iterable.class);
+
+        assertAll(() -> assertEquals(List.of(blob), new ArrayList<>(sequencedSet)), () -> assertEquals(List.of(blob), new ArrayList<>(sequencedCollection)),
+                () -> assertEquals(List.of(blob), immutableList), () -> assertEquals(List.of(blob), new ArrayList<>(deque)),
+                () -> assertEquals(List.of(blob), iterable), () -> assertEquals(3, blob.remaining()));
+    }
+
+    // ---- isPropertyScalar ----
+
+    @Test
+    void aPropertyScalarIsAComparableScalarOfThePropertyClassOrANumberForAPrimitive() {
+        assertTrue(CassandraValues.isPropertyScalar(String.class, "a"));
+        assertTrue(CassandraValues.isPropertyScalar(int.class, 1));
+        assertFalse(CassandraValues.isPropertyScalar(Object.class, "a"));
+        assertFalse(CassandraValues.isPropertyScalar(String.class, null));
+        assertFalse(CassandraValues.isPropertyScalar(int[].class, new int[0]));
+        assertFalse(CassandraValues.isPropertyScalar(int.class, null));
+        assertFalse(CassandraValues.isPropertyScalar(int.class, "1"));
+        assertFalse(CassandraValues.isPropertyScalar(Integer.class, 1L));
+        assertFalse(CassandraValues.isPropertyScalar(ArrayList.class, new ArrayList<>(List.of(1))));
+        // The class of a buffer is a subclass of the property's, so a blob keeps its own rules.
+        assertFalse(CassandraValues.isPropertyScalar(ByteBuffer.class, ByteBuffer.allocate(1)));
     }
 
     @Test
@@ -56,20 +119,7 @@ class CassandraValuesTest {
         assertFalse(CassandraValues.isPropertyScalar(ComparableMap.class, new ComparableMap()));
     }
 
-    @Test
-    void aPropertyScalarIsAComparableScalarOfThePropertyClassOrANumberForAPrimitive() {
-        assertTrue(CassandraValues.isPropertyScalar(String.class, "a"));
-        assertTrue(CassandraValues.isPropertyScalar(int.class, 1));
-        assertFalse(CassandraValues.isPropertyScalar(Object.class, "a"));
-        assertFalse(CassandraValues.isPropertyScalar(String.class, null));
-        assertFalse(CassandraValues.isPropertyScalar(int[].class, new int[0]));
-        assertFalse(CassandraValues.isPropertyScalar(int.class, null));
-        assertFalse(CassandraValues.isPropertyScalar(int.class, "1"));
-        assertFalse(CassandraValues.isPropertyScalar(Integer.class, 1L));
-        assertFalse(CassandraValues.isPropertyScalar(ArrayList.class, new ArrayList<>(List.of(1))));
-        // The class of a buffer is a subclass of the property's, so a blob keeps its own rules.
-        assertFalse(CassandraValues.isPropertyScalar(ByteBuffer.class, ByteBuffer.allocate(1)));
-    }
+    // ---- fromTimeOfDay ----
 
     @Test
     void timeOfDayIsReadOnTheEpochDayInTheDefaultZone() {
@@ -115,6 +165,8 @@ class CassandraValuesTest {
         }
     }
 
+    // ---- cellClasses ----
+
     @Test
     void cellClassesWrapPrimitivePropertiesInACopy() {
         final Class<?>[] propertyClasses = { long.class, null, String.class, int[].class };
@@ -124,5 +176,20 @@ class CassandraValuesTest {
         assertNotSame(propertyClasses, cellClasses);
         assertArrayEquals(new Class<?>[] { Long.class, null, String.class, int[].class }, cellClasses);
         assertEquals(long.class, propertyClasses[0]);
+    }
+
+    // ---- isOutOfDateRange, dateOutOfRangeReason ----
+
+    @Test
+    void theRangeOfACqlDateIncludesItsFirstAndLastDay() {
+        final LocalDate first = LocalDate.ofEpochDay(Integer.MIN_VALUE);
+        final LocalDate last = LocalDate.ofEpochDay(Integer.MAX_VALUE);
+
+        assertFalse(CassandraValues.isOutOfDateRange(first));
+        assertFalse(CassandraValues.isOutOfDateRange(last));
+        assertTrue(CassandraValues.isOutOfDateRange(first.minusDays(1)));
+        assertTrue(CassandraValues.isOutOfDateRange(last.plusDays(1)));
+        assertEquals("without changing it: its day +5881580-07-12 is outside the range of a CQL date (-5877641-06-23 to +5881580-07-11)",
+                CassandraValues.dateOutOfRangeReason(last.plusDays(1)));
     }
 }

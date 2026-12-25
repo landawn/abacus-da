@@ -1,298 +1,339 @@
+/*
+ * Copyright (c) 2026, Haiyang Li. All rights reserved.
+ */
+
 package com.landawn.abacus.da.aws.dynamodb.v2;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.nio.ByteBuffer;
+import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.mockito.ArgumentCaptor;
 
+import com.landawn.abacus.annotation.Entity;
+import com.landawn.abacus.annotation.Id;
+import com.landawn.abacus.annotation.Table;
 import com.landawn.abacus.da.aws.dynamodb.DynamoDBExecutorBase;
+import com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.Box;
+import com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.Built;
+import com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.BuiltBox;
+import com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.CollHolder;
+import com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.CollWrap;
+import com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.Imm;
+import com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.JpaStyle;
+import com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.LiveHolder;
+import com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.NullHolder;
+import com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.Outer;
+import com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.Rec;
+import com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.RecWithBeanHelper;
 import com.landawn.abacus.util.Clazz;
 import com.landawn.abacus.util.Dataset;
+import com.landawn.abacus.util.Holder;
+import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.NamingPolicy;
+import com.landawn.abacus.util.u;
 
+import software.amazon.awssdk.core.SdkBytes;
 import software.amazon.awssdk.services.dynamodb.model.AttributeAction;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValueUpdate;
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.GetItemResponse;
+import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
+import software.amazon.awssdk.services.dynamodb.model.QueryRequest;
 import software.amazon.awssdk.services.dynamodb.model.QueryResponse;
 import software.amazon.awssdk.services.dynamodb.model.ScanResponse;
 
+/**
+ * Verifies SDK v2 {@link DynamoDBExecutor} static key, item, update, value, entity, list, and dataset mapping methods.
+ */
 public class DynamoDBMappingTest extends DynamoDBExecutorTestSupport {
 
-    // Construction and configuration
+    private static final NamingPolicy[] POLICIES = { NamingPolicy.CAMEL_CASE, NamingPolicy.NO_CHANGE, NamingPolicy.SNAKE_CASE,
+            NamingPolicy.SCREAMING_SNAKE_CASE };
+    private static final byte[] SAMPLE_BYTES = { 1, 2, 3 };
+    private static final List<Class<?>> RAW_WRAPPERS = List.of(Optional.class, u.Optional.class, u.Nullable.class, Holder.class);
+
+    // ---- asKey ----
 
     @Test
-    public void testToItemWithNamingPolicy() {
-        TestEntity entity = new TestEntity();
-        entity.setFirstName("John");
-        Map<String, AttributeValue> result = DynamoDBExecutor.toItem(entity, NamingPolicy.SNAKE_CASE);
+    public void testAsKeySingleAndPairOverloads() {
+        final Map<String, AttributeValue> single = DynamoDBExecutor.asKey("id", "123");
+        assertNotNull(single);
+        assertEquals(1, single.size());
+        assertEquals("123", single.get("id").s());
 
-        assertNotNull(result);
-        assertEquals("John", result.get("first_name").s());
-    }
+        final Map<String, AttributeValue> pair = DynamoDBExecutor.asKey("k1", "v1", "k2", 42);
+        assertEquals(2, pair.size());
+        assertEquals("v1", pair.get("k1").s());
+        assertEquals("42", pair.get("k2").n());
 
-    // Attribute and key conversion
-
-    @Test
-    public void testAsItem() {
-        Map<String, AttributeValue> result = DynamoDBExecutor.asItem("id", "123");
-        assertNotNull(result);
-        assertEquals(1, result.size());
-        assertEquals("123", result.get("id").s());
-    }
-
-    @Test
-    public void testAsItem_NullOrEmptyAttrNameThrowsIllegalArgument() {
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asItem(null, "v"));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asItem("", "v"));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asItem("a", "v", null, "v2"));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asItem("a", "v", "b", "v2", null, "v3"));
-
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asUpdateItem(null, "v"));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asUpdateItem("", "v"));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asUpdateItem("a", "v", null, "v2"));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asUpdateItem("a", "v", "b", "v2", null, "v3"));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", "123", "name", "test", "age", 25));
     }
 
     @Test
-    public void testAsItemVarargs() {
-        Map<String, AttributeValue> result = DynamoDBExecutor.asItem(new Object[] { "a", "x", "b", "y" });
-        assertNotNull(result);
-        assertEquals(2, result.size());
-        assertEquals("x", result.get("a").s());
-        assertEquals("y", result.get("b").s());
-    }
-
-    // with IllegalArgumentException rather than letting an incidental NullPointerException escape.
-    @Test
-    public void testAsItemVarargs_NullArrayThrowsIllegalArgument() {
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asItem((Object[]) null));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asUpdateItem((Object[]) null));
-    }
-
-    @Test
-    public void testAsKey() {
-        Map<String, AttributeValue> result = DynamoDBExecutor.asKey("id", "123");
-        assertNotNull(result);
-        assertEquals(1, result.size());
-        assertEquals("123", result.get("id").s());
-    }
-
-    /** DynamoDB keys must be complete, scalar, non-empty, and contain at most two distinct attributes. */
-    @Test
-    public void testAsKeyRejectsInvalidDynamoDBKeys() {
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("", "123"));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", null));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", ""));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", true));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", List.of("nested")));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", Map.of("nested", "value")));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", Double.POSITIVE_INFINITY));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", new byte[0]));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", "1", "id", "2"));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey((Object[]) null));
+    public void testAsKeyVarargsSelectOneAndTwoAttributeOverloads() {
+        assertEquals(Map.of("id", AttributeValue.fromS("a")), DynamoDBExecutor.asKey(new Object[] { "id", "a" }));
+        assertEquals(Map.of("id", AttributeValue.fromS("a"), "sort", AttributeValue.fromN("1")), DynamoDBExecutor.asKey(new Object[] { "id", "a", "sort", 1 }));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", "123", "name"));
         assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey(new Object[0]));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey(new Object[] { "a", 1, "b", 2, "c", 3 }));
+        assertThrows(ClassCastException.class, () -> DynamoDBExecutor.asKey(new Object[] { 1, "value" }));
     }
 
-    // Twin of testAsKey_NonScalarMessageNamesArrayTypeReadably: v2 accepts byte[] keys, so an EMPTY byte[] reaches the second
-    // toKeyAttributeValue message, which still used Class.getName() and read "received [B" (also via a Mapper's entity key).
     @Test
-    public void testAsKey_EmptyBinaryKeyMessageNamesByteArrayReadably_coverageDC() {
+    public void testAsKeyRejectsInvalidShapesAndKeepsBinaryKeysBinary() {
+        assertAll(() -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("", "123")),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", null)),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", "")),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", Boolean.TRUE)),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", List.of("nested"))),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", Map.of("nested", "value"))),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", Double.POSITIVE_INFINITY)),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", Double.NaN)),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", new byte[0])),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", ByteBuffer.allocate(4).position(4))),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", Optional.empty())),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", "1", "id", "2")),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey((Object[]) null)),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey(new Object[] { "a", 1, "b", 2, "c", 3 })));
+
+        final Map<String, AttributeValue> key = DynamoDBExecutor.asKey("pk", new byte[] { 1, 2 }, "sk", 7L);
+        assertEquals(List.of("pk", "sk"), new ArrayList<>(key.keySet()));
+        assertEquals(AttributeValue.Type.B, key.get("pk").type());
+        assertArrayEquals(new byte[] { 1, 2 }, key.get("pk").b().asByteArray());
+        assertEquals("7", key.get("sk").n());
+    }
+
+    @Test
+    public void testAsKeyNonEmptyBinaryKeysAreAcceptedWithoutConsumingBuffers() {
+        final ByteBuffer buffer = ByteBuffer.wrap(new byte[] { 7, 8, 9 });
+        buffer.get();
+
+        assertAll(() -> assertArrayEquals(new byte[] { 1 }, DynamoDBExecutor.asKey("k", new byte[] { 1 }).get("k").b().asByteArray()),
+                () -> assertArrayEquals(new byte[] { 8, 9 }, DynamoDBExecutor.asKey("k", buffer).get("k").b().asByteArray()),
+                () -> assertEquals(1, buffer.position()),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("k", ByteBuffer.allocate(0))),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("k", new byte[0])));
+    }
+
+    @Test
+    public void testAsKeyPrebuiltKeysRequireOneScalarMember() {
+        final SdkBytes bytes = SdkBytes.fromUtf8String("k");
+        for (final AttributeValue key : List.of(AttributeValue.fromS("a"), AttributeValue.fromN("1"), AttributeValue.fromB(bytes))) {
+            assertSame(key, DynamoDBExecutor.asKey("id", key).get("id"));
+            assertSame(key, DynamoDBExecutor.asKey("id", Optional.of(Holder.of(key))).get("id"));
+        }
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", Optional.of(AttributeValue.fromBool(true))));
+        for (final AttributeValue key : List.of(AttributeValue.builder().s("a").n("NaN").build(), AttributeValue.builder().s("a").b(bytes).build(),
+                AttributeValue.builder().n("1").bool(false).build(), AttributeValue.builder().b(bytes).nul(false).build(),
+                AttributeValue.builder().s("a").m(Map.of()).build(), AttributeValue.builder().s("a").l(List.of()).build(),
+                AttributeValue.builder().s("a").ss("x").build(), AttributeValue.builder().s("a").ns("1").build(),
+                AttributeValue.builder().s("a").bs(bytes).build())) {
+            assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", key));
+            assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", u.Nullable.of(key)));
+        }
+    }
+
+    @Test
+    public void testAsKeyRejectsWrappedNonKeyValuesAndNonFiniteAttributeValue() {
+        assertAll(() -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", Optional.of(List.of("a")))),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", Optional.of(Map.of("k", "v")))),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", Optional.of(new String[] { "a" }))),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", Optional.of(Boolean.TRUE))),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", Holder.of(List.of("a")))),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", Optional.of(new byte[0]))),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", AttributeValue.fromN("NaN"))));
+
+        final SdkBytes bytes = SdkBytes.fromUtf8String("k");
+        assertEquals(bytes, DynamoDBExecutor.asKey("id", Optional.of(bytes)).get("id").b());
+        assertArrayEquals(new byte[] { 7 }, DynamoDBExecutor.asKey("id", Optional.of(new byte[] { 7 })).get("id").b().asByteArray());
+        final AttributeValue av = AttributeValue.fromS("k1");
+        assertSame(av, DynamoDBExecutor.asKey("id", av).get("id"));
+    }
+
+    @Test
+    public void testAsKeyErrorMessagesFormatTypesReadably() {
         final String prefix = "DynamoDB key attribute 'id' must be a non-empty String, finite Number, or non-empty binary value; received ";
 
         assertEquals(prefix + "byte[]", assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", new byte[0])).getMessage());
         assertEquals(prefix.replace("'id'", "'sk'") + "byte[]",
                 assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", "1", "sk", new byte[0])).getMessage());
 
-        final BinaryKeyEntity_coverageDC entity = new BinaryKeyEntity_coverageDC();
+        final BinaryKeyEntity entity = new BinaryKeyEntity();
         entity.setId(new byte[0]);
-        assertEquals(prefix + "byte[]", assertThrows(IllegalArgumentException.class,
-                () -> executor.mapper(BinaryKeyEntity_coverageDC.class, "t", NamingPolicy.CAMEL_CASE).getItem(entity)).getMessage());
+        assertEquals(prefix + "byte[]",
+                assertThrows(IllegalArgumentException.class, () -> executor.mapper(BinaryKeyEntity.class, "t", NamingPolicy.CAMEL_CASE).getItem(entity))
+                        .getMessage());
         verify(mockDynamoDbClient, never()).getItem(any(GetItemRequest.class));
 
-        // Nested classes are named canonically; top-level classes read the same as before.
-        assertEquals(prefix + BlankKeyValue_coverageDC.class.getCanonicalName(),
-                assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", new BlankKeyValue_coverageDC())).getMessage());
+        assertEquals(prefix + BlankKeyValue.class.getCanonicalName(),
+                assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", new BlankKeyValue())).getMessage());
         assertEquals(prefix + "java.lang.String", assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", "")).getMessage());
         assertEquals(prefix + "java.lang.Boolean", assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", true)).getMessage());
         assertEquals(prefix + "java.nio.HeapByteBuffer",
                 assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", ByteBuffer.allocate(0))).getMessage());
-    }
 
-    // An array key value was named by Class.getName(): "must be scalar, not [Ljava.lang.String;".
-    @Test
-    public void testAsKey_NonScalarMessageNamesArrayTypeReadably() {
         final IllegalArgumentException array = assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", new String[] { "a" }));
         assertEquals("DynamoDB key attribute 'id' must be scalar, not java.lang.String[]", array.getMessage());
 
-        final IllegalArgumentException list = assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", new java.util.ArrayList<>()));
+        final IllegalArgumentException list = assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", new ArrayList<>()));
         assertEquals("DynamoDB key attribute 'id' must be scalar, not java.util.ArrayList", list.getMessage());
     }
 
-    // TODO: toList(List<Map>, offset, count, Class) is package-private in v2
+    // ---- asItem & asUpdateItem ----
+
     @Test
-    public void testAsKey_VarargsMixed() {
-        Map<String, AttributeValue> result = DynamoDBExecutor.asKey("k1", "v1", "k2", 42);
-        assertEquals(2, result.size());
-        assertEquals("v1", result.get("k1").s());
-        assertEquals("42", result.get("k2").n());
+    public void testAsItemOverloads() {
+        final Map<String, AttributeValue> single = DynamoDBExecutor.asItem("id", "123");
+        assertNotNull(single);
+        assertEquals(1, single.size());
+        assertEquals("123", single.get("id").s());
+
+        final Map<String, AttributeValue> varargs = DynamoDBExecutor.asItem(new Object[] { "a", "x", "b", "y" });
+        assertEquals(2, varargs.size());
+        assertEquals("x", varargs.get("a").s());
+        assertEquals("y", varargs.get("b").s());
     }
 
     @Test
-    public void testAsKeyVarargs() {
-        Map<String, AttributeValue> result = DynamoDBExecutor.asKey("id", "123", "name", "test");
-        assertNotNull(result);
-        assertEquals(2, result.size());
+    public void testAsUpdateItemOverloads() {
+        final Map<String, AttributeValueUpdate> one = DynamoDBExecutor.asUpdateItem("name", "test");
+        assertEquals(1, one.size());
+        assertEquals("test", one.get("name").value().s());
+
+        final Map<String, AttributeValueUpdate> two = DynamoDBExecutor.asUpdateItem("name", "alice", "age", 30);
+        assertEquals(2, two.size());
+        assertEquals("alice", two.get("name").value().s());
+        assertEquals("30", two.get("age").value().n());
+
+        final Map<String, AttributeValueUpdate> three = DynamoDBExecutor.asUpdateItem("a", "1", "b", "2", "c", "3");
+        assertEquals(3, three.size());
+        assertEquals("1", three.get("a").value().s());
+        assertEquals("2", three.get("b").value().s());
+        assertEquals("3", three.get("c").value().s());
+
+        final Map<String, AttributeValueUpdate> varargs = DynamoDBExecutor.asUpdateItem(new Object[] { "a", 1, "b", 2 });
+        assertEquals(2, varargs.size());
+        assertEquals("1", varargs.get("a").value().n());
     }
 
     @Test
-    public void testAsKeyVarargsInvalidArgumentCount() {
-        assertThrows(IllegalArgumentException.class, () -> {
-            DynamoDBExecutor.asKey("id", "123", "name");
-        });
+    public void testAsItemAndAsUpdateItemRejectInvalidNamesArraysAndOddCounts() {
+        assertAll(() -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asItem(null, "v")),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asItem("", "v")),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asItem("a", "v", null, "v2")),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asItem("a", "v", "b", "v2", null, "v3")),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asItem((Object[]) null)),
+                () -> assertEquals("Parameters must be name-value pairs (an even number of arguments)",
+                        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asItem("a", "b", "c")).getMessage()),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asItem("a", 1, "", 2, "c", 3, "d", 4)),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asItem("a", 1, null, 2, "c", 3, "d", 4)),
+                () -> assertThrows(ClassCastException.class, () -> DynamoDBExecutor.asItem("a", 1, 123, 2, "c", 3, "d", 4)),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asUpdateItem(null, "v")),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asUpdateItem("", "v")),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asUpdateItem("a", "v", null, "v2")),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asUpdateItem("a", "v", "b", "v2", null, "v3")),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asUpdateItem((Object[]) null)),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asUpdateItem(new Object[] { "a", 1, "b" })),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asUpdateItem("a", 1, "", 2, "c", 3, "d", 4)),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asUpdateItem("a", 1, null, 2, "c", 3, "d", 4)),
+                () -> assertThrows(ClassCastException.class, () -> DynamoDBExecutor.asUpdateItem("a", 1, 123, 2, "c", 3, "d", 4)));
+    }
+
+    // ---- toAttributeValue & toAttributeValueUpdate ----
+
+    @Test
+    public void testToAttributeValueScalarsAndSharedConstants() {
+        assertSame(DynamoDBExecutor.toAttributeValue(null), DynamoDBExecutor.toAttributeValue(null));
+        assertTrue(DynamoDBExecutor.toAttributeValue(null).nul());
+
+        assertSame(DynamoDBExecutor.toAttributeValue(true), DynamoDBExecutor.toAttributeValue(Boolean.TRUE));
+        assertSame(DynamoDBExecutor.toAttributeValue(false), DynamoDBExecutor.toAttributeValue(Boolean.FALSE));
+        assertTrue(DynamoDBExecutor.toAttributeValue(true).bool());
+        assertFalse(DynamoDBExecutor.toAttributeValue(false).bool());
+
+        assertEquals("test", DynamoDBExecutor.toAttributeValue("test").s());
+        assertEquals("123", DynamoDBExecutor.toAttributeValue(123).n());
+        assertEquals(AttributeValue.fromN("5"), DynamoDBExecutor.toAttributeValue(new AtomicInteger(5)));
+        assertEquals(AttributeValue.fromN("7"), DynamoDBExecutor.toAttributeValue(new AtomicLong(7)));
+
+        final SdkBytes sdkBytes = SdkBytes.fromUtf8String("ab");
+        assertEquals(AttributeValue.fromB(sdkBytes), DynamoDBExecutor.toAttributeValue(sdkBytes));
+        assertEquals(AttributeValue.fromB(sdkBytes), DynamoDBExecutor.toAttributeValue(sdkBytes.asByteArray()));
+        assertArrayEquals(new byte[] { 1, 2, 3 }, DynamoDBExecutor.toAttributeValue(ByteBuffer.wrap(new byte[] { 1, 2, 3 })).b().asByteArray());
+
+        final AttributeValue prebuilt = AttributeValue.fromN("1");
+        assertSame(prebuilt, DynamoDBExecutor.toAttributeValue(prebuilt));
     }
 
     @Test
-    public void testAsKeyWithThreeParameters() {
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("id", "123", "name", "test", "age", 25));
-    }
+    public void testToAttributeValueNullTextNumberEncodesAsNull() {
+        final Number nullTextNumber = new Number() {
+            private static final long serialVersionUID = 1L;
 
-    @Test
-    public void testAsKeyWithTwoParameters() {
-        Map<String, AttributeValue> result = DynamoDBExecutor.asKey("id", "123", "name", "test");
-        assertNotNull(result);
-        assertEquals(2, result.size());
-        assertEquals("123", result.get("id").s());
-        assertEquals("test", result.get("name").s());
-    }
+            @Override
+            public int intValue() {
+                return 0;
+            }
 
-    @Test
-    public void testAsUpdateItem() {
-        Map<String, AttributeValueUpdate> result = DynamoDBExecutor.asUpdateItem("name", "test");
-        assertNotNull(result);
-        assertEquals(1, result.size());
-        assertEquals("test", result.get("name").value().s());
-    }
+            @Override
+            public long longValue() {
+                return 0L;
+            }
 
-    @Test
-    public void testAsUpdateItemThreePairs() {
-        Map<String, AttributeValueUpdate> result = DynamoDBExecutor.asUpdateItem("a", "1", "b", "2", "c", "3");
-        assertNotNull(result);
-        assertEquals(3, result.size());
-        assertEquals("1", result.get("a").value().s());
-        assertEquals("2", result.get("b").value().s());
-        assertEquals("3", result.get("c").value().s());
-    }
+            @Override
+            public float floatValue() {
+                return 0f;
+            }
 
-    // -- Additional coverage tests below --
+            @Override
+            public double doubleValue() {
+                return 0d;
+            }
 
-    @Test
-    public void testAsUpdateItemTwoPairs() {
-        Map<String, AttributeValueUpdate> result = DynamoDBExecutor.asUpdateItem("name", "alice", "age", 30);
-        assertNotNull(result);
-        assertEquals(2, result.size());
-        assertEquals("alice", result.get("name").value().s());
-        assertEquals("30", result.get("age").value().n());
-    }
+            @Override
+            public String toString() {
+                return null;
+            }
+        };
 
-    @Test
-    public void testAsUpdateItemVarargs() {
-        Map<String, AttributeValueUpdate> result = DynamoDBExecutor.asUpdateItem(new Object[] { "a", 1, "b", 2 });
-        assertNotNull(result);
-        assertEquals(2, result.size());
-        assertEquals("1", result.get("a").value().n());
-    }
-
-    @Test
-    public void testAsUpdateItemVarargs_OddCountThrows() {
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asUpdateItem(new Object[] { "a", 1, "b" }));
-    }
-
-    @Test
-    public void testAttrValueOfNull() {
-        AttributeValue result = DynamoDBExecutor.toAttributeValue(null);
-        assertNotNull(result);
-        assertTrue(result.nul());
-    }
-
-    @Test
-    public void testAttrValueOfBoolean() {
-        AttributeValue result = DynamoDBExecutor.toAttributeValue(true);
-        assertNotNull(result);
-        assertTrue(result.bool());
-    }
-
-    @Test
-    public void testAttrValueOfByteArray() {
-        byte[] bytes = { 1, 2, 3 };
-        AttributeValue result = DynamoDBExecutor.toAttributeValue(bytes);
-        assertNotNull(result);
-        assertNotNull(result.b());
-    }
-
-    @Test
-    public void testAttrValueOfByteBuffer() {
-        ByteBuffer buffer = ByteBuffer.wrap(new byte[] { 1, 2, 3 });
-        AttributeValue result = DynamoDBExecutor.toAttributeValue(buffer);
-        assertNotNull(result);
-        assertNotNull(result.b());
-    }
-
-    @Test
-    public void testAttrValueOfNumber() {
-        AttributeValue result = DynamoDBExecutor.toAttributeValue(123);
-        assertNotNull(result);
-        assertEquals("123", result.n());
-
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toAttributeValue(Double.NEGATIVE_INFINITY));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toAttributeValue(Float.NaN));
-    }
-
-    @Test
-    public void testAttrValueOfString() {
-        AttributeValue result = DynamoDBExecutor.toAttributeValue("test");
-        assertNotNull(result);
-        assertEquals("test", result.s());
-    }
-
-    @Test
-    public void testAttrValueUpdateOf() {
-        AttributeValueUpdate result = DynamoDBExecutor.toAttributeValueUpdate("test");
-        assertNotNull(result);
-        assertEquals("test", result.value().s());
-        assertEquals(AttributeAction.PUT, result.action());
-    }
-
-    @Test
-    public void testAttrValueUpdateOfWithAction() {
-        AttributeValueUpdate result = DynamoDBExecutor.toAttributeValueUpdate("test", AttributeAction.DELETE);
-        assertNotNull(result);
-        assertEquals("test", result.value().s());
-        assertEquals(AttributeAction.DELETE, result.action());
-
-        result = DynamoDBExecutor.toAttributeValueUpdate(null, AttributeAction.DELETE);
-        assertNotNull(result);
-        assertNull(result.value());
-        assertEquals(AttributeAction.DELETE, result.action());
+        final AttributeValue encoded = DynamoDBExecutor.toAttributeValue(nullTextNumber);
+        assertEquals(Boolean.TRUE, encoded.nul());
+        assertNull(encoded.n());
+        assertNull(encoded.s());
     }
 
     @Test
@@ -300,286 +341,321 @@ public class DynamoDBMappingTest extends DynamoDBExecutorTestSupport {
         final AttributeValue listAttr = DynamoDBExecutor.toAttributeValue(List.of(1, 2));
         assertFalse(listAttr.hasL());
         assertFalse(listAttr.hasNs());
-        assertEquals(List.of(1, 2), com.landawn.abacus.util.N.fromJson(listAttr.s(), List.class));
+        assertEquals(List.of(1, 2), N.fromJson(listAttr.s(), List.class));
 
         final AttributeValue mapAttr = DynamoDBExecutor.toAttributeValue(Map.of("k", 1));
         assertFalse(mapAttr.hasM());
-        assertEquals(Map.of("k", 1), com.landawn.abacus.util.N.fromJson(mapAttr.s(), Map.class));
+        assertEquals(Map.of("k", 1), N.fromJson(mapAttr.s(), Map.class));
 
         final AttributeValue arrayAttr = DynamoDBExecutor.toAttributeValue(new String[] { "a", "b" });
         assertFalse(arrayAttr.hasSs());
-        assertEquals(List.of("a", "b"), com.landawn.abacus.util.N.fromJson(arrayAttr.s(), List.class));
+        assertEquals(List.of("a", "b"), N.fromJson(arrayAttr.s(), List.class));
 
         final TestEntity bean = new TestEntity();
         bean.setId("u1");
         bean.setName("Alice");
         final AttributeValue beanAttr = DynamoDBExecutor.toAttributeValue(bean);
         assertFalse(beanAttr.hasM());
-        final TestEntity parsed = com.landawn.abacus.util.N.fromJson(beanAttr.s(), TestEntity.class);
+        final TestEntity parsed = N.fromJson(beanAttr.s(), TestEntity.class);
         assertEquals("u1", parsed.getId());
         assertEquals("Alice", parsed.getName());
 
-        // byte[] is the one array type that stays native (B), not an S string
         final AttributeValue binaryAttr = DynamoDBExecutor.toAttributeValue(new byte[] { 1, 2 });
         assertNull(binaryAttr.s());
         assertArrayEquals(new byte[] { 1, 2 }, binaryAttr.b().asByteArray());
     }
 
     @Test
-    public void testToItem_NullArgumentsThrowIllegalArgument() {
-        TestEntity entity = new TestEntity();
-        entity.setId("1");
-
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toItem(null));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toItem(null, NamingPolicy.CAMEL_CASE));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toItem(entity, null));
+    public void testRegisteredAttributeValueConverterParsesJsonTextForStringArray() {
+        assertNotNull(executor);
+        assertArrayEquals(new String[] { "p", "q" }, N.convert(AttributeValue.fromS("[\"p\", \"q\"]"), String[].class));
     }
 
-    // toItem / toUpdateItem from Map and Object[]
     @Test
-    public void testToItem_FromMapSnakeCase() {
-        Map<String, Object> map = new java.util.LinkedHashMap<>();
+    public void testToAttributeValueUpdateActionsAndSetSerialization() {
+        final AttributeValueUpdate defaultPut = DynamoDBExecutor.toAttributeValueUpdate("test");
+        assertEquals("test", defaultPut.value().s());
+        assertEquals(AttributeAction.PUT, defaultPut.action());
+
+        final AttributeValueUpdate deleteWithValue = DynamoDBExecutor.toAttributeValueUpdate("test", AttributeAction.DELETE);
+        assertEquals("test", deleteWithValue.value().s());
+        assertEquals(AttributeAction.DELETE, deleteWithValue.action());
+
+        final AttributeValueUpdate unsetAction = DynamoDBExecutor.toAttributeValueUpdate(5, (AttributeAction) null);
+        assertNull(unsetAction.actionAsString());
+        assertEquals("5", unsetAction.value().n());
+
+        assertNull(DynamoDBExecutor.toAttributeValueUpdate(null, AttributeAction.DELETE).value());
+        assertNull(DynamoDBExecutor.toAttributeValueUpdate(Optional.empty(), AttributeAction.DELETE).value());
+        assertEquals(Boolean.TRUE, DynamoDBExecutor.toAttributeValueUpdate(null, AttributeAction.PUT).value().nul());
+
+        final AttributeValueUpdate addSet = DynamoDBExecutor.toAttributeValueUpdate(new LinkedHashSet<>(List.of("a", "b")), AttributeAction.ADD);
+        final AttributeValueUpdate deleteSet = DynamoDBExecutor.toAttributeValueUpdate(new LinkedHashSet<>(List.of("a")), AttributeAction.DELETE);
+        assertEquals(AttributeValue.fromS("[\"a\", \"b\"]"), addSet.value());
+        assertFalse(addSet.value().hasSs());
+        assertEquals(AttributeValue.fromS("[\"a\"]"), deleteSet.value());
+    }
+
+    // ---- toItem & toUpdateItem ----
+
+    @Test
+    public void testToItemAndToUpdateItemFromEntityMapAndArray() {
+        final TestEntity entity = new TestEntity();
+        entity.setId("123");
+        entity.setName("test");
+        entity.setFirstName("John");
+
+        final Map<String, AttributeValue> entityItem = DynamoDBExecutor.toItem(entity);
+        assertEquals("123", entityItem.get("id").s());
+        assertEquals("test", entityItem.get("name").s());
+        assertEquals("John", DynamoDBExecutor.toItem(entity, NamingPolicy.SNAKE_CASE).get("first_name").s());
+
+        final Map<String, AttributeValueUpdate> entityUpdate = DynamoDBExecutor.toUpdateItem(entity);
+        assertEquals("123", entityUpdate.get("id").value().s());
+        assertEquals("test", entityUpdate.get("name").value().s());
+
+        final Map<String, Object> map = new LinkedHashMap<>();
+        map.put("id", "123");
         map.put("firstName", "John");
-        Map<String, AttributeValue> result = DynamoDBExecutor.toItem(map, NamingPolicy.SNAKE_CASE);
-        assertEquals("John", result.get("first_name").s());
+        assertEquals("123", DynamoDBExecutor.toItem(map).get("id").s());
+        assertEquals("John", DynamoDBExecutor.toItem(map, NamingPolicy.SNAKE_CASE).get("first_name").s());
+        assertEquals("John", DynamoDBExecutor.toUpdateItem(map, NamingPolicy.SNAKE_CASE).get("first_name").value().s());
+
+        final Object[] pairs = { "id", "123", "name", "Alice", "age", 30 };
+        final Map<String, AttributeValue> arrayItem = DynamoDBExecutor.toItem(pairs);
+        assertEquals("123", arrayItem.get("id").s());
+        assertEquals("Alice", arrayItem.get("name").s());
+        final Map<String, AttributeValueUpdate> arrayUpdate = DynamoDBExecutor.toUpdateItem(new Object[] { "name", "Alice", "age", 30 });
+        assertEquals(2, arrayUpdate.size());
+        assertEquals("Alice", arrayUpdate.get("name").value().s());
+        assertEquals("30", arrayUpdate.get("age").value().n());
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = NamingPolicy.class, names = { "CAMEL_CASE", "SNAKE_CASE", "SCREAMING_SNAKE_CASE" })
+    public void testToItemAndToUpdateItemApplyNamingPolicyAcrossRows(final NamingPolicy policy) {
+        final List<Map<String, String>> input = List.of(Map.of("firstName", "Ada"), Map.of("firstName", "Grace"));
+        final String key = switch (policy) {
+            case CAMEL_CASE -> "firstName";
+            case SNAKE_CASE -> "first_name";
+            case SCREAMING_SNAKE_CASE -> "FIRST_NAME";
+            default -> throw new AssertionError(policy);
+        };
+        final List<Map<String, AttributeValue>> items = input.stream().map(row -> DynamoDBExecutor.toItem(row, policy)).toList();
+        final List<Map<String, AttributeValueUpdate>> updates = input.stream().map(row -> DynamoDBExecutor.toUpdateItem(row, policy)).toList();
+
+        assertEquals(List.of(Map.of(key, AttributeValue.fromS("Ada")), Map.of(key, AttributeValue.fromS("Grace"))), items);
+        assertEquals(2, updates.size());
+        for (int i = 0; i < updates.size(); i++) {
+            assertEquals(items.get(i).get(key), updates.get(i).get(key).value());
+            assertEquals(AttributeAction.PUT, updates.get(i).get(key).action());
+        }
+        assertEquals(List.of(Map.of("firstName", "Ada"), Map.of("firstName", "Grace")), input);
     }
 
     @Test
-    public void testToItem_UnsupportedTypeThrows() {
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toItem("notSupported", NamingPolicy.CAMEL_CASE));
+    public void testNoChangePolicyKeepsMapKeysVerbatim() {
+        final Map<String, Object> raw = new LinkedHashMap<>();
+        raw.put("first_name", "Ada");
+        raw.put("lastName", "Lovelace");
+        assertEquals(List.of("first_name", "lastName"), List.copyOf(DynamoDBExecutor.toItem(raw, NamingPolicy.NO_CHANGE).keySet()));
+        assertEquals(List.of("first_name", "lastName"), List.copyOf(DynamoDBExecutor.toUpdateItem(raw, NamingPolicy.NO_CHANGE).keySet()));
     }
 
-    // toItem/toUpdateItem also accept Object[] name-value pairs, but their rejection message listed only "Entity or Map<String, Object>
-    // classes with getter/setter methods" (v1 already names all three accepted shapes).
     @Test
-    public void testToItem_UnsupportedTypeMessageListsAcceptedShapes() {
-        final IllegalArgumentException item = assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toItem(5));
-        assertTrue(item.getMessage().startsWith("Unsupported type: java.lang.Integer. "), item.getMessage());
-        assertTrue(item.getMessage().contains("Object[] name-value pairs"), item.getMessage());
+    public void testToItemAndToUpdateItemPreserveOrderAndMutabilityForLargeMaps() {
+        final Map<String, Object> map = new LinkedHashMap<>();
+        for (int i = 0; i < 40; i++) {
+            map.put("a" + i, i);
+        }
 
-        final IllegalArgumentException update = assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toUpdateItem("text"));
-        assertTrue(update.getMessage().contains("Object[] name-value pairs"), update.getMessage());
+        final Map<String, AttributeValue> item = DynamoDBExecutor.toItem(map);
+        final Map<String, AttributeValueUpdate> updateItem = DynamoDBExecutor.toUpdateItem(map, NamingPolicy.SCREAMING_SNAKE_CASE);
+
+        assertAll(() -> assertEquals(new ArrayList<>(map.keySet()), new ArrayList<>(item.keySet())), () -> assertEquals("39", item.get("a39").n()),
+                () -> assertEquals(40, updateItem.size()), () -> assertEquals("A39", new ArrayList<>(updateItem.keySet()).get(39)),
+                () -> assertTrue(DynamoDBExecutor.toItem(new HashMap<>()).isEmpty()),
+                () -> assertDoesNotThrow(() -> DynamoDBExecutor.toItem(new HashMap<>()).put("x", AttributeValue.fromS("y"))));
     }
 
-    // Exact text of both "Unsupported type" sites and both overloads of each (testToItem_UnsupportedTypeMessageListsAcceptedShapes fails
-    // at its toItem assertion on the earlier code, so the toUpdateItem site was never proven on its own).
     @Test
-    public void testToItemAndToUpdateItem_UnsupportedTypeMessagesListAcceptedShapes_coverageDC() {
+    public void testToItemAndToUpdateItemWriteEntityAnnotatedMapSubclassAsMap() {
+        final AnnotatedMapRow entity = new AnnotatedMapRow();
+        entity.put("id", "a1");
+        entity.put("userName", "n");
+        final Map<String, AttributeValue> expected = new LinkedHashMap<>();
+        expected.put("id", AttributeValue.fromS("a1"));
+        expected.put("userName", AttributeValue.fromS("n"));
+        final Map<String, AttributeValue> snakeExpected = new LinkedHashMap<>();
+        snakeExpected.put("id", AttributeValue.fromS("a1"));
+        snakeExpected.put("user_name", AttributeValue.fromS("n"));
+        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(QueryResponse.builder().items(List.of(expected)).build());
+
+        final AnnotatedMapRow readBack = executor.list(QueryRequest.builder().tableName("TestTable").build(), AnnotatedMapRow.class).get(0);
+        executor.putItem("TestTable", DynamoDBExecutor.toItem(entity));
+
+        final ArgumentCaptor<PutItemRequest> putCaptor = ArgumentCaptor.forClass(PutItemRequest.class);
+        verify(mockDynamoDbClient).putItem(putCaptor.capture());
+        final Map<String, AttributeValueUpdate> update = DynamoDBExecutor.toUpdateItem(entity);
+        assertAll(() -> assertEquals(expected, DynamoDBExecutor.toItem(entity)),
+                () -> assertEquals(snakeExpected, DynamoDBExecutor.toItem(entity, NamingPolicy.SNAKE_CASE)),
+                () -> assertEquals(List.of("id", "userName"), new ArrayList<>(update.keySet())),
+                () -> assertEquals(AttributeValue.fromS("n"), update.get("userName").value()),
+                () -> assertEquals(List.of("id", "user_name"), new ArrayList<>(DynamoDBExecutor.toUpdateItem(entity, NamingPolicy.SNAKE_CASE).keySet())),
+                () -> assertEquals(expected, putCaptor.getValue().item()), () -> assertEquals(expected, DynamoDBExecutor.toItem(readBack)));
+    }
+
+    @Test
+    public void testUnreadableEntityClassIsStillWrittenByToItem() {
+        assertEquals(item("id", s("k"), "name", s("Ann")), DynamoDBExecutor.toItem(new JpaStyle("k", "Ann", 0)));
+    }
+
+    @Test
+    public void testToItemAndToUpdateItemRejectNullArgumentsUnsupportedTypesAndNonStringMapKeys() {
+        final TestEntity entity = new TestEntity();
+        entity.setId("1");
+        final Map<Object, Object> nonStringKey = new HashMap<>();
+        nonStringKey.put(1, "a");
         final String suffix = ". Only entity classes with getter/setter methods, Map<String, Object>, or Object[] name-value pairs are supported";
 
-        assertEquals(
-                List.of("Unsupported type: java.lang.String" + suffix, "Unsupported type: java.lang.Integer" + suffix,
-                        "Unsupported type: java.lang.Integer" + suffix, "Unsupported type: java.lang.String" + suffix),
-                List.of(assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toUpdateItem("text")).getMessage(),
-                        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toUpdateItem(5, NamingPolicy.SNAKE_CASE)).getMessage(),
-                        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toItem(5)).getMessage(),
-                        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toItem("text", NamingPolicy.SNAKE_CASE)).getMessage()));
+        assertAll(() -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toItem(null)),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toItem(null, NamingPolicy.CAMEL_CASE)),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toItem(entity, null)),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toUpdateItem(null)),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toUpdateItem(null, NamingPolicy.CAMEL_CASE)),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toUpdateItem(entity, null)),
+                () -> assertEquals("Unsupported type: java.lang.String" + suffix,
+                        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toUpdateItem("text")).getMessage()),
+                () -> assertEquals("Unsupported type: java.lang.Integer" + suffix,
+                        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toUpdateItem(5, NamingPolicy.SNAKE_CASE)).getMessage()),
+                () -> assertEquals("Unsupported type: java.lang.Integer" + suffix,
+                        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toItem(5)).getMessage()),
+                () -> assertEquals("Unsupported type: java.lang.String" + suffix,
+                        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toItem("text", NamingPolicy.SNAKE_CASE)).getMessage()),
+                () -> assertThrows(ClassCastException.class, () -> DynamoDBExecutor.toItem(nonStringKey)),
+                () -> assertThrows(ClassCastException.class, () -> DynamoDBExecutor.toItem(nonStringKey, NamingPolicy.SNAKE_CASE)),
+                () -> assertThrows(ClassCastException.class, () -> DynamoDBExecutor.toUpdateItem(nonStringKey)),
+                () -> assertThrows(ClassCastException.class, () -> DynamoDBExecutor.toUpdateItem(nonStringKey, NamingPolicy.SNAKE_CASE)),
+                () -> assertEquals(Map.of("first_name", s("a")), DynamoDBExecutor.toItem(Map.of("firstName", "a"), NamingPolicy.SNAKE_CASE)),
+                () -> assertEquals(Map.of("firstName", s("a")), DynamoDBExecutor.toItem(Map.of("firstName", "a"))));
     }
 
     @Test
-    public void testToItemWithArray() {
-        Object[] array = { "id", "123", "name", "test" };
-        Map<String, AttributeValue> result = DynamoDBExecutor.toItem(array);
+    public void testToItemAndToUpdateItemRejectNullAndEmptyAttributeNames() {
+        final Map<String, Object> emptyKey = new LinkedHashMap<>();
+        emptyKey.put("a", 1);
+        emptyKey.put("", 2);
+        final Map<String, Object> nullKey = new HashMap<>();
+        nullKey.put("a", 1);
+        nullKey.put(null, 2);
 
-        assertNotNull(result);
-        assertEquals("123", result.get("id").s());
-        assertEquals("test", result.get("name").s());
+        for (final NamingPolicy np : POLICIES) {
+            assertAll(np.name(), () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toItem(new Object[] { "a", 1, "", 2 }, np)),
+                    () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toUpdateItem(new Object[] { "", 2 }, np)),
+                    () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toItem(emptyKey, np)),
+                    () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toUpdateItem(emptyKey, np)),
+                    () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toItem(nullKey, np)),
+                    () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toUpdateItem(nullKey, np)));
+        }
+
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toItem(emptyKey));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toUpdateItem(new Object[] { "", 2 }));
+
+        for (final NamingPolicy np : new NamingPolicy[] { NamingPolicy.SNAKE_CASE, NamingPolicy.SCREAMING_SNAKE_CASE }) {
+            assertAll(np.name() + " \"_\"", () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toItem(Map.of("_", 1), np)),
+                    () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toUpdateItem(Map.of("_", 1), np)),
+                    () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toItem(new Object[] { "_", 1 }, np)),
+                    () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toUpdateItem(new Object[] { "_", 1 }, np)));
+        }
+        assertEquals(List.of("_"), List.copyOf(DynamoDBExecutor.toItem(Map.of("_", 1), NamingPolicy.NO_CHANGE).keySet()));
+        assertEquals(List.of("_"), List.copyOf(DynamoDBExecutor.toUpdateItem(new Object[] { "_", 1 }).keySet()));
+
+        final Map<String, AttributeValue> item = DynamoDBExecutor.toItem(new Object[] { "b", 1, "x", null, "userName", "n" }, NamingPolicy.SNAKE_CASE);
+        assertEquals(List.of("b", "x", "user_name"), List.copyOf(item.keySet()));
+        assertEquals(Boolean.TRUE, item.get("x").nul());
+
+        final Map<String, Object> valid = new LinkedHashMap<>();
+        valid.put("b", 1);
+        valid.put("userName", null);
+        assertEquals(List.of("B", "USER_NAME"), List.copyOf(DynamoDBExecutor.toUpdateItem(valid, NamingPolicy.SCREAMING_SNAKE_CASE).keySet()));
+        assertEquals(List.of("b", "userName"), List.copyOf(DynamoDBExecutor.toItem(valid).keySet()));
+    }
+
+    // ---- asMap, toMap & toValue ----
+
+    @Test
+    public void testAsMapPreservesOrderAndRejectsInvalidKeys() {
+        final Map<String, Object> result = DynamoDBExecutor.asMap(7, "number", "name", null, 7, "replacement");
+        assertEquals(List.of("7", "name"), List.copyOf(result.keySet()));
+        assertEquals("replacement", result.get("7"));
+        assertTrue(result.containsKey("name"));
+        assertNull(result.get("name"));
+        assertNull(DynamoDBExecutor.asMap((Object[]) null));
+        assertTrue(DynamoDBExecutor.asMap().isEmpty());
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asMap("name"));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asMap(null, "null key"));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asMap("", "empty key"));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asMap(new Object() {
+            @Override
+            public String toString() {
+                return "";
+            }
+        }, "empty toString"));
+
+        final Map<String, Object> props = DynamoDBExecutorBase.asProps(new Object[] { "id", "123", "name", "test" });
+        assertEquals("123", props.get("id"));
+        assertEquals("test", props.get("name"));
     }
 
     @Test
-    public void testToItemWithEntity() {
-        TestEntity entity = new TestEntity();
-        entity.setId("123");
-        entity.setName("test");
-        Map<String, AttributeValue> result = DynamoDBExecutor.toItem(entity);
-
-        assertNotNull(result);
-        assertEquals("123", result.get("id").s());
-        assertEquals("test", result.get("name").s());
-    }
-
-    @Test
-    public void testToItemWithMap() {
-        Map<String, Object> map = new HashMap<>();
-        map.put("id", "123");
-        map.put("name", "test");
-
-        Map<String, AttributeValue> result = DynamoDBExecutor.toItem(map);
-
-        assertNotNull(result);
-        assertEquals("123", result.get("id").s());
-        assertEquals("test", result.get("name").s());
-    }
-
-    @Test
-    public void testToUpdateItem() {
-        TestEntity entity = new TestEntity();
-        entity.setId("123");
-        entity.setName("test");
-        Map<String, AttributeValueUpdate> result = DynamoDBExecutor.toUpdateItem(entity);
-
-        assertNotNull(result);
-        assertEquals("123", result.get("id").value().s());
-        assertEquals("test", result.get("name").value().s());
-    }
-
-    @Test
-    public void testToUpdateItem_NullArgumentsThrowIllegalArgument() {
-        TestEntity entity = new TestEntity();
-        entity.setId("1");
-
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toUpdateItem(null));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toUpdateItem(null, NamingPolicy.CAMEL_CASE));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toUpdateItem(entity, null));
-    }
-
-    @Test
-    public void testToUpdateItem_FromMapSnakeCase() {
-        Map<String, Object> map = new java.util.LinkedHashMap<>();
-        map.put("firstName", "John");
-        Map<String, AttributeValueUpdate> result = DynamoDBExecutor.toUpdateItem(map, NamingPolicy.SNAKE_CASE);
-        assertEquals("John", result.get("first_name").value().s());
-    }
-
-    @Test
-    public void testToUpdateItem_FromObjectArray() {
-        Object[] arr = { "name", "Alice", "age", 30 };
-        Map<String, AttributeValueUpdate> result = DynamoDBExecutor.toUpdateItem(arr);
-        assertEquals(2, result.size());
-        assertEquals("Alice", result.get("name").value().s());
-        assertEquals("30", result.get("age").value().n());
-    }
-
-    @Test
-    public void testToUpdateItem_UnsupportedTypeThrows() {
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toUpdateItem("notSupported"));
-    }
-
-    @Test
-    public void testToValue_EmptyNumberN_FallsThrough() {
-        Map<String, AttributeValue> item = new LinkedHashMap<>();
-        item.put("k", AttributeValue.builder().n("").build());
-        Map<String, Object> result = DynamoDBExecutor.toMap(item);
-        assertEquals("", result.get("k"));
-    }
-
-    @Test
-    public void testToValue_EmptyStringS_FallsThrough() {
-        Map<String, AttributeValue> item = new LinkedHashMap<>();
-        item.put("k", AttributeValue.builder().s("").build());
-        Map<String, Object> result = DynamoDBExecutor.toMap(item);
-        assertEquals("", result.get("k"));
-    }
-
-    @Test
-    public void testToValue_NullViaToMap() {
-        Map<String, AttributeValue> item = new HashMap<>();
-        item.put("n", AttributeValue.builder().nul(true).build());
-        Map<String, Object> result = DynamoDBExecutor.toMap(item);
-        assertNull(result.get("n"));
-    }
-
-    @Test
-    public void testToValue_BinarySetViaToMap() {
-        software.amazon.awssdk.core.SdkBytes b1 = software.amazon.awssdk.core.SdkBytes.fromByteArray(new byte[] { 1 });
-        software.amazon.awssdk.core.SdkBytes b2 = software.amazon.awssdk.core.SdkBytes.fromByteArray(new byte[] { 2 });
-        Map<String, AttributeValue> item = new HashMap<>();
+    public void testToMapDecodesEveryAttributeType() {
+        final SdkBytes b1 = SdkBytes.fromByteArray(new byte[] { 1 });
+        final SdkBytes b2 = SdkBytes.fromByteArray(new byte[] { 2 });
+        final Map<String, AttributeValue> item = new LinkedHashMap<>();
+        item.put("s", AttributeValue.fromS("hello"));
+        item.put("emptyS", AttributeValue.fromS(""));
+        item.put("n", AttributeValue.fromN("5"));
+        item.put("emptyN", AttributeValue.fromN(""));
+        item.put("bool", AttributeValue.fromBool(true));
+        item.put("nulTrue", AttributeValue.fromNul(true));
+        item.put("nulFalse", AttributeValue.builder().nul(false).build());
+        item.put("b", AttributeValue.fromB(SdkBytes.fromByteArray(new byte[] { 1, 2, 3 })));
         item.put("bs", AttributeValue.builder().bs(b1, b2).build());
-        Map<String, Object> result = DynamoDBExecutor.toMap(item);
-        @SuppressWarnings("unchecked")
-        List<byte[]> bsList = (List<byte[]>) result.get("bs");
-        assertEquals(2, bsList.size());
-    }
-
-    @Test
-    public void testToValue_BinaryViaToMap() {
-        software.amazon.awssdk.core.SdkBytes bytes = software.amazon.awssdk.core.SdkBytes.fromByteArray(new byte[] { 1, 2, 3 });
-        Map<String, AttributeValue> item = new HashMap<>();
-        item.put("b", AttributeValue.builder().b(bytes).build());
-        Map<String, Object> result = DynamoDBExecutor.toMap(item);
-        byte[] arr = (byte[]) result.get("b");
-        assertEquals(3, arr.length);
-    }
-
-    @Test
-    public void testToValue_BoolViaToMap() {
-        Map<String, AttributeValue> item = new HashMap<>();
-        item.put("flag", AttributeValue.builder().bool(true).build());
-        Map<String, Object> result = DynamoDBExecutor.toMap(item);
-        assertEquals(Boolean.TRUE, result.get("flag"));
-    }
-
-    @Test
-    public void testToValue_ListViaToMap() {
-        AttributeValue listAttr = AttributeValue.builder().l(AttributeValue.builder().s("x").build(), AttributeValue.builder().n("5").build()).build();
-        Map<String, AttributeValue> item = new HashMap<>();
-        item.put("l", listAttr);
-        Map<String, Object> result = DynamoDBExecutor.toMap(item);
-        List<?> list = (List<?>) result.get("l");
-        assertEquals(2, list.size());
-    }
-
-    @Test
-    public void testToValue_MapViaToMap() {
-        Map<String, AttributeValue> item = new HashMap<>();
-        item.put("s", AttributeValue.builder().s("hello").build());
-        final Map<String, AttributeValue> child = new HashMap<>();
-        child.put("child", AttributeValue.builder().s("value").build());
-        item.put("m", AttributeValue.builder().m(child).build());
-        Map<String, Object> result = DynamoDBExecutor.toMap(item);
-        assertEquals("hello", result.get("s"));
-
-        @SuppressWarnings("unchecked")
-        final Map<String, Object> nested = (Map<String, Object>) result.get("m");
-        assertEquals("value", nested.get("child"));
-    }
-
-    /**
-     * Regression test for toValue's NUL=false fallback: a hand-built AttributeValue with NUL=false
-     * (DynamoDB itself only ever emits NUL=true, which is handled by the top null-check) previously
-     * fell through every branch and threw IllegalArgumentException ("Unsupported Attribute type").
-     * It now mirrors the v1 getNULL() fallback and yields Boolean.FALSE.
-     */
-    @Test
-    public void testToValue_NulFalseViaToMap_YieldsFalseInsteadOfThrowing() {
-        Map<String, AttributeValue> item = new LinkedHashMap<>();
-        item.put("flag", AttributeValue.builder().nul(false).build());
-
-        Map<String, Object> result = assertDoesNotThrow(() -> DynamoDBExecutor.toMap(item));
-
-        assertEquals(Boolean.FALSE, result.get("flag"));
-    }
-
-    @Test
-    public void testToValue_NumberSetViaToMap() {
-        Map<String, AttributeValue> item = new HashMap<>();
-        item.put("ns", AttributeValue.builder().ns("1", "2").build());
-        Map<String, Object> result = DynamoDBExecutor.toMap(item);
-        assertEquals(2, ((List<?>) result.get("ns")).size());
-    }
-
-    @Test
-    public void testToValue_StringSetViaToMap() {
-        Map<String, AttributeValue> item = new HashMap<>();
         item.put("ss", AttributeValue.builder().ss("a", "b", "c").build());
-        Map<String, Object> result = DynamoDBExecutor.toMap(item);
-        assertEquals(3, ((List<?>) result.get("ss")).size());
+        item.put("ns", AttributeValue.builder().ns("1", "2").build());
+        item.put("l", AttributeValue.builder().l(AttributeValue.fromS("x"), AttributeValue.fromN("5")).build());
+        item.put("m", AttributeValue.fromM(Map.of("child", AttributeValue.fromS("value"))));
+
+        final Map<String, Object> result = DynamoDBExecutor.toMap(item);
+
+        assertEquals("hello", result.get("s"));
+        assertEquals("", result.get("emptyS"));
+        assertEquals("5", result.get("n"));
+        assertEquals("", result.get("emptyN"));
+        assertEquals(Boolean.TRUE, result.get("bool"));
+        assertNull(result.get("nulTrue"));
+        assertEquals(Boolean.FALSE, result.get("nulFalse"));
+        assertArrayEquals(new byte[] { 1, 2, 3 }, (byte[]) result.get("b"));
+        assertEquals(2, ((List<?>) result.get("bs")).size());
+        assertEquals(List.of("a", "b", "c"), result.get("ss"));
+        assertEquals(List.of("1", "2"), result.get("ns"));
+        assertEquals(List.of("x", "5"), result.get("l"));
+        assertEquals(Map.of("child", "value"), result.get("m"));
+
+        assertNull(DynamoDBExecutor.toMap((Map<String, AttributeValue>) null));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toMap(new HashMap<>(), null));
     }
 
     @Test
-    public void testToValue_SetResultsAreMutableCopies() {
-        // SS/NS must behave like L/M/BS: a mutable Java collection detached from the immutable SDK attribute.
-        Map<String, AttributeValue> item = new LinkedHashMap<>();
+    @SuppressWarnings("unchecked")
+    public void testToMapSetResultsAreMutableDetachedCopies() {
+        final Map<String, AttributeValue> item = new LinkedHashMap<>();
         item.put("ss", AttributeValue.builder().ss("a", "b").build());
         item.put("ns", AttributeValue.builder().ns("1", "2").build());
 
-        Map<String, Object> result = DynamoDBExecutor.toMap(item);
-
-        @SuppressWarnings("unchecked")
+        final Map<String, Object> result = DynamoDBExecutor.toMap(item);
         final List<String> ss = (List<String>) result.get("ss");
-        @SuppressWarnings("unchecked")
         final List<String> ns = (List<String>) result.get("ns");
-
         ss.add("c");
         ns.add("3");
 
@@ -590,198 +666,129 @@ public class DynamoDBMappingTest extends DynamoDBExecutorTestSupport {
     }
 
     @Test
-    public void testToValue_TargetClassConversion() {
-        Map<String, AttributeValue> item = new LinkedHashMap<>();
-        item.put("count", AttributeValue.builder().n("42").build());
+    public void testToMapRowMapRejectingNullValueReportsIllegalArgument() {
+        final Map<String, AttributeValue> item = new LinkedHashMap<>();
+        item.put("a", AttributeValue.fromS("x"));
+        item.put("gone", AttributeValue.fromNul(true));
+
+        final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toMap(item, ConcurrentHashMap::new));
+        assertTrue(e.getMessage().contains("gone"), e.getMessage());
+        assertTrue(e.getCause() instanceof NullPointerException);
+
+        final Map<String, Object> row = DynamoDBExecutor.toMap(item, LinkedHashMap::new);
+        assertEquals(Arrays.asList("a", "gone"), new ArrayList<>(row.keySet()));
+        assertNull(row.get("gone"));
+    }
+
+    @Test
+    public void testToValueEdgeCases() {
+        final AttributeValue empty = AttributeValue.builder().build();
+        final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toValue(empty));
+        assertEquals("Unsupported Attribute type: " + empty, ex.getMessage());
+
+        final AttributeValue mockBs = mock(AttributeValue.class);
+        when(mockBs.nul()).thenReturn(null);
+        when(mockBs.bool()).thenReturn(null);
+        when(mockBs.hasBs()).thenReturn(true);
+        when(mockBs.bs()).thenReturn(Collections.singletonList(null));
+        assertEquals(Collections.singletonList(null), DynamoDBExecutor.toValue(mockBs));
+
+        final Map<String, AttributeValue> item = Map.of("count", AttributeValue.fromN("42"));
         when(mockDynamoDbClient.getItem(any(GetItemRequest.class))).thenReturn(GetItemResponse.builder().item(item).build());
-
-        GetItemRequest req = GetItemRequest.builder().tableName("T").key(Map.of("id", AttributeValue.builder().s("1").build())).build();
-        Integer result = executor.getItem(req, Integer.class);
-        assertEquals(42, result);
+        final GetItemRequest req = GetItemRequest.builder().tableName("T").key(Map.of("id", AttributeValue.fromS("1"))).build();
+        assertEquals(42, executor.getItem(req, Integer.class));
     }
 
-    // Row and entity mapping
+    // ---- toEntity ----
 
     @Test
-    public void testExtractData() {
-        QueryResponse queryResponse = QueryResponse.builder()
-                .items(List.of(Map.of("id", AttributeValue.builder().s("1").build(), "name", AttributeValue.builder().s("Test1").build()),
-                        Map.of("id", AttributeValue.builder().s("2").build(), "name", AttributeValue.builder().s("Test2").build())))
-                .build();
+    public void testToEntityNullEmptyAndBasicResponses() {
+        assertNull(DynamoDBExecutor.toEntity((Map<String, AttributeValue>) null, TestEntity.class));
+        assertNull(DynamoDBExecutor.toEntity((GetItemResponse) null, TestEntity.class));
+        assertNull(DynamoDBExecutor.toEntity(GetItemResponse.builder().build(), TestEntity.class));
 
-        Dataset result = DynamoDBExecutor.extractData(queryResponse);
-
-        assertNotNull(result);
-        assertEquals(2, result.size());
-        assertTrue(result.containsColumn("id"));
-        assertTrue(result.containsColumn("name"));
-    }
-
-    @Test
-    public void testExtractDataNullResponseThrowsIllegalArgumentException() {
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.extractData((QueryResponse) null));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.extractData((QueryResponse) null, 0, 1));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.extractData((ScanResponse) null));
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.extractData((ScanResponse) null, 0, 1));
-        // The null response is reported before the offset/count range check (signature order).
-        assertTrue(assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.extractData((QueryResponse) null, -1, 1)).getMessage()
-                .contains("queryResult"));
-        assertTrue(assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.extractData((ScanResponse) null, 0, -1)).getMessage()
-                .contains("scanResult"));
-    }
-
-    // extractData edge cases
-    @Test
-    public void testExtractData_EmptyItems() {
-        Dataset ds = DynamoDBExecutor.extractData(QueryResponse.builder().items(new ArrayList<>()).build());
-        assertNotNull(ds);
-        assertEquals(0, ds.size());
-    }
-
-    @Test
-    public void testExtractData_NegativeOffsetThrows() {
-        QueryResponse qr = QueryResponse.builder().items(List.of(Map.of("id", AttributeValue.builder().s("1").build()))).build();
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.extractData(qr, -1, 1));
-    }
-
-    @Test
-    public void testExtractDataFromQueryResponseWithOffsetCount() {
-        QueryResponse queryResponse = QueryResponse.builder()
-                .items(List.of(Map.of("id", AttributeValue.builder().s("1").build()), Map.of("id", AttributeValue.builder().s("2").build()),
-                        Map.of("id", AttributeValue.builder().s("3").build())))
-                .build();
-
-        Dataset result = DynamoDBExecutor.extractData(queryResponse, 0, 2);
-        assertNotNull(result);
-        assertEquals(2, result.size());
-    }
-
-    @Test
-    public void testExtractDataFromScanResponse() {
-        ScanResponse scanResponse = ScanResponse.builder()
-                .items(List.of(Map.of("id", AttributeValue.builder().s("1").build()), Map.of("id", AttributeValue.builder().s("2").build())))
-                .build();
-
-        Dataset result = DynamoDBExecutor.extractData(scanResponse);
-        assertNotNull(result);
-        assertEquals(2, result.size());
-        assertTrue(result.containsColumn("id"));
-    }
-
-    @Test
-    public void testExtractDataFromScanResponseWithOffsetCount() {
-        ScanResponse scanResponse = ScanResponse.builder()
-                .items(List.of(Map.of("id", AttributeValue.builder().s("1").build()), Map.of("id", AttributeValue.builder().s("2").build()),
-                        Map.of("id", AttributeValue.builder().s("3").build())))
-                .build();
-
-        Dataset result = DynamoDBExecutor.extractData(scanResponse, 1, 1);
-        assertNotNull(result);
-        assertEquals(1, result.size());
-    }
-
-    @Test
-    public void testToEntity_EmptyBinaryContainersRemainEmpty() {
-        final AttributeValue emptyList = AttributeValue.fromL(List.of());
-        final AttributeValue emptyMap = AttributeValue.fromM(Map.of());
-
-        final BinaryContainerEntity entity = DynamoDBExecutor.toEntity(Map.of("bytes", emptyList, "buffers", emptyList, "byteArray", emptyList, "bufferArray",
-                emptyList, "bufferSet", emptyList, "byteMap", emptyMap, "bufferMap", emptyMap), BinaryContainerEntity.class);
-
-        assertTrue(entity.getBytes().isEmpty());
-        assertTrue(entity.getBuffers().isEmpty());
-        assertEquals(0, entity.getByteArray().length);
-        assertEquals(0, entity.getBufferArray().length);
-        assertTrue(entity.getBufferSet().isEmpty());
-        assertTrue(entity.getByteMap().isEmpty());
-        assertTrue(entity.getBufferMap().isEmpty());
-    }
-
-    @Test
-    public void testToEntity_NullGetItemResponseReturnsNull() {
-        TestEntity result = DynamoDBExecutor.toEntity((GetItemResponse) null, TestEntity.class);
-        assertNull(result);
-    }
-
-    // toEntity null branches
-    @Test
-    public void testToEntity_NullItemReturnsNull() {
-        TestEntity result = DynamoDBExecutor.toEntity((Map<String, AttributeValue>) null, TestEntity.class);
-        assertNull(result);
-    }
-
-    @Test
-    public void testToEntity_NullTargetClassThrowsIllegalArgument() {
-        Map<String, AttributeValue> item = Map.of("id", AttributeValue.builder().s("1").build());
-
+        final Map<String, AttributeValue> item = Map.of("id", s("123"), "name", s("test"));
         assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toEntity(item, null));
         assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toEntity((Map<String, AttributeValue>) null, null));
         assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toEntity(GetItemResponse.builder().item(item).build(), null));
         assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toEntity((GetItemResponse) null, null));
+
+        final TestEntity entity = DynamoDBExecutor.toEntity(GetItemResponse.builder().item(item).build(), TestEntity.class);
+        assertEquals("123", entity.getId());
+        assertEquals("test", entity.getName());
+
+        final Map<String, AttributeValue> withUnknown = new LinkedHashMap<>();
+        withUnknown.put("id", s("1"));
+        withUnknown.put("noSuchField", s("x"));
+        withUnknown.put("unknown.path", s("val"));
+        final TestEntity unknownResult = DynamoDBExecutor.toEntity(withUnknown, TestEntity.class);
+        assertEquals("1", unknownResult.getId());
     }
 
-    // abacus-common's N.convert(byte[], ByteBuffer.class) returns a buffer positioned at its end
-    // (remaining() == 0), so a get -> put round trip used to write an EMPTY binary attribute.
-
     @Test
-    public void testToEntity_BinaryAttributeToByteBufferProperty_IsReadable() {
+    public void testToEntityRejectsMapAndEntityAnnotatedMapSubclasses() {
         final Map<String, AttributeValue> item = new LinkedHashMap<>();
-        item.put("id", AttributeValue.fromS("1"));
-        item.put("buf", AttributeValue.fromB(software.amazon.awssdk.core.SdkBytes.fromByteArray(new byte[] { 1, 2, 3 })));
+        item.put("id", s("1"));
+        item.put("name", s("x"));
+        final Map<String, Object> expectedRow = new LinkedHashMap<>();
+        expectedRow.put("id", "1");
+        expectedRow.put("name", "x");
+        final String reason = " - Map implementations are never treated as beans";
+        final String withIdMessage = "Not a bean class: " + EntityMapWithId.class.getCanonicalName() + reason;
 
-        final ByteBufferEntity entity = DynamoDBExecutor.toEntity(item, ByteBufferEntity.class);
+        final Object row = DynamoDBExecutor.toList(QueryResponse.builder().items(List.of(item)).build(), EntityMapWithId.class).get(0);
 
-        assertEquals(0, entity.getBuf().position());
-        assertEquals(3, entity.getBuf().remaining());
-
-        // read-modify-write must not lose the binary content
-        final AttributeValue written = DynamoDBExecutor.toItem(entity).get("buf");
-        assertTrue(java.util.Arrays.equals(new byte[] { 1, 2, 3 }, written.b().asByteArray()));
-    }
-
-    // isJsonArrayText only checks the brackets: plain text such as "[a] and [b]" read into a String[]/Object[] property used to
-    // throw a ParsingException (failing the whole item) instead of keeping the lenient single-element conversion.
-    @Test
-    public void testToEntity_BracketedNonJsonTextIntoStringArrayKeepsSingleElement() {
-        final Map<String, AttributeValue> item = new LinkedHashMap<>();
-        item.put("tags", AttributeValue.fromS("[a] and [b]"));
-        item.put("values", AttributeValue.fromS("[\"unterminated]"));
-
-        final StringArrayEntity result = DynamoDBExecutor.toEntity(item, StringArrayEntity.class);
-
-        assertArrayEquals(new String[] { "[a] and [b]" }, result.getTags());
-        assertArrayEquals(new Object[] { "[\"unterminated]" }, result.getValues());
-        assertArrayEquals(new String[] { "[x] [y]" }, com.landawn.abacus.util.N.convert(AttributeValue.fromS("[x] [y]"), String[].class));
+        assertAll(
+                () -> assertEquals(withIdMessage,
+                        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toEntity(item, EntityMapWithId.class)).getMessage()),
+                () -> assertEquals(withIdMessage,
+                        assertThrows(IllegalArgumentException.class,
+                                () -> DynamoDBExecutor.toEntity(GetItemResponse.builder().item(item).build(), EntityMapWithId.class)).getMessage()),
+                () -> assertEquals("Not a bean class: " + AnnotatedMapRow.class.getCanonicalName() + reason,
+                        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toEntity(item, AnnotatedMapRow.class)).getMessage()),
+                () -> assertEquals("Not a bean class: java.util.LinkedHashMap" + reason,
+                        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toEntity(item, LinkedHashMap.class)).getMessage()),
+                () -> assertNull(DynamoDBExecutor.toEntity((Map<String, AttributeValue>) null, EntityMapWithId.class)),
+                () -> assertNull(DynamoDBExecutor.toEntity(GetItemResponse.builder().build(), EntityMapWithId.class)),
+                () -> assertTrue(row instanceof EntityMapWithId, String.valueOf(row)), () -> assertEquals(expectedRow, row));
     }
 
     @Test
-    public void testToEntity_DotNotationPropName() {
-        Map<String, AttributeValue> item = new LinkedHashMap<>();
-        item.put("id", AttributeValue.builder().s("1").build());
-        item.put("unknown.path", AttributeValue.builder().s("val").build());
+    public void testToEntityBinaryByteBufferAndNativeBinaryContainers() {
+        final Map<String, AttributeValue> singleBufItem = new LinkedHashMap<>();
+        singleBufItem.put("id", s("1"));
+        singleBufItem.put("buf", AttributeValue.fromB(SdkBytes.fromByteArray(new byte[] { 1, 2, 3 })));
+        final ByteBufferEntity bufEntity = DynamoDBExecutor.toEntity(singleBufItem, ByteBufferEntity.class);
+        assertEquals(0, bufEntity.getBuf().position());
+        assertEquals(3, bufEntity.getBuf().remaining());
+        assertArrayEquals(new byte[] { 1, 2, 3 }, DynamoDBExecutor.toItem(bufEntity).get("buf").b().asByteArray());
 
-        TestEntity result = DynamoDBExecutor.toEntity(item, TestEntity.class);
-        assertNotNull(result);
-        assertEquals("1", result.getId());
-    }
+        final AttributeValue emptyList = AttributeValue.fromL(List.of());
+        final AttributeValue emptyMap = AttributeValue.fromM(Map.of());
+        final BinaryContainerEntity emptyEntity = DynamoDBExecutor.toEntity(Map.of("bytes", emptyList, "buffers", emptyList, "byteArray", emptyList,
+                "bufferArray", emptyList, "bufferSet", emptyList, "byteMap", emptyMap, "bufferMap", emptyMap), BinaryContainerEntity.class);
+        assertTrue(emptyEntity.getBytes().isEmpty());
+        assertTrue(emptyEntity.getBuffers().isEmpty());
+        assertEquals(0, emptyEntity.getByteArray().length);
+        assertEquals(0, emptyEntity.getBufferArray().length);
+        assertTrue(emptyEntity.getBufferSet().isEmpty());
+        assertTrue(emptyEntity.getByteMap().isEmpty());
+        assertTrue(emptyEntity.getBufferMap().isEmpty());
 
-    @Test
-    public void testToEntity_NativeBinaryListsAndMapsPreserveNullAndEmptyValues() {
-        final AttributeValue binary = AttributeValue.fromB(software.amazon.awssdk.core.SdkBytes.fromByteArray(new byte[] { 4, 5 }));
+        final AttributeValue binary = AttributeValue.fromB(SdkBytes.fromByteArray(new byte[] { 4, 5 }));
         final AttributeValue missing = AttributeValue.fromNul(true);
-        final AttributeValue empty = AttributeValue.fromB(software.amazon.awssdk.core.SdkBytes.fromByteArray(new byte[0]));
+        final AttributeValue empty = AttributeValue.fromB(SdkBytes.fromByteArray(new byte[0]));
         final AttributeValue binaryList = AttributeValue.fromL(List.of(binary, missing, empty));
         final AttributeValue binaryMap = AttributeValue.fromM(Map.of("7", binary, "8", missing, "9", empty));
+        final Map<String, AttributeValue> listMapItem = new LinkedHashMap<>();
+        listMapItem.put("bytes", binaryList);
+        listMapItem.put("buffers", binaryList);
+        listMapItem.put("byteArray", binaryList);
+        listMapItem.put("bufferArray", binaryList);
+        listMapItem.put("byteMap", binaryMap);
+        listMapItem.put("bufferMap", binaryMap);
 
-        final Map<String, AttributeValue> item = new LinkedHashMap<>();
-        item.put("bytes", binaryList);
-        item.put("buffers", binaryList);
-        item.put("byteArray", binaryList);
-        item.put("bufferArray", binaryList);
-        item.put("byteMap", binaryMap);
-        item.put("bufferMap", binaryMap);
-
-        final BinaryContainerEntity entity = DynamoDBExecutor.toEntity(item, BinaryContainerEntity.class);
+        final BinaryContainerEntity entity = DynamoDBExecutor.toEntity(listMapItem, BinaryContainerEntity.class);
         assertArrayEquals(new byte[] { 4, 5 }, entity.getBytes().get(0));
         assertEquals(ByteBuffer.wrap(new byte[] { 4, 5 }), entity.getBuffers().get(0));
         assertNull(entity.getBytes().get(1));
@@ -801,68 +808,98 @@ public class DynamoDBMappingTest extends DynamoDBExecutorTestSupport {
         assertNull(entity.getBufferMap().get("8"));
         assertEquals(0, entity.getBufferMap().get("9").remaining());
 
-    }
-
-    @Test
-    public void testToEntity_NativeBinarySetsPreserveTypedElementsAndArrays() {
         final ByteBuffer source = ByteBuffer.wrap(new byte[] { 9, 1, 2, -3, 8 }).asReadOnlyBuffer();
         source.position(1);
         source.limit(4);
-        final AttributeValue binarySet = AttributeValue.fromBs(List.of(software.amazon.awssdk.core.SdkBytes.fromByteBuffer(source)));
-
-        final Map<String, AttributeValue> item = new LinkedHashMap<>();
-
+        final AttributeValue binarySet = AttributeValue.fromBs(List.of(SdkBytes.fromByteBuffer(source)));
+        final Map<String, AttributeValue> bsItem = new LinkedHashMap<>();
         for (final String name : List.of("bytes", "buffers", "byteArray", "bufferArray", "bufferSet", "rawValues", "rawArray")) {
-            item.put(name, binarySet);
+            bsItem.put(name, binarySet);
         }
-
-        final BinaryContainerEntity entity = DynamoDBExecutor.toEntity(item, BinaryContainerEntity.class);
+        final BinaryContainerEntity bsEntity = DynamoDBExecutor.toEntity(bsItem, BinaryContainerEntity.class);
         final byte[] expected = { 1, 2, -3 };
-        assertArrayEquals(expected, entity.getBytes().get(0));
-        assertEquals(ByteBuffer.wrap(expected), entity.getBuffers().get(0));
-        assertArrayEquals(expected, entity.getByteArray()[0]);
-        assertEquals(ByteBuffer.wrap(expected), entity.getBufferArray()[0]);
-        assertEquals(java.util.Set.of(ByteBuffer.wrap(expected)), entity.getBufferSet());
+        assertArrayEquals(expected, bsEntity.getBytes().get(0));
+        assertEquals(ByteBuffer.wrap(expected), bsEntity.getBuffers().get(0));
+        assertArrayEquals(expected, bsEntity.getByteArray()[0]);
+        assertEquals(ByteBuffer.wrap(expected), bsEntity.getBufferArray()[0]);
+        assertEquals(Set.of(ByteBuffer.wrap(expected)), bsEntity.getBufferSet());
         assertEquals(1, source.position());
         assertEquals(4, source.limit());
-
-        assertEquals(0, entity.getBuffers().get(0).position());
-        assertEquals(0, entity.getBufferArray()[0].position());
-        assertArrayEquals(expected, (byte[]) entity.getRawValues().get(0));
-        assertArrayEquals(expected, (byte[]) entity.getRawArray()[0]);
+        assertEquals(0, bsEntity.getBuffers().get(0).position());
+        assertEquals(0, bsEntity.getBufferArray()[0].position());
+        assertArrayEquals(expected, (byte[]) bsEntity.getRawValues().get(0));
+        assertArrayEquals(expected, (byte[]) bsEntity.getRawArray()[0]);
     }
 
-    // Regression for the Object-typed-slot guard: a Map<String,Object> property must receive the raw
-    // container as-is. Rebuilding it through the JSON codec would re-parse a byte[] value (from a
-    // native B sub-attribute) under element type Object, turning it into a List of numbers.
     @Test
-    public void testToEntity_ObjectValuedMap_PreservesByteArray() {
-        final byte[] blob = new byte[] { 1, 2, -3 };
+    public void testToEntityStringArrayPropertiesRoundTripAndHandleNonJsonText() {
+        final StringArrayEntity source = new StringArrayEntity();
+        source.setId("1");
+        source.setTags(new String[] { "a", "b,c" });
+        source.setValues(new Object[] { "x", 1 });
+        source.setNames(new CharSequence[] { "n" });
 
-        final Map<String, AttributeValue> nested = new LinkedHashMap<>();
-        nested.put("blob", AttributeValue.builder().b(software.amazon.awssdk.core.SdkBytes.fromByteArray(blob)).build());
-        nested.put("name", AttributeValue.builder().s("n1").build());
+        final Map<String, AttributeValue> item = DynamoDBExecutor.toItem(source);
+        assertEquals("[\"a\", \"b,c\"]", item.get("tags").s());
 
+        final StringArrayEntity read = DynamoDBExecutor.toEntity(item, StringArrayEntity.class);
+        assertArrayEquals(new String[] { "a", "b,c" }, read.getTags());
+        assertArrayEquals(new Object[] { "x", 1 }, read.getValues());
+        assertArrayEquals(new CharSequence[] { "n" }, read.getNames());
+
+        assertEquals(0, DynamoDBExecutor.toEntity(Map.of("tags", s("[]")), StringArrayEntity.class).getTags().length);
+        assertArrayEquals(new String[] { "plain, text" }, DynamoDBExecutor.toEntity(Map.of("tags", s("plain, text")), StringArrayEntity.class).getTags());
+
+        final Map<String, AttributeValue> bracketed = new LinkedHashMap<>();
+        bracketed.put("tags", s("[a] and [b]"));
+        bracketed.put("values", s("[\"unterminated]"));
+        final StringArrayEntity bracketedResult = DynamoDBExecutor.toEntity(bracketed, StringArrayEntity.class);
+        assertArrayEquals(new String[] { "[a] and [b]" }, bracketedResult.getTags());
+        assertArrayEquals(new Object[] { "[\"unterminated]" }, bracketedResult.getValues());
+        assertArrayEquals(new String[] { "[x] [y]" }, N.convert(s("[x] [y]"), String[].class));
+    }
+
+    @Test
+    public void testToEntityTypedCollectionsAvoidHeapPollutionAndObjectMapPreservesByteArray() {
         final Map<String, AttributeValue> item = new LinkedHashMap<>();
-        item.put("id", AttributeValue.builder().s("u1").build());
-        item.put("attrs", AttributeValue.builder().m(nested).build());
+        item.put("id", s("u1"));
+        item.put("tags", AttributeValue.builder().ns("1", "2", "3").build());
+        item.put("scores", AttributeValue.builder().l(n("10"), n("20")).build());
+        item.put("ratings", AttributeValue.fromM(Map.of("a", n("7"), "b", n("8"))));
 
         final TypedCollectionEntity result = DynamoDBExecutor.toEntity(item, TypedCollectionEntity.class);
+        assertEquals("u1", result.getId());
+        assertEquals(Set.of(1L, 2L, 3L), result.getTags());
+        for (final Long tag : result.getTags()) {
+            assertEquals(Long.class, tag.getClass());
+        }
+        assertEquals(List.of(10, 20), result.getScores());
+        for (final Integer score : result.getScores()) {
+            assertEquals(Integer.class, score.getClass());
+        }
+        assertEquals(Map.of("a", 7L, "b", 8L), result.getRatings());
+        for (final Long rating : result.getRatings().values()) {
+            assertEquals(Long.class, rating.getClass());
+        }
 
-        assertNotNull(result);
-        assertNotNull(result.getAttrs());
-        assertEquals("n1", result.getAttrs().get("name"));
-
-        final Object blobValue = result.getAttrs().get("blob");
-        assertEquals(byte[].class, blobValue == null ? null : blobValue.getClass(),
-                "blob should stay byte[], was " + (blobValue == null ? "null" : blobValue.getClass()));
-        assertTrue(java.util.Arrays.equals(blob, (byte[]) blobValue));
+        final byte[] blob = new byte[] { 1, 2, -3 };
+        final Map<String, AttributeValue> nested = new LinkedHashMap<>();
+        nested.put("blob", AttributeValue.fromB(SdkBytes.fromByteArray(blob)));
+        nested.put("name", s("n1"));
+        final TypedCollectionEntity withAttrs = DynamoDBExecutor.toEntity(Map.of("id", s("u1"), "attrs", m(nested)), TypedCollectionEntity.class);
+        assertEquals("n1", withAttrs.getAttrs().get("name"));
+        assertEquals(byte[].class, withAttrs.getAttrs().get("blob").getClass());
+        assertArrayEquals(blob, (byte[]) withAttrs.getAttrs().get("blob"));
     }
 
-    // A getter-only property inherited from an @Entity superclass is written by toItem; reading the item back used to fail
-    // the whole entity with UnsupportedOperationException from PropInfo.setPropValue.
     @Test
-    public void testToEntity_ReadOnlyInheritedPropertyAttributeIsSkipped() {
+    public void testToEntitiesEmptyTableMapReturnsEmptyMap() {
+        assertTrue(DynamoDBExecutor.toEntities(Map.of(), TestEntity.class).isEmpty());
+        assertTrue(DynamoDBExecutor.toEntities((Map<String, List<Map<String, AttributeValue>>>) null, TestEntity.class).isEmpty());
+    }
+
+    @Test
+    public void testToEntityReadOnlyInheritedPropertyAttributeIsSkipped() {
         final ReadOnlyPropSubEntity source = new ReadOnlyPropSubEntity();
         source.setId("id-1");
         source.setName("n");
@@ -882,372 +919,481 @@ public class DynamoDBMappingTest extends DynamoDBExecutorTestSupport {
     }
 
     @Test
-    public void testToEntity_StringArrayPropertyFromEmptyJsonArrayAndPlainText() {
-        assertEquals(0, DynamoDBExecutor.toEntity(Map.of("tags", AttributeValue.fromS("[]")), StringArrayEntity.class).getTags().length);
+    public void testRecordHelperAttributeThatCannotBeConvertedIsIgnoredAtTopLevelAndNested() {
+        final Rec expected = new Rec("i", 3);
+        final List<Executable> checks = new ArrayList<>();
 
-        // A plain (non-JSON-array) S value keeps the lenient single-element conversion.
-        assertArrayEquals(new String[] { "plain, text" },
-                DynamoDBExecutor.toEntity(Map.of("tags", AttributeValue.fromS("plain, text")), StringArrayEntity.class).getTags());
-    }
+        unconvertibleValues().forEach((kind, value) -> {
+            final Map<String, AttributeValue> recMap = recItem(value);
+            final AttributeValue nested = m(recMap);
+            checks.add(() -> assertEquals(expected, DynamoDBExecutor.toEntity(recMap, Rec.class), kind + " through toEntity"));
+            checks.add(() -> assertEquals(List.of(expected), DynamoDBExecutor.toList(QueryResponse.builder().items(List.of(recMap)).build(), Rec.class),
+                    kind + " through the row reader"));
+            checks.add(() -> assertEquals(expected, DynamoDBExecutor.toEntity(Map.of("rec", nested), Box.class).getRec(), kind + " in M"));
+            checks.add(() -> assertEquals(List.of(expected),
+                    DynamoDBExecutor.toEntity(Map.of("recs", AttributeValue.fromL(List.of(nested))), Box.class).getRecs(), kind + " in L"));
+            checks.add(() -> assertEquals(Map.of("k", expected), DynamoDBExecutor.toEntity(Map.of("recMap", m(Map.of("k", nested))), Box.class).getRecMap(),
+                    kind + " in M of M"));
+        });
 
-    // toItem stores arrays as JSON text; N.convert(String, String[].class) wrapped that whole text as ONE element.
-
-    @Test
-    public void testToEntity_StringArrayPropertyRoundTripsThroughJsonText() {
-        final StringArrayEntity source = new StringArrayEntity();
-        source.setId("1");
-        source.setTags(new String[] { "a", "b,c" });
-        source.setValues(new Object[] { "x", 1 });
-        source.setNames(new CharSequence[] { "n" });
-
-        final Map<String, AttributeValue> item = DynamoDBExecutor.toItem(source);
-        assertEquals("[\"a\", \"b,c\"]", item.get("tags").s());
-
-        final StringArrayEntity read = DynamoDBExecutor.toEntity(item, StringArrayEntity.class);
-
-        assertArrayEquals(new String[] { "a", "b,c" }, read.getTags());
-        assertArrayEquals(new Object[] { "x", 1 }, read.getValues());
-        assertArrayEquals(new CharSequence[] { "n" }, read.getNames());
-    }
-
-    // Regression: v2 toEntity previously called toValue(propValue, propInfo.clazz) for every property,
-    // so native NS/L/M attributes populated typed collection/map properties (List<Integer>, Set<Long>,
-    // Map<String,Long>) with raw String elements — heap pollution surfacing as a ClassCastException on
-    // read. v1 had the parameterized-Type rebuild; v2 was missing it. The fix ports v1's logic to v2.
-    @Test
-    public void testToEntity_TypedCollectionFromNsAndL_NoHeapPollution() {
-        final Map<String, AttributeValue> item = new LinkedHashMap<>();
-        item.put("id", AttributeValue.builder().s("u1").build());
-        // NS -> Set<Long> tags; L -> List<Integer> scores; M -> Map<String,Long> ratings.
-        item.put("tags", AttributeValue.builder().ns("1", "2", "3").build());
-        item.put("scores", AttributeValue.builder().l(AttributeValue.builder().n("10").build(), AttributeValue.builder().n("20").build()).build());
-        item.put("ratings",
-                AttributeValue.builder().m(Map.of("a", AttributeValue.builder().n("7").build(), "b", AttributeValue.builder().n("8").build())).build());
-
-        final TypedCollectionEntity result = DynamoDBExecutor.toEntity(item, TypedCollectionEntity.class);
-
-        assertNotNull(result);
-        assertEquals("u1", result.getId());
-
-        assertNotNull(result.getTags());
-        assertEquals(3, result.getTags().size());
-        // Elements must be Long, not String (heap pollution before the fix).
-        for (final Long tag : result.getTags()) {
-            assertEquals(Long.class, tag.getClass(), "tag element should be Long, was " + (tag == null ? "null" : tag.getClass()));
-        }
-        assertTrue(result.getTags().contains(1L));
-        assertTrue(result.getTags().contains(2L));
-        assertTrue(result.getTags().contains(3L));
-
-        assertNotNull(result.getScores());
-        assertEquals(2, result.getScores().size());
-        for (final Integer score : result.getScores()) {
-            assertEquals(Integer.class, score.getClass(), "score element should be Integer, was " + (score == null ? "null" : score.getClass()));
-        }
-        assertEquals(Integer.valueOf(10), result.getScores().get(0));
-        assertEquals(Integer.valueOf(20), result.getScores().get(1));
-
-        assertNotNull(result.getRatings());
-        assertEquals(2, result.getRatings().size());
-        // Values must be Long, not String (Map branch of the rebuild).
-        for (final Long rating : result.getRatings().values()) {
-            assertEquals(Long.class, rating.getClass(), "rating value should be Long, was " + (rating == null ? "null" : rating.getClass()));
-        }
-        assertEquals(Long.valueOf(7), result.getRatings().get("a"));
-        assertEquals(Long.valueOf(8), result.getRatings().get("b"));
+        assertAll(checks);
     }
 
     @Test
-    public void testToEntity_UnknownPropIgnored() {
-        Map<String, AttributeValue> item = new LinkedHashMap<>();
-        item.put("id", AttributeValue.builder().s("1").build());
-        item.put("noSuchField", AttributeValue.builder().s("x").build());
+    public void testComputedGetterOfImmutableAndBuilderBeansIsWrittenAndIgnoredOnRead() {
+        final Map<String, AttributeValue> written = DynamoDBExecutor.toItem(new Imm("i", 3));
+        final Map<String, AttributeValue> stale = new LinkedHashMap<>(written);
+        stale.put("when", s("not-a-date"));
 
-        TestEntity result = DynamoDBExecutor.toEntity(item, TestEntity.class);
-        assertNotNull(result);
-        assertEquals("1", result.getId());
+        final Map<String, AttributeValue> builtItem = new LinkedHashMap<>();
+        builtItem.put("when", m(Map.of("x", s("y"))));
+        builtItem.put("id", s("i"));
+        final Built built = DynamoDBExecutor.toEntity(builtItem, Built.class);
+
+        assertAll(() -> assertEquals(Set.of("id", "n", "when"), written.keySet()), () -> assertEquals("2020-01-02", written.get("when").s()), () -> {
+            final Imm read = DynamoDBExecutor.toEntity(stale, Imm.class);
+            assertEquals("i", read.getId());
+            assertEquals(3, read.getN());
+        }, () -> assertEquals(3, DynamoDBExecutor.toEntity(Map.of("imm", m(stale)), Box.class).getImm().getN()), () -> assertEquals("i", built.getId()),
+                () -> assertEquals(LocalDate.of(2020, 1, 2), built.getWhen()),
+                () -> assertEquals(Map.of("id", s("i"), "when", s("2020-01-02")), DynamoDBExecutor.toItem(built)));
     }
 
     @Test
-    public void testToEntityWithEmptyResponse() {
-        GetItemResponse response = GetItemResponse.builder().build();
-        TestEntity result = DynamoDBExecutor.toEntity(response, TestEntity.class);
-        assertNull(result);
+    public void testDottedAttributeThroughOrToUnbuiltPropertyIsIgnored() {
+        final Map<String, AttributeValue> throughHelper = new LinkedHashMap<>();
+        throughHelper.put("info.day", s("not-a-date"));
+        throughHelper.put("id", s("i"));
+
+        final Map<String, AttributeValue> toHelperOfExisting = new LinkedHashMap<>();
+        toHelperOfExisting.put("rec", m(Map.of("id", s("i"), "n", n("3"))));
+        toHelperOfExisting.put("rec.when", s("not-a-date"));
+
+        assertAll(() -> assertEquals(new RecWithBeanHelper("i"), DynamoDBExecutor.toEntity(throughHelper, RecWithBeanHelper.class)),
+                () -> assertEquals(new Rec("i", 3), DynamoDBExecutor.toEntity(toHelperOfExisting, Box.class).getRec()),
+                () -> assertNull(DynamoDBExecutor.toEntity(Map.of("rec.when", s("not-a-date")), Box.class).getRec()),
+                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toEntity(Map.of("rec.n", n("3")), Box.class)),
+                () -> assertEquals(LocalDate.of(2021, 3, 4),
+                        DynamoDBExecutor.toEntity(Map.of("info.day", s("2021-03-04")), LiveHolder.class).getInfo().getDay()));
     }
 
     @Test
-    public void testToEntityWithGetItemResponse() {
-        GetItemResponse response = GetItemResponse.builder()
-                .item(Map.of("id", AttributeValue.builder().s("123").build(), "name", AttributeValue.builder().s("test").build()))
-                .build();
+    public void testDottedAttributeThroughNullReadOnlyPropertyIsIgnoredWithoutCreatingEmptyChild() {
+        final Map<String, AttributeValue> dotted = item("id", s("x"), "info.a", s("A"));
+        final Map<String, AttributeValue> undecodable = item("id", s("x"), "info.n", s("not-a-number"));
 
-        TestEntity result = DynamoDBExecutor.toEntity(response, TestEntity.class);
-
-        assertNotNull(result);
-        assertEquals("123", result.getId());
-        assertEquals("test", result.getName());
+        assertAll(() -> assertEquals("x", DynamoDBExecutor.toEntity(dotted, NullHolder.class).getId()),
+                () -> assertEquals("x", DynamoDBExecutor.toEntity(undecodable, NullHolder.class).getId()),
+                () -> assertEquals("x", DynamoDBExecutor.toList(QueryResponse.builder().items(List.of(dotted)).build(), NullHolder.class).get(0).getId()),
+                () -> assertEquals("x", DynamoDBExecutor.toEntity(item("child", m(dotted)), Outer.class).getChild().getId()),
+                () -> assertEquals("x", DynamoDBExecutor.toEntity(item("id", s("x"), "info", m(item("a", s("A")))), NullHolder.class).getId()),
+                () -> assertNull(DynamoDBExecutor.toEntity(item("child.info.a", s("A")), Outer.class).getChild()),
+                () -> assertNull(DynamoDBExecutor.toEntity(item("child.info.n", s("invalid")), Outer.class).getChild()),
+                () -> assertEquals("x", DynamoDBExecutor.toEntity(item("child.id", s("x"), "child.info.a", s("A")), Outer.class).getChild().getId()));
     }
 
     @Test
-    public void testToList() {
-        QueryResponse queryResponse = QueryResponse.builder()
-                .items(List.of(Map.of("id", AttributeValue.builder().s("1").build()), Map.of("id", AttributeValue.builder().s("2").build())))
-                .build();
+    public void testDottedPathThroughCollectionPropertyHandlesMutableBuilderAndNullReadOnlyPaths() {
+        final Map<String, AttributeValue> collectionPath = Map.of("addresses.city", s("Paris"));
+        final Map<String, AttributeValue> roList = item("id", s("x"), "roListNull.a", s("A"));
+        final Map<String, AttributeValue> roBox = item("id", s("x"), "roBoxNull.items.a", s("A"));
+        final Map<String, AttributeValue> roBoxUndecodable = item("id", s("x"), "roBoxNull.items.n", s("not-a-number"));
+        final Map<String, AttributeValue> inElement = item("id", s("x"), "mids", AttributeValue.fromL(List.of(m(item("s", s("first"))))), "mids.roBox.items.a",
+                s("A"));
 
-        List<TestEntity> result = DynamoDBExecutor.toList(queryResponse, TestEntity.class);
+        assertAll(() -> {
+            final List<Address> addresses = DynamoDBExecutor.toEntity(collectionPath, MutableBook.class).getAddresses();
+            assertEquals(1, addresses.size());
+            assertEquals("Paris", addresses.get(0).getCity());
+        }, () -> {
+            final List<Address> addresses = DynamoDBExecutor.toEntity(collectionPath, BuiltBook.class).getAddresses();
+            assertEquals(1, addresses.size());
+            assertEquals("Paris", addresses.getFirst().getCity());
+        }, () -> assertEquals("Lyon", DynamoDBExecutor.toEntity(Map.of("main.city", s("Lyon")), BuiltBook.class).getMain().getCity()),
+                () -> assertEquals("Paris", DynamoDBExecutor.toList(List.of(collectionPath), BuiltBook.class).getFirst().getAddresses().getFirst().getCity()),
+                () -> assertEquals("x", DynamoDBExecutor.toEntity(roList, CollHolder.class).getId()),
+                () -> assertEquals("x", DynamoDBExecutor.toEntity(roBox, CollHolder.class).getId()),
+                () -> assertEquals("x", DynamoDBExecutor.toEntity(roBoxUndecodable, CollHolder.class).getId()),
+                () -> assertEquals("first", DynamoDBExecutor.toEntity(inElement, CollHolder.class).getMids().get(0).getS()),
+                () -> assertEquals("x", DynamoDBExecutor.toList(QueryResponse.builder().items(List.of(roBox)).build(), CollHolder.class).get(0).getId()),
+                () -> assertEquals("x", DynamoDBExecutor.toEntity(item("h", m(roList)), CollWrap.class).getH().getId()), () -> {
+                    final CollHolder read = DynamoDBExecutor.toEntity(item("id", s("x"), "m2.roBox.items.a", s("A")), CollHolder.class);
+                    assertEquals("x", read.getId());
+                    assertNull(read.getM2());
+                }, () -> {
+                    final CollHolder read = DynamoDBExecutor.toEntity(item("box.items.a", s("A"), "box.items.n", n("7")), CollHolder.class);
+                    assertEquals(1, read.getBox().getItems().size());
+                    assertEquals("A", read.getBox().getItems().get(0).getA());
+                    assertEquals(7, read.getBox().getItems().get(0).getN());
+                }, () -> {
+                    final BuiltBox read = DynamoDBExecutor.toEntity(item("id", s("x"), "box.items.a", s("A"), "box.items.n", n("7")), BuiltBox.class);
+                    assertEquals("x", read.getId());
+                    assertEquals("A", read.getBox().getItems().get(0).getA());
+                    assertEquals(7, read.getBox().getItems().get(0).getN());
+                    final BuiltBox direct = DynamoDBExecutor.toEntity(item("id", s("x"), "items.a", s("A"), "items.n", n("7")), BuiltBox.class);
+                    assertEquals(1, direct.getItems().size());
+                    assertEquals("A", direct.getItems().getFirst().getA());
+                    assertEquals(7, direct.getItems().getFirst().getN());
+                }, () -> {
+                    final CollHolder read = DynamoDBExecutor.toEntity(item("id", s("x"), "mids.roBox.items.n", s("invalid")), CollHolder.class);
+                    assertEquals("x", read.getId());
+                    assertNull(read.getMids());
+                    final CollHolder withSibling = DynamoDBExecutor.toEntity(item("mids.s", s("first"), "mids.roBox.items.a", s("A")), CollHolder.class);
+                    assertEquals("first", withSibling.getMids().getFirst().getS());
+                });
+    }
 
-        assertNotNull(result);
-        assertEquals(2, result.size());
-        assertEquals("1", result.get(0).getId());
-        assertEquals("2", result.get(1).getId());
+    // ---- toList & readRow ----
+
+    @Test
+    public void testReadRowNullAndDefaultTarget() {
+        assertNull(DynamoDBExecutor.readRow((Map<String, AttributeValue>) null, null));
+        assertEquals(0, DynamoDBExecutor.readRow((Map<String, AttributeValue>) null, int.class));
+        assertNull(DynamoDBExecutor.readRow((GetItemResponse) null, null));
+        assertEquals(0, DynamoDBExecutor.readRow(GetItemResponse.builder().build(), int.class));
+
+        final Object[] values = DynamoDBExecutor.readRow(Map.of("id", s("Ada")), null);
+        assertEquals(1, values.length);
+        assertEquals("Ada", values[0]);
     }
 
     @Test
-    public void testToList_AsCollectionClass() {
-        Map<String, AttributeValue> r = new java.util.LinkedHashMap<>();
-        r.put("a", AttributeValue.builder().s("x").build());
-        r.put("b", AttributeValue.builder().s("y").build());
-        QueryResponse qr = QueryResponse.builder().items(List.of(r)).build();
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    public void testToListRowShapesAndOffsets() {
+        final QueryResponse entityQr = QueryResponse.builder().items(List.of(Map.of("id", s("1")), Map.of("id", s("2")), Map.of("id", s("3")))).build();
+        final List<TestEntity> allEntities = DynamoDBExecutor.toList(entityQr, TestEntity.class);
+        assertEquals(List.of("1", "2", "3"), allEntities.stream().map(TestEntity::getId).toList());
+        assertEquals(List.of("2", "3"), DynamoDBExecutor.toList(entityQr, 1, 2, TestEntity.class).stream().map(TestEntity::getId).toList());
 
-        @SuppressWarnings({ "unchecked", "rawtypes" })
-        List<List> result = DynamoDBExecutor.toList(qr, (Class) List.class);
-        assertEquals(1, result.size());
-        assertEquals(2, result.get(0).size());
+        final List<Map<String, Object>> offsetMaps = DynamoDBExecutor.toList(entityQr, 1, 2, Clazz.ofMap(String.class, Object.class));
+        assertEquals(List.of("2", "3"), offsetMaps.stream().map(row -> row.get("id")).toList());
+
+        final ScanResponse scanResponse = ScanResponse.builder().items(List.of(Map.of("id", s("a")), Map.of("id", s("b")), Map.of("id", s("c")))).build();
+        assertEquals(List.of("a", "b", "c"), DynamoDBExecutor.toList(scanResponse, TestEntity.class).stream().map(TestEntity::getId).toList());
+        assertEquals(List.of("b"), DynamoDBExecutor.toList(scanResponse, 1, 1, TestEntity.class).stream().map(TestEntity::getId).toList());
+
+        final Map<String, AttributeValue> twoCol = new LinkedHashMap<>();
+        twoCol.put("a", s("x"));
+        twoCol.put("b", s("y"));
+        final QueryResponse twoColQr = QueryResponse.builder().items(List.of(twoCol)).build();
+
+        assertEquals(2, DynamoDBExecutor.toList(twoColQr, Object[].class).get(0).length);
+        assertEquals(2, DynamoDBExecutor.toList(twoColQr, (Class<List>) (Class) List.class).get(0).size());
+        assertEquals("x", DynamoDBExecutor.toList(twoColQr, (Class<Map>) (Class) Map.class).get(0).get("a"));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toList(twoColQr, String.class));
+
+        final QueryResponse singleColQr = QueryResponse.builder().items(List.of(Map.of("v", s("hello")))).build();
+        assertEquals(List.of("hello"), DynamoDBExecutor.toList(singleColQr, String.class));
     }
 
     @Test
-    public void testToList_AsMapClass() {
-        Map<String, AttributeValue> r = new java.util.LinkedHashMap<>();
-        r.put("a", AttributeValue.builder().s("x").build());
-        QueryResponse qr = QueryResponse.builder().items(List.of(r)).build();
+    public void testToListValidatesNegativeOffsetAndCount() {
+        final List<Map<String, AttributeValue>> items = List.of(Map.of("id", s("Ada")));
+        final IllegalArgumentException negativeOffset = assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toList(items, -1, 1, String.class));
+        final IllegalArgumentException negativeCount = assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toList(items, 0, -1, String.class));
 
-        @SuppressWarnings({ "unchecked", "rawtypes" })
-        List<Map> result = DynamoDBExecutor.toList(qr, (Class) Map.class);
-        assertEquals(1, result.size());
-        assertEquals("x", result.get(0).get("a"));
-    }
+        assertEquals("'offset' and 'count' can't be negative: -1, 1", negativeOffset.getMessage());
+        assertEquals("'offset' and 'count' can't be negative: 0, -1", negativeCount.getMessage());
 
-    // toList branches: Object[], Collection, Map, single-value
-    @Test
-    public void testToList_AsObjectArrayClass() {
-        Map<String, AttributeValue> r = new java.util.LinkedHashMap<>();
-        r.put("a", AttributeValue.builder().s("x").build());
-        r.put("b", AttributeValue.builder().s("y").build());
-        QueryResponse qr = QueryResponse.builder().items(List.of(r)).build();
-
-        List<Object[]> result = DynamoDBExecutor.toList(qr, Object[].class);
-        assertEquals(1, result.size());
-        assertEquals(2, result.get(0).length);
-    }
-
-    @Test
-    public void testToList_AsSingleValueClass() {
-        Map<String, AttributeValue> r = new java.util.LinkedHashMap<>();
-        r.put("v", AttributeValue.builder().s("hello").build());
-        QueryResponse qr = QueryResponse.builder().items(List.of(r)).build();
-
-        List<String> result = DynamoDBExecutor.toList(qr, String.class);
-        assertEquals(1, result.size());
-        assertEquals("hello", result.get(0));
-    }
-
-    @Test
-    public void testToList_QueryResponseOffsetCount() {
-        QueryResponse qr = QueryResponse.builder()
-                .items(List.of(Map.of("id", AttributeValue.builder().s("1").build()), Map.of("id", AttributeValue.builder().s("2").build()),
-                        Map.of("id", AttributeValue.builder().s("3").build())))
-                .build();
-        List<TestEntity> result = DynamoDBExecutor.toList(qr, 1, 2, TestEntity.class);
-        assertEquals(2, result.size());
-        assertEquals("2", result.get(0).getId());
-    }
-
-    @Test
-    public void testToList_QueryResponseValidatesRangeBeforeEmptyResult() {
-        final QueryResponse empty = QueryResponse.builder().build();
-
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toList(empty, -1, 1, TestEntity.class));
+        final QueryResponse emptyQuery = QueryResponse.builder().build();
+        final ScanResponse emptyScan = ScanResponse.builder().build();
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toList(emptyQuery, -1, 1, TestEntity.class));
         assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toList((QueryResponse) null, 0, -1, TestEntity.class));
-    }
-
-    @Test
-    public void testToList_ScanResponseOffsetCount() {
-        ScanResponse sr = ScanResponse.builder()
-                .items(List.of(Map.of("id", AttributeValue.builder().s("a").build()), Map.of("id", AttributeValue.builder().s("b").build()),
-                        Map.of("id", AttributeValue.builder().s("c").build())))
-                .build();
-        List<TestEntity> result = DynamoDBExecutor.toList(sr, 1, 1, TestEntity.class);
-        assertEquals(1, result.size());
-        assertEquals("b", result.get(0).getId());
-    }
-
-    @Test
-    public void testToList_ScanResponseValidatesRangeBeforeEmptyResult() {
-        final ScanResponse empty = ScanResponse.builder().build();
-
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toList(empty, -1, 1, TestEntity.class));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toList(emptyScan, -1, 1, TestEntity.class));
         assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toList((ScanResponse) null, 0, -1, TestEntity.class));
     }
 
     @Test
-    public void testToList_SingleValueMultiColumnThrows() {
-        Map<String, AttributeValue> r = new java.util.LinkedHashMap<>();
-        r.put("a", AttributeValue.builder().s("1").build());
-        r.put("b", AttributeValue.builder().s("2").build());
-        QueryResponse qr = QueryResponse.builder().items(List.of(r)).build();
+    public void testToListHandlesNoItemsEmptyItemsAndAttributeLessItems() {
+        assertEquals(List.of(), DynamoDBExecutor.toList(QueryResponse.builder().build(), TestEntity.class));
+        assertEquals(List.of(), DynamoDBExecutor.toList(QueryResponse.builder().items(List.of()).build(), TestEntity.class));
+        assertEquals(List.of(), DynamoDBExecutor.toList(ScanResponse.builder().build(), String.class));
+        assertEquals(List.of(), DynamoDBExecutor.toList(ScanResponse.builder().items(new ArrayList<>()).build(), Map.class));
 
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toList(qr, String.class));
+        final List<Map<String, AttributeValue>> items = new ArrayList<>();
+        items.add(Map.of("id", s("1")));
+        items.add(null);
+        final QueryResponse queryResponse = QueryResponse.builder().items(items).build();
+        final ScanResponse scanResponse = ScanResponse.builder().items(items).build();
+
+        final List<TestEntity> beans = DynamoDBExecutor.toList(queryResponse, TestEntity.class);
+        assertEquals(2, beans.size());
+        assertEquals("1", beans.get(0).getId());
+        assertNotNull(beans.get(1));
+        assertNull(beans.get(1).getId());
+
+        assertEquals(List.of(Map.of("id", "1"), Map.of()), DynamoDBExecutor.toList(scanResponse, Map.class));
+        assertEquals(0, DynamoDBExecutor.toList(queryResponse, Object[].class).get(1).length);
+        assertEquals(List.of(), DynamoDBExecutor.toList(queryResponse, List.class).get(1));
+        assertEquals(List.of("1"), DynamoDBExecutor.toList(queryResponse, 0, 1, String.class));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toList(queryResponse, String.class)).getMessage()
+                .contains("the row has 0 columns"));
+
+        final Dataset dataset = DynamoDBExecutor.extractData(queryResponse);
+        assertEquals(2, dataset.size());
+        assertEquals("1", dataset.get(0, 0));
+        assertNull(dataset.get(1, 0));
     }
 
     @Test
-    public void testToListFromScanResponse() {
-        ScanResponse scanResponse = ScanResponse.builder()
-                .items(List.of(Map.of("id", AttributeValue.builder().s("a").build()), Map.of("id", AttributeValue.builder().s("b").build())))
-                .build();
+    @SuppressWarnings("rawtypes")
+    public void testRawWrapperRowsHoldNaturalScalarContainerAndEmptyNullValues() {
+        final List<Executable> checks = new ArrayList<>();
 
-        List<TestEntity> result = DynamoDBExecutor.toList(scanResponse, TestEntity.class);
-        assertNotNull(result);
-        assertEquals(2, result.size());
-        assertEquals("a", result.get(0).getId());
-    }
+        for (final Class<?> wrapper : RAW_WRAPPERS) {
+            final String name = wrapper.getName();
 
-    @Test
-    public void testToListFromScanResponseWithOffsetCount() {
-        ScanResponse scanResponse = ScanResponse.builder()
-                .items(List.of(Map.of("id", AttributeValue.builder().s("a").build()), Map.of("id", AttributeValue.builder().s("b").build()),
-                        Map.of("id", AttributeValue.builder().s("c").build())))
-                .build();
-
-        List<TestEntity> result = DynamoDBExecutor.toList(scanResponse, 1, 1, TestEntity.class);
-        assertNotNull(result);
-        assertEquals(1, result.size());
-        assertEquals("b", result.get(0).getId());
-    }
-
-    @Test
-    public void testToListWithOffset() {
-        QueryResponse queryResponse = QueryResponse.builder()
-                .items(List.of(Map.of("id", AttributeValue.builder().s("1").build()), Map.of("id", AttributeValue.builder().s("2").build()),
-                        Map.of("id", AttributeValue.builder().s("3").build())))
-                .build();
-
-        List<Map<String, Object>> result = DynamoDBExecutor.toList(queryResponse, 1, 2, Clazz.ofMap(String.class, Object.class));
-
-        assertNotNull(result);
-        assertEquals(2, result.size());
-        assertEquals("2", result.get(0).get("id"));
-        assertEquals("3", result.get(1).get("id"));
-    }
-
-    @Test
-    public void testToMap() {
-        Map<String, AttributeValue> item = new HashMap<>();
-        item.put("id", AttributeValue.builder().s("123").build());
-        item.put("count", AttributeValue.builder().n("5").build());
-
-        Map<String, Object> result = DynamoDBExecutor.toMap(item);
-
-        assertNotNull(result);
-        assertEquals("123", result.get("id"));
-        assertEquals("5", result.get("count"));
-    }
-
-    @Test
-    public void testToMapWithEmptyStringAttribute() {
-        // Regression: an empty-string ("") S attribute is a legal DynamoDB value.
-        // toValue() must return it rather than throwing "Unsupported Attribute type".
-        Map<String, AttributeValue> item = new HashMap<>();
-        item.put("emptyStr", AttributeValue.builder().s("").build());
-        item.put("normalStr", AttributeValue.builder().s("abc").build());
-
-        Map<String, Object> result = DynamoDBExecutor.toMap(item);
-
-        assertNotNull(result);
-        assertEquals("", result.get("emptyStr"));
-        assertEquals("abc", result.get("normalStr"));
-    }
-
-    @Test
-    public void testToMapWithNull() {
-        Map<String, Object> result = DynamoDBExecutor.toMap((Map<String, AttributeValue>) null);
-        assertNull(result);
-    }
-
-    @Test
-    public void testToMapWithNullMapSupplier() {
-        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toMap(new HashMap<>(), null));
-    }
-
-    @Test
-    public void testToMapWithObjectArray() {
-        Object[] propNameAndValues = { "id", "123", "name", "test" };
-        Map<String, Object> result = DynamoDBExecutorBase.asProps(propNameAndValues);
-
-        assertNotNull(result);
-        assertEquals("123", result.get("id"));
-        assertEquals("test", result.get("name"));
-    }
-
-    // ---- 2026-10-19 sliceC ----
-
-    @Test
-    public void testToAttributeValue_RejectsNonFiniteValuesOfEveryNumericType_sliceC() {
-        final java.util.concurrent.atomic.DoubleAdder nanAdder = new java.util.concurrent.atomic.DoubleAdder();
-        nanAdder.add(Double.NaN);
-
-        org.junit.jupiter.api.Assertions.assertAll(
-                // MutableDouble/MutableFloat/DoubleAdder are numeric types, but only Double and Float were checked: they produced N=NaN /
-                // N=Infinity, which DynamoDB rejects service-side instead of the documented IllegalArgumentException.
-                () -> assertThrows(IllegalArgumentException.class,
-                        () -> DynamoDBExecutor.toAttributeValue(com.landawn.abacus.util.MutableDouble.of(Double.NaN))),
-                () -> assertThrows(IllegalArgumentException.class,
-                        () -> DynamoDBExecutor.toAttributeValue(com.landawn.abacus.util.MutableDouble.of(Double.POSITIVE_INFINITY))),
-                () -> assertThrows(IllegalArgumentException.class,
-                        () -> DynamoDBExecutor.toAttributeValue(com.landawn.abacus.util.MutableFloat.of(Float.NEGATIVE_INFINITY))),
-                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toAttributeValue(nanAdder)),
-                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("k", com.landawn.abacus.util.MutableDouble.of(Double.NaN))),
-                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.Filters.eq("a", com.landawn.abacus.util.MutableFloat.of(Float.NaN))),
-                // Unchanged: Double/Float non-finite values keep their message; finite values of every numeric type are N attributes.
-                () -> assertEquals("DynamoDB numbers must be finite: NaN",
-                        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toAttributeValue(Double.NaN)).getMessage()),
-                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toAttributeValue(Float.POSITIVE_INFINITY)),
-                () -> assertEquals("1.5", DynamoDBExecutor.toAttributeValue(com.landawn.abacus.util.MutableDouble.of(1.5)).n()),
-                () -> assertEquals("-0.0", DynamoDBExecutor.toAttributeValue(-0.0d).n()),
-                () -> assertEquals("1E+3", DynamoDBExecutor.toAttributeValue(new java.math.BigDecimal("1E+3")).n()),
-                // A wrapped NaN is not a numeric attribute: it is still stored as its S text.
-                () -> assertEquals("NaN", DynamoDBExecutor.toAttributeValue(java.util.Optional.of(Double.NaN)).s()));
-    }
-
-    @Test
-    public void testAsKey_NonEmptyBinaryKeysAreAcceptedWithoutConsumingBuffers_sliceC() {
-        final ByteBuffer buffer = ByteBuffer.wrap(new byte[] { 7, 8, 9 });
-        buffer.get();
-
-        org.junit.jupiter.api.Assertions.assertAll(
-                () -> assertArrayEquals(new byte[] { 1 }, DynamoDBExecutor.asKey("k", new byte[] { 1 }).get("k").b().asByteArray()),
-                () -> assertArrayEquals(new byte[] { 8, 9 }, DynamoDBExecutor.asKey("k", buffer).get("k").b().asByteArray()),
-                () -> assertEquals(1, buffer.position()),
-                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("k", ByteBuffer.allocate(0))),
-                () -> assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("k", new byte[0])));
-    }
-
-    @Test
-    public void testToItem_SizedResultsKeepEveryAttributeInOrder_sliceC() {
-        final Map<String, Object> map = new LinkedHashMap<>();
-
-        for (int i = 0; i < 40; i++) {
-            map.put("a" + i, i);
+            checks.add(() -> assertEquals("x", rawWrapperRow(s("x"), wrapper), name));
+            checks.add(() -> assertEquals("5", rawWrapperRow(n("5"), wrapper), name));
+            checks.add(() -> assertSame(Boolean.TRUE, rawWrapperRow(AttributeValue.fromBool(true), wrapper), name));
+            checks.add(() -> {
+                final Object bytes = rawWrapperRow(binary(), wrapper);
+                assertSame(byte[].class, bytes.getClass(), name);
+                assertArrayEquals(SAMPLE_BYTES, (byte[]) bytes, name);
+            });
+            checks.add(() -> {
+                final Object list = rawWrapperRow(AttributeValue.fromL(List.of(s("x"), n("1"), AttributeValue.fromBool(false))), wrapper);
+                assertSame(ArrayList.class, list.getClass(), name);
+                assertEquals(List.of("x", "1", false), list, name);
+            });
+            checks.add(() -> {
+                final Object map = rawWrapperRow(m(Map.of("k", s("x"), "inner", m(Map.of("b", AttributeValue.fromBool(true))))), wrapper);
+                assertSame(LinkedHashMap.class, map.getClass(), name);
+                assertEquals(Map.of("k", "x", "inner", Map.of("b", true)), map, name);
+            });
+            checks.add(() -> {
+                final Object strings = rawWrapperRow(AttributeValue.fromSs(List.of("a", "b")), wrapper);
+                assertSame(ArrayList.class, strings.getClass(), name);
+                assertEquals(List.of("a", "b"), strings, name);
+            });
+            checks.add(() -> assertEquals(List.of("1", "2"), rawWrapperRow(AttributeValue.fromNs(List.of("1", "2")), wrapper), name));
+            checks.add(() -> {
+                final List<?> binaries = (List<?>) rawWrapperRow(
+                        AttributeValue.fromBs(List.of(SdkBytes.fromByteArray(new byte[] { 1 }), SdkBytes.fromByteArray(new byte[] { 2, 3 }))), wrapper);
+                assertEquals(2, binaries.size(), name);
+                assertArrayEquals(new byte[] { 1 }, (byte[]) binaries.get(0), name);
+                assertArrayEquals(new byte[] { 2, 3 }, (byte[]) binaries.get(1), name);
+            });
         }
 
-        final Map<String, AttributeValue> item = DynamoDBExecutor.toItem(map);
-        final Map<String, AttributeValueUpdate> updateItem = DynamoDBExecutor.toUpdateItem(map, NamingPolicy.SCREAMING_SNAKE_CASE);
+        final AttributeValue nul = AttributeValue.fromNul(true);
+        final QueryResponse response = QueryResponse.builder().items(List.of(Map.of("v", nul))).build();
+        checks.add(() -> assertEquals(Optional.empty(), DynamoDBExecutor.toValue(nul, Optional.class)));
+        checks.add(() -> assertEquals(u.Optional.empty(), DynamoDBExecutor.toValue(nul, u.Optional.class)));
+        checks.add(() -> assertFalse(DynamoDBExecutor.toValue(nul, u.Nullable.class).isPresent()));
+        checks.add(() -> assertNull(DynamoDBExecutor.toValue(nul, Holder.class).value()));
+        checks.add(() -> assertEquals(Optional.empty(), DynamoDBExecutor.toList(response, Optional.class).get(0)));
+        checks.add(() -> assertFalse(DynamoDBExecutor.toList(response, u.Nullable.class).get(0).isPresent()));
+        checks.add(() -> assertNull(DynamoDBExecutor.toList(response, Holder.class).get(0).value()));
 
-        org.junit.jupiter.api.Assertions.assertAll(() -> assertEquals(new ArrayList<>(map.keySet()), new ArrayList<>(item.keySet())),
-                () -> assertEquals("39", item.get("a39").n()), () -> assertEquals(40, updateItem.size()),
-                () -> assertEquals("A39", new ArrayList<>(updateItem.keySet()).get(39)), () -> assertTrue(DynamoDBExecutor.toItem(new HashMap<>()).isEmpty()),
-                // The returned maps stay mutable (Mapper.updateItem removes key attributes from them).
-                () -> assertDoesNotThrow(() -> DynamoDBExecutor.toItem(new HashMap<>()).put("x", AttributeValue.fromS("y"))),
-                () -> assertThrows(ClassCastException.class, () -> DynamoDBExecutor.toItem(Map.of(1, 2))));
+        assertAll(checks);
+    }
+
+    // ---- extractData ----
+
+    @Test
+    public void testExtractDataFromQueryAndScanResponses() {
+        final QueryResponse queryResponse = QueryResponse.builder()
+                .items(List.of(Map.of("id", s("1"), "name", s("Test1")), Map.of("id", s("2"), "name", s("Test2")), Map.of("id", s("3"), "name", s("Test3"))))
+                .build();
+        final ScanResponse scanResponse = ScanResponse.builder().items(queryResponse.items()).build();
+
+        final Dataset fullQuery = DynamoDBExecutor.extractData(queryResponse);
+        assertEquals(3, fullQuery.size());
+        assertTrue(fullQuery.containsColumn("id"));
+        assertTrue(fullQuery.containsColumn("name"));
+        assertEquals(2, DynamoDBExecutor.extractData(queryResponse, 0, 2).size());
+
+        final Dataset fullScan = DynamoDBExecutor.extractData(scanResponse);
+        assertEquals(3, fullScan.size());
+        assertTrue(fullScan.containsColumn("id"));
+        assertEquals(1, DynamoDBExecutor.extractData(scanResponse, 1, 1).size());
+
+        assertEquals(0, DynamoDBExecutor.extractData(QueryResponse.builder().items(new ArrayList<>()).build()).size());
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.extractData(queryResponse, -1, 1));
+    }
+
+    @Test
+    public void testExtractDataNullResponseThrowsIllegalArgumentException() {
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.extractData((QueryResponse) null));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.extractData((QueryResponse) null, 0, 1));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.extractData((ScanResponse) null));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.extractData((ScanResponse) null, 0, 1));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.extractData((QueryResponse) null, -1, 1)).getMessage()
+                .contains("queryResult"));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.extractData((ScanResponse) null, 0, -1)).getMessage()
+                .contains("scanResult"));
+    }
+
+    @Test
+    public void testExtractDataReturnsMutableIndependentDatasets() {
+        final QueryResponse queryResponse = QueryResponse.builder()
+                .items(List.of(Map.of("id", s("1"), "name", s("Test1")), Map.of("id", s("2"), "name", s("Test2"))))
+                .build();
+        final ScanResponse scanResponse = ScanResponse.builder().items(queryResponse.items()).build();
+
+        final Dataset first = DynamoDBExecutor.extractData(queryResponse);
+        final Dataset second = DynamoDBExecutor.extractData(queryResponse);
+        final Dataset scanned = DynamoDBExecutor.extractData(scanResponse);
+
+        final int idColumn = first.getColumnIndex("id");
+        final int nameColumn = first.getColumnIndex("name");
+        final Object[] newRow = new Object[2];
+        newRow[idColumn] = "3";
+        newRow[nameColumn] = "Test3";
+
+        assertFalse(first.isFrozen());
+        first.set(0, idColumn, "changed");
+        first.addRow(newRow);
+        first.addColumn("extra", List.of("x", "y", "z"));
+
+        assertEquals(3, first.size());
+        assertEquals("changed", first.get(0, idColumn));
+        assertEquals("3", first.get(2, idColumn));
+        assertEquals(3, first.columnCount());
+
+        assertEquals(2, second.size());
+        assertEquals("1", second.get(0, second.getColumnIndex("id")));
+        assertEquals(2, second.columnCount());
+        assertEquals(List.of("1", "2"), second.getColumn("id"));
+        assertEquals(List.of("1", "2"), scanned.getColumn("id"));
+        assertFalse(scanned.isFrozen());
+        scanned.set(1, scanned.getColumnIndex("name"), "other");
+        assertEquals("Test2", second.get(1, second.getColumnIndex("name")));
+    }
+
+    @Test
+    public void testExtractDataItemsWithoutAttributesHaveNoRowsUnlessAnItemHasOne() {
+        final QueryResponse allEmpty = QueryResponse.builder().items(List.of(new HashMap<>(), new HashMap<>())).build();
+        final QueryResponse mixed = QueryResponse.builder().items(List.of(Map.of("a", s("x")), new HashMap<>())).build();
+        final ScanResponse scanAllEmpty = ScanResponse.builder().items(List.of(new HashMap<>())).build();
+        when(mockDynamoDbClient.query(any(QueryRequest.class))).thenReturn(allEmpty);
+
+        final Dataset mixedDataset = DynamoDBExecutor.extractData(mixed);
+
+        assertAll(() -> assertEquals(0, DynamoDBExecutor.extractData(allEmpty).size()),
+                () -> assertEquals(0, DynamoDBExecutor.extractData(scanAllEmpty, 0, 1).size()),
+                () -> assertEquals(0, executor.query(QueryRequest.builder().tableName("TestTable").build()).size()),
+                () -> assertEquals(2, DynamoDBExecutor.toList(allEmpty, Map.class).size()), () -> assertEquals(2, mixedDataset.size()),
+                () -> assertEquals(Arrays.asList("x", null), new ArrayList<>(mixedDataset.getColumn("a"))));
+    }
+
+    // ---- Helpers ----
+
+    private static AttributeValue s(final String value) {
+        return AttributeValue.fromS(value);
+    }
+
+    private static AttributeValue n(final String value) {
+        return AttributeValue.fromN(value);
+    }
+
+    private static AttributeValue m(final Map<String, AttributeValue> value) {
+        return AttributeValue.fromM(value);
+    }
+
+    private static AttributeValue binary() {
+        return AttributeValue.fromB(SdkBytes.fromByteArray(SAMPLE_BYTES.clone()));
+    }
+
+    private static Map<String, AttributeValue> item(final Object... namesAndValues) {
+        final Map<String, AttributeValue> result = new LinkedHashMap<>();
+        for (int i = 0; i < namesAndValues.length; i += 2) {
+            result.put((String) namesAndValues[i], (AttributeValue) namesAndValues[i + 1]);
+        }
+        return result;
+    }
+
+    private static Map<String, AttributeValue> unconvertibleValues() {
+        final Map<String, AttributeValue> values = new LinkedHashMap<>();
+        values.put("S", s("not-a-date"));
+        values.put("N", n("12.5e3"));
+        values.put("BOOL", AttributeValue.fromBool(true));
+        values.put("B", binary());
+        values.put("L", AttributeValue.fromL(List.of(s("x"))));
+        values.put("M", m(Map.of("x", s("y"))));
+        values.put("SS", AttributeValue.fromSs(List.of("a", "b")));
+        return values;
+    }
+
+    private static Map<String, AttributeValue> recItem(final AttributeValue when) {
+        final Map<String, AttributeValue> result = new LinkedHashMap<>();
+        result.put("id", s("i"));
+        result.put("when", when);
+        result.put("n", n("3"));
+        result.put("label", s("stored-label"));
+        return result;
+    }
+
+    @SuppressWarnings("rawtypes")
+    private static Object wrapperContent(final Object wrapper) {
+        if (wrapper instanceof final Optional optional) {
+            return optional.orElse(null);
+        } else if (wrapper instanceof final u.Optional optional) {
+            return optional.orElseNull();
+        } else if (wrapper instanceof final u.Nullable nullable) {
+            assertTrue(nullable.isPresent(), "a Nullable row of a non-NULL attribute is present");
+            return nullable.orElseNull();
+        }
+        return ((Holder) wrapper).value();
+    }
+
+    private static Object rawWrapperRow(final AttributeValue value, final Class<?> rowClass) {
+        final Object viaList = DynamoDBExecutor.toList(QueryResponse.builder().items(List.of(Map.of("v", value))).build(), rowClass).get(0);
+        final Object viaValue = DynamoDBExecutor.toValue(value, rowClass);
+
+        assertSame(rowClass, viaList.getClass());
+        assertSame(rowClass, viaValue.getClass());
+        assertTrue(Objects.deepEquals(listsAsArrays(wrapperContent(viaList)), listsAsArrays(wrapperContent(viaValue))),
+                "toList vs toValue for " + rowClass.getName());
+        return wrapperContent(viaList);
+    }
+
+    private static Object listsAsArrays(final Object value) {
+        return value instanceof final List<?> list ? list.toArray() : value;
+    }
+
+    // ---- Fixtures ----
+
+    public static final class BlankKeyValue {
+        @Override
+        public String toString() {
+            return "";
+        }
+    }
+
+    public static class BinaryKeyEntity {
+        @Id
+        private byte[] id;
+
+        public byte[] getId() {
+            return id;
+        }
+
+        public void setId(final byte[] id) {
+            this.id = id;
+        }
+    }
+
+    @Entity
+    public static class AnnotatedMapRow extends LinkedHashMap<String, Object> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    @Entity
+    public static class EntityMapWithId extends LinkedHashMap<String, Object> {
+        private static final long serialVersionUID = 1L;
+
+        @Id
+        private String id;
+
+        public String getId() {
+            return id;
+        }
+
+        public void setId(final String id) {
+            this.id = id;
+        }
     }
 
     public static class StringArrayEntity {
@@ -1294,7 +1440,7 @@ public class DynamoDBMappingTest extends DynamoDBExecutorTestSupport {
         private List<ByteBuffer> buffers;
         private byte[][] byteArray;
         private ByteBuffer[] bufferArray;
-        private java.util.Set<ByteBuffer> bufferSet;
+        private Set<ByteBuffer> bufferSet;
         private Map<Integer, byte[]> byteMap;
         private Map<String, ByteBuffer> bufferMap;
         private List<Object> rawValues;
@@ -1332,11 +1478,11 @@ public class DynamoDBMappingTest extends DynamoDBExecutorTestSupport {
             this.bufferArray = bufferArray;
         }
 
-        public java.util.Set<ByteBuffer> getBufferSet() {
+        public Set<ByteBuffer> getBufferSet() {
             return bufferSet;
         }
 
-        public void setBufferSet(final java.util.Set<ByteBuffer> bufferSet) {
+        public void setBufferSet(final Set<ByteBuffer> bufferSet) {
             this.bufferSet = bufferSet;
         }
 
@@ -1394,9 +1540,9 @@ public class DynamoDBMappingTest extends DynamoDBExecutorTestSupport {
         }
     }
 
-    @com.landawn.abacus.annotation.Entity
+    @Entity
     public static class ReadOnlyPropBaseEntity {
-        @com.landawn.abacus.annotation.Id
+        @Id
         private String id;
 
         public String getId() {
@@ -1412,7 +1558,7 @@ public class DynamoDBMappingTest extends DynamoDBExecutorTestSupport {
         }
     }
 
-    @com.landawn.abacus.annotation.Table(name = "TestTable")
+    @Table(name = "TestTable")
     public static class ReadOnlyPropSubEntity extends ReadOnlyPropBaseEntity {
         private String name;
 
@@ -1425,130 +1571,68 @@ public class DynamoDBMappingTest extends DynamoDBExecutorTestSupport {
         }
     }
 
-    /** A value type whose string form is empty, so it converts to an empty {@code S} key attribute. */
-    public static final class BlankKeyValue_coverageDC {
-        @Override
-        public String toString() {
-            return "";
+    public static class Address {
+        private String city;
+
+        public String getCity() {
+            return city;
+        }
+
+        public void setCity(final String city) {
+            this.city = city;
         }
     }
 
-    public static class BinaryKeyEntity_coverageDC {
-        @com.landawn.abacus.annotation.Id
-        private byte[] id;
+    public static class MutableBook {
+        private List<Address> addresses;
 
-        public byte[] getId() {
-            return id;
+        public List<Address> getAddresses() {
+            return addresses;
         }
 
-        public void setId(final byte[] id) {
-            this.id = id;
+        public void setAddresses(final List<Address> addresses) {
+            this.addresses = addresses;
         }
     }
 
-    // ---- 2026-10-20 ddbfix ----
+    public static final class BuiltBook {
+        private final Address main;
+        private final List<Address> addresses;
 
-    /**
-     * Pins the documented ClassCastException of toItem/toUpdateItem: a Map entity's keys become the attribute names as they
-     * are (or converted by the naming policy), never converted to text, so a non-String key fails on both overloads.
-     */
-    @Test
-    public void testToItemAndToUpdateItem_NonStringMapKeyThrowsClassCastException_ddbfix() {
-        final Map<Object, Object> nonStringKey = new HashMap<>();
-        nonStringKey.put(1, "a");
+        BuiltBook(final Address main, final List<Address> addresses) {
+            this.main = main;
+            this.addresses = addresses;
+        }
 
-        assertThrows(ClassCastException.class, () -> DynamoDBExecutor.toItem(nonStringKey));
-        assertThrows(ClassCastException.class, () -> DynamoDBExecutor.toItem(nonStringKey, NamingPolicy.SNAKE_CASE));
-        assertThrows(ClassCastException.class, () -> DynamoDBExecutor.toUpdateItem(nonStringKey));
-        assertThrows(ClassCastException.class, () -> DynamoDBExecutor.toUpdateItem(nonStringKey, NamingPolicy.SNAKE_CASE));
+        public Address getMain() {
+            return main;
+        }
 
-        // String keys are attribute names, converted only by the naming policy.
-        assertEquals(Map.of("first_name", AttributeValue.fromS("a")), DynamoDBExecutor.toItem(Map.of("firstName", "a"), NamingPolicy.SNAKE_CASE));
-        assertEquals(Map.of("firstName", AttributeValue.fromS("a")), DynamoDBExecutor.toItem(Map.of("firstName", "a")));
-    }
+        public List<Address> getAddresses() {
+            return addresses;
+        }
 
-    /**
-     * extractData hands its freshly built columns to RowDataset.fromOwnedColumns (no defensive copy): the returned Dataset
-     * must still be a mutable, independent result, and two calls on the same response must not share column lists.
-     */
-    @Test
-    public void testExtractData_ReturnsMutableIndependentDataset_ddbfix() {
-        final QueryResponse queryResponse = QueryResponse.builder()
-                .items(List.of(Map.of("id", AttributeValue.fromS("1"), "name", AttributeValue.fromS("Test1")),
-                        Map.of("id", AttributeValue.fromS("2"), "name", AttributeValue.fromS("Test2"))))
-                .build();
-        final ScanResponse scanResponse = ScanResponse.builder().items(queryResponse.items()).build();
+        public static Builder builder() {
+            return new Builder();
+        }
 
-        final Dataset first = DynamoDBExecutor.extractData(queryResponse);
-        final Dataset second = DynamoDBExecutor.extractData(queryResponse);
-        final Dataset scanned = DynamoDBExecutor.extractData(scanResponse);
+        public static final class Builder {
+            private Address main;
+            private List<Address> addresses;
 
-        // Column order follows the first item's attribute iteration order (a Map.of), so address columns by name.
-        final int idColumn = first.getColumnIndex("id");
-        final int nameColumn = first.getColumnIndex("name");
-        final Object[] newRow = new Object[2];
-        newRow[idColumn] = "3";
-        newRow[nameColumn] = "Test3";
+            public Builder main(final Address main) {
+                this.main = main;
+                return this;
+            }
 
-        assertFalse(first.isFrozen());
-        first.set(0, idColumn, "changed");
-        first.addRow(newRow);
-        first.addColumn("extra", List.of("x", "y", "z"));
+            public Builder addresses(final List<Address> addresses) {
+                this.addresses = addresses;
+                return this;
+            }
 
-        assertEquals(3, first.size());
-        assertEquals("changed", first.get(0, idColumn));
-        assertEquals("3", first.get(2, idColumn));
-        assertEquals(3, first.columnCount());
-
-        assertEquals(2, second.size());
-        assertEquals("1", second.get(0, second.getColumnIndex("id")));
-        assertEquals(2, second.columnCount());
-        assertEquals(List.of("1", "2"), second.getColumn("id"));
-        assertEquals(List.of("1", "2"), scanned.getColumn("id"));
-        assertFalse(scanned.isFrozen());
-        scanned.set(1, scanned.getColumnIndex("name"), "other");
-        assertEquals("Test2", second.get(1, second.getColumnIndex("name")));
-    }
-
-    /**
-     * Pins toList(QueryResponse/ScanResponse, Class) on responses without rows: no Items member and an empty Items list give
-     * an empty list, and a hand-built response holding a null item (which the SDK stores as an empty map, so no NPE can
-     * occur in the row mappers) yields an attribute-less bean, Map, array or collection, and is rejected for a single-value
-     * row type because it has no column; extractData gives that row null cells.
-     */
-    @Test
-    public void testToList_NoItemsEmptyItemsAndAttributeLessItem_ddbfix() {
-        assertEquals(List.of(), DynamoDBExecutor.toList(QueryResponse.builder().build(), TestEntity.class));
-        assertEquals(List.of(), DynamoDBExecutor.toList(QueryResponse.builder().items(List.of()).build(), TestEntity.class));
-        assertEquals(List.of(), DynamoDBExecutor.toList(ScanResponse.builder().build(), String.class));
-        assertEquals(List.of(), DynamoDBExecutor.toList(ScanResponse.builder().items(new ArrayList<>()).build(), Map.class));
-
-        final List<Map<String, AttributeValue>> items = new ArrayList<>();
-        items.add(Map.of("id", AttributeValue.fromS("1")));
-        items.add(null);
-        final QueryResponse queryResponse = QueryResponse.builder().items(items).build();
-        final ScanResponse scanResponse = ScanResponse.builder().items(items).build();
-
-        assertEquals(2, queryResponse.items().size());
-        assertNotNull(queryResponse.items().get(1));
-        assertTrue(queryResponse.items().get(1).isEmpty());
-
-        final List<TestEntity> beans = DynamoDBExecutor.toList(queryResponse, TestEntity.class);
-        assertEquals(2, beans.size());
-        assertEquals("1", beans.get(0).getId());
-        assertNotNull(beans.get(1));
-        assertNull(beans.get(1).getId());
-
-        assertEquals(List.of(Map.of("id", "1"), Map.of()), DynamoDBExecutor.toList(scanResponse, Map.class));
-        assertEquals(0, DynamoDBExecutor.toList(queryResponse, Object[].class).get(1).length);
-        assertEquals(List.of(), DynamoDBExecutor.toList(queryResponse, List.class).get(1));
-        assertEquals(List.of("1"), DynamoDBExecutor.toList(queryResponse, 0, 1, String.class));
-        assertTrue(assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toList(queryResponse, String.class)).getMessage()
-                .contains("the row has 0 columns"));
-
-        final Dataset dataset = DynamoDBExecutor.extractData(queryResponse);
-        assertEquals(2, dataset.size());
-        assertEquals("1", dataset.get(0, 0));
-        assertNull(dataset.get(1, 0));
+            public BuiltBook build() {
+                return new BuiltBook(main, addresses);
+            }
+        }
     }
 }

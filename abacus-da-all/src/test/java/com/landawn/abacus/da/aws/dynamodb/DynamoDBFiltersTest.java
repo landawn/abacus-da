@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.AbstractCollection;
+import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -391,5 +392,12 @@ public class DynamoDBFiltersTest extends DynamoDBExecutorTestSupport {
             }
         };
         assertThrows(IllegalArgumentException.class, () -> Filters.in("status", drained));
+    }
+
+    @Test
+    public void testConditionBuilder_PreservesInsertionOrder() {
+        final Map<String, Condition> conds = Filters.builder().eq("zeta", "1").gt("alpha", 10).notNull("middle").in("omega", "a", "b").build();
+
+        assertEquals(List.of("zeta", "alpha", "middle", "omega"), new ArrayList<>(conds.keySet()));
     }
 }

@@ -4,6 +4,7 @@
 
 package com.landawn.abacus.da.hbase;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -13,47 +14,84 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
+import java.io.IOException;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.NavigableSet;
+import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicInteger;
 
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.hbase.Cell;
+import org.apache.hadoop.hbase.DoNotRetryIOException;
+import org.apache.hadoop.hbase.HBaseConfiguration;
+import org.apache.hadoop.hbase.HConstants;
+import org.apache.hadoop.hbase.KeyValue;
+import org.apache.hadoop.hbase.TableName;
+import org.apache.hadoop.hbase.client.ClientAsyncPrefetchScanner;
+import org.apache.hadoop.hbase.client.ClientScanner;
+import org.apache.hadoop.hbase.client.ClientSimpleScanner;
+import org.apache.hadoop.hbase.client.ClusterConnection;
+import org.apache.hadoop.hbase.client.ConnectionConfiguration;
+import org.apache.hadoop.hbase.client.ConnectionImplementation;
+import org.apache.hadoop.hbase.client.ConnectionRegistry;
 import org.apache.hadoop.hbase.client.Consistency;
 import org.apache.hadoop.hbase.client.Cursor;
 import org.apache.hadoop.hbase.client.Get;
 import org.apache.hadoop.hbase.client.IsolationLevel;
+import org.apache.hadoop.hbase.client.RegionInfo;
+import org.apache.hadoop.hbase.client.RegionInfoBuilder;
+import org.apache.hadoop.hbase.client.Result;
+import org.apache.hadoop.hbase.client.ResultScanner;
+import org.apache.hadoop.hbase.client.ReversedClientScanner;
+import org.apache.hadoop.hbase.client.RpcRetryingCaller;
+import org.apache.hadoop.hbase.client.RpcRetryingCallerFactory;
 import org.apache.hadoop.hbase.client.Scan;
 import org.apache.hadoop.hbase.client.Scan.ReadType;
+import org.apache.hadoop.hbase.client.Table;
 import org.apache.hadoop.hbase.filter.Filter;
+import org.apache.hadoop.hbase.filter.IncompatibleFilterException;
+import org.apache.hadoop.hbase.filter.PageFilter;
 import org.apache.hadoop.hbase.filter.PrefixFilter;
 import org.apache.hadoop.hbase.io.TimeRange;
+import org.apache.hadoop.hbase.ipc.HBaseRpcController;
+import org.apache.hadoop.hbase.ipc.RpcControllerFactory;
+import org.apache.hadoop.hbase.shaded.protobuf.ProtobufUtil;
+import org.apache.hadoop.hbase.shaded.protobuf.RequestConverter;
+import org.apache.hadoop.hbase.shaded.protobuf.generated.ClientProtos;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import com.landawn.abacus.da.TestBase;
+import com.landawn.abacus.util.Holder;
+import com.landawn.abacus.util.u.Nullable;
 
 /**
- * Pure unit tests for {@link AnyScan} (no live HBase). Exercises the fluent
- * builder API and accessor methods inherited from {@link AnyQuery}.
+ * Unit tests for {@link AnyScan} (no live HBase), ordered to mirror {@code AnyScan.java}.
  */
 public class AnyScanTest extends TestBase {
 
-    // Factories and insert operations
+    private static final String CACHING_KEY = "hbase.client.scanner.caching";
+    private static final String MAX_RESULT_SIZE_KEY = "hbase.client.scanner.max.result.size";
+    private static final String ASYNC_PREFETCH_KEY = "hbase.client.scanner.async.prefetch";
 
-    @Test
-    public void testAddColumn_byteArray() {
-        AnyScan scan = AnyScan.create().addColumn(Bytes.toBytes("cf"), Bytes.toBytes("q"));
-        assertEquals(1, scan.numFamilies());
-    }
-
-    @Test
-    public void testAddColumn_string() {
-        AnyScan scan = AnyScan.create().addColumn("cf", "q");
-        assertEquals(1, scan.numFamilies());
-    }
-
-    // Factory methods: create(), of(...) variants
+    // Factory methods: create(), createScanFromCursor(...), of(...)
 
     @Test
     public void testCreate_defaultConfiguration() {
@@ -69,612 +107,380 @@ public class AnyScanTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> AnyScan.createScanFromCursor((Cursor) null));
     }
 
-    // Updates and deletes
-
+    @SuppressWarnings("deprecation")
     @Test
-    public void testSetAllowPartialResults_returnsSelfAndPersists() {
-        AnyScan scan = AnyScan.create();
-        AnyScan returned = scan.setAllowPartialResults(true);
-        assertSame(scan, returned);
-        assertTrue(scan.getAllowPartialResults());
+    public void testOf_startRow_stopRow_andFilter() {
+        AnyScan startOnly = AnyScan.of("start-row");
+        assertNotNull(startOnly);
+        assertArrayEquals(Bytes.toBytes("start-row"), startOnly.getStartRow());
+
+        AnyScan range = AnyScan.of("a", "z");
+        assertArrayEquals(Bytes.toBytes("a"), range.getStartRow());
+        assertArrayEquals(Bytes.toBytes("z"), range.getStopRow());
+
+        Filter filter = new PrefixFilter(Bytes.toBytes("user_"));
+        AnyScan filtered = AnyScan.of("user_001", filter);
+        assertArrayEquals(Bytes.toBytes("user_001"), filtered.getStartRow());
+        assertSame(filter, filtered.getFilter());
+        assertTrue(filtered.hasFilter());
     }
 
     @Test
-    public void testSetAsyncPrefetch_returnsSelfAndPersists() {
-        AnyScan scan = AnyScan.create();
-        AnyScan returned = scan.setAsyncPrefetch(true);
-        assertSame(scan, returned);
-        assertEquals(Boolean.TRUE, scan.isAsyncPrefetch());
-    }
-
-    // batch / caching / cacheBlocks / resultSize / limits
-
-    @Test
-    public void testSetBatch_returnsSelfAndPersists() {
-        AnyScan scan = AnyScan.create();
-        AnyScan returned = scan.setBatch(100);
-        assertSame(scan, returned);
-        assertEquals(100, scan.getBatch());
-    }
-
-    @Test
-    public void testSetCacheBlocks_returnsSelfAndPersists() {
-        AnyScan scan = AnyScan.create();
-        AnyScan returned = scan.setCacheBlocks(false);
-        assertSame(scan, returned);
-        assertFalse(scan.getCacheBlocks());
-    }
-
-    @Test
-    public void testSetCaching_returnsSelfAndPersists() {
-        AnyScan scan = AnyScan.create();
-        AnyScan returned = scan.setCaching(50);
-        assertSame(scan, returned);
+    public void testOf_wrappingExistingScan_sharesBackingInstance() {
+        Scan raw = new Scan();
+        raw.setCaching(50);
+        AnyScan scan = AnyScan.of(raw);
+        assertSame(raw, scan.val());
         assertEquals(50, scan.getCaching());
+
+        scan.setCaching(75);
+        assertEquals(75, raw.getCaching());
+        assertNotSame(scan.val(), new Scan());
     }
 
     @Test
-    public void testSetColumnFamilyTimeRange_byteArray() {
-        AnyScan scan = AnyScan.create();
-        AnyScan returned = scan.setColumnFamilyTimeRange(Bytes.toBytes("cf"), 100L, 200L);
-        assertSame(scan, returned);
-    }
+    public void testOf_fromGet_andNullGetThrowsIae() {
+        Get get = new Get(Bytes.toBytes("row-from-get"));
+        AnyScan scan = AnyScan.of(get);
+        assertNotNull(scan);
+        assertNotNull(scan.val());
+        assertArrayEquals(Bytes.toBytes("row-from-get"), scan.getStartRow());
 
-    // setColumnFamilyTimeRange
-
-    @Test
-    public void testSetColumnFamilyTimeRange_string() {
-        AnyScan scan = AnyScan.create();
-        AnyScan returned = scan.setColumnFamilyTimeRange("cf", 100L, 200L);
-        assertSame(scan, returned);
-        Map<byte[], TimeRange> tr = scan.getColumnFamilyTimeRange();
-        assertNotNull(tr);
-        assertEquals(1, tr.size());
-    }
-
-    // Inherited from AnyQuery: consistency, replicaId, isolationLevel, etc.
-
-    @Test
-    public void testSetConsistency_returnsSelfAndPersists() {
-        AnyScan scan = AnyScan.create();
-        AnyScan returned = scan.setConsistency(Consistency.TIMELINE);
-        assertSame(scan, returned);
-        assertEquals(Consistency.TIMELINE, scan.getConsistency());
+        assertThrows(IllegalArgumentException.class, () -> AnyScan.of((Get) null));
     }
 
     @Test
-    public void testSetFamilyMap_returnsSelf() {
-        AnyScan scan = AnyScan.create();
-        Map<byte[], NavigableSet<byte[]>> map = new TreeMap<>(Bytes.BYTES_COMPARATOR);
-        NavigableSet<byte[]> qualifiers = new TreeSet<>(Bytes.BYTES_COMPARATOR);
-        qualifiers.add(Bytes.toBytes("q"));
-        map.put(Bytes.toBytes("cf"), qualifiers);
+    public void testOf_anyGet_preservesRowFamiliesAndRejectsNull() {
+        final AnyGet get = AnyGet.of("row-get").addColumn("cf", "q").readVersions(4);
+        final AnyScan scan = AnyScan.of(get);
 
-        AnyScan returned = scan.setFamilyMap(map);
-        assertSame(scan, returned);
+        assertTrue(scan.isGetScan());
+        assertArrayEquals(Bytes.toBytes("row-get"), scan.getStartRow());
+        assertArrayEquals(Bytes.toBytes("row-get"), scan.getStopRow());
+        assertEquals(4, scan.getMaxVersions());
         assertEquals(1, scan.numFamilies());
+        assertThrows(IllegalArgumentException.class, () -> AnyScan.of((AnyGet) null));
     }
 
     @Test
-    public void testSetFilter_returnsSelfAndPersists() {
+    public void testOf_anyGetFromExistenceCheck_stillReturnsCells() throws Exception {
+        final AnyScan scan = AnyScan.of(AnyGet.of("row").addFamily("cf").setCheckExistenceOnly(true));
+
+        assertTrue(scan.isGetScan());
+        assertFalse(scan.hasFilter());
+        assertFalse(toProto(scan).getColumnList().isEmpty());
+    }
+
+    // val()
+
+    @Test
+    public void testVal_returnsConsistentUnderlyingScan() {
         AnyScan scan = AnyScan.create();
+        assertNotNull(scan.val());
+        assertSame(scan.val(), scan.val());
+    }
+
+    // Inherited covariant setters
+
+    @Test
+    public void testSetAttribute_byteArrayAndNullNameValidation() {
+        final AnyScan scan = AnyScan.create();
+        final byte[] raw = Bytes.toBytes("raw-val");
+        assertSame(scan, scan.setAttribute("trace", raw));
+        assertSame(raw, scan.getAttribute("trace"));
+        assertSame(scan, scan.setAttribute("trace", (byte[]) null));
+        assertNull(scan.getAttribute("trace"));
+        assertSame(scan, scan.setAttribute("trace", "value"));
+        assertArrayEquals("value".getBytes(StandardCharsets.UTF_8), scan.getAttribute("trace"));
+
+        assertThrows(IllegalArgumentException.class, () -> scan.setAttribute(null, raw));
+        assertThrows(IllegalArgumentException.class, () -> scan.setAttribute(null, "v"));
+    }
+
+    @Test
+    public void testInheritedQuerySetters_returnSelfAndPersist() {
+        AnyScan scan = AnyScan.create();
+        assertNull(scan.getACL());
+
         Filter filter = new PrefixFilter(Bytes.toBytes("foo"));
-        AnyScan returned = scan.setFilter(filter);
-        assertSame(scan, returned);
+        assertSame(scan, scan.setFilter(filter));
         assertTrue(scan.hasFilter());
         assertSame(filter, scan.getFilter());
-    }
 
-    @Test
-    public void testSetIsolationLevel_returnsSelfAndPersists() {
-        AnyScan scan = AnyScan.create();
-        AnyScan returned = scan.setIsolationLevel(IsolationLevel.READ_UNCOMMITTED);
-        assertSame(scan, returned);
+        assertSame(scan, scan.setConsistency(Consistency.TIMELINE));
+        assertEquals(Consistency.TIMELINE, scan.getConsistency());
+
+        assertSame(scan, scan.setReplicaId(1));
+        assertEquals(1, scan.getReplicaId());
+
+        assertSame(scan, scan.setIsolationLevel(IsolationLevel.READ_UNCOMMITTED));
         assertEquals(IsolationLevel.READ_UNCOMMITTED, scan.getIsolationLevel());
-    }
 
-    @Test
-    public void testSetLimit_returnsSelfAndPersists() {
-        AnyScan scan = AnyScan.create();
-        AnyScan returned = scan.setLimit(100);
-        assertSame(scan, returned);
-        assertEquals(100, scan.getLimit());
-    }
-
-    @Test
-    public void testSetLoadColumnFamiliesOnDemand_returnsSelfAndPersists() {
-        AnyScan scan = AnyScan.create();
-        AnyScan returned = scan.setLoadColumnFamiliesOnDemand(true);
-        assertSame(scan, returned);
+        assertSame(scan, scan.setLoadColumnFamiliesOnDemand(true));
         assertEquals(Boolean.TRUE, scan.getLoadColumnFamiliesOnDemandValue());
         assertTrue(scan.doLoadColumnFamiliesOnDemand());
     }
 
+    // isGetScan / hasFamilies / numFamilies / getFamilies / addFamily / getFamilyMap / setFamilyMap / setColumnFamilyTimeRange / addColumn
+
     @Test
-    public void testSetMaxResultSize_returnsSelfAndPersists() {
+    public void testIsGetScan_defaultFalse() {
+        assertFalse(AnyScan.create().isGetScan());
+    }
+
+    @Test
+    public void testAddFamily_andGetFamilies_andHasFamilies() {
         AnyScan scan = AnyScan.create();
-        AnyScan returned = scan.setMaxResultSize(1024L * 1024L);
-        assertSame(scan, returned);
-        assertEquals(1024L * 1024L, scan.getMaxResultSize());
-    }
+        assertFalse(scan.hasFamilies());
+        assertSame(scan, scan.addFamily("cf1"));
+        scan.addFamily(Bytes.toBytes("cf2"));
 
-    @Test
-    public void testSetMaxResultsPerColumnFamily() {
-        AnyScan scan = AnyScan.create();
-        AnyScan returned = scan.setMaxResultsPerColumnFamily(10);
-        assertSame(scan, returned);
-        assertEquals(10, scan.getMaxResultsPerColumnFamily());
-    }
-
-    @Test
-    public void testSetNeedCursorResult_returnsSelfAndPersists() {
-        AnyScan scan = AnyScan.create();
-        AnyScan returned = scan.setNeedCursorResult(true);
-        assertSame(scan, returned);
-        assertTrue(scan.isNeedCursorResult());
-    }
-
-    @Test
-    public void testSetOneRowLimit() {
-        AnyScan scan = AnyScan.create();
-        AnyScan returned = scan.setOneRowLimit();
-        assertSame(scan, returned);
-        assertEquals(1, scan.getLimit());
-    }
-
-    @Test
-    public void testSetRaw_returnsSelfAndPersists() {
-        AnyScan scan = AnyScan.create();
-        AnyScan returned = scan.setRaw(true);
-        assertSame(scan, returned);
-        assertTrue(scan.isRaw());
-    }
-
-    /**
-     * A {@code null} read type is rejected at the call site: the wrapped HBase {@code Scan} would
-     * store it silently and only fail with a bare {@code NullPointerException} when the scan is
-     * finally encoded for the server.
-     */
-    @Test
-    public void testSetReadType_null_throwsIAE() {
-        AnyScan scan = AnyScan.create();
-        assertThrows(IllegalArgumentException.class, () -> scan.setReadType(null));
-        assertEquals(ReadType.DEFAULT, scan.getReadType(), "A rejected value must not have been applied");
-    }
-
-    @Test
-    public void testSetReadType_pread() {
-        AnyScan scan = AnyScan.create().setReadType(ReadType.PREAD);
-        assertEquals(ReadType.PREAD, scan.getReadType());
-    }
-
-    @Test
-    public void testSetReadType_stream() {
-        AnyScan scan = AnyScan.create();
-        AnyScan returned = scan.setReadType(ReadType.STREAM);
-        assertSame(scan, returned);
-        assertEquals(ReadType.STREAM, scan.getReadType());
-    }
-
-    @Test
-    public void testSetReplicaId_returnsSelfAndPersists() {
-        AnyScan scan = AnyScan.create();
-        AnyScan returned = scan.setReplicaId(1);
-        assertSame(scan, returned);
-        assertEquals(1, scan.getReplicaId());
-    }
-
-    @Test
-    public void testSetReversed_returnsSelfAndPersists() {
-        AnyScan scan = AnyScan.create();
-        AnyScan returned = scan.setReversed(true);
-        assertSame(scan, returned);
-        assertTrue(scan.isReversed());
-    }
-
-    @Test
-    public void testSetRowOffsetPerColumnFamily() {
-        AnyScan scan = AnyScan.create();
-        AnyScan returned = scan.setRowOffsetPerColumnFamily(5);
-        assertSame(scan, returned);
-        assertEquals(5, scan.getRowOffsetPerColumnFamily());
-    }
-
-    @Test
-    public void testSetRowPrefixFilter_returnsSelf() {
-        AnyScan scan = AnyScan.create();
-        AnyScan returned = scan.setRowPrefixFilter("prefix_");
-        assertSame(scan, returned);
-    }
-
-    @Test
-    public void testSetScanMetricsEnabled_returnsSelfAndPersists() {
-        AnyScan scan = AnyScan.create();
-        AnyScan returned = scan.setScanMetricsEnabled(true);
-        assertSame(scan, returned);
-        assertTrue(scan.isScanMetricsEnabled());
-    }
-
-    @Test
-    public void testSetStartStopRowForPrefixScan() {
-        AnyScan scan = AnyScan.create();
-        AnyScan returned = scan.setStartStopRowForPrefixScan(Bytes.toBytes("user_"));
-        assertSame(scan, returned);
-        assertArrayEquals(Bytes.toBytes("user_"), scan.getStartRow());
-    }
-
-    @Test
-    public void testSetTimeRange_invalidRange_throwsIllegalArgument() {
-        AnyScan scan = AnyScan.create();
-        // max < min wraps the IOException as IllegalArgumentException.
-        assertThrows(IllegalArgumentException.class, () -> scan.setTimeRange(200L, 100L));
-    }
-
-    // Time range / timestamp setters and accessors
-
-    @Test
-    public void testSetTimeRange_returnsSelf() {
-        AnyScan scan = AnyScan.create();
-        AnyScan returned = scan.setTimeRange(100L, 200L);
-        assertSame(scan, returned);
-        TimeRange tr = scan.getTimeRange();
-        assertNotNull(tr);
-        assertEquals(100L, tr.getMin());
-        assertEquals(200L, tr.getMax());
-    }
-
-    @Test
-    public void testSetTimestamp_returnsSelfAndPersists() {
-        AnyScan scan = AnyScan.create();
-        AnyScan returned = scan.setTimestamp(12345L);
-        assertSame(scan, returned);
-        TimeRange tr = scan.getTimeRange();
-        assertEquals(12345L, tr.getMin());
-    }
-
-    // Queries and results
-
-    @Test
-    public void testEquals_matchesUnderlyingScanEquals() {
-        AnyScan s1 = AnyScan.create();
-        AnyScan s2 = AnyScan.create();
-        assertEquals(s1.val().equals(s2.val()), s1.equals(s2));
-    }
-
-    @Test
-    public void testEquals_nonAnyScanObject_returnsFalse() {
-        AnyScan scan = AnyScan.create();
-        assertFalse(scan.equals("not an AnyScan"));
-        assertFalse(scan.equals(null));
-    }
-
-    @Test
-    public void testGetACL_initiallyNull() {
-        AnyScan scan = AnyScan.create();
-        assertNull(scan.getACL());
-    }
-
-    @Test
-    public void testGetAllowPartialResults_defaultFalse() {
-        AnyScan scan = AnyScan.create();
-        assertFalse(scan.getAllowPartialResults());
-    }
-
-    @Test
-    public void testGetFamilies_afterAddFamilies() {
-        AnyScan scan = AnyScan.create().addFamily("cf1").addFamily("cf2");
+        assertTrue(scan.hasFamilies());
+        assertEquals(2, scan.numFamilies());
         byte[][] families = scan.getFamilies();
         assertNotNull(families);
         assertEquals(2, families.length);
     }
 
     @Test
-    public void testGetFamilyMap_returnsMap() {
-        AnyScan scan = AnyScan.create().addColumn("cf", "q");
-        Map<byte[], NavigableSet<byte[]>> map = scan.getFamilyMap();
+    public void testAddColumn_stringAndByteArray_andGetFamilyMap() {
+        AnyScan byString = AnyScan.create().addColumn("cf", "q");
+        assertEquals(1, byString.numFamilies());
+        Map<byte[], NavigableSet<byte[]>> map = byString.getFamilyMap();
         assertNotNull(map);
         assertEquals(1, map.size());
+
+        AnyScan byBytes = AnyScan.create().addColumn(Bytes.toBytes("cf"), Bytes.toBytes("q"));
+        assertEquals(1, byBytes.numFamilies());
     }
 
-    // ReadType
+    @Test
+    public void testAddColumn_limitsEarlierFamilyAndAddFamilyResetsEarlierColumns() {
+        final byte[] cf = Bytes.toBytes("cf");
+        final byte[] q = Bytes.toBytes("q");
+
+        final AnyScan columnAfterFamily = AnyScan.create().addFamily("cf").addColumn("cf", "q");
+        final AnyScan columnAfterFamilyBytes = AnyScan.create().addFamily(cf).addColumn(cf, q);
+        final AnyScan familyAfterColumnBytes = AnyScan.create().addColumn(cf, q).addColumn(cf, Bytes.toBytes("q2")).addFamily(cf);
+
+        assertAll(() -> {
+            final NavigableSet<byte[]> qualifiers = columnAfterFamily.getFamilyMap().get(cf);
+            assertNotNull(qualifiers);
+            assertEquals(1, qualifiers.size());
+            assertArrayEquals(q, qualifiers.first());
+        }, () -> {
+            final NavigableSet<byte[]> qualifiers = columnAfterFamilyBytes.getFamilyMap().get(cf);
+            assertNotNull(qualifiers);
+            assertEquals(1, qualifiers.size());
+            assertArrayEquals(q, qualifiers.first());
+        }, () -> {
+            assertTrue(familyAfterColumnBytes.getFamilyMap().containsKey(cf));
+            assertNull(familyAfterColumnBytes.getFamilyMap().get(cf));
+        });
+    }
 
     @Test
-    public void testGetReadType_default() {
+    public void testSetFamilyMap_returnsSelfAndRequiresBytesComparator() {
+        final Map<byte[], NavigableSet<byte[]>> comparatorMap = new TreeMap<>(Bytes.BYTES_COMPARATOR);
+        NavigableSet<byte[]> qualifiers = new TreeSet<>(Bytes.BYTES_COMPARATOR);
+        qualifiers.add(Bytes.toBytes("q"));
+        comparatorMap.put(Bytes.toBytes("cf"), qualifiers);
+
         AnyScan scan = AnyScan.create();
-        assertEquals(ReadType.DEFAULT, scan.getReadType());
+        assertSame(scan, scan.setFamilyMap(comparatorMap));
+        assertSame(comparatorMap, scan.getFamilyMap());
+        assertEquals(1, scan.numFamilies());
+
+        final Map<byte[], NavigableSet<byte[]>> allQualifiersMap = new TreeMap<>(Bytes.BYTES_COMPARATOR);
+        allQualifiersMap.put(Bytes.toBytes("cf"), null);
+        final Map<byte[], NavigableSet<byte[]>> hashMap = new HashMap<>();
+        hashMap.put(Bytes.toBytes("cf"), null);
+
+        assertAll(() -> assertSame(allQualifiersMap, AnyScan.create().setFamilyMap(allQualifiersMap).getFamilyMap()),
+                () -> assertEquals(1, AnyScan.create().setFamilyMap(allQualifiersMap).addFamily("cf").addColumn("cf", "q").numFamilies()),
+                () -> assertEquals(2, AnyScan.create().setFamilyMap(hashMap).addFamily("cf").numFamilies()),
+                () -> assertThrows(ClassCastException.class, () -> AnyScan.create().setFamilyMap(new TreeMap<>()).addFamily("cf")),
+                () -> assertThrows(ClassCastException.class, () -> AnyScan.create().setFamilyMap(new TreeMap<>()).addColumn("cf", "q")));
     }
 
     @Test
-    public void testGetStartRow_emptyByDefault() {
-        AnyScan scan = AnyScan.create();
-        assertNotNull(scan.getStartRow());
-        assertEquals(0, scan.getStartRow().length);
+    public void testSetColumnFamilyTimeRange_stringAndByteArray() {
+        AnyScan byString = AnyScan.create();
+        assertSame(byString, byString.setColumnFamilyTimeRange("cf", 100L, 200L));
+        Map<byte[], TimeRange> tr = byString.getColumnFamilyTimeRange();
+        assertNotNull(tr);
+        assertEquals(1, tr.size());
+
+        AnyScan byBytes = AnyScan.create();
+        assertSame(byBytes, byBytes.setColumnFamilyTimeRange(Bytes.toBytes("cf"), 100L, 200L));
+        assertEquals(1, byBytes.getColumnFamilyTimeRange().size());
     }
 
     @Test
-    public void testGetStopRow_emptyByDefault() {
-        AnyScan scan = AnyScan.create();
-        assertNotNull(scan.getStopRow());
-        assertEquals(0, scan.getStopRow().length);
+    public void testInvalidFamilies_rejectedBeforeChangingQuery() {
+        final AnyScan query = AnyScan.create();
+        for (final String name : new String[] { null, "", "f".repeat(128), "\u00e9".repeat(64) }) {
+            final byte[] family = name == null ? null : Bytes.toBytes(name);
+            assertThrows(IllegalArgumentException.class, () -> query.addFamily(name));
+            assertThrows(IllegalArgumentException.class, () -> query.addFamily(family));
+            assertThrows(IllegalArgumentException.class, () -> query.addColumn(name, "q"));
+            assertThrows(IllegalArgumentException.class, () -> query.addColumn(family, Bytes.toBytes("q")));
+            assertThrows(IllegalArgumentException.class, () -> query.setColumnFamilyTimeRange(name, 1L, 2L));
+            assertThrows(IllegalArgumentException.class, () -> query.setColumnFamilyTimeRange(family, 1L, 2L));
+        }
+
+        assertEquals(0, query.numFamilies());
+        assertTrue(query.getColumnFamilyTimeRange().isEmpty());
     }
 
     @Test
-    public void testGetTimeRange_default() {
+    public void testMaximumFamilyLengthAndEmptyQualifier_canBeSerialized() throws Exception {
+        final String name = "\u00e9".repeat(63) + "x";
+        final ClientProtos.Scan wholeFamily = toProto(AnyScan.create().addFamily(name));
+        assertEquals(127, wholeFamily.getColumn(0).getFamily().size());
+        assertEquals(0, wholeFamily.getColumn(0).getQualifierCount());
+
+        final ClientProtos.Scan column = toProto(AnyScan.create().addColumn(Bytes.toBytes(name), null).setColumnFamilyTimeRange(name, 1L, 2L));
+        assertEquals(1, column.getColumnCount());
+        assertEquals(127, column.getColumn(0).getFamily().size());
+        assertTrue(column.getColumn(0).getQualifier(0).isEmpty());
+        assertEquals(1, column.getCfTimeRangeCount());
+        assertEquals(127, column.getCfTimeRange(0).getColumnFamily().size());
+    }
+
+    // getTimeRange / setTimeRange / setTimestamp
+
+    @Test
+    public void testTimeRange_defaultValidAndInvalid() {
         AnyScan scan = AnyScan.create();
         assertNotNull(scan.getTimeRange());
+
+        assertSame(scan, scan.setTimeRange(100L, 200L));
+        TimeRange tr = scan.getTimeRange();
+        assertNotNull(tr);
+        assertEquals(100L, tr.getMin());
+        assertEquals(200L, tr.getMax());
+
+        assertThrows(IllegalArgumentException.class, () -> scan.setTimeRange(200L, 100L));
     }
 
-    // hasFilter / filter setters (inherited from AnyQuery)
+    @Test
+    public void testSetTimeRange_preservesDriverIOExceptionCause() throws IOException {
+        final Scan driverScan = mock(Scan.class);
+        final IOException failure = new IOException("scan range");
+        when(driverScan.setTimeRange(10, 20)).thenThrow(failure);
+
+        final AnyScan request = AnyScan.of(driverScan);
+        assertSame(failure, assertThrows(IllegalArgumentException.class, () -> request.setTimeRange(10, 20)).getCause());
+    }
 
     @Test
-    public void testHasFilter_initiallyFalse() {
+    public void testSetTimestamp_returnsSelfAndPersists() {
         AnyScan scan = AnyScan.create();
-        assertFalse(scan.hasFilter());
+        assertSame(scan, scan.setTimestamp(12345L));
+        assertEquals(12345L, scan.getTimeRange().getMin());
     }
 
-    @Test
-    public void testHashCode_matchesUnderlyingScan() {
-        AnyScan scan = AnyScan.create();
-        assertEquals(scan.val().hashCode(), scan.hashCode());
-    }
-
-    // isGetScan / hasFamilies / numFamilies / getFamilies
+    // Start/stop rows & prefix bounds
 
     @Test
-    public void testIsGetScan_returnsBoolean() {
-        AnyScan scan = AnyScan.create();
-        assertFalse(scan.isGetScan());
-    }
-
-    // Scan metrics
-
-    @Test
-    public void testIsScanMetricsEnabled_defaultFalse() {
-        AnyScan scan = AnyScan.create();
-        assertFalse(scan.isScanMetricsEnabled());
-    }
-
-    @Test
-    public void testOf_fromGet() {
-        Get get = new Get(Bytes.toBytes("row-from-get"));
-        AnyScan scan = AnyScan.of(get);
-        assertNotNull(scan);
-        assertNotNull(scan.val());
-        assertArrayEquals(Bytes.toBytes("row-from-get"), scan.getStartRow());
-    }
-
-    @Test
-    public void testOf_nullGet_throwsIae() {
-        assertThrows(IllegalArgumentException.class, () -> AnyScan.of((Get) null));
-    }
-
-    @Test
-    public void testOf_startRowWithFilter() {
-        Filter filter = new PrefixFilter(Bytes.toBytes("user_"));
-        AnyScan scan = AnyScan.of("user_001", filter);
-        assertArrayEquals(Bytes.toBytes("user_001"), scan.getStartRow());
-        assertSame(filter, scan.getFilter());
-        assertTrue(scan.hasFilter());
-    }
-
-    @Test
-    public void testOf_wrappingExistingScan() {
-        Scan raw = new Scan();
-        raw.setCaching(99);
-        AnyScan scan = AnyScan.of(raw);
-        assertSame(raw, scan.val());
-        assertEquals(99, scan.getCaching());
-    }
-
-    // val() and equality
-
-    @Test
-    public void testVal_returnsUnderlyingScan() {
-        AnyScan scan = AnyScan.create();
-        assertNotNull(scan.val());
-        assertSame(scan.val(), scan.val());
-    }
-
-    // Additional contracts
-
-    @Test
-    public void testAddFamily_byteArray() {
-        AnyScan scan = AnyScan.create().addFamily(Bytes.toBytes("cf"));
-        assertEquals(1, scan.numFamilies());
-    }
-
-    // addFamily / addColumn variants
-
-    @Test
-    public void testAddFamily_string_returnsSelf() {
-        AnyScan scan = AnyScan.create();
-        AnyScan returned = scan.addFamily("cf");
-        assertSame(scan, returned);
-        assertEquals(1, scan.numFamilies());
-    }
-
-    // Chaining sanity check
-
-    @Test
-    public void testChaining_multipleConfigurations() {
-        AnyScan scan = AnyScan.create()
-                .withStartRow("a")
-                .withStopRow("z")
-                .addFamily("cf")
-                .setLimit(100)
-                .setCaching(10)
-                .setReversed(true)
-                .setReadType(ReadType.STREAM);
-
-        assertArrayEquals(Bytes.toBytes("a"), scan.getStartRow());
-        assertArrayEquals(Bytes.toBytes("z"), scan.getStopRow());
-        assertEquals(1, scan.numFamilies());
-        assertEquals(100, scan.getLimit());
-        assertEquals(10, scan.getCaching());
-        assertTrue(scan.isReversed());
-        assertEquals(ReadType.STREAM, scan.getReadType());
-    }
-
-    @Test
-    public void testEquals_sameInstance() {
-        AnyScan scan = AnyScan.create();
-        assertEquals(scan, scan);
-    }
-
-    @Test
-    public void testHasFamilies_afterAddFamily() {
-        AnyScan scan = AnyScan.create().addFamily("cf");
-        assertTrue(scan.hasFamilies());
-    }
-
-    @Test
-    public void testHasFamilies_initiallyFalse() {
-        AnyScan scan = AnyScan.create();
-        assertFalse(scan.hasFamilies());
-    }
-
-    // start / stop row accessors and setters
-
-    @Test
-    public void testIncludeStartRow_defaultTrue() {
+    public void testStartAndStopRows_defaultsAndInclusiveExclusive() {
         AnyScan scan = AnyScan.create();
         assertTrue(scan.includeStartRow());
-    }
-
-    @Test
-    public void testIncludeStopRow_defaultFalse() {
-        AnyScan scan = AnyScan.create();
         assertFalse(scan.includeStopRow());
-    }
+        assertNotNull(scan.getStartRow());
+        assertEquals(0, scan.getStartRow().length);
+        assertNotNull(scan.getStopRow());
+        assertEquals(0, scan.getStopRow().length);
 
-    // Async prefetch
-
-    @Test
-    public void testIsAsyncPrefetch_initial() {
-        AnyScan scan = AnyScan.create();
-        // Initially null or false depending on HBase defaults; just verify no NPE.
-        Boolean async = scan.isAsyncPrefetch();
-        assertTrue(async == null || async instanceof Boolean);
-    }
-
-    // Cursor results
-
-    @Test
-    public void testIsNeedCursorResult_defaultFalse() {
-        AnyScan scan = AnyScan.create();
-        assertFalse(scan.isNeedCursorResult());
-    }
-
-    @Test
-    public void testIsRaw_defaultFalse() {
-        AnyScan scan = AnyScan.create();
-        assertFalse(scan.isRaw());
-    }
-
-    // Reversed / partial results / raw
-
-    @Test
-    public void testIsReversed_defaultFalse() {
-        AnyScan scan = AnyScan.create();
-        assertFalse(scan.isReversed());
-    }
-
-    @Test
-    public void testOf_startAndStopRow() {
-        AnyScan scan = AnyScan.of("a", "z");
-        assertArrayEquals(Bytes.toBytes("a"), scan.getStartRow());
-        assertArrayEquals(Bytes.toBytes("z"), scan.getStopRow());
-    }
-
-    @Test
-    public void testOf_stringStartRow() {
-        AnyScan scan = AnyScan.of("start-row");
-        assertNotNull(scan);
-        assertArrayEquals(Bytes.toBytes("start-row"), scan.getStartRow());
-    }
-
-    @Test
-    public void testOf_wrappingPreservesIndependence() {
-        Scan raw = new Scan();
-        raw.setCaching(50);
-        AnyScan scan = AnyScan.of(raw);
-        scan.setCaching(75);
-        // The wrapped Scan should reflect changes through AnyScan.
-        assertEquals(75, raw.getCaching());
-        assertNotSame(scan.val(), new Scan());
-    }
-
-    @Test
-    public void testReadAllVersions_returnsSelf() {
-        AnyScan scan = AnyScan.create();
-        AnyScan returned = scan.readAllVersions();
-        assertSame(scan, returned);
-        assertEquals(Integer.MAX_VALUE, scan.getMaxVersions());
-    }
-
-    @Test
-    public void testReadVersions_lessThanOne_throwsIae() {
-        // Aligned with AnyGet.readVersions: non-positive maxVersions is rejected with IAE.
-        final AnyScan scan = AnyScan.create().readVersions(3);
-        assertThrows(IllegalArgumentException.class, () -> scan.readVersions(0));
-        assertThrows(IllegalArgumentException.class, () -> scan.readVersions(-1));
-        assertEquals(3, scan.getMaxVersions());
-    }
-
-    // readVersions / readAllVersions / getMaxVersions
-
-    @Test
-    public void testReadVersions_returnsSelfAndPersists() {
-        AnyScan scan = AnyScan.create();
-        AnyScan returned = scan.readVersions(5);
-        assertSame(scan, returned);
-        assertEquals(5, scan.getMaxVersions());
-    }
-
-    @Test
-    public void testToString_notNull() {
-        AnyScan scan = AnyScan.create().addFamily("cf");
-        assertNotNull(scan.toString());
-    }
-
-    @Test
-    public void testWithStartRow_inclusiveExclusive() {
-        AnyScan scan = AnyScan.create().withStartRow("start", false);
-        assertFalse(scan.includeStartRow());
+        assertSame(scan, scan.withStartRow("start"));
         assertArrayEquals(Bytes.toBytes("start"), scan.getStartRow());
-    }
-
-    @Test
-    public void testWithStartRow_returnsSelfAndPersists() {
-        AnyScan scan = AnyScan.create();
-        AnyScan returned = scan.withStartRow("start");
-        assertSame(scan, returned);
-        assertArrayEquals(Bytes.toBytes("start"), scan.getStartRow());
-    }
-
-    @Test
-    public void testWithStopRow_inclusive() {
-        AnyScan scan = AnyScan.create().withStopRow("stop", true);
-        assertTrue(scan.includeStopRow());
+        assertSame(scan, scan.withStopRow("stop"));
         assertArrayEquals(Bytes.toBytes("stop"), scan.getStopRow());
+
+        AnyScan exclusiveStart = AnyScan.create().withStartRow("start", false);
+        assertFalse(exclusiveStart.includeStartRow());
+        assertArrayEquals(Bytes.toBytes("start"), exclusiveStart.getStartRow());
+
+        AnyScan inclusiveStop = AnyScan.create().withStopRow("stop", true);
+        assertTrue(inclusiveStop.includeStopRow());
+        assertArrayEquals(Bytes.toBytes("stop"), inclusiveStop.getStopRow());
+    }
+
+    @SuppressWarnings("deprecation")
+    @Test
+    public void testNullRowBound_storedAsEmptyUnboundedRow() {
+        final Filter filter = new PrefixFilter(Bytes.toBytes("u"));
+
+        assertAll(() -> assertUnboundedStart(AnyScan.create().withStartRow((Object) null), true),
+                () -> assertUnboundedStart(AnyScan.create().withStartRow((Object) null, false), false),
+                () -> assertUnboundedStop(AnyScan.create().withStopRow((Object) null), false),
+                () -> assertUnboundedStop(AnyScan.create().withStopRow((Object) null, true), true), () -> assertUnboundedStart(AnyScan.of((Object) null), true),
+                () -> assertUnboundedStart(AnyScan.of((Object) null, "z"), true),
+                () -> assertArrayEquals(Bytes.toBytes("z"), AnyScan.of((Object) null, "z").getStopRow()),
+                () -> assertUnboundedStop(AnyScan.of("a", (Object) null), false),
+                () -> assertArrayEquals(Bytes.toBytes("a"), AnyScan.of("a", (Object) null).getStartRow()),
+                () -> assertFalse(AnyScan.of((Object) null, (Object) null).isGetScan()), () -> assertUnboundedStart(AnyScan.of((Object) null, filter), true),
+                () -> assertSame(filter, AnyScan.of((Object) null, filter).getFilter()),
+                () -> assertUnboundedStart(AnyScan.create().withStartRow("a").withStartRow((Object) null), true),
+                () -> assertUnboundedStop(AnyScan.create().withStopRow("z", true).withStopRow((Object) null), false));
     }
 
     @Test
-    public void testWithStopRow_returnsSelfAndPersists() {
-        AnyScan scan = AnyScan.create();
-        AnyScan returned = scan.withStopRow("stop");
-        assertSame(scan, returned);
-        assertArrayEquals(Bytes.toBytes("stop"), scan.getStopRow());
+    public void testNullRowBound_scansWholeTableInHBaseScannerDecisions() throws Exception {
+        final Class<?> connectionUtils = Class.forName("org.apache.hadoop.hbase.client.ConnectionUtils");
+        final Method noMoreResultsForScan = connectionUtils.getDeclaredMethod("noMoreResultsForScan", Scan.class, RegionInfo.class);
+        final Method isEmptyStartRow = connectionUtils.getDeclaredMethod("isEmptyStartRow", byte[].class);
+        noMoreResultsForScan.setAccessible(true);
+        isEmptyStartRow.setAccessible(true);
+
+        final RegionInfo firstRegion = RegionInfoBuilder.newBuilder(TableName.valueOf("t")).setStartKey(new byte[0]).setEndKey(Bytes.toBytes("m")).build();
+
+        assertAll(() -> assertEquals(Boolean.FALSE, noMoreResultsForScan.invoke(null, AnyScan.create().val(), firstRegion)),
+                () -> assertEquals(Boolean.FALSE, noMoreResultsForScan.invoke(null, AnyScan.create().withStopRow((Object) null).val(), firstRegion)),
+                () -> assertEquals(Boolean.TRUE, isEmptyStartRow.invoke(null, AnyScan.create().withStartRow((Object) null).setReversed(true).getStartRow())),
+                () -> assertEquals(Boolean.TRUE, isEmptyStartRow.invoke(null, AnyScan.create().withStartRow((Object) null, false).getStartRow())));
     }
 
-    // ---- 2026-10-20 sliceF ----
-
-    /**
-     * Pins the setStartStopRowForPrefixScan doc: the prefix becomes the inclusive start row and the closest next key the
-     * exclusive stop row, and both bounds (and their inclusivity) replace whatever was set earlier.
-     */
+    @SuppressWarnings("deprecation")
     @Test
-    public void testSetStartStopRowForPrefixScan_boundsReplaceEarlierOnes_startInclusiveStopExclusive_sliceF() {
+    public void testEmptyValueWrapperRowBound_storedAsEmptyUnboundedRow() {
+        final Filter filter = new PrefixFilter(Bytes.toBytes("u"));
+
+        assertAll(() -> assertUnboundedStart(AnyScan.create().withStartRow(Optional.empty()), true),
+                () -> assertUnboundedStart(AnyScan.create().withStartRow(Nullable.empty(), false), false),
+                () -> assertUnboundedStop(AnyScan.create().withStopRow(OptionalInt.empty()), false),
+                () -> assertUnboundedStop(AnyScan.create().withStopRow(Holder.of(null), true), true),
+                () -> assertUnboundedStart(AnyScan.of(Optional.empty()), true),
+                () -> assertUnboundedStart(AnyScan.of(Optional.empty(), Optional.empty()), true),
+                () -> assertUnboundedStop(AnyScan.of(Optional.empty(), Optional.empty()), false),
+                () -> assertUnboundedStart(AnyScan.of(com.landawn.abacus.util.u.Optional.empty(), filter), true),
+                () -> assertArrayEquals(Bytes.toBytes("a"), AnyScan.create().withStartRow(Optional.of("a")).getStartRow()));
+    }
+
+    @SuppressWarnings("deprecation")
+    @Test
+    public void testRowBounds_operationAsRowKey_throwsIae() {
+        final Object anyGet = AnyGet.of("r");
+        final Object scan = new Scan();
+        final Filter filter = null;
+
+        assertAll(() -> assertThrows(IllegalArgumentException.class, () -> AnyScan.of(anyGet)),
+                () -> assertThrows(IllegalArgumentException.class, () -> AnyScan.of("a", scan)),
+                () -> assertThrows(IllegalArgumentException.class, () -> AnyScan.of(anyGet, filter)),
+                () -> assertThrows(IllegalArgumentException.class, () -> AnyScan.create().withStartRow(anyGet)),
+                () -> assertThrows(IllegalArgumentException.class, () -> AnyScan.create().withStartRow(scan, false)),
+                () -> assertThrows(IllegalArgumentException.class, () -> AnyScan.create().withStopRow(anyGet)),
+                () -> assertThrows(IllegalArgumentException.class, () -> AnyScan.create().withStopRow(anyGet, true)),
+                () -> assertThrows(IllegalArgumentException.class, () -> AnyScan.create().setRowPrefixFilter(scan)),
+                () -> assertThrows(IllegalArgumentException.class, () -> AnyScan.create().setStartStopRowForPrefixScan(anyGet)),
+                () -> assertEquals(0, AnyScan.create().withStopRow((Object) null, true).getStopRow().length));
+    }
+
+    // setRowPrefixFilter / setStartStopRowForPrefixScan
+
+    @Test
+    public void testSetStartStopRowForPrefixScan_replacesEarlierBounds() {
         final AnyScan scan = AnyScan.create().withStartRow("a", false).withStopRow("z", true);
         assertFalse(scan.includeStartRow());
         assertTrue(scan.includeStopRow());
@@ -683,27 +489,23 @@ public class AnyScanTest extends TestBase {
 
         assertArrayEquals(Bytes.toBytes("user_"), scan.getStartRow());
         assertTrue(scan.includeStartRow());
-        // '_' (0x5F) + 1 = '`' (0x60): the first key that no longer carries the prefix
         assertArrayEquals(Bytes.toBytes("user`"), scan.getStopRow());
         assertFalse(scan.includeStopRow());
 
-        // trailing 0xFF bytes are dropped before the increment; an all-0xFF prefix runs to the end of the table
         scan.setStartStopRowForPrefixScan(new byte[] { 'a', (byte) 0xFF });
         assertArrayEquals(new byte[] { 'b' }, scan.getStopRow());
         scan.setStartStopRowForPrefixScan(new byte[] { (byte) 0xFF });
         assertArrayEquals(new byte[] { (byte) 0xFF }, scan.getStartRow());
         assertEquals(0, scan.getStopRow().length);
 
-        // a null prefix resets both bounds
         scan.setStartStopRowForPrefixScan((Object) null);
         assertEquals(0, scan.getStartRow().length);
         assertEquals(0, scan.getStopRow().length);
     }
 
-    /** Pins the setRowPrefixFilter doc: same bound-replacement rules as setStartStopRowForPrefixScan, no Filter installed. */
     @SuppressWarnings("deprecation")
     @Test
-    public void testSetRowPrefixFilter_sameBoundRulesAsPrefixScan_sliceF() {
+    public void testSetRowPrefixFilter_sameBoundRulesAsPrefixScan() {
         final AnyScan scan = AnyScan.create().withStartRow("a", false).withStopRow("z", true);
 
         assertSame(scan, scan.setRowPrefixFilter("user_"));
@@ -719,163 +521,45 @@ public class AnyScanTest extends TestBase {
         assertEquals(0, scan.getStopRow().length);
     }
 
-    private static org.apache.hadoop.hbase.shaded.protobuf.generated.ClientProtos.Scan toProto(final AnyScan scan) throws java.io.IOException {
-        return org.apache.hadoop.hbase.shaded.protobuf.ProtobufUtil.toScan(scan.val());
+    @Test
+    public void testPrefixScanBounds_followScanDirection() {
+        final AnyScan scan = AnyScan.create().setStartStopRowForPrefixScan("user_");
+        assertArrayEquals(Bytes.toBytes("user_"), scan.getStartRow());
+        assertArrayEquals(Bytes.toBytes("user`"), scan.getStopRow());
+        assertTrue(scan.includeStartRow());
+        assertFalse(scan.includeStopRow());
+
+        scan.setReversed(true);
+        assertArrayEquals(Bytes.toBytes("user`"), scan.getStartRow());
+        assertArrayEquals(Bytes.toBytes("user_"), scan.getStopRow());
+        assertFalse(scan.includeStartRow());
+        assertTrue(scan.includeStopRow());
+
+        scan.setReversed(false);
+        assertArrayEquals(Bytes.toBytes("user_"), scan.getStartRow());
+        assertTrue(scan.includeStartRow());
+        assertFalse(scan.includeStopRow());
+
+        final AnyScan ff = AnyScan.create().setReversed(true).setStartStopRowForPrefixScan(new byte[] { (byte) 0xFF });
+        assertSame(HConstants.EMPTY_END_ROW, ff.getStartRow());
+        assertTrue(ff.includeStartRow());
+        assertArrayEquals(new byte[] { (byte) 0xFF }, ff.getStopRow());
+        assertTrue(ff.includeStopRow());
+
+        final AnyScan explicit = AnyScan.create().setStartStopRowForPrefixScan("p").withStopRow("q");
+        explicit.setReversed(true);
+        assertArrayEquals(Bytes.toBytes("p"), explicit.getStartRow());
+        assertArrayEquals(Bytes.toBytes("q"), explicit.getStopRow());
     }
 
     @Test
-    public void invalidFamiliesAreRejectedBeforeChangingTheQuery() {
-        final AnyScan query = AnyScan.create();
-        for (final String name : new String[] { null, "", "f".repeat(128), "é".repeat(64) }) {
-            final byte[] family = name == null ? null : Bytes.toBytes(name);
-            assertThrows(IllegalArgumentException.class, () -> query.addFamily(name));
-            assertThrows(IllegalArgumentException.class, () -> query.addFamily(family));
-            assertThrows(IllegalArgumentException.class, () -> query.addColumn(name, "q"));
-            assertThrows(IllegalArgumentException.class, () -> query.addColumn(family, Bytes.toBytes("q")));
-            assertThrows(IllegalArgumentException.class, () -> query.setColumnFamilyTimeRange(name, 1L, 2L));
-            assertThrows(IllegalArgumentException.class, () -> query.setColumnFamilyTimeRange(family, 1L, 2L));
-        }
-
-        assertEquals(0, query.numFamilies());
-        assertTrue(query.getColumnFamilyTimeRange().isEmpty());
-    }
-
-    @Test
-    public void maximumFamilyLengthAndEmptyQualifierCanBeSerialized() throws Exception {
-        final String name = "é".repeat(63) + "x";
-        final var wholeFamily = toProto(AnyScan.create().addFamily(name));
-        assertEquals(127, wholeFamily.getColumn(0).getFamily().size());
-        assertEquals(0, wholeFamily.getColumn(0).getQualifierCount());
-
-        final var column = toProto(AnyScan.create().addColumn(Bytes.toBytes(name), null).setColumnFamilyTimeRange(name, 1L, 2L));
-        assertEquals(1, column.getColumnCount());
-        assertEquals(127, column.getColumn(0).getFamily().size());
-        assertTrue(column.getColumn(0).getQualifier(0).isEmpty());
-        assertEquals(1, column.getCfTimeRangeCount());
-        assertEquals(127, column.getCfTimeRange(0).getColumnFamily().size());
-    }
-
-    /** Pins the setScanMetricsEnabled doc: disabling also turns off per-region metrics enabled on the wrapped Scan. */
-    @Test
-    public void testSetScanMetricsEnabled_false_alsoDisablesByRegionMetrics_sliceF() {
-        final AnyScan scan = AnyScan.create().setScanMetricsEnabled(true);
-        scan.val().setEnableScanMetricsByRegion(true);
-        assertTrue(scan.isScanMetricsEnabled());
-        assertTrue(scan.val().isScanMetricsByRegionEnabled());
-
-        assertSame(scan, scan.setScanMetricsEnabled(false));
-
-        assertFalse(scan.isScanMetricsEnabled());
-        assertFalse(scan.val().isScanMetricsByRegionEnabled());
-
-        // re-enabling scan metrics does not re-enable the per-region ones
-        scan.setScanMetricsEnabled(true);
-        assertTrue(scan.isScanMetricsEnabled());
-        assertFalse(scan.val().isScanMetricsByRegionEnabled());
-    }
-
-    // ---- 2026-10-24 sliceN ----
-
-    /**
-     * A null start/stop row is documented as an open bound, and HBase recognizes an unbounded row only as the EMPTY
-     * array (its client compares with {@code Bytes.equals(row, HConstants.EMPTY_START_ROW / EMPTY_END_ROW)}, which is
-     * false for null). Every row-bound entry point must therefore store the empty row for null, keeping the requested
-     * inclusivity and the other bound.
-     */
-    @SuppressWarnings("deprecation")
-    @Test
-    public void testNullRowBound_isStoredAsTheEmptyUnboundedRow_sliceN() {
-        final Filter filter = new PrefixFilter(Bytes.toBytes("u"));
-
-        org.junit.jupiter.api.Assertions.assertAll( //
-                () -> assertUnboundedStart_sliceN(AnyScan.create().withStartRow((Object) null), true),
-                () -> assertUnboundedStart_sliceN(AnyScan.create().withStartRow((Object) null, false), false),
-                () -> assertUnboundedStop_sliceN(AnyScan.create().withStopRow((Object) null), false),
-                () -> assertUnboundedStop_sliceN(AnyScan.create().withStopRow((Object) null, true), true),
-                () -> assertUnboundedStart_sliceN(AnyScan.of((Object) null), true), () -> assertUnboundedStart_sliceN(AnyScan.of((Object) null, "z"), true),
-                () -> assertArrayEquals(Bytes.toBytes("z"), AnyScan.of((Object) null, "z").getStopRow()),
-                () -> assertUnboundedStop_sliceN(AnyScan.of("a", (Object) null), false),
-                () -> assertArrayEquals(Bytes.toBytes("a"), AnyScan.of("a", (Object) null).getStartRow()),
-                () -> assertFalse(AnyScan.of((Object) null, (Object) null).isGetScan()),
-                () -> assertUnboundedStart_sliceN(AnyScan.of((Object) null, filter), true),
-                () -> assertSame(filter, AnyScan.of((Object) null, filter).getFilter()),
-                // a null bound replaces an earlier explicit bound
-                () -> assertUnboundedStart_sliceN(AnyScan.create().withStartRow("a").withStartRow((Object) null), true),
-                () -> assertUnboundedStop_sliceN(AnyScan.create().withStopRow("z", true).withStopRow((Object) null), false));
-    }
-
-    /**
-     * Pins the consequence through HBase's own (package-private) sync-scanner decisions in hbase-client 2.6.x, on a
-     * table whose first region is {@code ["", "m")}: with a null stop row, {@code ClientSimpleScanner.setNewStartKey}
-     * ended a forward scan after that first region; with a null start row, {@code ReversedScannerCallable.prepare} did
-     * not treat the start as unbounded, so a reversed scan began at the first region and then ended; an exclusive null
-     * start row threw {@code NullPointerException} from {@code createClosestRowAfter} when the scanner opened.
-     */
-    @Test
-    public void testNullRowBound_scansWholeTableInHBaseScannerDecisions_sliceN() throws Exception {
-        final Class<?> connectionUtils = Class.forName("org.apache.hadoop.hbase.client.ConnectionUtils");
-        final java.lang.reflect.Method noMoreResultsForScan = connectionUtils.getDeclaredMethod("noMoreResultsForScan", Scan.class,
-                org.apache.hadoop.hbase.client.RegionInfo.class);
-        final java.lang.reflect.Method isEmptyStartRow = connectionUtils.getDeclaredMethod("isEmptyStartRow", byte[].class);
-        noMoreResultsForScan.setAccessible(true);
-        isEmptyStartRow.setAccessible(true);
-
-        final org.apache.hadoop.hbase.client.RegionInfo firstRegion = org.apache.hadoop.hbase.client.RegionInfoBuilder
-                .newBuilder(org.apache.hadoop.hbase.TableName.valueOf("t"))
-                .setStartKey(new byte[0])
-                .setEndKey(Bytes.toBytes("m"))
-                .build();
-
-        org.junit.jupiter.api.Assertions.assertAll( //
-                () -> assertEquals(Boolean.FALSE, noMoreResultsForScan.invoke(null, AnyScan.create().val(), firstRegion)),
-                () -> assertEquals(Boolean.FALSE, noMoreResultsForScan.invoke(null, AnyScan.create().withStopRow((Object) null).val(), firstRegion)),
-                () -> assertEquals(Boolean.TRUE, isEmptyStartRow.invoke(null, AnyScan.create().withStartRow((Object) null).setReversed(true).getStartRow())),
-                () -> assertEquals(Boolean.TRUE, isEmptyStartRow.invoke(null, AnyScan.create().withStartRow((Object) null, false).getStartRow())));
-    }
-
-    private static void assertUnboundedStart_sliceN(final AnyScan scan, final boolean inclusive) {
-        assertTrue(Bytes.equals(org.apache.hadoop.hbase.HConstants.EMPTY_START_ROW, scan.getStartRow()), "start row must be the empty row");
-        assertEquals(inclusive, scan.includeStartRow());
-    }
-
-    private static void assertUnboundedStop_sliceN(final AnyScan scan, final boolean inclusive) {
-        assertTrue(Bytes.equals(org.apache.hadoop.hbase.HConstants.EMPTY_END_ROW, scan.getStopRow()), "stop row must be the empty row");
-        assertEquals(inclusive, scan.includeStopRow());
-    }
-
-    // ---- 2026-10-24 verify8 ----
-
-    /**
-     * An empty value wrapper converts to null row-key bytes (HBaseExecutor.toRowKeyBytes, like a null row key), so as a
-     * row bound it must be stored as the empty, unbounded row too, never as a null row: a null stop row silently ended a
-     * forward scan after its first region (see the sliceN tests above).
-     */
-    @SuppressWarnings("deprecation")
-    @Test
-    public void testEmptyValueWrapperRowBound_isStoredAsTheEmptyUnboundedRow_verify8() {
-        final Filter filter = new PrefixFilter(Bytes.toBytes("u"));
-
-        org.junit.jupiter.api.Assertions.assertAll( //
-                () -> assertUnboundedStart_sliceN(AnyScan.create().withStartRow(java.util.Optional.empty()), true),
-                () -> assertUnboundedStart_sliceN(AnyScan.create().withStartRow(com.landawn.abacus.util.u.Nullable.empty(), false), false),
-                () -> assertUnboundedStop_sliceN(AnyScan.create().withStopRow(java.util.OptionalInt.empty()), false),
-                () -> assertUnboundedStop_sliceN(AnyScan.create().withStopRow(com.landawn.abacus.util.Holder.of(null), true), true),
-                () -> assertUnboundedStart_sliceN(AnyScan.of(java.util.Optional.empty()), true),
-                () -> assertUnboundedStart_sliceN(AnyScan.of(java.util.Optional.empty(), java.util.Optional.empty()), true),
-                () -> assertUnboundedStop_sliceN(AnyScan.of(java.util.Optional.empty(), java.util.Optional.empty()), false),
-                () -> assertUnboundedStart_sliceN(AnyScan.of(com.landawn.abacus.util.u.Optional.empty(), filter), true),
-                // a present wrapper is still converted through its value
-                () -> assertArrayEquals(Bytes.toBytes("a"), AnyScan.create().withStartRow(java.util.Optional.of("a")).getStartRow()));
-    }
-
-    @Test
-    public void reversedPrefixScansPreserveTheRangeInEitherCallOrder() throws java.io.IOException {
+    public void testReversedPrefixScans_preserveRangeInEitherCallOrder() throws IOException {
         final byte[] lower = Bytes.toBytes("user_");
         final byte[] upper = Bytes.toBytes("user`");
 
         for (final AnyScan scan : new AnyScan[] { AnyScan.create().setStartStopRowForPrefixScan(lower).setReversed(true),
                 AnyScan.create().setReversed(true).setStartStopRowForPrefixScan(lower) }) {
-            final var request = toProto(scan);
+            final ClientProtos.Scan request = toProto(scan);
             assertTrue(request.getReversed());
             assertArrayEquals(upper, request.getStartRow().toByteArray());
             assertFalse(request.getIncludeStartRow());
@@ -896,7 +580,7 @@ public class AnyScanTest extends TestBase {
 
     @SuppressWarnings("deprecation")
     @Test
-    public void reversedPrefixScansHandleOverflowAndEmptyPrefixes() {
+    public void testReversedPrefixScans_handleOverflowAndEmptyPrefixes() {
         final byte[] prefix = { 'a', (byte) 0xff };
         final AnyScan scan = AnyScan.create().setReversed(true).setRowPrefixFilter(prefix);
         assertArrayEquals(Bytes.toBytes("b"), scan.getStartRow());
@@ -906,22 +590,22 @@ public class AnyScanTest extends TestBase {
 
         final byte[] lastPrefix = { (byte) 0xff, (byte) 0xff };
         scan.setStartStopRowForPrefixScan(lastPrefix);
-        assertUnboundedStart_sliceN(scan, true);
+        assertUnboundedStart(scan, true);
         assertSame(lastPrefix, scan.getStopRow());
         assertTrue(scan.includeStopRow());
         scan.setReversed(false);
         assertSame(lastPrefix, scan.getStartRow());
-        assertUnboundedStop_sliceN(scan, false);
+        assertUnboundedStop(scan, false);
 
-        for (final Object empty : new Object[] { null, "", java.util.Optional.empty() }) {
+        for (final Object empty : new Object[] { null, "", Optional.empty() }) {
             scan.setReversed(true).setStartStopRowForPrefixScan(prefix).setStartStopRowForPrefixScan(empty);
-            assertUnboundedStart_sliceN(scan, true);
-            assertUnboundedStop_sliceN(scan.setReversed(false), false);
+            assertUnboundedStart(scan, true);
+            assertUnboundedStop(scan.setReversed(false), false);
         }
     }
 
     @Test
-    public void reversingPreservesExplicitAndExternallyModifiedBounds() {
+    public void testReversing_preservesExplicitAndExternallyModifiedBounds() {
         final AnyScan explicit = AnyScan.create().setStartStopRowForPrefixScan("a").withStartRow("z").setReversed(true);
         assertArrayEquals(Bytes.toBytes("z"), explicit.getStartRow());
         assertArrayEquals(Bytes.toBytes("b"), explicit.getStopRow());
@@ -944,70 +628,144 @@ public class AnyScanTest extends TestBase {
         assertArrayEquals(Bytes.toBytes("b"), unchanged.setReversed(true).getStartRow());
     }
 
-    // ---- 2026-10-27 sliceN ----
+    // getMaxVersions / readVersions / readAllVersions
 
-    /**
-     * Pins the setLimit doc: HBase puts a row limit into the scan request only for a positive limit, so 0 and a negative
-     * limit (the default -1) do not limit the scan on the server.
-     */
     @Test
-    public void testSetLimit_onlyAPositiveLimitIsSentToTheServer_sliceN() {
-        final byte[] region = Bytes.toBytes("region");
+    public void testReadVersions_andReadAllVersions() {
+        AnyScan scan = AnyScan.create();
+        assertSame(scan, scan.readVersions(5));
+        assertEquals(5, scan.getMaxVersions());
 
-        org.junit.jupiter.api.Assertions.assertAll( //
-                () -> assertEquals(5, buildOpenScanRequest_sliceN(region, AnyScan.create().setLimit(5)).getLimitOfRows()),
-                () -> assertFalse(buildOpenScanRequest_sliceN(region, AnyScan.create().setLimit(0)).hasLimitOfRows()),
-                () -> assertFalse(buildOpenScanRequest_sliceN(region, AnyScan.create()).hasLimitOfRows()),
-                () -> assertFalse(buildOpenScanRequest_sliceN(region, AnyScan.create().setLimit(-5)).hasLimitOfRows()));
+        assertThrows(IllegalArgumentException.class, () -> scan.readVersions(0));
+        assertThrows(IllegalArgumentException.class, () -> scan.readVersions(-1));
+        assertEquals(5, scan.getMaxVersions());
+
+        assertSame(scan, scan.readAllVersions());
+        assertEquals(Integer.MAX_VALUE, scan.getMaxVersions());
     }
 
-    /**
-     * Pins the setLimit doc's {@code 0} case through HBase 2.6's real synchronous scanner (the one HBaseExecutor's tables
-     * return): with a fake RPC layer that serves three rows on every call, a limit of 0 yields exactly the rows of the first
-     * server response and then reports the end of the scan - neither "no rows" nor "no limit".
-     */
+    // getBatch / setBatch
+
     @Test
-    public void testSetLimitZero_syncScannerReturnsOnlyTheFirstServerResponse_sliceN() throws Exception {
-        final org.apache.hadoop.conf.Configuration conf = org.apache.hadoop.hbase.HBaseConfiguration.create();
-        final org.apache.hadoop.hbase.client.ClusterConnection conn = org.mockito.Mockito.mock(org.apache.hadoop.hbase.client.ClusterConnection.class);
-        org.mockito.Mockito.when(conn.getConfiguration()).thenReturn(conf);
+    public void testSetBatch_returnsSelfAndConflictsWithFilterRowInBothDirections() {
+        AnyScan scan = AnyScan.create();
+        assertSame(scan, scan.setBatch(100));
+        assertEquals(100, scan.getBatch());
 
-        final org.apache.hadoop.hbase.ipc.RpcControllerFactory controllerFactory = org.mockito.Mockito
-                .mock(org.apache.hadoop.hbase.ipc.RpcControllerFactory.class);
-        org.mockito.Mockito.when(controllerFactory.newController()).thenReturn(org.mockito.Mockito.mock(org.apache.hadoop.hbase.ipc.HBaseRpcController.class));
+        assertAll(() -> assertThrows(IncompatibleFilterException.class, () -> AnyScan.create().setBatch(10).setFilter(new PageFilter(5))),
+                () -> assertThrows(IncompatibleFilterException.class, () -> AnyScan.create().setFilter(new PageFilter(5)).setBatch(-1)),
+                () -> assertNotNull(AnyScan.create().setBatch(-1).setFilter(new PageFilter(5)).getFilter()),
+                () -> assertNotNull(AnyScan.create().setBatch(10).setFilter(new PrefixFilter(Bytes.toBytes("u"))).getFilter()));
+    }
 
-        final java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+    // getMaxResultsPerColumnFamily / setMaxResultsPerColumnFamily / getRowOffsetPerColumnFamily / setRowOffsetPerColumnFamily
+
+    @Test
+    public void testPerColumnFamilyResultLimitAndOffset() {
+        AnyScan scan = AnyScan.create();
+        assertSame(scan, scan.setMaxResultsPerColumnFamily(10));
+        assertEquals(10, scan.getMaxResultsPerColumnFamily());
+
+        assertSame(scan, scan.setRowOffsetPerColumnFamily(5));
+        assertEquals(5, scan.getRowOffsetPerColumnFamily());
+    }
+
+    // getCaching / setCaching / getCacheBlocks / setCacheBlocks / getMaxResultSize / setMaxResultSize
+
+    @Test
+    public void testCaching_cacheBlocks_andMaxResultSize() {
+        AnyScan scan = AnyScan.create();
+        assertSame(scan, scan.setCaching(50));
+        assertEquals(50, scan.getCaching());
+
+        assertSame(scan, scan.setCacheBlocks(false));
+        assertFalse(scan.getCacheBlocks());
+
+        assertSame(scan, scan.setMaxResultSize(1024L * 1024L));
+        assertEquals(1024L * 1024L, scan.getMaxResultSize());
+    }
+
+    @Test
+    public void testNonPositiveCachingAndMaxResultSize_useClientsConfiguredDefault() throws Exception {
+        final Configuration conf = HBaseConfiguration.create();
+        conf.setInt(CACHING_KEY, 77);
+        conf.setLong(MAX_RESULT_SIZE_KEY, 4242L);
+        final Table table = offlineTable(conf);
+
+        final AnyScan unset = AnyScan.create();
+        final AnyScan zero = AnyScan.create().setCaching(0).setMaxResultSize(0);
+        final AnyScan negative = AnyScan.create().setCaching(-5).setMaxResultSize(-5);
+        final AnyScan positive = AnyScan.create().setCaching(5).setMaxResultSize(9);
+
+        try {
+            assertAll(() -> assertEquals("ClientSimpleScanner caching=77 maxResultSize=4242", openedScanner(table, unset)),
+                    () -> assertEquals("ClientSimpleScanner caching=77 maxResultSize=4242", openedScanner(table, zero)),
+                    () -> assertEquals("ClientSimpleScanner caching=77 maxResultSize=4242", openedScanner(table, negative)),
+                    () -> assertEquals("ClientSimpleScanner caching=5 maxResultSize=9", openedScanner(table, positive)),
+                    () -> assertEquals(-1, unset.getCaching()), () -> assertEquals(-1L, unset.getMaxResultSize()), () -> assertEquals(0, zero.getCaching()),
+                    () -> assertEquals(0L, zero.getMaxResultSize()), () -> assertEquals(-5, negative.getCaching()),
+                    () -> assertEquals(-5L, negative.getMaxResultSize()));
+        } finally {
+            table.close();
+        }
+    }
+
+    // getLimit / setLimit / setOneRowLimit
+
+    @Test
+    public void testSetLimit_andSetOneRowLimit() {
+        AnyScan scan = AnyScan.create();
+        assertSame(scan, scan.setLimit(100));
+        assertEquals(100, scan.getLimit());
+
+        assertSame(scan, scan.setOneRowLimit());
+        assertEquals(1, scan.getLimit());
+    }
+
+    @Test
+    public void testSetLimit_onlyPositiveLimitSentToServer() {
+        final byte[] region = Bytes.toBytes("region");
+
+        assertAll(() -> assertEquals(5, buildOpenScanRequest(region, AnyScan.create().setLimit(5)).getLimitOfRows()),
+                () -> assertFalse(buildOpenScanRequest(region, AnyScan.create().setLimit(0)).hasLimitOfRows()),
+                () -> assertFalse(buildOpenScanRequest(region, AnyScan.create()).hasLimitOfRows()),
+                () -> assertFalse(buildOpenScanRequest(region, AnyScan.create().setLimit(-5)).hasLimitOfRows()));
+    }
+
+    @Test
+    public void testSetLimitZero_syncScannerReturnsOnlyFirstServerResponse() throws Exception {
+        final Configuration conf = HBaseConfiguration.create();
+        final ClusterConnection conn = mock(ClusterConnection.class);
+        when(conn.getConfiguration()).thenReturn(conf);
+
+        final RpcControllerFactory controllerFactory = mock(RpcControllerFactory.class);
+        when(controllerFactory.newController()).thenReturn(mock(HBaseRpcController.class));
+
+        final AtomicInteger calls = new AtomicInteger();
         @SuppressWarnings("unchecked")
-        final org.apache.hadoop.hbase.client.RpcRetryingCaller<org.apache.hadoop.hbase.client.Result[]> caller = org.mockito.Mockito
-                .mock(org.apache.hadoop.hbase.client.RpcRetryingCaller.class);
-        org.mockito.Mockito.when(caller.callWithoutRetries(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyInt())).thenAnswer(inv -> {
+        final RpcRetryingCaller<Result[]> caller = mock(RpcRetryingCaller.class);
+        when(caller.callWithoutRetries(any(), anyInt())).thenAnswer(inv -> {
             final int call = calls.incrementAndGet();
-            final org.apache.hadoop.hbase.client.Result[] rows = new org.apache.hadoop.hbase.client.Result[3];
+            final Result[] rows = new Result[3];
 
             for (int i = 0; i < rows.length; i++) {
-                rows[i] = org.apache.hadoop.hbase.client.Result.create(new org.apache.hadoop.hbase.Cell[] {
-                        new org.apache.hadoop.hbase.KeyValue(Bytes.toBytes("r" + call + i), Bytes.toBytes("f"), Bytes.toBytes("q"), Bytes.toBytes("v")) });
+                rows[i] = Result.create(new Cell[] { new KeyValue(Bytes.toBytes("r" + call + i), Bytes.toBytes("f"), Bytes.toBytes("q"), Bytes.toBytes("v")) });
             }
 
             return rows;
         });
 
-        final org.apache.hadoop.hbase.client.RpcRetryingCallerFactory callerFactory = org.mockito.Mockito
-                .mock(org.apache.hadoop.hbase.client.RpcRetryingCallerFactory.class);
-        org.mockito.Mockito.when(callerFactory.<org.apache.hadoop.hbase.client.Result[]> newCaller()).thenReturn(caller);
+        final RpcRetryingCallerFactory callerFactory = mock(RpcRetryingCallerFactory.class);
+        when(callerFactory.<Result[]> newCaller()).thenReturn(caller);
 
-        final java.lang.reflect.Constructor<org.apache.hadoop.hbase.client.ConnectionConfiguration> connConfigCtor = org.apache.hadoop.hbase.client.ConnectionConfiguration.class
-                .getDeclaredConstructor(org.apache.hadoop.conf.Configuration.class);
+        final Constructor<ConnectionConfiguration> connConfigCtor = ConnectionConfiguration.class.getDeclaredConstructor(Configuration.class);
         connConfigCtor.setAccessible(true);
 
         final AnyScan anyScan = AnyScan.create().setLimit(0).setCaching(3);
-        // HTable.getScanner hands the scanner a copy of the caller's Scan
         final Scan scan = new Scan(anyScan.val());
 
-        try (org.apache.hadoop.hbase.client.ResultScanner scanner = new org.apache.hadoop.hbase.client.ClientSimpleScanner(conf, scan, anyScan.val(),
-                org.apache.hadoop.hbase.TableName.valueOf("t"), conn, callerFactory, controllerFactory,
-                org.mockito.Mockito.mock(java.util.concurrent.ExecutorService.class), 1000, 1000, 1000, connConfigCtor.newInstance(conf),
-                java.util.Collections.emptyMap())) {
+        try (ResultScanner scanner = new ClientSimpleScanner(conf, scan, anyScan.val(), TableName.valueOf("t"), conn, callerFactory, controllerFactory,
+                mock(ExecutorService.class), 1000, 1000, 1000, connConfigCtor.newInstance(conf), Collections.emptyMap())) {
             int rows = 0;
 
             while (scanner.next() != null && rows < 20) {
@@ -1018,122 +776,207 @@ public class AnyScanTest extends TestBase {
         }
     }
 
-    /**
-     * Pins the setBatch doc: a filter whose hasFilterRow() is true conflicts with batching in both directions - setBatch
-     * throws for any value once such a filter is set, and the inherited setFilter throws once a positive batch is set.
-     */
-    @Test
-    public void testSetBatch_hasFilterRowFilterConflictsInBothDirections_sliceN() {
-        org.junit.jupiter.api.Assertions.assertAll( //
-                () -> assertThrows(org.apache.hadoop.hbase.filter.IncompatibleFilterException.class,
-                        () -> AnyScan.create().setBatch(10).setFilter(new org.apache.hadoop.hbase.filter.PageFilter(5))),
-                () -> assertThrows(org.apache.hadoop.hbase.filter.IncompatibleFilterException.class,
-                        () -> AnyScan.create().setFilter(new org.apache.hadoop.hbase.filter.PageFilter(5)).setBatch(-1)),
-                () -> assertNotNull(AnyScan.create().setBatch(-1).setFilter(new org.apache.hadoop.hbase.filter.PageFilter(5)).getFilter()),
-                () -> assertNotNull(AnyScan.create().setBatch(10).setFilter(new PrefixFilter(Bytes.toBytes("u"))).getFilter()));
-    }
-
-    /**
-     * Pins the setFamilyMap doc: the map is retained by reference, so only a Bytes.BYTES_COMPARATOR map keeps later adds
-     * correct - a HashMap gains a duplicate family entry, a naturally ordered TreeMap throws ClassCastException.
-     */
-    @Test
-    public void testSetFamilyMap_mapMustBeOrderedByBytesComparator_sliceN() {
-        final Map<byte[], NavigableSet<byte[]>> comparatorMap = new TreeMap<>(Bytes.BYTES_COMPARATOR);
-        comparatorMap.put(Bytes.toBytes("cf"), null);
-        final Map<byte[], NavigableSet<byte[]>> hashMap = new java.util.HashMap<>();
-        hashMap.put(Bytes.toBytes("cf"), null);
-
-        org.junit.jupiter.api.Assertions.assertAll( //
-                () -> assertSame(comparatorMap, AnyScan.create().setFamilyMap(comparatorMap).getFamilyMap()),
-                () -> assertEquals(1, AnyScan.create().setFamilyMap(comparatorMap).addFamily("cf").addColumn("cf", "q").numFamilies()),
-                () -> assertEquals(2, AnyScan.create().setFamilyMap(hashMap).addFamily("cf").numFamilies()),
-                () -> assertThrows(ClassCastException.class, () -> AnyScan.create().setFamilyMap(new TreeMap<>()).addFamily("cf")),
-                () -> assertThrows(ClassCastException.class, () -> AnyScan.create().setFamilyMap(new TreeMap<>()).addColumn("cf", "q")));
-    }
-
-    private static org.apache.hadoop.hbase.shaded.protobuf.generated.ClientProtos.ScanRequest buildOpenScanRequest_sliceN(final byte[] region,
-            final AnyScan scan) throws java.io.IOException {
-        return org.apache.hadoop.hbase.shaded.protobuf.RequestConverter.buildScanRequest(region, scan.val(), 100, false);
-    }
-
-    // ---- 2026-10-27 r2O ----
-
-    /**
-     * Pins the row-bound @throws docs of the Object row-bound sites: an HBase operation or Any* wrapper passed as a bound or a
-     * prefix is rejected (HBaseExecutor.toRowKeyBytes) instead of becoming its bean JSON; a null bound is still unbounded.
-     */
-    @SuppressWarnings("deprecation")
-    @Test
-    public void testRowBounds_operationAsRowKey_throwsIae_r2O() {
-        final Object anyGet = AnyGet.of("r");
-        final Object scan = new Scan();
-        final Filter filter = null;
-
-        org.junit.jupiter.api.Assertions.assertAll(() -> assertThrows(IllegalArgumentException.class, () -> AnyScan.of(anyGet)),
-                () -> assertThrows(IllegalArgumentException.class, () -> AnyScan.of("a", scan)),
-                () -> assertThrows(IllegalArgumentException.class, () -> AnyScan.of(anyGet, filter)),
-                () -> assertThrows(IllegalArgumentException.class, () -> AnyScan.create().withStartRow(anyGet)),
-                () -> assertThrows(IllegalArgumentException.class, () -> AnyScan.create().withStartRow(scan, false)),
-                () -> assertThrows(IllegalArgumentException.class, () -> AnyScan.create().withStopRow(anyGet)),
-                () -> assertThrows(IllegalArgumentException.class, () -> AnyScan.create().withStopRow(anyGet, true)),
-                () -> assertThrows(IllegalArgumentException.class, () -> AnyScan.create().setRowPrefixFilter(scan)),
-                () -> assertThrows(IllegalArgumentException.class, () -> AnyScan.create().setStartStopRowForPrefixScan(anyGet)),
-                () -> assertEquals(0, AnyScan.create().withStopRow((Object) null, true).getStopRow().length));
-    }
+    // hasFilter / isReversed / setReversed / getAllowPartialResults / setAllowPartialResults / isRaw / setRaw
 
     @Test
-    public void testOf_anyGet_preservesRowFamiliesAndRejectsNull() {
-        final AnyGet get = AnyGet.of("row-get").addColumn("cf", "q").readVersions(4);
-        final AnyScan scan = AnyScan.of(get);
+    public void testFlags_filterReversedPartialRaw_defaultsAndSetters() {
+        AnyScan scan = AnyScan.create();
+        assertFalse(scan.hasFilter());
+        assertFalse(scan.isReversed());
+        assertFalse(scan.getAllowPartialResults());
+        assertFalse(scan.isRaw());
 
-        assertTrue(scan.isGetScan());
-        assertArrayEquals(Bytes.toBytes("row-get"), scan.getStartRow());
-        assertArrayEquals(Bytes.toBytes("row-get"), scan.getStopRow());
-        assertEquals(4, scan.getMaxVersions());
-        assertEquals(1, scan.numFamilies());
-        assertThrows(IllegalArgumentException.class, () -> AnyScan.of((AnyGet) null));
+        assertSame(scan, scan.setReversed(true));
+        assertTrue(scan.isReversed());
+
+        assertSame(scan, scan.setAllowPartialResults(true));
+        assertTrue(scan.getAllowPartialResults());
+
+        assertSame(scan, scan.setRaw(true));
+        assertTrue(scan.isRaw());
     }
 
+    // isScanMetricsEnabled / setScanMetricsEnabled / isScanMetricsByRegionEnabled / setEnableScanMetricsByRegion
+
     @Test
-    public void testSetAttribute_byteArrayAndNullNameValidation() {
+    public void testScanMetrics_defaultsToggleAndByRegionInteraction() {
         final AnyScan scan = AnyScan.create();
-        final byte[] raw = Bytes.toBytes("raw-val");
-        assertSame(scan, scan.setAttribute("trace", raw));
-        assertSame(raw, scan.getAttribute("trace"));
-        assertSame(scan, scan.setAttribute("trace", (byte[]) null));
-        assertNull(scan.getAttribute("trace"));
-        assertSame(scan, scan.setAttribute("trace", "value"));
-        assertArrayEquals("value".getBytes(java.nio.charset.StandardCharsets.UTF_8), scan.getAttribute("trace"));
-
-        assertThrows(IllegalArgumentException.class, () -> scan.setAttribute(null, raw));
-        assertThrows(IllegalArgumentException.class, () -> scan.setAttribute(null, "v"));
-    }
-
-    @Test
-    public void perRegionScanMetricsFollowTheOverallSwitch() {
-        final AnyScan scan = AnyScan.create();
+        assertFalse(scan.isScanMetricsEnabled());
         assertFalse(scan.isScanMetricsByRegionEnabled());
+
+        assertSame(scan, scan.setScanMetricsEnabled(true));
+        assertTrue(scan.isScanMetricsEnabled());
 
         assertSame(scan, scan.setEnableScanMetricsByRegion(true));
         assertTrue(scan.isScanMetricsByRegionEnabled());
-        assertTrue(scan.isScanMetricsEnabled());
         assertTrue(scan.val().isScanMetricsByRegionEnabled());
 
+        assertSame(scan, scan.setScanMetricsEnabled(false));
+        assertFalse(scan.isScanMetricsEnabled());
+        assertFalse(scan.val().isScanMetricsByRegionEnabled());
+
+        scan.setScanMetricsEnabled(true);
+        assertTrue(scan.isScanMetricsEnabled());
+        assertFalse(scan.val().isScanMetricsByRegionEnabled());
+
+        scan.setEnableScanMetricsByRegion(true);
+        assertTrue(scan.isScanMetricsByRegionEnabled());
         scan.setEnableScanMetricsByRegion(false);
         assertFalse(scan.isScanMetricsByRegionEnabled());
         assertTrue(scan.isScanMetricsEnabled());
-
-        scan.setEnableScanMetricsByRegion(true).setScanMetricsEnabled(false);
-        assertFalse(scan.isScanMetricsByRegionEnabled());
     }
 
-    @Test
-    public void scanFromAnExistenceCheckStillReturnsCells() throws Exception {
-        final AnyScan scan = AnyScan.of(AnyGet.of("row").addFamily("cf").setCheckExistenceOnly(true));
+    // isAsyncPrefetch / setAsyncPrefetch
 
-        assertTrue(scan.isGetScan());
-        assertFalse(scan.hasFilter());
-        assertFalse(toProto(scan).getColumnList().isEmpty());
+    @Test
+    public void testAsyncPrefetch_setterAndConnectionDefaults() throws Exception {
+        AnyScan scan = AnyScan.create();
+        assertNull(scan.isAsyncPrefetch());
+        assertSame(scan, scan.setAsyncPrefetch(true));
+        assertEquals(Boolean.TRUE, scan.isAsyncPrefetch());
+
+        final Table defaultConf = offlineTable(HBaseConfiguration.create());
+        final Configuration prefetchConf = HBaseConfiguration.create();
+        prefetchConf.setBoolean(ASYNC_PREFETCH_KEY, true);
+        final Table prefetchOn = offlineTable(prefetchConf);
+
+        try {
+            assertAll(() -> assertEquals(ClientSimpleScanner.class.getSimpleName(), openedScanner(defaultConf, AnyScan.create()).split(" ")[0]),
+                    () -> assertEquals(ClientAsyncPrefetchScanner.class.getSimpleName(),
+                            openedScanner(defaultConf, AnyScan.create().setAsyncPrefetch(true)).split(" ")[0]),
+                    () -> assertEquals(ReversedClientScanner.class.getSimpleName(),
+                            openedScanner(defaultConf, AnyScan.create().setAsyncPrefetch(true).setReversed(true)).split(" ")[0]),
+                    () -> assertEquals(ClientAsyncPrefetchScanner.class.getSimpleName(), openedScanner(prefetchOn, AnyScan.create()).split(" ")[0]),
+                    () -> assertEquals(ClientSimpleScanner.class.getSimpleName(),
+                            openedScanner(prefetchOn, AnyScan.create().setAsyncPrefetch(false)).split(" ")[0]),
+                    () -> assertEquals(ReversedClientScanner.class.getSimpleName(),
+                            openedScanner(prefetchOn, AnyScan.create().setReversed(true)).split(" ")[0]));
+        } finally {
+            defaultConf.close();
+            prefetchOn.close();
+        }
+    }
+
+    // getReadType / setReadType
+
+    @Test
+    public void testGetReadType_defaultAndNullRejected() {
+        AnyScan scan = AnyScan.create();
+        assertEquals(ReadType.DEFAULT, scan.getReadType());
+        assertThrows(IllegalArgumentException.class, () -> scan.setReadType(null));
+        assertEquals(ReadType.DEFAULT, scan.getReadType(), "A rejected value must not have been applied");
+    }
+
+    @ParameterizedTest
+    @EnumSource(ReadType.class)
+    public void testSetReadType_returnsSelfAndPersists(final ReadType readType) {
+        AnyScan scan = AnyScan.create();
+        assertSame(scan, scan.setReadType(readType));
+        assertEquals(readType, scan.getReadType());
+    }
+
+    // isNeedCursorResult / setNeedCursorResult
+
+    @Test
+    public void testSetNeedCursorResult_defaultFalseAndPersists() {
+        AnyScan scan = AnyScan.create();
+        assertFalse(scan.isNeedCursorResult());
+        assertSame(scan, scan.setNeedCursorResult(true));
+        assertTrue(scan.isNeedCursorResult());
+    }
+
+    // Chaining
+
+    @Test
+    public void testChaining_multipleConfigurations() {
+        AnyScan scan = AnyScan.create()
+                .withStartRow("a")
+                .withStopRow("z")
+                .addFamily("cf")
+                .setLimit(100)
+                .setCaching(10)
+                .setReversed(true)
+                .setReadType(ReadType.STREAM);
+
+        assertArrayEquals(Bytes.toBytes("a"), scan.getStartRow());
+        assertArrayEquals(Bytes.toBytes("z"), scan.getStopRow());
+        assertEquals(1, scan.numFamilies());
+        assertEquals(100, scan.getLimit());
+        assertEquals(10, scan.getCaching());
+        assertTrue(scan.isReversed());
+        assertEquals(ReadType.STREAM, scan.getReadType());
+    }
+
+    // hashCode / equals / toString
+
+    @Test
+    public void testHashCode_equals_andToString() {
+        AnyScan s1 = AnyScan.create().addFamily("cf");
+        AnyScan s2 = AnyScan.create();
+        assertEquals(s1.val().hashCode(), s1.hashCode());
+        assertEquals(s1, s1);
+        assertEquals(s1.val().equals(s2.val()), s1.equals(s2));
+        assertFalse(s1.equals("not an AnyScan"));
+        assertFalse(s1.equals(null));
+        assertNotNull(s1.toString());
+    }
+
+    // Helpers
+
+    private static ClientProtos.Scan toProto(final AnyScan scan) throws IOException {
+        return ProtobufUtil.toScan(scan.val());
+    }
+
+    private static void assertUnboundedStart(final AnyScan scan, final boolean inclusive) {
+        assertTrue(Bytes.equals(HConstants.EMPTY_START_ROW, scan.getStartRow()), "start row must be the empty row");
+        assertEquals(inclusive, scan.includeStartRow());
+    }
+
+    private static void assertUnboundedStop(final AnyScan scan, final boolean inclusive) {
+        assertTrue(Bytes.equals(HConstants.EMPTY_END_ROW, scan.getStopRow()), "stop row must be the empty row");
+        assertEquals(inclusive, scan.includeStopRow());
+    }
+
+    private static ClientProtos.ScanRequest buildOpenScanRequest(final byte[] region, final AnyScan scan) throws IOException {
+        return RequestConverter.buildScanRequest(region, scan.val(), 100, false);
+    }
+
+    private static Table offlineTable(final Configuration conf) throws Exception {
+        final Constructor<ConnectionConfiguration> ctor = ConnectionConfiguration.class.getDeclaredConstructor(Configuration.class);
+        ctor.setAccessible(true);
+        final ConnectionConfiguration connConf = ctor.newInstance(conf);
+
+        final ConnectionImplementation conn = mock(ConnectionImplementation.class);
+        final ConnectionRegistry registry = mock(ConnectionRegistry.class);
+        when(registry.getConnectionString()).thenReturn("offline");
+        when(conn.getConfiguration()).thenReturn(conf);
+        when(conn.getConnectionConfiguration()).thenReturn(connConf);
+        when(conn.getConnectionRegistry()).thenReturn(registry);
+        final RpcRetryingCallerFactory callerFactory = mock(RpcRetryingCallerFactory.class);
+        @SuppressWarnings("unchecked")
+        final RpcRetryingCaller<Object> caller = mock(RpcRetryingCaller.class);
+        when(caller.callWithoutRetries(any(), anyInt())).thenThrow(new DoNotRetryIOException("offline test table"));
+        when(callerFactory.newCaller()).thenReturn(caller);
+        when(conn.getNewRpcRetryingCallerFactory(any())).thenReturn(callerFactory);
+        when(conn.getTableBuilder(any(), any())).thenCallRealMethod();
+
+        final Field connConfField = ConnectionImplementation.class.getDeclaredField("connectionConfig");
+        connConfField.setAccessible(true);
+        connConfField.set(conn, connConf);
+
+        return conn.getTableBuilder(TableName.valueOf("t"), mock(ExecutorService.class)).build();
+    }
+
+    private static Object scannerField(final ResultScanner scanner, final String name) throws Exception {
+        final Field field = ClientScanner.class.getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(scanner);
+    }
+
+    private static String openedScanner(final Table table, final AnyScan anyScan) throws Exception {
+        try (ResultScanner scanner = table.getScanner(anyScan.val())) {
+            return scanner.getClass().getSimpleName() + " caching=" + scannerField(scanner, "caching") + " maxResultSize="
+                    + scannerField(scanner, "maxScannerResultSize");
+        }
     }
 }

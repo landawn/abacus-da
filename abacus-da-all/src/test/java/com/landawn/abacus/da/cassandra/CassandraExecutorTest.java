@@ -1,6 +1,21 @@
+/*
+ * Copyright (c) 2026, Haiyang Li. All rights reserved.
+ */
+
 package com.landawn.abacus.da.cassandra;
 
+import static com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.ADDR;
+import static com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.SINGLE_POSITIONAL;
+import static com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.addr;
+import static com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.definitions;
+import static com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.mappedCodec;
+import static com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.sessionFor;
+import static com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.variableDefinitions;
+import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.PSC;
+import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -9,28 +24,51 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.Date;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.Mock;
-import org.mockito.junit.jupiter.MockitoExtension;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
+import com.datastax.oss.driver.api.core.ConsistencyLevel;
+import com.datastax.oss.driver.api.core.CqlIdentifier;
 import com.datastax.oss.driver.api.core.CqlSession;
 import com.datastax.oss.driver.api.core.ProtocolVersion;
+import com.datastax.oss.driver.api.core.context.DriverContext;
 import com.datastax.oss.driver.api.core.cql.AsyncResultSet;
 import com.datastax.oss.driver.api.core.cql.BatchType;
 import com.datastax.oss.driver.api.core.cql.BoundStatement;
@@ -39,1004 +77,614 @@ import com.datastax.oss.driver.api.core.cql.ColumnDefinitions;
 import com.datastax.oss.driver.api.core.cql.PreparedStatement;
 import com.datastax.oss.driver.api.core.cql.ResultSet;
 import com.datastax.oss.driver.api.core.cql.Row;
+import com.datastax.oss.driver.api.core.cql.SimpleStatement;
 import com.datastax.oss.driver.api.core.cql.Statement;
+import com.datastax.oss.driver.api.core.session.Session;
 import com.datastax.oss.driver.api.core.type.DataType;
-import com.datastax.oss.driver.api.core.type.codec.TypeCodec;
+import com.datastax.oss.driver.api.core.type.DataTypes;
+import com.datastax.oss.driver.api.core.type.UserDefinedType;
+import com.datastax.oss.driver.api.core.type.codec.TypeCodecs;
 import com.datastax.oss.driver.api.core.type.codec.registry.CodecRegistry;
 import com.datastax.oss.driver.api.core.type.codec.registry.MutableCodecRegistry;
-import com.datastax.oss.protocol.internal.ProtocolConstants;
+import com.datastax.oss.driver.api.core.type.reflect.GenericType;
+import com.datastax.oss.driver.internal.core.cql.DefaultPrepareRequest;
+import com.datastax.oss.driver.internal.core.cql.DefaultPreparedStatement;
+import com.datastax.oss.driver.internal.core.type.codec.registry.DefaultCodecRegistry;
 import com.landawn.abacus.annotation.Column;
+import com.landawn.abacus.annotation.Entity;
+import com.landawn.abacus.annotation.Id;
+import com.landawn.abacus.annotation.Table;
 import com.landawn.abacus.da.TestBase;
+import com.landawn.abacus.da.TestLogging;
+import com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.Fixture;
 import com.landawn.abacus.da.cassandra.CassandraExecutor.StatementSettings;
 import com.landawn.abacus.exception.DuplicateResultException;
+import com.landawn.abacus.exception.ParsingException;
+import com.landawn.abacus.pool.KeyedObjectPool;
+import com.landawn.abacus.pool.PoolFactory;
+import com.landawn.abacus.pool.PoolableAdapter;
+import com.landawn.abacus.query.AbstractQueryBuilder.SP;
 import com.landawn.abacus.query.Filters;
-import com.landawn.abacus.util.ContinuableFuture;
-import com.landawn.abacus.util.Dataset;
+import com.landawn.abacus.query.SqlDialect;
+import com.landawn.abacus.query.condition.SqlExpression;
+import com.landawn.abacus.query.condition.Condition;
+import com.landawn.abacus.query.condition.Criteria;
+import com.landawn.abacus.util.Beans;
+import com.landawn.abacus.util.ImmutableMap;
 import com.landawn.abacus.util.NamingPolicy;
-import com.landawn.abacus.util.u.Nullable;
-import com.landawn.abacus.util.u.Optional;
+import com.landawn.abacus.util.Throwables;
 import com.landawn.abacus.util.stream.Stream;
+import com.landawn.abacus.util.u.Nullable;
 
-@ExtendWith(MockitoExtension.class)
+/**
+ * Unit tests for driver 4 {@link CassandraExecutor} covering construction, session/pool lifecycle,
+ * validation, query/CRUD/streaming execution, map-entity support, prepared-statement caching,
+ * positional-SP scoping, and CQL builder/mapper contracts.
+ */
 public class CassandraExecutorTest extends TestBase {
 
-    @Mock
-    private CqlSession mockSession;
+    private static volatile CassandraExecutor nestedScopeExecutor;
+    private static final List<Object[]> NESTED_SCOPE_BINDS = new CopyOnWriteArrayList<>();
 
-    @Mock
-    private MutableCodecRegistry mockCodecRegistry;
-
-    @Mock
-    private ResultSet mockResultSet;
-
-    @Mock
-    private AsyncResultSet mockAsyncResultSet;
-
-    @Mock
-    private Row mockRow;
-
-    @Mock
-    private PreparedStatement mockPreparedStatement;
-
-    @Mock
-    private BoundStatement mockBoundStatement;
-
-    @Mock
-    private ColumnDefinitions mockColumnDefinitions;
-
-    @Mock
-    private ColumnDefinition mockColumnDef;
-
-    @Mock
-    private DataType mockDataType;
-
-    @Mock
-    private TypeCodec<Object> mockTypeCodec;
-
-    private CassandraExecutor executor;
-
-    @BeforeEach
-    public void setUp() {
-        when(mockSession.getContext()).thenReturn(mock(com.datastax.oss.driver.api.core.context.DriverContext.class));
-        when(mockSession.getContext().getCodecRegistry()).thenReturn(mockCodecRegistry);
-        executor = new CassandraExecutor(mockSession);
-    }
-
-    // Construction and configuration
+    // ---- Static initialization & Constructors, session(), async(), registerTypeCodec() ----
 
     @Test
-    public void testConstructors() {
-        // Test constructor with session only
-        CassandraExecutor executor1 = new CassandraExecutor(mockSession);
-        assertNotNull(executor1);
+    public void registerRowConverterReturnsWhenDriverRowClassIsAbsent() throws Exception {
+        final Method register = CassandraExecutor.class.getDeclaredMethod("registerRowConverter", String.class, BiFunction.class);
+        register.setAccessible(true);
+        final BiFunction<Row, Class<?>, Object> converter = (row, type) -> row;
 
-        // Test constructor with settings
-        StatementSettings settings = StatementSettings.builder().fetchSize(100).build();
-        CassandraExecutor executor2 = new CassandraExecutor(mockSession, settings);
-        assertNotNull(executor2);
+        assertNull(register.invoke(null, "com.landawn.abacus.da.cassandra.NoSuchDriverRow", converter));
+    }
 
-        // Test constructor with CqlMapper
-        CqlMapper mapper = new CqlMapper();
-        CassandraExecutor executor3 = new CassandraExecutor(mockSession, settings, mapper);
-        assertNotNull(executor3);
+    @Test
+    public void constructorsAndSessionAndAsyncAccessors() {
+        final CqlSession session = mockSession(CodecRegistry.DEFAULT);
+        final StatementSettings settings = StatementSettings.builder().fetchSize(100).build();
+        final CqlMapper mapper = new CqlMapper();
 
-        // Test constructor with NamingPolicy
-        CassandraExecutor executor4 = new CassandraExecutor(mockSession, settings, mapper, NamingPolicy.SNAKE_CASE);
-        assertNotNull(executor4);
+        try (CassandraExecutor e1 = new CassandraExecutor(session);
+             CassandraExecutor e2 = new CassandraExecutor(session, settings);
+             CassandraExecutor e3 = new CassandraExecutor(session, settings, mapper);
+             CassandraExecutor e4 = new CassandraExecutor(session, settings, mapper, NamingPolicy.SNAKE_CASE)) {
+            assertSame(session, e1.session());
+            assertNotNull(e1.async());
+            assertSame(e1, e1.async().sync());
+            assertNotNull(e2);
+            assertNotNull(e3);
+            assertNotNull(e4);
+        }
 
         assertThrows(IllegalArgumentException.class, () -> new CassandraExecutor(null));
+        assertThrows(IllegalArgumentException.class, () -> new CassandraExecutor(null, null, null, null));
     }
 
     @Test
-    public void testStatementSettings() {
-        // Test StatementSettings builder
-        StatementSettings settings = StatementSettings.builder()
-                .consistency(com.datastax.oss.driver.api.core.ConsistencyLevel.QUORUM)
-                .serialConsistency(com.datastax.oss.driver.api.core.ConsistencyLevel.LOCAL_SERIAL)
-                .fetchSize(100)
-                .timeout(java.time.Duration.ofSeconds(10))
-                .traceQuery(true)
-                .build();
+    public void failedModernConstructorDoesNotRetainPool() throws Exception {
+        final CqlSession failedSession = (CqlSession) Proxy.newProxyInstance(CqlSession.class.getClassLoader(), new Class<?>[] { CqlSession.class },
+                (proxy, method, args) -> {
+                    throw new IllegalStateException("session context unavailable");
+                });
 
-        assertNotNull(settings);
-        assertEquals(com.datastax.oss.driver.api.core.ConsistencyLevel.QUORUM, settings.consistency());
-        assertEquals(com.datastax.oss.driver.api.core.ConsistencyLevel.LOCAL_SERIAL, settings.serialConsistency());
-        assertEquals(100, settings.fetchSize());
-        assertEquals(java.time.Duration.ofSeconds(10), settings.timeout());
-        assertTrue(settings.traceQuery());
-    }
-
-    // Metadata and validation
-
-    @Test
-    public void testRegisteredBeanCodecTakesPrecedenceOverParameterExpansion() {
-        final MutableCodecRegistry registry = new com.datastax.oss.driver.internal.core.type.codec.registry.DefaultCodecRegistry("bean-test");
-        CassandraExecutor.registerTypeCodec(registry, TestEntity.class);
-        when(mockSession.getContext().getCodecRegistry()).thenReturn(registry);
-        final CassandraExecutor codecExecutor = new CassandraExecutor(mockSession);
-        final String query = "INSERT INTO custom_values (payload) VALUES (?)";
-        when(mockSession.prepare(query)).thenReturn(mockPreparedStatement);
-        when(mockPreparedStatement.getVariableDefinitions()).thenReturn(mockColumnDefinitions);
-        when(mockColumnDefinitions.size()).thenReturn(1);
-        when(mockColumnDefinitions.get(0)).thenReturn(mockColumnDef);
-        when(mockColumnDef.getType()).thenReturn(com.datastax.oss.driver.api.core.type.DataTypes.TEXT);
-        when(mockColumnDef.getName()).thenReturn(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("payload"));
-        final Object[][] bound = new Object[1][];
-        when(mockPreparedStatement.bind(any(Object[].class))).thenAnswer(invocation -> {
-            bound[0] = (Object[]) invocation.getRawArguments()[0];
-            return mockBoundStatement;
-        });
-        final TestEntity value = new TestEntity();
-        value.setName("original");
-
-        codecExecutor.prepareStatement(query, value);
-        assertSame(value, bound[0][0]);
-        codecExecutor.prepareStatement(query, List.of(value));
-        assertSame(value, bound[0][0]);
-        codecExecutor.prepareStatement(query, Map.of("payload", value));
-        assertSame(value, bound[0][0]);
+        assertNoRetainedPools(CassandraExecutor.class, () -> new CassandraExecutor(null), () -> new CassandraExecutor(failedSession));
     }
 
     @Test
-    public void testRegisteredEnumCodecTakesPrecedenceOverScalarConversion() {
-        final MutableCodecRegistry registry = new com.datastax.oss.driver.internal.core.type.codec.registry.DefaultCodecRegistry("enum-test");
-        when(mockSession.getContext().getCodecRegistry()).thenReturn(registry);
-        final CassandraExecutor codecExecutor = new CassandraExecutor(mockSession);
-        final String query = "INSERT INTO custom_values (payload) VALUES (?)";
-        when(mockSession.prepare(query)).thenReturn(mockPreparedStatement);
-        when(mockPreparedStatement.getVariableDefinitions()).thenReturn(mockColumnDefinitions);
-        when(mockColumnDefinitions.size()).thenReturn(1);
-        when(mockColumnDefinitions.get(0)).thenReturn(mockColumnDef);
-        when(mockColumnDef.getType()).thenReturn(com.datastax.oss.driver.api.core.type.DataTypes.TEXT);
-        when(mockColumnDef.getName()).thenReturn(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("payload"));
-        final Object[][] bound = new Object[1][];
-        when(mockPreparedStatement.bind(any(Object[].class))).thenAnswer(invocation -> {
-            bound[0] = (Object[]) invocation.getRawArguments()[0];
-            return mockBoundStatement;
-        });
-        final java.time.DayOfWeek value = java.time.DayOfWeek.MONDAY;
+    @SuppressWarnings("deprecation")
+    public void failedLegacyConstructorDoesNotRetainPool() throws Exception {
+        final com.datastax.driver.core.Session failedSession = (com.datastax.driver.core.Session) Proxy.newProxyInstance(
+                com.datastax.driver.core.Session.class.getClassLoader(), new Class<?>[] { com.datastax.driver.core.Session.class }, (proxy, method, args) -> {
+                    throw new IllegalStateException("session cluster unavailable");
+                });
 
-        // Without a value-specific codec, the existing scalar conversion remains available.
-        codecExecutor.prepareStatement(query, value);
-        assertEquals("MONDAY", bound[0][0]);
-        codecExecutor.prepareStatement(query, List.of(value));
-        assertEquals("MONDAY", bound[0][0]);
-        codecExecutor.prepareStatement(query, Map.of("payload", value));
-        assertEquals("MONDAY", bound[0][0]);
+        assertNoRetainedPools(com.landawn.abacus.da.cassandra.v3.CassandraExecutor.class, () -> new com.landawn.abacus.da.cassandra.v3.CassandraExecutor(null),
+                () -> new com.landawn.abacus.da.cassandra.v3.CassandraExecutor(failedSession));
+    }
 
-        final java.util.concurrent.atomic.AtomicReference<RuntimeException> acceptanceFailure = new java.util.concurrent.atomic.AtomicReference<>();
-        registry.register(new CassandraExecutor.StringCodec<>(java.time.DayOfWeek.class) {
-            @Override
-            public boolean accepts(final Object candidate) {
-                if (candidate instanceof java.time.DayOfWeek && acceptanceFailure.get() != null) {
-                    throw acceptanceFailure.get();
-                }
-                return super.accepts(candidate);
+    @Test
+    public void readOnlyCodecRegistryIsAcceptedUntilRegistrationIsRequested() {
+        final CqlSession session = mockSession(mock(CodecRegistry.class));
+
+        try (CassandraExecutor readOnlyExecutor = new CassandraExecutor(session)) {
+            assertThrows(IllegalStateException.class, () -> readOnlyExecutor.registerTypeCodec(TestEntity.class));
+        }
+    }
+
+    @Test
+    public void codecsAndRegistrationRejectPrimitiveAndMissingTypesEagerly() {
+        final DefaultCodecRegistry registry = new DefaultCodecRegistry("primitive-check");
+        final CqlSession session = sessionFor(registry, mock(PreparedStatement.class));
+
+        assertAll(() -> assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.registerTypeCodec(registry, int.class)),
+                () -> assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.registerTypeCodec((MutableCodecRegistry) null, TestEntity.class)),
+                () -> assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.registerTypeCodec(registry, null)),
+                () -> assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.UDTCodec.create(ADDR, int.class)),
+                () -> assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.UDTCodec.create(session, "ks", "addr", int.class)));
+        verify(session, never()).getMetadata();
+    }
+
+    // ---- Validation & Argument Order ----
+
+    @Test
+    public void nullRequiredArgumentsThrowIllegalArgumentException() {
+        final CqlSession session = mockSession(mock(MutableCodecRegistry.class));
+        final Row row = mock(Row.class);
+        final ResultSet resultSet = mock(ResultSet.class);
+
+        try (CassandraExecutor executor = new CassandraExecutor(session)) {
+            assertThrows(IllegalArgumentException.class, () -> executor.registerTypeCodec(null));
+            assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.extractData((ResultSet) null));
+            assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.extractData((ResultSet) null, TestEntity.class));
+            assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.toList((ResultSet) null, TestEntity.class));
+            assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.toList(resultSet, (Class<Object>) null));
+            assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.toEntity((Row) null, TestEntity.class));
+            assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.toEntity(row, (Class<Object>) null));
+            assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.toMap((Row) null));
+            assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.toMap((Row) null, null));
+            assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.toMap(row, null));
+            assertThrows(IllegalArgumentException.class, () -> executor.findFirst((Class<Object>) null, "SELECT name FROM test"));
+            assertThrows(IllegalArgumentException.class, () -> executor.queryForSingleValue((Class<Object>) null, "SELECT name FROM test"));
+            assertThrows(IllegalArgumentException.class, () -> executor.queryForSingleNonNull((Class<Object>) null, "SELECT name FROM test"));
+            assertThrows(IllegalArgumentException.class, () -> executor.list((Class<Object>) null, "SELECT name FROM test"));
+            assertThrows(IllegalArgumentException.class, () -> executor.stream((Class<Object>) null, "SELECT name FROM test"));
+            assertThrows(IllegalArgumentException.class, () -> executor.stream("SELECT * FROM test", (BiFunction<ColumnDefinitions, Row, Object>) null));
+            assertThrows(IllegalArgumentException.class, () -> executor.stream((Statement<?>) null, (BiFunction<ColumnDefinitions, Row, Object>) null));
+            assertThrows(IllegalArgumentException.class, () -> executor.execute((Statement<?>) null));
+            assertThrows(IllegalArgumentException.class, () -> executor.gett(null, "id-1"));
+            assertThrows(IllegalArgumentException.class, () -> executor.exists((Class<?>) null, Filters.eq("id", 1)));
+            assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.UDTCodec.create((UserDefinedType) null, (Class<Object>) null));
+            assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.UDTCodec.create((UserDefinedType) null, Map.class));
+            assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.UDTCodec.create((Session) null, "ks", "udt", Map.class));
+            assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.UDTCodec.create(session, null, "udt", Map.class));
+            assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.UDTCodec.create(session, "ks", null, Map.class));
+            assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.UDTCodec.create(session, "ks", "udt", null));
+        }
+    }
+
+    @Test
+    public void requiredHelperArgumentsFailBeforeDriverOrRowAccess() {
+        final CqlSession session = mockSession(mock(CodecRegistry.class));
+        final Row row = mock(Row.class);
+
+        try (CassandraExecutor executor = new CassandraExecutor(session)) {
+            assertThrows(IllegalArgumentException.class, () -> executor.prepare(null));
+            assertThrows(IllegalArgumentException.class, () -> executor.bind(null));
+            assertThrows(IllegalArgumentException.class, () -> executor.fetchOnlyOne(null, null));
+            assertThrows(IllegalArgumentException.class, () -> executor.readFirstColumn(null, String.class));
+            assertThrows(IllegalArgumentException.class, () -> executor.readFirstColumn(row, null));
+            assertTrue(assertThrows(IllegalArgumentException.class, () -> executor.toList(null, (ResultSet) null)).getMessage().contains("targetClass"));
+        }
+
+        verify(session, never()).prepare((String) null);
+        verify(row, never()).getObject(0);
+    }
+
+    @Test
+    public void createRowMapperRejectsNullRowAndNullBiFunctionConsistently() {
+        final CqlSession session = sessionFor(CodecRegistry.DEFAULT, mock(PreparedStatement.class));
+        try (CassandraExecutor executor = new CassandraExecutor(session)) {
+            assertAll(() -> assertThrows(IllegalArgumentException.class, () -> executor.createRowMapper((BiFunction<ColumnDefinitions, Row, Object>) null)),
+                    () -> assertThrows(IllegalArgumentException.class, () -> executor.createRowMapper(Row.class).apply(null)),
+                    () -> assertThrows(IllegalArgumentException.class, () -> executor.createRowMapper(Object[].class).apply(null)),
+                    () -> assertThrows(IllegalArgumentException.class, () -> executor.createRowMapper(List.class).apply(null)),
+                    () -> assertThrows(IllegalArgumentException.class, () -> executor.createRowMapper(Map.class).apply(null)),
+                    () -> assertThrows(IllegalArgumentException.class, () -> executor.createRowMapper(String.class).apply(null)));
+        }
+    }
+
+    @Test
+    public void scalarColumnCountIsValidatedBeforeFetchingRows() {
+        final ResultSet resultSet = mock(ResultSet.class);
+        final ColumnDefinitions columns = mock(ColumnDefinitions.class);
+        when(resultSet.getColumnDefinitions()).thenReturn(columns);
+
+        for (final int count : new int[] { 0, 2 }) {
+            when(columns.size()).thenReturn(count);
+            assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.toList(resultSet, String.class));
+        }
+
+        verify(resultSet, never()).all();
+        verify(resultSet, never()).iterator();
+    }
+
+    @Test
+    public void legacyScalarColumnCountIsValidatedBeforeFetchingRows() {
+        final com.datastax.driver.core.ResultSet resultSet = mock(com.datastax.driver.core.ResultSet.class);
+        final com.datastax.driver.core.ColumnDefinitions columns = mock(com.datastax.driver.core.ColumnDefinitions.class);
+        when(resultSet.getColumnDefinitions()).thenReturn(columns);
+
+        for (final int count : new int[] { 0, 2 }) {
+            when(columns.size()).thenReturn(count);
+            assertThrows(IllegalArgumentException.class, () -> com.landawn.abacus.da.cassandra.v3.CassandraExecutor.toList(resultSet, String.class));
+        }
+
+        verify(resultSet, never()).all();
+        verify(resultSet, never()).iterator();
+    }
+
+    @Test
+    public void emptyResultStillAcceptsUnspecifiedMappingClassAndNullRowReturnsDefault() {
+        final CqlSession session = mockSession(CodecRegistry.DEFAULT);
+        final ResultSet resultSet = mock(ResultSet.class);
+        when(resultSet.iterator()).thenReturn(Collections.emptyIterator());
+
+        try (CassandraExecutor executor = new CassandraExecutor(session)) {
+            assertNull(executor.fetchOnlyOne(null, resultSet));
+            assertNull(executor.readRow(String.class, null));
+            assertEquals(0, executor.readRow(int.class, null));
+        }
+    }
+
+    @Test
+    public void allEntitiesAreValidatedBeforeInvokingAnyKeyGetter() {
+        final CountingKeyEntity entity = new CountingKeyEntity();
+
+        assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.entityToCondition(CountingKeyEntity.class, Arrays.asList(entity, null)));
+
+        assertEquals(0, entity.getterCalls);
+    }
+
+    @Test
+    public void entityToConditionRequiresKeyNamesAndValues() {
+        final TestEntity noId = new TestEntity();
+        final CompositeKeyEntity missingPart = new CompositeKeyEntity();
+        missingPart.setSessionId("s2");
+
+        assertAll(() -> assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.entityToCondition(new KeylessEntity())),
+                () -> assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.entityToCondition(noId)),
+                () -> assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.entityToCondition(new StringKeyEntity(""))),
+                () -> assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.entityToCondition(missingPart)), () -> {
+                    final CompositeKeyEntity both = new CompositeKeyEntity();
+                    both.setUserId("u1");
+                    both.setSessionId("s1");
+                    assertNotNull(CassandraExecutorBase.entityToCondition(both));
+                });
+    }
+
+    @Test
+    public void entityToConditionCollectionRequiresKeyNamesAndValues() {
+        final TestEntity noId = new TestEntity();
+        final TestEntity valid = new TestEntity();
+        valid.setId(1L);
+
+        assertAll(
+                () -> assertThrows(IllegalArgumentException.class,
+                        () -> CassandraExecutorBase.entityToCondition(KeylessEntity.class, List.of(new KeylessEntity()))),
+                () -> assertThrows(IllegalArgumentException.class, () -> CassandraExecutorBase.entityToCondition(TestEntity.class, List.of(noId))),
+                () -> assertThrows(IllegalArgumentException.class,
+                        () -> CassandraExecutorBase.entityToCondition(StringKeyEntity.class, List.of(new StringKeyEntity("")))),
+                () -> assertNotNull(CassandraExecutorBase.entityToCondition(TestEntity.class, List.of(valid))));
+    }
+
+    @Test
+    public void registerKeysKeepsAcronymGetterNameBesideFieldOnlySibling() {
+        try {
+            CassandraExecutorBase.registerKeys(CollidingAcronymKeyEntity.class, List.of("URL"));
+
+            assertEquals(List.of("URL"), CassandraExecutorBase.getKeyNames(CollidingAcronymKeyEntity.class));
+
+            final CollidingAcronymKeyEntity entity = new CollidingAcronymKeyEntity();
+            entity.setURL("getterVal");
+            entity.url = "fieldVal";
+            entity.setLabel("l");
+            assertEquals(Filters.eq("URL", "getterVal"), CassandraExecutorBase.entityToCondition(entity));
+
+            assertEquals("userId", Beans.getPropNameByMethod(CollidingMismatchedKeyEntity.class.getMethod("getUserId")));
+            CassandraExecutorBase.registerKeys(CollidingMismatchedKeyEntity.class, List.of("userID"));
+            assertEquals(List.of("userID"), CassandraExecutorBase.getKeyNames(CollidingMismatchedKeyEntity.class));
+
+            final CollidingMismatchedKeyEntity mismatched = new CollidingMismatchedKeyEntity();
+            mismatched.setUserId(7);
+            mismatched.userId = "fieldVal";
+            assertEquals(Filters.eq("userID", 7), CassandraExecutorBase.entityToCondition(mismatched));
+        } catch (final NoSuchMethodException e) {
+            throw new AssertionError(e);
+        } finally {
+            CassandraExecutorBase.entityKeyNamesMap.remove(CollidingAcronymKeyEntity.class);
+            CassandraExecutorBase.entityKeyNamesMap.remove(CollidingMismatchedKeyEntity.class);
+        }
+    }
+
+    // ---- Query, Single-Value, FindFirst, Stream, Execute, Delete ----
+
+    @Test
+    public void gettReturnsSingleEntityAndRejectsConditionWithLimit() throws DuplicateResultException {
+        try (Fixture fixture = new Fixture(CodecRegistry.DEFAULT, false, new String[] { "id" }, DataTypes.BIGINT)) {
+            final Row row = row(definitions("id"), 1L);
+            final ResultSet rs = mock(ResultSet.class);
+            when(rs.iterator()).thenReturn(List.of(row).iterator());
+            when(fixture.executor.session().execute(any(Statement.class))).thenReturn(rs);
+
+            final TestEntity result = fixture.executor.gett(TestEntity.class, List.of("id", "name"), Filters.eq("id", 1L));
+            assertNotNull(result);
+            assertEquals(1L, result.getId());
+        }
+
+        final Condition limited = Criteria.builder().where(Filters.eq("id", 7L)).limit(5).build();
+        final CqlSession session = mockSession(CodecRegistry.DEFAULT);
+        try (CassandraExecutor executor = new CassandraExecutor(session)) {
+            assertThrows(IllegalStateException.class, () -> executor.gett(TestEntity.class, null, limited));
+            verify(session, never()).prepare(anyString());
+        }
+    }
+
+    @Test
+    public void queryForSingleValueAndSingleNonNullReturnValuesAndRejectNullOnNonNull() {
+        try (Fixture fixture = new Fixture(CodecRegistry.DEFAULT, false, new String[] { "id" }, DataTypes.BIGINT)) {
+            final Row valueRow = row(definitions("name"), "test");
+            final Row nullRow = row(definitions("name"), (Object) null);
+            final ResultSet valueRs = mock(ResultSet.class);
+            final ResultSet nullRs = mock(ResultSet.class);
+            when(valueRs.one()).thenReturn(valueRow);
+            when(nullRs.one()).thenReturn(nullRow);
+
+            when(fixture.executor.session().execute(any(Statement.class))).thenReturn(valueRs);
+            final Nullable<String> singleValue = fixture.executor.queryForSingleValue(String.class, "SELECT name FROM test WHERE id = ?", 1L);
+            assertTrue(singleValue.isPresent());
+            assertEquals("test", singleValue.get());
+
+            final com.landawn.abacus.util.u.Optional<String> nonNull = fixture.executor.queryForSingleNonNull(String.class,
+                    "SELECT name FROM test WHERE id = ?", 1L);
+            assertTrue(nonNull.isPresent());
+            assertEquals("test", nonNull.get());
+
+            when(fixture.executor.session().execute(any(Statement.class))).thenReturn(nullRs);
+            assertThrows(NullPointerException.class, () -> fixture.executor.queryForSingleNonNull(String.class, "SELECT name FROM test WHERE id = ?", 1L));
+        }
+    }
+
+    @Test
+    public void findFirstHandlesPresentEmptyAndNullSingleColumn() {
+        try (Fixture fixture = new Fixture(CodecRegistry.DEFAULT, false, new String[] { "id" }, DataTypes.BIGINT)) {
+            final Row entityRow = row(definitions("id"), 1L);
+            final ResultSet presentRs = mock(ResultSet.class);
+            when(presentRs.one()).thenReturn(entityRow);
+            when(fixture.executor.session().execute(any(Statement.class))).thenReturn(presentRs);
+
+            final com.landawn.abacus.util.u.Optional<TestEntity> found = fixture.executor.findFirst(TestEntity.class, "SELECT * FROM test WHERE id = ?", 1L);
+            assertTrue(found.isPresent());
+            assertEquals(1L, found.get().getId());
+
+            final ResultSet emptyRs = mock(ResultSet.class);
+            when(fixture.executor.session().execute(any(Statement.class))).thenReturn(emptyRs);
+            assertEquals(com.landawn.abacus.util.u.Optional.empty(), fixture.executor.findFirst(String.class, "SELECT name FROM test WHERE id = ?", 1L));
+
+            final Row nullScalarRow = row(definitions("name"), (Object) null);
+            final ResultSet nullScalarRs = mock(ResultSet.class);
+            when(nullScalarRs.one()).thenReturn(nullScalarRow);
+            when(fixture.executor.session().execute(any(Statement.class))).thenReturn(nullScalarRs);
+            assertThrows(NullPointerException.class, () -> fixture.executor.findFirst(String.class, "SELECT name FROM test WHERE id = ?", 1L));
+        }
+    }
+
+    @Test
+    public void streamWithRowMapperAndStatementCachesColumnDefinitions() {
+        try (Fixture fixture = new Fixture(CodecRegistry.DEFAULT, false, new String[0])) {
+            final ColumnDefinitions cols = definitions("v");
+            final Row r1 = row(cols, "Ada");
+            final Row r2 = row(cols, "Grace");
+            final ResultSet rs = mock(ResultSet.class);
+            when(rs.iterator()).thenAnswer(inv -> List.of(r1, r2).iterator());
+            when(fixture.executor.session().execute(any(Statement.class))).thenReturn(rs);
+
+            final AtomicInteger applied = new AtomicInteger();
+            try (Stream<String> stream = fixture.executor.stream("SELECT v FROM t", (cds, row) -> {
+                applied.incrementAndGet();
+                return cds.size() + "/" + row.getObject(0);
+            })) {
+                assertEquals(List.of("1/Ada", "1/Grace"), stream.toList());
             }
-        });
+            assertEquals(2, applied.get());
 
-        codecExecutor.prepareStatement(query, value);
-        assertSame(value, bound[0][0]);
-        codecExecutor.prepareStatement(query, List.of(value));
-        assertSame(value, bound[0][0]);
-        codecExecutor.prepareStatement(query, Map.of("payload", value));
-        assertSame(value, bound[0][0]);
-
-        // A registered codec's failure must propagate, rather than silently falling back to String.
-        final IllegalStateException failure = new IllegalStateException("codec acceptance failed");
-        acceptanceFailure.set(failure);
-        assertSame(failure, assertThrows(IllegalStateException.class, () -> codecExecutor.prepareStatement(query, value)));
-        assertSame(failure, assertThrows(IllegalStateException.class, () -> codecExecutor.prepareStatement(query, List.of(value))));
-        assertSame(failure, assertThrows(IllegalStateException.class, () -> codecExecutor.prepareStatement(query, Map.of("payload", value))));
-    }
-
-    // Row and entity mapping
-
-    @Test
-    public void testExtractData() {
-        // Setup mock data
-        List<Row> rows = Arrays.asList(mockRow);
-        when(mockResultSet.iterator()).thenAnswer(invocation -> rows.iterator());
-        when(mockResultSet.getColumnDefinitions()).thenReturn(mockColumnDefinitions);
-        when(mockColumnDefinitions.size()).thenReturn(2);
-        when(mockColumnDefinitions.get(0)).thenReturn(mock(com.datastax.oss.driver.api.core.cql.ColumnDefinition.class));
-        when(mockColumnDefinitions.get(1)).thenReturn(mock(com.datastax.oss.driver.api.core.cql.ColumnDefinition.class));
-        when(mockColumnDefinitions.get(0).getName()).thenReturn(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("id"));
-        when(mockColumnDefinitions.get(1).getName()).thenReturn(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("name"));
-
-        // Test without target class
-        Dataset dataset1 = CassandraExecutor.extractData(mockResultSet);
-        assertNotNull(dataset1);
-
-        // Test with target class
-        Dataset dataset2 = CassandraExecutor.extractData(mockResultSet, TestEntity.class);
-        assertNotNull(dataset2);
-    }
-
-    /**
-     * Regression guard for {@code extractData(ResultSet, Class)} with a non-bean, non-Map target
-     * class: scalar column values must be kept raw. Previously the column class for non-bean targets
-     * defaulted to {@code Object[].class}, which forced every scalar through
-     * {@code N.convert(value, Object[].class)} and wrapped it into an {@code Object[]}.
-     */
-    @Test
-    public void testExtractData_nonBeanTargetClass_keepsScalarValuesRaw() {
-        when(mockResultSet.iterator()).thenAnswer(invocation -> Arrays.asList(mockRow).iterator());
-        when(mockResultSet.getColumnDefinitions()).thenReturn(mockColumnDefinitions);
-        when(mockColumnDefinitions.size()).thenReturn(1);
-        when(mockColumnDefinitions.get(0)).thenReturn(mockColumnDef);
-        when(mockColumnDef.getName()).thenReturn(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("title"));
-        when(mockRow.getObject(0)).thenReturn("abc");
-
-        Dataset ds = CassandraExecutor.extractData(mockResultSet, String.class);
-
-        assertEquals(1, ds.size());
-        // The Dataset cursor starts at row 0; the scalar must be the raw String, not Object[].
-        Object value = ds.get("title");
-        assertEquals("abc", value);
+            final BoundStatement stmt = mock(BoundStatement.class);
+            try (Stream<TestEntity> stmtStream = fixture.executor.stream(stmt, (cds, row) -> new TestEntity())) {
+                assertEquals(2, stmtStream.count());
+            }
+        }
     }
 
     @Test
-    public void testExtractDataUsesColumnToPropertyMappingForTypeConversion() {
-        final ColumnDefinition column = mock(ColumnDefinition.class);
-        when(mockResultSet.getColumnDefinitions()).thenReturn(mockColumnDefinitions);
-        when(mockColumnDefinitions.size()).thenReturn(1);
-        when(mockColumnDefinitions.get(0)).thenReturn(column);
-        when(column.getName()).thenReturn(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("order_count"));
-        when(mockResultSet.iterator()).thenAnswer(invocation -> Arrays.asList(mockRow).iterator());
-        when(mockRow.getObject(0)).thenReturn(7L);
+    public void executeOverloadsAndParameterValidation() {
+        try (Fixture zeroVar = new Fixture(CodecRegistry.DEFAULT, false, new String[0])) {
+            assertNotNull(zeroVar.executor.execute("SELECT * FROM test"));
+            assertNotNull(zeroVar.executor.execute(mock(BoundStatement.class)));
 
-        final Dataset dataset = CassandraExecutor.extractData(mockResultSet, TestEntity.class);
-        assertEquals(Integer.valueOf(7), dataset.getColumn("order_count").get(0));
-    }
+            final IllegalArgumentException tooMany = assertThrows(IllegalArgumentException.class,
+                    () -> zeroVar.executor.execute("SELECT * FROM parameterless_query", 1L));
+            assertTrue(tooMany.getMessage().contains("expected 0 but got 1"), tooMany.getMessage());
 
-    @Test
-    public void testRowMappingTargetClassIsRejectedAsAnIllegalArgument() {
-        // The target/value class is consumed by the abacus row-mapping layer, not by the driver,
-        // so a null is rejected up front rather than surfacing as an NPE (or a silent Object[] mapping)
-        // once a row is read.
-        assertThrows(IllegalArgumentException.class, () -> executor.findFirst((Class<Object>) null, "SELECT name FROM test"));
-        assertThrows(IllegalArgumentException.class, () -> executor.queryForSingleValue((Class<Object>) null, "SELECT name FROM test"));
-        assertThrows(IllegalArgumentException.class, () -> executor.queryForSingleNonNull((Class<Object>) null, "SELECT name FROM test"));
-        assertThrows(IllegalArgumentException.class, () -> executor.list((Class<Object>) null, "SELECT name FROM test"));
-        assertThrows(IllegalArgumentException.class, () -> executor.stream((Class<Object>) null, "SELECT name FROM test"));
-
-        assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.toList(mockResultSet, (Class<Object>) null));
-        assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.toEntity(mockRow, (Class<Object>) null));
-    }
-
-    @Test
-    public void testSliceN_udtCodecMapDecodeReadsCaseDistinctFieldsByPosition() {
-        // UDT fields "Val" and val differ only by case. Reading a field by its internal name goes through the driver's
-        // CQL-form (case-insensitive) lookup, so both map entries used to receive the first field's value
-        // ({Val=1, val=1}, reproduced against a live Cassandra).
-        final com.datastax.oss.driver.api.core.type.UserDefinedType userType = new com.datastax.oss.driver.internal.core.type.DefaultUserDefinedType(
-                com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("ks"), com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("case_type"),
-                false,
-                List.of(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("Val"), com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("val")),
-                List.of(com.datastax.oss.driver.api.core.type.DataTypes.INT, com.datastax.oss.driver.api.core.type.DataTypes.INT));
-        final CassandraExecutor.UDTCodec<Map> mapCodec = CassandraExecutor.UDTCodec.create(userType, Map.class);
-
-        final Map<?, ?> decoded = mapCodec.decode(mapCodec.encode(Map.of("Val", 1, "val", 2), ProtocolVersion.V4), ProtocolVersion.V4);
-
-        assertEquals(1, decoded.get("Val"));
-        assertEquals(2, decoded.get("val"));
-    }
-
-    @Test
-    public void testToEntity() {
-        // Setup mock data
-        when(mockRow.getColumnDefinitions()).thenReturn(mockColumnDefinitions);
-        when(mockColumnDefinitions.size()).thenReturn(2);
-        when(mockColumnDefinitions.get(0)).thenReturn(mock(com.datastax.oss.driver.api.core.cql.ColumnDefinition.class));
-        when(mockColumnDefinitions.get(1)).thenReturn(mock(com.datastax.oss.driver.api.core.cql.ColumnDefinition.class));
-        when(mockColumnDefinitions.get(0).getName()).thenReturn(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("id"));
-        when(mockColumnDefinitions.get(1).getName()).thenReturn(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("name"));
-        when(mockRow.getObject(0)).thenReturn(1L);
-        when(mockRow.getObject(1)).thenReturn("test");
-
-        TestEntity entity = CassandraExecutor.toEntity(mockRow, TestEntity.class);
-        assertNotNull(entity);
-    }
-
-    @Test
-    public void testToList() {
-        // Setup mock data
-        List<Row> rows = Arrays.asList(mockRow);
-        when(mockResultSet.all()).thenReturn(rows);
-        when(mockResultSet.iterator()).thenAnswer(invocation -> rows.iterator());
-        when(mockResultSet.getColumnDefinitions()).thenReturn(mockColumnDefinitions);
-        when(mockColumnDefinitions.size()).thenReturn(1);
-        when(mockColumnDefinitions.get(0)).thenReturn(mockColumnDef);
-        when(mockColumnDef.getName()).thenReturn(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("id"));
-        when(mockRow.getColumnDefinitions()).thenReturn(mockColumnDefinitions);
-
-        // Test with Row class
-        List<Row> rowList = CassandraExecutor.toList(mockResultSet, Row.class);
-        assertEquals(1, rowList.size());
-
-        // Test with other target class
-        List<TestEntity> entityList = CassandraExecutor.toList(mockResultSet, TestEntity.class);
-        assertNotNull(entityList);
-    }
-
-    @Test
-    public void testToListObjectClassReturnsRawRows() {
-        // Object.class is assignable from Row, so toList returns the raw driver Row objects
-        // (passthrough) without mapping or first-column extraction.
-        when(mockResultSet.iterator()).thenReturn(List.of(mockRow).iterator());
-
-        final List<Object> result = CassandraExecutor.toList(mockResultSet, Object.class);
-
-        assertEquals(1, result.size());
-        org.junit.jupiter.api.Assertions.assertSame(mockRow, result.get(0));
-    }
-
-    @Test
-    public void testToMap() {
-        // Setup mock data
-        when(mockRow.getColumnDefinitions()).thenReturn(mockColumnDefinitions);
-        when(mockColumnDefinitions.size()).thenReturn(2);
-        when(mockColumnDefinitions.get(0)).thenReturn(mock(com.datastax.oss.driver.api.core.cql.ColumnDefinition.class));
-        when(mockColumnDefinitions.get(1)).thenReturn(mock(com.datastax.oss.driver.api.core.cql.ColumnDefinition.class));
-        when(mockColumnDefinitions.get(0).getName()).thenReturn(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("id"));
-        when(mockColumnDefinitions.get(1).getName()).thenReturn(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("name"));
-        when(mockRow.getObject(0)).thenReturn(1L);
-        when(mockRow.getObject(1)).thenReturn("test");
-
-        // Test default toMap
-        Map<String, Object> map1 = CassandraExecutor.toMap(mockRow);
-        assertNotNull(map1);
-        assertEquals(2, map1.size());
-
-        // Test toMap with supplier
-        Map<String, Object> map2 = CassandraExecutor.toMap(mockRow, HashMap::new);
-        assertNotNull(map2);
-        assertEquals(2, map2.size());
-    }
-
-    @Test
-    public void testToMapPropagatesColumnDecodingFailure() {
-        when(mockRow.getColumnDefinitions()).thenReturn(mockColumnDefinitions);
-        when(mockColumnDefinitions.size()).thenReturn(1);
-        when(mockColumnDefinitions.get(0)).thenReturn(mockColumnDef);
-        when(mockColumnDef.getName()).thenReturn(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("payload"));
-        final IllegalStateException failure = new IllegalStateException("column codec failed");
-        when(mockRow.getObject(0)).thenThrow(failure);
-
-        assertSame(failure, assertThrows(IllegalStateException.class, () -> CassandraExecutor.toMap(mockRow)));
-        assertSame(failure, assertThrows(IllegalStateException.class, () -> CassandraExecutor.toMap(mockRow, HashMap::new)));
-    }
-
-    @Test
-    public void testTypedArrayRowTargetConvertsColumnValuesToComponentType() {
-        // Typed array targets (documented alongside Object[]) used to store the raw driver value, so an int column
-        // read into String[]/Long[] threw ArrayStoreException (reproduced against a live Cassandra).
-        when(mockResultSet.getColumnDefinitions()).thenReturn(mockColumnDefinitions);
-        when(mockColumnDefinitions.size()).thenReturn(2);
-        when(mockResultSet.iterator()).thenAnswer(invocation -> List.of(mockRow).iterator());
-        when(mockRow.getObject(0)).thenReturn(1);
-        when(mockRow.getObject(1)).thenReturn(null);
-        // A driver row carries its result set's ColumnDefinitions; a row with other definitions is read by its own (readRow).
-        when(mockRow.getColumnDefinitions()).thenReturn(mockColumnDefinitions);
-
-        final List<String[]> strings = CassandraExecutor.toList(mockResultSet, String[].class);
-        assertEquals(1, strings.size());
-        assertEquals(Arrays.asList("1", null), Arrays.asList(strings.get(0)));
-
-        final List<Object[]> objects = CassandraExecutor.toList(mockResultSet, Object[].class);
-        assertEquals(Arrays.asList(1, null), Arrays.asList(objects.get(0)));
-
-        // Single-row path (findFirst/gett) goes through readRow.
-        when(mockResultSet.iterator()).thenReturn(List.of(mockRow).iterator());
-        final Long[] longs = executor.fetchOnlyOne(Long[].class, mockResultSet);
-        assertEquals(Arrays.asList(1L, null), Arrays.asList(longs));
-    }
-
-    // Queries and results
-
-    @Test
-    public void testAsyncFindFirst() {
-        // Setup mock data
-        when(mockSession.prepare(anyString())).thenReturn(mockPreparedStatement);
-        when(mockPreparedStatement.bind(any(Object[].class))).thenReturn(mockBoundStatement);
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(CompletableFuture.completedFuture(mockAsyncResultSet));
-
-        ContinuableFuture<Optional<TestEntity>> future = executor.async().findFirst(TestEntity.class, "SELECT * FROM test", new Object[0]);
-        assertNotNull(future);
-    }
-
-    @Test
-    public void testAsyncGet() {
-        // Setup mock data
-        when(mockSession.prepare(anyString())).thenReturn(mockPreparedStatement);
-        when(mockPreparedStatement.bind(any(Object[].class))).thenReturn(mockBoundStatement);
-        stubSingleBigintParameter();
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(CompletableFuture.completedFuture(mockAsyncResultSet));
-
-        ContinuableFuture<Optional<TestEntity>> future = executor.async().get(TestEntity.class, Arrays.asList("id"), Filters.eq("id", 1L));
-        assertNotNull(future);
-    }
-
-    @Test
-    public void testAsyncGett() {
-        // Setup mock data
-        when(mockSession.prepare(anyString())).thenReturn(mockPreparedStatement);
-        when(mockPreparedStatement.bind(any(Object[].class))).thenReturn(mockBoundStatement);
-        stubSingleBigintParameter();
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(CompletableFuture.completedFuture(mockAsyncResultSet));
-
-        ContinuableFuture<TestEntity> future = executor.async().gett(TestEntity.class, Arrays.asList("id"), Filters.eq("id", 1L));
-        assertNotNull(future);
-    }
-
-    @Test
-    public void testAsyncQueryForSingleNonNull() {
-        // Setup mock data
-        when(mockSession.prepare(anyString())).thenReturn(mockPreparedStatement);
-        when(mockPreparedStatement.bind(any(Object[].class))).thenReturn(mockBoundStatement);
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(CompletableFuture.completedFuture(mockAsyncResultSet));
-
-        ContinuableFuture<Optional<String>> future = executor.async().queryForSingleNonNull(String.class, "SELECT name FROM test", new Object[0]);
-        assertNotNull(future);
-    }
-
-    @Test
-    public void testAsyncqueryForSingleValue() {
-        // Setup mock data
-        when(mockSession.prepare(anyString())).thenReturn(mockPreparedStatement);
-        when(mockPreparedStatement.bind(any(Object[].class))).thenReturn(mockBoundStatement);
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(CompletableFuture.completedFuture(mockAsyncResultSet));
-
-        ContinuableFuture<Nullable<String>> future = executor.async().queryForSingleValue(String.class, "SELECT name FROM test", new Object[0]);
-        assertNotNull(future);
-    }
-
-    @Test
-    public void testAsyncStream() {
-        // Setup mock data
-        when(mockSession.prepare(anyString())).thenReturn(mockPreparedStatement);
-        when(mockPreparedStatement.bind(any(Object[].class))).thenReturn(mockBoundStatement);
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(CompletableFuture.completedFuture(mockAsyncResultSet));
-
-        // Test asyncStream with query and parameters
-        ContinuableFuture<Stream<Object[]>> future1 = executor.async().stream("SELECT * FROM test", new Object[0]);
-        assertNotNull(future1);
-
-        // Test asyncStream with BiFunction rowMapper
-        ContinuableFuture<Stream<TestEntity>> future2 = executor.async().stream("SELECT * FROM test", (columnDefs, row) -> new TestEntity(), new Object[0]);
-        assertNotNull(future2);
-    }
-
-    @Test
-    public void testAsyncStreamWithStatement() {
-        // Setup mock data
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(CompletableFuture.completedFuture(mockAsyncResultSet));
-
-        ContinuableFuture<Stream<TestEntity>> future = executor.async().stream(mockBoundStatement, (columnDefs, row) -> new TestEntity());
-        assertNotNull(future);
-    }
-
-    @Test
-    public void testCoverageCS_sqlTimeTargetOnLaterRowsStreamFindFirstAndSingleNonNull() {
-        // N.convert(LocalTime, java.sql.Time) parses the text and rejects a fractional second or a whole minute. The single-value
-        // row mapper converts later rows (and a leading null) on a separate branch from the first row; stream, findFirst and
-        // queryForSingleNonNull are separate read paths as well.
-        final java.time.LocalTime fractional = java.time.LocalTime.of(1, 2, 3, 456_789_000);
-        final java.time.LocalTime wholeMinute = java.time.LocalTime.of(12, 30);
-        final java.text.SimpleDateFormat timeFormat = new java.text.SimpleDateFormat("HH:mm:ss.SSS");
-        final List<String> expected = Arrays.asList(null, "01:02:03.456", "00:00:00.000", "12:30:00.000");
-        final ResultSet withLeadingNull = coverageCSTimeResultSet(null, fractional, java.time.LocalTime.MIDNIGHT, wholeMinute);
-        final ResultSet firstFractional = coverageCSTimeResultSet(fractional, wholeMinute);
-        when(mockSession.prepare(anyString())).thenReturn(mockPreparedStatement);
-        when(mockPreparedStatement.bind(any(Object[].class))).thenReturn(mockBoundStatement);
-        when(mockSession.execute(any(Statement.class))).thenReturn(withLeadingNull, withLeadingNull, firstFractional, firstFractional, firstFractional);
-
-        assertEquals(expected,
-                CassandraExecutor.toList(withLeadingNull, java.sql.Time.class).stream().map(t -> t == null ? null : timeFormat.format(t)).toList());
-        assertEquals(expected, executor.list(java.sql.Time.class, "SELECT t FROM times").stream().map(t -> t == null ? null : timeFormat.format(t)).toList());
-        assertEquals(expected, executor.stream(java.sql.Time.class, "SELECT t FROM times").map(t -> t == null ? null : timeFormat.format(t)).toList());
-        assertEquals("01:02:03.456", timeFormat.format(executor.findFirst(java.sql.Time.class, "SELECT t FROM times").get()));
-        assertEquals("01:02:03.456", timeFormat.format(executor.queryForSingleNonNull(java.sql.Time.class, "SELECT t FROM times").get()));
-        assertEquals(Arrays.asList("01:02:03.456", "12:30:00.000"),
-                executor.list(java.sql.Time.class, "SELECT t FROM times").stream().map(timeFormat::format).toList());
-    }
-
-    @Test
-    public void testExecuteRejectsParametersForParameterlessQuery() {
-        final String query = "SELECT * FROM parameterless_query";
-        when(mockSession.prepare(query)).thenReturn(mockPreparedStatement);
-        when(mockPreparedStatement.getVariableDefinitions()).thenReturn(mockColumnDefinitions);
-        when(mockColumnDefinitions.size()).thenReturn(0);
-
-        final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> executor.execute(query, 1L));
-        assertTrue(ex.getMessage().contains("expected 0 but got 1"), ex.getMessage());
-    }
-
-    @Test
-    public void testFindFirst() {
-        // Setup mock data
-        when(mockSession.prepare(anyString())).thenReturn(mockPreparedStatement);
-        when(mockPreparedStatement.bind(any(Object[].class))).thenReturn(mockBoundStatement);
-        stubSingleBigintParameter();
-        when(mockColumnDef.getName()).thenReturn(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("id"));
-        when(mockSession.execute(any(Statement.class))).thenReturn(mockResultSet);
-        when(mockResultSet.one()).thenReturn(mockRow);
-        when(mockRow.getColumnDefinitions()).thenReturn(mockColumnDefinitions);
-
-        Optional<TestEntity> result = executor.findFirst(TestEntity.class, "SELECT * FROM test WHERE id = ?", 1L);
-        assertTrue(result.isPresent());
-    }
-
-    @Test
-    public void testFindFirst_singleColumnNullValue_throwsNullPointerException() {
-        // Separate column-defs mock for the result-set side, so we don't have
-        // to set up bound-statement variable types.
-        ColumnDefinitions rowCols = mock(ColumnDefinitions.class);
-        when(rowCols.size()).thenReturn(1);
-
-        when(mockSession.prepare(anyString())).thenReturn(mockPreparedStatement);
-        when(mockPreparedStatement.bind(any(Object[].class))).thenReturn(mockBoundStatement);
-        stubSingleBigintParameter();
-        when(mockSession.execute(any(Statement.class))).thenReturn(mockResultSet);
-        when(mockResultSet.one()).thenReturn(mockRow);
-        when(mockRow.getColumnDefinitions()).thenReturn(rowCols);
-        when(mockRow.getObject(0)).thenReturn(null);
-
-        assertThrows(NullPointerException.class, () -> executor.findFirst(String.class, "SELECT name FROM test WHERE id = ?", 1L));
-    }
-
-    @Test
-    public void testGett() throws DuplicateResultException {
-        // Setup mock data
-        when(mockSession.prepare(anyString())).thenReturn(mockPreparedStatement);
-        when(mockPreparedStatement.bind(any(Object[].class))).thenReturn(mockBoundStatement);
-        stubSingleBigintParameter();
-        when(mockColumnDef.getName()).thenReturn(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("id"));
-        when(mockSession.execute(any(Statement.class))).thenReturn(mockResultSet);
-        when(mockResultSet.iterator()).thenReturn(Arrays.asList(mockRow).iterator());
-        when(mockRow.getColumnDefinitions()).thenReturn(mockColumnDefinitions);
-
-        // Test gett with selectPropNames and whereClause
-        TestEntity result = executor.gett(TestEntity.class, Arrays.asList("id", "name"), Filters.eq("id", 1L));
-        assertNotNull(result);
-    }
-
-    @Test
-    public void testQueryForSingleNonNull() {
-        // Setup mock data
-        when(mockSession.prepare(anyString())).thenReturn(mockPreparedStatement);
-        when(mockPreparedStatement.bind(any(Object[].class))).thenReturn(mockBoundStatement);
-        stubSingleBigintParameter();
-        when(mockSession.execute(any(Statement.class))).thenReturn(mockResultSet);
-        when(mockResultSet.one()).thenReturn(mockRow);
-        when(mockRow.getObject(0)).thenReturn("test");
-
-        Optional<String> result = executor.queryForSingleNonNull(String.class, "SELECT name FROM test WHERE id = ?", 1L);
-        assertTrue(result.isPresent());
-        assertEquals("test", result.get());
-    }
-
-    @Test
-    public void testQueryForSingleNonNull_nullValue_throwsNullPointerException() {
-        when(mockSession.prepare(anyString())).thenReturn(mockPreparedStatement);
-        when(mockPreparedStatement.bind(any(Object[].class))).thenReturn(mockBoundStatement);
-        stubSingleBigintParameter();
-        when(mockSession.execute(any(Statement.class))).thenReturn(mockResultSet);
-        when(mockResultSet.one()).thenReturn(mockRow);
-        when(mockRow.getObject(0)).thenReturn(null);
-
-        assertThrows(NullPointerException.class, () -> executor.queryForSingleNonNull(String.class, "SELECT name FROM test WHERE id = ?", 1L));
-    }
-
-    @Test
-    public void testqueryForSingleValue() {
-        // Setup mock data
-        when(mockSession.prepare(anyString())).thenReturn(mockPreparedStatement);
-        when(mockPreparedStatement.bind(any(Object[].class))).thenReturn(mockBoundStatement);
-        stubSingleBigintParameter();
-        when(mockSession.execute(any(Statement.class))).thenReturn(mockResultSet);
-        when(mockResultSet.one()).thenReturn(mockRow);
-        when(mockRow.getObject(0)).thenReturn("test");
-
-        Nullable<String> result = executor.queryForSingleValue(String.class, "SELECT name FROM test WHERE id = ?", 1L);
-        assertTrue(result.isPresent());
-        assertEquals("test", result.get());
-    }
-
-    @Test
-    public void testSliceN_blobColumnReadIntoByteArrayTargetsKeepsBytes() {
-        final ColumnDefinitions cols = mock(ColumnDefinitions.class);
-        final ColumnDefinition dataCol = mock(ColumnDefinition.class);
-        when(cols.size()).thenReturn(1);
-        when(cols.get(0)).thenReturn(dataCol);
-        when(dataCol.getName()).thenReturn(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("data"));
-        when(mockRow.getColumnDefinitions()).thenReturn(cols);
-        when(mockRow.getObject(0)).thenAnswer(invocation -> ByteBuffer.wrap(new byte[] { 4, 5 }));
-        when(mockResultSet.getColumnDefinitions()).thenReturn(cols);
-        when(mockResultSet.iterator()).thenAnswer(invocation -> Arrays.asList(mockRow).iterator());
-
-        // toEntity: byte[] bean property
-        org.junit.jupiter.api.Assertions.assertArrayEquals(new byte[] { 4, 5 }, CassandraExecutor.toEntity(mockRow, SliceNBlobEntity.class).getData());
-
-        // readFirstColumn (queryForSingleValue family) and single-value row mapping (list/findFirst/stream)
-        org.junit.jupiter.api.Assertions.assertArrayEquals(new byte[] { 4, 5 }, executor.readFirstColumn(mockRow, byte[].class));
-        org.junit.jupiter.api.Assertions.assertArrayEquals(new byte[] { 4, 5 }, CassandraExecutor.toList(mockResultSet, byte[].class).get(0));
-
-        // extractData with an entity whose matching property is byte[]
-        final Dataset ds = CassandraExecutor.extractData(mockResultSet, SliceNBlobEntity.class);
-        org.junit.jupiter.api.Assertions.assertArrayEquals(new byte[] { 4, 5 }, (byte[]) ds.getColumn("data").get(0));
-    }
-
-    @Test
-    public void testSliceN_emptyParameterContainerForParameterlessQueryBindsNothing() {
-        // An empty Map/Collection/array supplies zero parameters, which matches a query without bind markers; the
-        // container itself used to be counted as one value ("expected 0 but got 1", reproduced against a live Cassandra).
-        final String query = "SELECT * FROM parameterless_query";
-        when(mockSession.prepare(query)).thenReturn(mockPreparedStatement);
-        when(mockPreparedStatement.getVariableDefinitions()).thenReturn(mockColumnDefinitions);
-        when(mockColumnDefinitions.size()).thenReturn(0);
-        final Object[][] bound = new Object[1][];
-        when(mockPreparedStatement.bind(any(Object[].class))).thenAnswer(invocation -> {
-            bound[0] = (Object[]) invocation.getRawArguments()[0];
-            return mockBoundStatement;
-        });
-
-        for (final Object emptyContainer : new Object[] { new HashMap<String, Object>(), List.of(), new Object[0] }) {
-            bound[0] = null;
-            assertSame(mockBoundStatement, executor.prepareStatement(query, emptyContainer));
-            assertEquals(0, bound[0].length);
+            zeroVar.executor.execute("SELECT * FROM test", (Map<String, Object>) null);
         }
 
-        // A non-empty container or a scalar is still rejected for a parameterless query.
-        assertThrows(IllegalArgumentException.class, () -> executor.prepareStatement(query, List.of(1L)));
-        assertThrows(IllegalArgumentException.class, () -> executor.prepareStatement(query, 1L));
-    }
+        try (Fixture oneVar = new Fixture(CodecRegistry.DEFAULT, false, new String[] { "id" }, DataTypes.BIGINT)) {
+            assertNotNull(oneVar.executor.execute("SELECT * FROM test WHERE id = ?", 1L));
+            assertNotNull(oneVar.executor.execute("SELECT * FROM test WHERE id = :id", Map.of("id", 1L)));
 
-    @Test
-    public void testStream() {
-        // Setup mock data
-        when(mockSession.prepare(anyString())).thenReturn(mockPreparedStatement);
-        when(mockPreparedStatement.bind(any(Object[].class))).thenReturn(mockBoundStatement);
-        when(mockSession.execute(any(Statement.class))).thenReturn(mockResultSet);
-        when(mockResultSet.iterator()).thenReturn(Arrays.asList(mockRow).iterator());
+            final IllegalArgumentException tooMany = assertThrows(IllegalArgumentException.class,
+                    () -> oneVar.executor.execute("SELECT * FROM one_parameter_query WHERE id = ?", 1L, 2L));
+            assertTrue(tooMany.getMessage().contains("Too many parameters"), tooMany.getMessage());
+            assertTrue(tooMany.getMessage().contains("expected 1 but got 2"), tooMany.getMessage());
 
-        // Test stream with BiFunction rowMapper
-        Stream<TestEntity> stream = executor.stream("SELECT * FROM test", (columnDefs, row) -> new TestEntity(), new Object[0]);
-        assertNotNull(stream);
-        assertEquals(1, stream.count());
-    }
-
-    @Test
-    public void testStreamWithStatement() {
-        // Setup mock data
-        when(mockSession.execute(any(Statement.class))).thenReturn(mockResultSet);
-        when(mockResultSet.iterator()).thenReturn(Arrays.asList(mockRow).iterator());
-
-        Stream<TestEntity> stream = executor.stream(mockBoundStatement, (columnDefs, row) -> new TestEntity());
-        assertNotNull(stream);
-        assertEquals(1, stream.count());
-    }
-
-    @Test
-    public void testUdtBlobFieldsAcceptByteArraysInBeansMapsAndLists() {
-        final com.datastax.oss.driver.api.core.type.UserDefinedType userType = new com.datastax.oss.driver.internal.core.type.DefaultUserDefinedType(
-                com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("ks"), com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("blob_type"),
-                false, List.of(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("data")),
-                List.of(com.datastax.oss.driver.api.core.type.DataTypes.BLOB));
-        final CassandraExecutor.UDTCodec<SliceNBlobEntity> beanCodec = CassandraExecutor.UDTCodec.create(userType, SliceNBlobEntity.class);
-        final CassandraExecutor.UDTCodec<Map> mapCodec = CassandraExecutor.UDTCodec.create(userType, Map.class);
-        final CassandraExecutor.UDTCodec<List> listCodec = CassandraExecutor.UDTCodec.create(userType, List.class);
-
-        for (final byte[] bytes : new byte[][] { new byte[0], { 1, 2, 3 } }) {
-            final SliceNBlobEntity bean = new SliceNBlobEntity();
-            bean.setData(bytes);
-            org.junit.jupiter.api.Assertions.assertArrayEquals(bytes,
-                    beanCodec.decode(beanCodec.encode(bean, ProtocolVersion.V4), ProtocolVersion.V4).getData());
-            assertEquals(ByteBuffer.wrap(bytes), mapCodec.decode(mapCodec.encode(Map.of("data", bytes), ProtocolVersion.V4), ProtocolVersion.V4).get("data"));
-            assertEquals(ByteBuffer.wrap(bytes), listCodec.decode(listCodec.encode(List.of(bytes), ProtocolVersion.V4), ProtocolVersion.V4).get(0));
-            org.junit.jupiter.api.Assertions.assertArrayEquals(bytes, beanCodec.parse(beanCodec.format(bean)).getData());
+            final IllegalArgumentException missing = assertThrows(IllegalArgumentException.class,
+                    () -> oneVar.executor.prepareStatement("SELECT * FROM users WHERE id = ?"));
+            assertTrue(missing.getMessage().contains("expected 1"), missing.getMessage());
         }
 
-        final ByteBuffer buffer = ByteBuffer.wrap(new byte[] { 9, 4, 5 });
-        buffer.position(1);
-        assertEquals(ByteBuffer.wrap(new byte[] { 4, 5 }),
-                mapCodec.decode(mapCodec.encode(Map.of("data", buffer), ProtocolVersion.V4), ProtocolVersion.V4).get("data"));
-        assertEquals(1, buffer.position());
-        assertNull(beanCodec.decode(beanCodec.encode(new SliceNBlobEntity(), ProtocolVersion.V4), ProtocolVersion.V4).getData());
+        try (Fixture twoVars = new Fixture(CodecRegistry.DEFAULT, false, new String[] { "firstName", "lastName" }, DataTypes.TEXT, DataTypes.TEXT)) {
+            final IllegalArgumentException missing = assertThrows(IllegalArgumentException.class,
+                    () -> twoVars.executor.execute("SELECT * FROM test WHERE first_name = :firstName AND last_name = :lastName", Map.of("firstName", "John")));
+            assertTrue(missing.getMessage().contains("Missing required parameter"), missing.getMessage());
+        }
     }
 
     @Test
-    public void testVerifyCS_valueTypeParametersWithGettersAreBoundAsValues() {
-        when(mockSession.getContext().getCodecRegistry())
-                .thenReturn(new com.datastax.oss.driver.internal.core.type.codec.registry.DefaultCodecRegistry("verify-cs-value-params"));
-        final CassandraExecutor codecExecutor = new CassandraExecutor(mockSession);
-
-        // A Calendar subclass (abacus handles every Calendar as a value) is converted to the timestamp column's Instant.
-        final Object[][] tsBound = verifyCSPrepare("SELECT * FROM ev WHERE ts = ?", "ts", com.datastax.oss.driver.api.core.type.DataTypes.TIMESTAMP);
-        final java.util.GregorianCalendar calendarSubclass = new java.util.GregorianCalendar() {
-        };
-        calendarSubclass.setTimeInMillis(1_600_000_000_000L);
-        codecExecutor.prepareStatement("SELECT * FROM ev WHERE ts = ?", calendarSubclass);
-        assertEquals(Arrays.asList(java.time.Instant.ofEpochMilli(1_600_000_000_000L)), Arrays.asList(tsBound[0]));
-
-        // A heap or direct ByteBuffer is one positional value, not a bean of named values: too few values for two markers
-        // (it was read as a bean and failed with "Missing required parameter: 'a'").
-        final String twoBlobs = "SELECT * FROM blobs WHERE a = ? AND b = ?";
-        verifyCSPrepare(twoBlobs, "a", com.datastax.oss.driver.api.core.type.DataTypes.BLOB, "b", com.datastax.oss.driver.api.core.type.DataTypes.BLOB);
-
-        for (final ByteBuffer buffer : List.of(ByteBuffer.wrap(new byte[] { 1 }), ByteBuffer.allocateDirect(1))) {
-            final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> codecExecutor.prepareStatement(twoBlobs, buffer));
-            assertTrue(e.getMessage().startsWith("Not enough parameters for parameterized query: expected 2 but got 1"), e.getMessage());
+    public void executeWithNullMapDoesNotBindNullToSingleMarkerQuery() {
+        try (Fixture fixture = Fixture.single(DataTypes.TEXT)) {
+            assertThrows(IllegalArgumentException.class, () -> fixture.executor.execute("DELETE FROM t WHERE id = :id", (Map<String, Object>) null));
+            assertThrows(IllegalArgumentException.class, () -> fixture.executor.async().execute("DELETE FROM t WHERE id = :id", (Map<String, Object>) null));
+            assertTrue(fixture.binds.isEmpty());
         }
+    }
 
-        // Beans and records still supply named values.
-        final String byKey = "SELECT * FROM t WHERE id = ? AND name = ?";
-        final Object[][] keyBound = verifyCSPrepare(byKey, "id", com.datastax.oss.driver.api.core.type.DataTypes.BIGINT, "name",
-                com.datastax.oss.driver.api.core.type.DataTypes.TEXT);
+    @Test
+    public void syncDeleteRejectsEmptyPropNames() {
         final TestEntity entity = new TestEntity();
-        entity.setId(7L);
-        entity.setName("n");
-        codecExecutor.prepareStatement(byKey, entity);
-        assertEquals(Arrays.asList(7L, "n"), Arrays.asList(keyBound[0]));
-        codecExecutor.prepareStatement(byKey, new VerifyCSKey(8L, "r"));
-        assertEquals(Arrays.asList(8L, "r"), Arrays.asList(keyBound[0]));
+        entity.setId(1L);
+        entity.setName("Ada");
+        final Condition where = Filters.eq("id", 1L);
+        final List<String> empty = new ArrayList<>();
+
+        try (Fixture fixture = new Fixture(CodecRegistry.DEFAULT, false, new String[] { "id" }, DataTypes.INT)) {
+            assertAll(() -> assertNotNull(fixture.executor.delete(entity, (Collection<String>) null)),
+                    () -> assertThrows(IllegalArgumentException.class, () -> fixture.executor.delete(entity, empty)),
+                    () -> assertNotNull(fixture.executor.delete(TestEntity.class, (Collection<String>) null, 1L)),
+                    () -> assertThrows(IllegalArgumentException.class, () -> fixture.executor.delete(TestEntity.class, empty, 1L)),
+                    () -> assertNotNull(fixture.executor.delete(TestEntity.class, (Collection<String>) null, where)),
+                    () -> assertThrows(IllegalArgumentException.class, () -> fixture.executor.delete(TestEntity.class, empty, where)),
+                    () -> assertNotNull(fixture.executor.batchDelete(List.of(entity), null)),
+                    () -> assertThrows(IllegalArgumentException.class, () -> fixture.executor.batchDelete(List.of(entity), empty)));
+        }
     }
 
-    // Resource lifecycle
+    // ---- close() ----
 
     @Test
-    public void tryWithResourcesClosesTheSessionOnFailure() {
+    public void closeClosesOpenSessionSkipsClosedSessionAndPropagatesSuppressedPoolError() throws Exception {
+        final CqlSession openSession = mockSession(CodecRegistry.DEFAULT);
+        when(openSession.isClosed()).thenReturn(false);
+        final CassandraExecutor exec = new CassandraExecutor(openSession);
+        exec.close();
+        verify(openSession, times(1)).close();
+
+        final CqlSession alreadyClosed = mockSession(CodecRegistry.DEFAULT);
+        when(alreadyClosed.isClosed()).thenReturn(true);
+        new CassandraExecutor(alreadyClosed).close();
+        verify(alreadyClosed, never()).close();
+
+        final CqlSession failingTrySession = mockSession(CodecRegistry.DEFAULT);
         final IllegalStateException expected = new IllegalStateException("mapper failed");
         final IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> {
-            try (CassandraExecutor owned = executor) {
-                assertSame(mockSession, owned.session());
+            try (CassandraExecutor owned = new CassandraExecutor(failingTrySession)) {
+                assertSame(failingTrySession, owned.session());
                 throw expected;
             }
         });
-
         assertSame(expected, thrown);
-        verify(mockSession).close();
+        verify(failingTrySession).close();
+
+        final CqlSession bothFailSession = mockSession(CodecRegistry.DEFAULT);
+        final CassandraExecutor bothFailExec = new CassandraExecutor(bothFailSession);
+        final RuntimeException sessionFailure = new IllegalStateException("session close failed");
+        final RuntimeException poolFailure = new IllegalArgumentException("pool close failed");
+        doThrow(sessionFailure).when(bothFailSession).close();
+
+        final Field poolField = CassandraExecutor.class.getDeclaredField("preparedStatementPool");
+        poolField.setAccessible(true);
+        ((KeyedObjectPool<?, ?>) poolField.get(bothFailExec)).close();
+
+        @SuppressWarnings("unchecked")
+        final KeyedObjectPool<Object, ?> mockPool = mock(KeyedObjectPool.class);
+        doThrow(poolFailure).when(mockPool).close();
+        poolField.set(bothFailExec, mockPool);
+
+        final RuntimeException closeFailure = assertThrows(RuntimeException.class, bothFailExec::close);
+        assertSame(sessionFailure, closeFailure);
+        assertEquals(1, closeFailure.getSuppressed().length);
+        assertSame(poolFailure, closeFailure.getSuppressed()[0]);
+    }
+
+    // ---- Map-entity class CRUD ----
+
+    @Test
+    public void mapEntityClassQueriesUpdatesAndDeletesWorkWithoutGetterDerivedColumns() {
+        final List<String> preparedQueries = new ArrayList<>();
+        final CqlSession session = mockMapEntitySession(preparedQueries);
+
+        try (CassandraExecutor executor = new CassandraExecutor(session)) {
+            preparedQueries.clear();
+
+            executor.get(KeyedMapRow.class, 7L);
+            assertPrepared(preparedQueries, "SELECT * FROM map_rows WHERE id = ? LIMIT 2");
+
+            executor.list(KeyedMapRow.class, Filters.eq("name", "x"));
+            assertPrepared(preparedQueries, "SELECT * FROM map_rows WHERE name = ?");
+
+            executor.findFirst(KeyedMapRow.class, Filters.eq("name", "x"));
+            assertPrepared(preparedQueries, "SELECT * FROM map_rows WHERE name = ? LIMIT 1");
+
+            executor.get(KeyedMapRow.class, List.of("name"), 7L);
+            assertPrepared(preparedQueries, "SELECT name FROM map_rows WHERE id = ? LIMIT 2");
+            executor.exists(KeyedMapRow.class, 7L);
+            assertPrepared(preparedQueries, "SELECT id FROM map_rows WHERE id = ? LIMIT 1");
+            executor.count(KeyedMapRow.class, Filters.eq("name", "x"));
+            assertPrepared(preparedQueries, "SELECT count(*) FROM map_rows WHERE name = ?");
+
+            final KeyedMapRow row = new KeyedMapRow();
+            row.setId(7L);
+            row.put("name", "x");
+            executor.update(row);
+            assertPrepared(preparedQueries, "UPDATE map_rows SET name = ? WHERE id = ?");
+
+            executor.update(KeyedMapRow.class, Map.of("name", "y"), Filters.eq("id", 7L));
+            assertPrepared(preparedQueries, "UPDATE map_rows SET name = ? WHERE id = ?");
+
+            assertAll(() -> {
+                executor.delete(row);
+                assertPrepared(preparedQueries, "DELETE FROM map_rows WHERE id = ?");
+            }, () -> {
+                executor.delete(KeyedMapRow.class, Filters.eq("name", "x"));
+                assertPrepared(preparedQueries, "DELETE FROM map_rows WHERE name = ?");
+            }, () -> {
+                executor.delete(KeyedMapRow.class, List.of("name"), 7L);
+                assertPrepared(preparedQueries, "DELETE name FROM map_rows WHERE id = ?");
+            });
+            assertEquals(3, preparedQueries.stream().filter(q -> q.startsWith("DELETE")).count(), preparedQueries::toString);
+
+            final KeyedMapRow insertRow = new KeyedMapRow();
+            insertRow.put("id", 1);
+            insertRow.put("name", "Ada");
+            assertNotNull(executor.prepareInsert(insertRow));
+
+            final KeyedMapRow badKeyRow = new KeyedMapRow();
+            badKeyRow.put("id", 1);
+            @SuppressWarnings({ "rawtypes", "unchecked" })
+            final Map rawEntity = badKeyRow;
+            rawEntity.put(42, "not a property name");
+            final IllegalArgumentException nonStringKey = assertThrows(IllegalArgumentException.class, () -> executor.update(badKeyRow));
+            assertTrue(nonStringKey.getMessage().contains("Map entity keys must be property names"), nonStringKey.getMessage());
+        }
     }
 
     @Test
-    public void testClose() {
-        when(mockSession.isClosed()).thenReturn(false);
-        executor.close();
-        verify(mockSession, times(1)).close();
+    public void updateOfMapEntityExcludesItsCanonicalAcronymKeyEntry() {
+        final List<String> preparedQueries = new ArrayList<>();
+        final CqlSession session = mockMapEntitySession(preparedQueries);
+        CassandraExecutorBase.registerKeys(UrlKeyedMapRow.class, List.of("URL"));
+
+        try (CassandraExecutor executor = new CassandraExecutor(session)) {
+            preparedQueries.clear();
+            assertEquals(List.of("url"), CassandraExecutorBase.getKeyNames(UrlKeyedMapRow.class));
+
+            final UrlKeyedMapRow row = new UrlKeyedMapRow();
+            row.setURL("u1");
+            row.put("label", "x");
+
+            assertEquals(List.of("label"), List.copyOf(CassandraExecutorBase.defaultUpdatePropNamesOf(row, NamingPolicy.SNAKE_CASE)));
+
+            executor.update(row);
+            assertTrue(preparedQueries.stream().anyMatch(q -> q.startsWith("UPDATE url_rows SET label = ? WHERE ")), preparedQueries::toString);
+            assertFalse(preparedQueries.stream().anyMatch(q -> q.contains("SET URL") || q.contains("SET url") || q.contains(", URL =")),
+                    preparedQueries::toString);
+        } finally {
+            CassandraExecutorBase.entityKeyNamesMap.remove(UrlKeyedMapRow.class);
+        }
     }
 
-    // Additional contracts
+    // ---- Prepared-statement caching, keyspace scoping, pool lifecycle, debug logging ----
 
     @Test
-    public void testNullFunctionalInterfaceArguments() {
-        assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.toMap((Row) null, null));
-        assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.toMap(mock(Row.class), null));
-        assertThrows(IllegalArgumentException.class, () -> executor.stream("SELECT * FROM test", (BiFunction<ColumnDefinitions, Row, Object>) null));
-        assertThrows(IllegalArgumentException.class, () -> executor.stream((Statement<?>) null, (BiFunction<ColumnDefinitions, Row, Object>) null));
-    }
-
-    /** A null required argument of the v4 executor's public API is rejected with IllegalArgumentException, not NullPointerException. */
-    @Test
-    public void testNullRequiredArgumentsThrowIAE() {
-        assertThrows(IllegalArgumentException.class, () -> new CassandraExecutor(null, null, null, null));
-        assertThrows(IllegalArgumentException.class, () -> executor.registerTypeCodec(null));
-        assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.registerTypeCodec((MutableCodecRegistry) null, TestEntity.class));
-        assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.registerTypeCodec(mockCodecRegistry, null));
-        assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.extractData((ResultSet) null));
-        assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.extractData((ResultSet) null, TestEntity.class));
-        assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.toList((ResultSet) null, TestEntity.class));
-        assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.toEntity((Row) null, TestEntity.class));
-        assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.toMap((Row) null));
-        assertThrows(IllegalArgumentException.class, () -> executor.execute((Statement<?>) null));
-        assertThrows(IllegalArgumentException.class, () -> executor.gett(null, "id-1"));
-        assertThrows(IllegalArgumentException.class, () -> executor.exists((Class<?>) null, Filters.eq("id", 1)));
-        assertThrows(IllegalArgumentException.class,
-                () -> CassandraExecutor.UDTCodec.create((com.datastax.oss.driver.api.core.type.UserDefinedType) null, (Class<Object>) null));
-        assertThrows(IllegalArgumentException.class,
-                () -> CassandraExecutor.UDTCodec.create((com.datastax.oss.driver.api.core.session.Session) null, "ks", "udt", Map.class));
-        assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.UDTCodec.create(mockSession, null, "udt", Map.class));
-        assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.UDTCodec.create(mockSession, "ks", null, Map.class));
-        assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.UDTCodec.create(mockSession, "ks", "udt", null));
-
-        assertThrows(IllegalArgumentException.class,
-                () -> CassandraExecutor.UDTCodec.create((com.datastax.oss.driver.api.core.type.UserDefinedType) null, Map.class));
-    }
-
-    @Test
-    public void testAsyncExecute() {
-        // Setup mock data
-        when(mockSession.prepare(anyString())).thenReturn(mockPreparedStatement);
-        when(mockPreparedStatement.bind(any(Object[].class))).thenReturn(mockBoundStatement);
-        when(mockPreparedStatement.getVariableDefinitions()).thenReturn(mockColumnDefinitions);
-        when(mockColumnDefinitions.size()).thenReturn(1);
-        when(mockColumnDefinitions.get(0)).thenReturn(mockColumnDef);
-        when(mockColumnDef.getType()).thenReturn(mockDataType);
-        when(mockDataType.getProtocolCode()).thenReturn(ProtocolConstants.DataType.BIGINT);
-        // lenient: a named Map keyed by the marker name now goes straight to named binding without a codec lookup
-        org.mockito.Mockito.lenient().when(mockCodecRegistry.codecFor(any(DataType.class))).thenReturn(mockTypeCodec);
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(CompletableFuture.completedFuture(mockAsyncResultSet));
-
-        // Test asyncExecute with query only
-        ContinuableFuture<ResultSet> future1 = executor.async().execute("SELECT * FROM test");
-        assertNotNull(future1);
-
-        // Test asyncExecute with parameters
-        ContinuableFuture<ResultSet> future2 = executor.async().execute("SELECT * FROM test WHERE id = ?", 1L);
-        assertNotNull(future2);
-
-        // Test asyncExecute with Map parameters
-        Map<String, Object> params = new HashMap<>();
-        params.put("id", 1L);
-        ContinuableFuture<ResultSet> future3 = executor.async().execute("SELECT * FROM test WHERE id = :id", params);
-        assertNotNull(future3);
-
-        // Test asyncExecute with Statement
-        ContinuableFuture<ResultSet> future4 = executor.async().execute(mockBoundStatement);
-        assertNotNull(future4);
-    }
-
-    @Test
-    public void testAsyncExecuteWithSingleEntryMapStillUsesNamedBinding() {
-        when(mockSession.prepare(anyString())).thenReturn(mockPreparedStatement);
-        when(mockPreparedStatement.getVariableDefinitions()).thenReturn(mockColumnDefinitions);
-        when(mockColumnDefinitions.size()).thenReturn(2);
-
-        final Map<String, Object> params = new HashMap<>();
-        params.put("firstName", "John");
-
-        final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
-                () -> executor.async().execute("SELECT * FROM test WHERE first_name = :firstName AND last_name = :lastName", params));
-
-        assertTrue(ex.getMessage().contains("Missing required parameter"));
-    }
-
-    @Test
-    public void testEntityParameterBindingResolvesColumnAnnotatedProperty() {
-        // A bean bound as the parameter source resolves a driver variable named by @Column ("cnt") through the
-        // column-to-property mapping, as toEntity/extractData already do, instead of failing as a missing parameter.
-        final MutableCodecRegistry registry = new com.datastax.oss.driver.internal.core.type.codec.registry.DefaultCodecRegistry("column-annotation-test");
-        when(mockSession.getContext().getCodecRegistry()).thenReturn(registry);
-        final CassandraExecutor codecExecutor = new CassandraExecutor(mockSession);
-        final String query = "INSERT INTO renamed_columns (id, cnt) VALUES (?, ?)";
-        final ColumnDefinition idDef = mock(ColumnDefinition.class);
-        final ColumnDefinition cntDef = mock(ColumnDefinition.class);
-        when(mockSession.prepare(query)).thenReturn(mockPreparedStatement);
-        when(mockPreparedStatement.getVariableDefinitions()).thenReturn(mockColumnDefinitions);
-        when(mockColumnDefinitions.size()).thenReturn(2);
-        when(mockColumnDefinitions.get(0)).thenReturn(idDef);
-        when(mockColumnDefinitions.get(1)).thenReturn(cntDef);
-        when(idDef.getType()).thenReturn(com.datastax.oss.driver.api.core.type.DataTypes.BIGINT);
-        when(idDef.getName()).thenReturn(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("id"));
-        when(cntDef.getType()).thenReturn(com.datastax.oss.driver.api.core.type.DataTypes.INT);
-        when(cntDef.getName()).thenReturn(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("cnt"));
-        final Object[][] bound = new Object[1][];
-        when(mockPreparedStatement.bind(any(Object[].class))).thenAnswer(invocation -> {
-            bound[0] = (Object[]) invocation.getRawArguments()[0];
-            return mockBoundStatement;
-        });
-        final RenamedColumnEntity entity = new RenamedColumnEntity();
-        entity.setId(7L);
-        entity.setOrderCount(3);
-
-        codecExecutor.prepareStatement(query, entity);
-
-        assertEquals(2, bound[0].length);
-        assertEquals(7L, bound[0][0]);
-        assertEquals(3, bound[0][1]);
-
-        // A variable that matches neither a property nor a @Column name is still reported as missing.
-        when(cntDef.getName()).thenReturn(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("no_such_column"));
-        final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> codecExecutor.prepareStatement(query, entity));
-        assertTrue(ex.getMessage().contains("no_such_column"), ex.getMessage());
-    }
-
-    @Test
-    public void testExecute() {
-        // Setup mock data
-        when(mockSession.prepare(anyString())).thenReturn(mockPreparedStatement);
-        when(mockPreparedStatement.bind(any(Object[].class))).thenReturn(mockBoundStatement);
-        when(mockPreparedStatement.getVariableDefinitions()).thenReturn(mockColumnDefinitions);
-        when(mockColumnDefinitions.size()).thenReturn(1);
-        when(mockColumnDefinitions.get(0)).thenReturn(mockColumnDef);
-        when(mockColumnDef.getType()).thenReturn(mockDataType);
-        when(mockDataType.getProtocolCode()).thenReturn(ProtocolConstants.DataType.BIGINT);
-        // lenient: a named Map keyed by the marker name now goes straight to named binding without a codec lookup
-        org.mockito.Mockito.lenient().when(mockCodecRegistry.codecFor(any(DataType.class))).thenReturn(mockTypeCodec);
-        when(mockSession.execute(any(Statement.class))).thenReturn(mockResultSet);
-
-        // Test execute with query only
-        ResultSet result1 = executor.execute("SELECT * FROM test");
-        assertNotNull(result1);
-
-        // Test execute with parameters
-        ResultSet result2 = executor.execute("SELECT * FROM test WHERE id = ?", 1L);
-        assertNotNull(result2);
-
-        // Test execute with Map parameters
-        Map<String, Object> params = new HashMap<>();
-        params.put("id", 1L);
-        ResultSet result3 = executor.execute("SELECT * FROM test WHERE id = :id", params);
-        assertNotNull(result3);
-
-        // Test execute with Statement
-        ResultSet result4 = executor.execute(mockBoundStatement);
-        assertNotNull(result4);
-    }
-
-    @Test
-    public void testExecuteRejectsTooManyPositionalParameters() {
-        final String query = "SELECT * FROM one_parameter_query WHERE id = ?";
-        when(mockSession.prepare(query)).thenReturn(mockPreparedStatement);
-        when(mockPreparedStatement.getVariableDefinitions()).thenReturn(mockColumnDefinitions);
-        when(mockColumnDefinitions.size()).thenReturn(1);
-
-        final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> executor.execute(query, 1L, 2L));
-        assertTrue(ex.getMessage().contains("Too many parameters"), ex.getMessage());
-        assertTrue(ex.getMessage().contains("expected 1 but got 2"), ex.getMessage());
-    }
-
-    @Test
-    public void testExecuteWithSingleEntryMapStillUsesNamedBinding() {
-        when(mockSession.prepare(anyString())).thenReturn(mockPreparedStatement);
-        when(mockPreparedStatement.getVariableDefinitions()).thenReturn(mockColumnDefinitions);
-        when(mockColumnDefinitions.size()).thenReturn(2);
-
-        final Map<String, Object> params = new HashMap<>();
-        params.put("firstName", "John");
-
-        final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
-                () -> executor.execute("SELECT * FROM test WHERE first_name = :firstName AND last_name = :lastName", params));
-
-        assertTrue(ex.getMessage().contains("Missing required parameter"));
-    }
-
-    @Test
-    public void invalidLaterBatchRowIsRejectedBeforePreparingAnyStatement() {
-        final List<Map<String, Object>> props = List.of(Map.of("id", 1L), Map.of());
-
-        assertThrows(IllegalArgumentException.class, () -> executor.prepareBatchInsertStatement(TestEntity.class, props, BatchType.LOGGED));
-
-        verify(mockSession, never()).prepare(anyString());
-    }
-
-    @Test
-    public void testNamedMapParameterForSingleMapColumnMarkerBindsTheNamedValue() {
-        // execute(String, Map) documents the Map as NAME -> VALUE. For a query with one named marker whose column is itself a
-        // map type, the Map used to be bound as the column value (a Map is assignable to the map column's Java type), which
-        // the driver then failed to encode (ClassCastException against a live Cassandra).
-        final MutableCodecRegistry registry = new com.datastax.oss.driver.internal.core.type.codec.registry.DefaultCodecRegistry("named-map-test");
-        when(mockSession.getContext().getCodecRegistry()).thenReturn(registry);
-        final CassandraExecutor codecExecutor = new CassandraExecutor(mockSession);
-        final String namedQuery = "UPDATE t SET m = :m WHERE id = 1";
-        final String positionalQuery = "UPDATE t SET m = ? WHERE id = 1";
-        when(mockSession.prepare(positionalQuery)).thenReturn(mockPreparedStatement);
-        when(mockPreparedStatement.getVariableDefinitions()).thenReturn(mockColumnDefinitions);
-        when(mockColumnDefinitions.size()).thenReturn(1);
-        when(mockColumnDefinitions.get(0)).thenReturn(mockColumnDef);
-        when(mockColumnDef.getType()).thenReturn(com.datastax.oss.driver.api.core.type.DataTypes.mapOf(com.datastax.oss.driver.api.core.type.DataTypes.TEXT,
-                com.datastax.oss.driver.api.core.type.DataTypes.INT));
-        final Object[][] bound = new Object[1][];
-        when(mockPreparedStatement.bind(any(Object[].class))).thenAnswer(invocation -> {
-            bound[0] = (Object[]) invocation.getRawArguments()[0];
-            return mockBoundStatement;
-        });
-        final Map<String, Integer> columnValue = Map.of("a", 1);
-
-        codecExecutor.prepareStatement(namedQuery, Map.of("m", columnValue));
-        assertEquals(1, bound[0].length);
-        assertEquals(columnValue, bound[0][0]);
-
-        // A Map that is not keyed by the marker name, or a Map for a positional marker, is still bound as the column value.
-        codecExecutor.prepareStatement(namedQuery, columnValue);
-        assertSame(columnValue, bound[0][0]);
-        final Map<String, Integer> positionalValue = Map.of("m", 5);
-        codecExecutor.prepareStatement(positionalQuery, positionalValue);
-        assertSame(positionalValue, bound[0][0]);
-    }
-
-    @Test
-    public void testPrepareStatementCachesResolvedCqlButReturnsFreshBoundStatements() {
+    public void prepareStatementCachesResolvedCqlAndReturnsFreshBoundStatements() {
+        final CqlSession session = mockSession(CodecRegistry.DEFAULT);
         final String firstCql = "SELECT * FROM mapper_cache_first";
         final String secondCql = "SELECT * FROM mapper_cache_second";
         final CqlMapper mapper = new CqlMapper();
@@ -1047,331 +695,938 @@ public class CassandraExecutorTest extends TestBase {
         final BoundStatement firstBound = mock(BoundStatement.class);
         final BoundStatement nextFirstBound = mock(BoundStatement.class);
         final BoundStatement secondBound = mock(BoundStatement.class);
-        when(mockSession.prepare(firstCql)).thenReturn(firstPrepared);
-        when(mockSession.prepare(secondCql)).thenReturn(secondPrepared);
+        when(session.prepare(firstCql)).thenReturn(firstPrepared);
+        when(session.prepare(secondCql)).thenReturn(secondPrepared);
         when(firstPrepared.bind(any(Object[].class))).thenReturn(firstBound, nextFirstBound);
         when(secondPrepared.bind(any(Object[].class))).thenReturn(secondBound);
 
-        final CassandraExecutor mappedExecutor = new CassandraExecutor(mockSession, null, mapper);
-        assertSame(firstBound, mappedExecutor.prepareStatement("lookup"));
-        assertSame(nextFirstBound, mappedExecutor.prepareStatement("lookup"));
-        assertNotSame(firstBound, nextFirstBound);
-        verify(mockSession, times(1)).prepare(firstCql);
+        try (CassandraExecutor mappedExecutor = new CassandraExecutor(session, null, mapper)) {
+            assertSame(firstBound, mappedExecutor.prepareStatement("lookup"));
+            assertSame(nextFirstBound, mappedExecutor.prepareStatement("lookup"));
+            assertNotSame(firstBound, nextFirstBound);
+            verify(session, times(1)).prepare(firstCql);
 
-        mapper.remove("lookup");
-        mapper.add("lookup", secondCql);
+            mapper.remove("lookup");
+            mapper.add("lookup", secondCql);
 
-        assertSame(secondBound, mappedExecutor.prepareStatement("lookup"));
-        verify(mockSession, times(1)).prepare(secondCql);
+            assertSame(secondBound, mappedExecutor.prepareStatement("lookup"));
+            verify(session, times(1)).prepare(secondCql);
+        }
     }
 
     @Test
-    public void testPrepareStatementWithoutRequiredParametersThrows() {
-        final String query = "SELECT * FROM users WHERE id = ?";
-
-        final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> executor.prepareStatement(query));
-        assertTrue(ex.getMessage().contains("expected 1"), ex.getMessage());
+    public void preparedStatementPoolScopesEntriesByCurrentSessionKeyspace() {
+        checkKeyspaceSwitch(ProtocolVersion.V5);
+        checkKeyspaceSwitch(ProtocolVersion.V4);
     }
 
     @Test
-    public void testReadOnlyCodecRegistryIsAcceptedUntilRegistrationIsRequested() {
+    public void longQueriesAndExecutesAfterCloseBypassStatementPool() {
+        final String longQuery = "SELECT v FROM t WHERE id = ? AND note = '" + "x".repeat(1100) + "'";
+        try (Fixture fixture = new Fixture(CodecRegistry.DEFAULT, false, new String[] { "v" }, DataTypes.TEXT)) {
+            fixture.executor.execute(longQuery, "a");
+            assertTrue(longQuery.length() > 1024);
+            verify(fixture.executor.session()).prepare(longQuery);
+        }
+
+        final String shortQuery = "SELECT v FROM t WHERE id = ?";
+        try (Fixture fixture = new Fixture(CodecRegistry.DEFAULT, false, new String[] { "v" }, DataTypes.TEXT)) {
+            fixture.executor.execute(shortQuery, "a");
+            fixture.executor.close();
+            fixture.executor.execute(shortQuery, "b");
+            verify(fixture.executor.session(), times(2)).prepare(shortQuery);
+        }
+    }
+
+    @Test
+    public void closedStatementCacheIsTreatedAsMiss() throws Exception {
+        final CqlSession session = mockSession(CodecRegistry.DEFAULT);
+        final PreparedStatement prepared = mock(PreparedStatement.class);
+        final ColumnDefinitions noVariables = variableDefinitions(new String[0]);
+        when(prepared.getVariableDefinitions()).thenReturn(noVariables);
+        when(prepared.bind(any(Object[].class))).thenReturn(mock(BoundStatement.class));
+        when(session.prepare(anyString())).thenReturn(prepared);
+
+        try (CassandraExecutor executor = new CassandraExecutor(session)) {
+            executor.execute("SELECT * FROM cache_miss_test");
+            verify(session, times(1)).prepare(anyString());
+            executor.execute("SELECT * FROM cache_miss_test");
+            verify(session, times(1)).prepare(anyString());
+
+            final Field poolField = CassandraExecutor.class.getDeclaredField("preparedStatementPool");
+            poolField.setAccessible(true);
+            ((KeyedObjectPool<?, ?>) poolField.get(executor)).close();
+
+            assertAll(() -> executor.execute("SELECT * FROM cache_miss_test"), () -> executor.execute("SELECT k FROM cache_miss_test", new Object[0]),
+                    () -> verify(session, times(3)).prepare(anyString()));
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void onlyClosedStatementCacheIsMiss() throws Exception {
+        final CqlSession session = mockSession(CodecRegistry.DEFAULT);
+        final PreparedStatement prepared = mock(PreparedStatement.class);
+        final ColumnDefinitions noVariables = variableDefinitions(new String[0]);
+        when(prepared.getVariableDefinitions()).thenReturn(noVariables);
+        when(prepared.bind(any(Object[].class))).thenReturn(mock(BoundStatement.class));
+        when(session.prepare(anyString())).thenReturn(prepared);
+
+        final CassandraExecutor executor = new CassandraExecutor(session);
+        final Field poolField = CassandraExecutor.class.getDeclaredField("preparedStatementPool");
+        poolField.setAccessible(true);
+        final KeyedObjectPool<Object, PoolableAdapter<PreparedStatement>> realPool = (KeyedObjectPool<Object, PoolableAdapter<PreparedStatement>>) poolField
+                .get(executor);
+        final KeyedObjectPool<Object, PoolableAdapter<PreparedStatement>> failingPool = mock(KeyedObjectPool.class);
+        final IllegalStateException getFailure = new IllegalStateException("cache get failed while open");
+        final IllegalStateException putFailure = new IllegalStateException("cache put failed while open");
+
+        try {
+            poolField.set(executor, failingPool);
+
+            when(failingPool.isClosed()).thenReturn(false);
+            when(failingPool.get(any())).thenThrow(getFailure);
+            assertSame(getFailure, assertThrows(IllegalStateException.class, () -> executor.execute("SELECT * FROM open_pool_cache")));
+            verify(session, never()).prepare(anyString());
+
+            reset(failingPool);
+            when(failingPool.isClosed()).thenReturn(false);
+            when(failingPool.get(any())).thenReturn(null);
+            when(failingPool.put(any(), any())).thenThrow(putFailure);
+            assertSame(putFailure, assertThrows(IllegalStateException.class, () -> executor.execute("SELECT * FROM open_pool_cache")));
+            verify(session, times(1)).prepare(anyString());
+
+            reset(failingPool);
+            when(failingPool.isClosed()).thenReturn(false, true, true, true, true, true);
+            when(failingPool.get(any())).thenThrow(new IllegalStateException("GenericKeyedObjectPool has been closed"));
+            when(failingPool.put(any(), any())).thenThrow(new IllegalStateException("GenericKeyedObjectPool has been closed"));
+            executor.execute("SELECT * FROM open_pool_cache");
+            verify(session, times(2)).prepare(anyString());
+
+            reset(failingPool);
+            when(failingPool.isClosed()).thenReturn(true);
+            executor.execute("SELECT k FROM open_pool_cache", new Object[0]);
+            verify(session, times(3)).prepare(anyString());
+            verify(failingPool, never()).get(any());
+            verify(failingPool, never()).put(any(), any());
+        } finally {
+            poolField.set(executor, realPool);
+            executor.close();
+        }
+    }
+
+    @Test
+    @SuppressWarnings({ "unchecked", "deprecation" })
+    public void legacyOnlyClosedStatementCacheIsMiss() throws Exception {
+        final com.datastax.driver.core.Session session = mock(com.datastax.driver.core.Session.class);
+        final com.datastax.driver.core.Cluster cluster = mock(com.datastax.driver.core.Cluster.class);
+        final com.datastax.driver.core.Configuration configuration = mock(com.datastax.driver.core.Configuration.class);
+        final com.datastax.driver.core.ProtocolOptions protocolOptions = mock(com.datastax.driver.core.ProtocolOptions.class);
+        when(session.init()).thenReturn(session);
+        when(session.getCluster()).thenReturn(cluster);
+        when(cluster.getConfiguration()).thenReturn(configuration);
+        when(configuration.getCodecRegistry()).thenReturn(new com.datastax.driver.core.CodecRegistry());
+        when(configuration.getProtocolOptions()).thenReturn(protocolOptions);
+        when(protocolOptions.getProtocolVersion()).thenReturn(com.datastax.driver.core.ProtocolVersion.V4);
+        final com.datastax.driver.core.PreparedStatement prepared = mock(com.datastax.driver.core.PreparedStatement.class);
+        final com.datastax.driver.core.ColumnDefinitions noVariables = mock(com.datastax.driver.core.ColumnDefinitions.class);
+        when(noVariables.size()).thenReturn(0);
+        when(prepared.getVariables()).thenReturn(noVariables);
+        when(prepared.bind(any(Object[].class))).thenAnswer(inv -> mock(com.datastax.driver.core.BoundStatement.class, Mockito.RETURNS_SELF));
+        when(session.prepare(anyString())).thenReturn(prepared);
+
+        final com.landawn.abacus.da.cassandra.v3.CassandraExecutor executor = new com.landawn.abacus.da.cassandra.v3.CassandraExecutor(session);
+        final Field poolField = com.landawn.abacus.da.cassandra.v3.CassandraExecutor.class.getDeclaredField("preparedStatementPool");
+        poolField.setAccessible(true);
+        final KeyedObjectPool<Object, PoolableAdapter<com.datastax.driver.core.PreparedStatement>> realPool = (KeyedObjectPool<Object, PoolableAdapter<com.datastax.driver.core.PreparedStatement>>) poolField
+                .get(executor);
+        final KeyedObjectPool<Object, PoolableAdapter<com.datastax.driver.core.PreparedStatement>> failingPool = mock(KeyedObjectPool.class);
+        final IllegalStateException getFailure = new IllegalStateException("cache get failed while open");
+        final IllegalStateException putFailure = new IllegalStateException("cache put failed while open");
+
+        try {
+            poolField.set(executor, failingPool);
+
+            when(failingPool.isClosed()).thenReturn(false);
+            when(failingPool.get(any())).thenThrow(getFailure);
+            assertSame(getFailure, assertThrows(IllegalStateException.class, () -> executor.execute("SELECT * FROM legacy_cache")));
+            verify(session, never()).prepare(anyString());
+
+            reset(failingPool);
+            when(failingPool.isClosed()).thenReturn(false);
+            when(failingPool.get(any())).thenReturn(null);
+            when(failingPool.put(any(), any())).thenThrow(putFailure);
+            assertSame(putFailure, assertThrows(IllegalStateException.class, () -> executor.execute("SELECT * FROM legacy_cache")));
+            verify(session, times(1)).prepare(anyString());
+
+            reset(failingPool);
+            when(failingPool.isClosed()).thenReturn(false, true, true, true, true, true);
+            when(failingPool.get(any())).thenThrow(new IllegalStateException("GenericKeyedObjectPool has been closed"));
+            when(failingPool.put(any(), any())).thenThrow(new IllegalStateException("GenericKeyedObjectPool has been closed"));
+            executor.execute("SELECT * FROM legacy_cache");
+            verify(session, times(2)).prepare(anyString());
+
+            reset(failingPool);
+            when(failingPool.isClosed()).thenReturn(true);
+            executor.execute("SELECT k FROM legacy_cache", new Object[0]);
+            verify(session, times(3)).prepare(anyString());
+            verify(failingPool, never()).get(any());
+            verify(failingPool, never()).put(any(), any());
+        } finally {
+            poolField.set(executor, realPool);
+            executor.close();
+        }
+    }
+
+    @Test
+    public void prepareLogsCqlWhenDebugIsEnabled() throws Exception {
+        try (var ignored = TestLogging.enableDebug(CassandraExecutor.class);
+             Fixture fixture = new Fixture(CodecRegistry.DEFAULT, false, new String[0])) {
+            fixture.executor.execute("SELECT 1");
+            verify(fixture.executor.session()).prepare(eq("SELECT 1"));
+        }
+    }
+
+    // ---- prepareStatement(), bind(), configStatement() ----
+
+    @Test
+    public void parameterlessStatementsAcceptSingleEmptyContainerOnly() {
+        final PreparedStatement prepared = mock(PreparedStatement.class);
+        final ColumnDefinitions noVars = variableDefinitions(new String[0]);
+        final BoundStatement bound = mock(BoundStatement.class);
+        final AtomicInteger noArgBinds = new AtomicInteger();
+        final List<Object[]> argBinds = new ArrayList<>();
+        when(prepared.getVariableDefinitions()).thenReturn(noVars);
+        when(prepared.bind()).thenAnswer(inv -> {
+            noArgBinds.incrementAndGet();
+            return bound;
+        });
+        when(prepared.bind(any(Object[].class))).thenAnswer(inv -> {
+            argBinds.add(((Object[]) inv.getRawArguments()[0]).clone());
+            return bound;
+        });
+        final CqlSession session = sessionFor(CodecRegistry.DEFAULT, prepared);
+        when(session.execute(any(Statement.class))).thenReturn(mock(ResultSet.class));
+
+        try (CassandraExecutor executor = new CassandraExecutor(session)) {
+            final String query = "SELECT * FROM parameterless_query";
+            for (final Object emptyContainer : new Object[] { new HashMap<String, Object>(), List.of(), new Object[0] }) {
+                assertSame(bound, executor.prepareStatement(query, emptyContainer));
+            }
+            assertEquals(3, noArgBinds.get() + argBinds.size());
+            assertTrue(argBinds.stream().allMatch(a -> a.length == 0));
+
+            final IllegalArgumentException nonEmpty = assertThrows(IllegalArgumentException.class, () -> executor.prepareStatement(query, List.of(1L)));
+            assertTrue(nonEmpty.getMessage().contains("Too many parameters"), nonEmpty.getMessage());
+            assertThrows(IllegalArgumentException.class, () -> executor.prepareStatement(query, 1L));
+            assertThrows(IllegalArgumentException.class, () -> executor.execute("INSERT INTO t (v) VALUES (1)", "x"));
+        }
+    }
+
+    @Test
+    public void prepareStatementRejectsNullPreparedVariableNameFromMapAndBean() {
+        final CqlIdentifier missing = mock(CqlIdentifier.class);
+        when(missing.asInternal()).thenReturn(null);
+        final PreparedStatement prepared = mock(PreparedStatement.class);
+        final ColumnDefinitions vars = mock(ColumnDefinitions.class);
+        final ColumnDefinition c0 = mock(ColumnDefinition.class);
+        final ColumnDefinition c1 = mock(ColumnDefinition.class);
+        when(vars.size()).thenReturn(2);
+        when(vars.get(0)).thenReturn(c0);
+        when(vars.get(1)).thenReturn(c1);
+        when(c0.getName()).thenReturn(missing);
+        when(c0.getType()).thenReturn(DataTypes.TEXT);
+        when(c1.getName()).thenReturn(CqlIdentifier.fromInternal("right"));
+        when(c1.getType()).thenReturn(DataTypes.TEXT);
+        when(prepared.getVariableDefinitions()).thenReturn(vars);
+
+        try (CassandraExecutor executor = new CassandraExecutor(sessionFor(CodecRegistry.DEFAULT, prepared))) {
+            final String query = "UPDATE line_rows SET left = ?, right = ?";
+            final IllegalArgumentException fromMap = assertThrows(IllegalArgumentException.class,
+                    () -> executor.execute(query, Map.of("left", "a", "right", "b")));
+            final IllegalArgumentException fromBean = assertThrows(IllegalArgumentException.class, () -> executor.execute(query, new NamedBindBean()));
+
+            assertEquals("Parameter name at index 0 is null", fromMap.getMessage());
+            assertEquals("Parameter name at index 0 is null", fromBean.getMessage());
+        }
+    }
+
+    @Test
+    public void bindHandlesNullVarargsAndBindExplicitRejectsExcessParametersWithIllegalArgumentException() {
+        final PreparedStatement mockPrepared = mock(PreparedStatement.class);
+        final BoundStatement mockBound = mock(BoundStatement.class);
+        when(mockPrepared.bind()).thenReturn(mockBound);
+        try (CassandraExecutor executor = new CassandraExecutor(sessionFor(CodecRegistry.DEFAULT, mockPrepared))) {
+            assertSame(mockBound, executor.bind(mockPrepared, (Object[]) null));
+            verify(mockPrepared, times(1)).bind();
+        }
+
+        final DefaultCodecRegistry registry = new DefaultCodecRegistry("bind-explicit-excess");
+        final var streetList = mappedCodec(TypeCodecs.listOf(TypeCodecs.udtOf(ADDR)), GenericType.listOf(DummyJsonPayload.class),
+                rows -> List.of(addr("Oak", 1)), stored -> List.of());
+        registry.register(streetList);
+        final ColumnDefinitions variables = variableDefinitions(new String[] { "c" }, DataTypes.listOf(ADDR));
+        final PreparedStatement realPrepared = new DefaultPreparedStatement(ByteBuffer.wrap(new byte[] { 1 }), SINGLE_POSITIONAL, variables, List.of(), null,
+                definitions(), null, Map.of(), null, null, null, null, null, Map.of(), null, null, null, 0, null, null, false, registry,
+                ProtocolVersion.DEFAULT);
+        try (CassandraExecutor executor = new CassandraExecutor(sessionFor(registry, realPrepared))) {
+            assertThrows(IllegalArgumentException.class, () -> executor.bind(realPrepared, List.of(addr("Elm", 2)), "extra"));
+        }
+    }
+
+    @Test
+    public void generatedInsertDistinguishesLiteralValuesFromExplicitNullsAndRejectsMetadataMismatch() {
+        try (Fixture zeroFixture = new Fixture(CodecRegistry.DEFAULT, false, new String[0])) {
+            zeroFixture.executor.prepareBatchInsertStatement(InsertMetaBean.class, List.of(Map.of("labels", SqlExpression.of("now()"))), null);
+            assertEquals(1, zeroFixture.binds.size());
+            assertEquals(0, zeroFixture.binds.getFirst().length);
+
+            zeroFixture.binds.clear();
+            final var error = assertThrows(IllegalArgumentException.class,
+                    () -> zeroFixture.executor.prepareBatchInsertStatement(InsertMetaBean.class, List.of(Map.of("labels", "a")), null));
+            assertTrue(error.getMessage().startsWith("Too many parameters for parameterless query: expected 0 but got 1"), error::getMessage);
+            assertTrue(zeroFixture.binds.isEmpty());
+        }
+
+        try (Fixture oneFixture = new Fixture(CodecRegistry.DEFAULT, false, new String[] { "labels" }, DataTypes.TEXT)) {
+            oneFixture.executor.prepareBatchInsertStatement(InsertMetaBean.class, List.of(Collections.singletonMap("labels", null)), null);
+            assertEquals(1, oneFixture.binds.size());
+            assertEquals(1, oneFixture.binds.getFirst().length);
+            assertNull(oneFixture.binds.getFirst()[0]);
+
+            oneFixture.binds.clear();
+            final var error = assertThrows(IllegalArgumentException.class,
+                    () -> oneFixture.executor.prepareBatchInsertStatement(InsertMetaBean.class, List.of(Map.of("labels", "a", "notes", "b")), null));
+            assertTrue(error.getMessage().startsWith("Too many parameters for parameterized query: expected 1 but got 2"), error::getMessage);
+            assertTrue(oneFixture.binds.isEmpty());
+        }
+
+        try (Fixture twoFixture = new Fixture(CodecRegistry.DEFAULT, false, new String[] { "labels", "notes" }, DataTypes.TEXT, DataTypes.TEXT)) {
+            final var error = assertThrows(IllegalArgumentException.class,
+                    () -> twoFixture.executor.prepareBatchInsertStatement(InsertMetaBean.class, List.of(Map.of("labels", "a")), null));
+            assertTrue(error.getMessage().startsWith("Not enough parameters for parameterized query: expected 2 but got 1"), error::getMessage);
+            assertTrue(twoFixture.binds.isEmpty());
+        }
+    }
+
+    @Test
+    public void configStatementHandlesNullStatementAndAppliesSettings() {
+        final CqlSession session = mockSession(CodecRegistry.DEFAULT);
+        try (CassandraExecutor noSettings = new CassandraExecutor(session, null);
+             CassandraExecutor emptySettings = new CassandraExecutor(session, new StatementSettings());
+             CassandraExecutor traceSettings = new CassandraExecutor(session, new StatementSettings().traceQuery(true))) {
+            assertNull(noSettings.configStatement(null));
+            assertNull(emptySettings.configStatement(null));
+            assertTrue(assertThrows(IllegalArgumentException.class, () -> traceSettings.configStatement(null)).getMessage().contains("stmt"));
+        }
+
+        final StatementSettings traceOnly = StatementSettings.builder().traceQuery(Boolean.TRUE).build();
+        final StatementSettings all = StatementSettings.builder()
+                .consistency(ConsistencyLevel.LOCAL_ONE)
+                .serialConsistency(ConsistencyLevel.LOCAL_SERIAL)
+                .fetchSize(50)
+                .timeout(Duration.ofSeconds(2))
+                .traceQuery(Boolean.TRUE)
+                .build();
+
+        for (final StatementSettings settings : List.of(traceOnly, all)) {
+            final ColumnDefinitions vars = variableDefinitions(new String[] { "v" }, DataTypes.TEXT);
+            final PreparedStatement prepared = mock(PreparedStatement.class);
+            when(prepared.getVariableDefinitions()).thenReturn(vars);
+            when(prepared.bind(any(Object[].class))).thenReturn(mock(BoundStatement.class, Mockito.RETURNS_SELF));
+            final CqlSession s = sessionFor(CodecRegistry.DEFAULT, prepared);
+            when(s.execute(any(Statement.class))).thenReturn(mock(ResultSet.class));
+            try (CassandraExecutor configured = new CassandraExecutor(s, settings)) {
+                assertNotNull(configured.execute("SELECT v FROM t WHERE id = ?", "a"));
+            }
+        }
+    }
+
+    // ---- Positional-SP scoping ----
+
+    @Test
+    public void positionalSpSingleMapAndCollectionArgumentsBindPositionallySyncAndAsync() throws Exception {
+        final DataType mapType = DataTypes.mapOf(DataTypes.TEXT, DataTypes.INT);
+        final Map<String, Integer> mapValue = Map.of("otherKey", 9);
+
+        try (Fixture fixture = new Fixture(CodecRegistry.DEFAULT, false, new String[] { "tags" }, mapType)) {
+            final SP sp = PSC.insert(Map.of("tags", mapValue)).into("items").build();
+            fixture.executor.execute(sp);
+            assertEquals(1, fixture.binds.size());
+            assertEquals(mapValue, fixture.binds.get(0)[0]);
+
+            fixture.binds.clear();
+            when(fixture.executor.session().executeAsync(any(Statement.class))).thenReturn(CompletableFuture.completedFuture(mock(AsyncResultSet.class)));
+            fixture.executor.async().execute(sp).get();
+            assertEquals(1, fixture.binds.size());
+            assertEquals(mapValue, fixture.binds.get(0)[0]);
+        }
+
+        final DataType listType = DataTypes.listOf(DataTypes.TEXT);
+        final List<String> listValue = List.of("a", "b");
+
+        try (Fixture fixture = new Fixture(CodecRegistry.DEFAULT, false, new String[] { "items" }, listType)) {
+            when(fixture.executor.session().execute(any(Statement.class))).thenAnswer(inv -> singleRowResultSet("items", listValue));
+            final List<ContainerConditionBean> syncRows = fixture.executor.list(ContainerConditionBean.class, Filters.eq("items", listValue));
+            assertEquals(1, syncRows.size());
+            assertEquals(listValue, fixture.binds.get(0)[0]);
+
+            fixture.binds.clear();
+            final List<ContainerConditionBean> arraySyncRows = fixture.executor.list(ContainerConditionBean.class,
+                    Filters.eq("items", new String[] { "a", "b" }));
+            assertEquals(1, arraySyncRows.size());
+            assertEquals(1, fixture.binds.size());
+            assertEquals(listValue, fixture.binds.get(0)[0]);
+
+            fixture.binds.clear();
+            final AsyncResultSet asyncRs = asyncPage(singleRowResultSet("items", listValue));
+            when(fixture.executor.session().executeAsync(any(Statement.class))).thenReturn(CompletableFuture.completedFuture(asyncRs));
+            final List<ContainerConditionBean> arrayAsyncRows = fixture.executor.async()
+                    .list(ContainerConditionBean.class, Filters.eq("items", new String[] { "a", "b" }))
+                    .get();
+            assertEquals(1, arrayAsyncRows.size());
+            assertEquals(listValue, arrayAsyncRows.get(0).getItems());
+            assertEquals(1, fixture.binds.size());
+            assertEquals(listValue, fixture.binds.get(0)[0]);
+
+            fixture.binds.clear();
+            fixture.executor.batchInsert(ContainerConditionBean.class, List.of(Map.of("items", new String[] { "a", "b" })), BatchType.LOGGED);
+            assertEquals(1, fixture.binds.size());
+            assertEquals(listValue, fixture.binds.get(0)[0]);
+        }
+    }
+
+    @Test
+    public void everyConditionEntryPointBindsSpPositionallyAndClearsScope() throws Exception {
+        final DataType listType = DataTypes.listOf(DataTypes.TEXT);
+        final List<String> listValue = List.of("a", "b");
+        final ColumnDefinitions itemVars = variableDefinitions(new String[] { "items" }, listType);
+        final PreparedStatement prepared = mock(PreparedStatement.class);
+        when(prepared.getVariableDefinitions()).thenReturn(itemVars);
+        final List<Object[]> binds = new ArrayList<>();
+        final List<Boolean> scopeAtBind = new ArrayList<>();
+        final AtomicReference<String> lastQuery = new AtomicReference<>("");
+        when(prepared.bind(any(Object[].class))).thenAnswer(inv -> {
+            binds.add(((Object[]) inv.getRawArguments()[0]).clone());
+            scopeAtBind.add(CassandraExecutorBase.isPositionalSpParameters());
+            return mock(BoundStatement.class);
+        });
+        final CqlSession session = sessionFor(CodecRegistry.DEFAULT, prepared);
+        when(session.execute(any(Statement.class)))
+                .thenAnswer(inv -> lastQuery.get().contains("count(") ? singleRowResultSet("count", 1L) : singleRowResultSet("items", listValue));
+        final AsyncResultSet asyncCountRs = asyncPage(singleRowResultSet("count", 1L));
+        final AsyncResultSet asyncListRs = asyncPage(singleRowResultSet("items", listValue));
+        when(session.executeAsync(any(Statement.class)))
+                .thenAnswer(inv -> CompletableFuture.completedFuture(lastQuery.get().contains("count(") ? asyncCountRs : asyncListRs));
+
+        try (CassandraExecutor executor = new CassandraExecutor(session)) {
+            final AsyncCassandraExecutor async = executor.async();
+            final Class<ContainerConditionBean> cls = ContainerConditionBean.class;
+            final List<String> select = List.of("items");
+            final SP sp = PSC.update("container_condition_bean").set("items").where(Filters.eq("items", listValue)).build();
+
+            final Map<String, Throwables.Callable<Object, Exception>> entryPoints = new LinkedHashMap<>();
+            entryPoints.put("exists", () -> executor.exists(cls, Filters.eq("items", listValue)));
+            entryPoints.put("count", () -> executor.count(cls, Filters.eq("items", listValue)));
+            entryPoints.put("findFirst", () -> executor.findFirst(cls, select, Filters.eq("items", listValue)).orElseThrow());
+            entryPoints.put("list", () -> executor.list(cls, select, Filters.eq("items", listValue)));
+            entryPoints.put("query", () -> executor.query(cls, select, Filters.eq("items", listValue)));
+            entryPoints.put("queryForSingleValue", () -> executor.queryForSingleValue(cls, List.class, "items", Filters.eq("items", listValue)));
+            entryPoints.put("queryForSingleNonNull", () -> executor.queryForSingleNonNull(cls, List.class, "items", Filters.eq("items", listValue)));
+            entryPoints.put("stream", () -> executor.stream(cls, select, Filters.eq("items", listValue)).toList());
+            entryPoints.put("execute(SP)", () -> executor.execute(sp));
+            entryPoints.put("async exists", () -> async.exists(cls, Filters.eq("items", listValue)).get());
+            entryPoints.put("async count", () -> async.count(cls, Filters.eq("items", listValue)).get());
+            entryPoints.put("async findFirst", () -> async.findFirst(cls, select, Filters.eq("items", listValue)).get().orElseThrow());
+            entryPoints.put("async list", () -> async.list(cls, select, Filters.eq("items", listValue)).get());
+            entryPoints.put("async query", () -> async.query(cls, select, Filters.eq("items", listValue)).get());
+            entryPoints.put("async queryForSingleValue", () -> async.queryForSingleValue(cls, List.class, "items", Filters.eq("items", listValue)).get());
+            entryPoints.put("async queryForSingleNonNull", () -> async.queryForSingleNonNull(cls, List.class, "items", Filters.eq("items", listValue)).get());
+            entryPoints.put("async stream", () -> async.stream(cls, select, Filters.eq("items", listValue)).get().toList());
+            entryPoints.put("async execute(SP)", () -> async.execute(sp).get());
+
+            for (final Map.Entry<String, Throwables.Callable<Object, Exception>> entryPoint : entryPoints.entrySet()) {
+                final String name = entryPoint.getKey();
+                binds.clear();
+                scopeAtBind.clear();
+                lastQuery.set(name.endsWith("count") ? "count(" : name);
+
+                assertNotNull(entryPoint.getValue().call(), name);
+                assertEquals(1, binds.size(), name);
+                assertEquals(1, binds.get(0).length, name);
+                assertEquals(listValue, binds.get(0)[0], name);
+                assertEquals(List.of(Boolean.FALSE), scopeAtBind, name);
+                assertFalse(CassandraExecutorBase.isPositionalSpParameters(), name);
+                assertNull(positionalSpThreadLocal().get(), name);
+            }
+
+            final IllegalStateException boom = new IllegalStateException("boom");
+            doThrow(boom).when(session).execute(any(Statement.class));
+            doThrow(boom).when(session).executeAsync(any(Statement.class));
+            assertThrows(RuntimeException.class, () -> executor.list(cls, select, Filters.eq("items", listValue)));
+            assertNull(positionalSpThreadLocal().get());
+            assertThrows(RuntimeException.class, () -> async.list(cls, select, Filters.eq("items", listValue)));
+            assertNull(positionalSpThreadLocal().get());
+        }
+    }
+
+    @Test
+    public void positionalSpScopeIsClearedAfterThrowAndRestoredAfterNesting() throws Exception {
+        assertFalse(CassandraExecutorBase.isPositionalSpParameters());
+
+        final RuntimeException boom = new RuntimeException("boom");
+        assertSame(boom, assertThrows(RuntimeException.class, () -> CassandraExecutorBase.withPositionalSpParameters(() -> {
+            assertTrue(CassandraExecutorBase.isPositionalSpParameters());
+            throw boom;
+        })));
+        assertFalse(CassandraExecutorBase.isPositionalSpParameters());
+        assertNull(positionalSpThreadLocal().get());
+
+        final String result = CassandraExecutorBase.withPositionalSpParameters(() -> {
+            assertSame(boom, assertThrows(RuntimeException.class, () -> CassandraExecutorBase.withPositionalSpParameters(() -> {
+                throw boom;
+            })));
+            assertTrue(CassandraExecutorBase.isPositionalSpParameters());
+
+            final String inner = CassandraExecutorBase.withPositionalSpParameters(() -> "inner");
+            assertTrue(CassandraExecutorBase.isPositionalSpParameters());
+
+            return inner;
+        });
+
+        assertEquals("inner", result);
+        assertFalse(CassandraExecutorBase.isPositionalSpParameters());
+        assertNull(positionalSpThreadLocal().get());
+
+        positionalSpThreadLocal().set(Boolean.FALSE);
+        try {
+            assertFalse(CassandraExecutorBase.isPositionalSpParameters());
+            assertEquals(1, (int) CassandraExecutorBase.withPositionalSpParameters(() -> 1));
+            assertNull(positionalSpThreadLocal().get());
+        } finally {
+            positionalSpThreadLocal().remove();
+        }
+    }
+
+    @Test
+    public void reentrantQueryInsideBindCallbackAndRowMappingRunsOutsidePositionalSpScope() {
+        final AtomicReference<Boolean> flagInsideBind = new AtomicReference<>();
+        final ColumnDefinitions tagVars = variableDefinitions(new String[] { "tags" }, DataTypes.listOf(DataTypes.TEXT));
+        final PreparedStatement prepared = mock(PreparedStatement.class);
+        when(prepared.getVariableDefinitions()).thenReturn(tagVars);
+        when(prepared.bind(any(Object[].class))).thenAnswer(inv -> {
+            flagInsideBind.set(CassandraExecutorBase.isPositionalSpParameters());
+            return mock(BoundStatement.class);
+        });
+        final CqlSession bindSession = sessionFor(CodecRegistry.DEFAULT, prepared);
+        final ResultSet emptyRs = mock(ResultSet.class);
+        when(emptyRs.iterator()).thenReturn(Collections.emptyIterator());
+        when(bindSession.execute(any(Statement.class))).thenReturn(emptyRs);
+
+        try (CassandraExecutor executor = new CassandraExecutor(bindSession)) {
+            executor.exists(SpEntity.class, Filters.eq("tags", List.of("a", "b")));
+            assertEquals(Boolean.FALSE, flagInsideBind.get());
+            assertFalse(CassandraExecutorBase.isPositionalSpParameters());
+        }
+
+        final CqlSession mappingSession = mockSession(CodecRegistry.DEFAULT);
+        when(mappingSession.prepare(anyString())).thenAnswer(inv -> {
+            final String cql = inv.getArgument(0);
+            final int markers = (int) cql.chars().filter(c -> c == '?').count();
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            final String[] names = new String[markers];
+            final DataType[] types = new DataType[markers];
+            for (int i = 0; i < markers; i++) {
+                names[i] = "v" + i;
+                types[i] = DataTypes.INT;
+            }
+            final ColumnDefinitions psVars = variableDefinitions(names, types);
+            when(ps.getVariableDefinitions()).thenReturn(psVars);
+            when(ps.bind(any(Object[].class))).thenAnswer(bindInv -> {
+                if (cql.contains("other")) {
+                    NESTED_SCOPE_BINDS.add(((Object[]) bindInv.getRawArguments()[0]).clone());
+                }
+                return mock(BoundStatement.class);
+            });
+            return ps;
+        });
+
+        final ResultSet rows = mock(ResultSet.class);
+        when(rows.one()).thenAnswer(inv -> row(definitions("id", "name"), 1, "x"));
+        final ResultSet values = mock(ResultSet.class);
+        when(values.one()).thenAnswer(inv -> row(definitions("name"), "{\"id\": 2, \"name\": \"y\"}"));
+        final AtomicReference<ResultSet> result = new AtomicReference<>(rows);
+        when(mappingSession.execute(any(Statement.class))).thenAnswer(inv -> result.get());
+
+        final CassandraExecutor executor = new CassandraExecutor(mappingSession);
+        try {
+            nestedScopeExecutor = executor;
+            NESTED_SCOPE_BINDS.clear();
+
+            assertEquals("x", executor.findFirst(ScopeProbe.class, Filters.eq("id", 1)).get().getName());
+            assertEquals(1, NESTED_SCOPE_BINDS.size());
+            assertArrayEquals(new Object[] { 1, 2 }, NESTED_SCOPE_BINDS.get(0));
+
+            NESTED_SCOPE_BINDS.clear();
+            assertEquals("x", executor.findFirst(ScopeProbe.class, List.of("id", "name"), Filters.eq("id", 1)).get().getName());
+            assertArrayEquals(new Object[] { 1, 2 }, NESTED_SCOPE_BINDS.get(0));
+
+            result.set(values);
+            NESTED_SCOPE_BINDS.clear();
+            assertEquals("y", executor.queryForSingleValue(ScopeProbe.class, ScopeProbe.class, "name", Filters.eq("id", 1)).get().getName());
+            assertArrayEquals(new Object[] { 1, 2 }, NESTED_SCOPE_BINDS.get(0));
+
+            NESTED_SCOPE_BINDS.clear();
+            assertEquals("y", executor.queryForSingleNonNull(ScopeProbe.class, ScopeProbe.class, "name", Filters.eq("id", 1)).get().getName());
+            assertArrayEquals(new Object[] { 1, 2 }, NESTED_SCOPE_BINDS.get(0));
+        } finally {
+            nestedScopeExecutor = null;
+            executor.close();
+        }
+    }
+
+    // ---- CqlBuilder, ParsedCql & CqlMapper regressions ----
+
+    @Test
+    public void cqlBuilderValidationOrderRejectionsAndDefensiveCopies() {
+        assertThrows(IllegalArgumentException.class, () -> new CqlBuilder.Dsl(null));
+        assertThrows(IllegalArgumentException.class, () -> CqlMapper.requireCqlMapperRoot(null, null));
+
+        final CqlBuilder closed = PSC.insert("id").into("users");
+        closed.build();
+        assertThrows(IllegalStateException.class, () -> closed.usingTTL(-1));
+        assertThrows(IllegalStateException.class, () -> closed.usingTimestamp((Date) null));
+        assertThrows(IllegalStateException.class, () -> closed.usingTimestamp(Long.MAX_VALUE));
+        assertThrows(IllegalStateException.class, () -> closed.from((String) null));
+        assertThrows(IllegalStateException.class, () -> closed.from((String[]) null));
+        assertThrows(IllegalStateException.class, () -> closed.from((Collection<String>) null));
+        assertThrows(IllegalStateException.class, () -> closed.from((Class<?>) null));
+
+        final CqlBuilder select = PSC.select("id").from("users");
+        assertThrows(IllegalStateException.class, () -> select.usingTTL(-1));
+        assertThrows(IllegalStateException.class, () -> select.usingTimestamp((Date) null));
+        assertEquals("SELECT id FROM users", select.build().query());
+
+        assertThrows(IllegalArgumentException.class, () -> PSC.delete(DeleteItem.class, Set.of("value")).from("items").where(Filters.eq("id", 1)).build());
+        assertEquals("DELETE value FROM items WHERE id = ?", PSC.delete(DeleteItem.class).from("items").where(Filters.eq("id", 1)).build().query());
+        assertEquals("DELETE FROM items WHERE id = ?", PSC.deleteFrom("items").where(Filters.eq("id", 1)).build().query());
+        assertThrows(IllegalArgumentException.class, () -> PSC.delete(KeyOnlyBase.class).from("items").where(Filters.eq("id", 1)).build());
+
+        final SqlDialect backtickDialect = SqlDialect.builder().identifierQuote(SqlDialect.IdentifierQuote.BACKTICK).build();
+        final SqlDialect mysqlDialect = SqlDialect.builder().productInfo(SqlDialect.ProductInfo.of("MySQL", "8.0")).build();
+        final SqlDialect cassandraDialect = SqlDialect.builder()
+                .productInfo(SqlDialect.ProductInfo.of("Apache Cassandra", "5.0"))
+                .identifierQuote(SqlDialect.IdentifierQuote.DOUBLE_QUOTE)
+                .build();
+        assertAll(() -> assertThrows(IllegalArgumentException.class, () -> CqlBuilder.Dsl.forDialect(backtickDialect)),
+                () -> assertThrows(IllegalArgumentException.class, () -> new CqlBuilder.Dsl(backtickDialect)),
+                () -> assertThrows(IllegalArgumentException.class, () -> CqlBuilder.Dsl.forDialect(mysqlDialect)),
+                () -> assertThrows(IllegalArgumentException.class, () -> new CqlBuilder.Dsl(mysqlDialect)),
+                () -> assertNotNull(CqlBuilder.Dsl.forDialect(cassandraDialect)),
+                () -> assertThrows(UnsupportedOperationException.class, () -> PSC.select("id").from("users").toSubQuery()));
+
+        final String selectWithLineComment = PSC.select("id")
+                .from("users")
+                .where(Filters.eq("id", 1))
+                .append(" // allow filtering in comment")
+                .allowFiltering()
+                .build()
+                .query();
+        assertEquals("SELECT id FROM users WHERE id = ? // allow filtering in comment\n ALLOW FILTERING", selectWithLineComment);
+
+        final String updateWithIfLineComment = PSC.update("users")
+                .set("name", "Ada")
+                .where(Filters.eq("id", 1))
+                .append(" // conditional")
+                .onlyIf(Filters.eq("name", "Old"))
+                .build()
+                .query();
+        assertEquals("UPDATE users SET name = ? WHERE id = ? // conditional\n IF name = ?", updateWithIfLineComment);
+
+        final List<String> callerCols = new ArrayList<>(List.of("firstName", "lastName"));
+        final CqlBuilder selectBuilder = PSC.select(callerCols);
+        callerCols.add("mutatedAfterStage");
+        assertEquals("SELECT first_name AS \"firstName\", last_name AS \"lastName\" FROM account", selectBuilder.from("account").build().query());
+
+        final Map<String, Object> callerProps = new LinkedHashMap<>();
+        callerProps.put("firstName", "Ada");
+        final CqlBuilder insertBuilder = PSC.insert(callerProps);
+        callerProps.put("lastName", "Lovelace");
+        final SP insertSp = insertBuilder.into("account").build();
+        assertEquals("INSERT INTO account (first_name) VALUES (?)", insertSp.query());
+        assertEquals(List.of("Ada"), insertSp.parameters());
+
+        final SP insertIntoSp = PSC.insertInto(AcronymKeyEntity.class, Collections.emptySet()).build();
+        assertTrue(insertIntoSp.query().startsWith("INSERT INTO acronym_key_entity ("), insertIntoSp.query());
+
+        try {
+            CassandraExecutorBase.registerKeys(RegisteredAcronymEntity.class, List.of("URLId"));
+            final String updateCql = PSC.update(RegisteredAcronymEntity.class).where(Filters.eq("urlId", "u1")).build().query();
+            assertEquals("UPDATE registered_acronym_entity SET label = ? WHERE url_id = ?", updateCql);
+        } finally {
+            CassandraExecutorBase.entityKeyNamesMap.remove(RegisteredAcronymEntity.class);
+        }
+    }
+
+    @Test
+    public void parsedCqlAndCqlMapperValidationStreamOwnershipAndXmlRoundTrip() throws Exception {
+        final ParsedCql withBackticks = ParsedCql.parse("UPDATE t SET l = [:a, :b], note = '`quoted`' WHERE id = :id");
+        assertEquals("UPDATE t SET l = [?, ?], note = '`quoted`' WHERE id = ?", withBackticks.parameterizedCql());
+        assertEquals(Map.of(0, "a", 1, "b", 2, "id"), withBackticks.namedParameters());
+
+        final ParsedCql keepCommentsIbatis = ParsedCql
+                .parse("-- Keep comments\nUPDATE t SET m = m + { #{k /* inline meta */, jdbcType=TEXT}:#{v} } WHERE id = #{id}");
+        assertEquals(3, keepCommentsIbatis.parameterCount());
+        assertEquals(Map.of(0, "k", 1, "v", 2, "id"), keepCommentsIbatis.namedParameters());
+        assertFalse(keepCommentsIbatis.parameterizedCql().contains("#{"));
+
+        final ParsedCql escapedNamed = ParsedCql.parse("SELECT * FROM t WHERE a = :\"x\\y\" AND b = :'m\\n'");
+        assertEquals("SELECT * FROM t WHERE a = ? AND b = ?", escapedNamed.parameterizedCql());
+        assertEquals(Map.of(0, "\"x\\y\"", 1, "'m\\n'"), escapedNamed.namedParameters());
+
+        final ParsedCql escapedIbatis = ParsedCql.parse("SELECT * FROM t WHERE a = #{\"x\\y\"} AND b = #{map['m\\n']}");
+        assertEquals("SELECT * FROM t WHERE a = ? AND b = ?", escapedIbatis.parameterizedCql());
+        assertEquals(Map.of(0, "\"x\\y\"", 1, "map['m\\n']"), escapedIbatis.namedParameters());
+
+        assertThrows(IllegalArgumentException.class, () -> CqlMapper.loadFrom(new File("target/cassandra-missing-mapper.xml"), null));
+        final IllegalArgumentException emptyId = assertThrows(IllegalArgumentException.class, () -> new CqlMapper().add("", (ParsedCql) null));
+        assertTrue(emptyId.getMessage().contains("id"));
+
+        final TrackingInputStream validStream = new TrackingInputStream("<cqlMapper><cql id='find'>SELECT * FROM items</cql></cqlMapper>");
+        assertEquals(1, CqlMapper.loadFrom(validStream).size());
+        assertFalse(validStream.closed);
+
+        final TrackingInputStream invalidStream = new TrackingInputStream("<cqlMapper><cql>");
+        assertThrows(ParsingException.class, () -> CqlMapper.loadFrom(invalidStream));
+        assertFalse(invalidStream.closed);
+
+        final CqlMapper mapper = new CqlMapper();
+        mapper.add("qNullAttrs", "SELECT * FROM users WHERE id = ?", null);
+        mapper.add("qEmptyAttrs", "SELECT * FROM users WHERE name = ?", Collections.emptyMap());
+        mapper.add("qWithAttrs", "SELECT * FROM users WHERE age = ?", Map.of("timeout", "1500"));
+
+        final Field attrsMapField = CqlMapper.class.getDeclaredField("attrsMap");
+        attrsMapField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        final Map<String, Map<String, String>> internalAttrs = (Map<String, Map<String, String>>) attrsMapField.get(mapper);
+        assertEquals(1, internalAttrs.size());
+        assertTrue(internalAttrs.containsKey("qWithAttrs"));
+        assertSame(ImmutableMap.empty(), mapper.getAttributes("qNullAttrs"));
+        assertSame(ImmutableMap.empty(), mapper.getAttributes("qEmptyAttrs"));
+        assertNull(mapper.getAttributes("unknownId"));
+
+        final ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        mapper.saveTo(baos);
+        final CqlMapper reloaded = CqlMapper.loadFrom(new ByteArrayInputStream(baos.toByteArray()));
+        assertEquals(mapper, reloaded);
+        assertEquals("1500", reloaded.getAttributes("qWithAttrs").get("timeout"));
+        assertTrue(reloaded.getAttributes("qEmptyAttrs").isEmpty());
+    }
+
+    // ---- helpers and fixtures ----
+
+    private static CqlSession mockSession(final CodecRegistry registry) {
         final CqlSession session = mock(CqlSession.class);
-        final com.datastax.oss.driver.api.core.context.DriverContext context = mock(com.datastax.oss.driver.api.core.context.DriverContext.class);
-        final CodecRegistry readOnlyRegistry = mock(CodecRegistry.class);
+        final DriverContext context = mock(DriverContext.class);
         when(session.getContext()).thenReturn(context);
-        when(context.getCodecRegistry()).thenReturn(readOnlyRegistry);
-
-        final CassandraExecutor readOnlyExecutor = new CassandraExecutor(session);
-        assertThrows(IllegalStateException.class, () -> readOnlyExecutor.registerTypeCodec(TestEntity.class));
+        when(context.getCodecRegistry()).thenReturn(registry);
+        return session;
     }
 
-    @Test
-    public void testSession() {
-        assertEquals(mockSession, executor.session());
-    }
-
-    // abacus-common 8.x N.convert maps ByteBuffer -> byte[] to null and byte[] -> ByteBuffer to a buffer whose
-    // position == limit, and PropInfo.setPropValue(ByteBuffer into a byte[] property) stores null. Every BLOB
-    // read into a byte[] target therefore came back null, and a byte[] bound to a BLOB marker was sent as an
-    // empty blob.
-
-    @Test
-    public void testSliceN_bindByteArrayToBlobMarkerKeepsAllBytes() {
-        final String query = "SELECT * FROM slice_n_blobs WHERE data = ?";
-        final Object[][] bound = new Object[1][];
-        when(mockSession.prepare(query)).thenReturn(mockPreparedStatement);
-        when(mockPreparedStatement.getVariableDefinitions()).thenReturn(mockColumnDefinitions);
-        when(mockColumnDefinitions.size()).thenReturn(1);
-        when(mockColumnDefinitions.get(0)).thenReturn(mockColumnDef);
-        when(mockColumnDef.getType()).thenReturn(mockDataType);
-        when(mockDataType.getProtocolCode()).thenReturn(ProtocolConstants.DataType.BLOB);
-        when(mockCodecRegistry.codecFor(mockDataType)).thenReturn(mockTypeCodec);
-        when(mockPreparedStatement.bind(any(Object[].class))).thenAnswer(invocation -> {
-            bound[0] = (Object[]) invocation.getRawArguments()[0];
-            return mockBoundStatement;
+    private static CqlSession mockMapEntitySession(final List<String> preparedQueries) {
+        final CqlSession session = mockSession(CodecRegistry.DEFAULT);
+        when(session.prepare(anyString())).thenAnswer(inv -> {
+            final String query = inv.getArgument(0);
+            preparedQueries.add(query);
+            final ParsedCql parsedCql = ParsedCql.parse(query);
+            final Map<Integer, String> names = parsedCql.namedParameters();
+            final String[] varNames = new String[parsedCql.parameterCount()];
+            final DataType[] varTypes = new DataType[parsedCql.parameterCount()];
+            for (int i = 0; i < parsedCql.parameterCount(); i++) {
+                varNames[i] = names.getOrDefault(i, "p" + i);
+                varTypes[i] = DataTypes.TEXT;
+            }
+            final ColumnDefinitions stmtVars = variableDefinitions(varNames, varTypes);
+            final PreparedStatement statement = mock(PreparedStatement.class);
+            when(statement.getVariableDefinitions()).thenReturn(stmtVars);
+            when(statement.bind(any(Object[].class))).thenReturn(mock(BoundStatement.class));
+            when(statement.bind()).thenReturn(mock(BoundStatement.class));
+            return statement;
         });
 
-        executor.prepareStatement(query, new byte[] { 1, 2, 3 });
-
-        assertEquals(1, bound[0].length);
-        assertEquals(ByteBuffer.wrap(new byte[] { 1, 2, 3 }), bound[0][0]);
-        assertEquals(3, ((ByteBuffer) bound[0][0]).remaining());
+        final ResultSet resultSet = mock(ResultSet.class);
+        when(resultSet.iterator()).thenAnswer(inv -> Collections.emptyIterator());
+        when(resultSet.one()).thenReturn(null);
+        when(resultSet.all()).thenReturn(List.of());
+        when(resultSet.getColumnDefinitions()).thenReturn(mock(ColumnDefinitions.class));
+        when(session.execute(any(Statement.class))).thenReturn(resultSet);
+        return session;
     }
 
-    @Test
-    public void testSliceN_readOnlyPropertyInheritedFromEntitySuperclassIsSkippedOnRead() {
-        // abacus-common 8.1.0 lists a getter-only property inherited from an @Entity superclass, so the generated
-        // INSERT/SELECT include its column; reading it back used to fail the whole row with UnsupportedOperationException
-        // (reproduced against a live Cassandra through list/findFirst/gett/stream).
-        final ColumnDefinitions cols = mock(ColumnDefinitions.class);
-        final ColumnDefinition nameCol = mock(ColumnDefinition.class);
-        final ColumnDefinition displayCol = mock(ColumnDefinition.class);
-        when(cols.size()).thenReturn(2);
-        when(cols.get(0)).thenReturn(nameCol);
-        when(cols.get(1)).thenReturn(displayCol);
-        when(nameCol.getName()).thenReturn(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("name"));
-        when(displayCol.getName()).thenReturn(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("display"));
-        when(mockRow.getColumnDefinitions()).thenReturn(cols);
-        when(mockRow.getObject(0)).thenReturn("n1");
-
-        final SliceNReadOnlyChild entity = CassandraExecutor.toEntity(mockRow, SliceNReadOnlyChild.class);
-        assertEquals("n1", entity.getName());
-        assertEquals("computed", entity.getDisplay());
-        org.mockito.Mockito.verify(mockRow, org.mockito.Mockito.never()).getObject(1);
-
-        // Same for a UDT decoded into such a bean.
-        final com.datastax.oss.driver.api.core.type.UserDefinedType userType = new com.datastax.oss.driver.internal.core.type.DefaultUserDefinedType(
-                com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("ks"), com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("ro_type"),
-                false,
-                List.of(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("name"),
-                        com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("display")),
-                List.of(com.datastax.oss.driver.api.core.type.DataTypes.TEXT, com.datastax.oss.driver.api.core.type.DataTypes.TEXT));
-        final CassandraExecutor.UDTCodec<SliceNReadOnlyChild> beanCodec = CassandraExecutor.UDTCodec.create(userType, SliceNReadOnlyChild.class);
-        final SliceNReadOnlyChild source = new SliceNReadOnlyChild();
-        source.setName("n2");
-
-        final SliceNReadOnlyChild decoded = beanCodec.decode(beanCodec.encode(source, ProtocolVersion.V4), ProtocolVersion.V4);
-        assertEquals("n2", decoded.getName());
+    private static void assertPrepared(final List<String> preparedQueries, final String expected) {
+        assertTrue(preparedQueries.contains(expected), () -> "expected " + expected + " in " + preparedQueries);
+        assertFalse(preparedQueries.stream().anyMatch(q -> q.contains("empty")), () -> "a getter-derived 'empty' column in " + preparedQueries);
     }
 
-    @Test
-    public void testSliceN_singleBeanLikeValueTypeParameterIsBoundPositionally() {
-        // Beans.isBeanClass is true for value types such as GregorianCalendar (Calendar.getInstance()) and ByteBuffer, so a
-        // single such value was read as a named-parameter bean ("Missing required parameter: 'ts'"), although the same value
-        // among two or more positional parameters is converted to the column's Java type and bound.
-        final MutableCodecRegistry registry = new com.datastax.oss.driver.internal.core.type.codec.registry.DefaultCodecRegistry("bean-like-value-test");
-        when(mockSession.getContext().getCodecRegistry()).thenReturn(registry);
-        final CassandraExecutor codecExecutor = new CassandraExecutor(mockSession);
-        final String query = "SELECT * FROM ev WHERE ts = ?";
-        when(mockSession.prepare(query)).thenReturn(mockPreparedStatement);
-        when(mockPreparedStatement.getVariableDefinitions()).thenReturn(mockColumnDefinitions);
-        when(mockColumnDefinitions.size()).thenReturn(1);
-        when(mockColumnDefinitions.get(0)).thenReturn(mockColumnDef);
-        org.mockito.Mockito.lenient().when(mockColumnDef.getName()).thenReturn(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("ts"));
-        when(mockColumnDef.getType()).thenReturn(com.datastax.oss.driver.api.core.type.DataTypes.TIMESTAMP);
-        final Object[][] bound = new Object[1][];
-        when(mockPreparedStatement.bind(any(Object[].class))).thenAnswer(invocation -> {
-            bound[0] = (Object[]) invocation.getRawArguments()[0];
-            return mockBoundStatement;
+    private static void checkKeyspaceSwitch(final ProtocolVersion version) {
+        final PreparedStatement ks1Stmt = mock(PreparedStatement.class);
+        final PreparedStatement ks2Stmt = mock(PreparedStatement.class);
+        final BoundStatement bound1 = mock(BoundStatement.class);
+        final BoundStatement bound2 = mock(BoundStatement.class);
+        final ColumnDefinitions emptyVars1 = variableDefinitions(new String[0]);
+        final ColumnDefinitions emptyVars2 = variableDefinitions(new String[0]);
+        when(ks1Stmt.getVariableDefinitions()).thenReturn(emptyVars1);
+        when(ks2Stmt.getVariableDefinitions()).thenReturn(emptyVars2);
+        when(ks1Stmt.bind()).thenReturn(bound1);
+        when(ks2Stmt.bind()).thenReturn(bound2);
+        when(ks1Stmt.bind(any(Object[].class))).thenReturn(bound1);
+        when(ks2Stmt.bind(any(Object[].class))).thenReturn(bound2);
+
+        final AtomicReference<Optional<CqlIdentifier>> currentKeyspace = new AtomicReference<>(Optional.of(CqlIdentifier.fromInternal("ks1")));
+        final CqlSession session = sessionFor(CodecRegistry.DEFAULT, ks1Stmt);
+        when(session.getKeyspace()).thenAnswer(inv -> currentKeyspace.get());
+        when(session.getContext().getProtocolVersion()).thenReturn(version);
+        final Map<DefaultPrepareRequest, PreparedStatement> cache = new LinkedHashMap<>();
+        when(session.prepare(any(SimpleStatement.class))).thenAnswer(inv -> {
+            final SimpleStatement statement = inv.getArgument(0);
+            final CqlIdentifier active = currentKeyspace.get().orElseThrow();
+            if (version == ProtocolVersion.V4) {
+                assertNull(statement.getKeyspace());
+                assertEquals(active, statement.getRoutingKeyspace());
+            } else {
+                assertEquals(active, statement.getKeyspace());
+            }
+            return cache.computeIfAbsent(new DefaultPrepareRequest(statement), key -> "ks1".equals(active.asInternal()) ? ks1Stmt : ks2Stmt);
         });
-        final java.util.Calendar calendar = java.util.Calendar.getInstance();
-        calendar.setTimeInMillis(1_600_000_000_000L);
 
-        assertSame(mockBoundStatement, codecExecutor.prepareStatement(query, calendar));
+        try (CassandraExecutor executor = new CassandraExecutor(session)) {
+            final String query = "SELECT * FROM items";
+            assertSame(bound1, executor.prepareStatement(query));
+            assertSame(bound1, executor.prepareStatement(query));
+            currentKeyspace.set(Optional.of(CqlIdentifier.fromInternal("ks2")));
+            assertSame(bound2, executor.prepareStatement(query));
+            assertSame(bound2, executor.prepareStatement(query));
+            currentKeyspace.set(Optional.of(CqlIdentifier.fromInternal("ks1")));
+            assertSame(bound1, executor.prepareStatement(query));
+            verify(session, times(2)).prepare(any(SimpleStatement.class));
+            assertEquals(2, cache.size());
 
-        assertEquals(1, bound[0].length);
-        assertEquals(java.time.Instant.ofEpochMilli(1_600_000_000_000L), bound[0][0]);
-    }
+            assertSame(ks1Stmt, executor.prepare(query));
+            assertEquals(2, cache.size());
 
-    @Test
-    public void testSliceN_sortedMapWithNonStringKeysForSingleNamedMarkerIsBoundAsValue() {
-        // The named-container check probed the Map with the marker's String name; a TreeMap<Integer, String> (the value
-        // of a map<int, text> column) threw ClassCastException from containsKey instead of being bound as the value.
-        final MutableCodecRegistry registry = new com.datastax.oss.driver.internal.core.type.codec.registry.DefaultCodecRegistry("sorted-map-test");
-        when(mockSession.getContext().getCodecRegistry()).thenReturn(registry);
-        final CassandraExecutor codecExecutor = new CassandraExecutor(mockSession);
-        final String namedQuery = "UPDATE t SET m = :m WHERE id = 1";
-        final String positionalQuery = "UPDATE t SET m = ? WHERE id = 1";
-        when(mockSession.prepare(positionalQuery)).thenReturn(mockPreparedStatement);
-        when(mockPreparedStatement.getVariableDefinitions()).thenReturn(mockColumnDefinitions);
-        when(mockColumnDefinitions.size()).thenReturn(1);
-        when(mockColumnDefinitions.get(0)).thenReturn(mockColumnDef);
-        when(mockColumnDef.getType()).thenReturn(com.datastax.oss.driver.api.core.type.DataTypes.mapOf(com.datastax.oss.driver.api.core.type.DataTypes.INT,
-                com.datastax.oss.driver.api.core.type.DataTypes.TEXT));
-        final Object[][] bound = new Object[1][];
-        when(mockPreparedStatement.bind(any(Object[].class))).thenAnswer(invocation -> {
-            bound[0] = (Object[]) invocation.getRawArguments()[0];
-            return mockBoundStatement;
-        });
-        final java.util.TreeMap<Integer, String> columnValue = new java.util.TreeMap<>(Map.of(1, "a"));
-
-        codecExecutor.prepareStatement(namedQuery, columnValue);
-
-        assertEquals(1, bound[0].length);
-        assertSame(columnValue, bound[0][0]);
-    }
-
-    @Test
-    public void testSliceN_timeColumnWithFractionalSecondReadsIntoSqlTime() {
-        // A CQL time value has nanosecond precision and the driver decodes it as a LocalTime. The abacus conversion to
-        // java.sql.Time goes through the text "01:02:03.456" and rejects the fractional second, so reading such a value into
-        // a java.sql.Time property/target failed the whole row (so did a time on a whole minute, "01:02"; other whole seconds
-        // converted fine).
-        final java.time.LocalTime localTime = java.time.LocalTime.of(1, 2, 3, 456_789_000);
-        final long expectedMillis = java.sql.Time.valueOf(java.time.LocalTime.of(1, 2, 3)).getTime() + 456;
-        final ColumnDefinitions cols = mock(ColumnDefinitions.class);
-        final ColumnDefinition timeCol = mock(ColumnDefinition.class);
-        when(cols.size()).thenReturn(1);
-        when(cols.get(0)).thenReturn(timeCol);
-        when(timeCol.getName()).thenReturn(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("t"));
-        when(mockRow.getColumnDefinitions()).thenReturn(cols);
-        when(mockRow.getObject(0)).thenReturn(localTime);
-
-        assertEquals(expectedMillis, CassandraExecutor.toEntity(mockRow, SliceNTimeBean.class).getT().getTime());
-
-        // Single-value targets (findFirst/gett/list/queryForSingleValue) convert through the same helper.
-        when(mockResultSet.getColumnDefinitions()).thenReturn(cols);
-        when(mockResultSet.iterator()).thenAnswer(invocation -> List.of(mockRow).iterator());
-        assertEquals(expectedMillis, CassandraExecutor.toList(mockResultSet, java.sql.Time.class).get(0).getTime());
-
-        // A UDT time field decoded into a java.sql.Time bean property.
-        final com.datastax.oss.driver.api.core.type.UserDefinedType userType = new com.datastax.oss.driver.internal.core.type.DefaultUserDefinedType(
-                com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("ks"), com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("time_type"),
-                false, List.of(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("t")),
-                List.of(com.datastax.oss.driver.api.core.type.DataTypes.TIME));
-        final CassandraExecutor.UDTCodec<Map> mapCodec = CassandraExecutor.UDTCodec.create(userType, Map.class);
-        final CassandraExecutor.UDTCodec<SliceNTimeBean> beanCodec = CassandraExecutor.UDTCodec.create(userType, SliceNTimeBean.class);
-        final ByteBuffer bytes = mapCodec.encode(Map.of("t", localTime), ProtocolVersion.V4);
-
-        assertEquals(expectedMillis, beanCodec.decode(bytes, ProtocolVersion.V4).getT().getTime());
-    }
-
-    @Test
-    public void testSliceN_udtCodecUnsupportedJavaTypeMessageNamesTheClass() {
-        // The message concatenated the Class object, rendering "Invalid Java class type: class java.lang.String".
-        final com.datastax.oss.driver.api.core.type.UserDefinedType userType = new com.datastax.oss.driver.internal.core.type.DefaultUserDefinedType(
-                com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("ks"), com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("msg_type"),
-                false, List.of(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("v")), List.of(com.datastax.oss.driver.api.core.type.DataTypes.INT));
-        final CassandraExecutor.UDTCodec<String> stringCodec = CassandraExecutor.UDTCodec.create(userType, String.class);
-        final CassandraExecutor.UDTCodec<Map> mapCodec = CassandraExecutor.UDTCodec.create(userType, Map.class);
-        final ByteBuffer bytes = mapCodec.encode(Map.of("v", 1), ProtocolVersion.V4);
-
-        final IllegalArgumentException encodeError = assertThrows(IllegalArgumentException.class, () -> stringCodec.encode("x", ProtocolVersion.V4));
-        final IllegalArgumentException decodeError = assertThrows(IllegalArgumentException.class, () -> stringCodec.decode(bytes, ProtocolVersion.V4));
-
-        for (final IllegalArgumentException e : List.of(encodeError, decodeError)) {
-            assertTrue(e.getMessage().startsWith("Invalid Java class type: java.lang.String."), e.getMessage());
+            final String longQuery = query + " WHERE name = '" + "x".repeat(CassandraExecutorBase.POOLABLE_LENGTH) + "'";
+            assertSame(bound1, executor.prepareStatement(longQuery));
+            currentKeyspace.set(Optional.of(CqlIdentifier.fromInternal("ks2")));
+            assertSame(bound2, executor.prepareStatement(longQuery));
+            assertEquals(4, cache.size());
         }
     }
 
-    @Test
-    public void testStringCodecHonorsCqlLiteralAndNullContracts() {
-        final CassandraExecutor.StringCodec<TestEntity> codec = new CassandraExecutor.StringCodec<>(TestEntity.class);
-        final TestEntity entity = new TestEntity();
-        entity.setId(11L);
-        entity.setName("O'Brien");
+    private static void assertNoRetainedPools(final Class<?> executorClass, final Runnable... constructorAttempts) throws Exception {
+        Class.forName(executorClass.getName(), true, executorClass.getClassLoader());
+        PoolFactory.createKeyedObjectPool(1, 0).close();
+        final List<KeyedObjectPool<?, ?>> created = new ArrayList<>();
 
-        final String literal = codec.format(entity);
-        assertTrue(literal.startsWith("'") && literal.endsWith("'"), literal);
-        assertEquals(entity.getName(), codec.parse(literal).getName());
-
-        final ByteBuffer encodedNull = codec.encode(null, ProtocolVersion.DEFAULT);
-        assertNull(encodedNull);
-        assertNull(codec.decode(null, ProtocolVersion.DEFAULT));
-    }
-
-    @Test
-    public void testUDTCodec() {
-        // Test UDTCodec creation
-        com.datastax.oss.driver.api.core.type.UserDefinedType mockUDT = mock(com.datastax.oss.driver.api.core.type.UserDefinedType.class);
-
-        CassandraExecutor.UDTCodec<TestEntity> codec = CassandraExecutor.UDTCodec.create(mockUDT, TestEntity.class);
-        assertNotNull(codec);
-
-        // Test with Collection
-        CassandraExecutor.UDTCodec<List> listCodec = CassandraExecutor.UDTCodec.create(mockUDT, List.class);
-        assertNotNull(listCodec);
-
-        // Test with Map
-        CassandraExecutor.UDTCodec<Map> mapCodec = CassandraExecutor.UDTCodec.create(mockUDT, Map.class);
-        assertNotNull(mapCodec);
-    }
-
-    @Test
-    public void testVerifyCS_timeColumnReadsIntoSqlTimeOnEveryReadPath() {
-        // N.convert(LocalTime, java.sql.Time) parses the LocalTime's text, so it failed for a fractional second AND for a
-        // time on a whole minute ("00:00", "12:00"); every read path into a java.sql.Time target must convert it.
-        final ColumnDefinitions cols = mock(ColumnDefinitions.class);
-        final ColumnDefinition timeCol = mock(ColumnDefinition.class);
-        org.mockito.Mockito.lenient().when(cols.size()).thenReturn(1);
-        org.mockito.Mockito.lenient().when(cols.get(0)).thenReturn(timeCol);
-        org.mockito.Mockito.lenient().when(timeCol.getName()).thenReturn(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("t"));
-        final com.datastax.oss.driver.api.core.type.UserDefinedType userType = new com.datastax.oss.driver.internal.core.type.DefaultUserDefinedType(
-                com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("ks"),
-                com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("verify_cs_time"), false,
-                List.of(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("t")), List.of(com.datastax.oss.driver.api.core.type.DataTypes.TIME));
-        final CassandraExecutor.UDTCodec<Map> mapCodec = CassandraExecutor.UDTCodec.create(userType, Map.class);
-        final CassandraExecutor.UDTCodec<SliceNTimeBean> beanCodec = CassandraExecutor.UDTCodec.create(userType, SliceNTimeBean.class);
-        when(mockSession.prepare(anyString())).thenReturn(mockPreparedStatement);
-        when(mockPreparedStatement.bind(any(Object[].class))).thenReturn(mockBoundStatement);
-
-        for (final java.time.LocalTime localTime : List.of(java.time.LocalTime.of(1, 2, 3, 456_789_000), java.time.LocalTime.MIDNIGHT, java.time.LocalTime.NOON,
-                java.time.LocalTime.MAX, java.time.LocalTime.of(1, 2, 3))) {
-            final long expected = java.sql.Time.valueOf(localTime.withNano(0)).getTime() + localTime.getNano() / 1_000_000;
-            final Row row = mock(Row.class);
-            org.mockito.Mockito.lenient().when(row.getColumnDefinitions()).thenReturn(cols);
-            org.mockito.Mockito.lenient().when(row.getObject(0)).thenReturn(localTime);
-            final ResultSet resultSet = mock(ResultSet.class);
-            org.mockito.Mockito.lenient().when(resultSet.getColumnDefinitions()).thenReturn(cols);
-            org.mockito.Mockito.lenient().when(resultSet.one()).thenReturn(row);
-            org.mockito.Mockito.lenient().when(resultSet.iterator()).thenAnswer(invocation -> List.of(row).iterator());
-            when(mockSession.execute(any(Statement.class))).thenReturn(resultSet);
-
-            assertEquals(expected, CassandraExecutor.toEntity(row, SliceNTimeBean.class).getT().getTime(), localTime::toString); // bean property
-            assertEquals(expected, CassandraExecutor.toList(resultSet, java.sql.Time.class).get(0).getTime(), localTime::toString); // row mapper
-            assertEquals(expected, CassandraExecutor.toList(resultSet, java.sql.Time[].class).get(0)[0].getTime(), localTime::toString); // typed array
-            assertEquals(expected, executor.fetchOnlyOne(java.sql.Time.class, resultSet).getTime(), localTime::toString); // readRow
-            assertEquals(expected, executor.fetchOnlyOne(java.sql.Time[].class, resultSet)[0].getTime(), localTime::toString);
-            assertEquals(expected, ((java.sql.Time) CassandraExecutor.extractData(resultSet, SliceNTimeBean.class).getColumn("t").get(0)).getTime(),
-                    localTime::toString);
-            assertEquals(expected, executor.readFirstColumn(row, java.sql.Time.class).getTime(), localTime::toString); // async single value
-            assertEquals(expected, executor.queryForSingleValue(java.sql.Time.class, "SELECT t FROM times").get().getTime(), localTime::toString);
-            assertEquals(expected, beanCodec.decode(mapCodec.encode(Map.of("t", localTime), ProtocolVersion.V4), ProtocolVersion.V4).getT().getTime(),
-                    localTime::toString); // UDT field
-
-            // A LocalTime target keeps the driver value.
-            assertSame(localTime, CassandraExecutor.toList(resultSet, java.time.LocalTime.class).get(0));
+        try (MockedStatic<PoolFactory> factory = mockStatic(PoolFactory.class, invocation -> {
+            final Object result = Mockito.CALLS_REAL_METHODS.answer(invocation);
+            if (invocation.getMethod().getName().equals("createKeyedObjectPool") && invocation.getArguments().length == 2) {
+                created.add((KeyedObjectPool<?, ?>) result);
+            }
+            return result;
+        })) {
+            for (final Runnable attempt : constructorAttempts) {
+                assertThrows(RuntimeException.class, attempt::run);
+            }
+            assertEquals(0L, created.stream().filter(pool -> !pool.isClosed()).count(),
+                    "Failed constructors must not leave pools retained by eviction tasks and shutdown hooks");
+        } finally {
+            for (final KeyedObjectPool<?, ?> pool : created) {
+                pool.close();
+            }
         }
     }
 
-    private void stubSingleBigintParameter() {
-        when(mockPreparedStatement.getVariableDefinitions()).thenReturn(mockColumnDefinitions);
-        when(mockColumnDefinitions.size()).thenReturn(1);
-        when(mockColumnDefinitions.get(0)).thenReturn(mockColumnDef);
-        when(mockColumnDef.getType()).thenReturn(mockDataType);
-        when(mockDataType.getProtocolCode()).thenReturn(ProtocolConstants.DataType.BIGINT);
+    private static Row row(final ColumnDefinitions columns, final Object... values) {
+        final Row row = mock(Row.class);
+        when(row.getColumnDefinitions()).thenReturn(columns);
+        for (int i = 0; i < values.length; i++) {
+            when(row.getObject(i)).thenReturn(values[i]);
+        }
+        return row;
     }
 
-    public static class SliceNBlobEntity {
-        private byte[] data;
+    private static ResultSet singleRowResultSet(final String colName, final Object value) {
+        final ColumnDefinitions cols = definitions(colName);
+        final Row r = row(cols, value);
+        final ResultSet rs = mock(ResultSet.class);
+        when(rs.getColumnDefinitions()).thenReturn(cols);
+        when(rs.one()).thenReturn(r);
+        when(rs.iterator()).thenAnswer(inv -> List.of(r).iterator());
+        return rs;
+    }
 
-        public byte[] getData() {
-            return data;
+    private static AsyncResultSet asyncPage(final ResultSet rs) {
+        final Row r = rs.one();
+        final ColumnDefinitions defs = r.getColumnDefinitions();
+        final AsyncResultSet asyncRs = mock(AsyncResultSet.class);
+        when(asyncRs.currentPage()).thenReturn(List.of(r));
+        when(asyncRs.getColumnDefinitions()).thenReturn(defs);
+        return asyncRs;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static ThreadLocal<Boolean> positionalSpThreadLocal() throws ReflectiveOperationException {
+        final Field field = CassandraExecutorBase.class.getDeclaredField("POSITIONAL_SP_PARAMETERS");
+        field.setAccessible(true);
+        return (ThreadLocal<Boolean>) field.get(null);
+    }
+
+    private static final class TrackingInputStream extends ByteArrayInputStream {
+        private boolean closed;
+
+        TrackingInputStream(final String xml) {
+            super(xml.getBytes(StandardCharsets.UTF_8));
         }
 
-        public void setData(byte[] data) {
-            this.data = data;
+        @Override
+        public void close() {
+            closed = true;
         }
     }
 
-    @com.landawn.abacus.annotation.Entity
-    public static class SliceNReadOnlyBase {
-        public String getDisplay() {
-            return "computed";
+    public static class TestEntity {
+        @Id
+        private Long id;
+        private String name;
+        @Column("order_count")
+        private Integer orderCount;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public Integer getOrderCount() {
+            return orderCount;
+        }
+
+        public void setOrderCount(final Integer orderCount) {
+            this.orderCount = orderCount;
         }
     }
 
-    public static class SliceNReadOnlyChild extends SliceNReadOnlyBase {
+    public static class KeylessEntity {
         private String name;
 
         public String getName() {
@@ -1383,132 +1638,294 @@ public class CassandraExecutorTest extends TestBase {
         }
     }
 
-    public static class SliceNTimeBean {
-        private java.sql.Time t;
+    public static class StringKeyEntity {
+        @Id
+        private String code;
 
-        public java.sql.Time getT() {
-            return t;
+        public StringKeyEntity() {
         }
 
-        public void setT(final java.sql.Time t) {
-            this.t = t;
+        public StringKeyEntity(final String code) {
+            this.code = code;
+        }
+
+        public String getCode() {
+            return code;
+        }
+
+        public void setCode(final String code) {
+            this.code = code;
         }
     }
 
-    // ---- 2026-10-02 sliceN end ----
+    public static class CompositeKeyEntity {
+        @Id
+        private String userId;
+        @Id
+        private String sessionId;
 
-    // ---- 2026-10-02 verifyCS ----
-
-    public record VerifyCSKey(Long id, String name) {
-    }
-
-    /** Stubs {@code mockSession.prepare(query)} with the given variables; element 0 of the result receives the bound values. */
-    private Object[][] verifyCSPrepare(final String query, final Object... namesAndTypes) {
-        final PreparedStatement preparedStatement = mock(PreparedStatement.class);
-        final ColumnDefinitions variables = mock(ColumnDefinitions.class);
-        final Object[][] bound = new Object[1][];
-        org.mockito.Mockito.lenient().when(mockSession.prepare(query)).thenReturn(preparedStatement);
-        org.mockito.Mockito.lenient().when(preparedStatement.getVariableDefinitions()).thenReturn(variables);
-        org.mockito.Mockito.lenient().when(variables.size()).thenReturn(namesAndTypes.length / 2);
-
-        for (int i = 0; i < namesAndTypes.length; i += 2) {
-            final ColumnDefinition variable = mock(ColumnDefinition.class);
-            org.mockito.Mockito.lenient().when(variables.get(i / 2)).thenReturn(variable);
-            org.mockito.Mockito.lenient()
-                    .when(variable.getName())
-                    .thenReturn(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal((String) namesAndTypes[i]));
-            org.mockito.Mockito.lenient().when(variable.getType()).thenReturn((DataType) namesAndTypes[i + 1]);
+        public String getUserId() {
+            return userId;
         }
 
-        org.mockito.Mockito.lenient().when(preparedStatement.bind(any(Object[].class))).thenAnswer(invocation -> {
-            bound[0] = (Object[]) invocation.getRawArguments()[0];
-            return mockBoundStatement;
-        });
-
-        return bound;
-    }
-
-    // ---- 2026-10-02 verifyCS end ----
-
-    // ---- 2026-10-04 coverageCS ----
-
-    /** A result set over single-column {@code time} rows holding the driver's LocalTime values. */
-    private static ResultSet coverageCSTimeResultSet(final java.time.LocalTime... times) {
-        final ColumnDefinitions cols = mock(ColumnDefinitions.class);
-        final ColumnDefinition timeCol = mock(ColumnDefinition.class);
-        org.mockito.Mockito.lenient().when(cols.size()).thenReturn(1);
-        org.mockito.Mockito.lenient().when(cols.get(0)).thenReturn(timeCol);
-        org.mockito.Mockito.lenient().when(timeCol.getName()).thenReturn(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("t"));
-        final List<Row> rows = new java.util.ArrayList<>();
-
-        for (final java.time.LocalTime time : times) {
-            final Row row = mock(Row.class);
-            org.mockito.Mockito.lenient().when(row.getColumnDefinitions()).thenReturn(cols);
-            org.mockito.Mockito.lenient().when(row.getObject(0)).thenReturn(time);
-            rows.add(row);
+        public void setUserId(final String userId) {
+            this.userId = userId;
         }
 
-        final ResultSet resultSet = mock(ResultSet.class);
-        org.mockito.Mockito.lenient().when(resultSet.getColumnDefinitions()).thenReturn(cols);
-        org.mockito.Mockito.lenient().when(resultSet.iterator()).thenAnswer(invocation -> rows.iterator());
-        org.mockito.Mockito.lenient().when(resultSet.one()).thenReturn(rows.isEmpty() ? null : rows.get(0));
+        public String getSessionId() {
+            return sessionId;
+        }
 
-        return resultSet;
+        public void setSessionId(final String sessionId) {
+            this.sessionId = sessionId;
+        }
     }
 
-    // ---- 2026-10-04 coverageCS end ----
+    public static class CountingKeyEntity {
+        @Id
+        private long id = 1;
+        private int getterCalls;
 
-    // Test entity class
-    public static class RenamedColumnEntity {
-        private Long id;
-        @Column("cnt")
-        private Integer orderCount;
-
-        public Long getId() {
+        public long getId() {
+            getterCalls++;
             return id;
         }
 
-        public void setId(Long id) {
+        public void setId(final long id) {
+            this.id = id;
+        }
+    }
+
+    public static class CollidingAcronymKeyEntity {
+        private String URL; //NOSONAR
+        public String url; //NOSONAR
+        private String label;
+
+        public String getURL() {
+            return URL;
+        }
+
+        public void setURL(final String url) {
+            URL = url;
+        }
+
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(final String label) {
+            this.label = label;
+        }
+    }
+
+    public static class CollidingMismatchedKeyEntity {
+        private Integer userID; //NOSONAR
+        public String userId; //NOSONAR
+
+        public Integer getUserId() {
+            return userID;
+        }
+
+        public void setUserId(final Integer userId) {
+            userID = userId;
+        }
+    }
+
+    public static class AcronymKeyEntity {
+        @Id
+        private String urlId;
+        private String label;
+
+        public String getURLId() {
+            return urlId;
+        }
+
+        public void setURLId(final String urlId) {
+            this.urlId = urlId;
+        }
+
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(final String label) {
+            this.label = label;
+        }
+    }
+
+    public static class RegisteredAcronymEntity {
+        private String urlId;
+        private String label;
+
+        public String getURLId() {
+            return urlId;
+        }
+
+        public void setURLId(final String urlId) {
+            this.urlId = urlId;
+        }
+
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(final String label) {
+            this.label = label;
+        }
+    }
+
+    @Entity
+    @Table("map_rows")
+    public static class KeyedMapRow extends LinkedHashMap<String, Object> {
+        private static final long serialVersionUID = 1L;
+
+        public Long getId() {
+            return (Long) get("id");
+        }
+
+        public void setId(final Long id) {
+            put("id", id);
+        }
+    }
+
+    @Entity
+    @Table("url_rows")
+    public static class UrlKeyedMapRow extends LinkedHashMap<String, Object> {
+        private static final long serialVersionUID = 1L;
+
+        public String getURL() {
+            return (String) get("URL");
+        }
+
+        public void setURL(final String url) {
+            put("URL", url);
+        }
+    }
+
+    public static class NamedBindBean {
+        private String left = "a";
+        private String right = "b";
+
+        public String getLeft() {
+            return left;
+        }
+
+        public void setLeft(final String left) {
+            this.left = left;
+        }
+
+        public String getRight() {
+            return right;
+        }
+
+        public void setRight(final String right) {
+            this.right = right;
+        }
+    }
+
+    public static class InsertMetaBean {
+        private String labels;
+        private String notes;
+
+        public String getLabels() {
+            return labels;
+        }
+
+        public void setLabels(final String labels) {
+            this.labels = labels;
+        }
+
+        public String getNotes() {
+            return notes;
+        }
+
+        public void setNotes(final String notes) {
+            this.notes = notes;
+        }
+    }
+
+    public static final class DummyJsonPayload {
+    }
+
+    public static class ContainerConditionBean {
+        private List<String> items;
+
+        public List<String> getItems() {
+            return items;
+        }
+
+        public void setItems(final List<String> items) {
+            this.items = items;
+        }
+    }
+
+    @Table("items")
+    public static class SpEntity {
+        @Id
+        private String id;
+        private List<String> tags;
+
+        public String getId() {
+            return id;
+        }
+
+        public void setId(final String id) {
             this.id = id;
         }
 
-        public Integer getOrderCount() {
-            return orderCount;
+        public List<String> getTags() {
+            return tags;
         }
 
-        public void setOrderCount(Integer orderCount) {
-            this.orderCount = orderCount;
+        public void setTags(final List<String> tags) {
+            this.tags = tags;
         }
     }
 
-    public static class TestEntity {
-        private Long id;
-        private String name;
-        @Column("order_count")
-        private Integer orderCount;
+    public static class ScopeProbe {
+        private int id;
+        private String text;
 
-        public Long getId() {
+        public int getId() {
             return id;
         }
 
-        public void setId(Long id) {
+        public void setId(final int id) {
             this.id = id;
         }
 
         public String getName() {
-            return name;
+            return text;
         }
 
-        public void setName(String name) {
-            this.name = name;
+        public void setName(final String name) {
+            nestedScopeExecutor.execute("SELECT * FROM other WHERE a = ? AND b = ?", List.of(1, 2));
+            this.text = name;
+        }
+    }
+
+    public static class KeyOnlyBase {
+        @Id
+        private long id;
+
+        public long getId() {
+            return id;
         }
 
-        public Integer getOrderCount() {
-            return orderCount;
+        public void setId(final long id) {
+            this.id = id;
+        }
+    }
+
+    public static class DeleteItem extends KeyOnlyBase {
+        private String value;
+
+        public String getValue() {
+            return value;
         }
 
-        public void setOrderCount(Integer orderCount) {
-            this.orderCount = orderCount;
+        public void setValue(final String value) {
+            this.value = value;
         }
     }
 }

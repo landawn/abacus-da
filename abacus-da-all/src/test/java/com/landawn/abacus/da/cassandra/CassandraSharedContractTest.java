@@ -38,6 +38,10 @@ class CassandraSharedContractTest {
     public record KeylessItem(String name) {
     }
 
+    @Table(name = "items")
+    public record BatchAccount(@Id @Column(name = "user_id") long id, @Column(name = "full_name") String label) {
+    }
+
     @Entity
     public static class RenamedKey extends LinkedHashMap<String, Object> {
         private static final long serialVersionUID = 1L;
@@ -79,8 +83,7 @@ class CassandraSharedContractTest {
         row.put(null, 1);
         row.put("label", "Ada");
         final var executor = new TestCassandraExecutor();
-        final var error = assertThrows(IllegalArgumentException.class,
-                () -> executor.prepareBatchMapUpdate(CassandraExecutorBaseStatementTest.Account.class, row));
+        final var error = assertThrows(IllegalArgumentException.class, () -> executor.prepareBatchMapUpdate(BatchAccount.class, row));
         assertTrue(error.getMessage().contains("Missing required key property: id"), error.getMessage());
         assertEquals(1, row.get(null));
     }

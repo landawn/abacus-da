@@ -15,11 +15,15 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.ListIterator;
 import java.util.Map;
 import java.util.function.Function;
 
@@ -27,13 +31,18 @@ import org.mockito.Answers;
 
 import com.datastax.driver.core.BoundStatement;
 import com.datastax.driver.core.CodecRegistry;
+import com.datastax.driver.core.ColumnDefinitions;
 import com.datastax.driver.core.DataType;
 import com.datastax.driver.core.ProtocolVersion;
+import com.datastax.driver.core.ResultSet;
+import com.datastax.driver.core.ResultSetFuture;
+import com.datastax.driver.core.Row;
 import com.datastax.driver.core.TupleType;
 import com.datastax.driver.core.TypeCodec;
 import com.datastax.driver.core.UDTValue;
 import com.datastax.driver.core.UserType;
 import com.google.common.reflect.TypeToken;
+import com.landawn.abacus.annotation.Id;
 
 /** Offline UDT definitions, codecs and prepared statements shared by driver 3 binding tests. */
 @SuppressWarnings("deprecation") // Exercises the legacy driver 3 API.
@@ -200,6 +209,165 @@ final class CassandraBindingTestSupport {
         @Override
         public String format(final T value) {
             return String.valueOf(value);
+        }
+    }
+
+    static ColumnDefinitions definitions(final DataType cqlType, final String... names) {
+        final ColumnDefinitions definitions = mock(ColumnDefinitions.class);
+        when(definitions.size()).thenReturn(names.length);
+
+        for (int i = 0; i < names.length; i++) {
+            when(definitions.getName(i)).thenReturn(names[i]);
+            when(definitions.getType(i)).thenReturn(cqlType);
+        }
+
+        return definitions;
+    }
+
+    static ColumnDefinitions definitions(final String[] names, final DataType[] types) {
+        final ColumnDefinitions definitions = mock(ColumnDefinitions.class);
+        when(definitions.size()).thenReturn(names.length);
+
+        for (int i = 0; i < names.length; i++) {
+            when(definitions.getName(i)).thenReturn(names[i]);
+            when(definitions.getType(i)).thenReturn(types[i]);
+        }
+
+        return definitions;
+    }
+
+    static Row row(final ColumnDefinitions definitions, final Object... values) {
+        final Row row = mock(Row.class);
+        when(row.getColumnDefinitions()).thenReturn(definitions);
+
+        for (int i = 0; i < values.length; i++) {
+            when(row.getObject(i)).thenReturn(values[i]);
+        }
+
+        return row;
+    }
+
+    static Row row(final String[] names, final Object... values) {
+        final Row row = mock(Row.class);
+        final ColumnDefinitions columns = mock(ColumnDefinitions.class);
+        when(row.getColumnDefinitions()).thenReturn(columns);
+        when(columns.size()).thenReturn(names.length);
+
+        for (int i = 0; i < names.length; i++) {
+            when(columns.getName(i)).thenReturn(names[i]);
+            when(columns.getType(i)).thenReturn(values[i] instanceof Number ? DataType.bigint() : DataType.text());
+            when(row.getObject(i)).thenReturn(values[i]);
+        }
+
+        return row;
+    }
+
+    static ResultSet resultSet(final ColumnDefinitions definitions, final Row... rows) {
+        final ResultSet resultSet = mock(ResultSet.class);
+        when(resultSet.getColumnDefinitions()).thenReturn(definitions);
+        when(resultSet.iterator()).thenAnswer(inv -> Arrays.asList(rows).iterator());
+        when(resultSet.getAvailableWithoutFetching()).thenReturn(rows.length);
+        return resultSet;
+    }
+
+    static ResultSet rows(final String[] names, final DataType[] types, final Object[][] values) {
+        final ColumnDefinitions columns = definitions(names, types);
+        final List<Row> rowList = Arrays.stream(values).map(rowValues -> row(columns, rowValues)).toList();
+        final ListIterator<Row> iterator = rowList.listIterator();
+        final ResultSet result = mock(ResultSet.class);
+        when(result.getColumnDefinitions()).thenReturn(columns);
+        when(result.getAvailableWithoutFetching()).thenAnswer(inv -> rowList.size() - iterator.nextIndex());
+        when(result.iterator()).thenReturn(iterator);
+        when(result.one()).thenAnswer(inv -> iterator.hasNext() ? iterator.next() : null);
+        when(result.all()).thenAnswer(inv -> {
+            final List<Row> remaining = new ArrayList<>();
+            while (iterator.hasNext()) {
+                remaining.add(iterator.next());
+            }
+            return remaining;
+        });
+        when(result.isExhausted()).thenAnswer(inv -> !iterator.hasNext());
+        return result;
+    }
+
+    static ResultSet rows(final String[] names, final DataType type, final Object[][] values) {
+        final DataType[] types = new DataType[names.length];
+        Arrays.fill(types, type);
+        return rows(names, types, values);
+    }
+
+    static ResultSet rows(final DataType type, final Object... values) {
+        return rows(new String[] { "v" }, type, Arrays.stream(values).map(value -> new Object[] { value }).toArray(Object[][]::new));
+    }
+
+    static ResultSetFuture immediateFuture(final ResultSet resultSet) throws Exception {
+        final ResultSetFuture future = mock(ResultSetFuture.class);
+        when(future.get()).thenReturn(resultSet);
+        when(future.isDone()).thenReturn(true);
+        return future;
+    }
+
+    /** A real driver 3 row ({@code ArrayBackedRow}) built through its package-private factory. */
+    static Row driverRow(final String[] names, final DataType[] types, final ByteBuffer... values) throws Exception {
+        final Constructor<ColumnDefinitions.Definition> definitionConstructor = ColumnDefinitions.Definition.class.getDeclaredConstructor(String.class,
+                String.class, String.class, DataType.class);
+        definitionConstructor.setAccessible(true);
+        final ColumnDefinitions.Definition[] definitions = new ColumnDefinitions.Definition[names.length];
+
+        for (int i = 0; i < names.length; i++) {
+            definitions[i] = definitionConstructor.newInstance("ks", "t", names[i], types[i]);
+        }
+
+        final Constructor<ColumnDefinitions> columnsConstructor = ColumnDefinitions.class.getDeclaredConstructor(ColumnDefinitions.Definition[].class,
+                CodecRegistry.class);
+        columnsConstructor.setAccessible(true);
+        final ColumnDefinitions columns = columnsConstructor.newInstance(definitions, new CodecRegistry());
+        final Class<?> rowClass = Class.forName("com.datastax.driver.core.ArrayBackedRow");
+        final Method fromData = rowClass.getDeclaredMethod("fromData", ColumnDefinitions.class, Class.forName("com.datastax.driver.core.Token$Factory"),
+                ProtocolVersion.class, List.class);
+        fromData.setAccessible(true);
+
+        return (Row) fromData.invoke(null, columns, null, ProtocolVersion.V4, Arrays.asList(values));
+    }
+
+    static Map<String, Object> mapOf(final Object... keysAndValues) {
+        final Map<String, Object> map = new LinkedHashMap<>();
+
+        for (int i = 0; i < keysAndValues.length; i += 2) {
+            map.put((String) keysAndValues[i], keysAndValues[i + 1]);
+        }
+
+        return map;
+    }
+
+    /** Shared entity bean used by statement binding and batch tests. */
+    public static class Item {
+        @Id
+        private long id;
+        private long value;
+
+        public Item() {
+        }
+
+        public Item(final long id, final long value) {
+            this.id = id;
+            this.value = value;
+        }
+
+        public long getId() {
+            return id;
+        }
+
+        public void setId(final long id) {
+            this.id = id;
+        }
+
+        public long getValue() {
+            return value;
+        }
+
+        public void setValue(final long value) {
+            this.value = value;
         }
     }
 }

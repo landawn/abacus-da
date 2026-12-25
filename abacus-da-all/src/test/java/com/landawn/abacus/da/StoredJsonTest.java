@@ -15,6 +15,8 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.type.Type;
@@ -22,6 +24,9 @@ import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.Numbers;
 
 class StoredJsonTest {
+
+    // ---- parse / structure / escapes / nesting ----------------------------------------------------------------------
+
     @Test
     void keepsEachOccurrenceAndDistinguishesStructuredNamesFromQuotedOnes() {
         final StoredJson value = StoredJson.parse("  { [1.00]:null, \"[1.00]\":\"null\", n:1, n:2, 'quoted':{\"n\": 3} } ");
@@ -85,38 +90,31 @@ class StoredJsonTest {
     }
 
     @Test
-    void dynamicTokensAreDetectedOnlyOutsideStrings() {
-        for (final String text : List.of("[]", "{}", "[\"NaN\",'-Infinity',\"a\\\"Infinity\"]", "{\"a\" : \"2025-01-01T12:01:02\"}", "[\"{[1]:2}\"]",
-                "{'k': '\\' ]: and }:', \"quoted\\\"name\" : \"\\\"1:2\"}")) {
-            assertFalse(StoredJson.hasDynamicTokens(text), text);
-        }
-        for (final String text : List.of("[NaN]", "[Infinity]", "[-Infinity]", "{\"a\":+Infinity}", "{k:1}", "[{1.00 :7}]",
-                "{\"outer\":{\"v\":\"x\", [2] \t: 4}}", "{{\"t\":2}:9}")) {
-            assertTrue(StoredJson.hasDynamicTokens(text), text);
-        }
-        // A scalar stored as text need not be valid JSON even if its first character is a brace.
-        final String literal = "{\"text\":\"x";
-        assertEquals(literal, TypedJson.readStored(literal, Type.of(String.class)));
-    }
+    void siblingsFollowingNestedContainersKeepTheirOwnChildren() {
+        // The reader stages every open container's children together. Each container must keep exactly its own.
+        final StoredJson value = StoredJson.parse("{\"a\":[1,[2,3],{\"b\":[4,[]]},[]],\"c\":{},\"d\":[,5,],\"e\":6}");
+        assertEquals(4, value.size());
+        final StoredJson a = value.get(0);
+        assertEquals(4, a.size());
+        assertEquals("1", a.get(0).source());
+        assertEquals(List.of("2", "3"), a.get(1).elements().stream().map(StoredJson::source).toList());
+        assertEquals("b", a.get(2).key(0).text());
+        assertEquals("[4,[]]", a.get(2).get(0).source());
+        assertEquals(0, a.get(2).get(0).get(1).size());
+        assertEquals(List.of(), a.get(3).elements());
+        assertEquals(0, value.get(1).size());
+        assertEquals(List.of("\"\"", "5", "\"\""), value.get(2).elements().stream().map(StoredJson::source).toList());
+        assertEquals("e", value.key(3).text());
+        assertEquals("6", value.get(3).source());
+        assertNull(value.get(3).elements());
 
-    public record TypedArrays(Number basis, String[] names, List<Object> entries) {
-    }
-
-    @Test
-    void walkingAnIndexedSubtreeDoesNotTurnAnObjectIntoASingleArrayElement() {
-        for (final String field : List.of("names", "entries")) {
-            final String text = "{\"basis\":1,\"" + field + "\":{\"key\":1}}";
-            assertThrows(ParsingException.class, () -> TypedJson.readStored(text, Type.of(TypedArrays.class)));
-        }
-    }
-
-    @Test
-    void nestedMapKeysUseExactNumbersWhileTheValuesUseOrdinaryInference() {
-        final String text = "[{\"outer\":{1.00:2.00,1.000:2.000,\"1.00\":3}}]";
-        final var inner = Map.of(new BigDecimal("1.00"), 2.0d, new BigDecimal("1.000"), 2.0d, "1.00", 3);
-        final var expected = List.of(Map.of("outer", inner));
-        for (final String type : List.of("List<Object>", "List<Map<String,Object>>", "List<Map<Object,Object>>", "List<java.io.Serializable>")) {
-            assertEquals(expected, TypedJson.readStored(text, Type.of(type)), type);
+        final String wide = IntStream.range(0, 100).mapToObj(i -> "[" + i + ",{\"k\":" + i + "}]").collect(Collectors.joining(",", "[", "]"));
+        final StoredJson rows = StoredJson.parse(wide);
+        assertEquals(100, rows.size());
+        for (int i = 0; i < 100; i++) {
+            assertEquals(2, rows.get(i).size());
+            assertEquals(String.valueOf(i), rows.get(i).get(0).source());
+            assertEquals(String.valueOf(i), rows.get(i).get(1).get(0).source());
         }
     }
 
@@ -142,55 +140,24 @@ class StoredJsonTest {
     }
 
     @Test
-    void decimalTokensHaveAnExactSignedLongValueIndependentOfTheirPosition() {
-        final String text = "[0,+15,-3,0027,42.000,1e3,-2E+7,10e-1,-0.00,1.0000000000000000000,"
-                + "9223372036854775807,-9223372036854775808,9223372036854775807.00,-9.223372036854775808E18]";
-        final long[] expected = { 0, 15, -3, 27, 42, 1000, -20_000_000, 1, 0, 1, Long.MAX_VALUE, Long.MIN_VALUE, Long.MAX_VALUE, Long.MIN_VALUE };
-        final StoredJson values = StoredJson.parse(text);
-        assertEquals(expected.length, values.size());
-        for (int i = 0; i < expected.length; i++) {
-            assertEquals(expected[i], values.get(i).longValueExact(), values.get(i).source());
-        }
+    void quotedTextEndsAtTheFirstUnescapedQuote() {
+        final StoredJson value = StoredJson.parse("[\"a\\\"b\", 'c\\'d', \"e\\\\\", \"plain\", '\"', \"'\", \"\"]");
+        assertEquals(List.of("a\"b", "c'd", "e\\", "plain", "\"", "'", ""), value.elements().stream().map(StoredJson::text).toList());
+        assertThrows(ParsingException.class, () -> StoredJson.parse("[\"a\\\"]"));
+        assertThrows(ParsingException.class, () -> StoredJson.parse("[\"a]"));
+        assertThrows(ParsingException.class, () -> StoredJson.parse("['a\\']"));
+        assertTrue(StoredJson.hasDynamicTokens("{\"a\\\"\":1, b:2}"));
+        assertFalse(StoredJson.hasDynamicTokens("{\"a\\\":b\":1}"));
     }
 
     @Test
-    void signedLongReaderRejectsNonNumericTokensFractionsAndOverflow() {
-        for (final String input : List.of("null", "false", "NaN", "-Infinity", "0x10", "1L", "1e", "1..0", "--1", "a", "{n:1}", "[1]", "'1'", "\"12\"",
-                "\\u0031")) {
-            final StoredJson token = StoredJson.parse(input);
-            assertThrows(NumberFormatException.class, token::longValueExact, input);
-        }
-        for (final String input : List.of("1.25", "-0.5", "1.00000000000000001", "1E-900", "9223372036854775808", "-9223372036854775809", "1.0E20")) {
-            final StoredJson token = StoredJson.parse(input);
-            assertThrows(ArithmeticException.class, token::longValueExact, input);
-        }
-    }
-
-    @Test
-    void numericInferenceDistinguishesBareAndQuotedValues() {
-        final var type = Type.of("List<Object>");
-        final String text = "[1,\"1\",1.00,\"1.00\",true,\"true\",false,null,\"null\",-0.0,1.5L,020]";
-        final List<?> values = (List<?>) TypedJson.readExact(text, type);
-        assertEquals(Arrays.asList(1, "1", new BigDecimal("1.00"), "1.00", true, "true", false, null, "null", -0.0d, 1.5d, 20), values);
-        assertEquals(Map.of("n", "1.00"), TypedJson.readStored("{\"n\":\"1.00\"}", Type.of("Map<Object,Object>")));
-    }
-
-    public record TextFields(Number amount, Object raw, Optional<Object> wrapped) {
-    }
-
-    @Test
-    void quotedTextInObjectPropertiesIsNeverParsedTwice() {
-        for (final String value : List.of("[hello", "{", "  {malformed", "[not valid json]", "[1,2]", "{}", "1", "true", "null", "")) {
-            final TextFields expected = new TextFields(1, value, Optional.of(value));
-            final Type<?> type = Type.of(TextFields.class);
-            final String json = N.stringOf(expected);
-            assertEquals(expected, TypedJson.readStored(json, type));
-            assertEquals(expected, TypedJson.readExact(json, type));
-            assertEquals(expected, TypedJson.read(json, type));
-        }
-    }
-
-    public record Amount(Number amount) {
+    void unquotedEscapedNullDecodesAsNullConsistently() {
+        final StoredJson parsed = StoredJson.parse("[\\nnull,\"\\u006eull\"]");
+        assertTrue(parsed.get(0).isNull());
+        assertNull(parsed.get(0).text());
+        assertNull(parsed.get(0).scalar());
+        assertFalse(parsed.get(1).isNull());
+        assertEquals("null", parsed.get(1).text());
     }
 
     @Test
@@ -226,6 +193,68 @@ class StoredJsonTest {
         assertThrows(ParsingException.class, () -> StoredJson.parse("[".repeat(20_000)));
     }
 
+    // ---- hasDynamicTokens -------------------------------------------------------------------------------------------
+
+    @Test
+    void dynamicTokensAreDetectedOnlyOutsideStrings() {
+        for (final String text : List.of("[]", "{}", "[\"NaN\",'-Infinity',\"a\\\"Infinity\"]", "{\"a\" : \"2025-01-01T12:01:02\"}", "[\"{[1]:2}\"]",
+                "{'k': '\\' ]: and }:', \"quoted\\\"name\" : \"\\\"1:2\"}")) {
+            assertFalse(StoredJson.hasDynamicTokens(text), text);
+        }
+        for (final String text : List.of("[NaN]", "[Infinity]", "[-Infinity]", "{\"a\":+Infinity}", "{k:1}", "[{1.00 :7}]",
+                "{\"outer\":{\"v\":\"x\", [2] \t: 4}}", "{{\"t\":2}:9}")) {
+            assertTrue(StoredJson.hasDynamicTokens(text), text);
+        }
+        // A scalar stored as text need not be valid JSON even if its first character is a brace.
+        final String literal = "{\"text\":\"x";
+        assertEquals(literal, TypedJson.readStored(literal, Type.of(String.class)));
+    }
+
+    @Test
+    void hasDynamicTokensIgnoresPlainApostrophesAndSubstringNaN() {
+        assertFalse(StoredJson.hasDynamicTokens("It's NaN"));
+        assertFalse(StoredJson.hasDynamicTokens("NaNcy"));
+        assertFalse(StoredJson.hasDynamicTokens("It is NaN"));
+        assertFalse(StoredJson.hasDynamicTokens("InfinityPool"));
+        assertFalse(StoredJson.hasDynamicTokens("{\"text\":\"unclosed"));
+        assertFalse(StoredJson.hasDynamicTokens("{\"text\":\"NaN\\"));
+        assertTrue(StoredJson.hasDynamicTokens("[NaN]"));
+        assertTrue(StoredJson.hasDynamicTokens("[-Infinity]"));
+        assertTrue(StoredJson.hasDynamicTokens("{a:NaN}"));
+        assertTrue(StoredJson.hasDynamicTokens("NaN"));
+        assertTrue(StoredJson.hasDynamicTokens("-Infinity"));
+    }
+
+    // ---- longValueExact ---------------------------------------------------------------------------------------------
+
+    @Test
+    void decimalTokensHaveAnExactSignedLongValueIndependentOfTheirPosition() {
+        final String text = "[0,+15,-3,0027,42.000,1e3,-2E+7,10e-1,-0.00,1.0000000000000000000,"
+                + "9223372036854775807,-9223372036854775808,9223372036854775807.00,-9.223372036854775808E18]";
+        final long[] expected = { 0, 15, -3, 27, 42, 1000, -20_000_000, 1, 0, 1, Long.MAX_VALUE, Long.MIN_VALUE, Long.MAX_VALUE, Long.MIN_VALUE };
+        final StoredJson values = StoredJson.parse(text);
+        assertEquals(expected.length, values.size());
+        for (int i = 0; i < expected.length; i++) {
+            assertEquals(expected[i], values.get(i).longValueExact(), values.get(i).source());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "null", "false", "NaN", "-Infinity", "0x10", "1L", "1e", "1..0", "--1", "a", "{n:1}", "[1]", "'1'", "\"12\"", "\\u0031" })
+    void signedLongReaderRejectsNonNumericTokens(final String input) {
+        final StoredJson token = StoredJson.parse(input);
+        assertThrows(NumberFormatException.class, token::longValueExact);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "1.25", "-0.5", "1.00000000000000001", "1E-900", "9223372036854775808", "-9223372036854775809", "1.0E20" })
+    void signedLongReaderRejectsFractionsAndOverflow(final String input) {
+        final StoredJson token = StoredJson.parse(input);
+        assertThrows(ArithmeticException.class, token::longValueExact);
+    }
+
+    // ---- scalar / storedScalar / isSmallInteger ---------------------------------------------------------------------
+
     @Test
     void smallIntegersReadInPlaceLikeTheGeneralInference() {
         for (final String text : List.of("0", "5", "-5", "2147483647", "-2147483648", "999999999999999999", "-999999999999999999")) {
@@ -252,67 +281,50 @@ class StoredJsonTest {
     }
 
     @Test
-    void siblingsFollowingNestedContainersKeepTheirOwnChildren() {
-        // The reader stages every open container's children together. Each container must keep exactly its own.
-        final StoredJson value = StoredJson.parse("{\"a\":[1,[2,3],{\"b\":[4,[]]},[]],\"c\":{},\"d\":[,5,],\"e\":6}");
-        assertEquals(4, value.size());
-        final StoredJson a = value.get(0);
-        assertEquals(4, a.size());
-        assertEquals("1", a.get(0).source());
-        assertEquals(List.of("2", "3"), a.get(1).elements().stream().map(StoredJson::source).toList());
-        assertEquals("b", a.get(2).key(0).text());
-        assertEquals("[4,[]]", a.get(2).get(0).source());
-        assertEquals(0, a.get(2).get(0).get(1).size());
-        assertEquals(List.of(), a.get(3).elements());
-        assertEquals(0, value.get(1).size());
-        assertEquals(List.of("\"\"", "5", "\"\""), value.get(2).elements().stream().map(StoredJson::source).toList());
-        assertEquals("e", value.key(3).text());
-        assertEquals("6", value.get(3).source());
-        assertNull(value.get(3).elements());
+    void numericInferenceDistinguishesBareAndQuotedValues() {
+        final var type = Type.of("List<Object>");
+        final String text = "[1,\"1\",1.00,\"1.00\",true,\"true\",false,null,\"null\",-0.0,1.5L,020]";
+        final List<?> values = (List<?>) TypedJson.readExact(text, type);
+        assertEquals(Arrays.asList(1, "1", new BigDecimal("1.00"), "1.00", true, "true", false, null, "null", -0.0d, 1.5d, 20), values);
+        assertEquals(Map.of("n", "1.00"), TypedJson.readStored("{\"n\":\"1.00\"}", Type.of("Map<Object,Object>")));
+    }
 
-        final String wide = IntStream.range(0, 100).mapToObj(i -> "[" + i + ",{\"k\":" + i + "}]").collect(Collectors.joining(",", "[", "]"));
-        final StoredJson rows = StoredJson.parse(wide);
-        assertEquals(100, rows.size());
-        for (int i = 0; i < 100; i++) {
-            assertEquals(2, rows.get(i).size());
-            assertEquals(String.valueOf(i), rows.get(i).get(0).source());
-            assertEquals(String.valueOf(i), rows.get(i).get(1).get(0).source());
+    @Test
+    void quotedTextInObjectPropertiesIsNeverParsedTwice() {
+        for (final String value : List.of("[hello", "{", "  {malformed", "[not valid json]", "[1,2]", "{}", "1", "true", "null", "")) {
+            final TextFields expected = new TextFields(1, value, Optional.of(value));
+            final Type<?> type = Type.of(TextFields.class);
+            final String json = N.stringOf(expected);
+            assertEquals(expected, TypedJson.readStored(json, type));
+            assertEquals(expected, TypedJson.readExact(json, type));
+            assertEquals(expected, TypedJson.read(json, type));
         }
     }
 
     @Test
-    void quotedTextEndsAtTheFirstUnescapedQuote() {
-        final StoredJson value = StoredJson.parse("[\"a\\\"b\", 'c\\'d', \"e\\\\\", \"plain\", '\"', \"'\", \"\"]");
-        assertEquals(List.of("a\"b", "c'd", "e\\", "plain", "\"", "'", ""), value.elements().stream().map(StoredJson::text).toList());
-        assertThrows(ParsingException.class, () -> StoredJson.parse("[\"a\\\"]"));
-        assertThrows(ParsingException.class, () -> StoredJson.parse("[\"a]"));
-        assertThrows(ParsingException.class, () -> StoredJson.parse("['a\\']"));
-        assertTrue(StoredJson.hasDynamicTokens("{\"a\\\"\":1, b:2}"));
-        assertFalse(StoredJson.hasDynamicTokens("{\"a\\\":b\":1}"));
+    void walkingAnIndexedSubtreeDoesNotTurnAnObjectIntoASingleArrayElement() {
+        for (final String field : List.of("names", "entries")) {
+            final String text = "{\"basis\":1,\"" + field + "\":{\"key\":1}}";
+            assertThrows(ParsingException.class, () -> TypedJson.readStored(text, Type.of(TypedArrays.class)));
+        }
     }
 
     @Test
-    void hasDynamicTokensIgnoresPlainApostrophesAndSubstringNaN() {
-        assertFalse(StoredJson.hasDynamicTokens("It's NaN"));
-        assertFalse(StoredJson.hasDynamicTokens("NaNcy"));
-        assertFalse(StoredJson.hasDynamicTokens("It is NaN"));
-        assertFalse(StoredJson.hasDynamicTokens("InfinityPool"));
-        assertFalse(StoredJson.hasDynamicTokens("{\"text\":\"unclosed"));
-        assertFalse(StoredJson.hasDynamicTokens("{\"text\":\"NaN\\"));
-        assertTrue(StoredJson.hasDynamicTokens("[NaN]"));
-        assertTrue(StoredJson.hasDynamicTokens("[-Infinity]"));
-        assertTrue(StoredJson.hasDynamicTokens("{a:NaN}"));
-        assertTrue(StoredJson.hasDynamicTokens("NaN"));
-        assertTrue(StoredJson.hasDynamicTokens("-Infinity"));
+    void nestedMapKeysUseExactNumbersWhileTheValuesUseOrdinaryInference() {
+        final String text = "[{\"outer\":{1.00:2.00,1.000:2.000,\"1.00\":3}}]";
+        final var inner = Map.of(new BigDecimal("1.00"), 2.0d, new BigDecimal("1.000"), 2.0d, "1.00", 3);
+        final var expected = List.of(Map.of("outer", inner));
+        for (final String type : List.of("List<Object>", "List<Map<String,Object>>", "List<Map<Object,Object>>", "List<java.io.Serializable>")) {
+            assertEquals(expected, TypedJson.readStored(text, Type.of(type)), type);
+        }
     }
 
-    @Test
-    void unquotedEscapedNullDecodesAsNullConsistently() {
-        final StoredJson parsed = StoredJson.parse("[\\nnull,\"\\u006eull\"]");
-        assertTrue(parsed.get(0).isNull());
-        assertNull(parsed.get(0).text());
-        assertNull(parsed.get(0).scalar());
-        assertFalse(parsed.get(1).isNull());
-        assertEquals("null", parsed.get(1).text());
+    public record TypedArrays(Number basis, String[] names, List<Object> entries) {
+    }
+
+    public record TextFields(Number amount, Object raw, Optional<Object> wrapped) {
+    }
+
+    public record Amount(Number amount) {
     }
 }

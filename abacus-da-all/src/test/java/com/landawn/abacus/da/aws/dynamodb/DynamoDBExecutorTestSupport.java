@@ -4,6 +4,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.mockito.Mock;
 
 import com.amazonaws.services.dynamodbv2.AmazonDynamoDBClient;
+import com.landawn.abacus.annotation.Entity;
+import com.landawn.abacus.annotation.Id;
+import com.landawn.abacus.annotation.Table;
 import com.landawn.abacus.da.MockitoTestBase;
 
 abstract class DynamoDBExecutorTestSupport extends MockitoTestBase {
@@ -18,9 +21,9 @@ abstract class DynamoDBExecutorTestSupport extends MockitoTestBase {
         executor = new DynamoDBExecutor(mockDynamoDBClient);
     }
 
-    @com.landawn.abacus.annotation.Table(name = "TestTable")
+    @Table(name = "TestTable")
     public static class ObjectArrayPropsEntity {
-        @com.landawn.abacus.annotation.Id
+        @Id
         private String id;
         private String[] tags;
         private Object[] values;
@@ -68,9 +71,9 @@ abstract class DynamoDBExecutorTestSupport extends MockitoTestBase {
         }
     }
 
-    @com.landawn.abacus.annotation.Table(name = "TestTable")
+    @Table(name = "TestTable")
     protected static class TestEntity {
-        @com.landawn.abacus.annotation.Id
+        @Id
         private String id;
         private String name;
         private String firstName;
@@ -79,7 +82,7 @@ abstract class DynamoDBExecutorTestSupport extends MockitoTestBase {
             return id;
         }
 
-        public void setId(String id) {
+        public void setId(final String id) {
             this.id = id;
         }
 
@@ -87,7 +90,7 @@ abstract class DynamoDBExecutorTestSupport extends MockitoTestBase {
             return name;
         }
 
-        public void setName(String name) {
+        public void setName(final String name) {
             this.name = name;
         }
 
@@ -95,13 +98,44 @@ abstract class DynamoDBExecutorTestSupport extends MockitoTestBase {
             return firstName;
         }
 
-        public void setFirstName(String firstName) {
+        public void setFirstName(final String firstName) {
             this.firstName = firstName;
         }
     }
 
+    @Entity
+    public static class ReadOnlyPropBaseEntity {
+        @Id
+        private String id;
+
+        public String getId() {
+            return id;
+        }
+
+        public void setId(final String id) {
+            this.id = id;
+        }
+
+        public String getComputed() {
+            return "computed:" + id;
+        }
+    }
+
+    @Table(name = "TestTable")
+    public static class ReadOnlyPropSubEntity extends ReadOnlyPropBaseEntity {
+        private String name;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
     /** A value type whose string form is empty, so it converts to an empty {@code S} key attribute. */
-    public static final class BlankKeyValue_coverageDC {
+    public static final class BlankKeyValue {
         @Override
         public String toString() {
             return "";

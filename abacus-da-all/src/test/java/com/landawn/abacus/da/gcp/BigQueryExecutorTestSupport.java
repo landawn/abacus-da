@@ -45,13 +45,7 @@ abstract class BigQueryExecutorTestSupport extends MockitoTestBase {
         when(mockTableResult.getNumDmlAffectedRows()).thenReturn(null);
     }
 
-    // ---------------------------------------------------------------------------------------------
-    // Regression: DML must generate POSITIONAL ('?') SQL, not named (':name') SQL. execute(...) binds
-    // parameters positionally via setPositionalParameters, so a ':name' placeholder cannot be bound and
-    // BigQuery rejects the statement. (Bug: insert/update/delete used the named-SQL builders NSC/NAC/NLC
-    // instead of the positional PSC/PAC/PLC used by the SELECT path.) The existing DML tests above only
-    // verify delegation, which is why this stayed latent.
-    // ---------------------------------------------------------------------------------------------
+    // DML must generate positional ('?') SQL bound via setPositionalParameters rather than named (':name') SQL.
 
     protected String captureGeneratedSql() throws Exception {
         final ArgumentCaptor<QueryJobConfiguration> captor = ArgumentCaptor.forClass(QueryJobConfiguration.class);
@@ -119,7 +113,6 @@ abstract class BigQueryExecutorTestSupport extends MockitoTestBase {
         }
     }
 
-    // ---- 2026-10-02 verifyBQ ----
     protected static FieldValue verifyCell(final String value) {
         return FieldValue.of(FieldValue.Attribute.PRIMITIVE, value);
     }
@@ -136,13 +129,8 @@ abstract class BigQueryExecutorTestSupport extends MockitoTestBase {
     public record VisitRecord(String city, long zip, java.time.Instant seenAt) {
     }
 
-    // ---- 2026-10-03 fixBQ ----
-    // Payloads shaped exactly as google-cloud-bigquery (2.72.0, FieldValue.fromPb) decodes a result page: a REPEATED cell
-    // holds a FieldValueList WITHOUT a schema, and a STRUCT inside a REPEATED value - and every STRUCT nested in it - has no
-    // schema either; only a STRUCT outside any REPEATED value carries its sub-schema. Every dispatch site tested
-    // `instanceof FieldValueList` before `instanceof List`, so a real REPEATED value was read as a STRUCT and failed ("No
-    // schema is attached ..." / "'fields' cannot be null"), and the nested STRUCTs of REPEATED STRUCT bean elements were read
-    // with the attached schema they don't have.
+    // Payloads shaped as google-cloud-bigquery (FieldValue.fromPb) decodes a result page: a REPEATED cell
+    // holds a FieldValueList without a schema, and STRUCT values inside REPEATED cells carry no attached schema.
     protected static FieldValue fixBqRepeated(final FieldValue... elements) {
         return FieldValue.of(FieldValue.Attribute.REPEATED, FieldValueList.of(Arrays.asList(elements)));
     }

@@ -26,6 +26,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -1229,5 +1231,188 @@ public class CassandraCollectionBindingTest {
             final Object bound = fixture.bind(POSITIONAL, Map.of("lst", List.of(first, Map.of("a", 2))), 1)[0];
             assertEquals(List.of(first, second), ((UdtValue) bound).getObject(0));
         }
+    }
+
+    @Test
+    public void nestedVectorBindsCleanlyAndNonCollectionStringOrBytesToVectorDoNotBase64Decode() {
+        final DataType nestedVector = DataTypes.vectorOf(FLOAT_PAIR, 2);
+        final CqlVector<Float> v1 = vector(1f, 2f);
+        final CqlVector<Float> v2 = vector(3f, 4f);
+        final CqlVector<CqlVector<Float>> expected = CqlVector.newInstance(List.of(v1, v2));
+
+        try (Fixture fixture = Fixture.of(nestedVector)) {
+            assertEquals(expected, fixture.bind(POSITIONAL, List.of(List.of(1f, 2f), List.of(3f, 4f)), 1)[0]);
+            assertEquals(expected, fixture.bind(POSITIONAL, List.of(v1, v2), 1)[0]);
+        }
+
+        try (Fixture fixture = Fixture.of(FLOAT_PAIR)) {
+            assertThrows(CodecNotFoundException.class, () -> fixture.bind(POSITIONAL, "not-base64!!!", 1));
+            assertThrows(CodecNotFoundException.class, () -> fixture.bind(POSITIONAL, "AAAA", 1));
+            assertThrows(CodecNotFoundException.class, () -> fixture.bind(POSITIONAL, new byte[] { 1, 2, 3, 4 }, 1));
+        }
+    }
+
+    @Test
+    public void crossKindContainerGuardRejectsMapForListOrSetOfMaps() {
+        final DataType listOfMap = DataTypes.listOf(DataTypes.mapOf(DataTypes.TEXT, DataTypes.INT, true));
+        final DataType setOfMap = DataTypes.setOf(DataTypes.mapOf(DataTypes.TEXT, DataTypes.INT, true));
+        final Map<String, Integer> mapValue = Map.of("k", 1);
+
+        try (Fixture fixture = Fixture.of(listOfMap)) {
+            assertThrows(CodecNotFoundException.class, () -> fixture.bind(POSITIONAL, mapValue, 1));
+            assertThrows(CodecNotFoundException.class, () -> fixture.bind(POSITIONAL, Optional.of(mapValue), 1));
+        }
+        try (Fixture fixture = Fixture.of(setOfMap)) {
+            assertThrows(CodecNotFoundException.class, () -> fixture.bind(POSITIONAL, mapValue, 1));
+            assertThrows(CodecNotFoundException.class, () -> fixture.bind(POSITIONAL, Optional.of(mapValue), 1));
+        }
+    }
+
+    @Test
+    public void nonFirstInvalidUdtOrVectorMembersThrowCodecNotFoundExceptionInsteadOfClassCastException() {
+        final Map<String, Object> badMap = Map.of("unknown_field", 1);
+
+        try (CassandraExecutor executor = preparedExecutor(CodecRegistry.DEFAULT, DataTypes.mapOf(DataTypes.TEXT, ADDR, true), DataTypes.INT)) {
+            final Map<String, Object> mixed = new LinkedHashMap<>();
+            mixed.put("first", addr("Oak", 1));
+            mixed.put("second", badMap);
+            assertThrows(CodecNotFoundException.class, () -> executor.prepareStatement(POSITIONAL, mixed, 1));
+        }
+
+        try (CassandraExecutor executor = preparedExecutor(CodecRegistry.DEFAULT, DataTypes.listOf(ADDR, true), DataTypes.INT)) {
+            assertThrows(CodecNotFoundException.class, () -> executor.prepareStatement(POSITIONAL, List.of(addr("Oak", 1), badMap), 1));
+        }
+
+        try (CassandraExecutor executor = preparedExecutor(CodecRegistry.DEFAULT, DataTypes.listOf(FLOAT_PAIR, true), DataTypes.INT)) {
+            assertThrows(CodecNotFoundException.class, () -> executor.prepareStatement(POSITIONAL, List.of(vector(1f, 2f), List.of("bad")), 1));
+        }
+
+        final UserDefinedType vectorHolder = attachedHolder(CodecRegistry.DEFAULT, DataTypes.listOf(FLOAT_PAIR, true));
+        final var codec = CassandraExecutor.UDTCodec.create(vectorHolder, Map.class);
+        final CodecNotFoundException fieldError = assertThrows(CodecNotFoundException.class,
+                () -> codec.serialize(Map.of("items", List.of(List.of(1f, 2f), List.of("bad")))));
+        assertEquals(FLOAT_PAIR, fieldError.getCqlType());
+
+        try (CassandraExecutor executor = preparedExecutor(CodecRegistry.DEFAULT, vectorHolder, DataTypes.INT)) {
+            final CodecNotFoundException columnFieldError = assertThrows(CodecNotFoundException.class,
+                    () -> executor.prepareStatement(POSITIONAL, Map.of("items", List.of(List.of(1f, 2f), List.of("bad"))), 1));
+            assertTrue(columnFieldError.getMessage().contains("items"), columnFieldError.getMessage());
+        }
+    }
+
+    @Test
+    public void unrelatedStringCodecOrOpaqueRegistryDoesNotChangeCopyOfSetOrListForScalarUdtField() {
+        final DefaultCodecRegistry registry = new DefaultCodecRegistry("unrelated-string-codec");
+        CassandraExecutor.registerTypeCodec(registry, DummyPayload.class);
+        final CodecRegistry opaque = mock(CodecRegistry.class, AdditionalAnswers.delegatesTo(registry));
+
+        for (final CodecRegistry active : List.of(registry, opaque)) {
+            final UserDefinedType listTextUdt = attachedHolder(active, DataTypes.listOf(DataTypes.TEXT));
+            final var listCodec = CassandraExecutor.UDTCodec.create(listTextUdt, Map.class);
+            assertEquals(List.of("x"), listCodec.serialize(Map.of("items", Set.of("x"))).getObject(0));
+            assertEquals(List.of(), listCodec.serialize(Map.of("items", Set.of())).getObject(0));
+            assertThrows(CodecNotFoundException.class, () -> listCodec.serialize(Map.of("items", Map.of())));
+
+            final UserDefinedType setIntUdt = attachedHolder(active, DataTypes.setOf(DataTypes.INT));
+            final var setCodec = CassandraExecutor.UDTCodec.create(setIntUdt, Map.class);
+            assertEquals(Set.of(1), setCodec.serialize(Map.of("items", List.of(1, 1))).getObject(0));
+            assertEquals(Set.of(), setCodec.serialize(Map.of("items", List.of())).getObject(0));
+
+            final UserDefinedType nestedMapUdt = attachedHolder(active, DataTypes.mapOf(DataTypes.INT, DataTypes.listOf(DataTypes.TEXT, true)));
+            final var nestedCodec = CassandraExecutor.UDTCodec.create(nestedMapUdt, Map.class);
+            final UdtValue encoded = nestedCodec.serialize(Map.of("items", Map.of(1, Set.of("a"))));
+            assertEquals(Map.of(1, List.of("a")), encoded.getObject(0));
+        }
+    }
+
+    @Test
+    public void singleCollectionMarkerUnpacksSingletonBundleHoldingWrapperOrNonByteArray() {
+        try (CassandraExecutor executor = preparedExecutor(CodecRegistry.DEFAULT, DataTypes.listOf(DataTypes.INT), null)) {
+            final var listCodec = TypeCodecs.listOf(TypeCodecs.INT);
+
+            final BoundStatement wrapped = executor.prepareStatement(SINGLE_POSITIONAL, List.of(Optional.of(List.of(1, 2))));
+            assertEquals(List.of(1, 2), listCodec.decode(wrapped.getBytesUnsafe(0), ProtocolVersion.DEFAULT));
+
+            final BoundStatement emptyWrapped = executor.prepareStatement(SINGLE_POSITIONAL, List.of(Optional.empty()));
+            assertNull(emptyWrapped.getBytesUnsafe(0));
+
+            final BoundStatement intArray = executor.prepareStatement(SINGLE_POSITIONAL, List.of(new int[] { 3, 4 }));
+            assertEquals(List.of(3, 4), listCodec.decode(intArray.getBytesUnsafe(0), ProtocolVersion.DEFAULT));
+        }
+
+        try (CassandraExecutor executor = preparedExecutor(CodecRegistry.DEFAULT, DataTypes.listOf(FLOAT_PAIR), null)) {
+            final BoundStatement bound = executor.prepareStatement(SINGLE_POSITIONAL, Set.of(new float[] { 1f, 2f }));
+            assertEquals(List.of(vector(1f, 2f)),
+                    CodecRegistry.DEFAULT.codecFor(DataTypes.listOf(FLOAT_PAIR)).decode(bound.getBytesUnsafe(0), ProtocolVersion.DEFAULT));
+        }
+    }
+
+    @Test
+    public void nestedDateParametersAreCheckedBeforeDriverCanTruncateThem() {
+        final DataType nested = DataTypes.listOf(DataTypes.mapOf(DataTypes.TEXT, DataTypes.setOf(DataTypes.listOf(DataTypes.DATE))));
+        final ColumnDefinitions nestedVars = variableDefinitions(new String[] { "c" }, nested);
+        final PreparedStatement prepared = mock(PreparedStatement.class);
+        when(prepared.getVariableDefinitions()).thenReturn(nestedVars);
+        final List<Object[]> binds = new ArrayList<>();
+        when(prepared.bind(any(Object[].class))).thenAnswer(inv -> {
+            binds.add(((Object[]) inv.getRawArguments()[0]).clone());
+            return mock(BoundStatement.class);
+        });
+        try (CassandraExecutor executor = new CassandraExecutor(sessionFor(CodecRegistry.DEFAULT, prepared))) {
+            final var outside = LocalDate.ofEpochDay((long) Integer.MAX_VALUE + 1);
+            final var error = assertThrows(IllegalArgumentException.class, () -> executor.bind(prepared, List.of(Map.of("a", Set.of(List.of(outside))))));
+            assertTrue(error.getMessage().contains(outside.toString()), error::getMessage);
+            assertTrue(binds.isEmpty());
+
+            final var inside = List.of(Map.of("b", Set.of(List.of(LocalDate.ofEpochDay(Integer.MAX_VALUE)))));
+            executor.bind(prepared, inside);
+            assertSame(inside, binds.getFirst()[0]);
+        }
+    }
+
+    @Test
+    public void bindKeepsOriginalCastFailureWhenMetadataIsMissingOrDoesNotExplainIt() {
+        final PreparedStatement prepared = mock(PreparedStatement.class);
+        final ColumnDefinitions vars = variableDefinitions(new String[] { "c" }, DataTypes.TEXT);
+        when(prepared.getVariableDefinitions()).thenReturn(vars);
+        final ClassCastException failure = new ClassCastException("driver");
+        doThrow(failure).when(prepared).bind(any(Object[].class));
+        try (CassandraExecutor executor = new CassandraExecutor(sessionFor(CodecRegistry.DEFAULT, prepared))) {
+            assertSame(failure, assertThrows(ClassCastException.class, () -> executor.bind(prepared, "valid")));
+            assertSame(failure, assertThrows(ClassCastException.class, () -> executor.bind(prepared, new Object())));
+            assertSame(failure, assertThrows(ClassCastException.class, () -> executor.bind(prepared, (Object) null)));
+            when(vars.get(0)).thenReturn(null);
+            assertSame(failure, assertThrows(ClassCastException.class, () -> executor.bind(prepared, List.of(1))));
+            when(prepared.getVariableDefinitions()).thenReturn(null);
+            assertSame(failure, assertThrows(ClassCastException.class, () -> executor.bind(prepared, LocalDate.EPOCH)));
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void bindDistinguishesCodecFailureFromIncompatibleContainer() {
+        final CodecRegistry registry = mock(CodecRegistry.class);
+        final TypeCodec<Object> codec = mock(TypeCodec.class);
+        final DataType type = DataTypes.listOf(DataTypes.INT);
+        final Object value = List.of("wrong");
+        final ColumnDefinitions typeVars = variableDefinitions(new String[] { "c" }, type);
+        final PreparedStatement prepared = mock(PreparedStatement.class);
+        when(prepared.getVariableDefinitions()).thenReturn(typeVars);
+        final ClassCastException failure = new ClassCastException("driver");
+        doThrow(failure).when(prepared).bind(any(Object[].class));
+        when(registry.codecFor(type, value)).thenReturn(codec);
+        when(codec.encode(value, ProtocolVersion.DEFAULT)).thenThrow(new IllegalStateException("encode")).thenThrow(new ClassCastException());
+        when(codec.accepts(value)).thenThrow(new IllegalArgumentException("element"));
+
+        try (CassandraExecutor executor = new CassandraExecutor(sessionFor(registry, prepared))) {
+            assertSame(failure, assertThrows(ClassCastException.class, () -> executor.bind(prepared, value)));
+            final var error = assertThrows(CodecNotFoundException.class, () -> executor.bind(prepared, value));
+            assertSame(failure, error.getCause());
+            assertEquals(type, error.getCqlType());
+        }
+    }
+
+    public static final class DummyPayload {
+        public String label;
     }
 }

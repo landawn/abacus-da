@@ -4,64 +4,111 @@
 
 package com.landawn.abacus.da.cassandra;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
+import java.sql.Time;
+import java.sql.Timestamp;
+import java.text.SimpleDateFormat;
+import java.time.Instant;
+import java.time.LocalTime;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Calendar;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
+import java.util.function.Supplier;
+import java.util.stream.StreamSupport;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
+import com.datastax.oss.driver.api.core.CqlIdentifier;
 import com.datastax.oss.driver.api.core.CqlSession;
+import com.datastax.oss.driver.api.core.context.DriverContext;
 import com.datastax.oss.driver.api.core.cql.AsyncResultSet;
+import com.datastax.oss.driver.api.core.cql.BatchType;
 import com.datastax.oss.driver.api.core.cql.BoundStatement;
+import com.datastax.oss.driver.api.core.cql.ColumnDefinition;
 import com.datastax.oss.driver.api.core.cql.ColumnDefinitions;
+import com.datastax.oss.driver.api.core.cql.ExecutionInfo;
+import com.datastax.oss.driver.api.core.cql.PreparedStatement;
 import com.datastax.oss.driver.api.core.cql.ResultSet;
 import com.datastax.oss.driver.api.core.cql.Row;
+import com.datastax.oss.driver.api.core.cql.SimpleStatement;
 import com.datastax.oss.driver.api.core.cql.Statement;
+import com.datastax.oss.driver.api.core.type.DataTypes;
+import com.datastax.oss.driver.api.core.type.codec.registry.CodecRegistry;
+import com.datastax.oss.driver.api.core.type.codec.registry.MutableCodecRegistry;
+import com.datastax.oss.driver.internal.core.type.codec.registry.DefaultCodecRegistry;
+import com.datastax.oss.driver.internal.core.util.concurrent.BlockingOperation;
+import com.landawn.abacus.annotation.Id;
+import com.landawn.abacus.annotation.Table;
 import com.landawn.abacus.da.TestBase;
+import com.landawn.abacus.exception.DuplicateResultException;
+import com.landawn.abacus.query.AbstractQueryBuilder.SP;
+import com.landawn.abacus.query.Filters;
+import com.landawn.abacus.query.condition.Condition;
+import com.landawn.abacus.query.condition.Criteria;
 import com.landawn.abacus.util.ContinuableFuture;
+import com.landawn.abacus.util.ImmutableList;
 import com.landawn.abacus.util.Throwables;
-import com.landawn.abacus.util.u.Nullable;
-import com.landawn.abacus.util.u.Optional;
 import com.landawn.abacus.util.function.Function;
 import com.landawn.abacus.util.stream.Stream;
+import com.landawn.abacus.util.u.Nullable;
+import com.landawn.abacus.util.u.Optional;
+import com.landawn.abacus.util.u.OptionalInt;
 
 /**
- * Mockito-based tests for the v4 driver (DataStax OSS) {@link AsyncCassandraExecutor}.
+ * Unit tests for the driver 4 {@link AsyncCassandraExecutor}, including delegation,
+ * paged result-set wrapping, memoization, validation, and error propagation.
  */
 public class AsyncCassandraExecutorTest extends TestBase {
 
     private CassandraExecutor mockExecutor;
-
     private CqlSession mockSession;
-
     private AsyncResultSet mockAsyncRS;
-
     private BoundStatement mockStatement;
-
     private AsyncCassandraExecutor async;
 
     @BeforeEach
@@ -72,124 +119,566 @@ public class AsyncCassandraExecutorTest extends TestBase {
         mockStatement = mock(BoundStatement.class);
 
         when(mockExecutor.session()).thenReturn(mockSession);
-        // Empty current page so ResultSets.wrap returns an empty iterable.
-        when(mockAsyncRS.currentPage()).thenReturn(Collections.<Row> emptyList());
+        when(mockAsyncRS.currentPage()).thenReturn(Collections.emptyList());
         when(mockAsyncRS.hasMorePages()).thenReturn(false);
 
         async = new AsyncCassandraExecutor(mockExecutor);
     }
 
-    // Construction and configuration
+    // ---- Construction and sync() ----
 
     @Test
-    public void testConstructor_rejectsNullExecutor() {
+    public void constructorRejectsNullExecutor() {
         assertThrows(IllegalArgumentException.class, () -> new AsyncCassandraExecutor(null));
     }
 
     @Test
-    public void testConstructor_StoresExecutor() {
-        AsyncCassandraExecutor a = new AsyncCassandraExecutor(mockExecutor);
+    public void constructorStoresExecutorAndSyncReturnsIt() {
+        final AsyncCassandraExecutor a = new AsyncCassandraExecutor(mockExecutor);
         assertNotNull(a);
         assertSame(mockExecutor, a.sync());
-    }
-
-    @Test
-    public void testSync_ReturnsUnderlyingExecutor() {
         assertSame(mockExecutor, async.sync());
     }
 
-    // Row and entity mapping
+    // ---- Validation ----
 
     @Test
-    public void testFindFirst_String_NoTarget_DelegatesToMapClass() throws Exception {
-        // findFirst(String, Object...) overload returns Optional<Map<String, Object>>
+    public void nullRequiredArgumentsThrowIllegalArgumentException() {
+        assertThrows(IllegalArgumentException.class, () -> async.execute((Statement<?>) null));
+        assertThrows(IllegalArgumentException.class, () -> async.execute((SP) null));
+        assertThrows(IllegalArgumentException.class, () -> async.stream(Object.class, (Statement<?>) null));
+        assertThrows(IllegalArgumentException.class, () -> async.get((Class<Object>) null, 1L));
+        assertThrows(IllegalArgumentException.class, () -> async.get((Class<Object>) null, Arrays.asList("id"), 1L));
+        assertThrows(IllegalArgumentException.class, () -> async.gett((Class<Object>) null, 1L));
+        assertThrows(IllegalArgumentException.class, () -> async.gett((Class<Object>) null, Arrays.asList("id"), 1L));
+        assertThrows(IllegalArgumentException.class, () -> async.exists((Class<?>) null, 1L));
+        assertThrows(IllegalArgumentException.class, () -> async.exists((Class<?>) null, (Condition) null));
+        assertThrows(IllegalArgumentException.class, () -> async.delete((Class<?>) null, 1L));
+        assertThrows(IllegalArgumentException.class, () -> async.delete((Class<?>) null, Arrays.asList("name"), 1L));
+    }
+
+    @Test
+    public void limitInConditionThrowsAtCallSiteWithoutTouchingSession() {
+        final CqlSession session = newMockSession();
+        final AsyncCassandraExecutor facade = new CassandraExecutor(session).async();
+        clearInvocations(session);
+
+        final Condition limited = Criteria.builder().where(Filters.eq("orderId", 7L)).limit(5).build();
+        final Class<OrderEntity> c = OrderEntity.class;
+        final List<String> labels = List.of("label");
+
+        final List<Supplier<Object>> calls = List.of(() -> facade.get(c, limited), () -> facade.get(c, labels, limited), () -> facade.gett(c, limited),
+                () -> facade.gett(c, labels, limited), () -> facade.exists(c, limited), () -> facade.findFirst(c, limited),
+                () -> facade.findFirst(c, labels, limited), () -> facade.queryForBoolean(c, "label", limited), () -> facade.queryForChar(c, "label", limited),
+                () -> facade.queryForByte(c, "label", limited), () -> facade.queryForShort(c, "label", limited), () -> facade.queryForInt(c, "label", limited),
+                () -> facade.queryForLong(c, "label", limited), () -> facade.queryForFloat(c, "label", limited),
+                () -> facade.queryForDouble(c, "label", limited), () -> facade.queryForString(c, "label", limited),
+                () -> facade.queryForDate(c, "label", limited), () -> facade.queryForDate(c, Timestamp.class, "label", limited),
+                () -> facade.queryForSingleValue(c, String.class, "label", limited), () -> facade.queryForSingleNonNull(c, String.class, "label", limited));
+
+        final List<Executable> checks = new ArrayList<>();
+        for (final Supplier<Object> call : calls) {
+            checks.add(() -> assertThrows(IllegalStateException.class, call::get));
+        }
+        checks.add(() -> assertEquals(20, calls.size()));
+        checks.add(() -> verifyNoInteractions(session));
+
+        assertAll(checks);
+    }
+
+    @Test
+    public void queryForSingleValueAndNonNullConditionRejectsNullOrEmptyPropName() {
+        final Condition cond = Filters.eq("id", 1);
+
+        assertThrows(IllegalArgumentException.class, () -> async.queryForSingleValue(Map.class, String.class, null, cond));
+        assertThrows(IllegalArgumentException.class, () -> async.queryForSingleValue(Map.class, String.class, "", cond));
+        assertThrows(IllegalArgumentException.class, () -> async.queryForSingleNonNull(Map.class, String.class, null, cond));
+        assertThrows(IllegalArgumentException.class, () -> async.queryForSingleNonNull(Map.class, String.class, "", cond));
+
+        verify(mockExecutor, never()).prepareQuery(any(), any(), any(), anyInt());
+    }
+
+    @Test
+    public void lossyBindValueIsRejectedAtCallSite() {
+        final CqlSession session = newMockSession(CodecRegistry.DEFAULT);
+        final ColumnDefinitions variables = mock(ColumnDefinitions.class);
+        final ColumnDefinition variable = mock(ColumnDefinition.class);
+        when(variables.size()).thenReturn(1);
+        when(variables.get(0)).thenReturn(variable);
+        when(variable.getType()).thenReturn(DataTypes.INT);
+        when(variable.getName()).thenReturn(CqlIdentifier.fromInternal("k"));
+        final PreparedStatement prepared = mock(PreparedStatement.class);
+        when(prepared.getVariableDefinitions()).thenReturn(variables);
+        when(session.prepare(anyString())).thenReturn(prepared);
+        final AsyncCassandraExecutor facade = new CassandraExecutor(session).async();
+        final String query = "SELECT v FROM t WHERE k = ?";
+
+        assertAll(() -> assertLossyBind(() -> facade.queryForSingleValue(Long.class, query, 1.5)),
+                () -> assertLossyBind(() -> facade.queryForSingleNonNull(Long.class, query, 1.5)),
+                () -> assertLossyBind(() -> facade.findFirst(Long.class, query, 1.5)), () -> assertLossyBind(() -> facade.stream(query, 1.5)),
+                () -> assertLossyBind(() -> facade.stream(query, (defs, row) -> row, 1.5)), () -> assertLossyBind(() -> facade.execute(query, 1.5)),
+                () -> assertLossyBind(() -> facade.execute(query, Collections.singletonMap("k", 1.5))),
+                () -> verify(session, never()).executeAsync(any(Statement.class)));
+    }
+
+    // ---- Queries, single-value reads, list, findFirst, exists, count ----
+
+    @Test
+    public void getAndGettWithSelectedPropNamesDelegateToSession() {
+        final CqlSession session = newMockSession(CodecRegistry.DEFAULT);
+        final PreparedStatement prepared = mock(PreparedStatement.class);
+        final ColumnDefinitions variables = mock(ColumnDefinitions.class);
+        final ColumnDefinition variable = mock(ColumnDefinition.class);
+        when(variables.size()).thenReturn(1);
+        when(variables.get(0)).thenReturn(variable);
+        when(variable.getName()).thenReturn(CqlIdentifier.fromInternal("order_id"));
+        when(variable.getType()).thenReturn(DataTypes.BIGINT);
+        when(prepared.getVariableDefinitions()).thenReturn(variables);
+        when(prepared.bind(any(Object[].class))).thenReturn(mockStatement);
+        when(session.prepare(anyString())).thenReturn(prepared);
+        when(session.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
+
+        final AsyncCassandraExecutor facade = new CassandraExecutor(session).async();
+        assertNotNull(facade.get(OrderEntity.class, List.of("orderId"), Filters.eq("orderId", 1L)));
+        assertNotNull(facade.gett(OrderEntity.class, List.of("orderId"), Filters.eq("orderId", 1L)));
+    }
+
+    @Test
+    public void countStringDelegatesToQueryForLong() throws Exception {
         when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
         when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
-        @SuppressWarnings({ "unchecked", "rawtypes" })
-        final Function<Row, Map<String, Object>> mapper = (Function<Row, Map<String, Object>>) r -> new HashMap<>();
+        final Function<Row, Long> mapper = row -> 0L;
+        when(mockExecutor.createRowMapper(eq(Long.class))).thenReturn(mapper);
+
+        @SuppressWarnings("deprecation")
+        final Long count = async.count("SELECT count(*) FROM t", 1).get();
+        assertEquals(Long.valueOf(0L), count);
+    }
+
+    @Test
+    public void existsStringDelegatesToExecute() throws Exception {
+        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
+        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
+
+        final Boolean result = async.exists("SELECT * FROM t WHERE id = ?", 1).get();
+        assertEquals(Boolean.FALSE, result);
+    }
+
+    @Test
+    public void listStringDelegatesToExecute() throws Exception {
+        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
+        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
+        when(mockExecutor.toList(eq(String.class), any(ResultSet.class))).thenReturn(Collections.emptyList());
+
+        final List<String> result = async.list(String.class, "SELECT * FROM t WHERE id = ?", 1).get();
+        assertNotNull(result);
+        assertEquals(0, result.size());
+    }
+
+    @Test
+    public void findFirstNoTargetDelegatesToMapClass() throws Exception {
+        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
+        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
+        @SuppressWarnings("unchecked")
+        final Function<Row, Map<String, Object>> mapper = r -> new HashMap<>();
         when(mockExecutor.createRowMapper(any(Class.class))).thenReturn(mapper);
 
-        Optional<Map<String, Object>> result = async.findFirst("SELECT * FROM t WHERE id = ?", 1).get();
+        final Optional<Map<String, Object>> result = async.findFirst("SELECT * FROM t WHERE id = ?", 1).get();
         assertTrue(result.isEmpty());
     }
 
-    //  Review 2026-09-27 (slice O)
-
-    /**
-     * An Error thrown by the result mapping (e.g. an entity class whose static initializer fails) must be
-     * replayed by every later get(), like an Exception: memoize() used to cache only Exceptions, so the second
-     * get() re-ran the mapping over the already consumed cursor and reported "no row" (null) instead.
-     */
     @Test
-    public void testRepeatedGet_gett_mappingErrorIsReplayed() throws Exception {
-        final Row row = mock(Row.class);
+    public void findFirstWithEmptyResultSetReturnsEmpty() throws Exception {
         when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
-        when(mockSession.executeAsync(any(Statement.class))).thenAnswer(inv -> completed(oneShotPage(row)));
-        when(mockExecutor.prepareQuery(any(), any(), any(), org.mockito.ArgumentMatchers.anyInt()))
-                .thenReturn(new com.landawn.abacus.query.AbstractQueryBuilder.SP("SELECT id FROM t", com.landawn.abacus.util.ImmutableList.empty()));
-        final ExceptionInInitializerError mappingError = new ExceptionInInitializerError("static init failed");
-        // Behave like fetchOnlyOne mapping a row into a class whose initialization fails.
-        when(mockExecutor.fetchOnlyOne(eq(String.class), any(ResultSet.class))).thenAnswer(inv -> {
-            final Iterator<Row> it = ((ResultSet) inv.getArgument(1)).iterator();
+        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
+        final Function<Row, String> mapper = row -> "v";
+        when(mockExecutor.createRowMapper(eq(String.class))).thenReturn(mapper);
 
-            if (!it.hasNext()) {
-                return null;
-            }
-
-            it.next();
-
-            throw mappingError;
-        });
-
-        final ContinuableFuture<String> future = async.gett(String.class, com.landawn.abacus.query.Filters.eq("id", 1));
-
-        for (int i = 0; i < 2; i++) { // the second get() previously returned null (the drained cursor looked empty)
-            final java.util.concurrent.ExecutionException ex = assertThrows(java.util.concurrent.ExecutionException.class, future::get);
-            assertSame(mappingError, ex.getCause());
-        }
+        final Optional<String> result = async.findFirst(String.class, "SELECT * FROM t WHERE id = ?", 1).get();
+        assertTrue(result.isEmpty());
     }
 
-    // Updates and deletes
+    @Test
+    public void findFirstWithRowReturnsValue() throws Exception {
+        final Row row = mock(Row.class);
+        when(mockAsyncRS.currentPage()).thenReturn(List.of(row));
+        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
+        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
+        when(mockExecutor.readRow(eq(String.class), eq(row))).thenReturn("hello");
+
+        final Optional<String> result = async.findFirst(String.class, "SELECT name FROM t WHERE id = ?", 1).get();
+        assertTrue(result.isPresent());
+        assertEquals("hello", result.get());
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("scalarQueryDelegations")
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public void typedQueryForScalarDelegatesToQueryForSingleValue(final String name, final Class<?> targetType, final Object sampleValue,
+            final java.util.function.Function<AsyncCassandraExecutor, ContinuableFuture<?>> call) throws Exception {
+        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
+        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
+        final Function mapper = r -> sampleValue;
+        when(mockExecutor.createRowMapper(eq((Class) targetType))).thenReturn(mapper);
+
+        assertNotNull(call.apply(async).get());
+    }
+
+    private static java.util.stream.Stream<Arguments> scalarQueryDelegations() {
+        return java.util.stream.Stream.of(
+                Arguments.of("queryForBoolean", Boolean.class, Boolean.TRUE,
+                        (java.util.function.Function<AsyncCassandraExecutor, ContinuableFuture<?>>) a -> a.queryForBoolean("SELECT b FROM t WHERE id = ?", 1)),
+                Arguments.of("queryForByte", Byte.class, (byte) 1,
+                        (java.util.function.Function<AsyncCassandraExecutor, ContinuableFuture<?>>) a -> a.queryForByte("SELECT v FROM t WHERE id = ?", 1)),
+                Arguments.of("queryForChar", Character.class, 'a',
+                        (java.util.function.Function<AsyncCassandraExecutor, ContinuableFuture<?>>) a -> a.queryForChar("SELECT v FROM t WHERE id = ?", 1)),
+                Arguments.of("queryForDouble", Double.class, 1.0d,
+                        (java.util.function.Function<AsyncCassandraExecutor, ContinuableFuture<?>>) a -> a.queryForDouble("SELECT v FROM t WHERE id = ?", 1)),
+                Arguments.of("queryForFloat", Float.class, 1.0f,
+                        (java.util.function.Function<AsyncCassandraExecutor, ContinuableFuture<?>>) a -> a.queryForFloat("SELECT v FROM t WHERE id = ?", 1)),
+                Arguments.of("queryForInt", Integer.class, 1,
+                        (java.util.function.Function<AsyncCassandraExecutor, ContinuableFuture<?>>) a -> a.queryForInt("SELECT v FROM t WHERE id = ?", 1)),
+                Arguments.of("queryForLong", Long.class, 1L,
+                        (java.util.function.Function<AsyncCassandraExecutor, ContinuableFuture<?>>) a -> a.queryForLong("SELECT v FROM t WHERE id = ?", 1)),
+                Arguments.of("queryForShort", Short.class, (short) 1,
+                        (java.util.function.Function<AsyncCassandraExecutor, ContinuableFuture<?>>) a -> a.queryForShort("SELECT v FROM t WHERE id = ?", 1)),
+                Arguments.of("queryForString", String.class, "x",
+                        (java.util.function.Function<AsyncCassandraExecutor, ContinuableFuture<?>>) a -> a.queryForString("SELECT v FROM t WHERE id = ?", 1)));
+    }
 
     @Test
-    public void testExecute_String_FutureGetReturnsResultSet() throws Exception {
+    public void queryForSingleNonNullEmptyAndPresent() throws Exception {
+        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
+        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
+        final Function<Row, Integer> mapper = row -> 42;
+        when(mockExecutor.createRowMapper(eq(Integer.class))).thenReturn(mapper);
+
+        final Optional<Integer> emptyResult = async.queryForSingleNonNull(Integer.class, "SELECT v FROM t WHERE id = ?", 1).get();
+        assertTrue(emptyResult.isEmpty());
+
+        final Row row = mock(Row.class);
+        when(mockAsyncRS.currentPage()).thenReturn(List.of(row));
+        when(mockExecutor.readFirstColumn(row, Integer.class)).thenReturn(99);
+
+        final Optional<Integer> presentResult = async.queryForSingleNonNull(Integer.class, "SELECT v FROM t WHERE id = ?", 1).get();
+        assertTrue(presentResult.isPresent());
+        assertEquals(99, presentResult.get().intValue());
+    }
+
+    @Test
+    public void queryForSingleValueEmptyAndPresent() throws Exception {
+        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
+        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
+        final Function<Row, Integer> mapper = row -> 42;
+        when(mockExecutor.createRowMapper(eq(Integer.class))).thenReturn(mapper);
+
+        final Nullable<Integer> emptyResult = async.queryForSingleValue(Integer.class, "SELECT v FROM t WHERE id = ?", 1).get();
+        assertTrue(emptyResult.isEmpty());
+
+        final Row row = mock(Row.class);
+        when(mockAsyncRS.currentPage()).thenReturn(List.of(row));
+        when(mockExecutor.readFirstColumn(row, Integer.class)).thenReturn(42);
+
+        final Nullable<Integer> presentResult = async.queryForSingleValue(Integer.class, "SELECT v FROM t WHERE id = ?", 1).get();
+        assertTrue(presentResult.isPresent());
+        assertEquals(42, presentResult.get().intValue());
+    }
+
+    @Test
+    @SuppressWarnings("rawtypes")
+    public void nullColumnMapsToTargetDefaultAcrossSingleValueFamily() throws Exception {
+        final AsyncCassandraExecutor facade = asyncReturningSingleColumnValue(null);
+        final String query = "SELECT v FROM t";
+
+        final Nullable<Optional> optionalValue = facade.queryForSingleValue(Optional.class, query).get();
+        final Optional<OptionalInt> optionalInt = facade.queryForSingleNonNull(OptionalInt.class, query).get();
+        final Nullable<Integer> wrapper = facade.queryForSingleValue(Integer.class, query).get();
+
+        assertAll(() -> assertTrue(optionalValue.isPresent()), () -> assertEquals(Optional.empty(), optionalValue.get()),
+                () -> assertEquals(Nullable.of(Optional.empty()), optionalValue), () -> assertTrue(optionalInt.isPresent()),
+                () -> assertEquals(OptionalInt.empty(), optionalInt.get()), () -> assertEquals(Optional.of(OptionalInt.empty()), optionalInt),
+                () -> assertEquals(Nullable.of(Nullable.empty()), facade.queryForSingleValue(Nullable.class, query).get()),
+                () -> assertEquals(Nullable.of(0), facade.queryForSingleValue(int.class, query).get()),
+                () -> assertEquals(Optional.of(0L), facade.queryForSingleNonNull(long.class, query).get()), () -> assertTrue(wrapper.isPresent()),
+                () -> assertNull(wrapper.get()), () -> assertFutureFailsWith(NullPointerException.class, facade.queryForSingleNonNull(Integer.class, query)),
+                () -> assertFutureFailsWith(NullPointerException.class, facade.queryForSingleNonNull(String.class, query)));
+    }
+
+    @Test
+    public void strictBooleanReadAppliesToAsyncQueryForBooleanAndSingleValue() {
+        final String query = "SELECT v FROM t";
+
+        assertAll(() -> assertEquals(false, asyncReturningSingleColumnValue(-1).queryForBoolean(query).get().get()),
+                () -> assertEquals(true, asyncReturningSingleColumnValue(" Y ").queryForBoolean(query).get().get()),
+                () -> assertEquals(false, asyncReturningSingleColumnValue("").queryForBoolean(query).get().get()),
+                () -> assertEquals(Boolean.FALSE, asyncReturningSingleColumnValue(-1).queryForSingleValue(Boolean.class, query).get().get()),
+                () -> assertEquals(Boolean.TRUE, asyncReturningSingleColumnValue(" Y ").queryForSingleValue(Boolean.class, query).get().get()),
+                () -> assertEquals(Boolean.FALSE, asyncReturningSingleColumnValue("").queryForSingleValue(Boolean.class, query).get().get()),
+                () -> assertFutureFailsWith(IllegalArgumentException.class, asyncReturningSingleColumnValue(1L).queryForBoolean(query)),
+                () -> assertFutureFailsWith(IllegalArgumentException.class, asyncReturningSingleColumnValue("yes").queryForBoolean(query)),
+                () -> assertFutureFailsWith(IllegalArgumentException.class, asyncReturningSingleColumnValue(1L).queryForSingleValue(Boolean.class, query)),
+                () -> assertFutureFailsWith(IllegalArgumentException.class, asyncReturningSingleColumnValue("yes").queryForSingleValue(Boolean.class, query)));
+    }
+
+    @Test
+    public void singleValueTargetOverTwoColumnsFailsTheFuture() {
+        final ColumnDefinitions columns = bigintColumns("id", "v");
+
+        assertAll(() -> assertFailsWithSingleColumnIae(asyncReturningPage(mockPage(columns, null)).list(String.class, "SELECT id, v FROM t")),
+                () -> assertFailsWithSingleColumnIae(
+                        asyncReturningPage(mockPage(columns, null, mockRow(columns, 1L, 7L))).list(String.class, "SELECT id, v FROM t")),
+                () -> assertFailsWithSingleColumnIae(
+                        asyncReturningPage(mockPage(columns, null, mockRow(columns, 1L, 7L))).findFirst(String.class, "SELECT id, v FROM t")),
+                () -> assertTrue(asyncReturningPage(mockPage(columns, null)).findFirst(String.class, "SELECT id, v FROM t").get().isEmpty()));
+    }
+
+    @Test
+    public void asyncFacadeReadsTimeIntoSqlTimeOnEveryPathAndBindsSingleCalendarAsValue() throws Exception {
+        final CqlSession session = newMockSession(new DefaultCodecRegistry("async-time-sql"));
+        final CassandraExecutor executor = new CassandraExecutor(session);
+        final String select = "SELECT v FROM t";
+        final PreparedStatement selectStatement = mock(PreparedStatement.class);
+        final ColumnDefinitions noVariables = mock(ColumnDefinitions.class);
+        when(noVariables.size()).thenReturn(0);
+        when(selectStatement.getVariableDefinitions()).thenReturn(noVariables);
+        when(selectStatement.bind()).thenReturn(mockStatement);
+        when(selectStatement.bind(any(Object[].class))).thenReturn(mockStatement);
+        when(session.prepare(select)).thenReturn(selectStatement);
+
+        final ColumnDefinitions columns = singleColumnDefinitions();
+        final LocalTime fractional = LocalTime.of(1, 2, 3, 456_789_000);
+        final LocalTime wholeMinute = LocalTime.of(12, 30);
+        when(session.executeAsync(any(Statement.class))).thenAnswer(inv -> completed(new MultiPageStandIn(columns,
+                new MultiPageStandIn(columns, new MultiPageStandIn(columns, null, null, valueRow(columns, LocalTime.MIDNIGHT)), null), null,
+                valueRow(columns, fractional), valueRow(columns, wholeMinute))));
+        final SimpleDateFormat timeFormat = new SimpleDateFormat("HH:mm:ss.SSS");
+        final List<String> expected = List.of("01:02:03.456", "12:30:00.000", "00:00:00.000");
+        final AsyncCassandraExecutor facade = executor.async();
+
+        assertEquals(expected, facade.list(Time.class, select).get().stream().map(timeFormat::format).toList());
+        assertEquals(expected, facade.list(Time[].class, select).get().stream().map(a -> timeFormat.format(a[0])).toList());
+        assertEquals(expected, facade.stream(Time.class, select).get().map(timeFormat::format).toList());
+        assertEquals(expected, facade.list(TimeBean.class, select).get().stream().map(b -> timeFormat.format(b.getV())).toList());
+        assertEquals(expected, facade.query(TimeBean.class, select).get().<Time> getColumn("v").stream().map(timeFormat::format).toList());
+        assertEquals("01:02:03.456", timeFormat.format(facade.findFirst(Time.class, select).get().get()));
+        assertEquals("01:02:03.456", timeFormat.format(facade.queryForSingleValue(Time.class, select).get().get()));
+        assertEquals("01:02:03.456", timeFormat.format(facade.queryForSingleNonNull(Time.class, select).get().get()));
+
+        final String update = "UPDATE t SET ts = ? WHERE id = 1";
+        final PreparedStatement updateStatement = mock(PreparedStatement.class);
+        final ColumnDefinitions variables = mock(ColumnDefinitions.class);
+        final ColumnDefinition tsVariable = mock(ColumnDefinition.class);
+        when(variables.size()).thenReturn(1);
+        when(variables.get(0)).thenReturn(tsVariable);
+        when(tsVariable.getName()).thenReturn(CqlIdentifier.fromInternal("ts"));
+        when(tsVariable.getType()).thenReturn(DataTypes.TIMESTAMP);
+        when(updateStatement.getVariableDefinitions()).thenReturn(variables);
+        final Object[][] bound = new Object[1][];
+        when(updateStatement.bind(any(Object[].class))).thenAnswer(inv -> {
+            bound[0] = (Object[]) inv.getRawArguments()[0];
+            return mockStatement;
+        });
+        when(session.prepare(update)).thenReturn(updateStatement);
+        final Calendar calendar = Calendar.getInstance();
+        calendar.setTimeInMillis(1_600_000_000_000L);
+
+        facade.execute(update, calendar).get();
+
+        assertEquals(List.of(Instant.ofEpochMilli(1_600_000_000_000L)), Arrays.asList(bound[0]));
+    }
+
+    // ---- stream() ----
+
+    @Test
+    public void rawRowStreamRemainsOverridable() throws NoSuchMethodException {
+        final var stream = AsyncCassandraExecutorBase.class.getMethod("stream", String.class, Object[].class);
+        assertFalse(Modifier.isFinal(stream.getModifiers()));
+    }
+
+    @Test
+    public void streamNullRowMapperThrowsIllegalArgumentException() {
+        assertThrows(IllegalArgumentException.class, () -> async.stream("SELECT * FROM t", (BiFunction<ColumnDefinitions, Row, Object>) null));
+        assertThrows(IllegalArgumentException.class, () -> async.stream((Statement<?>) null, (BiFunction<ColumnDefinitions, Row, Object>) null));
+    }
+
+    @Test
+    public void streamStringNoParamsAndWithParamsReturnStreamFuture() throws Exception {
+        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
+        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
+        final Function<Row, Object[]> mapper = row -> new Object[] {};
+        when(mockExecutor.createRowMapper(eq(Object[].class))).thenReturn(mapper);
+
+        final ContinuableFuture<Stream<Object[]>> futureNoParams = async.stream("SELECT * FROM t");
+        assertNotNull(futureNoParams);
+        assertEquals(0, futureNoParams.get().count());
+
+        final ContinuableFuture<Stream<Object[]>> futureWithParams = async.stream("SELECT * FROM t WHERE id = ?", 1);
+        assertNotNull(futureWithParams);
+        assertEquals(0, futureWithParams.get().count());
+    }
+
+    @Test
+    public void streamWithRowMapperExercisesLambdaAndHandlesStatement() throws Exception {
+        final Row row = mock(Row.class);
+        when(mockAsyncRS.currentPage()).thenReturn(List.of(row));
+        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
+        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
+
+        final BiFunction<ColumnDefinitions, Row, String> rowMapper = (cd, r) -> "X";
+        when(mockExecutor.createRowMapper(eq(rowMapper))).thenReturn(r -> "X");
+
+        final ContinuableFuture<Stream<String>> stringFuture = async.stream("SELECT * FROM t WHERE id = ?", rowMapper, 1);
+        assertEquals(Collections.singletonList("X"), stringFuture.get().toList());
+
+        when(mockAsyncRS.currentPage()).thenReturn(Collections.emptyList());
+        final Statement<?> stmt = mock(Statement.class);
+        final ContinuableFuture<Stream<String>> stmtFuture = async.stream(stmt, rowMapper);
+        assertNotNull(stmtFuture);
+        assertEquals(0, stmtFuture.get().count());
+    }
+
+    // ---- execute() ----
+
+    @Test
+    public void executeStringOnlyDelegatesToSessionAndReturnsResultSet() throws Exception {
         when(mockExecutor.prepareStatement("SELECT * FROM t")).thenReturn(mockStatement);
         when(mockSession.executeAsync(mockStatement)).thenReturn(completed(mockAsyncRS));
 
-        ResultSet result = async.execute("SELECT * FROM t").get();
-        assertNotNull(result);
+        final ContinuableFuture<ResultSet> future = async.execute("SELECT * FROM t");
+
+        assertNotNull(future);
+        verify(mockSession).executeAsync(mockStatement);
+        assertNotNull(future.get());
     }
 
     @Test
-    public void testFindFirst_WithEmptyResultSet_ReturnsEmpty() throws Exception {
+    public void executeStringAndParamsDelegatesToSession() {
         when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
         when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
-        @SuppressWarnings({ "unchecked", "rawtypes" })
-        final Function<Row, String> mapper = (Function<Row, String>) row -> "v";
-        when(mockExecutor.createRowMapper(eq(String.class))).thenReturn(mapper);
 
-        Optional<String> result = async.findFirst(String.class, "SELECT * FROM t WHERE id = ?", 1).get();
-        assertTrue(result.isEmpty());
+        final ContinuableFuture<ResultSet> future = async.execute("SELECT * FROM t WHERE id = ?", 1);
+
+        assertNotNull(future);
+        verify(mockSession).executeAsync(mockStatement);
     }
 
     @Test
-    public void testRepeatedGet_execute_returnsSameResultSet() throws Exception {
-        stubOneRowPerExecution();
+    public void executeStringAndMapParamsDelegatesToSession() {
+        final Map<String, Object> params = new HashMap<>();
+        params.put("id", 1);
+        when(mockExecutor.prepareStatement(anyString(), eq(params))).thenReturn(mockStatement);
+        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
 
-        final ContinuableFuture<ResultSet> future = async.execute("SELECT id FROM t WHERE id = ?", 1);
-        final ResultSet first = future.get();
+        final ContinuableFuture<ResultSet> future = async.execute("SELECT * FROM t WHERE id = :id", params);
 
-        assertSame(first, future.get()); // was a fresh wrapper over the shared, drained driver iterator
-        assertTrue(first.iterator().hasNext());
+        assertNotNull(future);
+        verify(mockSession).executeAsync(mockStatement);
     }
 
-    /**
-     * The driver's default {@code PagingIterable.all()} (inherited by {@code rs.map(f)}) sizes its list with
-     * {@code getAvailableWithoutFetching()}; the wrapper used to throw UnsupportedOperationException there, so
-     * {@code async.execute(...).get().map(f).all()} failed on any non-empty result.
-     */
     @Test
-    public void testWrappedResultSet_mapAllAndAvailableWithoutFetching_sliceO() {
+    public void executeWithSingleEntryMapStillUsesNamedBinding() {
+        final CqlSession session = newMockSession(CodecRegistry.DEFAULT);
+        final PreparedStatement prepared = mock(PreparedStatement.class);
+        final ColumnDefinitions vars = mock(ColumnDefinitions.class);
+        when(vars.size()).thenReturn(2);
+        when(prepared.getVariableDefinitions()).thenReturn(vars);
+        when(session.prepare(anyString())).thenReturn(prepared);
+
+        final Map<String, Object> params = new HashMap<>();
+        params.put("firstName", "John");
+
+        final AsyncCassandraExecutor facade = new CassandraExecutor(session).async();
+        final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+                () -> facade.execute("SELECT * FROM test WHERE first_name = :firstName AND last_name = :lastName", params));
+
+        assertTrue(ex.getMessage().contains("Missing required parameter"));
+    }
+
+    @Test
+    public void executeStatementDelegatesToSession() {
+        final Statement<?> stmt = mock(Statement.class);
+        when(mockSession.executeAsync(eq(stmt))).thenReturn(completed(mockAsyncRS));
+
+        final ContinuableFuture<ResultSet> future = async.execute(stmt);
+
+        assertNotNull(future);
+        verify(mockSession).executeAsync(stmt);
+    }
+
+    // ---- update() and delete() validation ----
+
+    @Test
+    public void updateWithOnlyQueryBindsToEntityOverload() {
+        final CqlSession session = newMockSession(CodecRegistry.DEFAULT);
+        final IllegalStateException prepareFailure = new IllegalStateException("prepare failed");
+        when(session.prepare(anyString())).thenThrow(prepareFailure);
+        final AsyncCassandraExecutor facade = new CassandraExecutor(session).async();
+
+        final IllegalArgumentException queryOnly = assertThrows(IllegalArgumentException.class,
+                () -> facade.update("UPDATE users SET name = 'x' WHERE id = 1"));
+        final IllegalArgumentException queryAndStrings = assertThrows(IllegalArgumentException.class,
+                () -> facade.update("UPDATE users SET name = ? WHERE id = ?", Arrays.asList("x", "1")));
+
+        assertAll(() -> assertTrue(queryOnly.getMessage().contains("Not a bean class"), queryOnly.getMessage()),
+                () -> assertTrue(queryAndStrings.getMessage().contains("Not a bean class"), queryAndStrings.getMessage()),
+                () -> verify(session, never()).prepare(anyString()),
+                () -> assertSame(prepareFailure, assertThrows(IllegalStateException.class, () -> facade.update("UPDATE SET", 1L))),
+                () -> verify(session).prepare("UPDATE SET"));
+    }
+
+    @Test
+    public void updateWithoutUpdatablePropertyReportsEntityClass() {
+        final KeyOnlyEntity entity = new KeyOnlyEntity();
+        entity.setId(1L);
+
+        final IllegalArgumentException single = assertThrows(IllegalArgumentException.class, () -> async.update(entity));
+        final IllegalArgumentException batch = assertThrows(IllegalArgumentException.class, () -> async.batchUpdate(List.of(entity), BatchType.LOGGED));
+        final String className = KeyOnlyEntity.class.getSimpleName();
+
+        assertAll(() -> assertFalse(single.getMessage().contains("propNamesToUpdate"), single.getMessage()),
+                () -> assertTrue(single.getMessage().contains("No updatable non-key property"), single.getMessage()),
+                () -> assertTrue(single.getMessage().contains(className), single.getMessage()),
+                () -> assertFalse(batch.getMessage().contains("propNamesToUpdate"), batch.getMessage()),
+                () -> assertTrue(batch.getMessage().contains("No updatable non-key property"), batch.getMessage()),
+                () -> assertTrue(batch.getMessage().contains(className), batch.getMessage()));
+    }
+
+    @Test
+    public void asyncDeleteRejectsEmptyPropNamesSynchronously() throws Exception {
+        final CqlSession session = newMockSession(CodecRegistry.DEFAULT);
+        final PreparedStatement prepared = mock(PreparedStatement.class);
+        final ColumnDefinitions vars = mock(ColumnDefinitions.class);
+        final ColumnDefinition idVar = mock(ColumnDefinition.class);
+        when(vars.size()).thenReturn(1);
+        when(vars.get(0)).thenReturn(idVar);
+        when(idVar.getName()).thenReturn(CqlIdentifier.fromInternal("order_id"));
+        when(idVar.getType()).thenReturn(DataTypes.BIGINT);
+        when(prepared.getVariableDefinitions()).thenReturn(vars);
+        when(prepared.bind(any(Object[].class))).thenReturn(mockStatement);
+        when(session.prepare(anyString())).thenReturn(prepared);
+        when(session.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
+
+        final OrderEntity entity = new OrderEntity();
+        entity.setOrderId(1L);
+        entity.setLabel("Ada");
+        final Condition where = Filters.eq("orderId", 1L);
+        final List<String> empty = new ArrayList<>();
+        final AsyncCassandraExecutor facade = new CassandraExecutor(session).async();
+
+        assertAll(() -> assertNotNull(facade.delete(entity, (Collection<String>) null).get()),
+                () -> assertThrows(IllegalArgumentException.class, () -> facade.delete(entity, empty)),
+                () -> assertNotNull(facade.delete(OrderEntity.class, (Collection<String>) null, 1L).get()),
+                () -> assertThrows(IllegalArgumentException.class, () -> facade.delete(OrderEntity.class, empty, 1L)),
+                () -> assertNotNull(facade.delete(OrderEntity.class, (Collection<String>) null, where).get()),
+                () -> assertThrows(IllegalArgumentException.class, () -> facade.delete(OrderEntity.class, empty, where)),
+                () -> assertNotNull(facade.batchDelete(List.of(entity), null).get()),
+                () -> assertThrows(IllegalArgumentException.class, () -> facade.batchDelete(List.of(entity), empty)));
+    }
+
+    // ---- Paged ResultSet wrapper and memoization contracts ----
+
+    @Test
+    public void wrappedResultSetMapAllAndAvailableWithoutFetching() {
         final Row first = mock(Row.class);
         final Row second = mock(Row.class);
         final AsyncResultSet asyncResultSet = mock(AsyncResultSet.class);
@@ -203,32 +692,76 @@ public class AsyncCassandraExecutorTest extends TestBase {
         assertEquals(Arrays.asList(first, second), resultSet.map(java.util.function.Function.identity()).all());
     }
 
-    /** Pins the wrapper's driver ResultSet contract across pages (one/iteration/remaining/infos/isFullyFetched/map.all). */
     @Test
-    public void testWrappedResultSet_multiPageContract_sliceO() {
-        final ColumnDefinitions columns = sliceOColumns();
-        final ResultSet resultSet = ResultSets.wrap(sliceOPages(columns, null));
+    public void wrappedResultSetMultiPageContract() {
+        final ColumnDefinitions columns = singleColumnDefinitions();
+        final ResultSet resultSet = ResultSets.wrap(threePageSequence(columns, null));
 
         assertEquals(2, resultSet.getAvailableWithoutFetching());
-        assertTrue(!resultSet.isFullyFetched());
+        assertFalse(resultSet.isFullyFetched());
         assertEquals(1L, resultSet.one().getObject(0));
-        assertEquals(1, resultSet.getAvailableWithoutFetching()); // counts down like the driver's MultiPageResultSet
+        assertEquals(1, resultSet.getAvailableWithoutFetching());
 
-        final java.util.List<Object> rest = new java.util.ArrayList<>();
+        final List<Object> rest = new ArrayList<>();
         resultSet.forEach(row -> rest.add(row.getObject(0)));
 
-        assertEquals(Arrays.asList(2L, 3L), rest); // the empty middle page is skipped
+        assertEquals(Arrays.asList(2L, 3L), rest);
         assertTrue(resultSet.isFullyFetched());
-        assertEquals(3, resultSet.getExecutionInfos().size()); // one per fetched page
+        assertEquals(3, resultSet.getExecutionInfos().size());
         assertSame(resultSet.getExecutionInfos().get(2), resultSet.getExecutionInfo());
-        assertEquals(null, resultSet.one());
+        assertNull(resultSet.one());
 
-        assertEquals(Arrays.asList(1L, 2L, 3L), ResultSets.wrap(sliceOPages(columns, null)).map(row -> row.getObject(0)).all());
-        assertEquals(3, java.util.stream.StreamSupport.stream(ResultSets.wrap(sliceOPages(columns, null)).spliterator(), false).count());
+        assertEquals(Arrays.asList(1L, 2L, 3L), ResultSets.wrap(threePageSequence(columns, null)).map(row -> row.getObject(0)).all());
+        assertEquals(3, StreamSupport.stream(ResultSets.wrap(threePageSequence(columns, null)).spliterator(), false).count());
     }
 
     @Test
-    public void testWrappedResultSetRestoresInterruptWhenFetchingNextPage() {
+    public void pagedResultSetClearsCurrentRowsIteratorOnExhaustion() throws Exception {
+        final AsyncResultSet firstPage = mock(AsyncResultSet.class);
+        final AsyncResultSet secondPage = mock(AsyncResultSet.class);
+        final ColumnDefinitions defs = mock(ColumnDefinitions.class);
+        final Row r1 = mock(Row.class);
+        final Row r2 = mock(Row.class);
+
+        when(firstPage.currentPage()).thenReturn(List.of(r1));
+        when(firstPage.hasMorePages()).thenReturn(true);
+        when(firstPage.fetchNextPage()).thenReturn(CompletableFuture.completedFuture(secondPage));
+        when(secondPage.currentPage()).thenReturn(List.of(r2));
+        when(secondPage.hasMorePages()).thenReturn(false);
+        when(secondPage.getColumnDefinitions()).thenReturn(defs);
+        when(secondPage.wasApplied()).thenReturn(true);
+
+        final ResultSet wrapped = ResultSets.wrap(firstPage);
+        assertSame(r1, wrapped.one());
+        assertSame(r2, wrapped.one());
+        assertNull(wrapped.one());
+        assertFalse(wrapped.iterator().hasNext());
+
+        final Field currentRowsField = wrapped.getClass().getDeclaredField("currentRows");
+        currentRowsField.setAccessible(true);
+        assertNull(currentRowsField.get(wrapped));
+        assertSame(defs, wrapped.getColumnDefinitions());
+        assertTrue(wrapped.wasApplied());
+    }
+
+    @Test
+    public void wrappedResultSetReusesItsConsumptionCursor() {
+        final Row first = mock(Row.class);
+        final Row second = mock(Row.class);
+        final AsyncResultSet asyncResultSet = mock(AsyncResultSet.class);
+        when(asyncResultSet.currentPage()).thenReturn(Arrays.asList(first, second));
+        when(asyncResultSet.hasMorePages()).thenReturn(false);
+
+        final ResultSet resultSet = ResultSets.wrap(asyncResultSet);
+        final Iterator<Row> iterator = resultSet.iterator();
+
+        assertSame(first, iterator.next());
+        assertSame(iterator, resultSet.iterator());
+        assertEquals(List.of(second), resultSet.all());
+    }
+
+    @Test
+    public void wrappedResultSetRestoresInterruptWhenFetchingNextPage() {
         final AsyncResultSet asyncResultSet = mock(AsyncResultSet.class);
         when(asyncResultSet.currentPage()).thenReturn(Collections.emptyList());
         when(asyncResultSet.hasMorePages()).thenReturn(true);
@@ -242,443 +775,58 @@ public class AsyncCassandraExecutorTest extends TestBase {
             assertThrows(RuntimeException.class, () -> resultSet.iterator().hasNext());
             assertTrue(Thread.currentThread().isInterrupted());
         } finally {
-            // Do not leak the deliberately-set interrupt into subsequent tests.
             Thread.interrupted();
         }
     }
 
     @Test
-    public void testWrappedResultSetReusesItsConsumptionCursor() {
-        final Row first = mock(Row.class);
-        final Row second = mock(Row.class);
-        final AsyncResultSet asyncResultSet = mock(AsyncResultSet.class);
-        when(asyncResultSet.currentPage()).thenReturn(Arrays.asList(first, second));
-        when(asyncResultSet.hasMorePages()).thenReturn(false);
+    public void resultSetConsumedPastFirstPageOnDriverThreadThrowsIllegalStateException() throws Exception {
+        final CqlSession session = newMockSession();
+        final AsyncCassandraExecutor facade = new CassandraExecutor(session).async();
+        final AsyncResultSet first = mock(AsyncResultSet.class);
+        final AsyncResultSet second = mock(AsyncResultSet.class);
+        when(first.currentPage()).thenReturn(List.of());
+        when(first.hasMorePages()).thenReturn(true);
+        when(first.fetchNextPage()).thenReturn(CompletableFuture.completedFuture(second));
+        when(second.currentPage()).thenReturn(List.of());
+        when(session.executeAsync(any(Statement.class))).thenReturn(CompletableFuture.completedFuture(first));
 
-        final ResultSet resultSet = ResultSets.wrap(asyncResultSet);
-        final Iterator<Row> iterator = resultSet.iterator();
-
-        assertSame(first, iterator.next());
-        assertSame(iterator, resultSet.iterator());
-        assertEquals(Arrays.asList(second), resultSet.all());
-    }
-
-    // Queries and results
-
-    @Test
-    public void testCount_String_DelegatesToQueryForLong() throws Exception {
-        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
-        @SuppressWarnings({ "unchecked", "rawtypes" })
-        final Function<Row, Long> mapper = (Function<Row, Long>) row -> 0L;
-        when(mockExecutor.createRowMapper(eq(Long.class))).thenReturn(mapper);
-
-        @SuppressWarnings("deprecation")
-        Long count = async.count("SELECT count(*) FROM t", 1).get();
-        // No rows -> count returns 0.
-        assertEquals(Long.valueOf(0L), count);
-    }
-
-    //  AsyncCassandraExecutorBase coverage tests - exercise typed queryFor*
-    //  delegations and exists/count helpers.
-
-    @Test
-    public void testExists_String_DelegatesToExecute() throws Exception {
-        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
-
-        Boolean result = async.exists("SELECT * FROM t WHERE id = ?", 1).get();
-        assertNotNull(result);
-        // Empty result set -> exists is false.
-        assertEquals(Boolean.FALSE, result);
-    }
-
-    @Test
-    public void testFindFirst_WithRow_ReturnsValue() throws Exception {
-        Row row = mock(Row.class);
-        when(mockAsyncRS.currentPage()).thenReturn(Arrays.asList(row));
-        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
-        when(mockExecutor.readRow(eq(String.class), eq(row))).thenReturn("hello");
-
-        Optional<String> result = async.findFirst(String.class, "SELECT name FROM t WHERE id = ?", 1).get();
-        assertTrue(result.isPresent());
-        assertEquals("hello", result.get());
-    }
-
-    @Test
-    public void testList_String_DelegatesToExecute() throws Exception {
-        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
-        // toList is called on the wrapped sync executor.
-        when(mockExecutor.toList(eq(String.class), any(ResultSet.class))).thenReturn(Collections.<String> emptyList());
-
-        java.util.List<String> result = async.list(String.class, "SELECT * FROM t WHERE id = ?", 1).get();
-        assertNotNull(result);
-        assertEquals(0, result.size());
-    }
-
-    @Test
-    public void testQueryForBoolean_String_DelegatesToQueryForSingleValue() throws Exception {
-        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
-        @SuppressWarnings({ "unchecked", "rawtypes" })
-        final Function<Row, Boolean> mapper = (Function<Row, Boolean>) r -> true;
-        when(mockExecutor.createRowMapper(eq(Boolean.class))).thenReturn(mapper);
-
-        assertNotNull(async.queryForBoolean("SELECT b FROM t WHERE id = ?", 1).get());
-    }
-
-    @Test
-    public void testQueryForByte_String_DelegatesToQueryForSingleValue() throws Exception {
-        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
-        @SuppressWarnings({ "unchecked", "rawtypes" })
-        final Function<Row, Byte> mapper = (Function<Row, Byte>) r -> (byte) 1;
-        when(mockExecutor.createRowMapper(eq(Byte.class))).thenReturn(mapper);
-
-        assertNotNull(async.queryForByte("SELECT v FROM t WHERE id = ?", 1).get());
-    }
-
-    @Test
-    public void testQueryForChar_String_DelegatesToQueryForSingleValue() throws Exception {
-        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
-        @SuppressWarnings({ "unchecked", "rawtypes" })
-        final Function<Row, Character> mapper = (Function<Row, Character>) r -> 'a';
-        when(mockExecutor.createRowMapper(eq(Character.class))).thenReturn(mapper);
-
-        assertNotNull(async.queryForChar("SELECT v FROM t WHERE id = ?", 1).get());
-    }
-
-    @Test
-    public void testQueryForDouble_String_DelegatesToQueryForSingleValue() throws Exception {
-        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
-        @SuppressWarnings({ "unchecked", "rawtypes" })
-        final Function<Row, Double> mapper = (Function<Row, Double>) r -> 1.0;
-        when(mockExecutor.createRowMapper(eq(Double.class))).thenReturn(mapper);
-
-        assertNotNull(async.queryForDouble("SELECT v FROM t WHERE id = ?", 1).get());
-    }
-
-    @Test
-    public void testQueryForFloat_String_DelegatesToQueryForSingleValue() throws Exception {
-        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
-        @SuppressWarnings({ "unchecked", "rawtypes" })
-        final Function<Row, Float> mapper = (Function<Row, Float>) r -> 1.0f;
-        when(mockExecutor.createRowMapper(eq(Float.class))).thenReturn(mapper);
-
-        assertNotNull(async.queryForFloat("SELECT v FROM t WHERE id = ?", 1).get());
-    }
-
-    @Test
-    public void testQueryForInt_String_DelegatesToQueryForSingleValue() throws Exception {
-        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
-        @SuppressWarnings({ "unchecked", "rawtypes" })
-        final Function<Row, Integer> mapper = (Function<Row, Integer>) r -> 1;
-        when(mockExecutor.createRowMapper(eq(Integer.class))).thenReturn(mapper);
-
-        assertNotNull(async.queryForInt("SELECT v FROM t WHERE id = ?", 1).get());
-    }
-
-    @Test
-    public void testQueryForLong_String_DelegatesToQueryForSingleValue() throws Exception {
-        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
-        @SuppressWarnings({ "unchecked", "rawtypes" })
-        final Function<Row, Long> mapper = (Function<Row, Long>) r -> 1L;
-        when(mockExecutor.createRowMapper(eq(Long.class))).thenReturn(mapper);
-
-        assertNotNull(async.queryForLong("SELECT v FROM t WHERE id = ?", 1).get());
-    }
-
-    @Test
-    public void testQueryForShort_String_DelegatesToQueryForSingleValue() throws Exception {
-        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
-        @SuppressWarnings({ "unchecked", "rawtypes" })
-        final Function<Row, Short> mapper = (Function<Row, Short>) r -> (short) 1;
-        when(mockExecutor.createRowMapper(eq(Short.class))).thenReturn(mapper);
-
-        assertNotNull(async.queryForShort("SELECT v FROM t WHERE id = ?", 1).get());
-    }
-
-    @Test
-    public void testQueryForSingleNonNull_Empty() throws Exception {
-        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
-        @SuppressWarnings({ "unchecked", "rawtypes" })
-        final Function<Row, Integer> mapper = (Function<Row, Integer>) row -> 42;
-        when(mockExecutor.createRowMapper(eq(Integer.class))).thenReturn(mapper);
-
-        Optional<Integer> result = async.queryForSingleNonNull(Integer.class, "SELECT v FROM t WHERE id = ?", 1).get();
-        assertTrue(result.isEmpty());
-    }
-
-    @Test
-    public void testQueryForSingleNonNull_Present() throws Exception {
-        Row row = mock(Row.class);
-        when(mockAsyncRS.currentPage()).thenReturn(Arrays.asList(row));
-        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
-        when(mockExecutor.readFirstColumn(row, Integer.class)).thenReturn(99);
-
-        Optional<Integer> result = async.queryForSingleNonNull(Integer.class, "SELECT v FROM t WHERE id = ?", 1).get();
-        assertTrue(result.isPresent());
-        assertEquals(99, result.get().intValue());
-    }
-
-    @Test
-    public void testQueryForSingleValue_Empty_ReturnsNullable() throws Exception {
-        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
-        @SuppressWarnings({ "unchecked", "rawtypes" })
-        final Function<Row, Integer> mapper = (Function<Row, Integer>) row -> 42;
-        when(mockExecutor.createRowMapper(eq(Integer.class))).thenReturn(mapper);
-
-        Nullable<Integer> result = async.queryForSingleValue(Integer.class, "SELECT v FROM t WHERE id = ?", 1).get();
-        assertTrue(result.isEmpty());
-    }
-
-    @Test
-    public void testQueryForSingleValue_Present() throws Exception {
-        Row row = mock(Row.class);
-        when(mockAsyncRS.currentPage()).thenReturn(Arrays.asList(row));
-        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
-        when(mockExecutor.readFirstColumn(row, Integer.class)).thenReturn(42);
-
-        Nullable<Integer> result = async.queryForSingleValue(Integer.class, "SELECT v FROM t WHERE id = ?", 1).get();
-        assertTrue(result.isPresent());
-        assertEquals(42, result.get().intValue());
-    }
-
-    /**
-     * Regression guard: the 4-arg Condition overloads of queryForSingleValue/queryForSingleNonNull
-     * must eagerly reject a null/empty propName with IllegalArgumentException (parity with the sync
-     * CassandraExecutorBase siblings); previously a null propName surfaced as an NPE from
-     * List.of(propName) and an empty one produced a malformed projection.
-     */
-    @Test
-    public void testQueryForSingleValueAndNonNull_Condition_NullOrEmptyPropName_ThrowsIAE() {
-        final com.landawn.abacus.query.condition.Condition cond = com.landawn.abacus.query.Filters.eq("id", 1);
-
-        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> async.queryForSingleValue(Map.class, String.class, null, cond));
-        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> async.queryForSingleValue(Map.class, String.class, "", cond));
-        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> async.queryForSingleNonNull(Map.class, String.class, null, cond));
-        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> async.queryForSingleNonNull(Map.class, String.class, "", cond));
-
-        // The guard fires before the query is even prepared.
-        org.mockito.Mockito.verify(mockExecutor, org.mockito.Mockito.never()).prepareQuery(any(), any(), any(), org.mockito.ArgumentMatchers.anyInt());
-    }
-
-    @Test
-    public void testQueryForString_String_DelegatesToQueryForSingleValue() throws Exception {
-        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
-        @SuppressWarnings({ "unchecked", "rawtypes" })
-        final Function<Row, String> mapper = (Function<Row, String>) r -> "x";
-        when(mockExecutor.createRowMapper(eq(String.class))).thenReturn(mapper);
-
-        assertNotNull(async.queryForString("SELECT v FROM t WHERE id = ?", 1).get());
-    }
-
-    @Test
-    public void testRepeatedGet_getAndList_returnSameResult() throws Exception {
-        stubOneRowPerExecution();
-        when(mockExecutor.prepareQuery(any(), any(), any(), org.mockito.ArgumentMatchers.anyInt()))
-                .thenReturn(new com.landawn.abacus.query.AbstractQueryBuilder.SP("SELECT id FROM t WHERE id = ?", com.landawn.abacus.util.ImmutableList.of(1)));
-        // Behave like the real fetchOnlyOne/toList: consume the result-set cursor.
-        when(mockExecutor.fetchOnlyOne(eq(String.class), any(ResultSet.class))).thenAnswer(inv -> {
-            final Iterator<Row> it = ((ResultSet) inv.getArgument(1)).iterator();
-
-            if (!it.hasNext()) {
-                return null;
+        final ResultSet rs = facade.execute(SimpleStatement.newInstance("SELECT id FROM t")).get();
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+        final Thread driverThread = new BlockingOperation.SafeThreadFactory().newThread(() -> {
+            try {
+                rs.iterator().hasNext();
+            } catch (final Throwable e) {
+                failure.set(e);
             }
-
-            it.next();
-
-            return "row";
-        });
-        when(mockExecutor.toList(eq(String.class), any(ResultSet.class))).thenAnswer(inv -> ((ResultSet) inv.getArgument(1)).all());
-
-        final ContinuableFuture<Optional<String>> get = async.get(String.class, com.landawn.abacus.query.Filters.eq("id", 1));
-        assertEquals("row", get.get().orElseNull());
-        assertEquals("row", get.get().orElseNull()); // was Optional.empty()
-
-        final ContinuableFuture<java.util.List<String>> list = async.list(String.class, "SELECT id FROM t WHERE id = ?", 1);
-        assertEquals(1, list.get().size());
-        assertSame(list.get(), list.get()); // was a second, empty list
-    }
-
-    @Test
-    public void testRepeatedGet_gett_duplicateResultFailureIsReplayed() throws Exception {
-        final Row row1 = mock(Row.class);
-        final Row row2 = mock(Row.class);
-        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
-        when(mockSession.executeAsync(any(Statement.class))).thenAnswer(inv -> completed(oneShotPage(row1, row2)));
-        when(mockExecutor.prepareQuery(any(), any(), any(), org.mockito.ArgumentMatchers.anyInt()))
-                .thenReturn(new com.landawn.abacus.query.AbstractQueryBuilder.SP("SELECT id FROM t", com.landawn.abacus.util.ImmutableList.empty()));
-        // Behave like the real fetchOnlyOne: read one row, then fail if another one follows.
-        when(mockExecutor.fetchOnlyOne(eq(String.class), any(ResultSet.class))).thenAnswer(inv -> {
-            final Iterator<Row> it = ((ResultSet) inv.getArgument(1)).iterator();
-
-            if (!it.hasNext()) {
-                return null;
-            }
-
-            it.next();
-
-            if (it.hasNext()) {
-                throw new com.landawn.abacus.exception.DuplicateResultException();
-            }
-
-            return "row";
         });
 
-        final ContinuableFuture<String> future = async.gett(String.class, com.landawn.abacus.query.Filters.eq("status", "x"));
+        driverThread.start();
+        driverThread.join(10_000);
 
-        for (int i = 0; i < 2; i++) { // the second get() previously returned the drained-cursor answer (null)
-            final java.util.concurrent.ExecutionException ex = assertThrows(java.util.concurrent.ExecutionException.class, future::get);
-            assertTrue(ex.getCause() instanceof com.landawn.abacus.exception.DuplicateResultException);
-        }
+        assertFalse(driverThread.isAlive());
+        assertInstanceOf(IllegalStateException.class, failure.get());
+        verify(first, never()).fetchNextPage();
     }
 
     @Test
-    public void testRepeatedGet_queryForSingleValueAndFindFirst_returnSameResult() throws Exception {
-        stubOneRowPerExecution();
-        when(mockExecutor.readFirstColumn(any(Row.class), eq(String.class))).thenReturn("v");
-        when(mockExecutor.readRow(eq(String.class), any(Row.class))).thenReturn("v");
-
-        final ContinuableFuture<Nullable<String>> value = async.queryForSingleValue(String.class, "SELECT v FROM t WHERE id = ?", 1);
-        assertEquals("v", value.get().orElseNull());
-        assertEquals("v", value.get().orElseNull()); // was Nullable.empty(): the second get() re-read the drained page
-
-        final ContinuableFuture<Optional<String>> first = async.findFirst(String.class, "SELECT v FROM t WHERE id = ?", 1);
-        assertEquals("v", first.get().orElseNull());
-        assertEquals("v", first.get().orElseNull()); // was Optional.empty()
-
-        final ContinuableFuture<Boolean> exists = async.exists("SELECT v FROM t WHERE id = ?", 1);
-        exists.get().booleanValue();
-        assertTrue(exists.get());
-    }
-
-    @Test
-    public void testStream_NullRowMapper_ThrowsIllegalArgumentException() {
-        assertThrows(IllegalArgumentException.class, () -> async.stream("SELECT * FROM t", (BiFunction<ColumnDefinitions, Row, Object>) null));
-        assertThrows(IllegalArgumentException.class, () -> async.stream((Statement<?>) null, (BiFunction<ColumnDefinitions, Row, Object>) null));
-    }
-
-    @Test
-    public void testStream_RowMapperLambda_IsExercised() throws Exception {
-        Row row = mock(Row.class);
-        when(mockAsyncRS.currentPage()).thenReturn(Arrays.asList(row));
-        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
-
-        final BiFunction<ColumnDefinitions, Row, String> rowMapper = (cd, r) -> "X";
-        when(mockExecutor.createRowMapper(eq(rowMapper))).thenReturn(r -> "X");
-
-        final ContinuableFuture<Stream<String>> future = async.stream("SELECT * FROM t WHERE id = ?", rowMapper, 1);
-        assertEquals(Collections.singletonList("X"), future.get().toList());
-    }
-
-    @Test
-    public void testStream_StringAndParams_ReturnsStreamFuture() throws Exception {
-        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
-        @SuppressWarnings({ "unchecked", "rawtypes" })
-        final Function<Row, Object[]> mapper = (Function<Row, Object[]>) row -> new Object[] {};
-        when(mockExecutor.createRowMapper(eq(Object[].class))).thenReturn(mapper);
-
-        ContinuableFuture<Stream<Object[]>> future = async.stream("SELECT * FROM t WHERE id = ?", 1);
-        assertNotNull(future);
-        assertEquals(0, future.get().count());
-    }
-
-    @Test
-    public void testStream_StringNoParams_ReturnsStreamFuture() throws Exception {
-        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
-        @SuppressWarnings({ "unchecked", "rawtypes" })
-        final Function<Row, Object[]> mapper = (Function<Row, Object[]>) row -> new Object[] {};
-        when(mockExecutor.createRowMapper(eq(Object[].class))).thenReturn(mapper);
-
-        ContinuableFuture<Stream<Object[]>> future = async.stream("SELECT * FROM t");
-        assertNotNull(future);
-        assertEquals(0, future.get().count());
-    }
-
-    @Test
-    public void testStream_WithRowMapper_Statement() throws Exception {
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
-        final BiFunction<ColumnDefinitions, Row, String> rowMapper = (cd, r) -> "x";
-        when(mockExecutor.createRowMapper(eq(rowMapper))).thenReturn(r -> "x");
-
-        Statement<?> stmt = mock(Statement.class);
-        ContinuableFuture<Stream<String>> future = async.stream(stmt, rowMapper);
-        assertNotNull(future);
-        assertEquals(0, future.get().count());
-    }
-
-    @Test
-    public void testStream_WithRowMapper_String() throws Exception {
-        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
-
-        final BiFunction<ColumnDefinitions, Row, String> rowMapper = (cd, r) -> "x";
-        when(mockExecutor.createRowMapper(eq(rowMapper))).thenReturn(r -> "x");
-
-        ContinuableFuture<Stream<String>> future = async.stream("SELECT * FROM t", rowMapper, 1);
-        assertNotNull(future);
-        assertEquals(0, future.get().count());
-    }
-
-    // Resource lifecycle
-
-    @Test
-    public void testNullRequiredArguments_ThrowIllegalArgumentException() {
-        assertThrows(IllegalArgumentException.class, () -> async.execute((Statement<?>) null));
-        assertThrows(IllegalArgumentException.class, () -> async.execute((com.landawn.abacus.query.AbstractQueryBuilder.SP) null));
-        assertThrows(IllegalArgumentException.class, () -> async.stream(Object.class, (Statement<?>) null));
-        assertThrows(IllegalArgumentException.class, () -> async.get((Class<Object>) null, 1L));
-        assertThrows(IllegalArgumentException.class, () -> async.get((Class<Object>) null, Arrays.asList("id"), 1L));
-        assertThrows(IllegalArgumentException.class, () -> async.gett((Class<Object>) null, 1L));
-        assertThrows(IllegalArgumentException.class, () -> async.gett((Class<Object>) null, Arrays.asList("id"), 1L));
-        assertThrows(IllegalArgumentException.class, () -> async.exists((Class<?>) null, 1L));
-        assertThrows(IllegalArgumentException.class, () -> async.exists((Class<?>) null, (com.landawn.abacus.query.condition.Condition) null));
-        assertThrows(IllegalArgumentException.class, () -> async.delete((Class<?>) null, 1L));
-        assertThrows(IllegalArgumentException.class, () -> async.delete((Class<?>) null, Arrays.asList("name"), 1L));
-    }
-
-    /**
-     * Pins the async facade over a real CassandraExecutor across result pages: list/findFirst/stream read every page,
-     * and a later-page fetch failure is reported by get() (list) or by the stream's terminal operation (stream) with the
-     * driver failure as the cause / exception.
-     */
-    @Test
-    public void testAsyncFacadeReadsAllPagesAndReportsPageFetchFailure_sliceO() throws Exception {
-        final CqlSession session = mock(CqlSession.class);
-        when(session.getContext()).thenReturn(mock(com.datastax.oss.driver.api.core.context.DriverContext.class));
-        when(session.getContext().getCodecRegistry()).thenReturn(mock(com.datastax.oss.driver.api.core.type.codec.registry.MutableCodecRegistry.class));
+    public void asyncFacadeReadsAllPagesAndReportsPageFetchFailure() throws Exception {
+        final CqlSession session = newMockSession();
         final CassandraExecutor executor = new CassandraExecutor(session);
-        final com.datastax.oss.driver.api.core.cql.PreparedStatement preparedStatement = mock(com.datastax.oss.driver.api.core.cql.PreparedStatement.class);
+        final PreparedStatement preparedStatement = mock(PreparedStatement.class);
         final ColumnDefinitions noVariables = mock(ColumnDefinitions.class);
         when(noVariables.size()).thenReturn(0);
         when(preparedStatement.getVariableDefinitions()).thenReturn(noVariables);
         when(preparedStatement.bind()).thenReturn(mockStatement);
         when(session.prepare(anyString())).thenReturn(preparedStatement);
 
-        final ColumnDefinitions columns = sliceOColumns();
+        final ColumnDefinitions columns = singleColumnDefinitions();
         final IllegalStateException pageFailure = new IllegalStateException("page fetch failed");
         final boolean[] failLastPage = { false };
-        when(session.executeAsync(any(Statement.class))).thenAnswer(inv -> completed(sliceOPages(columns, failLastPage[0] ? pageFailure : null)));
+        when(session.executeAsync(any(Statement.class))).thenAnswer(inv -> completed(threePageSequence(columns, failLastPage[0] ? pageFailure : null)));
 
         final AsyncCassandraExecutor facade = executor.async();
-        final ContinuableFuture<java.util.List<Long>> list = facade.list(Long.class, "SELECT v FROM t");
+        final ContinuableFuture<List<Long>> list = facade.list(Long.class, "SELECT v FROM t");
 
         assertEquals(Arrays.asList(1L, 2L, 3L), list.get());
         assertEquals(Arrays.asList(1L, 2L, 3L), list.get());
@@ -687,122 +835,210 @@ public class AsyncCassandraExecutorTest extends TestBase {
 
         failLastPage[0] = true;
 
-        final java.util.concurrent.ExecutionException listFailure = assertThrows(java.util.concurrent.ExecutionException.class,
-                () -> facade.list(Long.class, "SELECT v FROM t").get());
+        final ExecutionException listFailure = assertThrows(ExecutionException.class, () -> facade.list(Long.class, "SELECT v FROM t").get());
         assertSame(pageFailure, listFailure.getCause());
 
-        final Stream<Long> stream = facade.stream(Long.class, "SELECT v FROM t").get(); // the first page arrived normally
+        final Stream<Long> stream = facade.stream(Long.class, "SELECT v FROM t").get();
         assertSame(pageFailure, assertThrows(IllegalStateException.class, stream::toList));
     }
 
-    // Additional contracts
+    @Test
+    public void laterPageErrorReachesCallerUnwrapped() {
+        final AssertionError error = new AssertionError("page failed");
+        final String query = "SELECT v FROM t";
+
+        assertAll(() -> {
+            final ContinuableFuture<List<Long>> list = asyncFailingWith(error, false).list(Long.class, query);
+            assertSame(error, assertThrows(ExecutionException.class, list::get).getCause());
+            assertSame(error, assertThrows(ExecutionException.class, list::get).getCause());
+        }, () -> assertSame(error, assertThrows(ExecutionException.class, () -> asyncFailingWith(error, false).query(query).get()).getCause()), () -> {
+            final Stream<Long> stream = asyncFailingWith(error, false).stream(Long.class, query).get();
+            assertSame(error, assertThrows(AssertionError.class, stream::toList));
+        }, () -> {
+            final ResultSet rs = asyncFailingWith(error, false).execute(query).get();
+            assertEquals(1L, rs.iterator().next().getObject(0));
+            assertSame(error, assertThrows(AssertionError.class, rs::all));
+        }, () -> assertSame(error, assertThrows(ExecutionException.class, () -> asyncFailingWith(error, true).list(Long.class, query).get()).getCause()));
+    }
 
     @Test
-    public void testCoverageCS_asyncFacadeReadsTimeIntoSqlTimeOnEveryPathAndBindsSingleCalendarAsValue() throws Exception {
-        // The async facade maps through the executor's helpers: a driver LocalTime with a fractional second or on a whole minute
-        // (N.convert rejected both for java.sql.Time) must reach a java.sql.Time target on every async read path and page, and a
-        // single Calendar parameter must be bound as one value (it was read as a bean: "Missing required parameter: 'ts'").
-        final CqlSession session = mock(CqlSession.class);
-        when(session.getContext()).thenReturn(mock(com.datastax.oss.driver.api.core.context.DriverContext.class));
-        when(session.getContext().getCodecRegistry())
-                .thenReturn(new com.datastax.oss.driver.internal.core.type.codec.registry.DefaultCodecRegistry("coverage-cs-async"));
-        final CassandraExecutor executor = new CassandraExecutor(session);
-        final String select = "SELECT v FROM t";
-        final com.datastax.oss.driver.api.core.cql.PreparedStatement selectStatement = mock(com.datastax.oss.driver.api.core.cql.PreparedStatement.class);
-        final ColumnDefinitions noVariables = mock(ColumnDefinitions.class);
-        when(noVariables.size()).thenReturn(0);
-        when(selectStatement.getVariableDefinitions()).thenReturn(noVariables);
-        when(selectStatement.bind()).thenReturn(mockStatement);
-        when(selectStatement.bind(any(Object[].class))).thenReturn(mockStatement);
-        when(session.prepare(select)).thenReturn(selectStatement);
-
-        final ColumnDefinitions columns = sliceOColumns();
-        final java.time.LocalTime fractional = java.time.LocalTime.of(1, 2, 3, 456_789_000);
-        final java.time.LocalTime wholeMinute = java.time.LocalTime.of(12, 30);
-        // Pages [fractional, wholeMinute], [] (more to come), [midnight].
-        when(session.executeAsync(any(Statement.class))).thenAnswer(inv -> completed(new SliceOPage(columns,
-                new SliceOPage(columns, new SliceOPage(columns, null, null, coverageCSRow(columns, java.time.LocalTime.MIDNIGHT)), null), null,
-                coverageCSRow(columns, fractional), coverageCSRow(columns, wholeMinute))));
-        final java.text.SimpleDateFormat timeFormat = new java.text.SimpleDateFormat("HH:mm:ss.SSS");
-        final java.util.List<String> expected = Arrays.asList("01:02:03.456", "12:30:00.000", "00:00:00.000");
-        final AsyncCassandraExecutor facade = executor.async();
-
-        assertEquals(expected, facade.list(java.sql.Time.class, select).get().stream().map(timeFormat::format).toList());
-        assertEquals(expected, facade.list(java.sql.Time[].class, select).get().stream().map(a -> timeFormat.format(a[0])).toList());
-        assertEquals(expected, facade.stream(java.sql.Time.class, select).get().map(timeFormat::format).toList());
-        assertEquals(expected, facade.list(CoverageCSTimeBean.class, select).get().stream().map(b -> timeFormat.format(b.getV())).toList());
-        assertEquals(expected, facade.query(CoverageCSTimeBean.class, select).get().<java.sql.Time> getColumn("v").stream().map(timeFormat::format).toList());
-        assertEquals("01:02:03.456", timeFormat.format(facade.findFirst(java.sql.Time.class, select).get().get()));
-        assertEquals("01:02:03.456", timeFormat.format(facade.queryForSingleValue(java.sql.Time.class, select).get().get()));
-        assertEquals("01:02:03.456", timeFormat.format(facade.queryForSingleNonNull(java.sql.Time.class, select).get().get()));
-
-        final String update = "UPDATE t SET ts = ? WHERE id = 1";
-        final com.datastax.oss.driver.api.core.cql.PreparedStatement updateStatement = mock(com.datastax.oss.driver.api.core.cql.PreparedStatement.class);
-        final ColumnDefinitions variables = mock(ColumnDefinitions.class);
-        final com.datastax.oss.driver.api.core.cql.ColumnDefinition tsVariable = mock(com.datastax.oss.driver.api.core.cql.ColumnDefinition.class);
-        when(variables.size()).thenReturn(1);
-        when(variables.get(0)).thenReturn(tsVariable);
-        when(tsVariable.getName()).thenReturn(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("ts"));
-        when(tsVariable.getType()).thenReturn(com.datastax.oss.driver.api.core.type.DataTypes.TIMESTAMP);
-        when(updateStatement.getVariableDefinitions()).thenReturn(variables);
-        final Object[][] bound = new Object[1][];
-        when(updateStatement.bind(any(Object[].class))).thenAnswer(inv -> {
-            bound[0] = (Object[]) inv.getRawArguments()[0];
-            return mockStatement;
+    public void getWithTimeoutDoesNotBoundMappingOfLaterPages() throws Exception {
+        final ColumnDefinitions columns = bigintColumns("v");
+        final AsyncResultSet second = mockPage(columns, null, mockRow(columns, 2L));
+        final CompletableFuture<AsyncResultSet> secondFuture = new CompletableFuture<>();
+        final CountDownLatch fetching = new CountDownLatch(1);
+        final AsyncResultSet first = mockPage(columns, null, mockRow(columns, 1L));
+        when(first.hasMorePages()).thenReturn(true);
+        when(first.fetchNextPage()).thenAnswer(inv -> {
+            fetching.countDown();
+            return secondFuture;
         });
-        when(session.prepare(update)).thenReturn(updateStatement);
-        final java.util.Calendar calendar = java.util.Calendar.getInstance();
-        calendar.setTimeInMillis(1_600_000_000_000L);
+        final Thread completer = new Thread(() -> {
+            try {
+                fetching.await();
+                secondFuture.complete(second);
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        completer.setDaemon(true);
+        completer.start();
 
-        facade.execute(update, calendar).get();
-
-        assertEquals(Arrays.asList(java.time.Instant.ofEpochMilli(1_600_000_000_000L)), Arrays.asList(bound[0]));
+        try {
+            final ContinuableFuture<List<Long>> future = asyncReturningPage(first).list(Long.class, "SELECT v FROM t");
+            assertEquals(Arrays.asList(1L, 2L), future.get(1, TimeUnit.NANOSECONDS));
+        } finally {
+            completer.interrupt();
+        }
     }
 
     @Test
-    public void testExecute_Statement_DelegatesToSession() {
-        Statement<?> stmt = mock(Statement.class);
-        when(mockSession.executeAsync(eq(stmt))).thenReturn(completed(mockAsyncRS));
+    public void repeatedGetExecuteReturnsSameResultSet() throws Exception {
+        stubOneRowPerExecution();
 
-        ContinuableFuture<ResultSet> future = async.execute(stmt);
+        final ContinuableFuture<ResultSet> future = async.execute("SELECT id FROM t WHERE id = ?", 1);
+        final ResultSet first = future.get();
 
-        assertNotNull(future);
-        verify(mockSession).executeAsync(stmt);
+        assertSame(first, future.get());
+        assertTrue(first.iterator().hasNext());
     }
 
     @Test
-    public void testExecute_StringAndMapParams_DelegatesToSession() {
-        Map<String, Object> params = new HashMap<>();
-        params.put("id", 1);
-        when(mockExecutor.prepareStatement(anyString(), eq(params))).thenReturn(mockStatement);
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
+    public void repeatedGetForGetAndListReturnsSameResult() throws Exception {
+        stubOneRowPerExecution();
+        when(mockExecutor.prepareQuery(any(), any(), any(), anyInt())).thenReturn(new SP("SELECT id FROM t WHERE id = ?", ImmutableList.of(1)));
+        when(mockExecutor.fetchOnlyOne(eq(String.class), any(ResultSet.class))).thenAnswer(inv -> {
+            final Iterator<Row> it = ((ResultSet) inv.getArgument(1)).iterator();
+            if (!it.hasNext()) {
+                return null;
+            }
+            it.next();
+            return "row";
+        });
+        when(mockExecutor.toList(eq(String.class), any(ResultSet.class))).thenAnswer(inv -> ((ResultSet) inv.getArgument(1)).all());
 
-        ContinuableFuture<ResultSet> future = async.execute("SELECT * FROM t WHERE id = :id", params);
+        final ContinuableFuture<Optional<String>> get = async.get(String.class, Filters.eq("id", 1));
+        assertEquals("row", get.get().orElseNull());
+        assertEquals("row", get.get().orElseNull());
 
-        assertNotNull(future);
-        verify(mockSession).executeAsync(mockStatement);
+        final ContinuableFuture<List<String>> list = async.list(String.class, "SELECT id FROM t WHERE id = ?", 1);
+        assertEquals(1, list.get().size());
+        assertSame(list.get(), list.get());
     }
 
     @Test
-    public void testExecute_StringAndParams_DelegatesToSession() {
+    public void repeatedGetQueryForSingleValueAndFindFirstReturnsSameResult() throws Exception {
+        stubOneRowPerExecution();
+        when(mockExecutor.readFirstColumn(any(Row.class), eq(String.class))).thenReturn("v");
+        when(mockExecutor.readRow(eq(String.class), any(Row.class))).thenReturn("v");
+
+        final ContinuableFuture<Nullable<String>> value = async.queryForSingleValue(String.class, "SELECT v FROM t WHERE id = ?", 1);
+        assertEquals("v", value.get().orElseNull());
+        assertEquals("v", value.get().orElseNull());
+
+        final ContinuableFuture<Optional<String>> first = async.findFirst(String.class, "SELECT v FROM t WHERE id = ?", 1);
+        assertEquals("v", first.get().orElseNull());
+        assertEquals("v", first.get().orElseNull());
+
+        final ContinuableFuture<Boolean> exists = async.exists("SELECT v FROM t WHERE id = ?", 1);
+        assertTrue(exists.get());
+        assertTrue(exists.get());
+    }
+
+    @Test
+    public void repeatedGetGettReplaysDuplicateResultFailure() {
+        final Row row1 = mock(Row.class);
+        final Row row2 = mock(Row.class);
         when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
-        when(mockSession.executeAsync(any(Statement.class))).thenReturn(completed(mockAsyncRS));
+        when(mockSession.executeAsync(any(Statement.class))).thenAnswer(inv -> completed(oneShotPage(row1, row2)));
+        when(mockExecutor.prepareQuery(any(), any(), any(), anyInt())).thenReturn(new SP("SELECT id FROM t", ImmutableList.empty()));
+        when(mockExecutor.fetchOnlyOne(eq(String.class), any(ResultSet.class))).thenAnswer(inv -> {
+            final Iterator<Row> it = ((ResultSet) inv.getArgument(1)).iterator();
+            if (!it.hasNext()) {
+                return null;
+            }
+            it.next();
+            if (it.hasNext()) {
+                throw new DuplicateResultException();
+            }
+            return "row";
+        });
 
-        ContinuableFuture<ResultSet> future = async.execute("SELECT * FROM t WHERE id = ?", 1);
+        final ContinuableFuture<String> future = async.gett(String.class, Filters.eq("status", "x"));
 
-        assertNotNull(future);
-        verify(mockSession).executeAsync(mockStatement);
+        for (int i = 0; i < 2; i++) {
+            final ExecutionException ex = assertThrows(ExecutionException.class, future::get);
+            assertInstanceOf(DuplicateResultException.class, ex.getCause());
+        }
     }
 
     @Test
-    public void testExecute_StringOnly_DelegatesToSession() {
-        when(mockExecutor.prepareStatement("SELECT * FROM t")).thenReturn(mockStatement);
-        when(mockSession.executeAsync(mockStatement)).thenReturn(completed(mockAsyncRS));
+    public void repeatedGetGettReplaysMappingError() {
+        final Row row = mock(Row.class);
+        when(mockExecutor.prepareStatement(anyString(), any(Object[].class))).thenReturn(mockStatement);
+        when(mockSession.executeAsync(any(Statement.class))).thenAnswer(inv -> completed(oneShotPage(row)));
+        when(mockExecutor.prepareQuery(any(), any(), any(), anyInt())).thenReturn(new SP("SELECT id FROM t", ImmutableList.empty()));
+        final ExceptionInInitializerError mappingError = new ExceptionInInitializerError("static init failed");
+        when(mockExecutor.fetchOnlyOne(eq(String.class), any(ResultSet.class))).thenAnswer(inv -> {
+            final Iterator<Row> it = ((ResultSet) inv.getArgument(1)).iterator();
+            if (!it.hasNext()) {
+                return null;
+            }
+            it.next();
+            throw mappingError;
+        });
 
-        ContinuableFuture<ResultSet> future = async.execute("SELECT * FROM t");
+        final ContinuableFuture<String> future = async.gett(String.class, Filters.eq("id", 1));
 
-        assertNotNull(future);
-        verify(mockSession).executeAsync(mockStatement);
+        for (int i = 0; i < 2; i++) {
+            final ExecutionException ex = assertThrows(ExecutionException.class, future::get);
+            assertSame(mappingError, ex.getCause());
+        }
+    }
+
+    @Test
+    public void memoizedFunctionReplaysOutcomeAndReleasesCapturedFunction() throws Exception {
+        final AtomicReference<Object> heavyCapture = new AtomicReference<>(new byte[64]);
+        final AtomicInteger okCalls = new AtomicInteger();
+        final Throwables.Function<String, String, Exception> fn = AsyncCassandraExecutorBase.memoize(input -> {
+            okCalls.incrementAndGet();
+            assertNotNull(heavyCapture.get());
+            return "ok:" + input;
+        });
+
+        final Field funcField = fn.getClass().getDeclaredField("func");
+        funcField.setAccessible(true);
+        assertNotNull(funcField.get(fn));
+
+        assertEquals("ok:1", fn.apply("1"));
+        assertNull(funcField.get(fn));
+        assertEquals("ok:1", fn.apply("2"));
+        assertEquals(1, okCalls.get());
+
+        final AtomicInteger errCalls = new AtomicInteger();
+        final AssertionError err = new AssertionError("boom");
+        final Throwables.Function<String, String, Exception> failingFn = AsyncCassandraExecutorBase.memoize(input -> {
+            errCalls.incrementAndGet();
+            throw err;
+        });
+        assertSame(err, assertThrows(AssertionError.class, () -> failingFn.apply("a")));
+        assertNull(funcField.get(failingFn));
+        assertSame(err, assertThrows(AssertionError.class, () -> failingFn.apply("b")));
+        assertEquals(1, errCalls.get());
+    }
+
+    @Test
+    public void memoizedFunctionReplaysSneakyThrownCheckedThrowable() {
+        final OddThrowable odd = new OddThrowable();
+        final int[] calls = { 0 };
+        final Throwables.Function<String, String, Exception> fn = AsyncCassandraExecutorBase.memoize(input -> {
+            calls[0]++;
+            throw AsyncCassandraExecutorTest.<RuntimeException> sneakyThrow(odd);
+        });
+
+        assertSame(odd, assertThrows(OddThrowable.class, () -> fn.apply("a")));
+        assertSame(odd, assertThrows(OddThrowable.class, () -> fn.apply("b")));
+        assertEquals(1, calls[0]);
     }
 
     @Test
@@ -817,7 +1053,7 @@ public class AsyncCassandraExecutorTest extends TestBase {
     }
 
     @Test
-    public void concurrentRetrievalReplaysOneResultWithoutHoldingTheMapperMonitor() throws Exception {
+    public void concurrentRetrievalReplaysOneResultWithoutHoldingMapperMonitor() throws Exception {
         final AtomicReference<Throwables.Function<String, String, Exception>> mapping = new AtomicReference<>();
         final CountDownLatch started = new CountDownLatch(1);
         final AtomicReference<Thread> waiter = new AtomicReference<>();
@@ -825,14 +1061,12 @@ public class AsyncCassandraExecutorTest extends TestBase {
         mapping.set(AsyncCassandraExecutorBase.memoize(input -> {
             calls.incrementAndGet();
             started.countDown();
-            // A latch signalled just before apply() lets the first mapping complete before
-            // the second call enters it. Keep the result pending until that call is parked.
             final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
             while (waiter.get() == null || waiter.get().getState() != Thread.State.WAITING) {
                 assertTrue(System.nanoTime() - deadline < 0, "The concurrent retrieval did not wait for the first result");
                 Thread.sleep(1);
             }
-            assertTrue(!Thread.holdsLock(mapping.get()), "A page fetch or bean setter must be able to block without holding the monitor");
+            assertFalse(Thread.holdsLock(mapping.get()), "A page fetch or bean setter must be able to block without holding the monitor");
             return input;
         }));
 
@@ -851,32 +1085,59 @@ public class AsyncCassandraExecutorTest extends TestBase {
     }
 
     @Test
-    public void testMemoize_cachesErrorAndDoesNotReapply() {
-        final int[] calls = { 0 };
-        final AssertionError error = new AssertionError("boom");
-        final com.landawn.abacus.util.Throwables.Function<String, String, Exception> once = AsyncCassandraExecutorBase.memoize(s -> {
-            calls[0]++;
-            throw error;
+    public void interruptedWaitForConcurrentMappingKeepsInterruptStatus() throws Exception {
+        final CountDownLatch mapping = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final ContinuableFuture<String> future = ContinuableFuture.wrap(CompletableFuture.completedFuture("row"))
+                .map(AsyncCassandraExecutorBase.memoize(row -> {
+                    mapping.countDown();
+                    assertTrue(release.await(30, TimeUnit.SECONDS));
+                    return "mapped " + row;
+                }));
+        final Future<String> first = CompletableFuture.supplyAsync(() -> {
+            try {
+                return future.get();
+            } catch (final Exception e) {
+                throw new IllegalStateException(e);
+            }
         });
+        assertTrue(mapping.await(30, TimeUnit.SECONDS));
 
-        assertSame(error, assertThrows(AssertionError.class, () -> once.apply("a")));
-        assertSame(error, assertThrows(AssertionError.class, () -> once.apply("a")));
-        assertEquals(1, calls[0]);
+        Thread.currentThread().interrupt();
+        final ExecutionException e;
+        final boolean interrupted;
+
+        try {
+            e = assertThrows(ExecutionException.class, future::get);
+        } finally {
+            interrupted = Thread.interrupted();
+            release.countDown();
+        }
+
+        assertInstanceOf(InterruptedException.class, e.getCause());
+        assertTrue(interrupted);
+        assertEquals("mapped row", first.get(30, TimeUnit.SECONDS));
+        assertEquals("mapped row", future.get());
     }
 
-    /** Helper: CompletionStage that completes immediately. */
-    private CompletionStage<AsyncResultSet> completed(AsyncResultSet rs) {
+    // ---- helpers and fixtures ----
+
+    private static CqlSession newMockSession() {
+        return newMockSession(mock(MutableCodecRegistry.class));
+    }
+
+    private static CqlSession newMockSession(final CodecRegistry registry) {
+        final CqlSession session = mock(CqlSession.class);
+        final DriverContext context = mock(DriverContext.class);
+        when(session.getContext()).thenReturn(context);
+        when(context.getCodecRegistry()).thenReturn(registry);
+        return session;
+    }
+
+    private CompletionStage<AsyncResultSet> completed(final AsyncResultSet rs) {
         return CompletableFuture.completedFuture(rs);
     }
 
-    // ---------------------------------------------------------------------------------------------
-    //  Repeated get() on a returned future must yield the same result (review 2026-09-22, slice O).
-    //  ContinuableFuture.map(...) re-applies its function on EVERY get(); the driver's
-    //  AsyncResultSet.currentPage() hands out one shared, one-shot iterator, so an un-memoized
-    //  mapping re-read an already drained page on the second get().
-    // ---------------------------------------------------------------------------------------------
-
-    /** Mirrors DefaultAsyncResultSet: every currentPage() call returns the SAME one-shot iterator. */
     private static AsyncResultSet oneShotPage(final Row... rows) {
         final AsyncResultSet rs = mock(AsyncResultSet.class);
         final Iterator<Row> iter = Arrays.asList(rows).iterator();
@@ -891,38 +1152,169 @@ public class AsyncCassandraExecutorTest extends TestBase {
         when(mockSession.executeAsync(any(Statement.class))).thenAnswer(inv -> completed(oneShotPage(row)));
     }
 
-    // ---- 2026-10-02 sliceO ----
+    private static ColumnDefinitions singleColumnDefinitions() {
+        final ColumnDefinitions columns = mock(ColumnDefinitions.class);
+        final ColumnDefinition column = mock(ColumnDefinition.class);
+        when(columns.size()).thenReturn(1);
+        when(columns.get(0)).thenReturn(column);
+        when(column.getName()).thenReturn(CqlIdentifier.fromInternal("v"));
+        return columns;
+    }
 
-    /**
-     * Multi-page stand-in faithful to the driver's DefaultAsyncResultSet: currentPage() always hands out the same
-     * one-shot iterator, and remaining() counts down as rows are taken from it.
-     */
-    private static final class SliceOPage implements AsyncResultSet {
+    private static Row valueRow(final ColumnDefinitions columns, final Object value) {
+        final Row row = mock(Row.class);
+        when(row.getColumnDefinitions()).thenReturn(columns);
+        when(row.getObject(0)).thenReturn(value);
+        return row;
+    }
+
+    private static AsyncResultSet threePageSequence(final ColumnDefinitions columns, final RuntimeException lastPageFailure) {
+        final AsyncResultSet third = lastPageFailure == null ? new MultiPageStandIn(columns, null, null, valueRow(columns, 3L)) : null;
+        final AsyncResultSet second = new MultiPageStandIn(columns, third, lastPageFailure);
+        return new MultiPageStandIn(columns, second, null, valueRow(columns, 1L), valueRow(columns, 2L));
+    }
+
+    private static AsyncCassandraExecutor asyncReturningSingleColumnValue(final Object value) {
+        final CqlSession session = newMockSession(CodecRegistry.DEFAULT);
+        final PreparedStatement prepared = mock(PreparedStatement.class);
+        final ColumnDefinitions noVariables = mock(ColumnDefinitions.class);
+        when(noVariables.size()).thenReturn(0);
+        when(prepared.getVariableDefinitions()).thenReturn(noVariables);
+        when(prepared.bind(any(Object[].class))).thenReturn(mock(BoundStatement.class));
+        when(session.prepare(anyString())).thenReturn(prepared);
+        final ColumnDefinitions columns = singleColumnDefinitions();
+        when(session.executeAsync(any(Statement.class))).thenAnswer(inv -> {
+            final Row row = valueRow(columns, value);
+            return CompletableFuture.completedFuture(new MultiPageStandIn(columns, null, null, row));
+        });
+        return new CassandraExecutor(session).async();
+    }
+
+    private static AsyncCassandraExecutor asyncFailingWith(final Throwable failure, final boolean failFirstPage) {
+        final CqlSession session = newMockSession(CodecRegistry.DEFAULT);
+        final PreparedStatement prepared = mock(PreparedStatement.class);
+        final ColumnDefinitions noVariables = mock(ColumnDefinitions.class);
+        when(noVariables.size()).thenReturn(0);
+        when(prepared.getVariableDefinitions()).thenReturn(noVariables);
+        when(prepared.bind()).thenReturn(mock(BoundStatement.class));
+        when(session.prepare(anyString())).thenReturn(prepared);
+        final ColumnDefinitions columns = singleColumnDefinitions();
+        when(session.executeAsync(any(Statement.class))).thenAnswer(inv -> {
+            final CompletableFuture<AsyncResultSet> failed = new CompletableFuture<>();
+            failed.completeExceptionally(failure);
+            if (failFirstPage) {
+                return failed;
+            }
+            final Iterator<Row> rows = List.of(valueRow(columns, 1L)).iterator();
+            final AsyncResultSet first = mock(AsyncResultSet.class);
+            when(first.getColumnDefinitions()).thenReturn(columns);
+            when(first.currentPage()).thenReturn(() -> rows);
+            when(first.hasMorePages()).thenReturn(true);
+            when(first.fetchNextPage()).thenReturn(failed);
+            return CompletableFuture.completedFuture(first);
+        });
+        return new CassandraExecutor(session).async();
+    }
+
+    private static AsyncCassandraExecutor asyncReturningPage(final AsyncResultSet firstPage) {
+        final CqlSession session = newMockSession(CodecRegistry.DEFAULT);
+        final ColumnDefinitions noVariables = mock(ColumnDefinitions.class);
+        when(noVariables.size()).thenReturn(0);
+        final PreparedStatement prepared = mock(PreparedStatement.class);
+        when(prepared.getVariableDefinitions()).thenReturn(noVariables);
+        when(prepared.bind()).thenReturn(mock(BoundStatement.class));
+        when(session.prepare(anyString())).thenReturn(prepared);
+        when(session.executeAsync(any(Statement.class))).thenReturn(CompletableFuture.completedFuture(firstPage));
+        return new CassandraExecutor(session).async();
+    }
+
+    private static ColumnDefinitions bigintColumns(final String... names) {
+        final ColumnDefinitions columns = mock(ColumnDefinitions.class);
+        when(columns.size()).thenReturn(names.length);
+        for (int i = 0; i < names.length; i++) {
+            final ColumnDefinition column = mock(ColumnDefinition.class);
+            when(column.getName()).thenReturn(CqlIdentifier.fromInternal(names[i]));
+            when(column.getType()).thenReturn(DataTypes.BIGINT);
+            when(columns.get(i)).thenReturn(column);
+        }
+        return columns;
+    }
+
+    private static Row mockRow(final ColumnDefinitions columns, final Object... values) {
+        final Row row = mock(Row.class);
+        when(row.getColumnDefinitions()).thenReturn(columns);
+        for (int i = 0; i < values.length; i++) {
+            when(row.getObject(i)).thenReturn(values[i]);
+        }
+        return row;
+    }
+
+    private static AsyncResultSet mockPage(final ColumnDefinitions columns, final AsyncResultSet next, final Row... rows) {
+        final AsyncResultSet page = mock(AsyncResultSet.class);
+        when(page.getColumnDefinitions()).thenReturn(columns);
+        when(page.currentPage()).thenReturn(Arrays.asList(rows));
+        when(page.remaining()).thenReturn(rows.length);
+        when(page.hasMorePages()).thenReturn(next != null);
+        if (next != null) {
+            when(page.fetchNextPage()).thenReturn(CompletableFuture.completedFuture(next));
+        }
+        return page;
+    }
+
+    private static void assertFutureFailsWith(final Class<? extends Throwable> cause, final ContinuableFuture<?> future) {
+        final ExecutionException failure = assertThrows(ExecutionException.class, future::get);
+        assertInstanceOf(cause, failure.getCause());
+    }
+
+    private static void assertFailsWithSingleColumnIae(final ContinuableFuture<?> future) {
+        final ExecutionException e = assertThrows(ExecutionException.class, future::get);
+        assertInstanceOf(IllegalArgumentException.class, e.getCause());
+        assertTrue(e.getCause().getMessage().contains("Column count must be 1"), e.getCause().getMessage());
+    }
+
+    private static void assertLossyBind(final Executable call) {
+        final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, call);
+        assertTrue(e.getMessage().contains("CQL type int"), e.getMessage());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <E extends Throwable> E sneakyThrow(final Throwable e) throws E {
+        throw (E) e;
+    }
+
+    private static final class OddThrowable extends Throwable {
+        private static final long serialVersionUID = 1L;
+
+        OddThrowable() {
+            super("odd");
+        }
+    }
+
+    private static final class MultiPageStandIn implements AsyncResultSet {
         private final ColumnDefinitions definitions;
-        private final com.datastax.oss.driver.api.core.cql.ExecutionInfo executionInfo = mock(com.datastax.oss.driver.api.core.cql.ExecutionInfo.class);
-        private final java.util.Deque<Row> rows;
+        private final ExecutionInfo executionInfo = mock(ExecutionInfo.class);
+        private final Deque<Row> rows;
         private final AsyncResultSet nextPage;
         private final RuntimeException nextPageFailure;
         private final Iterator<Row> iterator;
 
-        SliceOPage(final ColumnDefinitions definitions, final AsyncResultSet nextPage, final RuntimeException nextPageFailure, final Row... rows) {
+        MultiPageStandIn(final ColumnDefinitions definitions, final AsyncResultSet nextPage, final RuntimeException nextPageFailure, final Row... rows) {
             this.definitions = definitions;
-            this.rows = new java.util.ArrayDeque<>(Arrays.asList(rows));
+            this.rows = new ArrayDeque<>(Arrays.asList(rows));
             this.nextPage = nextPage;
             this.nextPageFailure = nextPageFailure;
             this.iterator = new Iterator<>() {
                 @Override
                 public boolean hasNext() {
-                    return !SliceOPage.this.rows.isEmpty();
+                    return !MultiPageStandIn.this.rows.isEmpty();
                 }
 
                 @Override
                 public Row next() {
-                    if (SliceOPage.this.rows.isEmpty()) {
-                        throw new java.util.NoSuchElementException();
+                    if (MultiPageStandIn.this.rows.isEmpty()) {
+                        throw new NoSuchElementException();
                     }
-
-                    return SliceOPage.this.rows.poll();
+                    return MultiPageStandIn.this.rows.poll();
                 }
             };
         }
@@ -933,7 +1325,7 @@ public class AsyncCassandraExecutorTest extends TestBase {
         }
 
         @Override
-        public com.datastax.oss.driver.api.core.cql.ExecutionInfo getExecutionInfo() {
+        public ExecutionInfo getExecutionInfo() {
             return executionInfo;
         }
 
@@ -959,12 +1351,7 @@ public class AsyncCassandraExecutorTest extends TestBase {
                 failed.completeExceptionally(nextPageFailure);
                 return failed;
             }
-
-            return completedStage(nextPage);
-        }
-
-        private static CompletionStage<AsyncResultSet> completedStage(final AsyncResultSet page) {
-            return CompletableFuture.completedFuture(page);
+            return CompletableFuture.completedFuture(nextPage);
         }
 
         @Override
@@ -973,446 +1360,51 @@ public class AsyncCassandraExecutorTest extends TestBase {
         }
     }
 
-    private static ColumnDefinitions sliceOColumns() {
-        final ColumnDefinitions columns = mock(ColumnDefinitions.class);
-        final com.datastax.oss.driver.api.core.cql.ColumnDefinition column = mock(com.datastax.oss.driver.api.core.cql.ColumnDefinition.class);
-        when(columns.size()).thenReturn(1);
-        when(columns.get(0)).thenReturn(column);
-        when(column.getName()).thenReturn(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("v"));
-        return columns;
-    }
+    public static class TimeBean {
+        private Time v;
 
-    private static Row sliceORow(final ColumnDefinitions columns, final long value) {
-        final Row row = mock(Row.class);
-        when(row.getColumnDefinitions()).thenReturn(columns);
-        when(row.getObject(0)).thenReturn(value);
-        return row;
-    }
-
-    /** Pages [1, 2], [] (empty, more to come), [3]; the last page's fetch fails when {@code lastPageFailure} is set. */
-    private static AsyncResultSet sliceOPages(final ColumnDefinitions columns, final RuntimeException lastPageFailure) {
-        final AsyncResultSet third = lastPageFailure == null ? new SliceOPage(columns, null, null, sliceORow(columns, 3L)) : null;
-        final AsyncResultSet second = new SliceOPage(columns, third, lastPageFailure);
-        return new SliceOPage(columns, second, null, sliceORow(columns, 1L), sliceORow(columns, 2L));
-    }
-
-    // ---- 2026-10-04 coverageCS ----
-
-    public static class CoverageCSTimeBean {
-        private java.sql.Time v;
-
-        public java.sql.Time getV() {
+        public Time getV() {
             return v;
         }
 
-        public void setV(final java.sql.Time v) {
+        public void setV(final Time v) {
             this.v = v;
         }
     }
 
-    private static Row coverageCSRow(final ColumnDefinitions columns, final Object value) {
-        final Row row = mock(Row.class);
-        when(row.getColumnDefinitions()).thenReturn(columns);
-        when(row.getObject(0)).thenReturn(value);
-        return row;
-    }
+    @Table("orders_async_v4")
+    public static class OrderEntity {
+        @Id
+        private Long orderId;
+        private String label;
 
-    // ---- 2026-10-19 sliceG ----
-
-    /**
-     * update(entity) / batchUpdate(entities, type) on a class with no updatable non-key property must name the entity class
-     * (thrown eagerly at the call site, as before), not blame a 'propNamesToUpdate' argument the caller never passed.
-     */
-    @Test
-    public void testSliceG_updateWithoutUpdatableProperty_reportsTheEntityClass() {
-        final CassandraExecutorBaseTest.SliceFKeyOnlyEntity entity = new CassandraExecutorBaseTest.SliceFKeyOnlyEntity();
-        entity.setId(1L);
-
-        final IllegalArgumentException single = assertThrows(IllegalArgumentException.class, () -> async.update(entity));
-        final IllegalArgumentException batch = assertThrows(IllegalArgumentException.class,
-                () -> async.batchUpdate(java.util.List.of(entity), com.datastax.oss.driver.api.core.cql.BatchType.LOGGED));
-        final String className = CassandraExecutorBaseTest.SliceFKeyOnlyEntity.class.getSimpleName();
-
-        org.junit.jupiter.api.Assertions.assertAll(() -> assertTrue(!single.getMessage().contains("propNamesToUpdate"), single.getMessage()),
-                () -> assertTrue(single.getMessage().contains("No updatable non-key property"), single.getMessage()),
-                () -> assertTrue(single.getMessage().contains(className), single.getMessage()),
-                () -> assertTrue(!batch.getMessage().contains("propNamesToUpdate"), batch.getMessage()),
-                () -> assertTrue(batch.getMessage().contains("No updatable non-key property"), batch.getMessage()),
-                () -> assertTrue(batch.getMessage().contains(className), batch.getMessage()));
-    }
-
-    // ---- 2026-10-21 cassfix2 ----
-
-    /**
-     * A real v4 executor over a mocked session: every query is prepared without variables and returns one row whose first
-     * column ("v") holds {@code value} ({@code null} for a NULL column), so the sync read path (readFirstColumn and its
-     * conversion) is exercised through the async facade.
-     */
-    private static AsyncCassandraExecutor cassfix2AsyncReturning(final Object value) {
-        final CqlSession session = mock(CqlSession.class);
-        final com.datastax.oss.driver.api.core.context.DriverContext context = mock(com.datastax.oss.driver.api.core.context.DriverContext.class);
-        when(session.getContext()).thenReturn(context);
-        when(context.getCodecRegistry()).thenReturn(com.datastax.oss.driver.api.core.type.codec.registry.CodecRegistry.DEFAULT);
-        final com.datastax.oss.driver.api.core.cql.PreparedStatement prepared = mock(com.datastax.oss.driver.api.core.cql.PreparedStatement.class);
-        final ColumnDefinitions noVariables = mock(ColumnDefinitions.class);
-        when(noVariables.size()).thenReturn(0);
-        when(prepared.getVariableDefinitions()).thenReturn(noVariables);
-        when(prepared.bind(any(Object[].class))).thenReturn(mock(BoundStatement.class));
-        when(session.prepare(anyString())).thenReturn(prepared);
-        final ColumnDefinitions columns = sliceOColumns();
-        when(session.executeAsync(any(Statement.class))).thenAnswer(inv -> {
-            final Row row = mock(Row.class);
-            when(row.getColumnDefinitions()).thenReturn(columns);
-            when(row.getObject(0)).thenReturn(value);
-            return CompletableFuture.completedFuture(new SliceOPage(columns, null, null, row));
-        });
-
-        return new CassandraExecutor(session).async();
-    }
-
-    private static void cassfix2FailsWith(final Class<? extends Throwable> cause, final ContinuableFuture<?> future) {
-        final java.util.concurrent.ExecutionException failure = assertThrows(java.util.concurrent.ExecutionException.class, future::get);
-        org.junit.jupiter.api.Assertions.assertInstanceOf(cause, failure.getCause());
-    }
-
-    /**
-     * Pins the NULL-column rule the Javadoc of queryForSingleValue/queryForSingleNonNull now states (it used to claim that
-     * every reference target preserves null): a NULL column maps to the default value of the target type, that is the
-     * primitive default, the empty value of an Optional-like type (which therefore never fails queryForSingleNonNull), and
-     * null for a wrapper or other reference type (present-but-null Nullable; queryForSingleNonNull fails with NPE).
-     */
-    @Test
-    @SuppressWarnings("rawtypes")
-    public void cassfix2_nullColumnMapsToTargetDefault_asyncSingleValueFamily() throws Exception {
-        final AsyncCassandraExecutor facade = cassfix2AsyncReturning(null);
-        final String query = "SELECT v FROM t";
-
-        final Nullable<Optional> optionalValue = facade.queryForSingleValue(Optional.class, query).get();
-        final Optional<com.landawn.abacus.util.u.OptionalInt> optionalInt = facade.queryForSingleNonNull(com.landawn.abacus.util.u.OptionalInt.class, query)
-                .get();
-        final Nullable<Integer> wrapper = facade.queryForSingleValue(Integer.class, query).get();
-
-        org.junit.jupiter.api.Assertions.assertAll(() -> assertTrue(optionalValue.isPresent()), () -> assertEquals(Optional.empty(), optionalValue.get()),
-                () -> assertEquals(Nullable.of(Optional.empty()), optionalValue), () -> assertTrue(optionalInt.isPresent()),
-                () -> assertEquals(com.landawn.abacus.util.u.OptionalInt.empty(), optionalInt.get()),
-                () -> assertEquals(Optional.of(com.landawn.abacus.util.u.OptionalInt.empty()), optionalInt),
-                () -> assertEquals(Nullable.of(Nullable.empty()), facade.queryForSingleValue(Nullable.class, query).get()),
-                () -> assertEquals(Nullable.of(0), facade.queryForSingleValue(int.class, query).get()),
-                () -> assertEquals(Optional.of(0L), facade.queryForSingleNonNull(long.class, query).get()), () -> assertTrue(wrapper.isPresent()),
-                () -> org.junit.jupiter.api.Assertions.assertNull(wrapper.get()),
-                () -> cassfix2FailsWith(NullPointerException.class, facade.queryForSingleNonNull(Integer.class, query)),
-                () -> cassfix2FailsWith(NullPointerException.class, facade.queryForSingleNonNull(String.class, query)));
-    }
-
-    /**
-     * The strict Boolean rule of the sync read path (class Javadoc of CassandraExecutorBase, "Boolean Conversion") also
-     * governs the async facade: -1 and empty text are false, padded "Y" is true, and a bigint or the text "yes" fails the
-     * future with an IllegalArgumentException cause.
-     */
-    @Test
-    public void cassfix2_strictBooleanRead_asyncQueryForBooleanAndSingleValue() throws Exception {
-        final String query = "SELECT v FROM t";
-
-        org.junit.jupiter.api.Assertions.assertAll(() -> assertEquals(false, cassfix2AsyncReturning(-1).queryForBoolean(query).get().get()),
-                () -> assertEquals(true, cassfix2AsyncReturning(" Y ").queryForBoolean(query).get().get()),
-                () -> assertEquals(false, cassfix2AsyncReturning("").queryForBoolean(query).get().get()),
-                () -> assertEquals(Boolean.FALSE, cassfix2AsyncReturning(-1).queryForSingleValue(Boolean.class, query).get().get()),
-                () -> assertEquals(Boolean.TRUE, cassfix2AsyncReturning(" Y ").queryForSingleValue(Boolean.class, query).get().get()),
-                () -> assertEquals(Boolean.FALSE, cassfix2AsyncReturning("").queryForSingleValue(Boolean.class, query).get().get()),
-                () -> cassfix2FailsWith(IllegalArgumentException.class, cassfix2AsyncReturning(1L).queryForBoolean(query)),
-                () -> cassfix2FailsWith(IllegalArgumentException.class, cassfix2AsyncReturning("yes").queryForBoolean(query)),
-                () -> cassfix2FailsWith(IllegalArgumentException.class, cassfix2AsyncReturning(1L).queryForSingleValue(Boolean.class, query)),
-                () -> cassfix2FailsWith(IllegalArgumentException.class, cassfix2AsyncReturning("yes").queryForSingleValue(Boolean.class, query)));
-    }
-
-    // ---- 2026-10-24 sliceG ----
-
-    /**
-     * A real v4 executor over a mocked session. Each execution returns a first page holding one row (v = 1) whose next page's
-     * future fails with {@code failure}; with {@code failFirstPage} the execution future itself fails with it instead.
-     */
-    private static AsyncCassandraExecutor sliceGAsyncFailingWith(final Throwable failure, final boolean failFirstPage) {
-        final CqlSession session = mock(CqlSession.class);
-        final com.datastax.oss.driver.api.core.context.DriverContext context = mock(com.datastax.oss.driver.api.core.context.DriverContext.class);
-        when(session.getContext()).thenReturn(context);
-        when(context.getCodecRegistry()).thenReturn(com.datastax.oss.driver.api.core.type.codec.registry.CodecRegistry.DEFAULT);
-        final com.datastax.oss.driver.api.core.cql.PreparedStatement prepared = mock(com.datastax.oss.driver.api.core.cql.PreparedStatement.class);
-        final ColumnDefinitions noVariables = mock(ColumnDefinitions.class);
-        when(noVariables.size()).thenReturn(0);
-        when(prepared.getVariableDefinitions()).thenReturn(noVariables);
-        when(prepared.bind()).thenReturn(mock(BoundStatement.class));
-        when(session.prepare(anyString())).thenReturn(prepared);
-        final ColumnDefinitions columns = sliceOColumns();
-        when(session.executeAsync(any(Statement.class))).thenAnswer(inv -> {
-            final CompletableFuture<AsyncResultSet> failed = new CompletableFuture<>();
-            failed.completeExceptionally(failure);
-
-            if (failFirstPage) {
-                return failed;
-            }
-
-            final Iterator<Row> rows = Arrays.asList(sliceORow(columns, 1L)).iterator();
-            final AsyncResultSet first = mock(AsyncResultSet.class);
-            when(first.getColumnDefinitions()).thenReturn(columns);
-            when(first.currentPage()).thenReturn(() -> rows);
-            when(first.hasMorePages()).thenReturn(true);
-            when(first.fetchNextPage()).thenReturn(failed);
-            return CompletableFuture.completedFuture(first);
-        });
-
-        return new CassandraExecutor(session).async();
-    }
-
-    /**
-     * An Error failing a later page must reach the caller as itself, as a first-page Error and a later-page RuntimeException
-     * already did (and as the sync executor over the driver's MultiPageResultSet does): get() reports it as the
-     * ExecutionException cause and a stream's terminal operation throws it. It used to arrive wrapped in a plain
-     * RuntimeException.
-     */
-    @Test
-    public void testSliceG_laterPageErrorReachesTheCallerUnwrapped() throws Exception {
-        final AssertionError error = new AssertionError("page failed");
-        final String query = "SELECT v FROM t";
-
-        org.junit.jupiter.api.Assertions.assertAll(() -> {
-            final ContinuableFuture<java.util.List<Long>> list = sliceGAsyncFailingWith(error, false).list(Long.class, query);
-            assertSame(error, assertThrows(java.util.concurrent.ExecutionException.class, list::get).getCause());
-            assertSame(error, assertThrows(java.util.concurrent.ExecutionException.class, list::get).getCause()); // replayed
-        }, () -> assertSame(error,
-                assertThrows(java.util.concurrent.ExecutionException.class, () -> sliceGAsyncFailingWith(error, false).query(query).get()).getCause()), () -> {
-                    final Stream<Long> stream = sliceGAsyncFailingWith(error, false).stream(Long.class, query).get(); // the first page arrived
-                    assertSame(error, assertThrows(AssertionError.class, stream::toList));
-                }, () -> {
-                    final ResultSet rs = sliceGAsyncFailingWith(error, false).execute(query).get();
-                    assertEquals(1L, rs.iterator().next().getObject(0));
-                    assertSame(error, assertThrows(AssertionError.class, rs::all));
-                },
-                // control: the same Error failing the first page is the ExecutionException cause
-                () -> assertSame(error,
-                        assertThrows(java.util.concurrent.ExecutionException.class, () -> sliceGAsyncFailingWith(error, true).list(Long.class, query).get())
-                                .getCause()));
-    }
-
-    // ---- 2026-10-24 r2 sliceG ----
-
-    /**
-     * Pins the update(String, Object...) Javadoc: a query alone, or a query with one Collection&lt;String&gt; of values, binds to
-     * update(Object) / update(Object, Collection) and fails at the call site with "Not a bean class" without preparing anything
-     * (the old example claimed update("UPDATE SET") threw the driver's parse failure); a malformed query with a value does reach
-     * the driver's synchronous prepare.
-     */
-    @Test
-    public void testR2SliceG_updateWithOnlyAQueryBindsToTheEntityOverload() {
-        final CqlSession session = mock(CqlSession.class);
-        final com.datastax.oss.driver.api.core.context.DriverContext context = mock(com.datastax.oss.driver.api.core.context.DriverContext.class);
-        when(session.getContext()).thenReturn(context);
-        when(context.getCodecRegistry()).thenReturn(com.datastax.oss.driver.api.core.type.codec.registry.CodecRegistry.DEFAULT);
-        final IllegalStateException prepareFailure = new IllegalStateException("prepare failed");
-        when(session.prepare(anyString())).thenThrow(prepareFailure);
-        final AsyncCassandraExecutor facade = new CassandraExecutor(session).async();
-
-        final IllegalArgumentException queryOnly = assertThrows(IllegalArgumentException.class,
-                () -> facade.update("UPDATE users SET name = 'x' WHERE id = 1"));
-        final IllegalArgumentException queryAndStrings = assertThrows(IllegalArgumentException.class,
-                () -> facade.update("UPDATE users SET name = ? WHERE id = ?", Arrays.asList("x", "1")));
-
-        org.junit.jupiter.api.Assertions.assertAll(() -> assertTrue(queryOnly.getMessage().contains("Not a bean class"), queryOnly.getMessage()),
-                () -> assertTrue(queryAndStrings.getMessage().contains("Not a bean class"), queryAndStrings.getMessage()),
-                () -> org.mockito.Mockito.verify(session, org.mockito.Mockito.never()).prepare(anyString()),
-                () -> assertSame(prepareFailure, assertThrows(IllegalStateException.class, () -> facade.update("UPDATE SET", 1L))),
-                () -> org.mockito.Mockito.verify(session).prepare("UPDATE SET"));
-    }
-
-    /**
-     * Pins the @throws IllegalArgumentException clause the v4 async overrides now state: a parameter value rejected when it is
-     * converted to its column's type (1.5 for an int column) fails at the call site, while binding, before any request is sent.
-     */
-    @Test
-    public void testR2SliceG_lossyBindValueIsRejectedAtTheCallSite() {
-        final CqlSession session = mock(CqlSession.class);
-        final com.datastax.oss.driver.api.core.context.DriverContext context = mock(com.datastax.oss.driver.api.core.context.DriverContext.class);
-        when(session.getContext()).thenReturn(context);
-        when(context.getCodecRegistry()).thenReturn(com.datastax.oss.driver.api.core.type.codec.registry.CodecRegistry.DEFAULT);
-        final ColumnDefinitions variables = mock(ColumnDefinitions.class);
-        final com.datastax.oss.driver.api.core.cql.ColumnDefinition variable = mock(com.datastax.oss.driver.api.core.cql.ColumnDefinition.class);
-        when(variables.size()).thenReturn(1);
-        when(variables.get(0)).thenReturn(variable);
-        when(variable.getType()).thenReturn(com.datastax.oss.driver.api.core.type.DataTypes.INT);
-        when(variable.getName()).thenReturn(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal("k"));
-        final com.datastax.oss.driver.api.core.cql.PreparedStatement prepared = mock(com.datastax.oss.driver.api.core.cql.PreparedStatement.class);
-        when(prepared.getVariableDefinitions()).thenReturn(variables);
-        when(session.prepare(anyString())).thenReturn(prepared);
-        final AsyncCassandraExecutor facade = new CassandraExecutor(session).async();
-        final String query = "SELECT v FROM t WHERE k = ?";
-
-        org.junit.jupiter.api.Assertions.assertAll(() -> r2SliceGAssertLossyBind(() -> facade.queryForSingleValue(Long.class, query, 1.5)),
-                () -> r2SliceGAssertLossyBind(() -> facade.queryForSingleNonNull(Long.class, query, 1.5)),
-                () -> r2SliceGAssertLossyBind(() -> facade.findFirst(Long.class, query, 1.5)), () -> r2SliceGAssertLossyBind(() -> facade.stream(query, 1.5)),
-                () -> r2SliceGAssertLossyBind(() -> facade.stream(query, (defs, row) -> row, 1.5)),
-                () -> r2SliceGAssertLossyBind(() -> facade.execute(query, 1.5)),
-                () -> r2SliceGAssertLossyBind(() -> facade.execute(query, java.util.Collections.<String, Object> singletonMap("k", 1.5))),
-                () -> org.mockito.Mockito.verify(session, org.mockito.Mockito.never()).executeAsync(any(Statement.class)));
-    }
-
-    private static void r2SliceGAssertLossyBind(final org.junit.jupiter.api.function.Executable call) {
-        final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, call);
-        // The bind-conversion rejection (it names the column's CQL type), not a parameter-count or marker failure.
-        assertTrue(e.getMessage().contains("CQL type int"), e.getMessage());
-    }
-
-    /** ContinuableFuture.map wraps the InterruptedException, so the interrupt status is the caller's only direct signal. */
-    @Test
-    public void interruptedWaitForAConcurrentMappingKeepsTheInterruptStatus() throws Exception {
-        final CountDownLatch mapping = new CountDownLatch(1);
-        final CountDownLatch release = new CountDownLatch(1);
-        final ContinuableFuture<String> future = ContinuableFuture.wrap(CompletableFuture.completedFuture("row"))
-                .map(AsyncCassandraExecutorBase.memoize(row -> {
-                    mapping.countDown();
-                    assertTrue(release.await(30, TimeUnit.SECONDS));
-                    return "mapped " + row;
-                }));
-        final Future<String> first = CompletableFuture.supplyAsync(() -> {
-            try {
-                return future.get();
-            } catch (final Exception e) {
-                throw new IllegalStateException(e);
-            }
-        });
-        assertTrue(mapping.await(30, TimeUnit.SECONDS));
-
-        Thread.currentThread().interrupt();
-        final java.util.concurrent.ExecutionException e;
-        final boolean interrupted;
-
-        try {
-            e = assertThrows(java.util.concurrent.ExecutionException.class, future::get);
-        } finally {
-            interrupted = Thread.interrupted(); // also keeps it out of later tests
-            release.countDown();
+        public Long getOrderId() {
+            return orderId;
         }
 
-        assertTrue(e.getCause() instanceof InterruptedException, String.valueOf(e.getCause()));
-        assertTrue(interrupted);
-        // The interrupted wait is not an outcome of the mapping.
-        assertEquals("mapped row", first.get(30, TimeUnit.SECONDS));
-        assertEquals("mapped row", future.get());
-    }
+        public void setOrderId(final Long orderId) {
+            this.orderId = orderId;
+        }
 
-    // ---- 2026-10-27 sliceG ----
+        public String getLabel() {
+            return label;
+        }
 
-    /**
-     * Pins the AsyncCassandraExecutorBase class Javadoc: get(timeout, unit) bounds only the wait for the first result page. The
-     * mapping that follows (here: list fetching the second page) runs inside get() past the timeout. No timing is involved: the
-     * second page is completed by a helper thread only after the mapping has asked for it, i.e. while get(1 ns) is still running.
-     */
-    @Test
-    public void testSliceG27_getWithTimeoutDoesNotBoundTheMappingOfLaterPages() throws Exception {
-        final ColumnDefinitions columns = sliceG27Columns("v");
-        final AsyncResultSet second = sliceG27Page(columns, null, sliceG27Row(columns, 2L));
-        final java.util.concurrent.CompletableFuture<AsyncResultSet> secondFuture = new java.util.concurrent.CompletableFuture<>();
-        final java.util.concurrent.CountDownLatch fetching = new java.util.concurrent.CountDownLatch(1);
-        final AsyncResultSet first = sliceG27Page(columns, null, sliceG27Row(columns, 1L));
-        when(first.hasMorePages()).thenReturn(true);
-        when(first.fetchNextPage()).thenAnswer(inv -> {
-            fetching.countDown();
-            return secondFuture;
-        });
-        final Thread completer = new Thread(() -> {
-            try {
-                fetching.await();
-                secondFuture.complete(second);
-            } catch (final InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-        });
-        completer.setDaemon(true);
-        completer.start();
-
-        try {
-            final ContinuableFuture<java.util.List<Long>> future = sliceG27Async(first).list(Long.class, "SELECT v FROM t");
-
-            assertEquals(Arrays.asList(1L, 2L), future.get(1, java.util.concurrent.TimeUnit.NANOSECONDS));
-        } finally {
-            completer.interrupt();
+        public void setLabel(final String label) {
+            this.label = label;
         }
     }
 
-    /**
-     * Pins the list/findFirst(Class, String, ...) @return clauses: a single-value target over a result with two columns fails the
-     * future with an IllegalArgumentException (list checks the columns even when there is no row; findFirst checks the first row).
-     */
-    @Test
-    public void testSliceG27_singleValueTargetOverTwoColumnsFailsTheFuture() {
-        final ColumnDefinitions columns = sliceG27Columns("id", "v");
+    public static class KeyOnlyEntity {
+        @Id
+        private Long id;
 
-        org.junit.jupiter.api.Assertions.assertAll(
-                () -> sliceG27AssertFailsWithIae(sliceG27Async(sliceG27Page(columns, null)).list(String.class, "SELECT id, v FROM t")),
-                () -> sliceG27AssertFailsWithIae(
-                        sliceG27Async(sliceG27Page(columns, null, sliceG27Row(columns, 1L, 7L))).list(String.class, "SELECT id, v FROM t")),
-                () -> sliceG27AssertFailsWithIae(
-                        sliceG27Async(sliceG27Page(columns, null, sliceG27Row(columns, 1L, 7L))).findFirst(String.class, "SELECT id, v FROM t")),
-                () -> assertTrue(sliceG27Async(sliceG27Page(columns, null)).findFirst(String.class, "SELECT id, v FROM t").get().isEmpty()));
-    }
-
-    private static void sliceG27AssertFailsWithIae(final ContinuableFuture<?> future) {
-        final java.util.concurrent.ExecutionException e = assertThrows(java.util.concurrent.ExecutionException.class, future::get);
-        assertTrue(e.getCause() instanceof IllegalArgumentException, String.valueOf(e.getCause()));
-        assertTrue(e.getCause().getMessage().contains("Column count must be 1"), e.getCause().getMessage());
-    }
-
-    /** A real v4 executor over a mocked session whose every statement returns {@code firstPage}. */
-    private static AsyncCassandraExecutor sliceG27Async(final AsyncResultSet firstPage) {
-        final CqlSession session = mock(CqlSession.class);
-        final com.datastax.oss.driver.api.core.context.DriverContext context = mock(com.datastax.oss.driver.api.core.context.DriverContext.class);
-        when(session.getContext()).thenReturn(context);
-        when(context.getCodecRegistry()).thenReturn(com.datastax.oss.driver.api.core.type.codec.registry.CodecRegistry.DEFAULT);
-        final ColumnDefinitions noVariables = mock(ColumnDefinitions.class);
-        when(noVariables.size()).thenReturn(0);
-        final com.datastax.oss.driver.api.core.cql.PreparedStatement prepared = mock(com.datastax.oss.driver.api.core.cql.PreparedStatement.class);
-        when(prepared.getVariableDefinitions()).thenReturn(noVariables);
-        when(prepared.bind()).thenReturn(mock(BoundStatement.class));
-        when(session.prepare(anyString())).thenReturn(prepared);
-        when(session.executeAsync(any(Statement.class))).thenReturn(CompletableFuture.completedFuture(firstPage));
-
-        return new CassandraExecutor(session).async();
-    }
-
-    private static ColumnDefinitions sliceG27Columns(final String... names) {
-        final ColumnDefinitions columns = mock(ColumnDefinitions.class);
-        when(columns.size()).thenReturn(names.length);
-
-        for (int i = 0; i < names.length; i++) {
-            final com.datastax.oss.driver.api.core.cql.ColumnDefinition column = mock(com.datastax.oss.driver.api.core.cql.ColumnDefinition.class);
-            when(column.getName()).thenReturn(com.datastax.oss.driver.api.core.CqlIdentifier.fromInternal(names[i]));
-            when(column.getType()).thenReturn(com.datastax.oss.driver.api.core.type.DataTypes.BIGINT);
-            when(columns.get(i)).thenReturn(column);
+        public Long getId() {
+            return id;
         }
 
-        return columns;
-    }
-
-    private static Row sliceG27Row(final ColumnDefinitions columns, final Object... values) {
-        final Row row = mock(Row.class);
-        when(row.getColumnDefinitions()).thenReturn(columns);
-
-        for (int i = 0; i < values.length; i++) {
-            when(row.getObject(i)).thenReturn(values[i]);
+        public void setId(final Long id) {
+            this.id = id;
         }
-
-        return row;
-    }
-
-    private static AsyncResultSet sliceG27Page(final ColumnDefinitions columns, final AsyncResultSet next, final Row... rows) {
-        final AsyncResultSet page = mock(AsyncResultSet.class);
-        when(page.getColumnDefinitions()).thenReturn(columns);
-        when(page.currentPage()).thenReturn(Arrays.asList(rows));
-        when(page.remaining()).thenReturn(rows.length);
-        when(page.hasMorePages()).thenReturn(next != null);
-
-        if (next != null) {
-            when(page.fetchNextPage()).thenReturn(CompletableFuture.completedFuture(next));
-        }
-
-        return page;
     }
 }

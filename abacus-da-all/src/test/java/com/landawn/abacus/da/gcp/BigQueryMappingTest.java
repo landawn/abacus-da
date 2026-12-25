@@ -1,36 +1,64 @@
 package com.landawn.abacus.da.gcp;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 
+import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.Hashtable;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
+import org.mockito.MockedStatic;
 
+import com.google.cloud.bigquery.BigQuery;
 import com.google.cloud.bigquery.Field;
+import com.google.cloud.bigquery.FieldElementType;
 import com.google.cloud.bigquery.FieldList;
 import com.google.cloud.bigquery.FieldValue;
 import com.google.cloud.bigquery.FieldValueList;
+import com.google.cloud.bigquery.LegacySQLTypeName;
 import com.google.cloud.bigquery.QueryJobConfiguration;
+import com.google.cloud.bigquery.Range;
 import com.google.cloud.bigquery.Schema;
 import com.google.cloud.bigquery.StandardSQLTypeName;
 import com.google.cloud.bigquery.TableResult;
+import com.landawn.abacus.annotation.AccessFieldByMethod;
+import com.landawn.abacus.annotation.Column;
+import com.landawn.abacus.annotation.Entity;
+import com.landawn.abacus.annotation.JsonXmlField;
+import com.landawn.abacus.parser.ParserUtil;
+import com.landawn.abacus.query.QueryUtil;
 import com.landawn.abacus.util.Dataset;
+import com.landawn.abacus.util.IntFunctions;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.u.Nullable;
+
+import lombok.Data;
 
 public class BigQueryMappingTest extends BigQueryExecutorTestSupport {
 
@@ -1186,13 +1214,8 @@ public class BigQueryMappingTest extends BigQueryExecutorTestSupport {
         }
     }
 
-    // ---- 2026-10-19 sliceL ----
-
-    // A REPEATED column mapped to a non-container property (String, StringBuilder, CharSequence) left the bean-class Dataset
-    // column holding the unwrapped ArrayList, while toEntity stores the property's own type (the list's text). Both paths
-    // must give the column the property's declared type.
     @Test
-    public void testExtractDataConvertsRepeatedColumnToNonContainerPropertyType_sliceL() throws Exception {
+    public void testExtractDataConvertsRepeatedColumnToNonContainerPropertyType() throws Exception {
         final String[] names = { "text", "builder", "chars" };
         final List<Field> fieldList = new ArrayList<>();
         final List<FieldValue> cells = new ArrayList<>();
@@ -1217,10 +1240,8 @@ public class BigQueryMappingTest extends BigQueryExecutorTestSupport {
                 () -> assertEquals(entity.getChars().toString(), ds.getColumn("chars").get(0).toString()));
     }
 
-    // The same REPEATED column mapped to a scalar property that cannot take it fails in toEntity; the Dataset column must
-    // not silently hold the ArrayList instead.
     @Test
-    public void testExtractDataRejectsRepeatedColumnForScalarPropertyLikeToEntity_sliceL() throws Exception {
+    public void testExtractDataRejectsRepeatedColumnForScalarPropertyLikeToEntity() throws Exception {
         final FieldList fields = FieldList.of(fixBqRepeatedField("count", StandardSQLTypeName.INT64));
         final FieldValueList row = FieldValueList.of(Arrays.asList(fixBqRepeated(verifyCell("1"), verifyCell("2"))), fields);
         fixBqStubResult(fields, row);
@@ -1229,9 +1250,8 @@ public class BigQueryMappingTest extends BigQueryExecutorTestSupport {
         assertThrows(NumberFormatException.class, () -> BigQueryExecutor.extractData(mockTableResult, SliceLTextHolder.class));
     }
 
-    // A primitive property column takes the decoded boxed value (no per-cell conversion) and keeps it.
     @Test
-    public void testExtractDataPrimitivePropertyColumnHoldsBoxedValue_sliceL() throws Exception {
+    public void testExtractDataPrimitivePropertyColumnHoldsBoxedValue() throws Exception {
         final FieldList fields = FieldList.of(Field.of("id", StandardSQLTypeName.INT64), Field.of("name", StandardSQLTypeName.STRING));
         fixBqStubResult(fields, FieldValueList.of(Arrays.asList(verifyCell("42"), verifyCell("n")), fields));
 
@@ -1246,10 +1266,8 @@ public class BigQueryMappingTest extends BigQueryExecutorTestSupport {
         assertEquals(java.util.Arrays.asList("id", "name"), ds.columnNames());
     }
 
-    // The scalar row mapper of toList/list/stream named the row type as "class java.lang.Long" and not the column count;
-    // the message now matches readRow's (N.convert of a row) for the same input.
     @Test
-    public void testScalarRowMapperFieldCountMessageNamesTypeAndColumnCount_sliceL() throws Exception {
+    public void testScalarRowMapperFieldCountMessageNamesTypeAndColumnCount() throws Exception {
         final FieldList fields = FieldList.of(Field.of("a", StandardSQLTypeName.INT64), Field.of("b", StandardSQLTypeName.INT64));
         fixBqStubResult(fields, FieldValueList.of(Arrays.asList(verifyCell("1"), verifyCell("2")), fields));
 
@@ -1258,59 +1276,8 @@ public class BigQueryMappingTest extends BigQueryExecutorTestSupport {
         assertEquals("Field count must be 1 to map a row to the single-value type: java.lang.Long, but the row has 2 columns", e.getMessage());
     }
 
-    // Pins the documented abacus-query 4.9.5 behavior (class Javadoc, Naming Policy): after a backslash-escaped quote in a raw
-    // Filters.expr, names are emitted as written (4.9.4 converted bonusPoints to bonus_points); names before it, and every
-    // name in an expression with a doubled-quote literal, are still translated.
     @Test
-    public void testRawExpressionNamesAfterBackslashEscapedQuoteAreNotTranslated_sliceL() throws Exception {
-        when(mockTableResult.getSchema()).thenReturn(null);
-        when(mockTableResult.getTotalRows()).thenReturn(0L);
-        when(mockBigQuery.query(any(QueryJobConfiguration.class))).thenReturn(mockTableResult);
-
-        executor.list(SliceLExprEntity.class, Arrays.asList("accountId"), com.landawn.abacus.query.Filters.expr("firstName = 'O\\'Brien' AND bonusPoints > 1"));
-        assertEquals("SELECT account_id AS `accountId` FROM slice_l_expr_entity WHERE first_name = 'O\\'Brien' AND bonusPoints > 1", captureGeneratedSql());
-
-        org.mockito.Mockito.clearInvocations(mockBigQuery);
-        executor.list(SliceLExprEntity.class, Arrays.asList("accountId"), com.landawn.abacus.query.Filters.expr("bonusPoints > 1 AND firstName = 'ab'"));
-        assertEquals("SELECT account_id AS `accountId` FROM slice_l_expr_entity WHERE bonus_points > 1 AND first_name = 'ab'", captureGeneratedSql());
-    }
-
-    public static class SliceLExprEntity {
-        private String accountId;
-        private String firstName;
-        private Long bonusPoints;
-
-        public String getAccountId() {
-            return accountId;
-        }
-
-        public void setAccountId(final String accountId) {
-            this.accountId = accountId;
-        }
-
-        public String getFirstName() {
-            return firstName;
-        }
-
-        public void setFirstName(final String firstName) {
-            this.firstName = firstName;
-        }
-
-        public Long getBonusPoints() {
-            return bonusPoints;
-        }
-
-        public void setBonusPoints(final Long bonusPoints) {
-            this.bonusPoints = bonusPoints;
-        }
-    }
-
-    // Pins the documented read-only rule under abacus-common 8.2: a field restricted by @AccessFieldByMethod without a setter
-    // is read-only, so its column is skipped whatever its direction: the default and an explicit BOTH (SERIALIZE_ONLY), and
-    // (2026-10-20 rounify) an explicit DESERIALIZE_ONLY, which cannot make it writable and used to fail the row with
-    // UnsupportedOperationException. extractData keeps that column raw, as for any column toEntity ignores.
-    @Test
-    public void testReadOnlyAccessFieldByMethodPropertyColumns_sliceL() {
+    public void testReadOnlyAccessFieldByMethodPropertyColumns() {
         final FieldList fields = FieldList.of(Field.of("code", StandardSQLTypeName.INT64), Field.of("id", StandardSQLTypeName.STRING));
         final FieldValueList row = FieldValueList.of(Arrays.asList(verifyCell("n/a"), verifyCell("1")), fields);
 
@@ -1441,13 +1408,8 @@ public class BigQueryMappingTest extends BigQueryExecutorTestSupport {
         }
     }
 
-    // ---- 2026-10-20 bqro ----
-
-    // A REPEATED column mapped to a read-only (getter-only, SERIALIZE_ONLY) property is ignored by toEntity; extractData kept the
-    // unwrapped List for it until the REPEATED-to-property-type conversion converted it too and failed the whole read
-    // (NumberFormatException: ["1", "2"] is not a valid Long). Writable properties still convert as before.
     @Test
-    public void testExtractDataKeepsRepeatedColumnOfReadOnlyPropertyUnconverted_bqro() throws Exception {
+    public void testExtractDataKeepsRepeatedColumnOfReadOnlyPropertyUnconverted() throws Exception {
         final FieldList fields = FieldList.of(fixBqRepeatedField("count", StandardSQLTypeName.INT64), fixBqRepeatedField("text", StandardSQLTypeName.STRING),
                 Field.of("total", StandardSQLTypeName.INT64));
         // SDK shape: a REPEATED cell holds a schema-less FieldValueList (FieldValue.fromPb -> FieldValueList.fromPb(list, null)).
@@ -1495,8 +1457,6 @@ public class BigQueryMappingTest extends BigQueryExecutorTestSupport {
     public static class BqroReadOnlySub extends BqroReadOnlyBase {
     }
 
-    // ---- 2026-10-20 sliceF: the class Javadoc's strict Boolean rule ----
-
     public static class BqBoolBean {
         private Boolean flag;
         private boolean enabled;
@@ -1543,7 +1503,7 @@ public class BigQueryMappingTest extends BigQueryExecutorTestSupport {
     }
 
     @Test
-    public void testToEntity_strictBoolean_blankOrEmptyStringReadsLikeNull_sliceF() {
+    public void testToEntity_strictBoolean_blankOrEmptyStringReadsLikeNull() {
         for (final String text : new String[] { "", "  " }) {
             final BqBoolBean bean = bqBoolEntity(StandardSQLTypeName.STRING, text, text);
             assertNull(bean.getFlag(), "Boolean property for \"" + text + "\"");
@@ -1552,7 +1512,7 @@ public class BigQueryMappingTest extends BigQueryExecutorTestSupport {
     }
 
     @Test
-    public void testToEntity_strictBoolean_paddedTokensConvert_sliceF() {
+    public void testToEntity_strictBoolean_paddedTokensConvert() {
         for (final String text : new String[] { " Y", " true ", "1", "y", "TRUE" }) {
             final BqBoolBean bean = bqBoolEntity(StandardSQLTypeName.STRING, text, text);
             assertEquals(Boolean.TRUE, bean.getFlag(), "Boolean property for \"" + text + "\"");
@@ -1567,7 +1527,7 @@ public class BigQueryMappingTest extends BigQueryExecutorTestSupport {
     }
 
     @Test
-    public void testToEntity_strictBoolean_otherTextThrowsIllegalArgument_sliceF() {
+    public void testToEntity_strictBoolean_otherTextThrowsIllegalArgument() {
         // the other cell is a valid token, so the failing property is the one under test
         assertThrows(IllegalArgumentException.class, () -> bqBoolEntity(StandardSQLTypeName.STRING, "yes", "1"));
         assertThrows(IllegalArgumentException.class, () -> bqBoolEntity(StandardSQLTypeName.STRING, "1", "yes"));
@@ -1580,7 +1540,7 @@ public class BigQueryMappingTest extends BigQueryExecutorTestSupport {
     }
 
     @Test
-    public void testToEntity_strictBoolean_boolCellConvertsAndNullCellIsNullOrFalse_sliceF() {
+    public void testToEntity_strictBoolean_boolCellConvertsAndNullCellIsNullOrFalse() {
         final BqBoolBean trueFalse = bqBoolEntity(StandardSQLTypeName.BOOL, "true", "false");
         assertEquals(Boolean.TRUE, trueFalse.getFlag());
         assertFalse(trueFalse.isEnabled());
@@ -1599,7 +1559,7 @@ public class BigQueryMappingTest extends BigQueryExecutorTestSupport {
      * empty STRING text as {@code false} for a Boolean as well as for a boolean value class.
      */
     @Test
-    public void testSingleValueReads_strictBoolean_blankIsFalseForBothBooleanAndPrimitive_sliceF() throws Exception {
+    public void testSingleValueReads_strictBoolean_blankIsFalseForBothBooleanAndPrimitive() throws Exception {
         final QueryJobConfiguration cfg = QueryJobConfiguration.newBuilder("SELECT v FROM t").build();
 
         for (final String text : new String[] { "", "  " }) {
@@ -1624,7 +1584,7 @@ public class BigQueryMappingTest extends BigQueryExecutorTestSupport {
 
     /** The single-value reads apply the same strict rule otherwise: padded tokens convert, anything else is rejected, NULL is null/false. */
     @Test
-    public void testSingleValueReads_strictBoolean_tokensAndRejectionsAndNull_sliceF() throws Exception {
+    public void testSingleValueReads_strictBoolean_tokensAndRejectionsAndNull() throws Exception {
         final QueryJobConfiguration cfg = QueryJobConfiguration.newBuilder("SELECT v FROM t").build();
 
         stubSingleBqCell(StandardSQLTypeName.STRING, " Y");
@@ -1655,8 +1615,6 @@ public class BigQueryMappingTest extends BigQueryExecutorTestSupport {
         assertEquals(Arrays.asList(Boolean.FALSE), BigQueryExecutor.toList(mockTableResult, boolean.class));
     }
 
-    // ---- 2026-10-24 sliceL ----
-
     private static final com.google.cloud.Date SLICEL_JAN_2 = com.google.cloud.Date.fromYearMonthDay(2024, 1, 2);
     private static final com.google.cloud.Date SLICEL_MAR_4 = com.google.cloud.Date.fromYearMonthDay(2024, 3, 4);
 
@@ -1680,7 +1638,7 @@ public class BigQueryMappingTest extends BigQueryExecutorTestSupport {
      * (ClassCastException on element access).
      */
     @Test
-    public void testDateCellReadsIntoGoogleCloudDate_sliceL() throws Exception {
+    public void testDateCellReadsIntoGoogleCloudDate() throws Exception {
         final Field repeatedField = Field.newBuilder("days", StandardSQLTypeName.DATE).setMode(Field.Mode.REPEATED).build();
         final Field repeatedArrayField = Field.newBuilder("dayArray", StandardSQLTypeName.DATE).setMode(Field.Mode.REPEATED).build();
         final QueryJobConfiguration cfg = QueryJobConfiguration.newBuilder("SELECT v FROM t").build();
@@ -1725,47 +1683,8 @@ public class BigQueryMappingTest extends BigQueryExecutorTestSupport {
                         () -> assertEquals("2024-01-02", BigQueryExecutor.buildQueryParameterValue(SLICEL_JAN_2).get(0).getValue(), "DATE parameter text"));
     }
 
-    /**
-     * Pins the class Javadoc's advice for a table or column name that is a GoogleSQL reserved keyword: generated names are
-     * not quoted (only the AS aliases are), and a backtick-quoted {@code @Table}/{@code @Column} name is emitted verbatim in
-     * every generated statement, including a property name inside a raw {@code Filters.expr}.
-     */
     @Test
-    public void testReservedKeywordNamesNeedBacktickQuotedAnnotations_sliceL() throws Exception {
-        when(mockTableResult.getSchema()).thenReturn(null);
-        when(mockBigQuery.query(any(QueryJobConfiguration.class))).thenReturn(mockTableResult);
-
-        executor.list(SliceLKeywordOrder.class,
-                com.landawn.abacus.query.Filters.and(com.landawn.abacus.query.Filters.eq("from", 1), com.landawn.abacus.query.Filters.expr("from > 0")));
-        assertEquals("SELECT `from` AS `from`, name AS `name` FROM `order` WHERE (`from` = ?) AND (`from` > 0)", captureGeneratedSql());
-
-        org.mockito.Mockito.clearInvocations(mockBigQuery);
-        final SliceLKeywordOrder order = new SliceLKeywordOrder();
-        order.setFrom(1);
-        order.setName("a");
-        executor.insert(order);
-        assertEquals("INSERT INTO `order` (`from`, name) VALUES (?, ?)", captureGeneratedSql());
-
-        org.mockito.Mockito.clearInvocations(mockBigQuery);
-        executor.update(order, N.asSet("from"));
-        assertEquals("UPDATE `order` SET name = ? WHERE `from` = ?", captureGeneratedSql());
-
-        org.mockito.Mockito.clearInvocations(mockBigQuery);
-        executor.delete(SliceLKeywordOrder.class, com.landawn.abacus.query.Filters.eq("from", 1));
-        assertEquals("DELETE FROM `order` WHERE `from` = ?", captureGeneratedSql());
-
-        // Without the annotations, the keyword names are emitted bare (a syntax error in BigQuery).
-        org.mockito.Mockito.clearInvocations(mockBigQuery);
-        executor.list(SliceLBareKeywordOrder.class, com.landawn.abacus.query.Filters.eq("from", 1));
-        assertEquals("SELECT from AS `from` FROM order WHERE from = ?", captureGeneratedSql());
-    }
-
-    /**
-     * Pins the class Javadoc's zone rule: a TIMESTAMP read into a local or zoned java.time target is the instant in the JVM
-     * default time zone (the expected values are derived from that zone, so the test holds in any zone).
-     */
-    @Test
-    public void testTimestampIntoLocalAndZonedJavaTimeTargetsUsesJvmDefaultZone_sliceL() throws Exception {
+    public void testTimestampIntoLocalAndZonedJavaTimeTargetsUsesJvmDefaultZone() throws Exception {
         final java.time.Instant instant = java.time.Instant.ofEpochSecond(1_718_900_000L, 123_456_000L);
         final java.time.ZoneId zone = java.time.ZoneId.systemDefault();
         final java.time.ZonedDateTime zoned = java.time.ZonedDateTime.ofInstant(instant, zone);
@@ -1865,55 +1784,10 @@ public class BigQueryMappingTest extends BigQueryExecutorTestSupport {
         }
     }
 
-    @com.landawn.abacus.annotation.Table("`order`")
-    public static class SliceLKeywordOrder {
-        @com.landawn.abacus.annotation.Column("`from`")
-        private int from;
-        private String name;
-
-        public int getFrom() {
-            return from;
-        }
-
-        public void setFrom(final int from) {
-            this.from = from;
-        }
-
-        public String getName() {
-            return name;
-        }
-
-        public void setName(final String name) {
-            this.name = name;
-        }
-    }
-
-    @com.landawn.abacus.annotation.Table("order")
-    public static class SliceLBareKeywordOrder {
-        private int from;
-
-        public int getFrom() {
-            return from;
-        }
-
-        public void setFrom(final int from) {
-            this.from = from;
-        }
-    }
-
-    // ---- 2026-10-24 r2 sliceL ----
-
     private static final FieldList R2SLICEL_PAIR = FieldList.of(Field.of("a", StandardSQLTypeName.INT64), Field.of("b", StandardSQLTypeName.STRING));
 
-    /**
-     * A STRUCT cell mapped to an {@code Object} property (or {@code Serializable}, the non-Iterable types the record already
-     * is) keeps the raw record, as {@code queryForSingleValue(Object.class, ...)} does. It was read as a single-value row:
-     * a STRUCT of two or more fields failed the whole row with "Field count must be 1 to map a row to the single-value type:
-     * java.lang.Object" (toEntity, bean-class toList and extractData, records), and a one-field STRUCT silently became the
-     * text of its first field. A Collection-typed property still receives the field values.
-     */
     @Test
-    public void testStructCellReadsIntoObjectPropertyAsRawRecord_r2sliceL() throws Exception {
+    public void testStructCellReadsIntoObjectPropertyAsRawRecord() throws Exception {
         final FieldList fields = FieldList.of(Field.of("id", StandardSQLTypeName.INT64), Field.of("payload", StandardSQLTypeName.STRUCT, R2SLICEL_PAIR));
         // The client's shape of a top-level STRUCT cell: the record carries its sub-schema.
         final FieldValueList struct = FieldValueList.of(Arrays.asList(verifyCell("1"), verifyCell("x")), R2SLICEL_PAIR);
@@ -1964,7 +1838,7 @@ public class BigQueryMappingTest extends BigQueryExecutorTestSupport {
      * {@code toList}, {@code stream}, {@code extractData} and {@code N.convert} fill the same class with one entry per column.
      */
     @Test
-    public void testToEntityOfAnnotatedMapSubclassFillsItsEntries_r2sliceL() throws Exception {
+    public void testToEntityOfAnnotatedMapSubclassFillsItsEntries() throws Exception {
         final FieldList fields = FieldList.of(Field.of("code", StandardSQLTypeName.INT64), Field.of("label", StandardSQLTypeName.STRING));
         final FieldValueList row = FieldValueList.of(Arrays.asList(verifyCell("1"), verifyCell("L")), fields);
         final Map<String, Object> expected = new LinkedHashMap<>();
@@ -1985,7 +1859,7 @@ public class BigQueryMappingTest extends BigQueryExecutorTestSupport {
     }
 
     @Test
-    public void testStructTimestampsDecodeTheSameForAMapAndABean_r2sliceL() {
+    public void testStructTimestampsDecodeTheSameForAMapAndABean() {
         final FieldList sub = FieldList.of(Field.of("seenAt", StandardSQLTypeName.TIMESTAMP));
         final FieldList fields = FieldList.of(Field.of("times", StandardSQLTypeName.STRUCT, sub), Field.of("visit", StandardSQLTypeName.STRUCT, sub));
         final FieldValue cell = FieldValue.of(FieldValue.Attribute.RECORD, FieldValueList.of(Arrays.asList(verifyCell("1718900000.5")), sub));
@@ -2083,44 +1957,8 @@ public class BigQueryMappingTest extends BigQueryExecutorTestSupport {
         }
     }
 
-    // ---- 2026-10-24 r2 main ----
-
-    /**
-     * An {@code Iterable<Long>} property is not given the raw STRUCT record: the record's elements are {@code FieldValue}
-     * wrappers, so the property held them and failed with ClassCastException only when iterated. It fails at read time
-     * again, as before the raw-record rule for {@code Object}/{@code Serializable} properties.
-     */
     @Test
-    public void testStructCellIntoIterablePropertyIsNotTheRawRecord_r2main() throws Exception {
-        final FieldList fields = FieldList.of(Field.of("payload", StandardSQLTypeName.STRUCT, R2SLICEL_PAIR));
-        final FieldValueList struct = FieldValueList.of(Arrays.asList(verifyCell("1"), verifyCell("x")), R2SLICEL_PAIR);
-        final FieldValueList row = FieldValueList.of(Arrays.asList(FieldValue.of(FieldValue.Attribute.RECORD, struct)), fields);
-
-        assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(fields, row, R2MainIterableHolder.class));
-    }
-
-    public static class R2MainIterableHolder {
-        private Iterable<Long> payload;
-
-        public Iterable<Long> getPayload() {
-            return payload;
-        }
-
-        public void setPayload(final Iterable<Long> payload) {
-            this.payload = payload;
-        }
-    }
-
-    // ---- 2026-10-27 sliceL ----
-
-    /**
-     * The client decodes a RANGE cell into a {@code Range} (Attribute.RANGE), not text. A String target received the Range's
-     * toString(), AutoValue's debug text {@code Range{startInner=2020-01-01, endInner=null, type=FieldElementType{type=DATE}}};
-     * it now receives the RANGE literal BigQuery sent ({@code UNBOUNDED} for an open bound), on every read path. A Range or
-     * Object target and raw rows keep the Range itself. RED on the earlier code for every text case.
-     */
-    @Test
-    public void testRangeCellReadsAsRangeLiteralIntoTextTargets_sliceL() throws Exception {
+    public void testRangeCellReadsAsRangeLiteralIntoTextTargets() throws Exception {
         final com.google.cloud.bigquery.FieldElementType dateElement = com.google.cloud.bigquery.FieldElementType.newBuilder().setType("DATE").build();
         final com.google.cloud.bigquery.Range open = com.google.cloud.bigquery.Range.of("[2020-01-01, UNBOUNDED)", dateElement);
         final com.google.cloud.bigquery.Range closed = com.google.cloud.bigquery.Range.of("[2020-01-01, 2020-12-31)", dateElement);
@@ -2156,13 +1994,8 @@ public class BigQueryMappingTest extends BigQueryExecutorTestSupport {
                 () -> assertTrue(executor.list(Object[].class, "SELECT raw FROM t").get(0)[0] == closed));
     }
 
-    /**
-     * Review 2026-10-27 r2E: the RANGE literal for every bound shape (open start, both open, a NULL bound, which Range.of reads like
-     * UNBOUNDED) and for TIMESTAMP and DATETIME elements, whose bound text is kept as sent; for CharSequence targets other than String;
-     * and for a RANGE field of a STRUCT read into a nested bean's String property (RED on the earlier code). A Map row keeps the Range itself.
-     */
     @Test
-    public void testRangeLiteralBoundsElementTypesAndNestedTargets_r2E() throws Exception {
+    public void testRangeLiteralBoundsElementTypesAndNestedTargets() throws Exception {
         final com.google.cloud.bigquery.FieldElementType date = com.google.cloud.bigquery.FieldElementType.newBuilder().setType("DATE").build();
         final com.google.cloud.bigquery.FieldElementType timestamp = com.google.cloud.bigquery.FieldElementType.newBuilder().setType("TIMESTAMP").build();
         final com.google.cloud.bigquery.FieldElementType datetime = com.google.cloud.bigquery.FieldElementType.newBuilder().setType("DATETIME").build();
@@ -2235,49 +2068,6 @@ public class BigQueryMappingTest extends BigQueryExecutorTestSupport {
 
         public void setRaw(final Object raw) {
             this.raw = raw;
-        }
-    }
-
-    /**
-     * Pins the toEntity(FieldList, ...) Javadoc: a dotted column can only create a nested bean that has a no-argument
-     * constructor, so a nested record fails the read with IllegalArgumentException, while the same record read from a STRUCT
-     * column is mapped.
-     */
-    @Test
-    public void testDottedColumnCannotCreateNestedRecordButStructCan_sliceL() throws Exception {
-        final FieldList dotted = FieldList.of(Field.of("name", StandardSQLTypeName.STRING), Field.of("addr.city", StandardSQLTypeName.STRING));
-        final FieldValueList dottedRow = FieldValueList.of(Arrays.asList(verifyCell("n"), verifyCell("SF")), dotted);
-        final FieldList sub = FieldList.of(Field.of("city", StandardSQLTypeName.STRING));
-        final FieldList struct = FieldList.of(Field.of("name", StandardSQLTypeName.STRING), Field.of("addr", StandardSQLTypeName.STRUCT, sub));
-        final FieldValueList structRow = FieldValueList
-                .of(Arrays.asList(verifyCell("n"), FieldValue.of(FieldValue.Attribute.RECORD, FieldValueList.of(Arrays.asList(verifyCell("SF"))))), struct);
-
-        org.junit.jupiter.api.Assertions.assertAll(
-                () -> assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(dotted, dottedRow, SliceLAddrHolder.class)),
-                () -> assertEquals(new SliceLAddr("SF"), BigQueryExecutor.toEntity(struct, structRow, SliceLAddrHolder.class).getAddr()));
-    }
-
-    public record SliceLAddr(String city) {
-    }
-
-    public static class SliceLAddrHolder {
-        private String name;
-        private SliceLAddr addr;
-
-        public String getName() {
-            return name;
-        }
-
-        public void setName(final String name) {
-            this.name = name;
-        }
-
-        public SliceLAddr getAddr() {
-            return addr;
-        }
-
-        public void setAddr(final SliceLAddr addr) {
-            this.addr = addr;
         }
     }
 
@@ -2385,6 +2175,595 @@ public class BigQueryMappingTest extends BigQueryExecutorTestSupport {
 
         public void setItems(final List<RepeatedRangeItem> items) {
             this.items = items;
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------------
+    // Temporal precision, multi-path parity, read-only columns, case-folded aliases, row container diagnostics, and plan reuse
+    // ---------------------------------------------------------------------------------------------------------------------
+
+    @Test
+    public void timestampMicrosecondsReachEveryTemporalTarget() {
+        final String text = "1700000000.123456";
+        final String[] names = { "instant", "offset", "zoned", "local", "local_time", "sql_ts", "cloud_ts" };
+        final FieldList fields = FieldList.of(Arrays.stream(names).map(n -> Field.of(n, StandardSQLTypeName.TIMESTAMP)).toList());
+        final FieldValueList row = FieldValueList.of(Arrays.stream(names).map(n -> verifyCell(text)).toList(), fields);
+
+        final TemporalTargets times = BigQueryExecutor.toEntity(fields, row, TemporalTargets.class);
+
+        final Instant expected = Instant.ofEpochSecond(1_700_000_000L, 123_456_000L);
+        assertEquals(expected, times.getInstant());
+        assertEquals(expected, times.getOffset().toInstant());
+        assertEquals(expected, times.getZoned().toInstant());
+        assertEquals(123_456_000, times.getLocal().getNano());
+        assertEquals(123_456_000, times.getLocalTime().getNano());
+        assertEquals(expected, times.getSqlTs().toInstant());
+        assertEquals(com.google.cloud.Timestamp.ofTimeSecondsAndNanos(1_700_000_000L, 123_456_000), times.getCloudTs());
+    }
+
+    @Test
+    public void nestedRowReadsTheSameThroughEveryBeanPath() throws Exception {
+        final FieldList addrFields = FieldList.of(Field.of("city", StandardSQLTypeName.STRING), Field.of("seen", StandardSQLTypeName.TIMESTAMP),
+                fixBqRepeatedField("codes", StandardSQLTypeName.INT64));
+        final FieldList fields = FieldList.of(Field.of("id", StandardSQLTypeName.INT64), Field.of("home", StandardSQLTypeName.STRUCT, addrFields),
+                verifyRepeatedStruct("addrs", addrFields), fixBqRepeatedField("tags", StandardSQLTypeName.STRING));
+        final FieldValue home = FieldValue.of(FieldValue.Attribute.RECORD,
+                FieldValueList.of(List.of(verifyCell("SF"), verifyCell("1.5"), fixBqRepeated(verifyCell("1"), verifyCell("2"))), addrFields));
+        final FieldValue addrs = fixBqRepeated(fixBqRecord(verifyCell("LA"), verifyCell("2.25"), fixBqRepeated(verifyCell("3"))),
+                fixBqRecord(verifyCell("NY"), verifyCell(null), fixBqRepeated()));
+        final FieldValueList row = FieldValueList.of(List.of(verifyCell("7"), home, addrs, fixBqRepeated(verifyCell("a"), verifyCell("b"), verifyCell("a"))),
+                fields);
+        when(mockTableResult.getSchema()).thenReturn(Schema.of(fields));
+        when(mockTableResult.getTotalRows()).thenReturn(1L);
+        when(mockTableResult.iterateAll()).thenReturn(List.of(row));
+        when(mockBigQuery.query(any(QueryJobConfiguration.class))).thenReturn(mockTableResult);
+
+        final NestedPerson expected = new NestedPerson();
+        expected.setId(7);
+        expected.setHome(nestedAddr("SF", Instant.ofEpochMilli(1500), List.of(1L, 2L)));
+        expected.setAddrs(List.of(nestedAddr("LA", Instant.ofEpochMilli(2250), List.of(3L)), nestedAddr("NY", null, List.of())));
+        expected.setTags(Set.of("a", "b"));
+
+        assertEquals(List.of(expected), BigQueryExecutor.toList(mockTableResult, NestedPerson.class));
+        assertEquals(List.of(expected), BigQueryExecutor.extractData(mockTableResult, NestedPerson.class).toList(NestedPerson.class));
+        assertEquals(List.of(expected), executor.stream(NestedPerson.class, "SELECT * FROM ds.people").toList());
+    }
+
+    @Test
+    public void serializeOnlyReadOnlyPropertyWithBackingFieldIsSkipped() {
+        final FieldList fields = FieldList.of(Field.of("id", StandardSQLTypeName.INT64), Field.of("computed", StandardSQLTypeName.STRING));
+        final FieldValueList row = FieldValueList.of(Arrays.asList(verifyCell("7"), verifyCell("from query")), fields);
+
+        final ParserUtil.PropInfo computed = ParserUtil.getBeanInfo(ReadOnlyWithBackingField.class).getPropInfo("computed");
+        assertNotNull(computed);
+        assertTrue(computed.isReadOnlyProperty);
+        assertEquals(JsonXmlField.Direction.SERIALIZE_ONLY, computed.jsonXmlExpose);
+
+        final ReadOnlyWithBackingField result = BigQueryExecutor.toEntity(fields, row, ReadOnlyWithBackingField.class);
+
+        assertEquals(7L, result.getId());
+        assertEquals("local", result.getComputed());
+    }
+
+    @Test
+    public void extractDataKeepsRawCellsOfScalarColumnWhosePropertyToEntityIgnores() {
+        final FieldList fields = FieldList.of(Field.of("id", StandardSQLTypeName.INT64), Field.of("computed", StandardSQLTypeName.STRING),
+                Field.of("count", StandardSQLTypeName.INT64), Field.of("total", StandardSQLTypeName.INT64));
+        final FieldValueList badRow = FieldValueList.of(Arrays.asList(verifyCell("7"), verifyCell("abc"), verifyCell("abc"), verifyCell("9")), fields);
+        final FieldValueList nullRow = FieldValueList.of(Arrays.asList(verifyCell("8"), verifyCell(null), verifyCell(null), verifyCell("10")), fields);
+        final TableResult tableResult = result(fields, List.of(badRow, nullRow));
+
+        final GetterOnlyScalars entity = BigQueryExecutor.toEntity(fields, badRow, GetterOnlyScalars.class);
+        final Dataset dataset = BigQueryExecutor.extractData(tableResult, GetterOnlyScalars.class);
+        final List<GetterOnlyScalars> listed = BigQueryExecutor.toList(tableResult, GetterOnlyScalars.class);
+
+        assertAll(() -> assertEquals(7L, entity.getId()), () -> assertEquals(Long.valueOf(5), entity.getComputed()), () -> assertEquals(3, entity.getCount()),
+                () -> assertEquals(Long.valueOf(9), entity.getTotal()), () -> assertEquals(2, dataset.size()),
+                () -> assertEquals(Long.valueOf(7), dataset.get(0, 0)), () -> assertEquals("abc", dataset.get(0, 1)),
+                () -> assertEquals("abc", dataset.get(0, 2)), () -> assertEquals(Long.valueOf(9), dataset.get(0, 3)),
+                () -> assertEquals(Long.valueOf(8), dataset.get(1, 0)), () -> assertNull(dataset.get(1, 1)), () -> assertNull(dataset.get(1, 2)),
+                () -> assertEquals(Long.valueOf(10), dataset.get(1, 3)), () -> assertEquals(2, listed.size()),
+                () -> assertEquals(Long.valueOf(5), listed.get(0).getComputed()), () -> assertEquals(3, listed.get(1).getCount()),
+                () -> assertEquals(Long.valueOf(10), listed.get(1).getTotal()));
+    }
+
+    @Test
+    public void extractDataKeepsStructCellOfGetterOnlyColumnAsObjectArray() {
+        final FieldList subFields = FieldList.of(Field.of("value", StandardSQLTypeName.INT64), Field.of("label", StandardSQLTypeName.STRING));
+        final FieldList fields = FieldList.of(Field.of("id", StandardSQLTypeName.INT64),
+                Field.newBuilder("computed", StandardSQLTypeName.STRUCT, subFields).build(), Field.of("total", StandardSQLTypeName.INT64));
+        final FieldValueList row = FieldValueList.of(Arrays.asList(verifyCell("7"), fixBqRecord(verifyCell("9"), verifyCell("nine")), verifyCell("11")),
+                fields);
+        final TableResult tableResult = result(fields, List.of(row));
+
+        final GetterOnlyScalars entity = BigQueryExecutor.toEntity(fields, row, GetterOnlyScalars.class);
+        final Dataset dataset = BigQueryExecutor.extractData(tableResult, GetterOnlyScalars.class);
+        final Object structCell = dataset.get(0, 1);
+
+        assertAll(() -> assertEquals(Long.valueOf(5), entity.getComputed()), () -> assertEquals(Long.valueOf(11), entity.getTotal()),
+                () -> assertEquals(1, dataset.size()), () -> assertEquals(Long.valueOf(7), dataset.get(0, 0)),
+                () -> assertTrue(structCell instanceof Object[], () -> "expected Object[] but was " + structCell),
+                () -> assertArrayEquals(new Object[] { "9", "nine" }, (Object[]) structCell), () -> assertEquals(Long.valueOf(11), dataset.get(0, 2)));
+    }
+
+    @Test
+    public void extractDataHonorsJsonXmlTypeAndBoundTypeVariableProperties() {
+        final FieldList fields = FieldList.of(Field.of("typed", StandardSQLTypeName.INT64), Field.of("value", StandardSQLTypeName.STRING));
+        final FieldValueList row = FieldValueList.of(Arrays.asList(verifyCell("42"), verifyCell("abc")), fields);
+        final TableResult tableResult = result(fields, List.of(row));
+
+        final Dataset dataset = BigQueryExecutor.extractData(tableResult, SbBoxWithTypedObject.class);
+        assertEquals(Long.valueOf(42L), dataset.getColumn("typed").get(0));
+        assertInstanceOf(StringBuilder.class, dataset.getColumn("value").get(0));
+        assertEquals("abc", dataset.getColumn("value").get(0).toString());
+    }
+
+    @Test
+    public void extractDataConvertsScalarCellsWithThePropertyTypeArgumentsLikeToList() {
+        final FieldElementType dateElement = FieldElementType.newBuilder().setType("DATE").build();
+        final Range range = Range.of("[2020-01-01, 2020-02-01)", dateElement);
+
+        for (final Class<?> beanClass : List.<Class<?>> of(StringListBox.class, LongSetBox.class)) {
+            final FieldList fields = FieldList.of(Field.newBuilder("value", StandardSQLTypeName.RANGE).setRangeElementType(dateElement).build());
+            final FieldValueList row = FieldValueList.of(Arrays.asList(FieldValue.of(FieldValue.Attribute.RANGE, range)), fields);
+            final TableResult tableResult = result(fields, List.of(row));
+
+            final RuntimeException toListFailure = assertThrows(RuntimeException.class, () -> BigQueryExecutor.toList(tableResult, beanClass),
+                    beanClass.getSimpleName());
+            final RuntimeException extractFailure = assertThrows(RuntimeException.class, () -> BigQueryExecutor.extractData(tableResult, beanClass),
+                    beanClass.getSimpleName());
+            assertEquals(toListFailure.getClass(), extractFailure.getClass(), beanClass.getSimpleName());
+        }
+    }
+
+    @Test
+    public void toMapKeepsPlainRepeatedElements() {
+        final FieldList fields = FieldList.of(fixBqRepeatedField("tags", StandardSQLTypeName.STRING));
+        final FieldValueList row = FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.REPEATED, Arrays.asList("alpha", "beta"))), fields);
+
+        final Map<String, Object> map = BigQueryExecutor.toMap(fields, row, IntFunctions.ofLinkedHashMap());
+
+        assertEquals(1, map.size());
+        assertEquals(List.of("alpha", "beta"), map.get("tags"));
+    }
+
+    @Test
+    public void caseFoldedColumnFillsTheAnnotatedProperty() {
+        final FieldList fields = FieldList.of(Field.of("STRASSE", StandardSQLTypeName.STRING), Field.of("extra", StandardSQLTypeName.STRING));
+        final FieldValueList row = FieldValueList.of(List.of(verifyCell("Ada"), verifyCell("skip")), fields);
+
+        final SharpFoldAlias entity = BigQueryExecutor.toEntity(fields, row, SharpFoldAlias.class);
+
+        assertEquals("Ada", entity.getCode());
+        assertNull(entity.getStraße());
+
+        final Dataset dataset = BigQueryExecutor.extractData(result(fields, List.of(row)), SharpFoldAlias.class);
+        assertEquals(1, dataset.size());
+        assertEquals("Ada", dataset.getColumn("STRASSE").get(0));
+        assertEquals("skip", dataset.getColumn("extra").get(0));
+    }
+
+    @Test
+    public void nullCellInNullRejectingRowContainerNamesTheField() throws Exception {
+        final FieldList abFields = FieldList.of(Field.of("a", StandardSQLTypeName.INT64), Field.of("b", StandardSQLTypeName.STRING));
+        final FieldValueList nullCellRow = FieldValueList.of(Arrays.asList(verifyCell("1"), verifyCell(null)), abFields);
+        fixBqStubResult(abFields, nullCellRow);
+        when(mockBigQuery.query(any(QueryJobConfiguration.class))).thenReturn(mockTableResult);
+
+        final List<Class<?>> rowClasses = Arrays.asList(ConcurrentHashMap.class, Hashtable.class, ArrayBlockingQueue.class, ArrayDeque.class,
+                ConcurrentLinkedQueue.class, TreeSet.class);
+        final List<Executable> checks = new ArrayList<>();
+
+        for (final Class<?> rowClass : rowClasses) {
+            checks.add(() -> assertRejectsField(NullPointerException.class, "b", () -> BigQueryExecutor.toList(mockTableResult, rowClass)));
+            checks.add(() -> assertRejectsField(NullPointerException.class, "b", () -> executor.stream(rowClass, "SELECT a, b FROM ds.t").toList()));
+            checks.add(() -> assertRejectsField(NullPointerException.class, "b", () -> N.convert(nullCellRow, rowClass)));
+        }
+
+        checks.add(
+                () -> assertRejectsField(NullPointerException.class, "b", () -> BigQueryExecutor.toMap(abFields, nullCellRow, n -> new ConcurrentHashMap<>())));
+        checks.add(() -> assertRejectsField(NullPointerException.class, "b", () -> BigQueryExecutor.toMap(nullCellRow, n -> new Hashtable<>())));
+
+        assertAll(checks);
+    }
+
+    @Test
+    public void nullStructFieldInNullRejectingMapNamesTheNestedField() {
+        final FieldList sub = FieldList.of(Field.of("x", StandardSQLTypeName.INT64), Field.of("y", StandardSQLTypeName.INT64));
+        final FieldList fields = FieldList.of(Field.of("id", StandardSQLTypeName.STRING), Field.newBuilder("pt", StandardSQLTypeName.STRUCT, sub).build());
+        final FieldValueList row = FieldValueList.of(Arrays.asList(verifyCell("k"), fixBqRecord(verifyCell("1"), verifyCell(null))), fields);
+
+        assertRejectsField(NullPointerException.class, "y", () -> BigQueryExecutor.toMap(fields, row, n -> new ConcurrentHashMap<>()));
+    }
+
+    @Test
+    public void uncomparableCellInSortedRowCollectionNamesTheField() {
+        final FieldList fields = FieldList.of(Field.of("a", StandardSQLTypeName.STRING), fixBqRepeatedField("r", StandardSQLTypeName.INT64));
+        final FieldValueList row = FieldValueList.of(Arrays.asList(verifyCell("1"), fixBqRepeated(verifyCell("2"))), fields);
+
+        assertRejectsField(ClassCastException.class, "r", () -> N.convert(row, TreeSet.class));
+    }
+
+    @Test
+    public void nullAcceptingRowContainersAndNullSupplierResultAreUnchanged() {
+        final FieldList abFields = FieldList.of(Field.of("a", StandardSQLTypeName.INT64), Field.of("b", StandardSQLTypeName.STRING));
+        final FieldValueList nullCellRow = FieldValueList.of(Arrays.asList(verifyCell("1"), verifyCell(null)), abFields);
+        final Map<?, ?> map = N.convert(nullCellRow, HashMap.class);
+        final List<?> list = N.convert(nullCellRow, ArrayList.class);
+
+        assertAll(() -> assertEquals(2, map.size()), () -> assertEquals("1", map.get("a")), () -> assertTrue(map.containsKey("b")),
+                () -> assertNull(map.get("b")), () -> assertEquals(Arrays.asList("1", null), list),
+                () -> assertThrows(NullPointerException.class, () -> BigQueryExecutor.toMap(abFields, nullCellRow, n -> null)));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void repeatedRangeLiteralIsParsedWithoutTheRangeElementType() throws Exception {
+        for (final boolean withElementType : new boolean[] { false, true }) {
+            final String label = "withElementType=" + withElementType;
+            final FieldList fields = FieldList.of(repeatedRange("periods", withElementType), repeatedRange("array", withElementType),
+                    repeatedRange("texts", withElementType), repeatedRange("raw", withElementType));
+            final FieldValue literals = rangeLiterals();
+            final FieldValueList row = FieldValueList.of(List.of(literals, literals, literals, literals), fields);
+
+            final RangeLiteralHolder holder = BigQueryExecutor.toEntity(fields, row, RangeLiteralHolder.class);
+            assertRanges(holder.getPeriods(), withElementType, label);
+            assertRanges(List.of(holder.getArray()), withElementType, label);
+            assertEquals(List.of("[2021-01-01, UNBOUNDED)", "[UNBOUNDED, 2022-01-01)"), holder.getTexts(), label);
+            assertEquals(List.of("[2021-01-01, NULL)", "[UNBOUNDED, 2022-01-01)"), holder.getRaw(), label);
+
+            final TableResult tableResult = result(fields, List.of(row));
+            assertRanges(BigQueryExecutor.toList(tableResult, RangeLiteralHolder.class).get(0).getPeriods(), withElementType, label);
+            assertRanges((List<Range>) BigQueryExecutor.extractData(tableResult, RangeLiteralHolder.class).getColumn("periods").get(0), withElementType, label);
+
+            final FieldList one = FieldList.of(repeatedRange("periods", withElementType));
+            final TableResult single = result(one, List.of(FieldValueList.of(List.of(literals), one)));
+            final BigQueryExecutor exec = executorReturning(single);
+            assertRanges(List.of(exec.queryForSingleValue(Range[].class, "SELECT periods FROM t").orElseThrow()), withElementType, label);
+            assertArrayEquals(new String[] { "[2021-01-01, UNBOUNDED)", "[UNBOUNDED, 2022-01-01)" },
+                    exec.queryForSingleValue(String[].class, "SELECT periods FROM t").orElseThrow(), label);
+            assertEquals(List.of("[2021-01-01, NULL)", "[UNBOUNDED, 2022-01-01)"), BigQueryExecutor.toList(single, Map.class).get(0).get("periods"), label);
+        }
+    }
+
+    @Test
+    public void rangeFieldOfRepeatedStructElementIsParsedWithoutTheRangeElementType() {
+        for (final boolean withElementType : new boolean[] { false, true }) {
+            final String label = "withElementType=" + withElementType;
+            final Field.Builder span = Field.newBuilder("span", LegacySQLTypeName.RANGE);
+            final Field.Builder text = Field.newBuilder("text", LegacySQLTypeName.RANGE);
+
+            if (withElementType) {
+                span.setRangeElementType(FieldElementType.newBuilder().setType("DATE").build());
+                text.setRangeElementType(FieldElementType.newBuilder().setType("DATE").build());
+            }
+
+            final FieldList fields = FieldList.of(verifyRepeatedStruct("spans", FieldList.of(span.build(), text.build())));
+            final FieldValueList row = FieldValueList
+                    .of(List.of(fixBqRepeated(fixBqRecord(verifyCell("[2021-01-01, NULL)"), verifyCell("[UNBOUNDED, 2022-01-01)")))), fields);
+
+            final RangeElement element = BigQueryExecutor.toEntity(fields, row, RangeElementHolder.class).getSpans().get(0);
+            assertEquals("2021-01-01", element.getSpan().getStart().getStringValue(), label);
+            assertTrue(element.getSpan().getEnd().isNull(), label);
+            assertEquals("[UNBOUNDED, 2022-01-01)", element.getText(), label);
+        }
+    }
+
+    @Test
+    public void beanRowPlanIsBuiltOncePerResult() throws Exception {
+        final FieldList fields = FieldList.of(Field.of("name", StandardSQLTypeName.STRING), Field.of("score", StandardSQLTypeName.INT64));
+        final List<FieldValueList> rows = List.of(FieldValueList.of(List.of(verifyCell("a"), verifyCell("1")), fields),
+                FieldValueList.of(List.of(verifyCell("b"), verifyCell("2")), fields), FieldValueList.of(List.of(verifyCell("c"), verifyCell("3")), fields));
+        final TableResult tableResult = result(fields, rows);
+        final BigQueryExecutor exec = executorReturning(tableResult);
+        final TableResult schemaLess = mock(TableResult.class);
+        when(schemaLess.getSchema()).thenReturn(null);
+        when(schemaLess.iterateAll()).thenReturn(rows);
+        final BigQueryExecutor schemaLessExecutor = executorReturning(schemaLess);
+
+        final List<Callable<List<ScoredRowBean>>> reads = List.of(() -> BigQueryExecutor.toList(tableResult, ScoredRowBean.class),
+                () -> exec.list(ScoredRowBean.class, "SELECT name, score FROM t"), () -> exec.stream(ScoredRowBean.class, "SELECT name, score FROM t").toList(),
+                () -> exec.stream(ScoredRowBean.class, QueryJobConfiguration.of("SELECT name, score FROM t")).toList(),
+                () -> schemaLessExecutor.stream(ScoredRowBean.class, "SELECT name, score FROM t").toList());
+
+        for (int i = 0; i < reads.size(); i++) {
+            final AtomicInteger plans = new AtomicInteger();
+            final List<ScoredRowBean> beans;
+
+            try (MockedStatic<QueryUtil> ignored = mockStatic(QueryUtil.class, invocation -> {
+                if ("columnToPropNameMap".equals(invocation.getMethod().getName()) && invocation.getArgument(0) == ScoredRowBean.class) {
+                    plans.incrementAndGet();
+                }
+                return invocation.callRealMethod();
+            })) {
+                beans = reads.get(i).call();
+            }
+
+            assertEquals(1, plans.get(), "read " + i);
+            assertEquals(List.of("a", "b", "c"), beans.stream().map(ScoredRowBean::getName).toList(), "read " + i);
+            assertEquals(List.of(1L, 2L, 3L), beans.stream().map(ScoredRowBean::getScore).toList(), "read " + i);
+        }
+    }
+
+    private static TableResult result(final FieldList fields, final List<FieldValueList> rows) {
+        final TableResult result = mock(TableResult.class);
+        when(result.getSchema()).thenReturn(Schema.of(fields));
+        when(result.getTotalRows()).thenReturn((long) rows.size());
+        when(result.getNumDmlAffectedRows()).thenReturn(null);
+        when(result.iterateAll()).thenReturn(rows);
+        when(result.getValues()).thenReturn(rows);
+        return result;
+    }
+
+    private static BigQueryExecutor executorReturning(final TableResult result) throws Exception {
+        final BigQuery client = mock(BigQuery.class);
+        when(client.query(any(QueryJobConfiguration.class))).thenReturn(result);
+        return new BigQueryExecutor(client);
+    }
+
+    private static void assertRejectsField(final Class<? extends Throwable> cause, final String field, final Executable call) {
+        final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, call);
+        assertInstanceOf(cause, e.getCause(), e.toString());
+        assertTrue(e.getMessage().startsWith("Field (" + field + ", "), e.getMessage());
+    }
+
+    private static Field repeatedRange(final String name, final boolean withElementType) {
+        final Field.Builder builder = Field.newBuilder(name, LegacySQLTypeName.RANGE).setMode(Field.Mode.REPEATED);
+        if (withElementType) {
+            builder.setRangeElementType(FieldElementType.newBuilder().setType("DATE").build());
+        }
+        return builder.build();
+    }
+
+    private static FieldValue rangeLiterals() {
+        return fixBqRepeated(verifyCell("[2021-01-01, NULL)"), verifyCell("[UNBOUNDED, 2022-01-01)"));
+    }
+
+    private static void assertRanges(final List<Range> ranges, final boolean withElementType, final String label) {
+        assertEquals(2, ranges.size(), label);
+        assertEquals("2021-01-01", ranges.get(0).getStart().getStringValue(), label);
+        assertTrue(ranges.get(0).getEnd().isNull(), label);
+        assertTrue(ranges.get(1).getStart().isNull(), label);
+        assertEquals("2022-01-01", ranges.get(1).getEnd().getStringValue(), label);
+        if (withElementType) {
+            assertEquals("DATE", ranges.get(0).getType().getType(), label);
+        } else {
+            assertNull(ranges.get(0).getType(), label);
+        }
+    }
+
+    private static NestedAddr nestedAddr(final String city, final Instant seen, final List<Long> codes) {
+        final NestedAddr addr = new NestedAddr();
+        addr.setCity(city);
+        addr.setSeen(seen);
+        addr.setCodes(codes);
+        return addr;
+    }
+
+    @Data
+    public static class TemporalTargets {
+        private Instant instant;
+        private java.time.OffsetDateTime offset;
+        private java.time.ZonedDateTime zoned;
+        private java.time.LocalDateTime local;
+        private java.time.LocalTime localTime;
+        private java.sql.Timestamp sqlTs;
+        private com.google.cloud.Timestamp cloudTs;
+    }
+
+    @Data
+    public static class NestedAddr {
+        private String city;
+        private Instant seen;
+        private List<Long> codes;
+    }
+
+    @Data
+    public static class NestedPerson {
+        private long id;
+        private NestedAddr home;
+        private List<NestedAddr> addrs;
+        private Set<String> tags;
+    }
+
+    @Entity
+    public static class ReadOnlyWithBackingField {
+        private long id;
+        @AccessFieldByMethod
+        private String computed = "local";
+
+        public long getId() {
+            return id;
+        }
+
+        public void setId(final long id) {
+            this.id = id;
+        }
+
+        public String getComputed() {
+            return computed;
+        }
+    }
+
+    @Entity
+    public static class GetterOnlyScalars {
+        private long id;
+        @AccessFieldByMethod
+        private Long computed = 5L;
+        @AccessFieldByMethod
+        private int count = 3;
+        private Long total;
+
+        public long getId() {
+            return id;
+        }
+
+        public void setId(final long id) {
+            this.id = id;
+        }
+
+        public Long getComputed() {
+            return computed;
+        }
+
+        public int getCount() {
+            return count;
+        }
+
+        public Long getTotal() {
+            return total;
+        }
+
+        public void setTotal(final Long total) {
+            this.total = total;
+        }
+    }
+
+    public static class BoxOf<T> {
+        private T value;
+
+        public T getValue() {
+            return value;
+        }
+
+        public void setValue(final T value) {
+            this.value = value;
+        }
+    }
+
+    public static class StringListBox extends BoxOf<List<String>> {
+    }
+
+    public static class LongSetBox extends BoxOf<Set<Long>> {
+    }
+
+    public static class SbBoxWithTypedObject extends BoxOf<StringBuilder> {
+        @JsonXmlField(type = "java.lang.Long")
+        private Object typed;
+
+        public Object getTyped() {
+            return typed;
+        }
+
+        public void setTyped(final Object typed) {
+            this.typed = typed;
+        }
+    }
+
+    public static class SharpFoldAlias {
+        @JsonXmlField(name = "fixed")
+        private String straße;
+
+        @Column("straße")
+        private String code;
+
+        public String getStraße() {
+            return straße;
+        }
+
+        public void setStraße(final String straße) {
+            this.straße = straße;
+        }
+
+        public String getCode() {
+            return code;
+        }
+
+        public void setCode(final String code) {
+            this.code = code;
+        }
+    }
+
+    public static class RangeLiteralHolder {
+        private List<Range> periods;
+        private Range[] array;
+        private List<String> texts;
+        private Object raw;
+
+        public List<Range> getPeriods() {
+            return periods;
+        }
+
+        public void setPeriods(final List<Range> periods) {
+            this.periods = periods;
+        }
+
+        public Range[] getArray() {
+            return array;
+        }
+
+        public void setArray(final Range[] array) {
+            this.array = array;
+        }
+
+        public List<String> getTexts() {
+            return texts;
+        }
+
+        public void setTexts(final List<String> texts) {
+            this.texts = texts;
+        }
+
+        public Object getRaw() {
+            return raw;
+        }
+
+        public void setRaw(final Object raw) {
+            this.raw = raw;
+        }
+    }
+
+    public static class RangeElement {
+        private Range span;
+        private String text;
+
+        public Range getSpan() {
+            return span;
+        }
+
+        public void setSpan(final Range span) {
+            this.span = span;
+        }
+
+        public String getText() {
+            return text;
+        }
+
+        public void setText(final String text) {
+            this.text = text;
+        }
+    }
+
+    public static class RangeElementHolder {
+        private List<RangeElement> spans;
+
+        public List<RangeElement> getSpans() {
+            return spans;
+        }
+
+        public void setSpans(final List<RangeElement> spans) {
+            this.spans = spans;
+        }
+    }
+
+    public static class ScoredRowBean {
+        private String name;
+        private Long score;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public Long getScore() {
+            return score;
+        }
+
+        public void setScore(final Long score) {
+            this.score = score;
         }
     }
 }

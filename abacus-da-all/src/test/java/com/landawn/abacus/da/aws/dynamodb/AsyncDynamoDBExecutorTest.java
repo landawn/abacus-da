@@ -2,9 +2,11 @@ package com.landawn.abacus.da.aws.dynamodb;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -18,7 +20,11 @@ import java.util.concurrent.ExecutionException;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
+
+import com.amazonaws.services.dynamodbv2.AmazonDynamoDBClient;
 
 import com.amazonaws.services.dynamodbv2.model.AttributeValue;
 import com.amazonaws.services.dynamodbv2.model.AttributeValueUpdate;
@@ -435,20 +441,19 @@ public class AsyncDynamoDBExecutorTest extends MockitoTestBase {
     // @Entity superclass (written by toItem) is skipped on read instead of failing the item with UnsupportedOperationException.
     @Test
     public void testGetItemWithTargetClass_inheritsSyncReadOnlyPropertySkip() throws Exception {
-        final DynamoDBMappingTest.ReadOnlyPropSubEntity source = new DynamoDBMappingTest.ReadOnlyPropSubEntity();
+        final DynamoDBExecutorTestSupport.ReadOnlyPropSubEntity source = new DynamoDBExecutorTestSupport.ReadOnlyPropSubEntity();
         source.setId("id-1");
         source.setName("n");
         final Map<String, AttributeValue> item = DynamoDBExecutor.toItem(source);
         assertEquals("computed:id-1", item.get("computed").getS());
 
-        final com.amazonaws.services.dynamodbv2.AmazonDynamoDBClient client = org.mockito.Mockito
-                .mock(com.amazonaws.services.dynamodbv2.AmazonDynamoDBClient.class);
+        final AmazonDynamoDBClient client = mock(AmazonDynamoDBClient.class);
         when(client.getItem(org.mockito.ArgumentMatchers.eq("TestTable"), any()))
                 .thenReturn(new com.amazonaws.services.dynamodbv2.model.GetItemResult().withItem(item));
         final AsyncDynamoDBExecutor async = new DynamoDBExecutor(client).async();
 
-        final DynamoDBMappingTest.ReadOnlyPropSubEntity result = async
-                .getItem("TestTable", DynamoDBExecutor.asKey("id", "id-1"), DynamoDBMappingTest.ReadOnlyPropSubEntity.class)
+        final DynamoDBExecutorTestSupport.ReadOnlyPropSubEntity result = async
+                .getItem("TestTable", DynamoDBExecutor.asKey("id", "id-1"), DynamoDBExecutorTestSupport.ReadOnlyPropSubEntity.class)
                 .get();
 
         assertEquals("id-1", result.getId());
@@ -802,15 +807,48 @@ public class AsyncDynamoDBExecutorTest extends MockitoTestBase {
         assertEquals(mockDynamoDBExecutor, syncExecutor);
     }
 
-    // ---- 2026-10-24 apply-ddb ----
-
-    /**
-     * query(QueryRequest, Class) rejects a row type that cannot become a Dataset on the calling thread, like its other argument
-     * checks: the IllegalArgumentException is thrown by the call itself, no task is submitted and no request is sent (also through
-     * a real executor over a mocked client). null, Map types and bean classes are still submitted.
-     */
     @Test
-    public void testQueryWithClass_UnsupportedRowTypeThrownAtCallBeforeAnyRequest_applyDdb() throws Exception {
+    public void testConstructor_NullArgumentsThrowIAE() {
+        final AsyncExecutor syncRunner = new AsyncExecutor(Runnable::run);
+        assertThrows(IllegalArgumentException.class, () -> new AsyncDynamoDBExecutor(null, syncRunner));
+        assertThrows(IllegalArgumentException.class, () -> new AsyncDynamoDBExecutor(mockDynamoDBExecutor, null));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    public void testPutItem_ConvertedEntitiesReachClient(final boolean withReturnValues) throws Exception {
+        final AmazonDynamoDBClient client = mock(AmazonDynamoDBClient.class);
+        final PutItemResult response = new PutItemResult();
+        final Map<String, AttributeValue> expected = Map.of("id", new AttributeValue("a"), "firstName", new AttributeValue("Ada"));
+        when(client.putItem("people", expected)).thenReturn(response);
+        when(client.putItem("people", expected, "ALL_OLD")).thenReturn(response);
+        final AsyncDynamoDBExecutor executor = new AsyncDynamoDBExecutor(new DynamoDBExecutor(client), new AsyncExecutor(Runnable::run));
+        final Map<String, AttributeValue> item = DynamoDBExecutor.toItem(Map.of("id", "a", "firstName", "Ada"));
+        final var future = withReturnValues ? executor.putItem("people", item, "ALL_OLD") : executor.putItem("people", item);
+        assertSame(response, future.get());
+        if (withReturnValues) {
+            verify(client).putItem("people", expected, "ALL_OLD");
+        } else {
+            verify(client).putItem("people", expected);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    public void testPutItem_EntityWriteFailuresReportedThroughFuture(final boolean withReturnValues) {
+        final AmazonDynamoDBClient client = mock(AmazonDynamoDBClient.class);
+        final Map<String, AttributeValue> expected = Map.of("id", new AttributeValue("a"));
+        final IllegalStateException failure = new IllegalStateException("write failed");
+        when(client.putItem("people", expected)).thenThrow(failure);
+        when(client.putItem("people", expected, "ALL_OLD")).thenThrow(failure);
+        final AsyncDynamoDBExecutor executor = new AsyncDynamoDBExecutor(new DynamoDBExecutor(client), new AsyncExecutor(Runnable::run));
+        final Map<String, AttributeValue> item = DynamoDBExecutor.toItem(Map.of("id", "a"));
+        final var future = withReturnValues ? executor.putItem("people", item, "ALL_OLD") : executor.putItem("people", item);
+        assertSame(failure, assertThrows(ExecutionException.class, future::get).getCause());
+    }
+
+    @Test
+    public void testQueryWithClass_UnsupportedRowTypeThrownAtCallBeforeAnyRequest() throws Exception {
         final QueryRequest queryRequest = new QueryRequest().withTableName("T");
         final List<org.junit.jupiter.api.function.Executable> checks = new ArrayList<>();
 
@@ -822,8 +860,7 @@ public class AsyncDynamoDBExecutorTest extends MockitoTestBase {
                     rowType.getName()));
         }
 
-        final com.amazonaws.services.dynamodbv2.AmazonDynamoDBClient client = org.mockito.Mockito
-                .mock(com.amazonaws.services.dynamodbv2.AmazonDynamoDBClient.class);
+        final AmazonDynamoDBClient client = mock(AmazonDynamoDBClient.class);
         checks.add(() -> assertThrows(IllegalArgumentException.class, () -> new DynamoDBExecutor(client).async().query(queryRequest, String.class)));
 
         org.junit.jupiter.api.Assertions.assertAll(checks);
@@ -839,41 +876,9 @@ public class AsyncDynamoDBExecutorTest extends MockitoTestBase {
         verify(mockAsyncExecutor, times(3)).execute(any(Callable.class));
     }
 
-    private static class TestEntity {
-        private String id;
-        private String name;
-
-        public String getId() throws InterruptedException, ExecutionException {
-            return id;
-        }
-
-        public void setId(String id) {
-            this.id = id;
-        }
-
-        public String getName() throws InterruptedException, ExecutionException {
-            return name;
-        }
-
-        public void setName(String name) {
-            this.name = name;
-        }
-    }
-
-    // ---- 2026-10-27 sliceB ----
-
-    public record RecordRow(String id, int count) {
-    }
-
-    /**
-     * The typed getItem/stream row types are those of the synchronous executor: an entity class needs no no-args constructor (a
-     * record is built through its canonical constructor), and a missing item completes the future with the type's default (null
-     * for a record). Pins the corrected {@code @param targetClass} contract through a real executor over a mocked client.
-     */
     @Test
-    public void testGetItemWithClass_RecordTargetIsBuiltThroughItsConstructor_sliceB() throws Exception {
-        final com.amazonaws.services.dynamodbv2.AmazonDynamoDBClient client = org.mockito.Mockito
-                .mock(com.amazonaws.services.dynamodbv2.AmazonDynamoDBClient.class);
+    public void testGetItemWithClass_RecordTargetIsBuiltThroughItsConstructor() throws Exception {
+        final AmazonDynamoDBClient client = mock(AmazonDynamoDBClient.class);
         final Map<String, AttributeValue> key = Map.of("id", new AttributeValue("r1"));
         final Map<String, AttributeValue> missingKey = Map.of("id", new AttributeValue("none"));
         when(client.getItem("T", key)).thenReturn(new com.amazonaws.services.dynamodbv2.model.GetItemResult()
@@ -888,17 +893,10 @@ public class AsyncDynamoDBExecutorTest extends MockitoTestBase {
                 () -> assertEquals(List.of(new RecordRow("r2", 4)), executor.stream(new QueryRequest().withTableName("T"), RecordRow.class).get().toList()));
     }
 
-    // ---- 2026-10-27 r2D ----
-
-    /**
-     * The async facade hands an immutable row class to the synchronous readers, so getItem, list, stream, scan and batchGetItem
-     * complete with rows of the requested abacus immutable class (earlier versions: the HashMap/ArrayList/HashSet/TreeMap stand-in).
-     */
     @Test
     @SuppressWarnings({ "rawtypes", "unchecked" })
-    public void testImmutableRowClassesThroughTheAsyncFacade_r2D() throws Exception {
-        final com.amazonaws.services.dynamodbv2.AmazonDynamoDBClient client = org.mockito.Mockito
-                .mock(com.amazonaws.services.dynamodbv2.AmazonDynamoDBClient.class);
+    public void testImmutableRowClassesThroughAsyncFacade() throws Exception {
+        final AmazonDynamoDBClient client = mock(AmazonDynamoDBClient.class);
         final Map<String, AttributeValue> item = new java.util.LinkedHashMap<>();
         item.put("id", new AttributeValue("a"));
         item.put("n", new AttributeValue().withN("2"));
@@ -936,5 +934,29 @@ public class AsyncDynamoDBExecutorTest extends MockitoTestBase {
                 () -> assertEquals(expectedMap, scanRow),
                 () -> assertTrue(batchRow instanceof com.landawn.abacus.util.ImmutableSortedMap, batchRow.getClass().getName()),
                 () -> assertEquals(expectedMap, batchRow));
+    }
+
+    private static class TestEntity {
+        private String id;
+        private String name;
+
+        public String getId() throws InterruptedException, ExecutionException {
+            return id;
+        }
+
+        public void setId(String id) {
+            this.id = id;
+        }
+
+        public String getName() throws InterruptedException, ExecutionException {
+            return name;
+        }
+
+        public void setName(String name) {
+            this.name = name;
+        }
+    }
+
+    public record RecordRow(String id, int count) {
     }
 }

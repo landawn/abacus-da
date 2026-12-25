@@ -1,23 +1,35 @@
 package com.landawn.abacus.da.gcp;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 
+import java.nio.file.Path;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
+import org.mockito.MockedStatic;
 
+import com.google.cloud.bigquery.BigQuery;
 import com.google.cloud.bigquery.Field;
 import com.google.cloud.bigquery.FieldList;
 import com.google.cloud.bigquery.FieldValue;
@@ -26,8 +38,12 @@ import com.google.cloud.bigquery.QueryJobConfiguration;
 import com.google.cloud.bigquery.Schema;
 import com.google.cloud.bigquery.StandardSQLTypeName;
 import com.google.cloud.bigquery.TableResult;
+import com.landawn.abacus.annotation.Entity;
+import com.landawn.abacus.annotation.JsonXmlField;
 import com.landawn.abacus.query.Filters;
+import com.landawn.abacus.query.QueryUtil;
 import com.landawn.abacus.util.Dataset;
+import com.landawn.abacus.util.ListMultimap;
 import com.landawn.abacus.util.N;
 
 public class BigQueryStructuredMappingTest extends BigQueryExecutorTestSupport {
@@ -859,6 +875,446 @@ public class BigQueryStructuredMappingTest extends BigQueryExecutorTestSupport {
         assertEquals(List.of("AQID", "BAU="), entity.getLabels());
     }
 
+    // ---------------------------------------------------------------------------------------------------------------------
+    // @Entity map codecs & structured JSON records
+    // ---------------------------------------------------------------------------------------------------------------------
+
+    private static final FieldList TEXT_FIELD = fixBq2ValueFields(StandardSQLTypeName.STRING);
+    private static final FieldList DETAILS_FIELD = FieldList.of(fixBq2Struct("value", FieldList.of(Field.of("key", StandardSQLTypeName.STRING))));
+    private static final long EXACT_INT = 9_007_199_254_740_993L;
+    private static final String COUNTS_CODEC = "JSON<com.landawn.abacus.da.gcp.BigQueryStructuredMappingTest$Counts>";
+    private static final FieldList POINT_FIELDS = FieldList.of(Field.of("x", StandardSQLTypeName.STRING), Field.of("y", StandardSQLTypeName.INT64));
+    private static final FieldList PLAN_ITEM_FIELDS = FieldList.of(Field.of("name", StandardSQLTypeName.STRING), Field.of("qty", StandardSQLTypeName.INT64));
+    private static final FieldList PLAN_CUSTOMER_FIELDS = FieldList.of(Field.of("name", StandardSQLTypeName.STRING), Field.of("age", StandardSQLTypeName.INT64),
+            verifyRepeatedStruct("items", PLAN_ITEM_FIELDS));
+    private static final FieldList PLAN_ORDER_FIELDS = FieldList.of(Field.of("id", StandardSQLTypeName.STRING), fixBq2Struct("customer", PLAN_CUSTOMER_FIELDS),
+            fixBq2Struct("box", fixBq2ValueFields(StandardSQLTypeName.INT64)), verifyRepeatedStruct("items", PLAN_ITEM_FIELDS));
+
+    @Test
+    public void singleFieldStructRetainsBothOptionalLayersAroundItsValue() {
+        final FieldList fields = FieldList.of(fixBq2Struct("value", DETAILS_FIELD));
+        final FieldValue inner = fixBqRecord(verifyCell("abc"));
+        final NestedWrapped actual = BigQueryExecutor.toEntity(fields, singleCellRow(fixBqRecord(inner)), NestedWrapped.class);
+        assertEquals(Optional.of(Optional.of("abc")), actual.value()[0]);
+    }
+
+    @Test
+    public void annotatedMapsReadJsonEntriesInOrderWithTheirDeclaredValueTypes() {
+        final FieldValueList data = singleCellRow(verifyCell("  {\"b\":{\"a\":9007199254740993},\"missing\":null,\"a\":{}}  "));
+        final Groups groups = BigQueryExecutor.toEntity(TEXT_FIELD, data, Grouped.class).value();
+        assertEquals(List.of("b", "missing", "a"), List.copyOf(groups.keySet()));
+        assertEquals(EXACT_INT, groups.get("b").get("a"));
+        assertNull(groups.get("missing"));
+        assertEquals(Map.of(), groups.get("a"));
+        assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(TEXT_FIELD, singleCellRow(verifyCell("[1]")), Grouped.class));
+    }
+
+    @Test
+    public void annotatedMapsDistinguishMissingValuesFromEmptyObjects() {
+        for (final String text : List.of("  ", " null ")) {
+            assertNull(BigQueryExecutor.toEntity(TEXT_FIELD, singleCellRow(verifyCell(text)), Totals.class).value());
+            assertEquals(Optional.empty(), BigQueryExecutor.toEntity(TEXT_FIELD, singleCellRow(verifyCell(text)), WrappedCounts.class).value());
+        }
+        assertEquals(Optional.of(Map.of()), BigQueryExecutor.toEntity(TEXT_FIELD, singleCellRow(verifyCell("{}")), WrappedCounts.class).value());
+        assertEquals(Map.of("n", EXACT_INT),
+                BigQueryExecutor.toEntity(TEXT_FIELD, singleCellRow(verifyCell("{\"n\":9007199254740993}")), Totals.class).value());
+    }
+
+    @Test
+    public void wrappedEntriesAndUntypedMapsReadStructValues() {
+        final FieldValueList cell = singleCellRow(fixBqRecord(verifyCell("{\"n\":7}")));
+        assertEquals(Optional.of(Map.of("n", 7L)), BigQueryExecutor.toEntity(DETAILS_FIELD, cell, NestedCounts.class).value()[0]);
+        assertEquals(Optional.empty(), BigQueryExecutor.toEntity(DETAILS_FIELD, singleCellRow(fixBqRecord(verifyCell("null"))), NestedCounts.class).value()[0]);
+        assertEquals(Map.of("key", "{\"n\":7}"), BigQueryExecutor.toEntity(DETAILS_FIELD, cell, UntypedAttributes.class).value());
+    }
+
+    @Test
+    public void encodedRowsCanSkipUnmappedFieldsAndKeepTheRemainingPositions() {
+        final FieldList fields = FieldList
+                .of(verifyRepeatedStruct("value", FieldList.of(Field.of("other", StandardSQLTypeName.STRING), Field.of("key", StandardSQLTypeName.STRING))));
+        final FieldValueList encoded = singleCellRow(fixBqRepeated(verifyCell("{\"key\":\"first\"}"), verifyCell("{\"key\":\"second\"}")));
+        assertEquals(List.of(new OnlyKey("first"), new OnlyKey("second")), BigQueryExecutor.toEntity(fields, encoded, SelectedKeys.class).value());
+        final FieldValueList positions = singleCellRow(FieldValue.of(FieldValue.Attribute.REPEATED, Arrays.asList("[\"a\",\"b\"]", new int[] { 1, 2 })));
+        assertEquals(List.of(List.of("a", "b"), List.of("1", "2")), BigQueryExecutor.toEntity(fields, positions, PositionalStructs.class).value());
+        final FieldValueList nativeRow = singleCellRow(fixBqRepeated(fixBqRecord(verifyCell("one"), verifyCell("two"))));
+        assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(fields, nativeRow, IterableStrings.class));
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------------
+    // Non-Collection Iterable rejection for STRUCT and REPEATED STRUCT targets
+    // ---------------------------------------------------------------------------------------------------------------------
+
+    @Test
+    public void structIntoNonCollectionIterableIsRejectedExplicitly() throws Exception {
+        for (final FieldList subFields : List.of(POINT_FIELDS, FieldList.of(Field.of("x", StandardSQLTypeName.STRING)))) {
+            final String label = subFields.size() + " field(s)";
+            final FieldList fields = FieldList.of(Field.of("point", StandardSQLTypeName.STRUCT, subFields));
+            final FieldValue struct = subFields.size() == 2 ? fixBqRecord(verifyCell("a"), verifyCell("1")) : fixBqRecord(verifyCell("a"));
+            final FieldValueList row = FieldValueList.of(List.of(struct), fields);
+            final TableResult result = tableResult(fields, List.of(row));
+            final BigQueryExecutor exec = executorReturning(result);
+
+            assertIterableRejected(() -> exec.queryForSingleValue(Iterable.class, "SELECT point FROM t"), label);
+            assertIterableRejected(() -> BigQueryExecutor.toList(result, Iterable.class), label);
+            assertIterableRejected(() -> exec.stream(Iterable.class, "SELECT point FROM t").toList(), label);
+            assertIterableRejected(() -> BigQueryExecutor.toEntity(fields, row, IterableHolder.class), label);
+            assertIterableRejected(() -> BigQueryExecutor.toEntity(fields, row, LongIterableHolder.class), label);
+
+            final List<Object> expected = subFields.size() == 2 ? List.of("a", "1") : List.of("a");
+            assertEquals(expected, exec.queryForSingleValue(List.class, "SELECT point FROM t").orElseThrow(), label);
+            assertEquals(expected, BigQueryExecutor.toEntity(fields, row, ListHolder.class).getPoint(), label);
+            assertSame(struct.getValue(), exec.queryForSingleValue(Object.class, "SELECT point FROM t").orElseThrow(), label);
+            final IterablePoint point = exec.queryForSingleValue(IterablePoint.class, "SELECT point FROM t").orElseThrow();
+            assertEquals("a", point.getX(), label);
+            assertInstanceOf(IterablePoint.class, BigQueryExecutor.toEntity(fields, row, IterablePointHolder.class).getPoint(), label);
+        }
+    }
+
+    @Test
+    public void structColumnOfIterableArrayRowIsRejectedExplicitly() throws Exception {
+        for (final FieldList subFields : List.of(POINT_FIELDS, FieldList.of(Field.of("x", StandardSQLTypeName.STRING)))) {
+            final String label = subFields.size() + " field(s)";
+            final FieldList fields = FieldList.of(Field.of("point", StandardSQLTypeName.STRUCT, subFields));
+            final FieldValue struct = subFields.size() == 2 ? fixBqRecord(verifyCell("a"), verifyCell("1")) : fixBqRecord(verifyCell("a"));
+            final TableResult result = tableResult(fields, List.of(FieldValueList.of(List.of(struct), fields)));
+            final BigQueryExecutor exec = executorReturning(result);
+
+            assertIterableRejected(() -> BigQueryExecutor.toList(result, Iterable[].class), label);
+            assertIterableRejected(() -> exec.stream(Iterable[].class, "SELECT point FROM t").toList(), label);
+
+            for (final Class<?> component : List.of(Path.class, ListMultimap.class)) {
+                final Class<?> arrayClass = java.lang.reflect.Array.newInstance(component, 0).getClass();
+                final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toList(result, arrayClass), label);
+                assertEquals("A STRUCT value of field 'point' cannot be read into the Iterable type " + component.getCanonicalName()
+                        + "; use a Collection (e.g. List), Map, array, bean, Object or FieldValueList type instead", e.getMessage(), label);
+            }
+
+            final List<Object> expected = subFields.size() == 2 ? List.of("a", "1") : List.of("a");
+            assertEquals(expected, List.of((Object[]) BigQueryExecutor.toList(result, Object[].class).get(0)[0]), label);
+            assertEquals(expected, BigQueryExecutor.toList(result, List[].class).get(0)[0], label);
+            assertSame(struct.getValue(), BigQueryExecutor.toList(result, FieldValueList[].class).get(0)[0], label);
+        }
+    }
+
+    @Test
+    public void repeatedStructIntoIterableElementTypeIsRejectedExplicitly() throws Exception {
+        final FieldList fields = FieldList.of(verifyRepeatedStruct("point", POINT_FIELDS), verifyRepeatedStruct("lists", POINT_FIELDS),
+                verifyRepeatedStruct("maps", POINT_FIELDS), verifyRepeatedStruct("objects", POINT_FIELDS));
+        final FieldValue value = fixBqRepeated(fixBqRecord(verifyCell("a"), verifyCell("1")));
+        final FieldValueList row = FieldValueList.of(List.of(value, value, value, value), fields);
+
+        assertIterableRejected(() -> BigQueryExecutor.toEntity(fields, row, IterableElements.class), "List<Iterable<Object>>");
+        assertIterableRejected(() -> BigQueryExecutor.toList(tableResult(fields, List.of(row)), IterableElements.class), "toList");
+
+        final FieldValueList emptyPoint = FieldValueList.of(List.of(fixBqRepeated(), value, value, value), fields);
+        final IterableElements elements = BigQueryExecutor.toEntity(fields, emptyPoint, IterableElements.class);
+        assertEquals(List.of(), elements.getPoint());
+        assertEquals(1, elements.getLists().size());
+        assertEquals("a", elements.getLists().get(0).get(0));
+        assertEquals("1", String.valueOf(elements.getLists().get(0).get(1)));
+        assertEquals("a", elements.getMaps().get(0).get("x"));
+        assertInstanceOf(Map.class, elements.getObjects().get(0));
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------------
+    // Per-result column-to-property plan reuse for nested STRUCT and REPEATED STRUCT beans
+    // ---------------------------------------------------------------------------------------------------------------------
+
+    @Test
+    public void repeatedStructBeanElementsShareOnePlanPerValue() throws Exception {
+        final FieldList sub = FieldList.of(Field.of("name", StandardSQLTypeName.STRING), Field.of("at", StandardSQLTypeName.TIMESTAMP));
+        final FieldList fields = FieldList.of(verifyRepeatedStruct("periods", sub), verifyRepeatedStruct("history", sub));
+        final List<FieldValue> elements = new ArrayList<>();
+
+        for (int i = 0; i < 5; i++) {
+            elements.add(fixBqRecord(verifyCell("n" + i), verifyCell(String.valueOf(1_700_000_000L + i))));
+        }
+
+        final FieldValue value = FieldValue.of(FieldValue.Attribute.REPEATED, FieldValueList.of(elements));
+        final FieldValueList row = FieldValueList.of(List.of(value, value), fields);
+        final AtomicInteger periodPlans = new AtomicInteger();
+        final PlanHolder holder;
+
+        try (MockedStatic<QueryUtil> ignored = mockStatic(QueryUtil.class, invocation -> {
+            if ("columnToPropNameMap".equals(invocation.getMethod().getName()) && invocation.getArgument(0) == PlanPeriod.class) {
+                periodPlans.incrementAndGet();
+            }
+            return invocation.callRealMethod();
+        })) {
+            holder = BigQueryExecutor.toEntity(fields, row, PlanHolder.class);
+        }
+
+        assertEquals(2, periodPlans.get(), "one plan per REPEATED STRUCT value, not one per element");
+        assertEquals(5, holder.getPeriods().size());
+        assertEquals(5, holder.getHistory().length);
+
+        for (int i = 0; i < 5; i++) {
+            assertEquals("n" + i, holder.getPeriods().get(i).getName());
+            assertEquals(Instant.ofEpochSecond(1_700_000_000L + i), holder.getPeriods().get(i).getAt());
+            assertEquals("n" + i, holder.getHistory()[i].getName());
+            assertEquals(Instant.ofEpochSecond(1_700_000_000L + i), holder.getHistory()[i].getAt());
+        }
+
+        final FieldValueList narrow = FieldValueList.of(List.of(fixBqRepeated(fixBqRecord(verifyCell("n"))), fixBqRepeated()), fields);
+        assertEquals("Schema field count (2) does not match row value count (1)",
+                assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(fields, narrow, PlanHolder.class)).getMessage());
+    }
+
+    @Test
+    public void repeatedStructElementPlanIsBuiltOncePerResult() throws Exception {
+        final FieldList fields = FieldList.of(Field.of("id", StandardSQLTypeName.STRING), verifyRepeatedStruct("items", PLAN_ITEM_FIELDS));
+        final List<FieldValueList> rows = List.of(
+                FieldValueList.of(
+                        List.of(verifyCell("o1"), fixBqRepeated(fixBqRecord(verifyCell("a"), verifyCell("1")), fixBqRecord(verifyCell("b"), verifyCell(null)))),
+                        fields),
+                FieldValueList.of(List.of(verifyCell("o2"), fixBqRepeated()), fields),
+                FieldValueList.of(List.of(verifyCell("o3"), fixBqRepeated(fixBqRecord(verifyCell("c"), verifyCell("3")))), fields));
+        final TableResult result = tableResult(fields, rows);
+        final BigQueryExecutor exec = executorReturning(result);
+
+        final List<Callable<List<SimplePlanOrder>>> reads = List.of(() -> BigQueryExecutor.toList(result, SimplePlanOrder.class),
+                () -> exec.stream(SimplePlanOrder.class, "SELECT id, items FROM t").toList());
+
+        for (int i = 0; i < reads.size(); i++) {
+            final AtomicInteger itemPlans = new AtomicInteger();
+            final List<SimplePlanOrder> orders;
+
+            try (MockedStatic<QueryUtil> ignored = mockStatic(QueryUtil.class, invocation -> {
+                if ("columnToPropNameMap".equals(invocation.getMethod().getName()) && invocation.getArgument(0) == PlanItem.class) {
+                    itemPlans.incrementAndGet();
+                }
+                return invocation.callRealMethod();
+            })) {
+                orders = reads.get(i).call();
+            }
+
+            assertEquals(1, itemPlans.get(), "read " + i);
+            assertEquals(List.of("o1", "o2", "o3"), orders.stream().map(SimplePlanOrder::getId).toList(), "read " + i);
+            assertEquals(List.of("a", "b"), orders.get(0).getItems().stream().map(PlanItem::getName).toList(), "read " + i);
+            assertEquals(1L, orders.get(0).getItems().get(0).getQty(), "read " + i);
+            assertNull(orders.get(0).getItems().get(1).getQty(), "read " + i);
+            assertEquals(List.of(), orders.get(1).getItems(), "read " + i);
+            assertEquals("c", orders.get(2).getItems().get(0).getName(), "read " + i);
+            assertEquals(3L, orders.get(2).getItems().get(0).getQty(), "read " + i);
+        }
+
+        final List<FieldValueList> narrowRows = List.of(rows.get(0),
+                FieldValueList.of(List.of(verifyCell("o4"), fixBqRepeated(fixBqRecord(verifyCell("n")))), fields));
+        assertEquals("Schema field count (2) does not match row value count (1)",
+                assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toList(tableResult(fields, narrowRows), SimplePlanOrder.class))
+                        .getMessage());
+    }
+
+    @Test
+    public void structBeanPropertyPlansAreBuiltOncePerResult() throws Exception {
+        final TableResult result = tableResult(PLAN_ORDER_FIELDS, planOrderRows());
+        final BigQueryExecutor exec = executorReturning(result);
+        final List<Callable<List<PlanOrder>>> reads = List.of(() -> BigQueryExecutor.toList(result, PlanOrder.class),
+                () -> exec.list(PlanOrder.class, "SELECT * FROM t"), () -> exec.stream(PlanOrder.class, "SELECT * FROM t").toList());
+
+        for (int i = 0; i < reads.size(); i++) {
+            final Map<Class<?>, AtomicInteger> counts = nestedCounters();
+            final List<PlanOrder> orders = countingPlans(counts, reads.get(i));
+
+            assertEquals(1, counts.get(PlanCustomer.class).get(), "customer plans, read " + i);
+            assertEquals(1, counts.get(FixBq2Box.class).get(), "box plans, read " + i);
+            assertEquals(2, counts.get(PlanItem.class).get(), "item plans, read " + i);
+            assertPlanOrders(orders, "read " + i);
+        }
+    }
+
+    @Test
+    public void extractDataNestedPlansAreBuiltOncePerResult() throws Exception {
+        final TableResult result = tableResult(PLAN_ORDER_FIELDS, planOrderRows());
+        final Map<Class<?>, AtomicInteger> counts = nestedCounters();
+        final Dataset dataset = countingPlans(counts, () -> BigQueryExecutor.extractData(result, PlanOrder.class));
+
+        assertEquals(1, counts.get(PlanCustomer.class).get(), "customer plans");
+        assertEquals(1, counts.get(FixBq2Box.class).get(), "box plans");
+        assertEquals(2, counts.get(PlanItem.class).get(), "item plans");
+
+        final List<Object> customers = dataset.getColumn("customer");
+        assertPlanCustomer((PlanCustomer) customers.get(0), "c1", 30L, List.of("a", "b"), Arrays.asList(1L, null), "row 0");
+        assertNull(customers.get(1));
+        assertPlanCustomer((PlanCustomer) customers.get(2), "c3", 50L, List.of("c"), List.of(3L), "row 2");
+
+        final List<Object> boxes = dataset.getColumn("box");
+        assertPlanBox(boxes.get(0), 7, "row 0");
+        assertPlanBox(boxes.get(1), 8, "row 1");
+        assertPlanBox(boxes.get(2), 9, "row 2");
+
+        final List<Object> items = dataset.getColumn("items");
+        assertPlanItems(castPlanItems(items.get(0)), List.of("x"), List.of(9L), "row 0");
+        assertEquals(List.of(), items.get(1));
+        assertPlanItems(castPlanItems(items.get(2)), List.of("y", "z"), Arrays.asList(10L, null), "row 2");
+    }
+
+    @Test
+    public void differentSubSchemasForTheSameBeanClassesMapIndependently() throws Exception {
+        final FieldList itemFields2 = FieldList.of(Field.of("qty", StandardSQLTypeName.INT64), Field.of("name", StandardSQLTypeName.STRING));
+        final FieldList customerFields2 = FieldList.of(verifyRepeatedStruct("items", itemFields2), Field.of("extra", StandardSQLTypeName.STRING),
+                Field.of("age", StandardSQLTypeName.INT64), Field.of("name", StandardSQLTypeName.STRING));
+        final FieldList orderFields2 = FieldList.of(fixBq2Struct("customer", customerFields2), Field.of("id", StandardSQLTypeName.STRING),
+                verifyRepeatedStruct("items", itemFields2));
+        final List<FieldValueList> rows2 = List.of(
+                FieldValueList.of(List.of(
+                        fixBqRecord(fixBqRepeated(fixBqRecord(verifyCell("4"), verifyCell("p"))), verifyCell("ignored"), verifyCell("60"), verifyCell("c4")),
+                        verifyCell("o4"), fixBqRepeated(fixBqRecord(verifyCell("5"), verifyCell("q")))), orderFields2),
+                FieldValueList.of(List.of(fixBqRecord(fixBqRepeated(), verifyCell(null), verifyCell("70"), verifyCell("c5")), verifyCell("o5"),
+                        fixBqRepeated(fixBqRecord(verifyCell(null), verifyCell("r")))), orderFields2));
+        final TableResult first = tableResult(PLAN_ORDER_FIELDS, planOrderRows());
+        final TableResult second = tableResult(orderFields2, rows2);
+
+        for (int pass = 0; pass < 2; pass++) {
+            final List<PlanOrder> a = BigQueryExecutor.toList(pass == 0 ? first : second, PlanOrder.class);
+            final List<PlanOrder> b = BigQueryExecutor.toList(pass == 0 ? second : first, PlanOrder.class);
+            final List<PlanOrder> orders = pass == 0 ? a : b;
+            final List<PlanOrder> orders2 = pass == 0 ? b : a;
+
+            assertPlanOrders(orders, "pass " + pass);
+            assertEquals(List.of("o4", "o5"), orders2.stream().map(PlanOrder::getId).toList(), "pass " + pass);
+            assertPlanCustomer(orders2.get(0).getCustomer(), "c4", 60L, List.of("p"), List.of(4L), "pass " + pass);
+            assertPlanCustomer(orders2.get(1).getCustomer(), "c5", 70L, List.of(), List.of(), "pass " + pass);
+            assertNull(orders2.get(0).getBox(), "pass " + pass);
+            assertPlanItems(orders2.get(0).getItems(), List.of("q"), List.of(5L), "pass " + pass);
+            assertPlanItems(orders2.get(1).getItems(), List.of("r"), Arrays.asList((Long) null), "pass " + pass);
+        }
+
+        final Dataset dataset = BigQueryExecutor.extractData(first, PlanOrder.class);
+        final Dataset dataset2 = BigQueryExecutor.extractData(second, PlanOrder.class);
+        assertPlanCustomer((PlanCustomer) dataset.getColumn("customer").get(0), "c1", 30L, List.of("a", "b"), Arrays.asList(1L, null), "dataset");
+        assertPlanCustomer((PlanCustomer) dataset2.getColumn("customer").get(0), "c4", 60L, List.of("p"), List.of(4L), "dataset2");
+        assertPlanCustomer((PlanCustomer) dataset2.getColumn("customer").get(1), "c5", 70L, List.of(), List.of(), "dataset2");
+        assertPlanItems(castPlanItems(dataset2.getColumn("items").get(1)), List.of("r"), Arrays.asList((Long) null), "dataset2");
+    }
+
+    @Test
+    public void narrowStructAfterCachedPlanStillFails() throws Exception {
+        final List<FieldValueList> rows = List.of(planOrderRows().get(0), FieldValueList.of(
+                List.of(verifyCell("o9"), fixBqRecord(verifyCell("c9"), verifyCell("1")), fixBqRecord(verifyCell("1")), fixBqRepeated()), PLAN_ORDER_FIELDS));
+
+        assertEquals("Schema field count (3) does not match row value count (2)",
+                assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toList(tableResult(PLAN_ORDER_FIELDS, rows), PlanOrder.class))
+                        .getMessage());
+        assertEquals("Schema field count (3) does not match row value count (2)",
+                assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.extractData(tableResult(PLAN_ORDER_FIELDS, rows), PlanOrder.class))
+                        .getMessage());
+    }
+
+    @Test
+    public void publicToEntityBuildsItsPlansPerCall() throws Exception {
+        final FieldValueList row = planOrderRows().get(0);
+
+        for (int call = 1; call <= 2; call++) {
+            final Map<Class<?>, AtomicInteger> counts = nestedCounters();
+            final PlanOrder order = countingPlans(counts, () -> BigQueryExecutor.toEntity(PLAN_ORDER_FIELDS, row, PlanOrder.class));
+
+            assertEquals(1, counts.get(PlanCustomer.class).get(), "call " + call);
+            assertEquals(1, counts.get(FixBq2Box.class).get(), "call " + call);
+            assertEquals(2, counts.get(PlanItem.class).get(), "call " + call);
+            assertPlanCustomer(order.getCustomer(), "c1", 30L, List.of("a", "b"), Arrays.asList(1L, null), "call " + call);
+            assertPlanBox(order.getBox(), 7, "call " + call);
+            assertPlanItems(order.getItems(), List.of("x"), List.of(9L), "call " + call);
+        }
+    }
+
+    private static FieldValueList singleCellRow(final FieldValue cell) {
+        return FieldValueList.of(List.of(cell));
+    }
+
+    private static void assertIterableRejected(final Executable executable, final String label) {
+        final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, executable, label);
+        assertEquals("A STRUCT value of field 'point' cannot be read into the Iterable type java.lang.Iterable; use a Collection (e.g. List), Map, "
+                + "array, bean, Object or FieldValueList type instead", e.getMessage(), label);
+    }
+
+    private static TableResult tableResult(final FieldList fields, final List<FieldValueList> rows) {
+        final TableResult result = mock(TableResult.class);
+        when(result.getSchema()).thenReturn(Schema.of(fields));
+        when(result.getTotalRows()).thenReturn((long) rows.size());
+        when(result.getNumDmlAffectedRows()).thenReturn(null);
+        when(result.iterateAll()).thenReturn(rows);
+        when(result.getValues()).thenReturn(rows);
+        return result;
+    }
+
+    private static BigQueryExecutor executorReturning(final TableResult result) throws Exception {
+        final BigQuery client = mock(BigQuery.class);
+        when(client.query(any(QueryJobConfiguration.class))).thenReturn(result);
+        return new BigQueryExecutor(client);
+    }
+
+    private static FieldValue planItem(final String name, final String qty) {
+        return fixBqRecord(verifyCell(name), verifyCell(qty));
+    }
+
+    private static List<FieldValueList> planOrderRows() {
+        return List.of(
+                FieldValueList
+                        .of(List.of(verifyCell("o1"), fixBqRecord(verifyCell("c1"), verifyCell("30"), fixBqRepeated(planItem("a", "1"), planItem("b", null))),
+                                fixBqRecord(verifyCell("7")), fixBqRepeated(planItem("x", "9"))), PLAN_ORDER_FIELDS),
+                FieldValueList.of(List.of(verifyCell("o2"), verifyCell(null), fixBqRecord(verifyCell("8")), fixBqRepeated()), PLAN_ORDER_FIELDS),
+                FieldValueList.of(List.of(verifyCell("o3"), fixBqRecord(verifyCell("c3"), verifyCell("50"), fixBqRepeated(planItem("c", "3"))),
+                        fixBqRecord(verifyCell("9")), fixBqRepeated(planItem("y", "10"), planItem("z", null))), PLAN_ORDER_FIELDS));
+    }
+
+    private static <T> T countingPlans(final Map<Class<?>, AtomicInteger> counts, final Callable<T> call) throws Exception {
+        try (MockedStatic<QueryUtil> ignored = mockStatic(QueryUtil.class, invocation -> {
+            if ("columnToPropNameMap".equals(invocation.getMethod().getName())) {
+                final AtomicInteger count = counts.get(invocation.getArgument(0));
+                if (count != null) {
+                    count.incrementAndGet();
+                }
+            }
+            return invocation.callRealMethod();
+        })) {
+            return call.call();
+        }
+    }
+
+    private static Map<Class<?>, AtomicInteger> nestedCounters() {
+        final Map<Class<?>, AtomicInteger> counts = new LinkedHashMap<>();
+        counts.put(PlanCustomer.class, new AtomicInteger());
+        counts.put(FixBq2Box.class, new AtomicInteger());
+        counts.put(PlanItem.class, new AtomicInteger());
+        return counts;
+    }
+
+    private static void assertPlanItems(final List<PlanItem> items, final List<String> names, final List<Long> quantities, final String message) {
+        assertEquals(names, items.stream().map(PlanItem::getName).toList(), message);
+        assertEquals(quantities, items.stream().map(PlanItem::getQty).toList(), message);
+    }
+
+    private static void assertPlanCustomer(final PlanCustomer customer, final String name, final Long age, final List<String> itemNames,
+            final List<Long> itemQuantities, final String message) {
+        assertEquals(name, customer.getName(), message);
+        assertEquals(age, customer.getAge(), message);
+        assertPlanItems(customer.getItems(), itemNames, itemQuantities, message);
+    }
+
+    private static void assertPlanBox(final Object box, final long value, final String message) {
+        assertInstanceOf(FixBq2Box.class, box, message);
+        assertEquals(Long.valueOf(value), assertInstanceOf(Long.class, ((FixBq2Box<?>) box).getValue(), message), message);
+    }
+
+    private static void assertPlanOrders(final List<PlanOrder> orders, final String message) {
+        assertEquals(List.of("o1", "o2", "o3"), orders.stream().map(PlanOrder::getId).toList(), message);
+        assertPlanCustomer(orders.get(0).getCustomer(), "c1", 30L, List.of("a", "b"), Arrays.asList(1L, null), message);
+        assertNull(orders.get(1).getCustomer(), message);
+        assertPlanCustomer(orders.get(2).getCustomer(), "c3", 50L, List.of("c"), List.of(3L), message);
+        assertPlanBox(orders.get(0).getBox(), 7, message);
+        assertPlanBox(orders.get(1).getBox(), 8, message);
+        assertPlanBox(orders.get(2).getBox(), 9, message);
+        assertPlanItems(orders.get(0).getItems(), List.of("x"), List.of(9L), message);
+        assertEquals(List.of(), orders.get(1).getItems(), message);
+        assertPlanItems(orders.get(2).getItems(), List.of("y", "z"), Arrays.asList(10L, null), message);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<PlanItem> castPlanItems(final Object value) {
+        return (List<PlanItem>) value;
+    }
+
     @com.landawn.abacus.annotation.Entity
     public static class ComputedBaseEntity {
         @com.landawn.abacus.annotation.Id
@@ -1430,6 +1886,317 @@ public class BigQueryStructuredMappingTest extends BigQueryExecutorTestSupport {
 
         public void setTags(final FieldValueList tags) {
             this.tags = tags;
+        }
+    }
+
+    @Entity
+    public static class Counts extends LinkedHashMap<String, Long> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    @Entity
+    public static class Groups extends LinkedHashMap<String, Counts> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    @Entity
+    public static class Attributes extends LinkedHashMap<String, Object> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public record Totals(@JsonXmlField(type = COUNTS_CODEC) Counts value) {
+    }
+
+    public record Grouped(@JsonXmlField(type = "JSON<com.landawn.abacus.da.gcp.BigQueryStructuredMappingTest$Groups>") Groups value) {
+    }
+
+    public record WrappedCounts(@JsonXmlField(type = "java.util.Optional<" + COUNTS_CODEC + ">") Optional<Counts> value) {
+    }
+
+    public record NestedCounts(@JsonXmlField(type = "java.util.Optional<" + COUNTS_CODEC + ">[]") Optional<Counts>[] value) {
+    }
+
+    public record UntypedAttributes(@JsonXmlField(type = "JSON<com.landawn.abacus.da.gcp.BigQueryStructuredMappingTest$Attributes>") Attributes value) {
+    }
+
+    public record NestedWrapped(Optional<Optional<Object>>[] value) {
+    }
+
+    public record OnlyKey(String key) {
+    }
+
+    public record SelectedKeys(List<OnlyKey> value) {
+    }
+
+    public record PositionalStructs(List<List<String>> value) {
+    }
+
+    public record IterableStrings(List<Iterable<String>> value) {
+    }
+
+    public static class IterableHolder {
+        private Iterable<Object> point;
+
+        public Iterable<Object> getPoint() {
+            return point;
+        }
+
+        public void setPoint(final Iterable<Object> point) {
+            this.point = point;
+        }
+    }
+
+    public static class LongIterableHolder {
+        private Iterable<Long> point;
+
+        public Iterable<Long> getPoint() {
+            return point;
+        }
+
+        public void setPoint(final Iterable<Long> point) {
+            this.point = point;
+        }
+    }
+
+    public static class ListHolder {
+        private List<Object> point;
+
+        public List<Object> getPoint() {
+            return point;
+        }
+
+        public void setPoint(final List<Object> point) {
+            this.point = point;
+        }
+    }
+
+    public static class IterablePoint implements Iterable<Object> {
+        private String x;
+        private Long y;
+
+        public String getX() {
+            return x;
+        }
+
+        public void setX(final String x) {
+            this.x = x;
+        }
+
+        public Long getY() {
+            return y;
+        }
+
+        public void setY(final Long y) {
+            this.y = y;
+        }
+
+        @Override
+        public Iterator<Object> iterator() {
+            return List.<Object> of(x, y).iterator();
+        }
+    }
+
+    public static class IterablePointHolder {
+        private IterablePoint point;
+
+        public IterablePoint getPoint() {
+            return point;
+        }
+
+        public void setPoint(final IterablePoint point) {
+            this.point = point;
+        }
+    }
+
+    public static class IterableElements {
+        private List<Iterable<Object>> point;
+        private List<List<Object>> lists;
+        private List<Map<String, Object>> maps;
+        private List<Object> objects;
+
+        public List<Iterable<Object>> getPoint() {
+            return point;
+        }
+
+        public void setPoint(final List<Iterable<Object>> point) {
+            this.point = point;
+        }
+
+        public List<List<Object>> getLists() {
+            return lists;
+        }
+
+        public void setLists(final List<List<Object>> lists) {
+            this.lists = lists;
+        }
+
+        public List<Map<String, Object>> getMaps() {
+            return maps;
+        }
+
+        public void setMaps(final List<Map<String, Object>> maps) {
+            this.maps = maps;
+        }
+
+        public List<Object> getObjects() {
+            return objects;
+        }
+
+        public void setObjects(final List<Object> objects) {
+            this.objects = objects;
+        }
+    }
+
+    public static class PlanPeriod {
+        private String name;
+        private Instant at;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public Instant getAt() {
+            return at;
+        }
+
+        public void setAt(final Instant at) {
+            this.at = at;
+        }
+    }
+
+    public static class PlanHolder {
+        private List<PlanPeriod> periods;
+        private PlanPeriod[] history;
+
+        public List<PlanPeriod> getPeriods() {
+            return periods;
+        }
+
+        public void setPeriods(final List<PlanPeriod> periods) {
+            this.periods = periods;
+        }
+
+        public PlanPeriod[] getHistory() {
+            return history;
+        }
+
+        public void setHistory(final PlanPeriod[] history) {
+            this.history = history;
+        }
+    }
+
+    public static class PlanItem {
+        private String name;
+        private Long qty;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public Long getQty() {
+            return qty;
+        }
+
+        public void setQty(final Long qty) {
+            this.qty = qty;
+        }
+    }
+
+    public static class SimplePlanOrder {
+        private String id;
+        private List<PlanItem> items;
+
+        public String getId() {
+            return id;
+        }
+
+        public void setId(final String id) {
+            this.id = id;
+        }
+
+        public List<PlanItem> getItems() {
+            return items;
+        }
+
+        public void setItems(final List<PlanItem> items) {
+            this.items = items;
+        }
+    }
+
+    public static class PlanCustomer {
+        private String name;
+        private Long age;
+        private List<PlanItem> items;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public Long getAge() {
+            return age;
+        }
+
+        public void setAge(final Long age) {
+            this.age = age;
+        }
+
+        public List<PlanItem> getItems() {
+            return items;
+        }
+
+        public void setItems(final List<PlanItem> items) {
+            this.items = items;
+        }
+    }
+
+    public static class PlanOrder {
+        private String id;
+        private PlanCustomer customer;
+        private FixBq2Box<Long> box;
+        private List<PlanItem> items;
+
+        public String getId() {
+            return id;
+        }
+
+        public void setId(final String id) {
+            this.id = id;
+        }
+
+        public PlanCustomer getCustomer() {
+            return customer;
+        }
+
+        public void setCustomer(final PlanCustomer customer) {
+            this.customer = customer;
+        }
+
+        public FixBq2Box<Long> getBox() {
+            return box;
+        }
+
+        public void setBox(final FixBq2Box<Long> box) {
+            this.box = box;
+        }
+
+        public List<PlanItem> getItems() {
+            return items;
+        }
+
+        public void setItems(final List<PlanItem> items) {
+            this.items = items;
         }
     }
 }

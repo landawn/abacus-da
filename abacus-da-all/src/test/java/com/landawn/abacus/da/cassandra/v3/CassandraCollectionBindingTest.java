@@ -12,26 +12,48 @@ package com.landawn.abacus.da.cassandra.v3;
 import static com.landawn.abacus.da.cassandra.v3.CassandraBindingTestSupport.ADDR;
 import static com.landawn.abacus.da.cassandra.v3.CassandraBindingTestSupport.INNER;
 import static com.landawn.abacus.da.cassandra.v3.CassandraBindingTestSupport.INT_TEXT;
+import static com.landawn.abacus.da.cassandra.v3.CassandraBindingTestSupport.NAMED;
 import static com.landawn.abacus.da.cassandra.v3.CassandraBindingTestSupport.POSITIONAL;
 import static com.landawn.abacus.da.cassandra.v3.CassandraBindingTestSupport.REGISTRY;
+import static com.landawn.abacus.da.cassandra.v3.CassandraBindingTestSupport.SINGLE_NAMED;
 import static com.landawn.abacus.da.cassandra.v3.CassandraBindingTestSupport.SINGLE_POSITIONAL;
 import static com.landawn.abacus.da.cassandra.v3.CassandraBindingTestSupport.addr;
 import static com.landawn.abacus.da.cassandra.v3.CassandraBindingTestSupport.assertEncoded;
+import static com.landawn.abacus.da.cassandra.v3.CassandraBindingTestSupport.immediateFuture;
 import static com.landawn.abacus.da.cassandra.v3.CassandraBindingTestSupport.inner;
+import static com.landawn.abacus.da.cassandra.v3.CassandraBindingTestSupport.mapOf;
 import static com.landawn.abacus.da.cassandra.v3.CassandraBindingTestSupport.userType;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
+import java.lang.reflect.Constructor;
 import java.nio.ByteBuffer;
+import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -39,13 +61,21 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 import org.junit.jupiter.api.Test;
 
+import com.datastax.driver.core.BatchStatement;
 import com.datastax.driver.core.CodecRegistry;
 import com.datastax.driver.core.DataType;
+import com.datastax.driver.core.Duration;
 import com.datastax.driver.core.ProtocolVersion;
+import com.datastax.driver.core.ResultSet;
+import com.datastax.driver.core.ResultSetFuture;
+import com.datastax.driver.core.Statement;
+import com.datastax.driver.core.Token;
 import com.datastax.driver.core.TupleType;
 import com.datastax.driver.core.TupleValue;
 import com.datastax.driver.core.TypeCodec;
@@ -54,8 +84,13 @@ import com.datastax.driver.core.UserType;
 import com.datastax.driver.core.exceptions.CodecNotFoundException;
 import com.datastax.driver.core.exceptions.InvalidTypeException;
 import com.google.common.reflect.TypeToken;
+import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.da.cassandra.v3.CassandraBindingTestSupport.Fixture;
 import com.landawn.abacus.da.cassandra.v3.CassandraBindingTestSupport.MappedCodec;
+import com.landawn.abacus.da.cassandra.v3.CassandraExecutor.UDTCodec;
+import com.landawn.abacus.query.Filters;
+import com.landawn.abacus.util.Holder;
+import com.landawn.abacus.util.u.Nullable;
 
 /**
  * Driver 3 collection binding with native values, field maps and registered codecs.
@@ -1286,6 +1321,935 @@ public class CassandraCollectionBindingTest {
             final UDTValue second = inner(2);
             final Object bound = fixture.bind(POSITIONAL, Map.of("lst", List.of(first, Map.of("a", 2))), 1)[0];
             assertEquals(List.of(first, second), ((UDTValue) bound).getObject(0));
+        }
+    }
+
+    // ---- Positional SP, single-marker disambiguation & container codec precedence ----
+
+    @Test
+    public void positionalSpSingleMapAndCollectionAndSingleMarkerMapDisambiguation() throws Exception {
+        final DataType mapType = DataType.map(DataType.text(), DataType.cint());
+        final Map<String, Integer> mapValue = Map.of("otherKey", 9);
+
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            fixture.columns(mapType, "longMap");
+            when(fixture.session.execute(any(Statement.class))).thenReturn(mock(ResultSet.class));
+            fixture.executor.delete(MapTargetBean.class, Filters.eq("longMap", mapValue));
+            assertEquals(1, fixture.values.size());
+            assertEquals(mapValue, fixture.values.get(0)[0]);
+
+            fixture.values.clear();
+            final ResultSetFuture rsFuture = immediateFuture(mock(ResultSet.class));
+            when(fixture.session.executeAsync(any(Statement.class))).thenReturn(rsFuture);
+            fixture.executor.async().delete(MapTargetBean.class, Filters.eq("longMap", mapValue)).get();
+            assertEquals(1, fixture.values.size());
+            assertEquals(mapValue, fixture.values.get(0)[0]);
+
+            fixture.values.clear();
+            final Map<String, Integer> columnMap = Map.of("longMap", 123);
+            fixture.executor.execute("UPDATE items SET longMap = ? WHERE id = 1", columnMap);
+            assertEquals(columnMap, fixture.values.get(0)[0]);
+        }
+
+        try (CassandraTestFixture scalarFixture = new CassandraTestFixture()) {
+            scalarFixture.columns(DataType.cint(), "id");
+            when(scalarFixture.session.execute(any(Statement.class))).thenReturn(mock(ResultSet.class));
+
+            scalarFixture.executor.execute("DELETE FROM items WHERE id = ?", Map.of("id", 42));
+            assertEquals(42, scalarFixture.values.get(0)[0]);
+
+            scalarFixture.values.clear();
+            scalarFixture.executor.execute("DELETE FROM items WHERE id = ?", Set.of(77));
+            assertEquals(77, scalarFixture.values.get(0)[0]);
+        }
+
+        try (CassandraTestFixture listFixture = new CassandraTestFixture()) {
+            listFixture.columns(DataType.list(DataType.text()), "tags");
+            when(listFixture.session.execute(any(Statement.class))).thenReturn(mock(ResultSet.class));
+            listFixture.executor.delete(TagsBean.class, Filters.eq("tags", new String[] { "a", "b" }));
+            assertEquals(1, listFixture.values.size());
+            assertEquals(1, listFixture.values.get(0).length);
+            assertEquals(List.of("a", "b"), listFixture.values.get(0)[0]);
+
+            listFixture.values.clear();
+            final ResultSetFuture rsFuture = immediateFuture(mock(ResultSet.class));
+            when(listFixture.session.executeAsync(any(Statement.class))).thenReturn(rsFuture);
+            listFixture.executor.async().delete(TagsBean.class, Filters.eq("tags", new String[] { "a", "b" })).get();
+            assertEquals(1, listFixture.values.size());
+            assertEquals(1, listFixture.values.get(0).length);
+            assertEquals(List.of("a", "b"), listFixture.values.get(0)[0]);
+        }
+
+        try (CassandraTestFixture mapFixture = new CassandraTestFixture()) {
+            mapFixture.columns(DataType.map(DataType.text(), DataType.cint()), "tags");
+            when(mapFixture.session.execute(any(Statement.class))).thenReturn(mock(ResultSet.class));
+            mapFixture.executor.execute("UPDATE t SET tags = ? WHERE id = 1", Map.of("tags", Map.of("a", 1)));
+            assertEquals(Map.of("a", 1), mapFixture.values.get(0)[0]);
+        }
+
+        try (CassandraTestFixture nestedFixture = new CassandraTestFixture()) {
+            nestedFixture.columns(DataType.list(DataType.cint()), "nums");
+            when(nestedFixture.session.execute(any(Statement.class))).thenReturn(mock(ResultSet.class));
+            nestedFixture.executor.execute("UPDATE t SET nums = ? WHERE id = 1", List.of(List.of(1, 2)));
+            assertEquals(List.of(1, 2), nestedFixture.values.get(0)[0]);
+
+            nestedFixture.values.clear();
+            nestedFixture.executor.execute("UPDATE t SET nums = ? WHERE id = 1", List.of(1, 2));
+            assertEquals(List.of(1, 2), nestedFixture.values.get(0)[0]);
+        }
+    }
+
+    @Test
+    public void toBindValueDoesNotWrapMapIntoSingleElementListOrSet() {
+        final DataType listOfMap = DataType.list(DataType.frozenMap(DataType.text(), DataType.cint()));
+        final Map<String, Integer> mapValue = Map.of("k", 1);
+
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            when(fixture.columns.size()).thenReturn(2);
+            when(fixture.columns.getName(0)).thenReturn("c");
+            when(fixture.columns.getName(1)).thenReturn("id");
+            when(fixture.columns.getType(0)).thenReturn(listOfMap);
+            when(fixture.columns.getType(1)).thenReturn(DataType.cint());
+
+            fixture.executor.prepareStatement(POSITIONAL, mapValue, 1);
+            assertSame(mapValue, fixture.values.get(0)[0]);
+
+            fixture.values.clear();
+            fixture.executor.prepareStatement(POSITIONAL, Optional.of(mapValue), 1);
+            assertFalse(fixture.values.get(0)[0] instanceof List);
+        }
+    }
+
+    @Test
+    public void bindStatementHandlesTokenWrapperArrayBundlesAndLateElementCodec() throws Exception {
+        final CodecRegistry trackingRegistry = spy(new CodecRegistry());
+        try (CassandraTestFixture fixture = new CassandraTestFixture(trackingRegistry)) {
+            fixture.columns(DataType.bigint(), "tok");
+            final Token token = murmur3Token(42L);
+            fixture.executor.prepareStatement("SELECT * FROM t WHERE token(k) > ?", token);
+            assertEquals(1, fixture.values.size());
+            assertSame(token, fixture.values.get(0)[0]);
+            verify(trackingRegistry, never()).codecFor(any(DataType.class), any(Token.class));
+
+            fixture.values.clear();
+            final Token mockToken = mock(Token.class);
+            fixture.executor.prepareStatement("SELECT * FROM t WHERE token(k) > ?", mockToken);
+            assertSame(mockToken, fixture.values.get(0)[0]);
+            verify(trackingRegistry, never()).codecFor(any(DataType.class), any(Token.class));
+        }
+
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            fixture.columns(DataType.list(DataType.cint()), "c");
+
+            fixture.executor.prepareStatement("UPDATE t SET c = ?", List.of(Optional.of(List.of(1, 2))));
+            assertEquals(List.of(1, 2), fixture.values.get(0)[0]);
+
+            fixture.values.clear();
+            fixture.executor.prepareStatement("UPDATE t SET c = ?", List.of(Optional.empty()));
+            assertNull(fixture.values.get(0)[0]);
+
+            fixture.values.clear();
+            fixture.executor.prepareStatement("UPDATE t SET c = ?", List.of(new int[] { 3, 4 }));
+            assertEquals(List.of(3, 4), fixture.values.get(0)[0]);
+        }
+
+        final CodecRegistry registry = new CodecRegistry();
+        registry.register(new TypeCodec<>(DataType.text(), CustomTag.class) {
+            @Override
+            public ByteBuffer serialize(final CustomTag value, final ProtocolVersion protocolVersion) throws InvalidTypeException {
+                return value == null ? null : TypeCodec.varchar().serialize(value.text, protocolVersion);
+            }
+
+            @Override
+            public CustomTag deserialize(final ByteBuffer bytes, final ProtocolVersion protocolVersion) throws InvalidTypeException {
+                final String s = TypeCodec.varchar().deserialize(bytes, protocolVersion);
+                return s == null ? null : new CustomTag(s);
+            }
+
+            @Override
+            public CustomTag parse(final String value) throws InvalidTypeException {
+                return value == null ? null : new CustomTag(value);
+            }
+
+            @Override
+            public String format(final CustomTag value) throws InvalidTypeException {
+                return value == null ? "NULL" : TypeCodec.varchar().format(value.text);
+            }
+        });
+        try (CassandraTestFixture fixture = new CassandraTestFixture(registry)) {
+            fixture.columns(DataType.list(DataType.text()), "c");
+            final List<CustomTag> tags = List.of(new CustomTag("alpha"));
+            fixture.executor.prepareStatement("UPDATE t SET c = ?", tags);
+            assertEquals(1, fixture.statements.size());
+            verify(fixture.statements.get(0)).set(eq(0), same(tags), any(TypeCodec.class));
+        }
+    }
+
+    @Test
+    public void containersWithANullFirstElementDoNotFailCodecAcceptance() {
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            fixture.columns(DataType.map(DataType.text(), DataType.text()), "tags");
+
+            final Map<String, Object> tagsNull = new HashMap<>();
+            tagsNull.put("tags", null);
+            fixture.executor.prepareStatement("UPDATE t SET tags = ? WHERE id = 1", tagsNull);
+            assertNull(fixture.values.getLast()[0]);
+
+            final Map<String, Object> otherNull = new HashMap<>();
+            otherNull.put("a", null);
+            fixture.executor.prepareStatement("UPDATE t SET tags = ? WHERE id = 1", otherNull);
+            assertEquals(otherNull, fixture.values.getLast()[0]);
+
+            fixture.executor.prepareStatement("UPDATE t SET tags = ? WHERE id = 1", Map.of("tags", Map.of("a", "b")));
+            assertEquals(Map.of("a", "b"), fixture.values.getLast()[0]);
+        }
+
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            fixture.columns(DataType.list(DataType.cint()), "nums");
+
+            final List<Object> nested = List.of(Arrays.asList((Object) null));
+            fixture.executor.prepareStatement("UPDATE t SET nums = ?", nested);
+            assertEquals(nested, fixture.values.getLast()[0]);
+
+            fixture.executor.prepareStatement("UPDATE t SET nums = ?", Arrays.asList(null, 1));
+            assertEquals(Arrays.asList(null, 1), fixture.values.getLast()[0]);
+
+            fixture.executor.prepareStatement("UPDATE t SET nums = ?", Arrays.asList((Object) null));
+            assertNull(fixture.values.getLast()[0]);
+
+            fixture.executor.prepareStatement("UPDATE t SET nums = ?", List.of(List.of(1, 2)));
+            assertEquals(List.of(1, 2), fixture.values.getLast()[0]);
+        }
+    }
+
+    @Test
+    public void singleMarkerMapRuleWithRegisteredCodecs() {
+        final var timestamps = TypeCodec.map(TypeCodec.varchar(), new InstantCodec());
+        try (Fixture fixture = new Fixture(instantRegistry(), new String[] { "ts" }, timestamps.getCqlType())) {
+            for (final var value : List.of(Map.of("ts", Instant.EPOCH), Map.of("x", Instant.EPOCH))) {
+                fixture.bind("UPDATE t SET ts = ? WHERE id = 1", value);
+                assertEquals(value, timestamps.deserialize(fixture.encoded[0], ProtocolVersion.V4));
+            }
+        }
+
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            fixture.columns(DataType.map(DataType.text(), DataType.timestamp()), "ts");
+            fixture.executor.prepareStatement("UPDATE t SET ts = ? WHERE id = 1", Map.of("ts", Instant.EPOCH));
+            assertEquals(Instant.EPOCH, fixture.values.getLast()[0]);
+        }
+
+        try (CassandraTestFixture fixture = new CassandraTestFixture(containerTextRegistry())) {
+            fixture.columns(DataType.text(), "name");
+            fixture.executor.prepareStatement("SELECT * FROM t WHERE name = ?", Map.of("name", "x"));
+            assertEquals("x", fixture.values.getLast()[0]);
+            fixture.executor.prepareStatement("SELECT * FROM t WHERE name = ?", Map.of("k", "v"));
+            assertEquals(Map.of("k", "v"), fixture.values.getLast()[0]);
+            fixture.executor.prepareStatement("SELECT * FROM t WHERE name = :name", Map.of("k", "v"));
+            assertEquals(Map.of("k", "v"), fixture.values.getLast()[0]);
+            fixture.executor.prepareStatement("SELECT * FROM t WHERE name = ?", Optional.of(Map.of("k", "v")));
+            assertEquals(Map.of("k", "v"), fixture.values.getLast()[0]);
+        }
+    }
+
+    @Test
+    public void registeredCodecTakesPrecedenceForContainerBindValues() {
+        final String query = "UPDATE t SET data = ? WHERE id = ?";
+
+        try (Fixture fixture = new Fixture(containerTextRegistry(), new String[] { "data", "id" }, DataType.text(), DataType.cint())) {
+            assertEquals(Map.of("k", "v"), fixture.bind(query, Map.of("k", "v"), 1)[0]);
+            assertEquals(List.of("k"), fixture.bind(query, List.of("k"), 1)[0]);
+            assertEquals(Map.of("k", "v"), fixture.bind(query, Optional.of(Map.of("k", "v")), 1)[0]);
+            assertEquals(Map.of("k", "v"), fixture.bind(query, (Object) new Object[] { Map.of("k", "v"), 1 })[0]);
+            assertEquals(Map.of("k", "v"), fixture.bind(query, Map.of("data", Map.of("k", "v"), "id", 1))[0]);
+        }
+
+        try (Fixture fixture = new Fixture(new CodecRegistry(), new String[] { "data", "id" }, DataType.text(), DataType.cint())) {
+            assertEquals("{\"k\": \"v\"}", fixture.bind(query, Map.of("k", "v"), 1)[0]);
+            assertEquals("[\"k\"]", fixture.bind(query, List.of("k"), 1)[0]);
+            assertEquals("[null]", fixture.bind(query, Arrays.asList((Object) null), 1)[0]);
+        }
+    }
+
+    @Test
+    public void spBatchValuesUseARegisteredCodecForContainers() {
+        try (Fixture fixture = new Fixture(containerTextRegistry(), new String[] { "id", "data" }, DataType.cint(), DataType.text())) {
+            final DataBean bean = new DataBean();
+            bean.setId(1);
+            bean.setData(Map.of("k", "v"));
+
+            fixture.binds.clear();
+            fixture.executor.batchInsert(List.of(bean), BatchStatement.Type.LOGGED);
+
+            assertEquals(1, fixture.binds.size());
+            assertTrue(Arrays.asList(fixture.binds.get(0)).contains(Map.of("k", "v")), Arrays.deepToString(fixture.binds.get(0)));
+        }
+    }
+
+    @Test
+    public void emptyContainerOfAnotherKindIsConvertedToTheColumnType() {
+        try (Fixture fixture = new Fixture(new CodecRegistry(), new String[] { "c", "id" }, DataType.list(DataType.text()), DataType.cint())) {
+            assertInstanceOf(List.class, fixture.bind(POSITIONAL, new HashSet<>(), 1)[0]);
+            assertInstanceOf(List.class, fixture.bind(POSITIONAL, Optional.of(new HashSet<>()), 1)[0]);
+            assertEquals(List.of("a", "b"), fixture.bind(POSITIONAL, new String[] { "a", "b" }, 1)[0]);
+        }
+
+        try (Fixture fixture = new Fixture(new CodecRegistry(), new String[] { "c", "id" }, DataType.set(DataType.text()), DataType.cint())) {
+            assertInstanceOf(Set.class, fixture.bind(POSITIONAL, new ArrayList<>(), 1)[0]);
+            assertInstanceOf(Set.class, fixture.bind(POSITIONAL, Optional.of(new ArrayList<>()), 1)[0]);
+        }
+
+        try (Fixture fixture = Fixture.single(new CodecRegistry(), DataType.set(DataType.text()))) {
+            final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> fixture.bind(SINGLE_POSITIONAL, new HashMap<>()));
+            assertTrue(e.getMessage().contains("Missing required parameter"), e.getMessage());
+        }
+    }
+
+    @Test
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public void containerCodecMissIsNotRemembered() {
+        final CodecRegistry registry = new CodecRegistry();
+        final String query = "UPDATE t SET data = ? WHERE id = ?";
+
+        try (Fixture fixture = new Fixture(registry, new String[] { "data", "id" }, DataType.text(), DataType.cint())) {
+            assertEquals("[\"k\"]", fixture.bind(query, List.of("k"), 1)[0]);
+
+            registry.register(new TextCodec<>((Class) List.class, value -> true));
+
+            assertEquals(List.of("x"), fixture.bind(query, List.of("x"), 1)[0]);
+            assertEquals(List.of(1), fixture.bind(query, List.of(1), 1)[0]);
+            assertEquals("{\"k\": \"v\"}", fixture.bind(query, Map.of("k", "v"), 1)[0]);
+        }
+    }
+
+    @Test
+    public void aListOfAnotherElementTypeIsBoundUnchanged() {
+        final List<Long> longs = List.of(1L, 2L);
+
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            when(fixture.columns.size()).thenReturn(2);
+            when(fixture.columns.getType(0)).thenReturn(DataType.list(DataType.cint()));
+            when(fixture.columns.getName(0)).thenReturn("nums");
+            when(fixture.columns.getType(1)).thenReturn(DataType.cint());
+            when(fixture.columns.getName(1)).thenReturn("id");
+
+            fixture.executor.prepareStatement("UPDATE t SET nums = ? WHERE id = ?", longs, 1);
+            assertSame(longs, fixture.values.getFirst()[0]);
+        }
+
+        assertThrows(CodecNotFoundException.class, () -> new CodecRegistry().codecFor(DataType.list(DataType.cint()), longs));
+    }
+
+    @Test
+    public void containerCodecAcceptanceDoesNotDependOnEarlierBinds() {
+        final String query = "UPDATE t SET data = ? WHERE id = ?";
+        final List<Object> mixed = List.of("a", 1);
+        final List<Object> strings = List.of("a", "b");
+        assertSame(mixed.getClass(), strings.getClass());
+
+        for (final boolean mixedFirst : new boolean[] { true, false }) {
+            final CodecRegistry registry = new CodecRegistry();
+            registry.register(allStringsListCodec());
+
+            try (Fixture fixture = new Fixture(registry, new String[] { "data", "id" }, DataType.text(), DataType.cint())) {
+                if (mixedFirst) {
+                    assertEquals("[\"a\", 1]", fixture.bind(query, mixed, 1)[0]);
+                }
+
+                for (int i = 0; i < 2; i++) {
+                    assertSame(strings, fixture.bind(query, strings, 1)[0], "mixedFirst=" + mixedFirst);
+                    assertEquals("[\"a\", 1]", fixture.bind(query, mixed, 1)[0], "mixedFirst=" + mixedFirst);
+                    assertSame(strings, fixture.bind(query, Optional.of(strings), 1)[0], "mixedFirst=" + mixedFirst);
+                }
+            }
+        }
+    }
+
+    @Test
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public void codecRegisteredAfterAFailedContainerBindIsUsed() {
+        final CodecRegistry registry = new CodecRegistry();
+        final String query = "UPDATE t SET data = ? WHERE id = ?";
+
+        try (Fixture fixture = new Fixture(registry, new String[] { "data", "id" }, DataType.text(), DataType.cint())) {
+            final List<String> list = List.of("k");
+            final Map<String, String> map = Map.of("k", "v");
+            final String[] array = { "k" };
+
+            assertEquals("[\"k\"]", fixture.bind(query, list, 1)[0]);
+            assertEquals("{\"k\": \"v\"}", fixture.bind(query, map, 1)[0]);
+            assertInstanceOf(String.class, fixture.bind(query, array, 1)[0]);
+
+            registry.register(allStringsListCodec());
+            registry.register(new TextCodec<>((Class) Map.class, value -> true));
+            registry.register(new TextCodec<>(String[].class, value -> true));
+
+            assertSame(list, fixture.bind(query, list, 1)[0]);
+            assertSame(map, fixture.bind(query, map, 1)[0]);
+            assertSame(array, fixture.bind(query, array, 1)[0]);
+        }
+    }
+
+    @Test
+    public void arrayIsBoundAsIsForACodecThatIsNotTheFirstRegisteredForTheListColumn() {
+        final DataType listInt = DataType.list(DataType.cint());
+        final CodecRegistry registry = twoCodecRegistry();
+        final int[] array = { 1 };
+
+        final TypeCodec<int[]> selected = registry.codecFor(listInt, array);
+        assertEquals(List.of(101), TypeCodec.list(TypeCodec.cint()).deserialize(selected.serialize(array, ProtocolVersion.V4), ProtocolVersion.V4));
+        assertTrue(registry.codecFor(listInt).accepts(new Box(List.of(1))));
+
+        try (Fixture fixture = Fixture.of(registry, listInt)) {
+            assertSame(array, fixture.bind(POSITIONAL, array, 1)[0]);
+            assertSame(array, fixture.bind(NAMED, array, 1)[0]);
+            assertSame(array, fixture.bind(POSITIONAL, List.of(array, 1))[0]);
+            assertSame(array, fixture.bind(POSITIONAL, (Object) new Object[] { array, 1 })[0]);
+            assertSame(array, fixture.bind(NAMED, mapOf("c", array, "id", 1))[0]);
+            assertSame(array, fixture.bind(POSITIONAL, mapOf("c", array, "id", 1))[0]);
+            assertSame(array, fixture.bind(NAMED, new ArrayBean(array, 1))[0]);
+
+            assertSame(array, fixture.bind(POSITIONAL, Optional.of(array), 1)[0]);
+            assertSame(array, fixture.bind(POSITIONAL, Nullable.of(array), 1)[0]);
+            assertSame(array, fixture.bind(POSITIONAL, Holder.of(array), 1)[0]);
+            assertSame(array, fixture.bind(NAMED, mapOf("c", Optional.of(array), "id", 1))[0]);
+
+            fixture.binds.clear();
+            fixture.executor.prepareBatchUpdateStatement(POSITIONAL, List.of(List.of(array, 1), List.of(Optional.of(array), 2)), BatchStatement.Type.UNLOGGED);
+            assertEquals(2, fixture.binds.size());
+            assertSame(array, fixture.binds.get(0)[0]);
+            assertSame(array, fixture.binds.get(1)[0]);
+
+            final Box box = new Box(List.of(1));
+            final List<Integer> list = List.of(1);
+            assertSame(box, fixture.bind(POSITIONAL, box, 1)[0]);
+            assertSame(list, fixture.bind(POSITIONAL, list, 1)[0]);
+
+            assertEquals(List.of(1, 2), fixture.bind(POSITIONAL, new Integer[] { 1, 2 }, 1)[0]);
+            assertEquals(List.of(1, 2), fixture.bind(POSITIONAL, new LinkedHashSet<>(List.of(1, 2)), 1)[0]);
+        }
+    }
+
+    @Test
+    public void singleArrayParameterIsBoundAsIsForARegisteredCodec() {
+        final int[] array = { 1, 2 };
+
+        try (Fixture fixture = Fixture.single(twoCodecRegistry(), DataType.list(DataType.cint()))) {
+            assertSame(array, fixture.bind("UPDATE t SET c = ?", array)[0]);
+            assertSame(array, fixture.bind("UPDATE t SET c = :c", array)[0]);
+            assertSame(array, fixture.bind("UPDATE t SET c = ?", Optional.of(array))[0]);
+            assertSame(array, fixture.bind("UPDATE t SET c = :c", Map.of("c", array))[0]);
+        }
+    }
+
+    @Test
+    public void codecRegisteredAfterAnArrayWasConvertedIsUsed() {
+        final DataType listInt = DataType.list(DataType.cint());
+        final CodecRegistry registry = new CodecRegistry();
+        registry.register(boxCodec(TypeCodec.list(TypeCodec.cint())));
+        final int[] array = { 1, 2 };
+
+        try (Fixture fixture = Fixture.of(registry, listInt)) {
+            for (int i = 0; i < 2; i++) {
+                assertEquals(List.of(1, 2), fixture.bind(POSITIONAL, array, 1)[0]);
+                assertEquals(List.of(1, 2), fixture.bind(POSITIONAL, Optional.of(array), 1)[0]);
+            }
+
+            registry.register(plus100ArrayCodec());
+
+            assertSame(array, fixture.bind(POSITIONAL, array, 1)[0]);
+            assertSame(array, fixture.bind(POSITIONAL, Optional.of(array), 1)[0]);
+            assertSame(array, fixture.bind(NAMED, mapOf("c", array, "id", 1))[0]);
+        }
+    }
+
+    @Test
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public void collectionOfAnotherKindIsBoundAsIsForARegisteredCodec() {
+        final CodecRegistry listRegistry = new CodecRegistry();
+        listRegistry.register(boxCodec(TypeCodec.list(TypeCodec.varchar())));
+        listRegistry.register(new MappedCodec<>(Set.class, TypeCodec.list(TypeCodec.varchar()), set -> new ArrayList<String>(set), LinkedHashSet::new));
+
+        try (Fixture fixture = Fixture.of(listRegistry, DataType.list(DataType.varchar()))) {
+            final Set<String> set = new LinkedHashSet<>(List.of("b", "a"));
+            final Set<String> sorted = new TreeSet<>(List.of("b", "a"));
+            final Set<String> empty = new LinkedHashSet<>();
+
+            assertSame(set, fixture.bind(POSITIONAL, set, 1)[0]);
+            assertSame(sorted, fixture.bind(POSITIONAL, sorted, 1)[0]);
+            assertSame(empty, fixture.bind(POSITIONAL, empty, 1)[0]);
+            assertSame(set, fixture.bind(NAMED, mapOf("c", set, "id", 1))[0]);
+            assertSame(set, fixture.bind(POSITIONAL, Optional.of(set), 1)[0]);
+
+            assertEquals(List.of("a", "b"), fixture.bind(POSITIONAL, new ArrayDeque<>(List.of("a", "b")), 1)[0]);
+            assertEquals(List.of("a", "b"), fixture.bind(POSITIONAL, new String[] { "a", "b" }, 1)[0]);
+        }
+
+        final CodecRegistry setRegistry = new CodecRegistry();
+        setRegistry.register(boxCodec(TypeCodec.set(TypeCodec.varchar())));
+        setRegistry.register(new MappedCodec<>(List.class, TypeCodec.set(TypeCodec.varchar()), list -> new LinkedHashSet<String>(list), ArrayList::new));
+
+        try (Fixture fixture = Fixture.of(setRegistry, DataType.set(DataType.varchar()))) {
+            final List<String> list = new ArrayList<>(List.of("b", "a"));
+
+            assertSame(list, fixture.bind(POSITIONAL, list, 1)[0]);
+            assertSame(list, fixture.bind(NAMED, mapOf("c", list, "id", 1))[0]);
+            assertSame(list, fixture.bind(POSITIONAL, Nullable.of(list), 1)[0]);
+        }
+    }
+
+    @Test
+    public void valuesNoCodecAcceptsAreConvertedAsBefore() {
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            when(fixture.columns.size()).thenReturn(2);
+            when(fixture.columns.getName(0)).thenReturn("c");
+            when(fixture.columns.getType(0)).thenReturn(DataType.list(DataType.varchar()));
+            when(fixture.columns.getName(1)).thenReturn("id");
+            when(fixture.columns.getType(1)).thenReturn(DataType.cint());
+
+            for (final Object value : new Object[] { new String[] { "a", "b" }, new Object[] { "a", "b" }, new LinkedHashSet<>(List.of("a", "b")),
+                    new TreeSet<>(List.of("b", "a")), new ArrayDeque<>(List.of("a", "b")) }) {
+                fixture.executor.prepareStatement(POSITIONAL, value, 1);
+                final Object bound = fixture.values.getLast()[0];
+
+                assertEquals(List.of("a", "b"), bound, value.getClass().getName());
+                assertNotSame(value, bound);
+                fixture.executor.prepareStatement(POSITIONAL, Optional.of(value), 1);
+                assertEquals(bound, fixture.values.getLast()[0]);
+            }
+
+            for (final Object value : new Object[] { new String[0], new LinkedHashSet<>(), new TreeSet<>(), new ArrayDeque<>(), Collections.emptySet() }) {
+                fixture.executor.prepareStatement(POSITIONAL, value, 1);
+                assertEquals(List.of(), fixture.values.getLast()[0], value.getClass().getName());
+            }
+
+            final Set<String> nullFirst = new LinkedHashSet<>();
+            nullFirst.add(null);
+            nullFirst.add("a");
+            fixture.executor.prepareStatement(POSITIONAL, nullFirst, 1);
+            assertEquals(Arrays.asList(null, "a"), fixture.values.getLast()[0]);
+
+            final List<Object> nullList = Arrays.asList((Object) null);
+            fixture.executor.prepareStatement(POSITIONAL, nullList, 1);
+            assertSame(nullList, fixture.values.getLast()[0]);
+        }
+
+        try (Fixture fixture = Fixture.of(new CodecRegistry(), DataType.list(DataType.cint()))) {
+            assertEquals(List.of(1, 2), fixture.bind(POSITIONAL, new int[] { 1, 2 }, 1)[0]);
+            assertEquals(List.of(), fixture.bind(POSITIONAL, new int[0], 1)[0]);
+        }
+
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            when(fixture.columns.size()).thenReturn(2);
+            when(fixture.columns.getName(0)).thenReturn("c");
+            when(fixture.columns.getType(0)).thenReturn(DataType.set(DataType.varchar()));
+            when(fixture.columns.getName(1)).thenReturn("id");
+            when(fixture.columns.getType(1)).thenReturn(DataType.cint());
+
+            fixture.executor.prepareStatement(POSITIONAL, new ArrayList<>(List.of("a", "b")), 1);
+            assertEquals(Set.of("a", "b"), fixture.values.getLast()[0]);
+            fixture.executor.prepareStatement(POSITIONAL, new String[] { "a", "b" }, 1);
+            assertEquals(Set.of("a", "b"), fixture.values.getLast()[0]);
+            fixture.executor.prepareStatement(POSITIONAL, new ArrayList<>(), 1);
+            assertEquals(Set.of(), fixture.values.getLast()[0]);
+            fixture.executor.prepareStatement(POSITIONAL, Arrays.asList((Object) null), 1);
+            assertEquals(Collections.singleton(null), fixture.values.getLast()[0]);
+        }
+    }
+
+    @Test
+    public void fieldMapsBoundForTheUdtsOfACollectionColumn() {
+        final List<UDTValue> expected = List.of(addr("x", 5), addr("y", 6));
+        final List<Map<String, Object>> maps = List.of(mapOf("street", "x", "zip", 5), mapOf("street", "y", "zip", 6));
+
+        try (Fixture fixture = Fixture.of(REGISTRY, DataType.list(ADDR, true))) {
+            assertEquals(expected, fixture.bind(POSITIONAL, maps, 1)[0]);
+            assertEquals(expected, fixture.bind(NAMED, Map.of("c", maps, "id", 1))[0]);
+            assertEquals(expected, fixture.bind(POSITIONAL, Optional.of(maps), 1)[0]);
+            assertSame(expected, fixture.bind(POSITIONAL, expected, 1)[0]);
+        }
+
+        try (Fixture fixture = Fixture.single(REGISTRY, DataType.list(ADDR, true))) {
+            assertEquals(expected, fixture.bind(SINGLE_POSITIONAL, maps)[0]);
+            assertEquals(List.of(addr("x", 5)), fixture.bind(SINGLE_POSITIONAL, List.of(mapOf("street", "x", "zip", 5)))[0]);
+        }
+
+        try (Fixture fixture = Fixture.of(REGISTRY, DataType.set(ADDR, true))) {
+            assertEquals(Set.of(addr("x", 5)), fixture.bind(POSITIONAL, new LinkedHashSet<>(List.of(mapOf("street", "x", "zip", 5))), 1)[0]);
+        }
+
+        try (Fixture fixture = Fixture.of(REGISTRY, DataType.map(DataType.text(), ADDR, true))) {
+            assertEquals(Map.of("k", addr("x", 5)), fixture.bind(POSITIONAL, Map.of("k", mapOf("street", "x", "zip", 5)), 1)[0]);
+        }
+
+        try (Fixture fixture = Fixture.single(REGISTRY, DataType.map(DataType.text(), ADDR, true))) {
+            assertEquals(Map.of("k", addr("x", 5)), fixture.bind(SINGLE_POSITIONAL, Map.of("k", mapOf("street", "x", "zip", 5)))[0]);
+            assertEquals(Map.of("k", addr("x", 5)), fixture.bind(SINGLE_NAMED, Map.of("k", mapOf("street", "x", "zip", 5)))[0]);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("rawtypes")
+    public void fieldMapsInACollectionOfAnotherKindAnArrayAWrapperOrBesideDriverValues() {
+        final List<UDTValue> expected = List.of(addr("x", 5), addr("y", 6));
+        final Set<Map<String, Object>> set = new LinkedHashSet<>(List.of(mapOf("street", "x", "zip", 5), mapOf("street", "y", "zip", 6)));
+
+        try (Fixture fixture = Fixture.of(REGISTRY, DataType.list(ADDR, true))) {
+            assertEquals(expected, fixture.bind(POSITIONAL, set, 1)[0]);
+            assertEquals(expected, fixture.bind(POSITIONAL, Optional.of(set), 1)[0]);
+            assertEquals(expected, fixture.bind(POSITIONAL, Holder.of(Optional.of(set)), 1)[0]);
+            assertEquals(expected, fixture.bind(POSITIONAL, new Object[] { mapOf("street", "x", "zip", 5), mapOf("street", "y", "zip", 6) }, 1)[0]);
+            assertEquals(expected, fixture.bind(POSITIONAL, new Map[] { mapOf("street", "x", "zip", 5), mapOf("street", "y", "zip", 6) }, 1)[0]);
+
+            assertEquals(expected, fixture.bind(POSITIONAL, List.of(addr("x", 5), mapOf("street", "y", "zip", 6)), 1)[0]);
+            assertEquals(expected, fixture.bind(POSITIONAL, List.of(mapOf("street", "x", "zip", 5), addr("y", 6)), 1)[0]);
+        }
+
+        try (Fixture fixture = Fixture.of(REGISTRY, DataType.set(ADDR, true))) {
+            assertEquals(Set.copyOf(expected), fixture.bind(POSITIONAL, List.of(mapOf("street", "x", "zip", 5), mapOf("street", "y", "zip", 6)), 1)[0]);
+        }
+
+        try (Fixture fixture = Fixture.single(REGISTRY, DataType.list(ADDR, true))) {
+            fixture.binds.clear();
+            fixture.executor.update(MapColumnBean.class, Map.of("c", set), Filters.expr("id = 1"));
+            assertEquals(1, fixture.binds.size());
+            assertEquals(expected, fixture.binds.get(0)[0]);
+
+            assertEquals(expected, fixture.bind(SINGLE_POSITIONAL, List.of(addr("x", 5), mapOf("street", "y", "zip", 6)))[0]);
+            assertEquals(expected, fixture.bind(SINGLE_POSITIONAL, List.of(List.of(addr("x", 5), mapOf("street", "y", "zip", 6))))[0]);
+        }
+
+        for (final DataType collectionType : List.of(DataType.list(ADDR, true), DataType.set(ADDR, true))) {
+            try (Fixture fixture = Fixture.of(REGISTRY, collectionType)) {
+                assertThrows(CodecNotFoundException.class, () -> fixture.bind(POSITIONAL, mapOf("street", "x", "zip", 5), 1));
+                assertThrows(CodecNotFoundException.class, () -> fixture.bind(POSITIONAL, Optional.of(mapOf("street", "x", "zip", 5)), 1));
+                assertThrows(CodecNotFoundException.class, () -> fixture.bind(NAMED, Map.of("c", mapOf("street", "x", "zip", 5), "id", 1)));
+                assertEquals(0, fixture.binds.size());
+            }
+
+            try (Fixture fixture = Fixture.single(REGISTRY, collectionType)) {
+                assertThrows(CodecNotFoundException.class,
+                        () -> fixture.executor.update(MapColumnBean.class, Map.of("c", mapOf("street", "x", "zip", 5)), Filters.expr("id = 1")));
+                assertEquals(0, fixture.binds.size());
+            }
+        }
+    }
+
+    @Test
+    public void nativeTupleAndDurationSurviveWrappedParameterBinding() {
+        final TupleValue tuple = INT_TEXT.newValue(1, "x");
+        final Duration duration = Duration.from("1h30m");
+        try (Fixture fixture = new Fixture(REGISTRY, new String[] { "c", "d" }, INT_TEXT, DataType.duration())) {
+            final Object[] bound = fixture.bind("INSERT INTO t(c,d) VALUES (?,?)", Holder.of(tuple), Optional.of(duration));
+            assertSame(tuple, bound[0]);
+            assertSame(duration, bound[1]);
+        }
+    }
+
+    @Test
+    public void mixedTimeValuesAreConvertedInUdtFieldsAndColumns() {
+        final long nanos = LocalTime.of(1, 2, 3).toNanoOfDay();
+        final UserType wrap = userType(REGISTRY, "wrap_mixed_time", "lt", DataType.list(DataType.time()));
+        final List<Object> input = List.of(123L, LocalTime.of(1, 2, 3));
+        final List<Long> expected = List.of(123L, nanos);
+
+        try (Fixture fixture = Fixture.of(REGISTRY, wrap)) {
+            assertEquals(expected, ((UDTValue) fixture.bind(POSITIONAL, mapOf("lt", input), 1)[0]).getList("lt", Long.class));
+        }
+
+        try (Fixture fixture = Fixture.of(REGISTRY, DataType.list(DataType.time()))) {
+            assertEquals(expected, fixture.bind(POSITIONAL, input, 1)[0]);
+            assertEquals(List.of(nanos), fixture.bind(POSITIONAL, List.of(LocalTime.of(1, 2, 3)), 1)[0]);
+        }
+    }
+
+    @Test
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public void aSetForAListKeepsEveryElementAndCollidingMapKeysAreRejected() {
+        final UserType outer = userType(REGISTRY, "outer_set_list", "name", DataType.text(), "inn", ADDR, "items", DataType.list(ADDR, true));
+        final UserType wrap = userType(REGISTRY, "wrap_set_list", "keys", DataType.map(ADDR, DataType.cint(), true), "lt", DataType.list(DataType.time()));
+        final UDTValue one = ADDR.newValue().setString("street", "s");
+        final Set<Object> twoMaps = new LinkedHashSet<>();
+        twoMaps.add(mapOf("street", "s", "note", 1));
+        twoMaps.add(mapOf("street", "s", "note", 2));
+
+        try (Fixture fixture = Fixture.of(REGISTRY, DataType.list(ADDR, true))) {
+            assertEquals(List.of(one, one), fixture.bind(POSITIONAL, twoMaps, 1)[0]);
+            assertEquals(List.of(one, one), fixture.bind(POSITIONAL, Optional.of(twoMaps), 1)[0]);
+        }
+
+        try (Fixture fixture = Fixture.of(REGISTRY, DataType.set(ADDR, true))) {
+            assertEquals(Set.of(one), fixture.bind(POSITIONAL, twoMaps, 1)[0]);
+        }
+
+        try (Fixture fixture = Fixture.of(REGISTRY, outer)) {
+            assertEquals(List.of(one, one), ((UDTValue) fixture.bind(POSITIONAL, mapOf("items", twoMaps), 1)[0]).getList("items", UDTValue.class));
+        }
+
+        final Set<Object> times = new LinkedHashSet<>();
+        times.add(LocalTime.of(1, 0));
+        times.add(LocalDateTime.of(2020, 1, 1, 1, 0));
+
+        try (Fixture fixture = Fixture.of(REGISTRY, wrap)) {
+            assertEquals(List.of(3_600_000_000_000L, 3_600_000_000_000L),
+                    ((UDTValue) fixture.bind(POSITIONAL, mapOf("lt", times), 1)[0]).getList("lt", Long.class));
+        }
+
+        final UDTCodec<Map> codec = UDTCodec.create(wrap, Map.class);
+        final Map decoded = codec.deserialize(codec.serialize(mapOf("lt", times), ProtocolVersion.V4), ProtocolVersion.V4);
+        assertEquals(List.of(LocalTime.of(1, 0), LocalTime.of(1, 0)), decoded.get("lt"));
+
+        final UDTCodec<Map> outerCodec = UDTCodec.create(outer, Map.class);
+        final Map decodedOuter = outerCodec.deserialize(outerCodec.serialize(mapOf("items", twoMaps), ProtocolVersion.V4), ProtocolVersion.V4);
+        assertEquals(2, ((List<?>) decodedOuter.get("items")).size());
+
+        final Map<Object, Object> keys = new LinkedHashMap<>();
+        keys.put(mapOf("street", "s", "x", 1), 1);
+        keys.put(mapOf("street", "s", "x", 2), 2);
+
+        try (Fixture fixture = Fixture.of(REGISTRY, DataType.map(ADDR, DataType.cint(), true))) {
+            final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> fixture.bind(POSITIONAL, keys, 1));
+            assertTrue(e.getMessage().contains("parameter 'c'") && e.getMessage().contains("both written as the key"), e.getMessage());
+
+            final Map<Object, Object> distinct = new LinkedHashMap<>();
+            distinct.put(mapOf("street", "s"), 1);
+            distinct.put(mapOf("street", "t"), 2);
+            assertEquals(Map.of(one, 1, ADDR.newValue().setString("street", "t"), 2), fixture.bind(POSITIONAL, distinct, 1)[0]);
+        }
+
+        try (Fixture fixture = Fixture.of(REGISTRY, wrap)) {
+            final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> fixture.bind(POSITIONAL, mapOf("keys", keys), 1));
+            assertTrue(e.getMessage().contains("UDT field 'keys'") && e.getMessage().contains("parameter 'c'"), e.getMessage());
+        }
+    }
+
+    // ---- Helpers & fixtures ----
+
+    private static Token murmur3Token(final long value) throws ReflectiveOperationException {
+        final Constructor<?> constructor = Class.forName("com.datastax.driver.core.Token$M3PToken").getDeclaredConstructor(long.class);
+        constructor.setAccessible(true);
+        return (Token) constructor.newInstance(value);
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private static CodecRegistry containerTextRegistry() {
+        final CodecRegistry registry = new CodecRegistry();
+        registry.register(new TextCodec<>((Class) Map.class, value -> true));
+        registry.register(new TextCodec<>((Class) List.class, value -> true));
+        return registry;
+    }
+
+    private static CodecRegistry instantRegistry() {
+        final CodecRegistry registry = new CodecRegistry();
+        registry.register(new InstantCodec());
+        return registry;
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    private static TypeCodec<List> allStringsListCodec() {
+        return new TextCodec<>((Class) List.class, value -> ((List<?>) value).stream().allMatch(e -> e instanceof String));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <E> TypeCodec<Box> boxCodec(final TypeCodec<E> inner) {
+        return new MappedCodec<>(Box.class, inner, box -> (E) box.content, Box::new);
+    }
+
+    private static TypeCodec<int[]> plus100ArrayCodec() {
+        return new MappedCodec<>(int[].class, TypeCodec.list(TypeCodec.cint()), array -> {
+            final List<Integer> list = new ArrayList<>();
+            for (final int i : array) {
+                list.add(i + 100);
+            }
+            return list;
+        }, list -> list.stream().mapToInt(i -> i - 100).toArray());
+    }
+
+    private static CodecRegistry twoCodecRegistry() {
+        final CodecRegistry registry = new CodecRegistry();
+        registry.register(boxCodec(TypeCodec.list(TypeCodec.cint())));
+        registry.register(plus100ArrayCodec());
+        return registry;
+    }
+
+    private static final class TextCodec<T> extends TypeCodec<T> {
+        private final Predicate<Object> accepted;
+
+        TextCodec(final Class<T> javaClass, final Predicate<Object> accepted) {
+            super(DataType.varchar(), javaClass);
+            this.accepted = accepted;
+        }
+
+        @Override
+        public boolean accepts(final Object value) {
+            return super.accepts(value) && accepted.test(value);
+        }
+
+        @Override
+        public ByteBuffer serialize(final T value, final ProtocolVersion protocolVersion) {
+            return value == null ? null : TypeCodec.varchar().serialize(String.valueOf(value), protocolVersion);
+        }
+
+        @Override
+        public T deserialize(final ByteBuffer bytes, final ProtocolVersion protocolVersion) {
+            return null;
+        }
+
+        @Override
+        public T parse(final String value) {
+            return null;
+        }
+
+        @Override
+        public String format(final T value) {
+            return String.valueOf(value);
+        }
+    }
+
+    private static final class InstantCodec extends TypeCodec<Instant> {
+        InstantCodec() {
+            super(DataType.timestamp(), Instant.class);
+        }
+
+        @Override
+        public ByteBuffer serialize(final Instant value, final ProtocolVersion protocolVersion) {
+            return value == null ? null : TypeCodec.timestamp().serialize(Date.from(value), protocolVersion);
+        }
+
+        @Override
+        public Instant deserialize(final ByteBuffer bytes, final ProtocolVersion protocolVersion) {
+            final Date date = TypeCodec.timestamp().deserialize(bytes, protocolVersion);
+            return date == null ? null : date.toInstant();
+        }
+
+        @Override
+        public Instant parse(final String value) {
+            return null;
+        }
+
+        @Override
+        public String format(final Instant value) {
+            return String.valueOf(value);
+        }
+    }
+
+    public static final class CustomTag {
+        final String text;
+
+        CustomTag(final String text) {
+            this.text = text;
+        }
+    }
+
+    public static final class Box {
+        final Object content;
+
+        Box(final Object content) {
+            this.content = content;
+        }
+    }
+
+    public static class ArrayBean {
+        private int[] c;
+        private int id;
+
+        public ArrayBean() {
+        }
+
+        public ArrayBean(final int[] c, final int id) {
+            this.c = c;
+            this.id = id;
+        }
+
+        public int[] getC() {
+            return c;
+        }
+
+        public void setC(final int[] c) {
+            this.c = c;
+        }
+
+        public int getId() {
+            return id;
+        }
+
+        public void setId(final int id) {
+            this.id = id;
+        }
+    }
+
+    public static class DataBean {
+        private int id;
+        private Map<String, String> data;
+
+        public int getId() {
+            return id;
+        }
+
+        public void setId(final int id) {
+            this.id = id;
+        }
+
+        public Map<String, String> getData() {
+            return data;
+        }
+
+        public void setData(final Map<String, String> data) {
+            this.data = data;
+        }
+    }
+
+    public static class MapTargetBean {
+        private Map<String, Long> longMap;
+
+        public Map<String, Long> getLongMap() {
+            return longMap;
+        }
+
+        public void setLongMap(final Map<String, Long> longMap) {
+            this.longMap = longMap;
+        }
+    }
+
+    public static class TagsBean {
+        @Id
+        private String id;
+        private List<String> tags;
+
+        public String getId() {
+            return id;
+        }
+
+        public void setId(final String id) {
+            this.id = id;
+        }
+
+        public List<String> getTags() {
+            return tags;
+        }
+
+        public void setTags(final List<String> tags) {
+            this.tags = tags;
+        }
+    }
+
+    public static class MapColumnBean {
+        private Map<String, Object> c;
+        private int id;
+
+        public Map<String, Object> getC() {
+            return c;
+        }
+
+        public void setC(final Map<String, Object> c) {
+            this.c = c;
+        }
+
+        public int getId() {
+            return id;
+        }
+
+        public void setId(final int id) {
+            this.id = id;
         }
     }
 }

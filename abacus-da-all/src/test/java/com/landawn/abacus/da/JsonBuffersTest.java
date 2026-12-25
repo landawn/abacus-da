@@ -20,6 +20,7 @@ import org.mockito.Mockito;
 
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.type.Type;
+import com.landawn.abacus.type.TypeFactory;
 
 class JsonBuffersTest {
     private static final TypedJson CELLS = TypedJson.forCells(JsonBuffers.READABLE);
@@ -64,9 +65,6 @@ class JsonBuffersTest {
         assertTrue(JsonBuffers.WRITTEN.checksDuplicates());
     }
 
-    public record Amount(ByteBuffer bytes, Number amount) {
-    }
-
     @Test
     void cellAndStoredReadersRetainScaleOnlyInKeyPositions() {
         final String text = "{\"bytes\":\"AQI=\",\"amount\":1.00}";
@@ -100,15 +98,6 @@ class JsonBuffersTest {
         assertSame(simple, CELLS.convertFieldMap(simple, Type.of("Map<String, String>")));
     }
 
-    public record Shared<T>(T value) {
-    }
-
-    public record Repeated(Shared<String> first, Shared<String> second, Shared<String> third) {
-    }
-
-    public record Varied(Shared<String> label, Shared<ByteBuffer> bytes) {
-    }
-
     @Test
     void nestedTypeInspectionVisitsEachSharedBindingOnce() {
         assertFalse(JsonBuffers.holdsByteBufferType(null));
@@ -124,6 +113,24 @@ class JsonBuffersTest {
         assertTrue(JsonBuffers.holdsByteBufferType(Type.of(Varied.class)));
     }
 
+    @Test
+    void recursiveInnerClassInspectsEnclosingOwnerTypeArgumentsForByteBuffer() throws Exception {
+        final Type<?> type = TypeFactory.getType(EnclosingDeclarations.class.getDeclaredField("stringNode").getGenericType());
+        assertTrue(JsonBuffers.holdsByteBufferType(type));
+    }
+
+    public record Amount(ByteBuffer bytes, Number amount) {
+    }
+
+    public record Shared<T>(T value) {
+    }
+
+    public record Repeated(Shared<String> first, Shared<String> second, Shared<String> third) {
+    }
+
+    public record Varied(Shared<String> label, Shared<ByteBuffer> bytes) {
+    }
+
     public static class Enclosing<T> {
         public class Node {
             public Enclosing<ByteBuffer>.Node next;
@@ -134,11 +141,5 @@ class JsonBuffersTest {
     @SuppressWarnings("unused")
     private static class EnclosingDeclarations {
         Enclosing<String>.Node stringNode;
-    }
-
-    @Test
-    void recursiveInnerClassInspectsEnclosingOwnerTypeArgumentsForByteBuffer() throws Exception {
-        final Type<?> type = com.landawn.abacus.type.TypeFactory.getType(EnclosingDeclarations.class.getDeclaredField("stringNode").getGenericType());
-        assertTrue(JsonBuffers.holdsByteBufferType(type));
     }
 }

@@ -11,11 +11,17 @@ import java.math.BigInteger;
 import java.util.List;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.util.Fraction;
 import com.landawn.abacus.util.Numbers;
 
 class NumberTextTest {
+
+    // ---- parse ------------------------------------------------------------------------------------------------------
+
     @Test
     void retainsIntegralInferenceAndExplicitTypes() {
         assertEquals(255, NumberText.parse("0xFF"));
@@ -50,14 +56,37 @@ class NumberTextTest {
     }
 
     @Test
-    void decimalGrammarRequiresASignificandAndCompleteExponent() {
-        for (final String text : new String[] { "0", "-0", "123.", ".5", "+.05e+2", "1.e2", "-000.000E-1", "0.000001" }) {
-            assertTrue(NumberText.isDecimalLiteral(text), text);
+    void plainIntegersAndShortDecimalsMatchTheGeneralInference() {
+        // These spellings skip Numbers.createNumber. Its Integer, Long or Double must be returned unchanged,
+        // while neighboring spellings (leading zeros, signs, suffixes, 19 digits, zero) keep the general rules.
+        for (final String text : List.of("0", "-0", "7", "-7", "2147483647", "-2147483648", "2147483648", "-2147483649", "999999999999999999",
+                "-999999999999999999", "1000000000000000000", "-1000000000000000000", "9223372036854775807", "007", "010", "+5", "5L", "1.25", "-1.25", "12.50",
+                "0.5", "-0.5", "0.000000000001", "123456789.12345", "-12345678.12345", "1.", "01.5", "+1.5", "1.5f", "1e3")) {
+            assertEquals(Numbers.createNumber(text), NumberText.parse(text), text);
         }
-        for (final String text : new String[] { null, "", "-", ".", "-.", ".e1", "1e-", "0x1", "1.0d", "1.2.3", "2 ", "\u0661" }) {
-            assertFalse(NumberText.isDecimalLiteral(text), text);
-        }
+        assertEquals(0, NumberText.parse("-0"));
+        assertEquals(Long.MAX_VALUE, NumberText.parse("9223372036854775807"));
+        assertEquals(-0.0d, NumberText.parse("-0.000"));
+        assertEquals(0.0d, NumberText.parse("0.000"));
+        assertThrows(NumberFormatException.class, () -> NumberText.parse("-"));
+        assertThrows(NumberFormatException.class, () -> NumberText.parse("1.2.3"));
     }
+
+    @Test
+    void scientificDecimalsWithHighPrecisionStayExact() {
+        assertEquals(new BigDecimal("1234567890123456789e-5"), NumberText.parse("1234567890123456789e-5"));
+        assertEquals(1.5d, NumberText.parse("1.5"));
+    }
+
+    @Test
+    void missingAndMalformedValuesStayDistinct() {
+        assertNull(NumberText.parse(null));
+        assertNull(NumberText.parse(""));
+        assertThrows(NumberFormatException.class, () -> NumberText.parse("no number"));
+        assertThrows(NumberFormatException.class, () -> NumberText.parse("1e"));
+    }
+
+    // ---- parseStored ------------------------------------------------------------------------------------------------
 
     @Test
     void storedScalarsRestoreFractionsAndNonFiniteNumbersWithoutChangingDecimalInference() {
@@ -69,6 +98,14 @@ class NumberTextTest {
         assertNull(NumberText.parseStored(""));
         assertThrows(NumberFormatException.class, () -> NumberText.parse("Infinity"));
     }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "1/0", "-/2", "/3", "1/", "2/3x", "2/-3", "1 2/3", "3/2147483648", "1/2/3", "nan" })
+    void storedFractionsMustHaveTwoIntegerTermsAndANonzeroDenominator(final String invalid) {
+        assertThrows(NumberFormatException.class, () -> NumberText.parseStored(invalid));
+    }
+
+    // ---- parseStoredKey ---------------------------------------------------------------------------------------------
 
     @Test
     void keysPreserveScaleAndSignedZeroWhileOrdinaryValuesKeepTheirUsualTypes() {
@@ -87,41 +124,18 @@ class NumberTextTest {
         assertThrows(NumberFormatException.class, () -> NumberText.parseStoredKey("1.2.3"));
     }
 
-    @Test
-    void storedFractionsMustHaveTwoIntegerTermsAndANonzeroDenominator() {
-        for (final String invalid : new String[] { "1/0", "-/2", "/3", "1/", "2/3x", "2/-3", "1 2/3", "3/2147483648", "1/2/3", "nan" }) {
-            assertThrows(NumberFormatException.class, () -> NumberText.parseStored(invalid), invalid);
-        }
+    // ---- isDecimalLiteral -------------------------------------------------------------------------------------------
+
+    @ParameterizedTest
+    @ValueSource(strings = { "0", "-0", "123.", ".5", "+.05e+2", "1.e2", "-000.000E-1", "0.000001" })
+    void decimalGrammarAcceptsCompleteDecimalLiterals(final String text) {
+        assertTrue(NumberText.isDecimalLiteral(text));
     }
 
-    @Test
-    void missingAndMalformedValuesStayDistinct() {
-        assertNull(NumberText.parse(null));
-        assertNull(NumberText.parse(""));
-        assertThrows(NumberFormatException.class, () -> NumberText.parse("no number"));
-        assertThrows(NumberFormatException.class, () -> NumberText.parse("1e"));
-    }
-
-    @Test
-    void plainIntegersAndShortDecimalsMatchTheGeneralInference() {
-        // These spellings skip Numbers.createNumber. Its Integer, Long or Double must be returned unchanged,
-        // while neighboring spellings (leading zeros, signs, suffixes, 19 digits, zero) keep the general rules.
-        for (final String text : List.of("0", "-0", "7", "-7", "2147483647", "-2147483648", "2147483648", "-2147483649", "999999999999999999",
-                "-999999999999999999", "1000000000000000000", "-1000000000000000000", "9223372036854775807", "007", "010", "+5", "5L", "1.25", "-1.25", "12.50",
-                "0.5", "-0.5", "0.000000000001", "123456789.12345", "-12345678.12345", "1.", "01.5", "+1.5", "1.5f", "1e3")) {
-            assertEquals(Numbers.createNumber(text), NumberText.parse(text), text);
-        }
-        assertEquals(0, NumberText.parse("-0"));
-        assertEquals(Long.MAX_VALUE, NumberText.parse("9223372036854775807"));
-        assertEquals(-0.0d, NumberText.parse("-0.000"));
-        assertEquals(0.0d, NumberText.parse("0.000"));
-        assertThrows(NumberFormatException.class, () -> NumberText.parse("-"));
-        assertThrows(NumberFormatException.class, () -> NumberText.parse("1.2.3"));
-    }
-
-    @Test
-    void scientificDecimalsWithHighPrecisionStayExactAndWhitespaceDoesNotFailInconsistency() {
-        assertEquals(new BigDecimal("1234567890123456789e-5"), NumberText.parse("1234567890123456789e-5"));
-        assertEquals(1.5d, NumberText.parse("1.5"));
+    @ParameterizedTest
+    @NullAndEmptySource
+    @ValueSource(strings = { "-", ".", "-.", ".e1", "1e-", "0x1", "1.0d", "1.2.3", "2 ", "\u0661" })
+    void decimalGrammarRejectsIncompleteOrNonDecimalLiterals(final String text) {
+        assertFalse(NumberText.isDecimalLiteral(text));
     }
 }

@@ -1,7 +1,9 @@
 package com.landawn.abacus.da.gcp;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -26,8 +28,12 @@ import com.google.cloud.bigquery.FieldValue;
 import com.google.cloud.bigquery.FieldValueList;
 import com.google.cloud.bigquery.StandardSQLTypeName;
 import com.landawn.abacus.annotation.JsonXmlField;
+import com.landawn.abacus.da.BoundedBeanFixtures;
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.Holder;
+import com.landawn.abacus.util.ImmutableList;
+import com.landawn.abacus.util.ImmutableMap;
+import com.landawn.abacus.util.ImmutableSet;
 import com.landawn.abacus.util.N;
 
 public class BigQueryGenericMappingTest extends BigQueryExecutorTestSupport {
@@ -51,11 +57,8 @@ public class BigQueryGenericMappingTest extends BigQueryExecutorTestSupport {
         assertEquals(Long.valueOf(9), arrayValue);
     }
 
-    // FixBq2LongBox elements of REPEATED STRUCT columns (List, array, Set), as the client decodes them (schema-less records
-    // in a schema-less REPEATED value) and as a plain List of records: toEntity, the registered converter, list rows and the
-    // bean-class Dataset. RED before the fix (value "5"); earlier versions: the plain-List shape matched (JSON codec), the client shape threw.
     @Test
-    public void testLongBoxRepeatedStructElementsConvertTypeVariableProperty_fixBQ2() throws Exception {
+    public void testLongBoxRepeatedStructElementsConvertTypeVariableProperty() throws Exception {
         final FieldList sub = fixBq2ValueFields(StandardSQLTypeName.INT64);
         final FieldList fields = FieldList.of(verifyRepeatedStruct("boxes", sub), verifyRepeatedStruct("box_array", sub), verifyRepeatedStruct("box_set", sub));
         final java.util.function.Consumer<FixBq2LongBoxHolder> check = holder -> {
@@ -91,11 +94,8 @@ public class BigQueryGenericMappingTest extends BigQueryExecutorTestSupport {
         }
     }
 
-    // FixBq2LongBox as a row type (toEntity with and without a schema argument, the registered converter, list and stream
-    // rows, queryForSingleValue of a STRUCT column), as a STRUCT property, and as a property of a REPEATED STRUCT element
-    // bean (client shape), plus the bean-class Dataset. RED before the fix (value "5").
     @Test
-    public void testLongBoxRowsAndStructPropertiesConvertTypeVariableProperty_fixBQ2() throws Exception {
+    public void testLongBoxRowsAndStructPropertiesConvertTypeVariableProperty() throws Exception {
         final FieldList sub = fixBq2ValueFields(StandardSQLTypeName.INT64);
         final FieldValueList row = FieldValueList.of(Arrays.asList(verifyCell("5")), sub);
 
@@ -128,11 +128,8 @@ public class BigQueryGenericMappingTest extends BigQueryExecutorTestSupport {
         assertEquals(7L, fixBq2ValueOf(((FixBq2Item) ((List<?>) ds.getColumn("items").get(0)).get(0)).getLongBox()));
     }
 
-    // A FixBq2Box<Long> / FixBq2Box<Instant> STRUCT property - at top level, in a STRUCT bean and in the (non-generic) element
-    // bean of a REPEATED STRUCT column (client shape) - is mapped with its type arguments: INT64 converted, TIMESTAMP decoded.
-    // RED before the fix (raw-class mapping kept the cell text) and in earlier versions.
     @Test
-    public void testParameterizedBeanStructPropertiesMappedWithTypeArguments_fixBQ2() throws Exception {
+    public void testParameterizedBeanStructPropertiesMappedWithTypeArguments() throws Exception {
         final java.time.Instant seenAt = java.time.Instant.ofEpochSecond(1_718_900_000L, 123_456_000L);
         final FieldList itemFields = FieldList.of(Field.of("name", StandardSQLTypeName.STRING),
                 fixBq2Struct("box", fixBq2ValueFields(StandardSQLTypeName.INT64)), fixBq2Struct("seen", fixBq2ValueFields(StandardSQLTypeName.TIMESTAMP)));
@@ -165,12 +162,8 @@ public class BigQueryGenericMappingTest extends BigQueryExecutorTestSupport {
         checkItem.accept((FixBq2Item) ((List<?>) ds.getColumn("items").get(0)).get(0));
     }
 
-    // Generic element beans of REPEATED STRUCT columns (client shape) are mapped with their type arguments, so a
-    // FixBq2Box<Instant> TIMESTAMP value and a FixBq2Box<byte[]> BYTES value are decoded and a FixBq2Box<FixBqLoc> value is
-    // mapped to the bean - all three failed through the JSON codec before - and FixBq2Box<Long> keeps its Long. RED before the
-    // fix and in earlier versions.
     @Test
-    public void testGenericElementBeansDecodedWithTypeArguments_fixBQ2() throws Exception {
+    public void testGenericElementBeansDecodedWithTypeArguments() throws Exception {
         final java.time.Instant seenAt = java.time.Instant.ofEpochSecond(1_718_900_000L, 123_456_000L);
         final FieldList longSub = fixBq2ValueFields(StandardSQLTypeName.INT64);
         final FieldList fields = FieldList.of(verifyRepeatedStruct("longs", longSub), verifyRepeatedStruct("long_array", longSub),
@@ -203,12 +196,8 @@ public class BigQueryGenericMappingTest extends BigQueryExecutorTestSupport {
         assertEquals(5L, fixBq2ValueOf(((FixBq2Box<?>[]) ds.getColumn("long_array").get(0))[0]));
     }
 
-    // A generic bean whose properties use its type variable in a container (List<T>, Map<String, T>) or alone (T), and a
-    // nested generic bean (FixBq2Box<FixBq2Box<Long>>), as STRUCT properties (RED before the fix and in earlier versions: raw Strings /
-    // a String instead of the inner box) and as REPEATED STRUCT elements (client shape; typed through the JSON codec before,
-    // now through the type arguments).
     @Test
-    public void testGenericBeanContainerAndNestedGenericProperties_fixBQ2() throws Exception {
+    public void testGenericBeanContainerAndNestedGenericProperties() throws Exception {
         final FieldList seriesFields = FieldList.of(fixBqRepeatedField("items", StandardSQLTypeName.INT64),
                 fixBq2Struct("by_key", FieldList.of(Field.of("x", StandardSQLTypeName.INT64))), Field.of("first", StandardSQLTypeName.INT64));
         final FieldList nestedFields = FieldList.of(fixBq2Struct("value", fixBq2ValueFields(StandardSQLTypeName.INT64)));
@@ -248,12 +237,9 @@ public class BigQueryGenericMappingTest extends BigQueryExecutorTestSupport {
         checkNested.accept((FixBq2Box<?>) ds.getColumn("nested").get(0));
     }
 
-    // Pin: a raw FixBq2Box, FixBq2Box<?>, FixBq2Box<Object> or FixBq2Box<String> - as a STRUCT property, a REPEATED STRUCT
-    // element or a row - binds T to Object (or String), so the value keeps the cell text as before. GREEN before the fix and
-    // in earlier versions.
     @Test
     @SuppressWarnings("rawtypes")
-    public void testRawAndObjectBoundGenericBeansKeepCellText_fixBQ2() throws Exception {
+    public void testRawAndObjectBoundGenericBeansKeepCellText() throws Exception {
         final FieldList sub = fixBq2ValueFields(StandardSQLTypeName.INT64);
         final FieldList fields = FieldList.of(fixBq2Struct("raw", sub), fixBq2Struct("wild", sub), fixBq2Struct("object", sub), fixBq2Struct("text", sub),
                 verifyRepeatedStruct("raws", sub), verifyRepeatedStruct("wilds", sub), verifyRepeatedStruct("objects", sub));
@@ -272,12 +258,8 @@ public class BigQueryGenericMappingTest extends BigQueryExecutorTestSupport {
         assertEquals("5", fixBq2ValueOf(BigQueryExecutor.toEntity(sub, (FieldValueList) struct.getValue(), FixBq2Box.class)));
     }
 
-    // Pin: ordinary typed properties read as before - converted (now up front instead of after a failed assignment, also past
-    // the 100 failures after which PropInfo.setPropValue converts first), NULL cells giving null or the primitive default, an
-    // Object property keeping the cell text, and a REPEATED column into a String property (plain or isJsonRawValue) giving
-    // the same JSON text. GREEN before the fix and in earlier versions.
     @Test
-    public void testOrdinaryTypedPropertiesUnchanged_fixBQ2() {
+    public void testOrdinaryTypedPropertiesUnchanged() {
         final FieldList fields = FieldList.of(Field.of("id", StandardSQLTypeName.INT64), Field.of("count", StandardSQLTypeName.INT64),
                 Field.of("active", StandardSQLTypeName.BOOL), Field.of("score", StandardSQLTypeName.FLOAT64), Field.of("amount", StandardSQLTypeName.NUMERIC),
                 Field.of("day", StandardSQLTypeName.DATE), Field.of("seen_at", StandardSQLTypeName.TIMESTAMP), Field.of("color", StandardSQLTypeName.STRING),
@@ -316,8 +298,6 @@ public class BigQueryGenericMappingTest extends BigQueryExecutorTestSupport {
         assertNull(typed.getAnything());
         assertEquals('\0', typed.getInitial());
     }
-
-    // ---- 2026-10-04 main (type variables bound to text types) ----
 
     // An erased Object slot accepts both a String intended for a StringBuilder and a
     // repeated List intended for String. Convert before assignment so reading a bound
@@ -680,13 +660,96 @@ public class BigQueryGenericMappingTest extends BigQueryExecutorTestSupport {
         }
     }
 
-    // ---- 2026-10-04 fixBQ2 ----
-    // A type-variable property (T value of FixBq2Box<T>) has an erased Object field, and PropInfo.setPropValue converts a value
-    // only when storing it fails, so the field silently took the raw cell text: a FixBq2LongBox (extends FixBq2Box<Long>)
-    // element of a REPEATED STRUCT column, mapped through toEntity, held "5" and getValue() threw ClassCastException (the JSON
-    // codec used before gave a Long), and a FixBq2Box<Long> STRUCT property, mapped by raw class, held "5" as well. Values that
-    // are not of the resolved property type are now converted up front, and parameterized bean types are mapped with their
-    // type arguments - also for generic REPEATED STRUCT elements, whose TIMESTAMP/BYTES fields are now decoded.
+    @Test
+    public void structConvertsTheOpenBoundedPositionToTheSuppliedArgument() {
+        final FieldList fields = FieldList
+                .of(Field
+                        .newBuilder("box", StandardSQLTypeName.STRUCT, Field.newBuilder("key", StandardSQLTypeName.STRING).setMode(Field.Mode.REPEATED).build(),
+                                Field.newBuilder("value", StandardSQLTypeName.STRING).setMode(Field.Mode.REPEATED).build())
+                        .build());
+        final FieldValue struct = FieldValue.of(FieldValue.Attribute.RECORD,
+                FieldValueList.of(List.of(fixBqRepeated(verifyCell("11")), fixBqRepeated(verifyCell("12")))));
+
+        final BoundedBeanFixtures.Holder holder = BigQueryExecutor.toEntity(fields, FieldValueList.of(List.of(struct), fields),
+                BoundedBeanFixtures.Holder.class);
+
+        assertAll(() -> assertEquals(List.of(11L), holder.box.key), () -> assertEquals(List.of(12L), holder.box.value));
+    }
+
+    @Test
+    public void structResolvesTheOpenPositionOfAnInnerBeanWithTheEnclosingArgument() {
+        final Field child = Field.newBuilder("child", StandardSQLTypeName.STRUCT, Field.of("zipCodeSaved", StandardSQLTypeName.STRING)).build();
+        final FieldList fields = FieldList.of(Field.newBuilder("inner", StandardSQLTypeName.STRUCT, child).build());
+        final FieldValue childValue = FieldValue.of(FieldValue.Attribute.RECORD, FieldValueList.of(List.of(verifyCell("02134"))));
+        final FieldValue inner = FieldValue.of(FieldValue.Attribute.RECORD, FieldValueList.of(List.of(childValue)));
+
+        final BoundedBeanFixtures.Root root = BigQueryExecutor.toEntity(fields, FieldValueList.of(List.of(inner), fields), BoundedBeanFixtures.Root.class);
+
+        assertEquals("02134", assertInstanceOf(BoundedBeanFixtures.Address.class, root.inner.child).zip);
+    }
+
+    @Test
+    public void immutableContainerOfIterablesHoldsTypedElements() {
+        final FieldList repeatedFields = FieldList.of(fixBqRepeatedField("r", StandardSQLTypeName.INT64));
+        final FieldValue repeatedStruct = structCell(repeatedFields, fixBqRepeated(verifyCell("1"), verifyCell("2")));
+        final FieldList fields = FieldList.of(Field.newBuilder("longList", StandardSQLTypeName.STRUCT, repeatedFields).build(),
+                Field.newBuilder("longSet", StandardSQLTypeName.STRUCT, repeatedFields).build(),
+                Field.newBuilder("longMap", StandardSQLTypeName.STRUCT, repeatedFields).build());
+        final FieldValueList row = FieldValueList.of(List.of(repeatedStruct, repeatedStruct, repeatedStruct), fields);
+
+        final ImmutableIterableHolders bean = BigQueryExecutor.toEntity(fields, row, ImmutableIterableHolders.class);
+
+        assertInstanceOf(ImmutableList.class, bean.getLongList());
+        assertEquals(List.of(List.of(1L, 2L)), List.copyOf(bean.getLongList()));
+        assertInstanceOf(ImmutableSet.class, bean.getLongSet());
+        assertEquals(Set.of(List.of(1L, 2L)), Set.copyOf(bean.getLongSet()));
+        assertInstanceOf(ImmutableMap.class, bean.getLongMap());
+        assertEquals(Map.of("r", List.of(1L, 2L)), Map.copyOf(bean.getLongMap()));
+    }
+
+    @Test
+    public void mapOfTypedListsFromStructHoldsTheElementType() {
+        final FieldList dateFields = FieldList.of(fixBqRepeatedField("d", StandardSQLTypeName.DATE));
+        final FieldList longFields = FieldList.of(fixBqRepeatedField("n", StandardSQLTypeName.INT64));
+        final FieldList fields = FieldList.of(Field.newBuilder("dateMap", StandardSQLTypeName.STRUCT, dateFields).build(),
+                Field.newBuilder("longMap", StandardSQLTypeName.STRUCT, longFields).build());
+        final FieldValueList row = FieldValueList.of(List.of(structCell(dateFields, fixBqRepeated(verifyCell("2024-06-21"), verifyCell("2024-06-22"))),
+                structCell(longFields, fixBqRepeated(verifyCell("1"), verifyCell("2")))), fields);
+
+        final TypedListMaps bean = BigQueryExecutor.toEntity(fields, row, TypedListMaps.class);
+
+        assertEquals(Map.of("d", List.of(com.google.cloud.Date.fromYearMonthDay(2024, 6, 21), com.google.cloud.Date.fromYearMonthDay(2024, 6, 22))),
+                bean.getDateMap());
+        assertInstanceOf(com.google.cloud.Date.class, bean.getDateMap().get("d").get(0));
+        assertEquals(Map.of("n", List.of(1L, 2L)), bean.getLongMap());
+        assertInstanceOf(Long.class, bean.getLongMap().get("n").get(0));
+    }
+
+    @Test
+    public void repeatedStructIntoMapsOfTypedListsHoldsTheElementType() {
+        final FieldList dateFields = FieldList.of(fixBqRepeatedField("d", StandardSQLTypeName.DATE));
+        final FieldList longFields = FieldList.of(fixBqRepeatedField("n", StandardSQLTypeName.INT64));
+        final FieldList fields = FieldList.of(verifyRepeatedStruct("dateMaps", dateFields), verifyRepeatedStruct("longMaps", longFields));
+        final com.google.cloud.Date day = com.google.cloud.Date.fromYearMonthDay(2024, 6, 21);
+
+        for (final boolean sdk : new boolean[] { true, false }) {
+            final FieldValue dates = mxRecord(sdk, dateFields, mxRepeated(sdk, verifyCell("2024-06-21")));
+            final FieldValue longs = mxRecord(sdk, longFields, mxRepeated(sdk, verifyCell("1"), verifyCell("2")));
+            final FieldValueList row = FieldValueList.of(List.of(mxRepeated(sdk, dates, dates), mxRepeated(sdk, longs)), fields);
+
+            final TypedListMapLists bean = BigQueryExecutor.toEntity(fields, row, TypedListMapLists.class);
+
+            assertEquals(List.of(Map.of("d", List.of(day)), Map.of("d", List.of(day))), bean.getDateMaps(), "sdk=" + sdk);
+            assertInstanceOf(com.google.cloud.Date.class, bean.getDateMaps().get(1).get("d").get(0), "sdk=" + sdk);
+            assertEquals(1, bean.getLongMaps().length, "sdk=" + sdk);
+            assertEquals(Map.of("n", List.of(1L, 2L)), bean.getLongMaps()[0], "sdk=" + sdk);
+            assertInstanceOf(Long.class, bean.getLongMaps()[0].get("n").get(0), "sdk=" + sdk);
+        }
+    }
+
+    private static FieldValue structCell(final FieldList subFields, final FieldValue... values) {
+        return FieldValue.of(FieldValue.Attribute.RECORD, FieldValueList.of(List.of(values), subFields));
+    }
 
     // Reads the value through FixBq2Box<?> so no cast to the type argument is inserted: a wrong value type fails the
     // assertion instead of throwing ClassCastException.
@@ -1024,5 +1087,24 @@ public class BigQueryGenericMappingTest extends BigQueryExecutorTestSupport {
     public static class FormattedValueHolder {
         private List<FormattedValue> items;
         private FormattedValue single;
+    }
+
+    @lombok.Data
+    public static class ImmutableIterableHolders {
+        private ImmutableList<Iterable<Long>> longList;
+        private ImmutableSet<Iterable<Long>> longSet;
+        private ImmutableMap<String, Iterable<Long>> longMap;
+    }
+
+    @lombok.Data
+    public static class TypedListMapLists {
+        private List<Map<String, List<com.google.cloud.Date>>> dateMaps;
+        private Map<String, List<Long>>[] longMaps;
+    }
+
+    @lombok.Data
+    public static class TypedListMaps {
+        private Map<String, List<com.google.cloud.Date>> dateMap;
+        private Map<String, List<Long>> longMap;
     }
 }

@@ -26,31 +26,11 @@ import com.landawn.abacus.util.N;
 
 public class BigQueryMappingMatrixTest extends BigQueryExecutorTestSupport {
 
-    // ---- 2026-10-04 coverageBQ ----
-
-    // Conversion matrix. Review after review found a value shape crossing two conversion rules (a type variable bound to a
-    // text type, a typed-container property of a REPEATED STRUCT element bean, a record element, a STRUCT inside a REPEATED
-    // value without a schema, ...), each fixed where it was found. This runs every property kind - scalar (INT64 -> long /
-    // Long / BigDecimal, STRING -> String / StringBuilder / enum), binary (BYTES -> byte[] / ByteBuffer), temporal (TIMESTAMP
-    // -> Instant / Date / LocalDateTime, TIME -> java.sql.Time / LocalTime, DATE -> LocalDate), STRUCT bean (with TIMESTAMP,
-    // BYTES and nested STRUCT fields) and typed container (STRUCT -> Map<String, Long> / List<Long>, REPEATED INT64 ->
-    // List<Long>) - in every position: plain property; type variable bound by a parameterized property (Box<X>); type
-    // variable bound by a subclass (XBox extends Box<X>) as a property and as the row; REPEATED element (List<X>, X[]);
-    // property of a REPEATED STRUCT element bean; REPEATED STRUCT generic element (List<Box<X>>, List<XBox>); record
-    // component (record as the row, as a STRUCT property and as a List<record> element). Each runs over both payload shapes
-    // (as the BigQuery client decodes them - REPEATED values and every record schema-less - and hand-built - REPEATED values
-    // as plain Lists, records with their sub-schema attached) and four read paths (toEntity, the registered N.convert
-    // converter, toList and the bean-class Dataset), asserting the exact Java type and value of every cell. Mismatches are
-    // collected so one run reports every failing combination.
-    // Not representable, so excluded: a primitive long as a type argument (Box<X>, XBox, List<X>, List<Box<X>>, List<XBox>),
-    // and a REPEATED column as the element of a REPEATED column (BigQuery has no ARRAY<ARRAY<...>>: the REPEATED INT64 ->
-    // List<Long> kind is not a List<X> / X[] element).
-    // 208 combinations x 2 shapes x 4 paths = 1664 checks. On the earlier code 1086 fail; before the 2026-10-04 element-type fix 340; before the text type-variable
-    // fix 54. The matrix itself found the STRUCT -> List<Long> kind as a REPEATED element (List<List<Long>>, List<Long>[]):
-    // the element was unwrapped as a Map and rejected by the element codec (also in earlier versions) - fixed in convertRepeatedValue,
-    // see testRepeatedStructIntoCollectionOrArrayElementsReadsFieldValueLists_coverageBQ.
+    // Conversion matrix: runs every property kind (scalar, binary, temporal, STRUCT bean, typed container) in every position
+    // (plain property, Box<X>, XBox subclass, REPEATED element, REPEATED STRUCT element bean, generic element, record component)
+    // across both SDK-shaped and hand-built payloads and all four read paths (toEntity, N.convert, toList, extractData).
     @Test
-    public void testConversionMatrix_coverageBQ() throws Exception {
+    public void testConversionMatrix() throws Exception {
         final java.time.Instant instant = java.time.Instant.ofEpochSecond(1_718_900_000L, 123_456_000L);
         final FixBqLoc loc = new FixBqLoc();
         loc.setLat(37.5);
@@ -201,7 +181,7 @@ public class BigQueryMappingMatrixTest extends BigQueryExecutorTestSupport {
     // shares convertRepeatedValue: toEntity, list rows, the bean-class Dataset, single-value reads and typed array rows; both
     // payload shapes. Pins: Object, Map and raw-List element targets keep the Map elements. RED on the earlier code.
     @Test
-    public void testRepeatedStructIntoCollectionOrArrayElementsReadsFieldValueLists_coverageBQ() throws Exception {
+    public void testRepeatedStructIntoCollectionOrArrayElementsReadsFieldValueLists() throws Exception {
         final FieldList ab = FieldList.of(Field.of("a", StandardSQLTypeName.INT64), Field.of("b", StandardSQLTypeName.INT64));
         final List<Field> columns = new ArrayList<>();
 
@@ -267,7 +247,7 @@ public class BigQueryMappingMatrixTest extends BigQueryExecutorTestSupport {
     // by queryForSingleValue converts its components; both payload shapes. RED on the earlier code (the JSON codec handed the
     // epoch-seconds text to the element, the client shape had no schema, and the record failed "argument type mismatch").
     @Test
-    public void testRepeatedStructBeanAndRecordArraysOutsideBeanProperties_coverageBQ() throws Exception {
+    public void testRepeatedStructBeanAndRecordArraysOutsideBeanProperties() throws Exception {
         final FieldList visitFields = verifyVisitFields();
         final FieldList fields = FieldList.of(verifyRepeatedStruct("visits", visitFields));
         final FieldList structFields = FieldList.of(fixBq2Struct("visit", visitFields));
@@ -306,7 +286,7 @@ public class BigQueryMappingMatrixTest extends BigQueryExecutorTestSupport {
     // Object[] single value and the raw (null-class) Dataset flatten a STRUCT that carries no schema. A FieldValueList target
     // keeps the raw record (pin). RED on the earlier code ("No schema is attached ...").
     @Test
-    public void testStructColumnSchemaThreadedIntoScalarObjectArrayAndRawDatasetReads_coverageBQ() throws Exception {
+    public void testStructColumnSchemaThreadedIntoScalarObjectArrayAndRawDatasetReads() throws Exception {
         // STRUCT<tags ARRAY<STRING>>: the client attaches the schema of a top-level STRUCT, not of the REPEATED value in it
         final FieldList tagsSub = FieldList.of(fixBqRepeatedField("tags", StandardSQLTypeName.STRING));
         final FieldList wrapField = FieldList.of(fixBq2Struct("wrap", tagsSub));
@@ -346,7 +326,7 @@ public class BigQueryMappingMatrixTest extends BigQueryExecutorTestSupport {
     // converter of a one-column row, queryForSingleNonNull, stream rows, and a REPEATED TIME read as Time[] by
     // queryForSingleValue. RED on the earlier code (the java.sql.Time conversion rejected the fractional seconds).
     @Test
-    public void testTimeCellOnConverterNonNullStreamAndArraySingleValuePaths_coverageBQ() throws Exception {
+    public void testTimeCellOnConverterNonNullStreamAndArraySingleValuePaths() throws Exception {
         final long expectedMillis = java.sql.Time.valueOf(java.time.LocalTime.of(16, 13, 20)).getTime() + 123;
         final FieldList fields = FieldList.of(Field.of("open_at", StandardSQLTypeName.TIME));
         final FieldValueList row = FieldValueList.of(Arrays.asList(verifyCell("16:13:20.123456")), fields);
@@ -369,7 +349,7 @@ public class BigQueryMappingMatrixTest extends BigQueryExecutorTestSupport {
     // bean property and a REPEATED STRUCT element bean (readBean), an Object[] row and a single-value read - instead of
     // failing with an index error (toEntity) or dropping the extra value (array rows). RED on the earlier code ("No schema is attached").
     @Test
-    public void testThreadedStructSchemaWidthMismatchReportsFieldCounts_coverageBQ() throws Exception {
+    public void testThreadedStructSchemaWidthMismatchReportsFieldCounts() throws Exception {
         final FieldList fields = FieldList
                 .of(fixBq2Struct("home", FieldList.of(Field.of("city", StandardSQLTypeName.STRING), fixBq2Struct("loc", fixBqLocFields()))));
         final FieldValueList row = FieldValueList

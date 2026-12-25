@@ -1,5 +1,6 @@
 package com.landawn.abacus.da;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -46,14 +47,20 @@ import org.mockito.Mockito;
 import com.landawn.abacus.annotation.Column;
 import com.landawn.abacus.annotation.JsonXmlConfig;
 import com.landawn.abacus.annotation.JsonXmlField;
+import com.landawn.abacus.da.BoundedBeanFixtures.Address;
+import com.landawn.abacus.da.BoundedBeanFixtures.BoundedList;
+import com.landawn.abacus.da.BoundedBeanFixtures.BoundedOuter;
+import com.landawn.abacus.da.BoundedBeanFixtures.Box;
+import com.landawn.abacus.da.BoundedBeanFixtures.Holder;
+import com.landawn.abacus.da.BoundedBeanFixtures.Root;
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.parser.JsonDeserConfig;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.type.AbstractType;
 import com.landawn.abacus.type.Type;
+import com.landawn.abacus.type.TypeFactory;
 import com.landawn.abacus.util.Fraction;
 import com.landawn.abacus.util.HBaseColumn;
-import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.ImmutableBiMap;
 import com.landawn.abacus.util.ImmutableCollection;
 import com.landawn.abacus.util.N;
@@ -63,132 +70,10 @@ import com.landawn.abacus.util.u.Nullable;
 class TypedJsonTest {
     private static final String EXACT = "9007199254740993.1234567890";
     private static final BigDecimal DECIMAL = new BigDecimal(EXACT);
+    private static final Map<String, BiFunction<String, Type<?>, Object>> READERS = Map.of("read", TypedJson::read, "readStored", TypedJson::readStored,
+            "readExact", TypedJson::readExact);
 
-    @Test
-    void immutableContainersKeepTheirSerializedEncounterOrderWithinKeys() {
-        final String entry = "{\"z\":1,\"a\":2,\"q\":3}";
-        final String members = "[15,11,2,4]";
-        final var map = (Map<?, ?>) TypedJson.readExact(entry, Type.of("ImmutableMap<String,Integer>"));
-        final var set = (Set<?>) TypedJson.readExact(members, Type.of("ImmutableSet<Integer>"));
-        assertEquals(List.of("z", "a", "q"), List.copyOf(map.keySet()));
-        assertEquals(List.of(15, 11, 2, 4), List.copyOf(set));
-        assertThrows(UnsupportedOperationException.class, map::clear);
-        assertThrows(UnsupportedOperationException.class, set::clear);
-        final String nested = "{\"k\":[" + entry + "]}";
-        final var outer = (Map<?, ?>) TypedJson.readExact(nested, Type.of("Map<String,ImmutableSet<ImmutableMap<String,Integer>>>"));
-        assertEquals(List.of("z", "a", "q"), List.copyOf(((Map<?, ?>) ((Set<?>) outer.get("k")).iterator().next()).keySet()));
-    }
-
-    @Test
-    void untypedSetKeysDistinguishBareNonfiniteValuesFromQuotedText() {
-        final String text = "[NaN,\"NaN\",Infinity,\"Infinity\",-Infinity,\"-Infinity\"]";
-        final var expected = List.of(Double.NaN, "NaN", Double.POSITIVE_INFINITY, "Infinity", Double.NEGATIVE_INFINITY, "-Infinity");
-        for (final String name : List.of("Set<Object>", "ImmutableSet<Object>", "java.util.SequencedSet<Object>")) {
-            final Type<?> type = Type.of(name);
-            assertEquals(expected, List.copyOf((Set<?>) TypedJson.readStored(text, type)));
-            assertEquals(expected, List.copyOf((Set<?>) TypedJson.readExact(text, type)));
-        }
-    }
-
-    @Test
-    void ordinaryStoredValuesKeepTheJsonKindOfNonFiniteNumbers() {
-        final String json = "[NaN,\"NaN\",Infinity,\"Infinity\",-Infinity,\"-Infinity\"]";
-        final var expected = List.of(Double.NaN, "NaN", Double.POSITIVE_INFINITY, "Infinity", Double.NEGATIVE_INFINITY, "-Infinity");
-        assertEquals(expected, TypedJson.readStored(json, Type.of("List<Object>")));
-        assertArrayEquals(expected.toArray(), (Object[]) TypedJson.readStored(json, Type.of(Object[].class)));
-        assertEquals(expected.stream().map(Optional::of).toList(), TypedJson.readStored(json, Type.of("List<java.util.Optional<Object>>")));
-        assertEquals(Map.of(1, Double.NaN, 2, "NaN"), TypedJson.readStored("{\"1\":NaN,\"2\":\"NaN\"}", Type.of("Map<Integer,Object>")));
-        assertEquals(Map.of("values", expected), TypedJson.readStored("{\"values\":" + json + "}", Type.of("Map<String,Object>")));
-        assertEquals("NaN", StoredJson.parse("NaN").scalar());
-        assertEquals(expected, TypedJson.readStored(json.substring(1, json.length() - 1), Type.of("List<Object>")));
-        assertTrue(TypedJson.requiresStoredRead(Type.of("List<Object>"), json));
-        assertFalse(TypedJson.requiresStoredRead(Type.of("List<Object>"), "[\"NaN\",\"Infinity\"]"));
-    }
-
-    @Test
-    void valuesOfBidirectionalMapsAreKeysInTheInverseMap() {
-        final BigDecimal scaled = new BigDecimal("1.00");
-        for (final String cls : List.of("BiMap", "ImmutableBiMap")) {
-            final Type<?> type = Type.of(cls + "<String,Number>");
-            final String text = "{\"a\":1.0,\"b\":1.00}";
-            assertEquals(Map.of("a", 1d, "b", scaled), TypedJson.readStored(text, type));
-            assertEquals(Map.of("a", 1d, "b", scaled), TypedJson.readExact(text, type));
-            assertThrows(IllegalArgumentException.class, () -> TypedJson.readStored("{\"a\":1.00,\"b\":1.00}", type));
-            final var nested = Type.of("List<" + cls + "<String,List<Number>>>");
-            assertEquals(List.of(Map.of("a", List.of(1d), "b", List.of(scaled))), TypedJson.readStored("[{\"a\":[1.0],\"b\":[1.00]}]", nested));
-        }
-    }
-
-    @Test
-    void untypedOptionalKeysKeepEachJsonKindIncludingQuotedContainerText() {
-        final Type<?> type = Type.of("List<java.util.Optional<Object>>");
-        final String text = "[[1.00],\"[1.00]\",true,\"true\",1.00,\"1.00\",null]";
-        final BigDecimal scaled = new BigDecimal("1.00");
-        assertEquals(List.of(Optional.of(List.of(scaled)), Optional.of("[1.00]"), Optional.of(true), Optional.of("true"), Optional.of(scaled),
-                Optional.of("1.00"), Optional.empty()), TypedJson.readExact(text, type));
-
-        final var strings = Type.of("Map<Object,String>");
-        assertEquals(Map.of("a", "[1,2]"), TypedJson.readStored("{\"a\":\"[1,2]\"}", strings));
-        assertEquals(Map.of("a", "[1,2]"), TypedJson.readExact("{\"a\":\"[1,2]\"}", strings));
-    }
-
-    public record Indexed<T>(@Column(name = "n") T count, @JsonXmlField(numberFormat = "#,##0.00") Number total, String name,
-            @JsonXmlField(direction = JsonXmlField.Direction.SERIALIZE_ONLY) Long skipped) {
-    }
-
-    @Test
-    void anIndexedObjectDecoderReceivesAliasesAndResolvedTypesInSourceOrder() {
-        final var seen = new ArrayList<String>();
-        final var reader = TypedJson.forCells(new RecordingAdapter(String.class, seen));
-        final Type<?> type = Type.of(Indexed.class.getName() + "<Long>");
-        final StoredJson row = StoredJson.parse("{\"n\":1, \"total\":\"1,234.00\", \"name\":\"elm\", \"skipped\":5, \"count\":3, \"n\":4e0}");
-        final var fields = new ArrayList<String>();
-        final var owner = ParserUtil.getBeanInfo(type.reflectType());
-        final var result = reader.readObject(row, type, (key, value, property) -> {
-            final Type<?> target = property.jsonXmlType;
-            fields.add(key);
-            if (TypedJson.hasFormat(owner, property)) {
-                assertEquals(new BigDecimal("1234.00"), TypedJson.parseNumberProperty(owner, property, value.text()));
-                return reader.decodeProperty(owner, property, value.text());
-            }
-            assertNull(TypedJson.parseNumberProperty(owner, property, value.text()));
-            if (target.javaType() == Long.class) {
-                return value.longValueExact();
-            }
-            return reader.readToken(value, target);
-        });
-
-        assertEquals(new Indexed<>(4L, 1234L, "ELM", null), result);
-        assertEquals(List.of("n", "total", "name", "count", "n"), fields);
-        assertEquals(List.of("elm"), seen);
-        assertThrows(IllegalArgumentException.class, () -> reader.readObject(StoredJson.parse("[]"), type, null));
-    }
-
-    public record Composite(String code, Number amount) {
-    }
-
-    private record RecordingAdapter(Class<?> selected, List<String> seen) implements TypedJson.Adapter {
-        @Override
-        public boolean handles(final Type<?> type) {
-            return type.isBean() || type.javaType() == selected;
-        }
-
-        @Override
-        public Object readScalar(final String text, final Type<?> type, final boolean key) {
-            assertEquals(selected, type.javaType());
-            seen.add(text);
-            if (selected == Composite.class) {
-                final String[] fields = N.fromJson(text, String[].class);
-                return new Composite(fields[0], new BigDecimal(fields[1]));
-            }
-            return selected == Number.class ? new BigDecimal(text) : text.toUpperCase(java.util.Locale.ROOT);
-        }
-
-        @Override
-        public void checkSet(final StoredJson input, final BitSet omitted, final Type<?> type) {
-            throw new AssertionError("No set conversion expected");
-        }
-    }
+    // ---- withAdapter / forCells / decode ----------------------------------------------------------------------------
 
     @Test
     void anAdapterCanReadALegacyTupleInPlaceOfTheDeclaredBean() {
@@ -238,7 +123,273 @@ class TypedJsonTest {
         assertEquals(new Composite("abcd", 1.0d), TypedJson.readStored(json, type));
     }
 
-    public record PriceHistory(HBaseColumn<Number> price, Optional<HBaseColumn<Number>> latest, List<HBaseColumn<Number>> values) {
+    @Test
+    void adapterDecoderReceivesOnlySelectedNonNullValuesInWireOrder() {
+        final List<String> seen = new ArrayList<>();
+        final String text = "{\"raw_value\":1,\"reading\":null,\"unknown\":4,\"raw_value\":\"" + EXACT + "\"}";
+        final var reader = TypedJson.withAdapter(new RecordingAdapter(Number.class, seen));
+        final var row = reader.decode(text, Type.of(Metric.class), false);
+
+        assertEquals(List.of("1", EXACT), seen);
+        assertEquals(new Metric(DECIMAL), row);
+    }
+
+    @Test
+    void anAdapterStillReceivesPlainScalarElements() {
+        final List<String> seen = new ArrayList<>();
+        final var reader = TypedJson.withAdapter(new RecordingAdapter(String.class, seen));
+        assertEquals(new Codes(List.of("AB", "CD"), List.of(1, 2)), reader.decode("{\"codes\":[\"ab\",\"cd\"],\"counts\":[1,2]}", Type.of(Codes.class)));
+        assertEquals(List.of("ab", "cd"), seen);
+        assertEquals(new Codes(List.of("ab", "cd"), List.of(1, 2)), TypedJson.readStored("{\"codes\":[\"ab\",\"cd\"],\"counts\":[1,2]}", Type.of(Codes.class)));
+    }
+
+    // ---- checkSingletonTarget / singletonTarget / singleton promotion -----------------------------------------------
+
+    @Test
+    void singletonTargetDistinguishesFiniteNestedArgumentsFromAnExpandingType() {
+        final var layers = ParserUtil.getBeanInfo(AmountLayers.class).getPropInfo("layers").jsonXmlType;
+        assertEquals(Number.class, TypedJson.singletonTarget(layers).javaType());
+        assertEquals(long.class, TypedJson.singletonTarget(Type.of("List<JdkOptional<long[]>>")).javaType());
+        assertEquals(String.class, TypedJson.singletonTarget(Type.of("Iterable<String>")).javaType());
+        assertNull(TypedJson.singletonTarget(null));
+        assertNull(TypedJson.singletonTarget(Type.of(Tree.class)));
+
+        final var growing = Type.of(Expanding.class.getName() + "<Long>");
+        assertNull(TypedJson.singletonTarget(growing));
+        assertThrows(IllegalArgumentException.class, () -> TypedJson.checkSingletonTarget(growing));
+    }
+
+    @Test
+    void scalarCollectionMembersStillUseInheritedArgumentsAndNumberInference() {
+        final String json = "{\"counts\":[7,\"8\"],\"values\":[" + EXACT + "]}";
+        for (final boolean stored : List.of(false, true)) {
+            final var type = Type.of(SingletonFields.class);
+            final var bean = (SingletonFields) (stored ? TypedJson.readStored(json, type) : TypedJson.read(json, type));
+            assertEquals(List.of(List.of(7L), List.of(8L)), bean.counts());
+            assertEquals(List.of(Optional.of(List.of(DECIMAL))), bean.values());
+        }
+        assertEquals(List.of(List.of(DECIMAL)), TypedJson.readStored(EXACT, Type.of("List<List<Number>>")));
+        assertEquals(List.of(List.of(DECIMAL)), TypedJson.readStored("[" + EXACT + "]", Type.of("List<List<Number>>")));
+    }
+
+    @Test
+    void singletonPromotionCanReachTheSameCollectionClassThroughAnArrayArgument() {
+        final var result = (AmountLayers) TypedJson.readStored("{\"layers\":" + EXACT + "}", Type.of(AmountLayers.class));
+        final Nested<Number>[][] grid = result.layers().getFirst().getFirst();
+        assertEquals(1, grid.length);
+        assertEquals(1, grid[0].length);
+        assertEquals(List.of(List.of(DECIMAL)), grid[0][0]);
+    }
+
+    @Test
+    void promotingAScalarToASingletonCannotLoopThroughRecursiveTypes() {
+        final var tree = Type.of(Tree.class);
+        assertThrows(IllegalArgumentException.class, () -> TypedJson.readStored("7", tree));
+        assertThrows(IllegalArgumentException.class, () -> TypedJson.read("[7]", tree));
+        assertThrows(IllegalArgumentException.class, () -> TypedJson.readStored("{\"trees\":[7]}", Type.of(SingletonFields.class)));
+        final var nested = Type.of("List<List<Number>>");
+        assertEquals(List.of(List.of(7)), TypedJson.readStored("[7]", nested));
+    }
+
+    @Test
+    void selfBoundedElementsAcceptFiniteArraysButCannotConsumeAScalar() {
+        final Type<?> tree = Type.of(BoundedTree.class);
+        assertNull(TypedJson.singletonTarget(tree));
+        assertThrows(IllegalArgumentException.class, () -> TypedJson.readStored("[7]", tree));
+        final var result = (BoundedTree<?>) TypedJson.readStored("[[[]],[]]", tree);
+        assertEquals(List.of(List.of(List.of()), List.of()), result);
+    }
+
+    // ---- readExact --------------------------------------------------------------------------------------------------
+
+    @Test
+    void immutableContainersKeepTheirSerializedEncounterOrderWithinKeys() {
+        final String entry = "{\"z\":1,\"a\":2,\"q\":3}";
+        final String members = "[15,11,2,4]";
+        final var map = (Map<?, ?>) TypedJson.readExact(entry, Type.of("ImmutableMap<String,Integer>"));
+        final var set = (Set<?>) TypedJson.readExact(members, Type.of("ImmutableSet<Integer>"));
+        assertEquals(List.of("z", "a", "q"), List.copyOf(map.keySet()));
+        assertEquals(List.of(15, 11, 2, 4), List.copyOf(set));
+        assertThrows(UnsupportedOperationException.class, map::clear);
+        assertThrows(UnsupportedOperationException.class, set::clear);
+        final String nested = "{\"k\":[" + entry + "]}";
+        final var outer = (Map<?, ?>) TypedJson.readExact(nested, Type.of("Map<String,ImmutableSet<ImmutableMap<String,Integer>>>"));
+        assertEquals(List.of("z", "a", "q"), List.copyOf(((Map<?, ?>) ((Set<?>) outer.get("k")).iterator().next()).keySet()));
+    }
+
+    @Test
+    void structuredKeysRetainSignificantTrailingZerosThroughMapsAndWrappers() {
+        final var key = (Key) TypedJson.readExact("""
+                {"numbers":[1.00, 1.0, 1, -0.0, 1E+8], "values":{"1.0":2.000, "1.00":3.000}, "wrapped":[4.000, null]}
+                """, Type.of(Key.class));
+
+        assertEquals(List.of(new BigDecimal("1.00"), 1.0d, 1, -0.0d, new BigDecimal("1E+8")), key.numbers());
+        assertEquals(List.of(1.0d, new BigDecimal("1.00")), List.copyOf(key.values().keySet()));
+        assertEquals(List.of(new BigDecimal("2.000"), new BigDecimal("3.000")), List.copyOf(key.values().values()));
+        assertEquals(List.of(Optional.of(new BigDecimal("4.000")), Optional.empty()), key.wrapped());
+        assertEquals(new BigDecimal("1.00"), TypedJson.readExact("1.00", Type.of(Number.class)));
+
+        // Non-key fields keep ordinary Number inference. Reading a key must not change cached metadata for later rows.
+        assertEquals(List.of(1.0d), read("[1.00]", "values"));
+        assertThrows(IllegalArgumentException.class, () -> read("{\"1.00\":1,\"1.0\":2}", "prices"));
+        assertThrows(IllegalArgumentException.class, () -> TypedJson.readExact("{\"01\":1,\"1\":2}", Type.of("Map<Integer, Integer>")));
+    }
+
+    @Test
+    void unorderedInterfaceKeysRetainSourceOrderAtEveryContainerDepth() {
+        final String text = """
+                {"groups":[{"z":[15, 2, 1], "a":[7, 3]}], "labels":{"t":"1", "b":"2"}}
+                """;
+        final var row = (OrderedKey) TypedJson.readExact(text, Type.of(OrderedKey.class));
+        final var group = row.groups().getFirst();
+        assertEquals(List.of("z", "a"), List.copyOf(group.keySet()));
+        assertEquals(List.of(15L, 2L, 1L), List.copyOf(group.get("z")));
+        assertEquals(List.of(7L, 3L), List.copyOf(group.get("a")));
+        assertEquals(List.of("t", "b"), List.copyOf(row.labels().keySet()));
+    }
+
+    @Test
+    void concreteKeyDeclarationsRetainSourceOrderWhenTheyAcceptLinkedContainers() {
+        final String json = """
+                {"labels": {"z": 7, "a": 2}, "numbers": [15, 3], "days": ["MONDAY", "FRIDAY"]}
+                """.strip();
+        final var key = (ConcreteKey) TypedJson.readExact(json, Type.of(ConcreteKey.class));
+        assertEquals(json, N.toJson(key));
+        assertEquals(EnumSet.of(java.time.DayOfWeek.MONDAY, java.time.DayOfWeek.FRIDAY), key.days());
+        assertTrue(((ConcreteKey) TypedJson.readExact("{\"days\":[]}", Type.of(ConcreteKey.class))).days().isEmpty());
+    }
+
+    @Test
+    void keyReadsRestoreSpecialNumbersInPlainAndWrappedPositions() {
+        final var number = Type.of(Number.class);
+        final var wrapped = Type.of("java.util.Optional<Number>");
+        for (final Double special : List.of(Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY)) {
+            assertEquals(special, TypedJson.readExact(special.toString(), number));
+            assertEquals(java.util.Optional.of(special), TypedJson.readExact(special.toString(), wrapped));
+        }
+        assertEquals(List.of(Double.NEGATIVE_INFINITY, Double.NaN), TypedJson.readExact("[\"-Infinity\", \"NaN\"]", Type.of("List<Number>")));
+        assertThrows(NumberFormatException.class, () -> TypedJson.read("NaN", number));
+        assertThrows(NumberFormatException.class, () -> TypedJson.readExact("nan", number));
+    }
+
+    @Test
+    void keyReadsPreserveUntypedTokenKindsAndNestedEntryOrder() {
+        final String text = """
+                {"z": [3.00, "3.00", true, "true", null, "null"], "a": {"z": "007", "b": 2.00}}
+                """.strip();
+        final var decoded = (Map<?, ?>) TypedJson.readExact(text, Type.of(Map.class));
+        assertEquals(List.of("z", "a"), List.copyOf(decoded.keySet()));
+        assertEquals(Arrays.asList(new BigDecimal("3.00"), "3.00", true, "true", null, "null"), decoded.get("z"));
+        assertEquals(List.of("z", "b"), List.copyOf(((Map<?, ?>) decoded.get("a")).keySet()));
+        assertEquals(text, N.toJson(decoded));
+    }
+
+    @Test
+    void untypedMapKeysRetainStructuredAndQuotedFormsEvenWhenTheirTextMatches() {
+        final Map<Object, Object> original = new LinkedHashMap<>();
+        original.put(List.of(DECIMAL), "a");
+        original.put("[" + EXACT + "]", "quoted");
+        original.put(List.of(new BigDecimal("1.00")), List.of(new BigDecimal("2.00")));
+        original.put(List.of(1.0d), null);
+        original.put(Map.of("a", DECIMAL), Map.of("v", "true"));
+
+        final String text = N.stringOf(original);
+        final var decoded = (Map<?, ?>) TypedJson.readExact(text, Type.of(Map.class));
+        assertEquals(original, decoded);
+        assertEquals(text, N.stringOf(decoded));
+        assertEquals(Map.of("[1.0]", "value"), TypedJson.readExact("{\"[1.0]\":\"value\"}", Type.of(Map.class)));
+    }
+
+    @Test
+    void untypedOptionalKeysKeepEachJsonKindIncludingQuotedContainerText() {
+        final Type<?> type = Type.of("List<java.util.Optional<Object>>");
+        final String text = "[[1.00],\"[1.00]\",true,\"true\",1.00,\"1.00\",null]";
+        final BigDecimal scaled = new BigDecimal("1.00");
+        assertEquals(List.of(Optional.of(List.of(scaled)), Optional.of("[1.00]"), Optional.of(true), Optional.of("true"), Optional.of(scaled),
+                Optional.of("1.00"), Optional.empty()), TypedJson.readExact(text, type));
+
+        final var strings = Type.of("Map<Object,String>");
+        assertEquals(Map.of("a", "[1,2]"), TypedJson.readStored("{\"a\":\"[1,2]\"}", strings));
+        assertEquals(Map.of("a", "[1,2]"), TypedJson.readExact("{\"a\":\"[1,2]\"}", strings));
+    }
+
+    @Test
+    void readExactHandlesTopLevelObjectAndPlainTextConsistentlyWithReadStored() {
+        assertEquals("[hello", TypedJson.readExact("[hello", Type.of(Object.class)));
+        assertEquals("[1.00]", TypedJson.readExact("[1.00]", Type.of(Object.class)));
+        assertEquals(Optional.of("[hello"), TypedJson.readExact("[hello", Type.of("java.util.Optional<Object>")));
+        assertEquals("It's NaN", TypedJson.readStored("It's NaN", Type.of(Object.class)));
+        assertFalse(TypedJson.requiresStoredRead(Type.of("List<String>"), "It's NaN"));
+    }
+
+    // ---- readStored -------------------------------------------------------------------------------------------------
+
+    @Test
+    void untypedSetKeysDistinguishBareNonfiniteValuesFromQuotedText() {
+        final String text = "[NaN,\"NaN\",Infinity,\"Infinity\",-Infinity,\"-Infinity\"]";
+        final var expected = List.of(Double.NaN, "NaN", Double.POSITIVE_INFINITY, "Infinity", Double.NEGATIVE_INFINITY, "-Infinity");
+        for (final String name : List.of("Set<Object>", "ImmutableSet<Object>", "java.util.SequencedSet<Object>")) {
+            final Type<?> type = Type.of(name);
+            assertEquals(expected, List.copyOf((Set<?>) TypedJson.readStored(text, type)));
+            assertEquals(expected, List.copyOf((Set<?>) TypedJson.readExact(text, type)));
+        }
+    }
+
+    @Test
+    void ordinaryStoredValuesKeepTheJsonKindOfNonFiniteNumbers() {
+        final String json = "[NaN,\"NaN\",Infinity,\"Infinity\",-Infinity,\"-Infinity\"]";
+        final var expected = List.of(Double.NaN, "NaN", Double.POSITIVE_INFINITY, "Infinity", Double.NEGATIVE_INFINITY, "-Infinity");
+        assertEquals(expected, TypedJson.readStored(json, Type.of("List<Object>")));
+        assertArrayEquals(expected.toArray(), (Object[]) TypedJson.readStored(json, Type.of(Object[].class)));
+        assertEquals(expected.stream().map(Optional::of).toList(), TypedJson.readStored(json, Type.of("List<java.util.Optional<Object>>")));
+        assertEquals(Map.of(1, Double.NaN, 2, "NaN"), TypedJson.readStored("{\"1\":NaN,\"2\":\"NaN\"}", Type.of("Map<Integer,Object>")));
+        assertEquals(Map.of("values", expected), TypedJson.readStored("{\"values\":" + json + "}", Type.of("Map<String,Object>")));
+        assertEquals("NaN", StoredJson.parse("NaN").scalar());
+        assertEquals(expected, TypedJson.readStored(json.substring(1, json.length() - 1), Type.of("List<Object>")));
+        assertTrue(TypedJson.requiresStoredRead(Type.of("List<Object>"), json));
+        assertFalse(TypedJson.requiresStoredRead(Type.of("List<Object>"), "[\"NaN\",\"Infinity\"]"));
+    }
+
+    @Test
+    void nestedSingletonNonFiniteNumbersAreDoublesLikeExplicitArrays() {
+        final List<Object> special = List.of(Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY);
+        final List<String> spellings = List.of("NaN", "Infinity", "-Infinity");
+        for (int i = 0; i < spellings.size(); i++) {
+            final String token = spellings.get(i);
+            final Object value = special.get(i);
+            for (final String container : List.of("List<Object>", "java.util.Collection<Object>", "Set<Object>")) {
+                final Type<?> type = Type.of("Map<String," + container + ">");
+                final Map<?, ?> bracketed = (Map<?, ?>) TypedJson.readStored("{\"a\":[" + token + "]}", type);
+                final Map<?, ?> singleton = (Map<?, ?>) TypedJson.readStored("{\"a\":" + token + "}", type);
+                assertEquals(List.of(value), List.copyOf((java.util.Collection<?>) bracketed.get("a")), container + " " + token);
+                assertEquals(List.of(value), List.copyOf((java.util.Collection<?>) singleton.get("a")), container + " " + token);
+            }
+            final Map<?, ?> array = (Map<?, ?>) TypedJson.readStored("{\"a\":" + token + "}", Type.of("Map<String,Object[]>"));
+            assertArrayEquals(new Object[] { value }, (Object[]) array.get("a"), token);
+
+            assertEquals(List.of(List.of(value), List.of(value)), TypedJson.readStored("[[" + token + "]," + token + "]", Type.of("List<List<Object>>")));
+            assertEquals(List.of(List.of(value)), TypedJson.readStored(token, Type.of("List<List<Object>>")));
+            assertEquals(List.of(List.of(value)), TypedJson.readExact(token, Type.of("List<List<Object>>")));
+        }
+
+        // Quoted spellings remain text, and the ordinary reader keeps the codec's text reading.
+        assertEquals(Map.of("a", List.of("NaN")), TypedJson.readStored("{\"a\":\"NaN\"}", Type.of("Map<String,List<Object>>")));
+        assertEquals(Map.of("a", List.of("NaN")), TypedJson.read("{\"a\":NaN}", Type.of("Map<String,List<Object>>")));
+        assertEquals(List.of(List.of("NaN")), TypedJson.read("[NaN]", Type.of("List<List<Object>>")));
+    }
+
+    @Test
+    void valuesOfBidirectionalMapsAreKeysInTheInverseMap() {
+        final BigDecimal scaled = new BigDecimal("1.00");
+        for (final String cls : List.of("BiMap", "ImmutableBiMap")) {
+            final Type<?> type = Type.of(cls + "<String,Number>");
+            final String text = "{\"a\":1.0,\"b\":1.00}";
+            assertEquals(Map.of("a", 1d, "b", scaled), TypedJson.readStored(text, type));
+            assertEquals(Map.of("a", 1d, "b", scaled), TypedJson.readExact(text, type));
+            assertThrows(IllegalArgumentException.class, () -> TypedJson.readStored("{\"a\":1.00,\"b\":1.00}", type));
+            final var nested = Type.of("List<" + cls + "<String,List<Number>>>");
+            assertEquals(List.of(Map.of("a", List.of(1d), "b", List.of(scaled))), TypedJson.readStored("[{\"a\":[1.0],\"b\":[1.00]}]", nested));
+        }
     }
 
     @Test
@@ -286,6 +437,226 @@ class TypedJsonTest {
     }
 
     @Test
+    void untypedStoredMapKeysPreserveIdentityWithoutChangingValueInference() {
+        final Map<Object, Number> keys = new LinkedHashMap<>();
+        keys.put(List.of(new BigDecimal("1.00")), 3);
+        keys.put(List.of(1.0d), 4);
+        keys.put("[1.0]", 5);
+        keys.put(Map.of("key", DECIMAL), 6);
+        assertEquals(keys, TypedJson.readStored(N.stringOf(keys), Type.of("Map<Object, Number>")));
+        assertEquals(keys, TypedJson.readStored(N.stringOf(keys), Type.of(Map.class)));
+        assertEquals(Map.of(List.of(new BigDecimal("1.00")), 1.0d), TypedJson.readStored("{[1.00]:1.00}", Type.of("Map<Object, Number>")));
+    }
+
+    @Test
+    void nullKeysAreIndependentOfTheValueDecoder() {
+        final Map<Long, List<Number>> values = new LinkedHashMap<>();
+        values.put(null, List.of(DECIMAL));
+        values.put(4L, List.of(1));
+        assertEquals(values, TypedJson.readStored(N.stringOf(values), Type.of("Map<Long, List<Number>>")));
+        assertEquals(values, TypedJson.readExact(N.stringOf(values), Type.of("Map<Long, List<Number>>")));
+        assertEquals(Map.of("null", List.of(DECIMAL)), TypedJson.readStored("{\"null\":[" + EXACT + "]}", Type.of("Map<String, List<Number>>")));
+        assertThrows(NumberFormatException.class, () -> TypedJson.read(N.stringOf(values), Type.of("Map<Long, List<Number>>")));
+    }
+
+    @Test
+    void aStoredNullKeyStaysDistinctFromAListContainingNull() {
+        final Map<List<Number>, Integer> keys = new LinkedHashMap<>();
+        keys.put(null, 1);
+        keys.put(Collections.singletonList(null), 2);
+        keys.put(List.of(DECIMAL), 3);
+        assertStoredKeys(keys, Type.of("Map<List<Number>, Integer>"));
+        assertStoredKeys(keys, Type.of("Map<Iterable<Number>, Integer>"));
+    }
+
+    @Test
+    void aStoredNullKeyDoesNotCreateABeanArrayOrEmptyContainer() {
+        final var types = ParserUtil.getBeanInfo(Containers.class);
+        assertStoredKeys(Collections.singletonMap(null, "v"), types.getPropInfo("beanKeys").type);
+        assertStoredKeys(Collections.singletonMap(null, 1L), types.getPropInfo("mapKeys").type);
+        for (final String key : List.of("Set<Long>", "String[]", "int[]")) {
+            assertStoredKeys(Collections.singletonMap(null, 1), Type.of("Map<" + key + ", Integer>"));
+        }
+    }
+
+    @Test
+    void storedNullKeysWithUnambiguousScalarTypesAreNotPassedToTheLiteralCodec() {
+        for (final String key : List.of("Boolean", "Character", "java.util.UUID", "java.time.LocalDate", "java.time.Instant")) {
+            assertStoredKeys(Collections.singletonMap(null, 1), Type.of("Map<" + key + ", Integer>"));
+            assertStoredKeys(Map.of(Optional.empty(), 1), Type.of("Map<java.util.Optional<" + key + ">, Integer>"));
+        }
+    }
+
+    @Test
+    void storedNullNumericKeysRebuildTheirDeclaredWrappers() {
+        final Map<?, Integer> expected = Map.of(Optional.empty(), 1, Optional.of(3L), 2);
+        assertStoredKeys(expected, Type.of("Map<java.util.Optional<Long>, Integer>"));
+        assertStoredKeys(Map.of(u.Optional.empty(), 1), Type.of("Map<Optional<Long>, Integer>"));
+        assertStoredKeys(Map.of(java.util.OptionalInt.empty(), 1), Type.of("Map<java.util.OptionalInt, Integer>"));
+        assertStoredKeys(Map.of(u.OptionalDouble.empty(), 1), Type.of("Map<OptionalDouble, Integer>"));
+        assertStoredKeys(Map.of(Nullable.of(null), 1), Type.of("Map<Nullable<BigDecimal>, Integer>"));
+        assertStoredKeys(Map.of(com.landawn.abacus.util.Holder.of(Optional.empty()), 1), Type.of("Map<Holder<java.util.Optional<Long>>, Integer>"));
+        assertThrows(NumberFormatException.class, () -> TypedJson.read(N.stringOf(expected), Type.of("Map<java.util.Optional<Long>, Integer>")));
+    }
+
+    @Test
+    void storedNullStructuredKeysRetainOuterWrappers() {
+        final var beanKeys = ParserUtil.getBeanInfo(Containers.class).getPropInfo("wrappedKeys").type;
+        assertStoredKeys(Map.of(Optional.empty(), "none", Optional.of(new Metric(DECIMAL)), "metric"), beanKeys);
+        assertStoredKeys(Map.of(Optional.of(Optional.empty()), 1), Type.of("Map<java.util.Optional<java.util.Optional<List<Number>>>, Integer>"));
+        assertStoredKeys(Map.of(Nullable.of(null), 1), Type.of("Map<Nullable<List<Number>>, Integer>"));
+    }
+
+    @Test
+    void textCompatibleStoredKeysKeepTheLiteralNullSpelling() {
+        for (final String key : List.of("String", "Object", "CharSequence", "java.io.Serializable")) {
+            assertStoredKeys(Map.of("null", 1), Type.of("Map<" + key + ", Integer>"));
+            assertStoredKeys(Map.of(Optional.of("null"), 1), Type.of("Map<java.util.Optional<" + key + ">, Integer>"));
+        }
+        assertStoredKeys(Map.of(Nullable.of("null"), 1), Type.of("Map<Nullable<String>, Integer>"));
+    }
+
+    @Test
+    void storedNumbersKeepDistinctScalesWhereTheyDefineMembership() {
+        final String elements = "[1.0,1.00,1.000,1.0]";
+        final Set<Number> expected = Set.of(1.0d, new BigDecimal("1.00"), new BigDecimal("1.000"));
+        assertEquals(expected, TypedJson.readStored(elements, Type.of("Set<Number>")));
+        assertEquals(List.of(1.0d, 1.0d, 1.0d, 1.0d), TypedJson.readStored(elements, Type.of("List<Number>")));
+        assertEquals(Set.of(Optional.of(1.0d), Optional.of(new BigDecimal("1.00")), Optional.of(new BigDecimal("1.000"))),
+                TypedJson.readStored(elements, Type.of("Set<java.util.Optional<Number>>")));
+        final var map = (Map<?, ?>) TypedJson.readStored("{\"1.0\":1.00,\"1.00\":2.00,\"1.000\":3.00}", Type.of("Map<Number,Number>"));
+        assertEquals(expected, map.keySet());
+        assertEquals(2.0d, map.get(new BigDecimal("1.00")));
+        assertThrows(IllegalArgumentException.class, () -> TypedJson.readStored("{\"1\":1,\"01\":null}", Type.of("Map<Number,Number>")));
+        assertEquals(List.of(Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY),
+                TypedJson.readStored("[NaN,Infinity,-Infinity]", Type.of("List<Number>")));
+    }
+
+    @Test
+    void mapsInsideObjectSlotsKeepStructuredKeyScaleAndQuotedNames() {
+        final Map<Object, Integer> keys = new LinkedHashMap<>();
+        keys.put(List.of(new BigDecimal("1.00")), 2);
+        keys.put(List.of(new BigDecimal("1.000")), 3);
+        keys.put("[1.00]", 4);
+        final String text = N.stringOf(keys);
+        final String array = N.stringOf(List.of(keys, text));
+        final Type<?> generic = Type.of(Leaf.class.getName() + "<Object>");
+
+        // The literal copy beside the map must remain a string even though both look like JSON.
+        assertAll(() -> assertEquals(List.of(keys, text), TypedJson.readStored(array, Type.of("List<Object>"))),
+                () -> assertEquals(List.of(Optional.of(keys), Optional.of(text)), TypedJson.readStored(array, Type.of("List<java.util.Optional<Object>>"))),
+                () -> assertEquals(new Leaf<>(keys), TypedJson.readStored(N.stringOf(new Leaf<>(keys)), generic)),
+                () -> assertEquals(Map.of(7, keys), TypedJson.readStored(N.stringOf(Map.of(7, keys)), Type.of("Map<Integer,Object>"))));
+    }
+
+    @Test
+    void nestedSetsAndUntypedMapsParticipateInTheStoredReaderSelection() {
+        final BigDecimal a = new BigDecimal("1.00");
+        final BigDecimal b = new BigDecimal("1.000");
+        for (final String type : List.of("Set<Object>", "Set<java.util.Optional<Object>>", "List<Map<Object, String>>", "Map<String, Set<Object>>",
+                "Set<Map<String, Object>>", "List<BiMap<String,Object>>")) {
+            assertTrue(TypedJson.requiresTypedRead(Type.of(type)), type);
+        }
+        final Type<?> type = Type.of(Entries.class);
+        assertTrue(TypedJson.requiresTypedRead(type));
+        final String text = "{\"sets\":{\"x\":[1,\"1\",1.00,1.000]},\"data\":[{[1.00]:\"a\",[1.000]:\"b\"}]}";
+        final Entries expected = new Entries(Map.of("x", Set.of(1, "1", a, b)), List.of(Map.of(List.of(a), "a", List.of(b), "b")));
+        assertEquals(expected, TypedJson.readStored(text, type));
+        assertEquals(expected, TypedJson.readExact(text, type));
+        assertEquals(expected.sets(), TypedJson.readStored("{\"x\":[1,\"1\",1.00,1.000]}", Type.of("Map<String,Set<Object>>")));
+        assertEquals(Set.of(Map.of("x", a), Map.of("x", b)), TypedJson.readStored("[{\"x\":1.00},{\"x\":1.000}]", Type.of("Set<Map<String,Object>>")));
+        assertEquals(Set.of(Optional.of(a), Optional.of(b)), TypedJson.readStored("[1.00,1.000]", Type.of("Set<java.util.Optional<Object>>")));
+    }
+
+    @Test
+    void unquotedStringNamesAndTheirQuotedSpellingShareOneKey() {
+        final var type = Type.of("Map<Object,Long>");
+        for (final String json : List.of("{a:1,\"a\":2}", "{\"a\":1,a:2}")) {
+            assertEquals(Map.of("a", 2L), TypedJson.readStored(json, type));
+            assertEquals(Map.of("a", 2L), TypedJson.readExact(json, type));
+        }
+    }
+
+    @Test
+    void repeatedCompositeNamesKeepTheLastValueAndQuotedNamesStayLiteral() {
+        final var list = List.of(new BigDecimal("1.00"));
+        final String json = "{[1.00]:1,[1.00]:2,\"[1.00]\":3,1:4,\"1\":5,true:6,\"true\":7}";
+        final Map<Object, Integer> keys = Map.of(list, 2, "[1.00]", 3, 1, 4, "1", 5, true, 6, "true", 7);
+        final var wrapped = new LinkedHashMap<Optional<Object>, Integer>();
+        keys.forEach((key, value) -> wrapped.put(Optional.of(key), value));
+        for (final String valueType : List.of("Object", "Number", "Integer")) {
+            final Type<?> direct = Type.of("Map<Object," + valueType + ">");
+            final Type<?> optional = Type.of("Map<java.util.Optional<Object>," + valueType + ">");
+            assertEquals(keys, TypedJson.readStored(json, direct));
+            assertEquals(keys, TypedJson.readExact(json, direct));
+            assertEquals(wrapped, TypedJson.readStored(json, optional));
+            assertEquals(wrapped, TypedJson.readExact(json, optional));
+        }
+    }
+
+    @Test
+    void distinctNamesThatBecomeTheSameListKeyCannotOverwriteEachOther() {
+        final Type<?> type = Type.of("Map<List<Integer>, Number>");
+        assertEquals(Map.of(List.of(1), 2), TypedJson.readStored("{[1]:1,[1]:2}", type));
+        for (final String input : List.of("{[1]:null,\"[1]\":2}", "{[1]:1,[\"1\"]:2}")) {
+            assertThrows(IllegalArgumentException.class, () -> TypedJson.readStored(input, type), input);
+            assertThrows(IllegalArgumentException.class, () -> TypedJson.readExact(input, type), input);
+        }
+    }
+
+    @Test
+    void duplicateQuotedNamesAreComparedAfterEscapeDecoding() {
+        final String text = "{\"a\":1,\"\\u0061\":2,\"[1]\":3,\"\\u005b1]\":4}";
+        for (final String type : List.of("Object", "java.util.Optional<Object>", "Holder<Object>", "Nullable<Object>")) {
+            final Type<?> map = Type.of("Map<" + type + ",Integer>");
+            final String simple = "{\"a\":2,\"[1]\":4}";
+            assertEquals(TypedJson.readStored(simple, map), TypedJson.readStored(text, map));
+            assertEquals(TypedJson.readExact(simple, map), TypedJson.readExact(text, map));
+        }
+    }
+
+    @Test
+    void structuredMapKeysUseTheirDeclaredTypesBeforeAnyUntypedNumericConversion() {
+        final var metric = new Metric(DECIMAL);
+        final var amounts = List.of(DECIMAL, new BigDecimal("1.00"));
+        final var declarations = ParserUtil.getBeanInfo(Containers.class);
+        final Map<String, Map<?, ?>> cases = Map.of("beanKeys", Map.of(metric, "a"), "wrappedKeys", Map.of(Optional.of(metric), "a"), "listKeys",
+                Map.of(amounts, List.of(metric)), "mapKeys", Map.of(Map.of("v", DECIMAL), 4L));
+        for (final var sample : cases.entrySet()) {
+            final Type<?> type = declarations.getPropInfo(sample.getKey()).type;
+            final String text = N.stringOf(sample.getValue());
+            assertEquals(sample.getValue(), TypedJson.readExact(text, type), sample.getKey());
+            assertEquals(sample.getValue(), TypedJson.readStored(text, type), sample.getKey());
+        }
+        // The ordinary reader also retains significant digits, while keeping its default scale policy.
+        assertEquals(Map.of(metric, "a"), read(N.stringOf(Map.of(metric, "a")), "beanKeys"));
+        assertEquals(Map.of(Optional.of(metric), "b"), read(N.stringOf(Map.of(Optional.of(metric), "b")), "wrappedKeys"));
+        assertEquals(Map.of(List.of(DECIMAL, 1.0d), List.of(metric)), read(N.stringOf(Map.of(amounts, List.of(metric))), "listKeys"));
+    }
+
+    @Test
+    void shorthandMapKeysAndSetMembersPreserveNumericIdentity() {
+        final var first = List.of(new BigDecimal("1.00"));
+        final var second = List.of(new BigDecimal("1.000"));
+        final var set = Type.of("Set<List<Number>>");
+        assertEquals(Set.of(first, second), TypedJson.readStored("[1.00,1.000]", set));
+        assertEquals(Set.of(first, second), TypedJson.readStored("[\"1.00\",\"1.000\"]", set));
+        assertEquals(Map.of(first, 1, second, 2), TypedJson.readStored("{\"1.00\":1,\"1.000\":2}", Type.of("Map<List<Number>, Integer>")));
+        assertEquals(List.of(first), TypedJson.readExact("1.00", Type.of("List<List<Number>>")));
+    }
+
+    @Test
+    void unbracedFieldsUseTheDeclaredKeyAndValueTypes() {
+        assertThrows(IllegalArgumentException.class, () -> TypedJson.readStored("1:3,01:4", Type.of("Map<Long, Number>")));
+        assertEquals(Map.of("x", DECIMAL), TypedJson.readStored("x:" + EXACT, Type.of("Map<String, Number>")));
+        assertEquals(new Metric(DECIMAL), TypedJson.readStored("raw_value:" + EXACT, Type.of(Metric.class)));
+        assertEquals(Map.of(1L, new BigDecimal("1.000")), TypedJson.readExact("1:1.000", Type.of("Map<Long, Number>")));
+        assertEquals("x:" + EXACT, TypedJson.readStored("x:" + EXACT, Type.of(String.class)));
+    }
+
+    // ---- read -------------------------------------------------------------------------------------------------------
+
+    @Test
     void numericContainersRetainTypesAndEverySignificantDigit() {
         final String text = "[42, 9223372036854775808, -0.0, 0.1, " + EXACT + ", \"" + EXACT + "\", null, \"3/4\"]";
         final List<Number> expected = Arrays.asList(42, new BigInteger("9223372036854775808"), -0.0d, 0.1d, DECIMAL, DECIMAL, null, Fraction.of("3/4"));
@@ -325,9 +696,17 @@ class TypedJsonTest {
 
         final List<?> holders = (List<?>) read(text, "holders");
         assertNull(holders.get(0));
-        assertNull(((Holder<?>) holders.get(1)).value());
-        assertNull(((Holder<?>) holders.get(2)).value());
-        assertEquals(DECIMAL, ((Holder<?>) holders.get(3)).value());
+        assertNull(((com.landawn.abacus.util.Holder<?>) holders.get(1)).value());
+        assertNull(((com.landawn.abacus.util.Holder<?>) holders.get(2)).value());
+        assertEquals(DECIMAL, ((com.landawn.abacus.util.Holder<?>) holders.get(3)).value());
+    }
+
+    @Test
+    void nullLiteralDoesNotWrapIntoSingletonCollectionOrPresentOptional() {
+        assertNull(TypedJson.read("null", Type.of("TreeSet<Number>")));
+        assertNull(TypedJson.read("null", Type.of("List<Number>")));
+        assertEquals(Optional.empty(), TypedJson.read("null", Type.of("java.util.Optional<List<Number>>")));
+        assertNull(TypedJson.readStored("null", Type.of("TreeSet<String>")));
     }
 
     @Test
@@ -395,6 +774,29 @@ class TypedJsonTest {
     }
 
     @Test
+    void enumSetsUseTheirDeclaredElementClassAndRejectAnUnknownClass() {
+        final var days = ParserUtil.getBeanInfo(ConcreteKey.class).getPropInfo("days").jsonXmlType;
+        assertEquals(EnumSet.of(java.time.DayOfWeek.FRIDAY), TypedJson.read("[\"FRIDAY\",\"FRIDAY\"]", days));
+        assertEquals(EnumSet.noneOf(java.time.DayOfWeek.class), TypedJson.read("[]", days));
+        assertThrows(ParsingException.class, () -> TypedJson.readExact("[]", Type.of(EnumSet.class)));
+    }
+
+    @Test
+    void customSortedMapComparatorsCannotSilentlyDropDistinctSourceKeys() {
+        final Type<Names> type = Type.of(Names.class);
+        assertThrows(IllegalArgumentException.class, () -> TypedJson.read("{\"key\":null,\"KEY\":\"second\"}", type));
+        final Names result = (Names) TypedJson.read("{\"key\":\"first\",\"key\":\"last\",\"null\":\"text\"}", type);
+        assertEquals("last", result.get("KEY"));
+        assertEquals("text", result.get("null"));
+    }
+
+    @Test
+    void customMapValidationKeepsItsOwnDiagnostic() {
+        final var failure = assertThrows(IllegalArgumentException.class, () -> TypedJson.read("{\"1\":0}", Type.of(PositiveValues.class)));
+        assertEquals("Expected a positive value", failure.getMessage());
+    }
+
+    @Test
     void insertionFailuresIdentifyTheFieldAndKeepTheOriginalCause() {
         final Type<?> queue = ParserUtil.getBeanInfo(Containers.class).getPropInfo("queue").type;
         final var ordinary = assertThrows(IllegalArgumentException.class, () -> TypedJson.read("[1,null]", queue));
@@ -414,6 +816,397 @@ class TypedJsonTest {
         assertTrue(conflict.getMessage().startsWith("Field (b, 1)"), conflict.getMessage());
         assertInstanceOf(IllegalArgumentException.class, conflict.getCause());
     }
+
+    @Test
+    void iterableDeclarationsRetainTheResolvedElementTypeAtEveryDepth() {
+        final var plain = ParserUtil.getBeanInfo(Containers.class).getPropInfo("iterable").type;
+        final String values = "[" + EXACT + ",2]";
+        assertEquals(List.of(DECIMAL, 2), TypedJson.readStored(values, plain));
+        assertEquals(List.of(DECIMAL, 2), TypedJson.readExact(values, plain));
+        assertEquals(List.of(List.of(DECIMAL, 2)), read("[" + values + "]", "iterables"));
+        assertEquals(List.of(List.of(DECIMAL, 2)), read("[" + values + "]", "fixedIterables"));
+        assertEquals(Map.of(3L, List.of(DECIMAL, new BigDecimal("2"))), read("{\"3\":" + values + "}", "groupedIterables"));
+        assertArrayEquals(new Iterable<?>[] { List.of(DECIMAL, 2) }, (Iterable<?>[]) read("[" + values + "]", "iterableArray"));
+    }
+
+    @Test
+    void nestedIterablesDistinguishQuotedSingletonsFromNumericEpochs() {
+        final var groups = ParserUtil.getBeanInfo(Containers.class).getPropInfo("timestampGroups").type;
+        final var row = List.of(Instant.ofEpochMilli(1));
+        assertEquals(List.of(row), TypedJson.read("[1]", groups));
+        assertEquals(List.of(row), TypedJson.read("[[1]]", groups));
+
+        final String iso = "2020-01-01T12:23:45Z";
+        final List<List<Instant>> expected = List.of(List.of(Instant.parse(iso)));
+        for (final String value : List.of("[\"" + iso + "\"]", "[[\"" + iso + "\"]]")) {
+            assertEquals(expected, TypedJson.read(value, groups));
+            assertEquals(expected, TypedJson.readStored(value, groups));
+            assertEquals(expected, TypedJson.readExact(value, groups));
+        }
+        // An extra collection level must not reinterpret an invalid date string as a timestamp.
+        assertThrows(java.time.format.DateTimeParseException.class, () -> TypedJson.read("[\"1\"]", groups));
+        assertThrows(java.time.format.DateTimeParseException.class, () -> TypedJson.read("[[\"1\"]]", groups));
+        assertEquals(List.of(expected), read("[[\"" + iso + "\"]]", "timestampRows"));
+    }
+
+    @Test
+    void invalidTokensFailWithoutTruncation() {
+        for (final String text : List.of("[\"1x\"]", "[true]", "[{}]", "[[1,2]]", "[\"1/0\"]")) {
+            assertThrows(RuntimeException.class, () -> read(text, "values"), text);
+        }
+    }
+
+    @Test
+    void rawInnerClassesRetainBoundsFromTheirEnclosingClass() {
+        // Neither class declares the variable used by nums. Both must inherit its element type from the raw owner.
+        READERS.forEach((name, reader) -> {
+            final String json = "{\"nums\":[\"42\"]}";
+            final BoundedOuter<?>.Inner inner = (BoundedOuter<?>.Inner) reader.apply(json, N.typeOf(BoundedOuter.Inner.class));
+            final BoundedOuter<?>.Pair<?> pair = (BoundedOuter<?>.Pair<?>) reader.apply(json, N.typeOf(BoundedOuter.Pair.class));
+
+            assertEquals(List.of(42L), inner.nums, name);
+            assertEquals(List.of(42L), pair.nums, name);
+        });
+    }
+
+    @Test
+    void boxDecodesTheOpenBoundedPositionAsTheSuppliedArgumentThroughEveryReader() throws Exception {
+        final Type<?> boxType = TypeFactory.getType(Holder.class.getDeclaredField("box").getGenericType());
+        final String boxJson = "{\"key\":[\"11\"],\"value\":[\"12\"]}";
+
+        READERS.forEach((name, reader) -> {
+            assertLongLists(name + " Box", (Box<?, ?>) reader.apply(boxJson, boxType));
+            assertLongLists(name + " Holder.box", ((Holder) reader.apply("{\"box\":" + boxJson + "}", N.typeOf(Holder.class))).box);
+        });
+    }
+
+    @Test
+    void innerBeanResolvesItsOpenPositionWithTheEnclosingArgumentThroughEveryReader() {
+        final String rootJson = "{\"id\":\"r1\",\"inner\":{\"child\":{\"zipCodeSaved\":\"02134\"}}}";
+        READERS.forEach((name, reader) -> {
+            final Root root = (Root) reader.apply(rootJson, N.typeOf(Root.class));
+            final Address child = assertInstanceOf(Address.class, root.inner.child, name);
+            assertEquals("02134", child.zip, name);
+        });
+    }
+
+    @Test
+    void rawClassUsesItsDeclaredGenericBoundThroughEveryReader() {
+        final Type<?> raw = N.typeOf(BoundedList.class);
+
+        READERS.forEach((name, reader) -> {
+            final BoundedList<?> result = (BoundedList<?>) reader.apply("{\"value\":[\"12\"]}", raw);
+            assertEquals(List.of(12L), result.value, name);
+        });
+    }
+
+    // ---- readObject / readToken / readBareLeaf ----------------------------------------------------------------------
+
+    @Test
+    void anIndexedObjectDecoderReceivesAliasesAndResolvedTypesInSourceOrder() {
+        final var seen = new ArrayList<String>();
+        final var reader = TypedJson.forCells(new RecordingAdapter(String.class, seen));
+        final Type<?> type = Type.of(Indexed.class.getName() + "<Long>");
+        final StoredJson row = StoredJson.parse("{\"n\":1, \"total\":\"1,234.00\", \"name\":\"elm\", \"skipped\":5, \"count\":3, \"n\":4e0}");
+        final var fields = new ArrayList<String>();
+        final var owner = ParserUtil.getBeanInfo(type.reflectType());
+        final var result = reader.readObject(row, type, (key, value, property) -> {
+            final Type<?> target = property.jsonXmlType;
+            fields.add(key);
+            if (TypedJson.hasFormat(owner, property)) {
+                assertEquals(new BigDecimal("1234.00"), TypedJson.parseNumberProperty(owner, property, value.text()));
+                return reader.decodeProperty(owner, property, value.text());
+            }
+            assertNull(TypedJson.parseNumberProperty(owner, property, value.text()));
+            if (target.javaType() == Long.class) {
+                return value.longValueExact();
+            }
+            return reader.readToken(value, target);
+        });
+
+        assertEquals(new Indexed<>(4L, 1234L, "ELM", null), result);
+        assertEquals(List.of("n", "total", "name", "count", "n"), fields);
+        assertEquals(List.of("elm"), seen);
+        assertThrows(IllegalArgumentException.class, () -> reader.readObject(StoredJson.parse("[]"), type, null));
+    }
+
+    @Test
+    void beanReadsIgnoreCompositeAndNullNamesButRejectAnArrayInPlaceOfTheObject() {
+        final var type = Type.of(Metric.class);
+        final var text = "{\"reading\":" + EXACT + ",null:1,[\"reading\"]:2,{\"reading\":3}:4}";
+        assertEquals(new Metric(DECIMAL), TypedJson.readStored(text, type));
+        assertThrows(ParsingException.class, () -> TypedJson.readStored("[]", type));
+    }
+
+    @Test
+    void originalAndAliasedPropertiesAreAppliedInWireOrderEvenWithDuplicateNames() {
+        assertEquals(new Metric(DECIMAL), TypedJson.read("{\"reading\":1,\"raw_value\":null,\"reading\":" + EXACT + "}", Type.of(Metric.class)));
+        assertEquals(new Metric(DECIMAL), TypedJson.read("{\"raw_value\":1,\"reading\":2,\"raw_value\":" + EXACT + "}", Type.of(Metric.class)));
+        assertEquals(new Metric(null), TypedJson.read("{\"reading\":1,\"raw_value\":null}", Type.of(Metric.class)));
+    }
+
+    @Test
+    void aliasesThatDifferOnlyByCaseRemainAddressableForPlainAndTypedBeans() {
+        final String strings = "{\"UPC\":\"first\",\"upc\":\"second\"}";
+        final var labels = Type.of(CaseLabels.class);
+        assertTrue(TypedJson.requiresTypedRead(labels));
+        assertEquals(new CaseLabels("first", "second"), TypedJson.read(strings, labels));
+        assertEquals(new CaseLabels("first", "second"), TypedJson.readExact(strings, labels));
+
+        final String numbers = "{\"UPC\":1,\"upc\":" + EXACT + "}";
+        final var amounts = Type.of(CaseAmounts.class);
+        assertEquals(new CaseAmounts(1, DECIMAL), TypedJson.readStored(numbers, amounts));
+        assertEquals(new CaseAmounts(1, DECIMAL), TypedJson.read(numbers, amounts));
+        assertEquals(new CaseAmounts(1, DECIMAL), TypedJson.readExact(numbers, amounts));
+    }
+
+    @Test
+    void foldedColumnNamesCanExpandBeyondTheCaseInsensitivePropertySpelling() {
+        // The lowercase spelling contains one sharp S. Its uppercase alias STRASSE has two S characters.
+        final var type = Type.of(StreetColumns.class);
+        final var expected = new StreetColumns("Elm", DECIMAL);
+        assertEquals(expected, TypedJson.read("{\"STRAẞE\":\"Elm\",\"straße\":" + EXACT + "}", type));
+        assertEquals(expected, TypedJson.read("{\"STRAẞE\":\"Elm\",\"STRASSE\":" + EXACT + "}", type));
+    }
+
+    @Test
+    void integralTokensWidenWithoutChangingEpochOrWrapperSemantics() {
+        final String text = "{amount:1,count:2,total:-3,time:1700000000000}";
+        assertEquals(new Epoch(1, 2L, -3L, new java.util.Date(1700000000000L)), TypedJson.readStored(text, Type.of(Epoch.class)));
+        assertEquals(new Epoch(1, 2L, null, new java.util.Date(7)), TypedJson.readStored("{amount:1,count:2,total:null,time:7}", Type.of(Epoch.class)));
+    }
+
+    @Test
+    void integralBeanFieldsKeepTheJsonArrayReadersConversions() {
+        final var reader = TypedJson.withAdapter(JsonBuffers.READABLE);
+        for (final Class<?> cls : List.of(float.class, Float.class, double.class, Double.class, short.class, Short.class, java.sql.Timestamp.class)) {
+            final Type<?> type = Type.of(cls);
+            final var config = JsonDeserConfig.create().setElementType(type);
+            for (final String text : List.of("0", "-1", "32767", "-32768", "00007", "1L", "16777219", "1700000000000", "-9223372036854775808",
+                    "9223372036854775807", "-0", "-000", "32768", "-32769", "1.5", "1e3", "\"7\"", "null")) {
+                final StoredJson token = StoredJson.parse(text);
+                final Object expected;
+                try {
+                    expected = N.fromJson("[" + text + "]", config, List.class).getFirst();
+                } catch (final RuntimeException e) {
+                    assertThrows(e.getClass(), () -> reader.readToken(token, type), cls + " " + text);
+                    continue;
+                }
+                assertEquals(expected, reader.readToken(token, type), cls + " " + text);
+            }
+        }
+        final var expected = new Measurements(1, 42d, -0f, (short) 7, new java.sql.Timestamp(1700000000000L));
+        assertEquals(expected, TypedJson.readStored("{id:1,amount:42,ratio:-0,offset:7,time:1700000000000}", Type.of(Measurements.class)));
+    }
+
+    @Test
+    void plainScalarTokensMatchTheJsonArrayReaderForEveryReader() {
+        // Unless an adapter claims them, primitives, wrappers, text, big numbers and dates bypass the container checks and
+        // the array-slot reparse. Each value must still equal what that reparse produced, or fail with the same exception.
+        final List<String> bare = List.of("0", "-0", "7", "-7", "00007", "+5", "65", "127", "128", "-129", "32767", "32768", "2147483647", "2147483648",
+                "-2147483649", "1700000000000", "999999999999999999", "9223372036854775808", "1.5", "-1.5", "12.50", "-0.0", "1e3", "1L", "true", "false",
+                "null", "0x10", "1.5f", "16777217.0", "1.00000017881393432617187501", "9223372036854775807", "123456789012345678901.50", "1e400",
+                "1e99999999999", "-1e99999999999", "1e-99999999999", "NaN");
+        final List<String> quoted = List.of("\"x\"", "\"\"", "\"null\"", "'single'", "\"a\\\"b\"", "\"\\u0041\"", "\"7\"", "\"1.5\"", "\"true\"",
+                "\"2020-01-02\"", "\" sp \"", "\" 5 \"", "\"1.50\"", "\"1700000000000\"", "\"2020-01-02T03:04:05Z\"");
+        final TypedJson cells = TypedJson.forCells(JsonBuffers.READABLE);
+        final TypedJson stored = TypedJson.withAdapter(JsonBuffers.WRITTEN);
+        final List<BiFunction<String, Type<?>, Object>> readers = List.of(TypedJson::readStored, TypedJson::readExact, TypedJson::read,
+                (json, type) -> cells.decode(json, type, true), (json, type) -> stored.decode(json, type, true));
+        final List<String> mismatches = new ArrayList<>();
+        final var scalars = ParserUtil.getBeanInfo(Scalars.class);
+        for (final var prop : scalars.propInfoList) {
+            for (final String token : bare) {
+                checkSameAsArraySlot(readers, prop.jsonXmlType, token, "{\"" + prop.name + "\":" + token + "}", Scalars.class, prop.name, false, mismatches);
+            }
+        }
+        final var lists = ParserUtil.getBeanInfo(ScalarLists.class);
+        for (final var prop : lists.propInfoList) {
+            for (final String token : concat(bare, quoted)) {
+                checkSameAsArraySlot(readers, prop.jsonXmlType.parameterTypes().getFirst(), token, "{\"" + prop.name + "\":[" + token + "]}", ScalarLists.class,
+                        prop.name, true, mismatches);
+            }
+        }
+        assertEquals(List.of(), mismatches);
+    }
+
+    @Test
+    void hexadecimalTokensKeepTheFloatingPointAndTimestampCodecErrors() {
+        for (final String name : List.of("double", "Double", "float", "Float", "java.sql.Timestamp", "java.util.Date")) {
+            final Type<?> type = Type.of(name);
+            for (final String token : List.of("0x10", "0X10", "#10", "-0x10", "0xFFFFFFFF")) {
+                final Class<? extends Throwable> expected = assertThrows(RuntimeException.class, () -> arraySlot(token, type)).getClass();
+                assertThrows(expected, () -> TypedJson.read("{\"1\":[" + token + "]}", Type.of("Map<Long,List<" + name + ">>")), name + " " + token);
+                assertThrows(expected, () -> TypedJson.readStored("{\"1\":[" + token + "]}", Type.of("Map<Long,List<" + name + ">>")), name + " " + token);
+                assertThrows(expected, () -> TypedJson.readExact("{\"1\":[" + token + "]}", Type.of("Map<Long,List<" + name + ">>")), name + " " + token);
+            }
+        }
+    }
+
+    @Test
+    void decimalIntegerTokensStillMatchTheCodecs() {
+        for (final String name : List.of("double", "Double", "float", "Float", "java.sql.Timestamp", "long", "short", "java.util.Date")) {
+            final Type<?> type = Type.of(name);
+            for (final String token : List.of("0", "1", "-1", "007", "+5", "32767", "2147483648", "18014399583223809", "9223372036854775807", "-0.0")) {
+                final Object expected;
+                try {
+                    expected = arraySlot(token, type);
+                } catch (final RuntimeException e) {
+                    continue;
+                }
+                final String json = "{\"1\":[" + token + "]}";
+                final Type<?> mapType = Type.of("Map<Long,List<" + name + ">>");
+                assertEquals(List.of(expected), ((Map<?, ?>) TypedJson.read(json, mapType)).get(1L), name + " " + token);
+                assertEquals(List.of(expected), ((Map<?, ?>) TypedJson.readStored(json, mapType)).get(1L), name + " " + token);
+                assertEquals(List.of(expected), ((Map<?, ?>) TypedJson.readExact(json, mapType)).get(1L), name + " " + token);
+            }
+            // The fast path keeps the codecs' own meaning of -0 for floating point, Date and Timestamp values
+            // (the Date and Timestamp codecs reject it).
+            final Type<?> mapType = Type.of("Map<Long,List<" + name + ">>");
+            final Object expected;
+            try {
+                expected = arraySlot("-0", type);
+            } catch (final RuntimeException e) {
+                assertThrows(e.getClass(), () -> TypedJson.read("{\"1\":[-0]}", mapType), name);
+                assertThrows(e.getClass(), () -> TypedJson.readStored("{\"1\":[-0]}", mapType), name);
+                assertThrows(e.getClass(), () -> TypedJson.readExact("{\"1\":[-0]}", mapType), name);
+                continue;
+            }
+            assertEquals(List.of(expected), ((Map<?, ?>) TypedJson.read("{\"1\":[-0]}", mapType)).get(1L), name);
+            assertEquals(List.of(expected), ((Map<?, ?>) TypedJson.readStored("{\"1\":[-0]}", mapType)).get(1L), name);
+            assertEquals(List.of(expected), ((Map<?, ?>) TypedJson.readExact("{\"1\":[-0]}", mapType)).get(1L), name);
+        }
+        // Hexadecimal integers keep the codecs' acceptance for integral destinations.
+        assertEquals(Map.of(1L, List.of(16L)), TypedJson.read("{\"1\":[0x10]}", Type.of("Map<Long,List<Long>>")));
+    }
+
+    @Test
+    void anotherCodecOfTextOrDateReadsItsOwnTokens() {
+        final TypedJson reader = TypedJson.withAdapter(JsonBuffers.READABLE);
+        for (final Type<?> type : List.of(new EpochSeconds(), new Bracketed(), Type.of("JSON<String>"))) {
+            for (final String token : List.of("150", "\"150\"", "\"\"", "null", "\"null\"", "1.5")) {
+                final Object expected;
+                try {
+                    expected = N.fromJson("[" + token + "]", JsonDeserConfig.create().setElementType(type), List.class).getFirst();
+                } catch (final RuntimeException e) {
+                    assertThrows(e.getClass(), () -> reader.readToken(StoredJson.parse(token), type), token);
+                    continue;
+                }
+                assertEquals(expected, reader.readToken(StoredJson.parse(token), type), type.name() + " " + token);
+            }
+        }
+        assertEquals(new java.util.Date(150_000), reader.readToken(StoredJson.parse("150"), new EpochSeconds()));
+        assertEquals("<150>", reader.readToken(StoredJson.parse("\"150\""), new Bracketed()));
+    }
+
+    @Test
+    void exponentsBeyondTheIntRangeOverflowLikeTheCodec() {
+        // The untyped number inference rejects these exponents. A double or float never needed that step.
+        for (final String name : List.of("Double", "Float")) {
+            final Type<?> element = Type.of(name);
+            for (final String token : List.of("1e99999999999", "-1e99999999999", "1e-99999999999", "0e99999999999")) {
+                final Object expected = N.fromJson("[" + token + "]", JsonDeserConfig.create().setElementType(element), List.class).getFirst();
+                assertEquals(Map.of(1L, List.of(expected)), TypedJson.readStored("{\"1\":[" + token + "]}", Type.of("Map<Long,List<" + name + ">>")), token);
+            }
+        }
+    }
+
+    // ---- hasFormat / readProperty / decodeProperty / parseNumberProperty --------------------------------------------
+
+    @Test
+    void mixedRecordsKeepFormatsNullsTokensAndDuplicatePropertyOrder() {
+        final String json = "{\"n\":2,\"label\":\"null\",\"flag\":true,\"prices\":{\"3\":" + EXACT + "},\"tax\":\"9,007,199,254,740,993.12\",\"n\":" + EXACT
+                + "}";
+        final Invoice expected = new Invoice(DECIMAL, "null", true, Map.of(3, DECIMAL), Optional.of(new BigDecimal("9007199254740993.12")));
+        assertEquals(expected, TypedJson.read(json, Type.of(Invoice.class)));
+        assertEquals(List.of(expected), read("[" + json + "]", "bills"));
+        assertEquals(Optional.of(List.of(expected)), read("[" + json + "]", "wrappedBills"));
+    }
+
+    @Test
+    void classPatternsFollowTheJsonTypeWhenStorageUsesADifferentType() {
+        final var owner = ParserUtil.getBeanInfo(Overrides.class);
+        final var date = Date.from(Instant.parse("2024-01-02T00:00:00Z"));
+
+        assertEquals(0.5d, TypedJson.readProperty(owner, owner.getPropInfo("amount"), "50%"));
+        assertEquals(Optional.of(50), TypedJson.readProperty(owner, owner.getPropInfo("count"), "50"));
+        assertEquals(date, TypedJson.readProperty(owner, owner.getPropInfo("day"), "20240102"));
+
+        final var row = (Overrides) TypedJson.read("{\"amount\":\"50%\",\"day\":20240102,\"count\":50}", Type.of(Overrides.class));
+        assertEquals(0.5d, row.amount);
+        assertEquals(date, row.day);
+        assertEquals(Optional.of(50), row.count);
+    }
+
+    @Test
+    void scaledNumberFormatsDoNotLoseFractionalDigitsOrUnderflowToIntegralZero() {
+        // DecimalFormat can return a rounded Long for a scaled value even when the quotient is fractional.
+        final var scaled = (Rates) TypedJson.read("{\"rate\":\"900719925474099310%\",\"ratio\":\"1E-324‰\"}", Type.of(Rates.class));
+        assertEquals(new BigDecimal("9007199254740993.1"), scaled.rate());
+        assertEquals(Optional.of(new BigDecimal("1E-327")), scaled.ratio());
+
+        final var ordinary = (Rates) TypedJson.read("{\"rate\":\"200%\",\"ratio\":\"250‰\"}", Type.of(Rates.class));
+        assertEquals(2L, ordinary.rate());
+        assertEquals(Optional.of(0.25d), ordinary.ratio());
+        assertEquals(-0.0d, ((Rates) TypedJson.read("{\"rate\":\"-0%\"}", Type.of(Rates.class))).rate());
+    }
+
+    // ---- requiresTypedRead / requiresStoredRead ---------------------------------------------------------------------
+
+    @Test
+    void openArgumentsDoNotForceRecursiveUnformattedObjectsThroughTheExpensiveReader() {
+        assertFalse(TypedJson.requiresTypedRead(Type.of(OpenNode.class)));
+        assertFalse(TypedJson.requiresTypedRead(Type.of("List<?>")));
+        assertFalse(TypedJson.requiresTypedRead(Type.of("Map<String, ?>")));
+        assertTrue(TypedJson.requiresTypedRead(Type.of("List<? extends Number>")));
+    }
+
+    @Test
+    void defaultReadDoesNotReinterpretPlainTextOrUnrelatedTypes() {
+        assertThrows(NullPointerException.class, () -> TypedJson.requiresTypedRead(null));
+        assertFalse(TypedJson.requiresTypedRead(Type.of(String.class)));
+        assertFalse(TypedJson.requiresTypedRead(Type.of(Number.class)));
+        assertTrue(TypedJson.requiresTypedRead(Type.of(Invoice.class)));
+        assertEquals("[1,2]", TypedJson.read("[1,2]", Type.of(String.class)));
+        assertEquals(N.typeOf(Long.class).valueOf("7"), TypedJson.read("7", Type.of(Long.class)));
+        assertNull(TypedJson.read(null, Type.of(Number.class)));
+    }
+
+    @Test
+    void schemaInspectionVisitsSharedBindingsOnceAndStillChecksDifferentBindings() {
+        // The metadata cache keys by identity. Use a fresh root even on a second run in the same JVM.
+        final Type<?> root = Mockito.mock(Type.class, org.mockito.AdditionalAnswers.delegatesTo(Type.of(RepeatedSubtree.class)));
+        final var info = ParserUtil.getBeanInfo(root.reflectType());
+        final var leaf = info.getPropInfo("first").jsonXmlType.reflectType();
+        ParserUtil.getBeanInfo(leaf); // Warm the parser's own metadata before counting adapter visits.
+
+        try (var parser = Mockito.mockStatic(ParserUtil.class, Mockito.CALLS_REAL_METHODS)) {
+            assertFalse(TypedJson.requiresTypedRead(root));
+            parser.verify(() -> ParserUtil.getBeanInfo(leaf), Mockito.times(1));
+        }
+
+        // Two fields of the same raw class do not necessarily share a conversion policy.
+        final var mixed = Type.of(DifferentBindings.class);
+        assertTrue(TypedJson.requiresTypedRead(mixed));
+        final var row = (DifferentBindings) TypedJson.read("{\"integer\":{\"value\":1},\"precise\":{\"value\":" + EXACT + "}}", mixed);
+        assertEquals(1L, row.integer().value());
+        assertEquals(DECIMAL, row.precise().value());
+    }
+
+    @Test
+    void recursiveBindingsCanIntroduceNumbersAndColumnAliasesOnlyAfterTheFirstLevel() {
+        final var info = ParserUtil.getBeanInfo(Containers.class);
+        final var numbers = info.getPropInfo("alternatingAmounts").type;
+        final var labels = info.getPropInfo("alternatingLabels").type;
+        assertTrue(TypedJson.requiresTypedRead(numbers));
+        assertTrue(TypedJson.requiresTypedRead(labels));
+        assertEquals(new Alternating<>("first", new Alternating<>(DECIMAL, null)),
+                TypedJson.readStored("{\"value\":\"first\",\"next\":{\"value\":" + EXACT + "}}", numbers));
+        assertEquals(new Alternating<>("first", new Alternating<>(new CaseLabels("A", "B"), null)),
+                TypedJson.readStored("{\"value\":\"first\",\"next\":{\"value\":{\"UPC\":\"A\",\"upc\":\"B\"}}}", labels));
+    }
+
+    // ---- convertFieldMap / convertContainer -------------------------------------------------------------------------
 
     @Test
     void aRejectedKeyOrValueCannotMaskTheOriginalFailureWithItsToString() {
@@ -451,87 +1244,6 @@ class TypedJsonTest {
     }
 
     @Test
-    void customSortedMapComparatorsCannotSilentlyDropDistinctSourceKeys() {
-        final Type<Names> type = Type.of(Names.class);
-        assertThrows(IllegalArgumentException.class, () -> TypedJson.read("{\"key\":null,\"KEY\":\"second\"}", type));
-        final Names result = (Names) TypedJson.read("{\"key\":\"first\",\"key\":\"last\",\"null\":\"text\"}", type);
-        assertEquals("last", result.get("KEY"));
-        assertEquals("text", result.get("null"));
-    }
-
-    public record Epoch(Number amount, long count, Long total, java.util.Date time) {
-    }
-
-    @Test
-    void integralTokensWidenWithoutChangingEpochOrWrapperSemantics() {
-        final String text = "{amount:1,count:2,total:-3,time:1700000000000}";
-        assertEquals(new Epoch(1, 2L, -3L, new java.util.Date(1700000000000L)), TypedJson.readStored(text, Type.of(Epoch.class)));
-        assertEquals(new Epoch(1, 2L, null, new java.util.Date(7)), TypedJson.readStored("{amount:1,count:2,total:null,time:7}", Type.of(Epoch.class)));
-    }
-
-    public record Measurements(Number id, double amount, Float ratio, short offset, java.sql.Timestamp time) {
-    }
-
-    @Test
-    void integralBeanFieldsKeepTheJsonArrayReadersConversions() {
-        final var reader = TypedJson.withAdapter(JsonBuffers.READABLE);
-        for (final Class<?> cls : List.of(float.class, Float.class, double.class, Double.class, short.class, Short.class, java.sql.Timestamp.class)) {
-            final Type<?> type = Type.of(cls);
-            final var config = JsonDeserConfig.create().setElementType(type);
-            for (final String text : List.of("0", "-1", "32767", "-32768", "00007", "1L", "16777219", "1700000000000", "-9223372036854775808",
-                    "9223372036854775807", "-0", "-000", "32768", "-32769", "1.5", "1e3", "\"7\"", "null")) {
-                final StoredJson token = StoredJson.parse(text);
-                final Object expected;
-                try {
-                    expected = N.fromJson("[" + text + "]", config, List.class).getFirst();
-                } catch (final RuntimeException e) {
-                    assertThrows(e.getClass(), () -> reader.readToken(token, type), cls + " " + text);
-                    continue;
-                }
-                assertEquals(expected, reader.readToken(token, type), cls + " " + text);
-            }
-        }
-        final var expected = new Measurements(1, 42d, -0f, (short) 7, new java.sql.Timestamp(1700000000000L));
-        assertEquals(expected, TypedJson.readStored("{id:1,amount:42,ratio:-0,offset:7,time:1700000000000}", Type.of(Measurements.class)));
-    }
-
-    @Test
-    void unquotedStringNamesAndTheirQuotedSpellingShareOneKey() {
-        final var type = Type.of("Map<Object,Long>");
-        for (final String json : List.of("{a:1,\"a\":2}", "{\"a\":1,a:2}")) {
-            assertEquals(Map.of("a", 2L), TypedJson.readStored(json, type));
-            assertEquals(Map.of("a", 2L), TypedJson.readExact(json, type));
-        }
-    }
-
-    @Test
-    void repeatedCompositeNamesKeepTheLastValueAndQuotedNamesStayLiteral() {
-        final var list = List.of(new BigDecimal("1.00"));
-        final String json = "{[1.00]:1,[1.00]:2,\"[1.00]\":3,1:4,\"1\":5,true:6,\"true\":7}";
-        final Map<Object, Integer> keys = Map.of(list, 2, "[1.00]", 3, 1, 4, "1", 5, true, 6, "true", 7);
-        final var wrapped = new LinkedHashMap<Optional<Object>, Integer>();
-        keys.forEach((key, value) -> wrapped.put(Optional.of(key), value));
-        for (final String valueType : List.of("Object", "Number", "Integer")) {
-            final Type<?> direct = Type.of("Map<Object," + valueType + ">");
-            final Type<?> optional = Type.of("Map<java.util.Optional<Object>," + valueType + ">");
-            assertEquals(keys, TypedJson.readStored(json, direct));
-            assertEquals(keys, TypedJson.readExact(json, direct));
-            assertEquals(wrapped, TypedJson.readStored(json, optional));
-            assertEquals(wrapped, TypedJson.readExact(json, optional));
-        }
-    }
-
-    @Test
-    void distinctNamesThatBecomeTheSameListKeyCannotOverwriteEachOther() {
-        final Type<?> type = Type.of("Map<List<Integer>, Number>");
-        assertEquals(Map.of(List.of(1), 2), TypedJson.readStored("{[1]:1,[1]:2}", type));
-        for (final String input : List.of("{[1]:null,\"[1]\":2}", "{[1]:1,[\"1\"]:2}")) {
-            assertThrows(IllegalArgumentException.class, () -> TypedJson.readStored(input, type), input);
-            assertThrows(IllegalArgumentException.class, () -> TypedJson.readExact(input, type), input);
-        }
-    }
-
-    @Test
     void aPartiallyDecodedMapConvertsTypedKeysAndTextNamesBeforeCheckingForCollisions() {
         final var type = Type.of("Map<Long, String>");
         final Map<Object, String> source = new LinkedHashMap<>();
@@ -561,104 +1273,111 @@ class TypedJsonTest {
     }
 
     @Test
-    void duplicateQuotedNamesAreComparedAfterEscapeDecoding() {
-        final String text = "{\"a\":1,\"\\u0061\":2,\"[1]\":3,\"\\u005b1]\":4}";
-        for (final String type : List.of("Object", "java.util.Optional<Object>", "Holder<Object>", "Nullable<Object>")) {
-            final Type<?> map = Type.of("Map<" + type + ",Integer>");
-            final String simple = "{\"a\":2,\"[1]\":4}";
-            assertEquals(TypedJson.readStored(simple, map), TypedJson.readStored(text, map));
-            assertEquals(TypedJson.readExact(simple, map), TypedJson.readExact(text, map));
+    void iterableNormalizationAndBareNullOptionalKeysAndEnumNullKeys() {
+        assertEquals(List.of(1, 2), TypedJson.convertContainer(List.of(1, 2), Type.of("Iterable<Number>"), false, (v, t) -> v));
+        assertEquals(N.typeOf(Object.class), TypedJson.singletonTarget(Type.of(Iterable.class)));
+        assertEquals(Map.of(Optional.empty(), 1), TypedJson.readStored("{null: 1}", Type.of("Map<java.util.Optional<Long>, Integer>")));
+        assertEquals(Collections.singletonMap((Status) null, 1),
+                TypedJson.readStored("{\"null\": 1}", Type.of("Map<" + Status.class.getName() + ", Integer>")));
+        assertEquals(Map.of(Optional.empty(), 1),
+                TypedJson.readStored("{\"null\": 1}", Type.of("Map<java.util.Optional<" + Status.class.getName() + ">, Integer>")));
+        assertFalse(TypedJson.requiresTypedRead(Type.of(ComputedGetterBean.class)));
+    }
+
+    // ---- Helpers & fixtures -----------------------------------------------------------------------------------------
+
+    private static Object read(final String text, final String property) {
+        return TypedJson.read(text, ParserUtil.getBeanInfo(Containers.class).getPropInfo(property).type);
+    }
+
+    private static void assertStoredKeys(final Map<?, ?> expected, final Type<?> type) {
+        final String text = N.stringOf(expected);
+        assertEquals(expected, TypedJson.readStored(text, type), type.name());
+        final Object key = TypedJson.readExact(text, type);
+        assertEquals(expected, key, type.name());
+        assertEquals(text, N.stringOf(key), type.name());
+    }
+
+    private static void assertLongLists(final String message, final Box<?, ?> box) {
+        assertAll(message, () -> assertEquals(List.of(11L), box.key, message + " key"), () -> assertEquals(List.of(12L), box.value, message + " value"));
+    }
+
+    private static Object arraySlot(final String token, final Type<?> type) {
+        return N.fromJson("[" + token + "]", JsonDeserConfig.create().setElementType(type), List.class).get(0);
+    }
+
+    private static List<String> concat(final List<String> first, final List<String> second) {
+        final List<String> all = new ArrayList<>(first);
+        all.addAll(second);
+        return all;
+    }
+
+    private static void checkSameAsArraySlot(final List<BiFunction<String, Type<?>, Object>> readers, final Type<?> type, final String token, final String json,
+            final Class<?> owner, final String property, final boolean element, final List<String> mismatches) {
+        Object expected;
+        try {
+            expected = N.fromJson("[" + token + "]", JsonDeserConfig.create().setElementType(type), List.class).getFirst();
+        } catch (final RuntimeException e) {
+            expected = e.getClass();
         }
+        final var info = ParserUtil.getBeanInfo(owner);
+        for (final var reader : readers) {
+            Object actual;
+            try {
+                final Object value = info.getPropInfo(property).getPropValue(reader.apply(json, Type.of(owner)));
+                actual = element ? ((List<?>) value).getFirst() : value;
+            } catch (final RuntimeException e) {
+                actual = e.getClass();
+            }
+            final boolean same = expected instanceof final Class<?> failure && actual instanceof final Class<?> thrown
+                    ? failure.isAssignableFrom(thrown) || thrown.isAssignableFrom(failure)
+                    : java.util.Objects.equals(expected, actual);
+            if (!same) {
+                mismatches.add(json + " as " + type.name() + ": expected " + expected + " but was " + actual);
+            }
+        }
+    }
+
+    private record RecordingAdapter(Class<?> selected, List<String> seen) implements TypedJson.Adapter {
+        @Override
+        public boolean handles(final Type<?> type) {
+            return type.isBean() || type.javaType() == selected;
+        }
+
+        @Override
+        public Object readScalar(final String text, final Type<?> type, final boolean key) {
+            assertEquals(selected, type.javaType());
+            seen.add(text);
+            if (selected == Composite.class) {
+                final String[] fields = N.fromJson(text, String[].class);
+                return new Composite(fields[0], new BigDecimal(fields[1]));
+            }
+            return selected == Number.class ? new BigDecimal(text) : text.toUpperCase(Locale.ROOT);
+        }
+
+        @Override
+        public void checkSet(final StoredJson input, final BitSet omitted, final Type<?> type) {
+            throw new AssertionError("No set conversion expected");
+        }
+    }
+
+    public record Indexed<T>(@Column(name = "n") T count, @JsonXmlField(numberFormat = "#,##0.00") Number total, String name,
+            @JsonXmlField(direction = JsonXmlField.Direction.SERIALIZE_ONLY) Long skipped) {
+    }
+
+    public record Composite(String code, Number amount) {
+    }
+
+    public record PriceHistory(HBaseColumn<Number> price, Optional<HBaseColumn<Number>> latest, List<HBaseColumn<Number>> values) {
+    }
+
+    public record Epoch(Number amount, long count, Long total, java.util.Date time) {
+    }
+
+    public record Measurements(Number id, double amount, Float ratio, short offset, java.sql.Timestamp time) {
     }
 
     public record Entries(Map<String, Set<Object>> sets, List<Map<Object, String>> data) {
-    }
-
-    @Test
-    void mapsInsideObjectSlotsKeepStructuredKeyScaleAndQuotedNames() {
-        final Map<Object, Integer> keys = new LinkedHashMap<>();
-        keys.put(List.of(new BigDecimal("1.00")), 2);
-        keys.put(List.of(new BigDecimal("1.000")), 3);
-        keys.put("[1.00]", 4);
-        final String text = N.stringOf(keys);
-        final String array = N.stringOf(List.of(keys, text));
-        final Type<?> generic = Type.of(Leaf.class.getName() + "<Object>");
-
-        // The literal copy beside the map must remain a string even though both look like JSON.
-        org.junit.jupiter.api.Assertions.assertAll(() -> assertEquals(List.of(keys, text), TypedJson.readStored(array, Type.of("List<Object>"))),
-                () -> assertEquals(List.of(Optional.of(keys), Optional.of(text)), TypedJson.readStored(array, Type.of("List<java.util.Optional<Object>>"))),
-                () -> assertEquals(new Leaf<>(keys), TypedJson.readStored(N.stringOf(new Leaf<>(keys)), generic)),
-                () -> assertEquals(Map.of(7, keys), TypedJson.readStored(N.stringOf(Map.of(7, keys)), Type.of("Map<Integer,Object>"))));
-    }
-
-    @Test
-    void nestedSetsAndUntypedMapsParticipateInTheStoredReaderSelection() {
-        final BigDecimal a = new BigDecimal("1.00");
-        final BigDecimal b = new BigDecimal("1.000");
-        for (final String type : List.of("Set<Object>", "Set<java.util.Optional<Object>>", "List<Map<Object, String>>", "Map<String, Set<Object>>",
-                "Set<Map<String, Object>>", "List<BiMap<String,Object>>")) {
-            assertTrue(TypedJson.requiresTypedRead(Type.of(type)), type);
-        }
-        final Type<?> type = Type.of(Entries.class);
-        assertTrue(TypedJson.requiresTypedRead(type));
-        final String text = "{\"sets\":{\"x\":[1,\"1\",1.00,1.000]},\"data\":[{[1.00]:\"a\",[1.000]:\"b\"}]}";
-        final Entries expected = new Entries(Map.of("x", Set.of(1, "1", a, b)), List.of(Map.of(List.of(a), "a", List.of(b), "b")));
-        assertEquals(expected, TypedJson.readStored(text, type));
-        assertEquals(expected, TypedJson.readExact(text, type));
-        assertEquals(expected.sets(), TypedJson.readStored("{\"x\":[1,\"1\",1.00,1.000]}", Type.of("Map<String,Set<Object>>")));
-        assertEquals(Set.of(Map.of("x", a), Map.of("x", b)), TypedJson.readStored("[{\"x\":1.00},{\"x\":1.000}]", Type.of("Set<Map<String,Object>>")));
-        assertEquals(Set.of(Optional.of(a), Optional.of(b)), TypedJson.readStored("[1.00,1.000]", Type.of("Set<java.util.Optional<Object>>")));
-    }
-
-    @Test
-    void beanReadsIgnoreCompositeAndNullNamesButRejectAnArrayInPlaceOfTheObject() {
-        final var type = Type.of(Metric.class);
-        final var text = "{\"reading\":" + EXACT + ",null:1,[\"reading\"]:2,{\"reading\":3}:4}";
-        assertEquals(new Metric(DECIMAL), TypedJson.readStored(text, type));
-        assertThrows(ParsingException.class, () -> TypedJson.readStored("[]", type));
-    }
-
-    @Test
-    void originalAndAliasedPropertiesAreAppliedInWireOrderEvenWithDuplicateNames() {
-        assertEquals(new Metric(DECIMAL), TypedJson.read("{\"reading\":1,\"raw_value\":null,\"reading\":" + EXACT + "}", Type.of(Metric.class)));
-        assertEquals(new Metric(DECIMAL), TypedJson.read("{\"raw_value\":1,\"reading\":2,\"raw_value\":" + EXACT + "}", Type.of(Metric.class)));
-        assertEquals(new Metric(null), TypedJson.read("{\"reading\":1,\"raw_value\":null}", Type.of(Metric.class)));
-    }
-
-    @Test
-    void mixedRecordsKeepFormatsNullsTokensAndDuplicatePropertyOrder() {
-        final String json = "{\"n\":2,\"label\":\"null\",\"flag\":true,\"prices\":{\"3\":" + EXACT + "},\"tax\":\"9,007,199,254,740,993.12\",\"n\":" + EXACT
-                + "}";
-        final Invoice expected = new Invoice(DECIMAL, "null", true, Map.of(3, DECIMAL), Optional.of(new BigDecimal("9007199254740993.12")));
-        assertEquals(expected, TypedJson.read(json, Type.of(Invoice.class)));
-        assertEquals(List.of(expected), read("[" + json + "]", "bills"));
-        assertEquals(Optional.of(List.of(expected)), read("[" + json + "]", "wrappedBills"));
-    }
-
-    @Test
-    void classPatternsFollowTheJsonTypeWhenStorageUsesADifferentType() {
-        final var owner = ParserUtil.getBeanInfo(Overrides.class);
-        final var date = Date.from(Instant.parse("2024-01-02T00:00:00Z"));
-
-        assertEquals(0.5d, TypedJson.readProperty(owner, owner.getPropInfo("amount"), "50%"));
-        assertEquals(Optional.of(50), TypedJson.readProperty(owner, owner.getPropInfo("count"), "50"));
-        assertEquals(date, TypedJson.readProperty(owner, owner.getPropInfo("day"), "20240102"));
-
-        final var row = (Overrides) TypedJson.read("{\"amount\":\"50%\",\"day\":20240102,\"count\":50}", Type.of(Overrides.class));
-        assertEquals(0.5d, row.amount);
-        assertEquals(date, row.day);
-        assertEquals(Optional.of(50), row.count);
-    }
-
-    @Test
-    void adapterDecoderReceivesOnlySelectedNonNullValuesInWireOrder() {
-        final List<String> seen = new ArrayList<>();
-        final String text = "{\"raw_value\":1,\"reading\":null,\"unknown\":4,\"raw_value\":\"" + EXACT + "\"}";
-        final var reader = TypedJson.withAdapter(new RecordingAdapter(Number.class, seen));
-        final var row = reader.decode(text, Type.of(Metric.class), false);
-
-        assertEquals(List.of("1", EXACT), seen);
-        assertEquals(new Metric(DECIMAL), row);
     }
 
     @JsonXmlConfig(numberFormat = "0%", dateFormat = "yyyyMMdd", timeZone = "UTC")
@@ -674,230 +1393,6 @@ class TypedJsonTest {
         @com.landawn.abacus.annotation.Type(name = "java.lang.Number")
         @JsonXmlField(type = "java.util.Optional<java.lang.Integer>")
         public Object count;
-    }
-
-    @Test
-    void scaledNumberFormatsDoNotLoseFractionalDigitsOrUnderflowToIntegralZero() {
-        // DecimalFormat can return a rounded Long for a scaled value even when the quotient is fractional.
-        final var scaled = (Rates) TypedJson.read("{\"rate\":\"900719925474099310%\",\"ratio\":\"1E-324‰\"}", Type.of(Rates.class));
-        assertEquals(new BigDecimal("9007199254740993.1"), scaled.rate());
-        assertEquals(Optional.of(new BigDecimal("1E-327")), scaled.ratio());
-
-        final var ordinary = (Rates) TypedJson.read("{\"rate\":\"200%\",\"ratio\":\"250‰\"}", Type.of(Rates.class));
-        assertEquals(2L, ordinary.rate());
-        assertEquals(Optional.of(0.25d), ordinary.ratio());
-        assertEquals(-0.0d, ((Rates) TypedJson.read("{\"rate\":\"-0%\"}", Type.of(Rates.class))).rate());
-    }
-
-    @Test
-    void invalidTokensFailWithoutTruncation() {
-        for (final String text : List.of("[\"1x\"]", "[true]", "[{}]", "[[1,2]]", "[\"1/0\"]")) {
-            assertThrows(RuntimeException.class, () -> read(text, "values"), text);
-        }
-    }
-
-    @Test
-    void openArgumentsDoNotForceRecursiveUnformattedObjectsThroughTheExpensiveReader() {
-        assertFalse(TypedJson.requiresTypedRead(Type.of(OpenNode.class)));
-        assertFalse(TypedJson.requiresTypedRead(Type.of("List<?>")));
-        assertFalse(TypedJson.requiresTypedRead(Type.of("Map<String, ?>")));
-        assertTrue(TypedJson.requiresTypedRead(Type.of("List<? extends Number>")));
-    }
-
-    @Test
-    void defaultReadDoesNotReinterpretPlainTextOrUnrelatedTypes() {
-        assertThrows(NullPointerException.class, () -> TypedJson.requiresTypedRead(null));
-        assertFalse(TypedJson.requiresTypedRead(Type.of(String.class)));
-        assertFalse(TypedJson.requiresTypedRead(Type.of(Number.class)));
-        assertTrue(TypedJson.requiresTypedRead(Type.of(Invoice.class)));
-        assertEquals("[1,2]", TypedJson.read("[1,2]", Type.of(String.class)));
-        assertEquals(N.typeOf(Long.class).valueOf("7"), TypedJson.read("7", Type.of(Long.class)));
-        assertNull(TypedJson.read(null, Type.of(Number.class)));
-    }
-
-    @Test
-    void structuredKeysRetainSignificantTrailingZerosThroughMapsAndWrappers() {
-        final var key = (Key) TypedJson.readExact("""
-                {"numbers":[1.00, 1.0, 1, -0.0, 1E+8], "values":{"1.0":2.000, "1.00":3.000}, "wrapped":[4.000, null]}
-                """, Type.of(Key.class));
-
-        assertEquals(List.of(new BigDecimal("1.00"), 1.0d, 1, -0.0d, new BigDecimal("1E+8")), key.numbers());
-        assertEquals(List.of(1.0d, new BigDecimal("1.00")), List.copyOf(key.values().keySet()));
-        assertEquals(List.of(new BigDecimal("2.000"), new BigDecimal("3.000")), List.copyOf(key.values().values()));
-        assertEquals(List.of(Optional.of(new BigDecimal("4.000")), Optional.empty()), key.wrapped());
-        assertEquals(new BigDecimal("1.00"), TypedJson.readExact("1.00", Type.of(Number.class)));
-
-        // Non-key fields keep ordinary Number inference. Reading a key must not change cached metadata for later rows.
-        assertEquals(List.of(1.0d), read("[1.00]", "values"));
-        assertThrows(IllegalArgumentException.class, () -> read("{\"1.00\":1,\"1.0\":2}", "prices"));
-        assertThrows(IllegalArgumentException.class, () -> TypedJson.readExact("{\"01\":1,\"1\":2}", Type.of("Map<Integer, Integer>")));
-    }
-
-    @Test
-    void unorderedInterfaceKeysRetainSourceOrderAtEveryContainerDepth() {
-        final String text = """
-                {"groups":[{"z":[15, 2, 1], "a":[7, 3]}], "labels":{"t":"1", "b":"2"}}
-                """;
-        final var row = (OrderedKey) TypedJson.readExact(text, Type.of(OrderedKey.class));
-        final var group = row.groups().getFirst();
-        assertEquals(List.of("z", "a"), List.copyOf(group.keySet()));
-        assertEquals(List.of(15L, 2L, 1L), List.copyOf(group.get("z")));
-        assertEquals(List.of(7L, 3L), List.copyOf(group.get("a")));
-        assertEquals(List.of("t", "b"), List.copyOf(row.labels().keySet()));
-    }
-
-    @Test
-    void keyReadsRestoreSpecialNumbersInPlainAndWrappedPositions() {
-        final var number = Type.of(Number.class);
-        final var wrapped = Type.of("java.util.Optional<Number>");
-        for (final Double special : List.of(Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY)) {
-            assertEquals(special, TypedJson.readExact(special.toString(), number));
-            assertEquals(java.util.Optional.of(special), TypedJson.readExact(special.toString(), wrapped));
-        }
-        assertEquals(List.of(Double.NEGATIVE_INFINITY, Double.NaN), TypedJson.readExact("[\"-Infinity\", \"NaN\"]", Type.of("List<Number>")));
-        assertThrows(NumberFormatException.class, () -> TypedJson.read("NaN", number));
-        assertThrows(NumberFormatException.class, () -> TypedJson.readExact("nan", number));
-    }
-
-    @Test
-    void keyReadsPreserveUntypedTokenKindsAndNestedEntryOrder() {
-        final String text = """
-                {"z": [3.00, "3.00", true, "true", null, "null"], "a": {"z": "007", "b": 2.00}}
-                """.strip();
-        final var decoded = (Map<?, ?>) TypedJson.readExact(text, Type.of(Map.class));
-        assertEquals(List.of("z", "a"), List.copyOf(decoded.keySet()));
-        assertEquals(Arrays.asList(new BigDecimal("3.00"), "3.00", true, "true", null, "null"), decoded.get("z"));
-        assertEquals(List.of("z", "b"), List.copyOf(((Map<?, ?>) decoded.get("a")).keySet()));
-        assertEquals(text, N.toJson(decoded));
-    }
-
-    @Test
-    void untypedMapKeysRetainStructuredAndQuotedFormsEvenWhenTheirTextMatches() {
-        final Map<Object, Object> original = new LinkedHashMap<>();
-        original.put(List.of(DECIMAL), "a");
-        original.put("[" + EXACT + "]", "quoted");
-        original.put(List.of(new BigDecimal("1.00")), List.of(new BigDecimal("2.00")));
-        original.put(List.of(1.0d), null);
-        original.put(Map.of("a", DECIMAL), Map.of("v", "true"));
-
-        final String text = N.stringOf(original);
-        final var decoded = (Map<?, ?>) TypedJson.readExact(text, Type.of(Map.class));
-        assertEquals(original, decoded);
-        assertEquals(text, N.stringOf(decoded));
-        assertEquals(Map.of("[1.0]", "value"), TypedJson.readExact("{\"[1.0]\":\"value\"}", Type.of(Map.class)));
-    }
-
-    @Test
-    void untypedStoredMapKeysPreserveIdentityWithoutChangingValueInference() {
-        final Map<Object, Number> keys = new LinkedHashMap<>();
-        keys.put(List.of(new BigDecimal("1.00")), 3);
-        keys.put(List.of(1.0d), 4);
-        keys.put("[1.0]", 5);
-        keys.put(Map.of("key", DECIMAL), 6);
-        assertEquals(keys, TypedJson.readStored(N.stringOf(keys), Type.of("Map<Object, Number>")));
-        assertEquals(keys, TypedJson.readStored(N.stringOf(keys), Type.of(Map.class)));
-        assertEquals(Map.of(List.of(new BigDecimal("1.00")), 1.0d), TypedJson.readStored("{[1.00]:1.00}", Type.of("Map<Object, Number>")));
-    }
-
-    @Test
-    void nullKeysAreIndependentOfTheValueDecoder() {
-        final Map<Long, List<Number>> values = new LinkedHashMap<>();
-        values.put(null, List.of(DECIMAL));
-        values.put(4L, List.of(1));
-        assertEquals(values, TypedJson.readStored(N.stringOf(values), Type.of("Map<Long, List<Number>>")));
-        assertEquals(values, TypedJson.readExact(N.stringOf(values), Type.of("Map<Long, List<Number>>")));
-        assertEquals(Map.of("null", List.of(DECIMAL)), TypedJson.readStored("{\"null\":[" + EXACT + "]}", Type.of("Map<String, List<Number>>")));
-        assertThrows(NumberFormatException.class, () -> TypedJson.read(N.stringOf(values), Type.of("Map<Long, List<Number>>")));
-    }
-
-    @Test
-    void aStoredNullKeyStaysDistinctFromAListContainingNull() {
-        final Map<List<Number>, Integer> keys = new LinkedHashMap<>();
-        keys.put(null, 1);
-        keys.put(Collections.singletonList(null), 2);
-        keys.put(List.of(DECIMAL), 3);
-        assertStoredKeys(keys, Type.of("Map<List<Number>, Integer>"));
-        assertStoredKeys(keys, Type.of("Map<Iterable<Number>, Integer>"));
-    }
-
-    @Test
-    void aStoredNullKeyDoesNotCreateABeanArrayOrEmptyContainer() {
-        final var types = ParserUtil.getBeanInfo(Containers.class);
-        assertStoredKeys(Collections.singletonMap(null, "v"), types.getPropInfo("beanKeys").type);
-        assertStoredKeys(Collections.singletonMap(null, 1L), types.getPropInfo("mapKeys").type);
-        for (final String key : List.of("Set<Long>", "String[]", "int[]")) {
-            assertStoredKeys(Collections.singletonMap(null, 1), Type.of("Map<" + key + ", Integer>"));
-        }
-    }
-
-    @Test
-    void storedNullKeysWithUnambiguousScalarTypesAreNotPassedToTheLiteralCodec() {
-        for (final String key : List.of("Boolean", "Character", "java.util.UUID", "java.time.LocalDate", "java.time.Instant")) {
-            assertStoredKeys(Collections.singletonMap(null, 1), Type.of("Map<" + key + ", Integer>"));
-            assertStoredKeys(Map.of(Optional.empty(), 1), Type.of("Map<java.util.Optional<" + key + ">, Integer>"));
-        }
-    }
-
-    @Test
-    void storedNullNumericKeysRebuildTheirDeclaredWrappers() {
-        final Map<?, Integer> expected = Map.of(Optional.empty(), 1, Optional.of(3L), 2);
-        assertStoredKeys(expected, Type.of("Map<java.util.Optional<Long>, Integer>"));
-        assertStoredKeys(Map.of(u.Optional.empty(), 1), Type.of("Map<Optional<Long>, Integer>"));
-        assertStoredKeys(Map.of(java.util.OptionalInt.empty(), 1), Type.of("Map<java.util.OptionalInt, Integer>"));
-        assertStoredKeys(Map.of(u.OptionalDouble.empty(), 1), Type.of("Map<OptionalDouble, Integer>"));
-        assertStoredKeys(Map.of(Nullable.of(null), 1), Type.of("Map<Nullable<BigDecimal>, Integer>"));
-        assertStoredKeys(Map.of(Holder.of(Optional.empty()), 1), Type.of("Map<Holder<java.util.Optional<Long>>, Integer>"));
-        assertThrows(NumberFormatException.class, () -> TypedJson.read(N.stringOf(expected), Type.of("Map<java.util.Optional<Long>, Integer>")));
-    }
-
-    @Test
-    void storedNullStructuredKeysRetainOuterWrappers() {
-        final var beanKeys = ParserUtil.getBeanInfo(Containers.class).getPropInfo("wrappedKeys").type;
-        assertStoredKeys(Map.of(Optional.empty(), "none", Optional.of(new Metric(DECIMAL)), "metric"), beanKeys);
-        assertStoredKeys(Map.of(Optional.of(Optional.empty()), 1), Type.of("Map<java.util.Optional<java.util.Optional<List<Number>>>, Integer>"));
-        assertStoredKeys(Map.of(Nullable.of(null), 1), Type.of("Map<Nullable<List<Number>>, Integer>"));
-    }
-
-    @Test
-    void textCompatibleStoredKeysKeepTheLiteralNullSpelling() {
-        for (final String key : List.of("String", "Object", "CharSequence", "java.io.Serializable")) {
-            assertStoredKeys(Map.of("null", 1), Type.of("Map<" + key + ", Integer>"));
-            assertStoredKeys(Map.of(Optional.of("null"), 1), Type.of("Map<java.util.Optional<" + key + ">, Integer>"));
-        }
-        assertStoredKeys(Map.of(Nullable.of("null"), 1), Type.of("Map<Nullable<String>, Integer>"));
-    }
-
-    private static void assertStoredKeys(final Map<?, ?> expected, final Type<?> type) {
-        final String text = N.stringOf(expected);
-        assertEquals(expected, TypedJson.readStored(text, type), type.name());
-        final Object key = TypedJson.readExact(text, type);
-        assertEquals(expected, key, type.name());
-        assertEquals(text, N.stringOf(key), type.name());
-    }
-
-    @Test
-    void concreteKeyDeclarationsRetainSourceOrderWhenTheyAcceptLinkedContainers() {
-        final String json = """
-                {"labels": {"z": 7, "a": 2}, "numbers": [15, 3], "days": ["MONDAY", "FRIDAY"]}
-                """.strip();
-        final var key = (ConcreteKey) TypedJson.readExact(json, Type.of(ConcreteKey.class));
-        assertEquals(json, N.toJson(key));
-        assertEquals(EnumSet.of(java.time.DayOfWeek.MONDAY, java.time.DayOfWeek.FRIDAY), key.days());
-        assertTrue(((ConcreteKey) TypedJson.readExact("{\"days\":[]}", Type.of(ConcreteKey.class))).days().isEmpty());
-    }
-
-    @Test
-    void enumSetsUseTheirDeclaredElementClassAndRejectAnUnknownClass() {
-        final var days = ParserUtil.getBeanInfo(ConcreteKey.class).getPropInfo("days").jsonXmlType;
-        assertEquals(EnumSet.of(java.time.DayOfWeek.FRIDAY), TypedJson.read("[\"FRIDAY\",\"FRIDAY\"]", days));
-        assertEquals(EnumSet.noneOf(java.time.DayOfWeek.class), TypedJson.read("[]", days));
-        assertThrows(com.landawn.abacus.exception.ParsingException.class, () -> TypedJson.readExact("[]", Type.of(EnumSet.class)));
-    }
-
-    @Test
-    void customMapValidationKeepsItsOwnDiagnostic() {
-        final var failure = assertThrows(IllegalArgumentException.class, () -> TypedJson.read("{\"1\":0}", Type.of(PositiveValues.class)));
-        assertEquals("Expected a positive value", failure.getMessage());
     }
 
     public static class PositiveValues extends LinkedHashMap<Integer, Long> {
@@ -921,27 +1416,6 @@ class TypedJsonTest {
     public record OrderedKey(List<Map<String, Set<Long>>> groups, Map<String, String> labels) {
     }
 
-    @Test
-    void schemaInspectionVisitsSharedBindingsOnceAndStillChecksDifferentBindings() {
-        // The metadata cache keys by identity. Use a fresh root even on a second run in the same JVM.
-        final Type<?> root = Mockito.mock(Type.class, org.mockito.AdditionalAnswers.delegatesTo(Type.of(RepeatedSubtree.class)));
-        final var info = ParserUtil.getBeanInfo(root.reflectType());
-        final var leaf = info.getPropInfo("first").jsonXmlType.reflectType();
-        ParserUtil.getBeanInfo(leaf); // Warm the parser's own metadata before counting adapter visits.
-
-        try (var parser = Mockito.mockStatic(ParserUtil.class, Mockito.CALLS_REAL_METHODS)) {
-            assertFalse(TypedJson.requiresTypedRead(root));
-            parser.verify(() -> ParserUtil.getBeanInfo(leaf), Mockito.times(1));
-        }
-
-        // Two fields of the same raw class do not necessarily share a conversion policy.
-        final var mixed = Type.of(DifferentBindings.class);
-        assertTrue(TypedJson.requiresTypedRead(mixed));
-        final var row = (DifferentBindings) TypedJson.read("{\"integer\":{\"value\":1},\"precise\":{\"value\":" + EXACT + "}}", mixed);
-        assertEquals(1L, row.integer().value());
-        assertEquals(DECIMAL, row.precise().value());
-    }
-
     public record Leaf<T>(T value) {
     }
 
@@ -954,111 +1428,7 @@ class TypedJsonTest {
     public record Alternating<A, B>(A value, Alternating<B, A> next) {
     }
 
-    @Test
-    void recursiveBindingsCanIntroduceNumbersAndColumnAliasesOnlyAfterTheFirstLevel() {
-        final var info = ParserUtil.getBeanInfo(Containers.class);
-        final var numbers = info.getPropInfo("alternatingAmounts").type;
-        final var labels = info.getPropInfo("alternatingLabels").type;
-        assertTrue(TypedJson.requiresTypedRead(numbers));
-        assertTrue(TypedJson.requiresTypedRead(labels));
-        assertEquals(new Alternating<>("first", new Alternating<>(DECIMAL, null)),
-                TypedJson.readStored("{\"value\":\"first\",\"next\":{\"value\":" + EXACT + "}}", numbers));
-        assertEquals(new Alternating<>("first", new Alternating<>(new CaseLabels("A", "B"), null)),
-                TypedJson.readStored("{\"value\":\"first\",\"next\":{\"value\":{\"UPC\":\"A\",\"upc\":\"B\"}}}", labels));
-    }
-
-    @Test
-    void structuredMapKeysUseTheirDeclaredTypesBeforeAnyUntypedNumericConversion() {
-        final var metric = new Metric(DECIMAL);
-        final var amounts = List.of(DECIMAL, new BigDecimal("1.00"));
-        final var declarations = ParserUtil.getBeanInfo(Containers.class);
-        final Map<String, Map<?, ?>> cases = Map.of("beanKeys", Map.of(metric, "a"), "wrappedKeys", Map.of(Optional.of(metric), "a"), "listKeys",
-                Map.of(amounts, List.of(metric)), "mapKeys", Map.of(Map.of("v", DECIMAL), 4L));
-        for (final var sample : cases.entrySet()) {
-            final Type<?> type = declarations.getPropInfo(sample.getKey()).type;
-            final String text = N.stringOf(sample.getValue());
-            assertEquals(sample.getValue(), TypedJson.readExact(text, type), sample.getKey());
-            assertEquals(sample.getValue(), TypedJson.readStored(text, type), sample.getKey());
-        }
-        // The ordinary reader also retains significant digits, while keeping its default scale policy.
-        assertEquals(Map.of(metric, "a"), read(N.stringOf(Map.of(metric, "a")), "beanKeys"));
-        assertEquals(Map.of(Optional.of(metric), "b"), read(N.stringOf(Map.of(Optional.of(metric), "b")), "wrappedKeys"));
-        assertEquals(Map.of(List.of(DECIMAL, 1.0d), List.of(metric)), read(N.stringOf(Map.of(amounts, List.of(metric))), "listKeys"));
-    }
-
-    @Test
-    void storedNumbersKeepDistinctScalesWhereTheyDefineMembership() {
-        final String elements = "[1.0,1.00,1.000,1.0]";
-        final Set<Number> expected = Set.of(1.0d, new BigDecimal("1.00"), new BigDecimal("1.000"));
-        assertEquals(expected, TypedJson.readStored(elements, Type.of("Set<Number>")));
-        assertEquals(List.of(1.0d, 1.0d, 1.0d, 1.0d), TypedJson.readStored(elements, Type.of("List<Number>")));
-        assertEquals(Set.of(Optional.of(1.0d), Optional.of(new BigDecimal("1.00")), Optional.of(new BigDecimal("1.000"))),
-                TypedJson.readStored(elements, Type.of("Set<java.util.Optional<Number>>")));
-        final var map = (Map<?, ?>) TypedJson.readStored("{\"1.0\":1.00,\"1.00\":2.00,\"1.000\":3.00}", Type.of("Map<Number,Number>"));
-        assertEquals(expected, map.keySet());
-        assertEquals(2.0d, map.get(new BigDecimal("1.00")));
-        assertThrows(IllegalArgumentException.class, () -> TypedJson.readStored("{\"1\":1,\"01\":null}", Type.of("Map<Number,Number>")));
-        assertEquals(List.of(Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY),
-                TypedJson.readStored("[NaN,Infinity,-Infinity]", Type.of("List<Number>")));
-    }
-
-    @Test
-    void aliasesThatDifferOnlyByCaseRemainAddressableForPlainAndTypedBeans() {
-        final String strings = "{\"UPC\":\"first\",\"upc\":\"second\"}";
-        final var labels = Type.of(CaseLabels.class);
-        assertTrue(TypedJson.requiresTypedRead(labels));
-        assertEquals(new CaseLabels("first", "second"), TypedJson.read(strings, labels));
-        assertEquals(new CaseLabels("first", "second"), TypedJson.readExact(strings, labels));
-
-        final String numbers = "{\"UPC\":1,\"upc\":" + EXACT + "}";
-        final var amounts = Type.of(CaseAmounts.class);
-        assertEquals(new CaseAmounts(1, DECIMAL), TypedJson.readStored(numbers, amounts));
-        assertEquals(new CaseAmounts(1, DECIMAL), TypedJson.read(numbers, amounts));
-        assertEquals(new CaseAmounts(1, DECIMAL), TypedJson.readExact(numbers, amounts));
-    }
-
-    @Test
-    void foldedColumnNamesCanExpandBeyondTheCaseInsensitivePropertySpelling() {
-        // The lowercase spelling contains one sharp S. Its uppercase alias STRASSE has two S characters.
-        final var type = Type.of(StreetColumns.class);
-        final var expected = new StreetColumns("Elm", DECIMAL);
-        assertEquals(expected, TypedJson.read("{\"STRAẞE\":\"Elm\",\"straße\":" + EXACT + "}", type));
-        assertEquals(expected, TypedJson.read("{\"STRAẞE\":\"Elm\",\"STRASSE\":" + EXACT + "}", type));
-    }
-
     public record StreetColumns(@Column(name = "STRAẞE") String label, @Column(name = "straße") Number amount) {
-    }
-
-    @Test
-    void iterableDeclarationsRetainTheResolvedElementTypeAtEveryDepth() {
-        final var plain = ParserUtil.getBeanInfo(Containers.class).getPropInfo("iterable").type;
-        final String values = "[" + EXACT + ",2]";
-        assertEquals(List.of(DECIMAL, 2), TypedJson.readStored(values, plain));
-        assertEquals(List.of(DECIMAL, 2), TypedJson.readExact(values, plain));
-        assertEquals(List.of(List.of(DECIMAL, 2)), read("[" + values + "]", "iterables"));
-        assertEquals(List.of(List.of(DECIMAL, 2)), read("[" + values + "]", "fixedIterables"));
-        assertEquals(Map.of(3L, List.of(DECIMAL, new BigDecimal("2"))), read("{\"3\":" + values + "}", "groupedIterables"));
-        assertArrayEquals(new Iterable<?>[] { List.of(DECIMAL, 2) }, (Iterable<?>[]) read("[" + values + "]", "iterableArray"));
-    }
-
-    @Test
-    void nestedIterablesDistinguishQuotedSingletonsFromNumericEpochs() {
-        final var groups = ParserUtil.getBeanInfo(Containers.class).getPropInfo("timestampGroups").type;
-        final var row = List.of(Instant.ofEpochMilli(1));
-        assertEquals(List.of(row), TypedJson.read("[1]", groups));
-        assertEquals(List.of(row), TypedJson.read("[[1]]", groups));
-
-        final String iso = "2020-01-01T12:23:45Z";
-        final List<List<Instant>> expected = List.of(List.of(Instant.parse(iso)));
-        for (final String value : List.of("[\"" + iso + "\"]", "[[\"" + iso + "\"]]")) {
-            assertEquals(expected, TypedJson.read(value, groups));
-            assertEquals(expected, TypedJson.readStored(value, groups));
-            assertEquals(expected, TypedJson.readExact(value, groups));
-        }
-        // An extra collection level must not reinterpret an invalid date string as a timestamp.
-        assertThrows(java.time.format.DateTimeParseException.class, () -> TypedJson.read("[\"1\"]", groups));
-        assertThrows(java.time.format.DateTimeParseException.class, () -> TypedJson.read("[[\"1\"]]", groups));
-        assertEquals(List.of(expected), read("[[\"" + iso + "\"]]", "timestampRows"));
     }
 
     public record CaseLabels(@Column(name = "UPC") String upper, @Column(name = "upc") String lower) {
@@ -1071,15 +1441,11 @@ class TypedJsonTest {
         private static final long serialVersionUID = 1L;
     }
 
-    private static Object read(final String text, final String property) {
-        return TypedJson.read(text, ParserUtil.getBeanInfo(Containers.class).getPropInfo(property).type);
-    }
-
     public static class Containers {
         public Number[] numbers;
         public List<Number> values;
         public List<Optional<Optional<Number>>> nested;
-        public List<Holder<Number>> holders;
+        public List<com.landawn.abacus.util.Holder<Number>> holders;
         public List<Nullable<Number>> nullable;
         public CopyOnWriteArrayList<Number> copyOnWrite;
         public ArrayBlockingQueue<Number> queue;
@@ -1164,90 +1530,15 @@ class TypedJsonTest {
     public record SingletonFields(List<FixedLongs<String>> counts, List<Optional<List<Number>>> values, List<Tree> trees) {
     }
 
-    @Test
-    void scalarCollectionMembersStillUseInheritedArgumentsAndNumberInference() {
-        final String json = "{\"counts\":[7,\"8\"],\"values\":[" + EXACT + "]}";
-        for (final boolean stored : List.of(false, true)) {
-            final var type = Type.of(SingletonFields.class);
-            final var bean = (SingletonFields) (stored ? TypedJson.readStored(json, type) : TypedJson.read(json, type));
-            assertEquals(List.of(List.of(7L), List.of(8L)), bean.counts());
-            assertEquals(List.of(Optional.of(List.of(DECIMAL))), bean.values());
-        }
-        assertEquals(List.of(List.of(DECIMAL)), TypedJson.readStored(EXACT, Type.of("List<List<Number>>")));
-        assertEquals(List.of(List.of(DECIMAL)), TypedJson.readStored("[" + EXACT + "]", Type.of("List<List<Number>>")));
-    }
-
-    @Test
-    void singletonPromotionCanReachTheSameCollectionClassThroughAnArrayArgument() {
-        final var result = (AmountLayers) TypedJson.readStored("{\"layers\":" + EXACT + "}", Type.of(AmountLayers.class));
-        final Nested<Number>[][] grid = result.layers().getFirst().getFirst();
-        assertEquals(1, grid.length);
-        assertEquals(1, grid[0].length);
-        assertEquals(List.of(List.of(DECIMAL)), grid[0][0]);
-    }
-
     public record AmountLayers(Nested<Nested<Number>[][]> layers) {
-    }
-
-    @Test
-    void promotingAScalarToASingletonCannotLoopThroughRecursiveTypes() {
-        final var tree = Type.of(Tree.class);
-        assertThrows(IllegalArgumentException.class, () -> TypedJson.readStored("7", tree));
-        assertThrows(IllegalArgumentException.class, () -> TypedJson.read("[7]", tree));
-        assertThrows(IllegalArgumentException.class, () -> TypedJson.readStored("{\"trees\":[7]}", Type.of(SingletonFields.class)));
-        final var nested = Type.of("List<List<Number>>");
-        assertEquals(List.of(List.of(7)), TypedJson.readStored("[7]", nested));
     }
 
     public static class BoundedTree<T extends BoundedTree<T>> extends ArrayList<T> {
         private static final long serialVersionUID = 1L;
     }
 
-    @Test
-    void selfBoundedElementsAcceptFiniteArraysButCannotConsumeAScalar() {
-        final Type<?> tree = Type.of(BoundedTree.class);
-        assertNull(TypedJson.singletonTarget(tree));
-        assertThrows(IllegalArgumentException.class, () -> TypedJson.readStored("[7]", tree));
-        final var result = (BoundedTree<?>) TypedJson.readStored("[[[]],[]]", tree);
-        assertEquals(List.of(List.of(List.of()), List.of()), result);
-    }
-
     public static class Expanding<T> extends ArrayList<Expanding<List<T>>> {
         private static final long serialVersionUID = 1L;
-    }
-
-    @Test
-    void singletonTargetDistinguishesFiniteNestedArgumentsFromAnExpandingType() {
-        final var layers = ParserUtil.getBeanInfo(AmountLayers.class).getPropInfo("layers").jsonXmlType;
-        assertEquals(Number.class, TypedJson.singletonTarget(layers).javaType());
-        assertEquals(long.class, TypedJson.singletonTarget(Type.of("List<JdkOptional<long[]>>")).javaType());
-        assertEquals(String.class, TypedJson.singletonTarget(Type.of("Iterable<String>")).javaType());
-        assertNull(TypedJson.singletonTarget(null));
-        assertNull(TypedJson.singletonTarget(Type.of(Tree.class)));
-
-        final var growing = Type.of(Expanding.class.getName() + "<Long>");
-        assertNull(TypedJson.singletonTarget(growing));
-        assertThrows(IllegalArgumentException.class, () -> TypedJson.checkSingletonTarget(growing));
-    }
-
-    @Test
-    void shorthandMapKeysAndSetMembersPreserveNumericIdentity() {
-        final var first = List.of(new BigDecimal("1.00"));
-        final var second = List.of(new BigDecimal("1.000"));
-        final var set = Type.of("Set<List<Number>>");
-        assertEquals(Set.of(first, second), TypedJson.readStored("[1.00,1.000]", set));
-        assertEquals(Set.of(first, second), TypedJson.readStored("[\"1.00\",\"1.000\"]", set));
-        assertEquals(Map.of(first, 1, second, 2), TypedJson.readStored("{\"1.00\":1,\"1.000\":2}", Type.of("Map<List<Number>, Integer>")));
-        assertEquals(List.of(first), TypedJson.readExact("1.00", Type.of("List<List<Number>>")));
-    }
-
-    @Test
-    void unbracedFieldsUseTheDeclaredKeyAndValueTypes() {
-        assertThrows(IllegalArgumentException.class, () -> TypedJson.readStored("1:3,01:4", Type.of("Map<Long, Number>")));
-        assertEquals(Map.of("x", DECIMAL), TypedJson.readStored("x:" + EXACT, Type.of("Map<String, Number>")));
-        assertEquals(new Metric(DECIMAL), TypedJson.readStored("raw_value:" + EXACT, Type.of(Metric.class)));
-        assertEquals(Map.of(1L, new BigDecimal("1.000")), TypedJson.readExact("1:1.000", Type.of("Map<Long, Number>")));
-        assertEquals("x:" + EXACT, TypedJson.readStored("x:" + EXACT, Type.of(String.class)));
     }
 
     public static class Tree extends ArrayList<Tree> {
@@ -1273,88 +1564,6 @@ class TypedJsonTest {
 
     public record ScalarLists(List<String> text, List<Integer> i, List<Long> l, List<Short> s, List<Byte> b, List<Double> d, List<Float> f, List<Boolean> z,
             List<Character> c, List<BigDecimal> decimal, List<BigInteger> integer, List<java.util.Date> date, List<java.sql.Timestamp> timestamp) {
-    }
-
-    @Test
-    void plainScalarTokensMatchTheJsonArrayReaderForEveryReader() {
-        // Unless an adapter claims them, primitives, wrappers, text, big numbers and dates bypass the container checks and
-        // the array-slot reparse. Each value must still equal what that reparse produced, or fail with the same exception.
-        final List<String> bare = List.of("0", "-0", "7", "-7", "00007", "+5", "65", "127", "128", "-129", "32767", "32768", "2147483647", "2147483648",
-                "-2147483649", "1700000000000", "999999999999999999", "9223372036854775808", "1.5", "-1.5", "12.50", "-0.0", "1e3", "1L", "true", "false",
-                "null", "0x10", "1.5f", "16777217.0", "1.00000017881393432617187501", "9223372036854775807", "123456789012345678901.50", "1e400",
-                "1e99999999999", "-1e99999999999", "1e-99999999999", "NaN");
-        final List<String> quoted = List.of("\"x\"", "\"\"", "\"null\"", "'single'", "\"a\\\"b\"", "\"\\u0041\"", "\"7\"", "\"1.5\"", "\"true\"",
-                "\"2020-01-02\"", "\" sp \"", "\" 5 \"", "\"1.50\"", "\"1700000000000\"", "\"2020-01-02T03:04:05Z\"");
-        final TypedJson cells = TypedJson.forCells(JsonBuffers.READABLE);
-        final TypedJson stored = TypedJson.withAdapter(JsonBuffers.WRITTEN);
-        final List<BiFunction<String, Type<?>, Object>> readers = List.of(TypedJson::readStored, TypedJson::readExact, TypedJson::read,
-                (json, type) -> cells.decode(json, type, true), (json, type) -> stored.decode(json, type, true));
-        final List<String> mismatches = new ArrayList<>();
-        final var scalars = ParserUtil.getBeanInfo(Scalars.class);
-        for (final var prop : scalars.propInfoList) {
-            for (final String token : bare) {
-                checkSameAsArraySlot(readers, prop.jsonXmlType, token, "{\"" + prop.name + "\":" + token + "}", Scalars.class, prop.name, false, mismatches);
-            }
-        }
-        final var lists = ParserUtil.getBeanInfo(ScalarLists.class);
-        for (final var prop : lists.propInfoList) {
-            for (final String token : concat(bare, quoted)) {
-                checkSameAsArraySlot(readers, prop.jsonXmlType.parameterTypes().getFirst(), token, "{\"" + prop.name + "\":[" + token + "]}", ScalarLists.class,
-                        prop.name, true, mismatches);
-            }
-        }
-        assertEquals(List.of(), mismatches);
-    }
-
-    private static List<String> concat(final List<String> first, final List<String> second) {
-        final List<String> all = new ArrayList<>(first);
-        all.addAll(second);
-        return all;
-    }
-
-    private static void checkSameAsArraySlot(final List<BiFunction<String, Type<?>, Object>> readers, final Type<?> type, final String token, final String json,
-            final Class<?> owner, final String property, final boolean element, final List<String> mismatches) {
-        Object expected;
-        try {
-            expected = N.fromJson("[" + token + "]", JsonDeserConfig.create().setElementType(type), List.class).getFirst();
-        } catch (final RuntimeException e) {
-            expected = e.getClass();
-        }
-        final var info = ParserUtil.getBeanInfo(owner);
-        for (final var reader : readers) {
-            Object actual;
-            try {
-                final Object value = info.getPropInfo(property).getPropValue(reader.apply(json, Type.of(owner)));
-                actual = element ? ((List<?>) value).getFirst() : value;
-            } catch (final RuntimeException e) {
-                actual = e.getClass();
-            }
-            final boolean same = expected instanceof final Class<?> failure && actual instanceof final Class<?> thrown
-                    ? failure.isAssignableFrom(thrown) || thrown.isAssignableFrom(failure)
-                    : java.util.Objects.equals(expected, actual);
-            if (!same) {
-                mismatches.add(json + " as " + type.name() + ": expected " + expected + " but was " + actual);
-            }
-        }
-    }
-
-    @Test
-    void anotherCodecOfTextOrDateReadsItsOwnTokens() {
-        final TypedJson reader = TypedJson.withAdapter(JsonBuffers.READABLE);
-        for (final Type<?> type : List.of(new EpochSeconds(), new Bracketed(), Type.of("JSON<String>"))) {
-            for (final String token : List.of("150", "\"150\"", "\"\"", "null", "\"null\"", "1.5")) {
-                Object expected;
-                try {
-                    expected = N.fromJson("[" + token + "]", JsonDeserConfig.create().setElementType(type), List.class).getFirst();
-                } catch (final RuntimeException e) {
-                    assertThrows(e.getClass(), () -> reader.readToken(StoredJson.parse(token), type), token);
-                    continue;
-                }
-                assertEquals(expected, reader.readToken(StoredJson.parse(token), type), type.name() + " " + token);
-            }
-        }
-        assertEquals(new java.util.Date(150_000), reader.readToken(StoredJson.parse("150"), new EpochSeconds()));
-        assertEquals("<150>", reader.readToken(StoredJson.parse("\"150\""), new Bracketed()));
     }
 
     static final class EpochSeconds extends AbstractType<java.util.Date> {
@@ -1399,28 +1608,7 @@ class TypedJsonTest {
         }
     }
 
-    @Test
-    void exponentsBeyondTheIntRangeOverflowLikeTheCodec() {
-        // The untyped number inference rejects these exponents. A double or float never needed that step.
-        for (final String name : List.of("Double", "Float")) {
-            final Type<?> element = Type.of(name);
-            for (final String token : List.of("1e99999999999", "-1e99999999999", "1e-99999999999", "0e99999999999")) {
-                final Object expected = N.fromJson("[" + token + "]", JsonDeserConfig.create().setElementType(element), List.class).getFirst();
-                assertEquals(Map.of(1L, List.of(expected)), TypedJson.readStored("{\"1\":[" + token + "]}", Type.of("Map<Long,List<" + name + ">>")), token);
-            }
-        }
-    }
-
     public record Codes(List<String> codes, List<Integer> counts) {
-    }
-
-    @Test
-    void anAdapterStillReceivesPlainScalarElements() {
-        final List<String> seen = new ArrayList<>();
-        final var reader = TypedJson.withAdapter(new RecordingAdapter(String.class, seen));
-        assertEquals(new Codes(List.of("AB", "CD"), List.of(1, 2)), reader.decode("{\"codes\":[\"ab\",\"cd\"],\"counts\":[1,2]}", Type.of(Codes.class)));
-        assertEquals(List.of("ab", "cd"), seen);
-        assertEquals(new Codes(List.of("ab", "cd"), List.of(1, 2)), TypedJson.readStored("{\"codes\":[\"ab\",\"cd\"],\"counts\":[1,2]}", Type.of(Codes.class)));
     }
 
     public enum Status {
@@ -1441,34 +1629,5 @@ class TypedJsonTest {
         public Number getComputed() {
             return 0;
         }
-    }
-
-    @Test
-    void nullLiteralDoesNotWrapIntoSingletonCollectionOrPresentOptional() {
-        assertNull(TypedJson.read("null", Type.of("TreeSet<Number>")));
-        assertNull(TypedJson.read("null", Type.of("List<Number>")));
-        assertEquals(Optional.empty(), TypedJson.read("null", Type.of("java.util.Optional<List<Number>>")));
-        assertNull(TypedJson.readStored("null", Type.of("TreeSet<String>")));
-    }
-
-    @Test
-    void readExactHandlesTopLevelObjectAndPlainTextConsistentlyWithReadStored() {
-        assertEquals("[hello", TypedJson.readExact("[hello", Type.of(Object.class)));
-        assertEquals("[1.00]", TypedJson.readExact("[1.00]", Type.of(Object.class)));
-        assertEquals(Optional.of("[hello"), TypedJson.readExact("[hello", Type.of("java.util.Optional<Object>")));
-        assertEquals("It's NaN", TypedJson.readStored("It's NaN", Type.of(Object.class)));
-        assertFalse(TypedJson.requiresStoredRead(Type.of("List<String>"), "It's NaN"));
-    }
-
-    @Test
-    void iterableNormalizationAndBareNullOptionalKeysAndEnumNullKeys() {
-        assertEquals(List.of(1, 2), TypedJson.convertContainer(List.of(1, 2), Type.of("Iterable<Number>"), false, (v, t) -> v));
-        assertEquals(N.typeOf(Object.class), TypedJson.singletonTarget(Type.of(Iterable.class)));
-        assertEquals(Map.of(Optional.empty(), 1), TypedJson.readStored("{null: 1}", Type.of("Map<java.util.Optional<Long>, Integer>")));
-        assertEquals(Collections.singletonMap((Status) null, 1),
-                TypedJson.readStored("{\"null\": 1}", Type.of("Map<" + Status.class.getName() + ", Integer>")));
-        assertEquals(Map.of(Optional.empty(), 1),
-                TypedJson.readStored("{\"null\": 1}", Type.of("Map<java.util.Optional<" + Status.class.getName() + ">, Integer>")));
-        assertFalse(TypedJson.requiresTypedRead(Type.of(ComputedGetterBean.class)));
     }
 }

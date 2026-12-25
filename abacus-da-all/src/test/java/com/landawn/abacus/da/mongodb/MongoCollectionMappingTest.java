@@ -14,25 +14,59 @@ import static com.landawn.abacus.da.mongodb.MongoMappingFixtures.firstOf;
 import static com.landawn.abacus.da.mongodb.MongoMappingFixtures.longBoxDoc;
 import static com.landawn.abacus.da.mongodb.MongoMappingFixtures.mockCollectionReturning;
 import static com.landawn.abacus.da.mongodb.MongoMappingFixtures.recordDoc;
+import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.when;
 
+import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.Arrays;
 import java.util.Date;
+import java.util.GregorianCalendar;
 import java.util.List;
+import java.util.Map;
+import java.util.SimpleTimeZone;
+import java.util.TimeZone;
 
+import org.bson.BsonArray;
+import org.bson.BsonDocument;
+import org.bson.BsonInt32;
+import org.bson.BsonString;
+import org.bson.BsonValue;
 import org.bson.Document;
+import org.bson.RawBsonDocument;
 import org.bson.conversions.Bson;
+import org.bson.types.Binary;
+import org.bson.types.Code;
+import org.bson.types.Decimal128;
 import org.bson.types.ObjectId;
-import org.junit.jupiter.api.Assertions;
+import org.bson.types.Symbol;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.da.mongodb.MongoMappingFixtures.LongBox;
 import com.landawn.abacus.da.mongodb.MongoMappingFixtures.MappedEntity;
 import com.landawn.abacus.da.mongodb.MongoMappingFixtures.MappedRecord;
+import com.landawn.abacus.type.Type;
+import com.landawn.abacus.util.Holder;
+import com.landawn.abacus.util.MutableBoolean;
+import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.Triple;
 
 public class MongoCollectionMappingTest extends MongoCollectionExecutorTestSupport {
+
+    private static final List<Class<?>> ROUTING_TYPES = Arrays.asList(String.class, int.class, Integer.class, boolean.class, Date.class, byte[].class,
+            ObjectId.class, Decimal128.class, Binary.class, Code.class, Symbol.class, BsonString.class, BsonInt32.class, BsonValue.class, BsonArray.class,
+            BsonDocument.class, RawBsonDocument.class, Document.class, Map.class, Object.class, Bson.class, Object[].class, String[].class, List.class,
+            Holder.class, MutableBoolean.class, Triple.class, GregorianCalendar.class, ByteBuffer.class, TimeZone.class, SimpleTimeZone.class, Item.class);
 
     @Test
     public void testEntityReadPathsConvertDecodedValuesToDeclaredTypes() {
@@ -42,7 +76,7 @@ public class MongoCollectionMappingTest extends MongoCollectionExecutorTestSuppo
         final List<Document> pipeline = Arrays.asList(new Document("$match", new Document()));
         final Class<MappedEntity> type = MappedEntity.class;
 
-        Assertions.assertAll(() -> assertEntity("list", exec.list(filter, type).get(0)),
+        assertAll(() -> assertEntity("list", exec.list(filter, type).get(0)),
                 () -> assertEntity("list(Collection)", exec.list(Arrays.asList("nums", "day"), filter, type).get(0)),
                 () -> assertEntity("findFirst", exec.findFirst(filter, type).get()),
                 () -> assertEntity("get(ObjectId)", exec.get(new ObjectId(OID_HEX), type).get()), () -> assertEntity("gett(String)", exec.gett(OID_HEX, type)),
@@ -56,81 +90,67 @@ public class MongoCollectionMappingTest extends MongoCollectionExecutorTestSuppo
 
     @Test
     public void testGenericSubclassRowsOnEveryReadPath() {
-        // LongBox extends Box<Long>: the value of its erased T field is converted to the bound Long (the previous conversion kept the Integer).
         final MongoCollectionExecutor boxExec = new MongoCollectionExecutor(mockCollectionReturning(longBoxDoc()), mockAsyncExecutor);
         final Bson filter = new Document();
         final List<Document> pipeline = Arrays.asList(new Document("$match", new Document()));
         final Class<LongBox> boxType = LongBox.class;
 
-        Assertions.assertAll(() -> Assertions.assertEquals((Object) 9L, boxExec.list(filter, boxType).get(0).getValue(), "list"),
-                () -> Assertions.assertEquals((Object) 9L, boxExec.findFirst(filter, boxType).get().getValue(), "findFirst"),
-                () -> Assertions.assertEquals((Object) 9L, firstOf(boxExec.stream(filter, boxType)).getValue(), "stream"),
-                () -> Assertions.assertEquals((Object) 9L, firstOf(boxExec.aggregate(pipeline, boxType)).getValue(), "aggregate"),
-                () -> Assertions.assertEquals((Object) 9L, boxExec.findOneAndDelete(filter, boxType).getValue(), "findOneAndDelete"));
+        assertAll(() -> assertEquals((Object) 9L, boxExec.list(filter, boxType).get(0).getValue(), "list"),
+                () -> assertEquals((Object) 9L, boxExec.findFirst(filter, boxType).get().getValue(), "findFirst"),
+                () -> assertEquals((Object) 9L, firstOf(boxExec.stream(filter, boxType)).getValue(), "stream"),
+                () -> assertEquals((Object) 9L, firstOf(boxExec.aggregate(pipeline, boxType)).getValue(), "aggregate"),
+                () -> assertEquals((Object) 9L, boxExec.findOneAndDelete(filter, boxType).getValue(), "findOneAndDelete"));
     }
 
     @Test
     public void testLocalJavaTimeSingleFieldRowsAreReadInUtcOnEveryReadPath() {
-        // A document with one non-_id field read as a single value goes through readRow/toList's scalar conversion.
         final MongoCollectionExecutor dayExec = new MongoCollectionExecutor(mockCollectionReturning(dayDoc()), mockAsyncExecutor);
         final Bson filter = new Document();
         final List<Document> pipeline = Arrays.asList(new Document("$project", new Document("day", 1)));
 
-        Assertions.assertAll(() -> Assertions.assertEquals(Arrays.asList(LOCAL_DAY), dayExec.list(filter, java.time.LocalDate.class), "list"),
-                () -> Assertions.assertEquals(LOCAL_DAY, dayExec.findFirst(filter, java.time.LocalDate.class).get(), "findFirst"),
-                () -> Assertions.assertEquals(LOCAL_DAY, firstOf(dayExec.stream(filter, java.time.LocalDate.class)), "stream"),
-                () -> Assertions.assertEquals(LOCAL_DAY, firstOf(dayExec.aggregate(pipeline, java.time.LocalDate.class)), "aggregate"),
-                () -> Assertions.assertEquals(LOCAL_DAY, dayExec.findOneAndDelete(filter, java.time.LocalDate.class), "findOneAndDelete"));
+        assertAll(() -> assertEquals(Arrays.asList(LOCAL_DAY), dayExec.list(filter, LocalDate.class), "list"),
+                () -> assertEquals(LOCAL_DAY, dayExec.findFirst(filter, LocalDate.class).get(), "findFirst"),
+                () -> assertEquals(LOCAL_DAY, firstOf(dayExec.stream(filter, LocalDate.class)), "stream"),
+                () -> assertEquals(LOCAL_DAY, firstOf(dayExec.aggregate(pipeline, LocalDate.class)), "aggregate"),
+                () -> assertEquals(LOCAL_DAY, dayExec.findOneAndDelete(filter, LocalDate.class), "findOneAndDelete"));
     }
 
     @Test
     public void testLocalJavaTimeSingleValuesAreReadInUtcOnEveryReadPath() {
-        // convertBsonValue: a BSON date requested as LocalDate/LocalDateTime/LocalTime is read in UTC like the driver's codecs
-        // write it (the previous conversion used the JVM zone: a LocalDate came back as the previous day west of UTC). The single-field-row paths
-        // are in testLocalJavaTimeSingleFieldRowsAreReadInUtcOnEveryReadPath.
         final MongoCollectionExecutor exec = new MongoCollectionExecutor(mockCollectionReturning(entityDoc()), mockAsyncExecutor);
         final Bson filter = new Document();
         final List<String> day = Arrays.asList("day");
 
-        Assertions.assertAll(
-                () -> Assertions.assertEquals(LOCAL_DAY, exec.queryForSingleValue("day", filter, java.time.LocalDate.class).get(),
-                        "queryForSingleValue LocalDate"),
-                () -> Assertions.assertEquals(LOCAL_AT, exec.queryForSingleValue("at", filter, java.time.LocalDateTime.class).get(),
-                        "queryForSingleValue LocalDateTime"),
-                () -> Assertions.assertEquals(LOCAL_TIME, exec.queryForSingleValue("time", filter, java.time.LocalTime.class).get(),
-                        "queryForSingleValue LocalTime"),
-                () -> Assertions.assertEquals(LOCAL_DAY, exec.queryForSingleNonNull("day", filter, java.time.LocalDate.class).get(), "queryForSingleNonNull"),
-                () -> Assertions.assertEquals(LOCAL_DAY, exec.findFirst(day, filter, java.time.LocalDate.class).get(), "findFirst(Collection)"),
-                () -> Assertions.assertEquals(Arrays.asList(LOCAL_DAY), exec.list(day, filter, java.time.LocalDate.class), "list(Collection)"),
-                () -> Assertions.assertEquals(LOCAL_DAY, firstOf(exec.stream(day, filter, java.time.LocalDate.class)), "stream(Collection)"),
-                // Previous behavior kept: other date targets keep the instant.
-                () -> Assertions.assertEquals(DAY, exec.queryForSingleValue("day", filter, Date.class).get(), "Date"),
-                () -> Assertions.assertEquals(DAY.toInstant(), exec.queryForSingleValue("day", filter, java.time.Instant.class).get(), "Instant"));
+        assertAll(() -> assertEquals(LOCAL_DAY, exec.queryForSingleValue("day", filter, LocalDate.class).get(), "queryForSingleValue LocalDate"),
+                () -> assertEquals(LOCAL_AT, exec.queryForSingleValue("at", filter, LocalDateTime.class).get(), "queryForSingleValue LocalDateTime"),
+                () -> assertEquals(LOCAL_TIME, exec.queryForSingleValue("time", filter, LocalTime.class).get(), "queryForSingleValue LocalTime"),
+                () -> assertEquals(LOCAL_DAY, exec.queryForSingleNonNull("day", filter, LocalDate.class).get(), "queryForSingleNonNull"),
+                () -> assertEquals(LOCAL_DAY, exec.findFirst(day, filter, LocalDate.class).get(), "findFirst(Collection)"),
+                () -> assertEquals(Arrays.asList(LOCAL_DAY), exec.list(day, filter, LocalDate.class), "list(Collection)"),
+                () -> assertEquals(LOCAL_DAY, firstOf(exec.stream(day, filter, LocalDate.class)), "stream(Collection)"),
+                () -> assertEquals(DAY, exec.queryForSingleValue("day", filter, Date.class).get(), "Date"),
+                () -> assertEquals(DAY.toInstant(), exec.queryForSingleValue("day", filter, Instant.class).get(), "Instant"));
     }
 
     @Test
     public void testRecordRowsOnEveryReadPath() {
-        // Records: every value converted to its component type (int32 -> Long, List<Integer> -> List<Long>, Date -> LocalDate
-        // in UTC) and the ObjectId _id passed as the String id component; the previous conversion failed with "argument type mismatch".
         final MongoCollectionExecutor recordExec = new MongoCollectionExecutor(mockCollectionReturning(recordDoc()), mockAsyncExecutor);
         final Bson filter = new Document();
         final List<Document> pipeline = Arrays.asList(new Document("$match", new Document()));
         final Class<MappedRecord> recordType = MappedRecord.class;
         final MappedRecord expected = expectedRecord();
 
-        Assertions.assertAll(() -> Assertions.assertEquals(expected, recordExec.list(filter, recordType).get(0), "list"),
-                () -> Assertions.assertEquals(expected, recordExec.findFirst(filter, recordType).get(), "findFirst"),
-                () -> Assertions.assertEquals(expected, recordExec.get(OID_HEX, recordType).get(), "get(String)"),
-                () -> Assertions.assertEquals(expected, firstOf(recordExec.stream(filter, recordType)), "stream"),
-                () -> Assertions.assertEquals(expected, firstOf(recordExec.aggregate(pipeline, recordType)), "aggregate"),
-                () -> Assertions.assertEquals(expected, recordExec.findOneAndDelete(filter, recordType), "findOneAndDelete"),
-                () -> Assertions.assertEquals(Arrays.asList(4L), recordExec.query(filter, recordType).getColumn("nums").get(0), "query Dataset"));
+        assertAll(() -> assertEquals(expected, recordExec.list(filter, recordType).get(0), "list"),
+                () -> assertEquals(expected, recordExec.findFirst(filter, recordType).get(), "findFirst"),
+                () -> assertEquals(expected, recordExec.get(OID_HEX, recordType).get(), "get(String)"),
+                () -> assertEquals(expected, firstOf(recordExec.stream(filter, recordType)), "stream"),
+                () -> assertEquals(expected, firstOf(recordExec.aggregate(pipeline, recordType)), "aggregate"),
+                () -> assertEquals(expected, recordExec.findOneAndDelete(filter, recordType), "findOneAndDelete"),
+                () -> assertEquals(Arrays.asList(4L), recordExec.query(filter, recordType).getColumn("nums").get(0), "query Dataset"));
     }
 
     @Test
     public void testTypedFindAndModifyWithDocumentAssignableRowTypeReturnsRawDocument() {
-        // Regression: findOneAndUpdate/findOneAndReplace/findOneAndDelete(..., Object.class) threw
-        // IllegalArgumentException for a multi-field document via readRow's scalar fallback.
         final Document filter = new Document("id", 1);
         final Document update = new Document("$set", new Document("a", 1));
         final Document returnedDoc = new Document("_id", new ObjectId()).append("a", 1).append("b", 2);
@@ -140,10 +160,51 @@ public class MongoCollectionMappingTest extends MongoCollectionExecutorTestSuppo
         when(mockCollection.findOneAndReplace(any(Bson.class), any(Document.class))).thenReturn(returnedDoc);
         when(mockCollection.findOneAndDelete(any(Bson.class))).thenReturn(returnedDoc);
 
-        Assertions.assertSame(returnedDoc, executor.findOneAndUpdate(filter, update, Object.class));
-        Assertions.assertSame(returnedDoc, executor.findOneAndUpdate(filter, Arrays.asList(update), Object.class));
-        Assertions.assertSame(returnedDoc, executor.findOneAndReplace(filter, new Document("a", 1), Bson.class));
-        Assertions.assertSame(returnedDoc, executor.findOneAndDelete(filter, java.util.Map.class));
-        Assertions.assertSame(returnedDoc, executor.findOneAndDelete(filter, Document.class));
+        assertSame(returnedDoc, executor.findOneAndUpdate(filter, update, Object.class));
+        assertSame(returnedDoc, executor.findOneAndUpdate(filter, Arrays.asList(update), Object.class));
+        assertSame(returnedDoc, executor.findOneAndReplace(filter, new Document("a", 1), Bson.class));
+        assertSame(returnedDoc, executor.findOneAndDelete(filter, Map.class));
+        assertSame(returnedDoc, executor.findOneAndDelete(filter, Document.class));
+    }
+
+    @Test
+    public void testSingleValueRoutingMatchesTheReadRowRule() throws Exception {
+        final Method isBeanRowType = MongoDBBase.class.getDeclaredMethod("isBeanRowType", Class.class);
+        isBeanRowType.setAccessible(true);
+        final Method isSingleValueType = MongoCollectionExecutor.class.getDeclaredMethod("isSingleValueType", Class.class);
+        isSingleValueType.setAccessible(true);
+
+        for (final Class<?> type : ROUTING_TYPES) {
+            final Type<?> t = N.typeOf(type);
+            final boolean oneValue = !(t.isObjectArray() || t.isCollection() || t.isMap() || (Boolean) isBeanRowType.invoke(null, type));
+
+            assertEquals(oneValue, isSingleValueType.invoke(null, type), type::getName);
+            assertEquals(!type.isAssignableFrom(Document.class) && oneValue, MongoCollectionSupport.isSingleValueRowType(type), type::getName);
+        }
+
+        assertTrue((Boolean) isSingleValueType.invoke(null, TimeZone.class));
+        assertTrue((Boolean) isSingleValueType.invoke(null, SimpleTimeZone.class));
+        assertTrue(MongoCollectionSupport.isSingleValueRowType(Code.class));
+        assertTrue(MongoCollectionSupport.isSingleValueRowType(BsonString.class));
+        assertTrue(MongoCollectionSupport.isSingleValueRowType(TimeZone.class));
+        assertTrue(MongoCollectionSupport.isSingleValueRowType(SimpleTimeZone.class));
+        assertFalse(MongoCollectionSupport.isSingleValueRowType(BsonDocument.class));
+        assertFalse(MongoCollectionSupport.isSingleValueRowType(BsonArray.class));
+        assertFalse((Boolean) isSingleValueType.invoke(null, Item.class));
+        assertFalse(MongoCollectionSupport.isSingleValueRowType(Item.class));
+    }
+
+    // ---- Fixtures ----
+
+    public static class Item {
+        private String name;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
     }
 }

@@ -1,3 +1,7 @@
+/*
+ * Copyright (c) 2026, Haiyang Li. All rights reserved.
+ */
+
 package com.landawn.abacus.da.cassandra;
 
 import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.ACCB;
@@ -11,1332 +15,609 @@ import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.PLC;
 import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.PSB;
 import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.PSC;
 import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.SCCB;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import org.junit.jupiter.api.Test;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Date;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.stream.Stream;
 
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
+
+import com.landawn.abacus.annotation.Column;
+import com.landawn.abacus.annotation.Id;
+import com.landawn.abacus.annotation.Table;
 import com.landawn.abacus.da.TestBase;
 import com.landawn.abacus.da.entity.Account;
 import com.landawn.abacus.da.entity.Users;
 import com.landawn.abacus.query.AbstractQueryBuilder.SP;
 import com.landawn.abacus.query.Filters;
+import com.landawn.abacus.query.SortDirection;
+import com.landawn.abacus.query.condition.GroupBy;
+import com.landawn.abacus.query.condition.Limit;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.SK;
 import com.landawn.abacus.util.Strings;
 
 public class CqlBuilderSelectTest extends TestBase {
 
-    // Queries and results
+    // ---- DSL dialect matrix: select(...), selectFrom(...), count(...) ----
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("allDsls")
+    public void selectColumnOverloadsRespectDialectNaming(final String name, final CqlBuilder.Dsl dsl, final String firstCol, final String lastCol,
+            final String createdCol, final String idWhere) {
+        final String single = dsl.select("firstName").from("account").build().query();
+        assertTrue(single.startsWith("SELECT " + firstCol), name + ": " + single);
+        assertTrue(single.endsWith(" FROM account"), name + ": " + single);
+
+        final String array = dsl.select("firstName", "lastName").from("account").build().query();
+        assertTrue(array.contains(firstCol) && array.contains(lastCol), name + ": " + array);
+
+        final String collection = dsl.select(N.asList("firstName", "lastName")).from("account").build().query();
+        assertEquals(array, collection, name);
+
+        final String aliased = dsl.select(N.asMap("firstName", "fn")).from("account").build().query();
+        assertTrue(aliased.startsWith("SELECT " + firstCol), name + ": " + aliased);
+        assertTrue(aliased.contains("\"fn\""), name + ": " + aliased);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("allDsls")
+    public void selectClassOverloadsRespectDialectAndExclusions(final String name, final CqlBuilder.Dsl dsl, final String firstCol, final String lastCol,
+            final String createdCol, final String idWhere) {
+        final String all = dsl.select(Account.class).from("account").build().query();
+        assertTrue(all.startsWith("SELECT ") && all.contains(firstCol), name + ": " + all);
+
+        final String noSub = dsl.select(Account.class, false).from("account").build().query();
+        assertEquals(all, noSub, name);
+
+        final String excluded = dsl.select(Account.class, N.asSet("firstName")).from("account").build().query();
+        assertFalse(excluded.contains(" " + firstCol), name + ": " + excluded);
+
+        final String full = dsl.select(Account.class, false, N.asSet("firstName")).from("account").build().query();
+        assertEquals(excluded, full, name);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("allDsls")
+    public void selectFromOverloadsRespectDialectAndExclusions(final String name, final CqlBuilder.Dsl dsl, final String firstCol, final String lastCol,
+            final String createdCol, final String idWhere) {
+        final String fromUsers = dsl.selectFrom(Users.class).build().query();
+        assertTrue(fromUsers.startsWith("SELECT ") && fromUsers.contains("FROM simplex.users"), name + ": " + fromUsers);
+        assertEquals(fromUsers, dsl.selectFrom(Users.class, (String) null).build().query(), name);
+        assertEquals(fromUsers, dsl.selectFrom(Users.class, null, false).build().query(), name);
+
+        final String usersExcluded = dsl.selectFrom(Users.class, null, N.asSet("createdTime")).build().query();
+        assertTrue(usersExcluded.contains("FROM simplex.users"), name + ": " + usersExcluded);
+        assertFalse(usersExcluded.contains(createdCol), name + ": " + usersExcluded);
+        assertEquals(usersExcluded, dsl.selectFrom(Users.class, null, false, N.asSet("createdTime")).build().query(), name);
+
+        final String accountNoSub = dsl.selectFrom(Account.class, false).build().query();
+        assertTrue(accountNoSub.startsWith("SELECT ") && accountNoSub.contains(firstCol), name + ": " + accountNoSub);
+
+        final String accountExcluded = dsl.selectFrom(Account.class, N.asSet("firstName")).build().query();
+        assertFalse(accountExcluded.contains(" " + firstCol), name + ": " + accountExcluded);
+        assertEquals(accountExcluded, dsl.selectFrom(Account.class, false, N.asSet("firstName")).build().query(), name);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("allDsls")
+    public void countOverloadsRenderCountAllAcrossDialects(final String name, final CqlBuilder.Dsl dsl, final String firstCol, final String lastCol,
+            final String createdCol, final String idWhere) {
+        assertEquals("SELECT count(*) FROM simplex.users", dsl.count(Users.class).build().query(), name);
+        assertEquals("SELECT count(*) FROM account WHERE " + idWhere, dsl.count("account").where(Filters.eq("id", 1)).build().query(), name);
+    }
+
+    // ---- SELECT projections, expressions, FROM & table references ----
 
     @Test
-    public void testACCB_countClass() {
-        final String cql = ACCB.count(Users.class).build().query();
-        assertEquals("SELECT count(*) FROM simplex.users", cql);
+    public void selectExactAliasesFunctionsAndExpressions() {
+        assertEquals("SELECT id, name, email FROM users WHERE status = ?",
+                PSC.select("id", "name", "email").from("users").where(Filters.eq("status", "active")).build().query());
+        assertEquals("SELECT first_name AS \"firstName\", last_name AS \"lastName\" FROM account",
+                PSC.select("firstName", "lastName").from("account").build().query());
+        assertEquals("SELECT first_name AS \"firstName\", last_name AS \"lastName\" FROM account",
+                NSC.select(Arrays.asList("firstName", "lastName")).from("account").build().query());
+        assertEquals("SELECT firstName, lastName FROM account", PSB.select("firstName", "lastName").from("account").build().query());
+        assertEquals("SELECT firstName, lastName FROM account", NSB.select("firstName", "lastName").from("account").build().query());
+
+        final Map<String, String> columnAliases = new LinkedHashMap<>();
+        columnAliases.put("firstName", "fname");
+        columnAliases.put("lastName", "lname");
+        columnAliases.put("emailAddress", "email");
+        assertEquals("SELECT first_name AS \"fname\", last_name AS \"lname\", email_address AS \"email\" FROM account",
+                PSC.select(columnAliases).from("account").build().query());
+
+        assertEquals("SELECT COUNT(*) FROM account WHERE status = ?",
+                PSC.select("COUNT(*)").from("account").where(Filters.eq("status", "active")).build().query());
+        assertEquals("SELECT WRITETIME(last_update_time) AS lastUpdatedAt FROM account",
+                PSC.select("WRITETIME(lastUpdateTime) AS lastUpdatedAt").from("account").build().query());
+        assertEquals("SELECT id, name FROM app.users", PSC.select("id", "name").from("app.users").build().query());
+        assertEquals("SELECT value FROM items", PSC.select("value").from("items", (Class<?>) null).build().query());
+        assertEquals("SELECT id FROM users", PSC.select("id").from("users").build().query());
+        assertEquals("SELECT id FROM ks.users", PSC.select("id").from("ks.users").build().query());
+        assertEquals("SELECT value FROM \"key\"\"space\".\"table\"\"name\"", PSC.select("value").from("\"key\"\"space\".\"table\"\"name\"").build().query());
+        assertEquals("SELECT a FROM t WHERE a = 1 ALLOW FILTERING", PSC.select("a").from("t").where("a = 1").append("ALLOW FILTERING").build().query());
+
+        final String[] selectColumns = { "id", "firstName" };
+        final CqlBuilder select = PSC.select(selectColumns);
+        selectColumns[1] = "email";
+        assertEquals("SELECT id, first_name AS \"firstName\" FROM account", select.from("account").build().query());
     }
 
     @Test
-    public void testACCB_countString() {
-        final String cql = ACCB.count("account").build().query();
-        assertEquals("SELECT count(*) FROM account", cql);
+    public void fromRejectsRepeatedCallAndAllExcludedSelect() {
+        final CqlBuilder selectBuilder = PSC.select("firstName").from("account");
+        assertThrows(IllegalStateException.class, () -> selectBuilder.from("account2"));
+
+        final IllegalStateException allExcluded = assertThrows(IllegalStateException.class,
+                () -> PSC.select(SingleFieldNote.class, Set.of("body")).from("notes"));
+        assertEquals("Column names must be set by select() before calling from()", allExcluded.getMessage());
+    }
+
+    // ---- selectModifier(...) & distinct() ----
+
+    @Test
+    public void distinctAndSelectModifierRenderBeforeAndAfterFrom() {
+        assertAll(() -> assertEquals("SELECT DISTINCT name FROM account", PSC.select("name").from("account").distinct().build().query()),
+                () -> assertEquals("SELECT DISTINCT name FROM account", PSC.select("name").distinct().from("account").build().query()),
+                () -> assertEquals("SELECT json a FROM t", PSC.select("a").selectModifier("JSON").from("t").build().query()),
+                () -> assertEquals("SELECT JSON a FROM t", PSC.select("a").from("t").selectModifier("JSON").build().query()),
+                () -> assertEquals("SELECT DISTINCT a FROM t", PSC.select("a").selectModifier("DISTINCT /* c */").from("t").build().query().replace("  ", " ")),
+                () -> assertEquals("SELECT DISTINCT /* c */ a FROM t", PSC.select("a").from("t").selectModifier("DISTINCT /* c */").build().query()),
+                () -> assertEquals("SELECT DISTINCT a FROM t WHERE a = ?",
+                        PSC.select("a").from("t").selectModifier("DISTINCT").where(Filters.eq("a", 1)).build().query()),
+                () -> assertEquals("SELECT DISTINCT a FROM t WHERE a = ?",
+                        PSC.select("a").selectModifier("DISTINCT").from("t").where(Filters.eq("a", 1)).build().query()),
+                () -> assertEquals("SELECT DISTINCT ';' a FROM t", PSC.select("a").from("t").selectModifier("DISTINCT ';'").build().query()),
+                () -> assertEquals("SELECT DISTINCT $$;$$ a FROM t", PSC.select("a").from("t").selectModifier("DISTINCT $$;$$").build().query()),
+                () -> assertEquals("SELECT DISTINCT -- c\n a FROM t WHERE a = ?",
+                        PSC.select("a").from("t").selectModifier("DISTINCT -- c").where(Filters.eq("a", 1)).build().query()),
+                () -> assertEquals("SELECT DISTINCT // c\n a FROM t WHERE a = ?",
+                        PSC.select("a").from("t").where(Filters.eq("a", 1)).selectModifier("DISTINCT // c").build().query()),
+                () -> assertEquals("SELECT a FROM t", PSC.select("a").from("t").selectModifier(null).build().query()),
+                () -> assertEquals("SELECT a FROM t", PSC.select("a").from("t").selectModifier("").build().query()));
     }
 
     @Test
-    public void testACCB_selectClass() {
-        final String cql = ACCB.select(Account.class).from("account").build().query();
-        assertTrue(cql.contains("FIRST_NAME"), cql);
+    public void selectModifierRejectsUnsafeExpressionsBeforeAndAfterFrom() {
+        for (final String modifier : List.of("DISTINCT;", "DISTINCT ;x", "DISTINCT 'x", "DISTINCT \"x", "DISTINCT $$x", "DISTINCT /* c", "-- c", "/* c */")) {
+            assertThrows(IllegalArgumentException.class, () -> PSC.select("a").selectModifier(modifier).from("t"), "before: " + modifier);
+            assertThrows(IllegalArgumentException.class, () -> PSC.select("a").from("t").selectModifier(modifier), "after: " + modifier);
+            assertThrows(IllegalArgumentException.class, () -> PSC.select("a").from("t").where(Filters.eq("a", 1)).selectModifier(modifier),
+                    "after where: " + modifier);
+        }
+
+        final CqlBuilder builder = PSC.select("a").from("t");
+        assertThrows(IllegalArgumentException.class, () -> builder.selectModifier("DISTINCT;"));
+        assertEquals("SELECT DISTINCT a FROM t", builder.selectModifier("DISTINCT").build().query());
+
+        assertThrows(IllegalArgumentException.class, () -> PSC.select("a").from("t").selectModifier(" "));
+        assertThrows(IllegalStateException.class, () -> PSC.update("t").set("a").selectModifier("DISTINCT;"));
+        assertThrows(IllegalStateException.class, () -> PSC.select("a").from("t").selectModifier("DISTINCT").selectModifier("JSON;"));
+    }
+
+    // ---- ORDER BY, GROUP BY, LIMIT, ALLOW FILTERING & COUNT ----
+
+    @Test
+    public void orderByGroupByAndLimitOverloadsRenderExpectedCql() {
+        assertEquals("SELECT id FROM items ORDER BY first_name DESC, last_name DESC",
+                PSC.select("id").from("items").orderBy(List.of("firstName", "lastName"), SortDirection.DESC).build().query());
+        assertEquals("SELECT id FROM items ORDER BY first_name ASC",
+                PSC.select("id").from("items").orderBy(Map.of("firstName", SortDirection.ASC)).build().query());
+        assertEquals("SELECT first_name AS \"firstName\", last_name AS \"lastName\" FROM account WHERE id = :id LIMIT 9",
+                NSC.select("firstName", "lastName").from("account").where(Filters.eq("id", Filters.QME)).limit(9).build().query());
+        assertEquals("SELECT value FROM items GROUP BY a = ?", PSC.select("value").from("items").append(new GroupBy(Filters.eq("a", 1))).build().query());
+        assertEquals("SELECT value FROM items LIMIT 5", PSC.select("value").from("items").append(new Limit(5)).build().query());
+        assertEquals("SELECT value FROM items LIMIT 2147483648", PSC.select("value").from("items").append(new Limit("2147483648")).build().query());
     }
 
     @Test
-    public void testACCB_selectClassFull() {
-        final String cql = ACCB.select(Account.class, false, N.asSet("firstName")).from("account").build().query();
-        assertTrue(!cql.contains("FIRST_NAME"), cql);
-    }
-
-    @Test
-    public void testACCB_selectClassWithExcluded() {
-        final String cql = ACCB.select(Account.class, N.asSet("firstName")).from("account").build().query();
-        assertTrue(!cql.contains("FIRST_NAME"), cql);
-    }
-
-    @Test
-    public void testACCB_selectClassWithSubEntities() {
-        final String cql = ACCB.select(Account.class, false).from("account").build().query();
-        assertTrue(cql.startsWith("SELECT "), cql);
-    }
-
-    @Test
-    public void testACCB_selectCollection() {
-        final String cql = ACCB.select(N.asList("firstName")).from("account").build().query();
-        assertTrue(cql.contains("FIRST_NAME"), cql);
-    }
-
-    @Test
-    public void testACCB_selectFromClass() {
-        final String cql = ACCB.selectFrom(Users.class).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-    }
-
-    @Test
-    public void testACCB_selectFromClassAliasExcluded() {
-        final String cql = ACCB.selectFrom(Users.class, null, N.asSet("createdTime")).build().query();
-        assertTrue(!cql.contains("CREATED_TIME"), cql);
-    }
-
-    @Test
-    public void testACCB_selectFromClassAliasSubEntities() {
-        final String cql = ACCB.selectFrom(Users.class, null, false).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-    }
-
-    @Test
-    public void testACCB_selectFromClassFull() {
-        final String cql = ACCB.selectFrom(Users.class, null, false, N.asSet("createdTime")).build().query();
-        assertTrue(!cql.contains("CREATED_TIME"), cql);
-    }
-
-    @Test
-    public void testACCB_selectFromClassSubEntitiesExcluded() {
-        final String cql = ACCB.selectFrom(Account.class, false, N.asSet("firstName")).build().query();
-        assertTrue(!cql.contains("FIRST_NAME"), cql);
-    }
-
-    @Test
-    public void testACCB_selectFromClassWithAlias() {
-        final String cql = ACCB.selectFrom(Users.class, (String) null).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-    }
-
-    @Test
-    public void testACCB_selectFromClassWithExcluded() {
-        final String cql = ACCB.selectFrom(Account.class, N.asSet("firstName")).build().query();
-        assertTrue(!cql.contains("FIRST_NAME"), cql);
-    }
-
-    @Test
-    public void testACCB_selectFromClassWithSubEntities() {
-        final String cql = ACCB.selectFrom(Account.class, false).build().query();
-        assertTrue(cql.startsWith("SELECT "), cql);
-    }
-
-    @Test
-    public void testACCB_selectMap() {
-        final String cql = ACCB.select(N.asMap("firstName", "fn")).from("account").build().query();
-        assertTrue(cql.contains("FIRST_NAME"), cql);
-        assertTrue(cql.contains("\"fn\""), cql);
-    }
-
-    @Test
-    public void testACCB_selectString() {
-        final String cql = ACCB.select("firstName").from("account").build().query();
-        assertTrue(cql.contains("FIRST_NAME"), cql);
-    }
-
-    @Test
-    public void testACCB_selectStringArray() {
-        final String cql = ACCB.select("firstName", "lastName").from("account").build().query();
-        assertTrue(cql.contains("FIRST_NAME") && cql.contains("LAST_NAME"), cql);
-    }
-
-    /**
-     * CQL grammar: {@code SELECT ... [WHERE] [GROUP BY] [ORDER BY] [LIMIT] [ALLOW FILTERING]} — ALLOW FILTERING must
-     * be the final clause. Previously {@code allowFiltering()} appended the clause immediately, so a later
-     * {@code limit(...)}, {@code orderBy(...)}, {@code where(...)} or {@code append(...)} landed after it and produced
-     * CQL that Cassandra rejects (e.g. {@code ... ALLOW FILTERING LIMIT 5}).
-     */
-    @Test
-    public void test_allowFiltering_isRenderedLast_regardlessOfCallOrder() {
+    public void allowFilteringIsRenderedLastRegardlessOfCallOrder() {
         final String expected = "SELECT id FROM account WHERE first_name = ? ORDER BY id ASC LIMIT 5 ALLOW FILTERING";
 
         final SP afFirst = PSC.select("id").from("account").allowFiltering().where(Filters.eq("firstName", "x")).orderByAsc("id").limit(5).build();
-        N.println(afFirst.query());
         assertEquals(expected, afFirst.query());
         assertEquals(N.asList("x"), afFirst.parameters());
+        assertEquals(1, Strings.countMatches(afFirst.query(), "ALLOW FILTERING"));
 
-        final String afMiddle = PSC.select("id").from("account").where(Filters.eq("firstName", "x")).allowFiltering().orderByAsc("id").limit(5).build().query();
-        assertEquals(expected, afMiddle);
+        assertEquals(expected, PSC.select("id").from("account").where(Filters.eq("firstName", "x")).allowFiltering().orderByAsc("id").limit(5).build().query());
+        assertEquals(expected, PSC.select("id").from("account").where(Filters.eq("firstName", "x")).orderByAsc("id").limit(5).allowFiltering().build().query());
 
-        final String afLast = PSC.select("id").from("account").where(Filters.eq("firstName", "x")).orderByAsc("id").limit(5).allowFiltering().build().query();
-        assertEquals(expected, afLast);
-
-        // append(Condition)/appendIf(...) after allowFiltering() are ordered the same way.
         assertEquals("SELECT id FROM account WHERE id = ? ALLOW FILTERING",
                 PSC.select("id").from("account").allowFiltering().appendIf(true, Filters.eq("id", 1)).build().query());
         assertEquals("SELECT id FROM account WHERE id = :id ALLOW FILTERING",
                 NSC.select("id").from("account").allowFiltering().append(Filters.eq("id", 1)).build().query());
 
-        // The clause is still emitted exactly once, and without any preceding clause it directly follows FROM.
         final String bare = PSC.select("id").from("account").allowFiltering().build().query();
         assertEquals("SELECT id FROM account ALLOW FILTERING", bare);
-        assertEquals(1, Strings.countMatches(afFirst.query(), "ALLOW FILTERING"));
-
-        // apply()/accept() go through build() as well.
-        assertEquals(bare, PSC.select("id").from("account").allowFiltering().apply(sp -> sp.query()));
+        assertEquals(bare, PSC.select("id").from("account").allowFiltering().apply(SP::query));
+        assertEquals("SELECT * FROM events WHERE type = ? AND timestamp >= ? ALLOW FILTERING",
+                PSC.select("*")
+                        .from("events")
+                        .where(Filters.and(Filters.eq("type", "login"), Filters.ge("timestamp", new Date())))
+                        .allowFiltering()
+                        .build()
+                        .query());
     }
 
-    /**
-     * Regression test for the count(*) LIMIT 1 bug.
-     *
-     * <p>{@code CassandraExecutorBase.count(Class, Condition)} and {@code asyncCount(Class, Condition)}
-     * previously built the count query via {@code prepareQuery(targetClass, [count(*)], where, 1)},
-     * which appended {@code LIMIT 1} to a {@code SELECT count(*)} statement. In Cassandra, a LIMIT on
-     * a {@code count(*)} aggregate caps the returned count itself, so a table with 10 matching rows
-     * would report a count of 1.</p>
-     *
-     * <p>This test reproduces the exact CQL the (fixed) count path builds and asserts it no longer
-     * carries a bogus {@code LIMIT}.</p>
-     */
     @Test
-    public void test_count_query_has_no_bogus_limit() {
-        // Mirrors CassandraExecutorBase.prepareQuery(..., count = 0) for the SNAKE_CASE naming policy.
+    public void rejectedIncompleteJoinDoesNotEmitAllowFilteringPrematurely() {
+        final CqlBuilder joinBuilder = PSC.select("a").from("t").join("u").allowFiltering();
+        assertThrows(IllegalStateException.class, joinBuilder::build);
+        assertEquals("SELECT a FROM t JOIN u ON t.id = u.id ALLOW FILTERING", joinBuilder.on("t.id = u.id").build().query());
+
+        final CqlBuilder leftJoinBuilder = PSC.select("a").from("t").allowFiltering().leftJoin("u");
+        assertThrows(IllegalStateException.class, leftJoinBuilder::build);
+        assertThrows(IllegalStateException.class, leftJoinBuilder::build);
+        assertEquals("SELECT a FROM t LEFT JOIN u ON x = y WHERE b = ? ALLOW FILTERING", leftJoinBuilder.on("x = y").where(Filters.eq("b", 1)).build().query());
+    }
+
+    @Test
+    public void countQueryDoesNotCarryImplicitLimit() {
         final String countCql = NSC.select(N.asList(SK.COUNT_ALL)).from("account").appendIf(true, Filters.eq("id", Filters.QME)).build().query();
-        N.println(countCql);
-
-        assertTrue(countCql.startsWith("SELECT count(*)"), countCql);
-        assertTrue(countCql.contains("FROM account"), countCql);
-        assertTrue(countCql.contains("WHERE id = :id"), countCql);
-        // The core of the fix: a COUNT query must NOT be capped by LIMIT.
-        assertTrue(!countCql.toUpperCase().contains("LIMIT"), "Count CQL must not contain a LIMIT clause: " + countCql);
-
-        // Sanity check: the buggy behavior (count = 1 -> limit(1)) would have produced "LIMIT 1",
-        // which truncates the aggregated count in Cassandra.
-        final String buggyCql = NSC.select(N.asList(SK.COUNT_ALL)).from("account").appendIf(true, Filters.eq("id", Filters.QME)).limit(1).build().query();
-        N.println(buggyCql);
-        assertTrue(buggyCql.endsWith("LIMIT 1"), buggyCql);
-    }
-
-    /**
-     * Regression guard for {@code appendOperationBeforeFrom}: {@code distinct()}/{@code selectModifier(...)}
-     * called AFTER {@code from(...)} must be inserted right after the emitted SELECT keyword. The
-     * override didn't record {@code _selectKeywordEndIdx} (the parent does it right after appending
-     * SELECT), so a post-from modifier was silently dropped from the generated CQL.
-     */
-    @Test
-    public void test_distinct_afterFrom_isNotDropped() {
-        assertEquals("SELECT DISTINCT name FROM account", PSC.select("name").from("account").distinct().build().query());
-
-        // Same order via the general modifier entry point (SELECT JSON is a real CQL feature; the
-        // naming policy may normalize the modifier's case, which CQL treats as equivalent).
-        final String json = PSC.select("name").from("account").selectModifier("JSON").build().query();
-        assertTrue(json.equalsIgnoreCase("SELECT JSON name FROM account"), json);
-
-        // Non-regression: modifier before from() keeps working.
-        assertEquals("SELECT DISTINCT name FROM account", PSC.select("name").distinct().from("account").build().query());
-    }
-
-    @Test
-    public void testLCCB_countClass() {
-        final String cql = LCCB.count(Users.class).build().query();
-        assertEquals("SELECT count(*) FROM simplex.users", cql);
-    }
-
-    @Test
-    public void testLCCB_countString() {
-        final String cql = LCCB.count("account").build().query();
-        assertEquals("SELECT count(*) FROM account", cql);
-    }
-
-    @Test
-    public void testLCCB_selectClass() {
-        final String cql = LCCB.select(Account.class).from("account").build().query();
-        assertTrue(cql.contains("firstName"), cql);
-    }
-
-    @Test
-    public void testLCCB_selectClassFull() {
-        final String cql = LCCB.select(Account.class, false, N.asSet("firstName")).from("account").build().query();
-        assertTrue(!cql.contains(" firstName"), cql);
-    }
-
-    @Test
-    public void testLCCB_selectClassWithExcluded() {
-        final String cql = LCCB.select(Account.class, N.asSet("firstName")).from("account").build().query();
-        assertTrue(!cql.contains(" firstName"), cql);
-    }
-
-    @Test
-    public void testLCCB_selectClassWithSubEntities() {
-        final String cql = LCCB.select(Account.class, false).from("account").build().query();
-        assertTrue(cql.startsWith("SELECT "), cql);
-    }
-
-    @Test
-    public void testLCCB_selectCollection() {
-        final String cql = LCCB.select(N.asList("firstName")).from("account").build().query();
-        assertTrue(cql.contains("firstName"), cql);
-    }
-
-    @Test
-    public void testLCCB_selectFromClass() {
-        final String cql = LCCB.selectFrom(Users.class).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-    }
-
-    @Test
-    public void testLCCB_selectFromClassAliasExcluded() {
-        final String cql = LCCB.selectFrom(Users.class, null, N.asSet("createdTime")).build().query();
-        assertTrue(!cql.contains("createdTime"), cql);
-    }
-
-    @Test
-    public void testLCCB_selectFromClassAliasSubEntities() {
-        final String cql = LCCB.selectFrom(Users.class, null, false).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-    }
-
-    @Test
-    public void testLCCB_selectFromClassFull() {
-        final String cql = LCCB.selectFrom(Users.class, null, false, N.asSet("createdTime")).build().query();
-        assertTrue(!cql.contains("createdTime"), cql);
-    }
-
-    @Test
-    public void testLCCB_selectFromClassSubEntitiesExcluded() {
-        final String cql = LCCB.selectFrom(Account.class, false, N.asSet("firstName")).build().query();
-        assertTrue(!cql.contains(" firstName"), cql);
-    }
-
-    @Test
-    public void testLCCB_selectFromClassWithAlias() {
-        final String cql = LCCB.selectFrom(Users.class, (String) null).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-    }
-
-    @Test
-    public void testLCCB_selectFromClassWithExcluded() {
-        final String cql = LCCB.selectFrom(Account.class, N.asSet("firstName")).build().query();
-        assertTrue(!cql.contains(" firstName"), cql);
-    }
-
-    @Test
-    public void testLCCB_selectFromClassWithSubEntities() {
-        final String cql = LCCB.selectFrom(Account.class, false).build().query();
-        assertTrue(cql.startsWith("SELECT "), cql);
-    }
-
-    @Test
-    public void testLCCB_selectMap() {
-        final String cql = LCCB.select(N.asMap("firstName", "fn")).from("account").build().query();
-        assertTrue(cql.contains("firstName"), cql);
-        assertTrue(cql.contains("\"fn\""), cql);
-    }
-
-    @Test
-    public void testLCCB_selectString() {
-        final String cql = LCCB.select("firstName").from("account").build().query();
-        assertTrue(cql.contains("firstName"), cql);
-    }
-
-    @Test
-    public void testLCCB_selectStringArray() {
-        final String cql = LCCB.select("firstName", "lastName").from("account").build().query();
-        assertTrue(cql.contains("firstName") && cql.contains("lastName"), cql);
-    }
-
-    @Test
-    public void testNAC_countClass() {
-        final String cql = NAC.count(Users.class).build().query();
-        assertEquals("SELECT count(*) FROM simplex.users", cql);
-    }
-
-    @Test
-    public void testNAC_countString() {
-        final String cql = NAC.count("account").build().query();
-        assertEquals("SELECT count(*) FROM account", cql);
-    }
-
-    @Test
-    public void testNAC_selectClass() {
-        final String cql = NAC.select(Account.class).from("account").build().query();
-        assertTrue(cql.contains("FIRST_NAME"), cql);
-    }
-
-    @Test
-    public void testNAC_selectClassFull() {
-        final String cql = NAC.select(Account.class, false, N.asSet("firstName")).from("account").build().query();
-        assertTrue(!cql.contains("FIRST_NAME"), cql);
-    }
-
-    @Test
-    public void testNAC_selectClassWithExcluded() {
-        final String cql = NAC.select(Account.class, N.asSet("firstName")).from("account").build().query();
-        assertTrue(!cql.contains("FIRST_NAME"), cql);
-    }
-
-    @Test
-    public void testNAC_selectClassWithSubEntities() {
-        final String cql = NAC.select(Account.class, false).from("account").build().query();
-        assertTrue(cql.startsWith("SELECT "), cql);
-    }
-
-    @Test
-    public void testNAC_selectCollection() {
-        final String cql = NAC.select(N.asList("firstName")).from("account").build().query();
-        assertTrue(cql.contains("FIRST_NAME"), cql);
-    }
-
-    @Test
-    public void testNAC_selectFromClass() {
-        final String cql = NAC.selectFrom(Users.class).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-    }
-
-    @Test
-    public void testNAC_selectFromClassAliasExcluded() {
-        final String cql = NAC.selectFrom(Users.class, null, N.asSet("createdTime")).build().query();
-        assertTrue(!cql.contains("CREATED_TIME"), cql);
-    }
-
-    @Test
-    public void testNAC_selectFromClassAliasSubEntities() {
-        final String cql = NAC.selectFrom(Users.class, null, false).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-    }
-
-    @Test
-    public void testNAC_selectFromClassFull() {
-        final String cql = NAC.selectFrom(Users.class, null, false, N.asSet("createdTime")).build().query();
-        assertTrue(!cql.contains("CREATED_TIME"), cql);
-    }
-
-    @Test
-    public void testNAC_selectFromClassSubEntitiesExcluded() {
-        final String cql = NAC.selectFrom(Account.class, false, N.asSet("firstName")).build().query();
-        assertTrue(!cql.contains("FIRST_NAME"), cql);
-    }
-
-    @Test
-    public void testNAC_selectFromClassWithAlias() {
-        final String cql = NAC.selectFrom(Users.class, (String) null).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-    }
-
-    @Test
-    public void testNAC_selectFromClassWithExcluded() {
-        final String cql = NAC.selectFrom(Account.class, N.asSet("firstName")).build().query();
-        assertTrue(!cql.contains("FIRST_NAME"), cql);
-    }
-
-    @Test
-    public void testNAC_selectFromClassWithSubEntities() {
-        final String cql = NAC.selectFrom(Account.class, false).build().query();
-        assertTrue(cql.startsWith("SELECT "), cql);
-    }
-
-    @Test
-    public void testNAC_selectMap() {
-        final String cql = NAC.select(N.asMap("firstName", "fn")).from("account").build().query();
-        assertTrue(cql.contains("FIRST_NAME"), cql);
-        assertTrue(cql.contains("\"fn\""), cql);
-    }
-
-    @Test
-    public void testNAC_selectString() {
-        final String cql = NAC.select("firstName").from("account").build().query();
-        assertTrue(cql.contains("FIRST_NAME"), cql);
-    }
-
-    @Test
-    public void testNAC_selectStringArray() {
-        final String cql = NAC.select("firstName", "lastName").from("account").build().query();
-        assertTrue(cql.contains("FIRST_NAME") && cql.contains("LAST_NAME"), cql);
-    }
-
-    @Test
-    public void testNLC_countClass() {
-        final String cql = NLC.count(Users.class).build().query();
-        assertEquals("SELECT count(*) FROM simplex.users", cql);
-    }
-
-    @Test
-    public void testNLC_countString() {
-        final String cql = NLC.count("account").build().query();
-        assertEquals("SELECT count(*) FROM account", cql);
-    }
-
-    @Test
-    public void testNLC_selectClass() {
-        final String cql = NLC.select(Account.class).from("account").build().query();
-        assertTrue(cql.contains("firstName"), cql);
-    }
-
-    @Test
-    public void testNLC_selectClassFull() {
-        final String cql = NLC.select(Account.class, false, N.asSet("firstName")).from("account").build().query();
-        assertTrue(!cql.contains(" firstName"), cql);
-    }
-
-    @Test
-    public void testNLC_selectClassWithExcluded() {
-        final String cql = NLC.select(Account.class, N.asSet("firstName")).from("account").build().query();
-        assertTrue(!cql.contains(" firstName"), cql);
-    }
-
-    @Test
-    public void testNLC_selectClassWithSubEntities() {
-        final String cql = NLC.select(Account.class, false).from("account").build().query();
-        assertTrue(cql.startsWith("SELECT "), cql);
-    }
-
-    @Test
-    public void testNLC_selectCollection() {
-        final String cql = NLC.select(N.asList("firstName")).from("account").build().query();
-        assertTrue(cql.contains("firstName"), cql);
-    }
-
-    @Test
-    public void testNLC_selectFromClass() {
-        final String cql = NLC.selectFrom(Users.class).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-    }
-
-    @Test
-    public void testNLC_selectFromClassAliasExcluded() {
-        final String cql = NLC.selectFrom(Users.class, null, N.asSet("createdTime")).build().query();
-        assertTrue(!cql.contains("createdTime"), cql);
-    }
-
-    @Test
-    public void testNLC_selectFromClassAliasSubEntities() {
-        final String cql = NLC.selectFrom(Users.class, null, false).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-    }
-
-    @Test
-    public void testNLC_selectFromClassFull() {
-        final String cql = NLC.selectFrom(Users.class, null, false, N.asSet("createdTime")).build().query();
-        assertTrue(!cql.contains("createdTime"), cql);
-    }
-
-    @Test
-    public void testNLC_selectFromClassSubEntitiesExcluded() {
-        final String cql = NLC.selectFrom(Account.class, false, N.asSet("firstName")).build().query();
-        assertTrue(!cql.contains(" firstName"), cql);
-    }
-
-    @Test
-    public void testNLC_selectFromClassWithAlias() {
-        final String cql = NLC.selectFrom(Users.class, (String) null).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-    }
-
-    @Test
-    public void testNLC_selectFromClassWithExcluded() {
-        final String cql = NLC.selectFrom(Account.class, N.asSet("firstName")).build().query();
-        assertTrue(!cql.contains(" firstName"), cql);
-    }
-
-    @Test
-    public void testNLC_selectFromClassWithSubEntities() {
-        final String cql = NLC.selectFrom(Account.class, false).build().query();
-        assertTrue(cql.startsWith("SELECT "), cql);
-    }
-
-    @Test
-    public void testNLC_selectMap() {
-        final String cql = NLC.select(N.asMap("firstName", "fn")).from("account").build().query();
-        assertTrue(cql.contains("firstName"), cql);
-    }
-
-    @Test
-    public void testNLC_selectString() {
-        final String cql = NLC.select("firstName").from("account").build().query();
-        assertTrue(cql.contains("firstName"), cql);
-    }
-
-    @Test
-    public void testNLC_selectStringArray() {
-        final String cql = NLC.select("firstName", "lastName").from("account").build().query();
-        assertTrue(cql.contains("firstName") && cql.contains("lastName"), cql);
-    }
-
-    @Test
-    public void testNSB_countClass() {
-        final String cql = NSB.count(Users.class).where(Filters.eq("id", Filters.QME)).build().query();
-        assertTrue(cql.startsWith("SELECT count(*) FROM simplex.users"), cql);
-    }
-
-    @Test
-    public void testNSB_countString() {
-        final String cql = NSB.count("account").where(Filters.eq("id", 1)).build().query();
-        assertEquals("SELECT count(*) FROM account WHERE id = :id", cql);
-    }
-
-    @Test
-    public void testNSB_selectClass() {
-        final String cql = NSB.select(Account.class).from("account").build().query();
-        assertTrue(cql.startsWith("SELECT "), cql);
-        assertTrue(cql.contains("firstName"), cql);
-    }
-
-    @Test
-    public void testNSB_selectClassFull() {
-        final String cql = NSB.select(Account.class, false, N.asSet("firstName")).from("account").build().query();
-        assertTrue(!cql.contains(" firstName"), cql);
-    }
-
-    @Test
-    public void testNSB_selectClassWithExcluded() {
-        final String cql = NSB.select(Account.class, N.asSet("firstName")).from("account").build().query();
-        assertTrue(!cql.contains(" firstName"), cql);
-    }
-
-    @Test
-    public void testNSB_selectClassWithSubEntities() {
-        final String cql = NSB.select(Account.class, false).from("account").build().query();
-        assertTrue(cql.startsWith("SELECT "), cql);
-    }
-
-    @Test
-    public void testNSB_selectCollection() {
-        final String cql = NSB.select(N.asList("firstName", "lastName")).from("account").build().query();
-        assertEquals("SELECT firstName, lastName FROM account", cql);
-    }
-
-    @Test
-    public void testNSB_selectFromClass() {
-        final String cql = NSB.selectFrom(Users.class).build().query();
-        assertTrue(cql.startsWith("SELECT "), cql);
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-    }
-
-    @Test
-    public void testNSB_selectFromClassAliasExcluded() {
-        final String cql = NSB.selectFrom(Users.class, null, N.asSet("createdTime")).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-        assertTrue(!cql.contains("createdTime"), cql);
-    }
-
-    @Test
-    public void testNSB_selectFromClassAliasSubEntities() {
-        final String cql = NSB.selectFrom(Users.class, null, false).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-    }
-
-    @Test
-    public void testNSB_selectFromClassFull() {
-        final String cql = NSB.selectFrom(Users.class, null, false, N.asSet("createdTime")).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-        assertTrue(!cql.contains("createdTime"), cql);
-    }
-
-    @Test
-    public void testNSB_selectFromClassSubEntitiesExcluded() {
-        final String cql = NSB.selectFrom(Account.class, false, N.asSet("firstName")).build().query();
-        assertTrue(!cql.contains(" firstName"), cql);
-    }
-
-    @Test
-    public void testNSB_selectFromClassWithAlias() {
-        final String cql = NSB.selectFrom(Users.class, (String) null).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-    }
-
-    @Test
-    public void testNSB_selectFromClassWithExcluded() {
-        final String cql = NSB.selectFrom(Account.class, N.asSet("firstName")).build().query();
-        assertTrue(!cql.contains(" firstName"), cql);
-    }
-
-    @Test
-    public void testNSB_selectFromClassWithSubEntities() {
-        final String cql = NSB.selectFrom(Account.class, false).build().query();
-        assertTrue(cql.startsWith("SELECT "), cql);
-    }
-
-    @Test
-    public void testNSB_selectMap() {
-        final String cql = NSB.select(N.asMap("firstName", "fn")).from("account").build().query();
-        assertTrue(cql.startsWith("SELECT firstName"), cql);
-        assertTrue(cql.contains("\"fn\""), cql);
-    }
-
-    @Test
-    public void testNSB_selectString() {
-        final String cql = NSB.select("firstName").from("account").build().query();
-        assertEquals("SELECT firstName FROM account", cql);
-    }
-
-    @Test
-    public void testNSB_selectStringArray() {
-        final String cql = NSB.select("firstName", "lastName").from("account").build().query();
-        assertEquals("SELECT firstName, lastName FROM account", cql);
-    }
-
-    @Test
-    public void testNSC_countClass() {
-        final String cql = NSC.count(Users.class).where(Filters.eq("id", Filters.QME)).build().query();
-        assertTrue(cql.startsWith("SELECT count(*) FROM simplex.users"), cql);
-    }
-
-    @Test
-    public void testNSC_countString() {
-        final String cql = NSC.count("account").where(Filters.eq("id", 1)).build().query();
-        assertEquals("SELECT count(*) FROM account WHERE id = :id", cql);
-    }
-
-    @Test
-    public void testNSC_selectClass() {
-        final String cql = NSC.select(Account.class).from("account").build().query();
-        assertTrue(cql.startsWith("SELECT "), cql);
-        assertTrue(cql.contains("first_name"), cql);
-    }
-
-    @Test
-    public void testNSC_selectClassFull() {
-        final String cql = NSC.select(Account.class, false, N.asSet("firstName")).from("account").build().query();
-        assertTrue(!cql.contains(" first_name"), cql);
-    }
-
-    @Test
-    public void testNSC_selectClassWithExcluded() {
-        final String cql = NSC.select(Account.class, N.asSet("firstName")).from("account").build().query();
-        assertTrue(!cql.contains(" first_name"), cql);
-    }
-
-    @Test
-    public void testNSC_selectClassWithSubEntities() {
-        final String cql = NSC.select(Account.class, false).from("account").build().query();
-        assertTrue(cql.startsWith("SELECT "), cql);
-    }
-
-    @Test
-    public void testNSC_selectCollection() {
-        final String cql = NSC.select(N.asList("firstName", "lastName")).from("account").build().query();
-        assertEquals("SELECT first_name AS \"firstName\", last_name AS \"lastName\" FROM account", cql);
-    }
-
-    @Test
-    public void testNSC_selectFromClass() {
-        final String cql = NSC.selectFrom(Users.class).build().query();
-        assertTrue(cql.startsWith("SELECT "), cql);
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-    }
-
-    @Test
-    public void testNSC_selectFromClassAliasExcluded() {
-        final String cql = NSC.selectFrom(Users.class, null, N.asSet("createdTime")).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-        assertTrue(!cql.contains("created_time"), cql);
-    }
-
-    @Test
-    public void testNSC_selectFromClassAliasSubEntities() {
-        final String cql = NSC.selectFrom(Users.class, null, false).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-    }
-
-    @Test
-    public void testNSC_selectFromClassFull() {
-        final String cql = NSC.selectFrom(Users.class, null, false, N.asSet("createdTime")).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-        assertTrue(!cql.contains("created_time"), cql);
-    }
-
-    @Test
-    public void testNSC_selectFromClassSubEntitiesExcluded() {
-        final String cql = NSC.selectFrom(Account.class, false, N.asSet("firstName")).build().query();
-        assertTrue(!cql.contains(" first_name"), cql);
-    }
-
-    @Test
-    public void testNSC_selectFromClassWithAlias() {
-        final String cql = NSC.selectFrom(Users.class, (String) null).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-    }
-
-    @Test
-    public void testNSC_selectFromClassWithExcluded() {
-        final String cql = NSC.selectFrom(Account.class, N.asSet("firstName")).build().query();
-        assertTrue(!cql.contains(" first_name"), cql);
-    }
-
-    @Test
-    public void testNSC_selectFromClassWithSubEntities() {
-        final String cql = NSC.selectFrom(Account.class, false).build().query();
-        assertTrue(cql.startsWith("SELECT "), cql);
-    }
-
-    @Test
-    public void testNSC_selectMap() {
-        final String cql = NSC.select(N.asMap("firstName", "fn")).from("account").build().query();
-        assertTrue(cql.startsWith("SELECT first_name"), cql);
-        assertTrue(cql.contains("\"fn\""), cql);
-    }
-
-    @Test
-    public void testNSC_selectString() {
-        // SNAKE_CASE select produces "snake AS \"camel\"" so result objects can be mapped back.
-        final String cql = NSC.select("firstName").from("account").build().query();
-        assertEquals("SELECT first_name AS \"firstName\" FROM account", cql);
-    }
-
-    @Test
-    public void testNSC_selectStringArray() {
-        final String cql = NSC.select("firstName", "lastName").from("account").build().query();
-        assertEquals("SELECT first_name AS \"firstName\", last_name AS \"lastName\" FROM account", cql);
-    }
-
-    @Test
-    public void testPAC_countClass() {
-        final String cql = PAC.count(Users.class).build().query();
-        assertEquals("SELECT count(*) FROM simplex.users", cql);
-    }
-
-    @Test
-    public void testPAC_countString() {
-        final String cql = PAC.count("account").build().query();
-        assertEquals("SELECT count(*) FROM account", cql);
-    }
-
-    @Test
-    public void testPAC_selectClass() {
-        final String cql = PAC.select(Account.class).from("account").build().query();
-        assertTrue(cql.contains("FIRST_NAME"), cql);
-    }
-
-    @Test
-    public void testPAC_selectClassFull() {
-        final String cql = PAC.select(Account.class, false, N.asSet("firstName")).from("account").build().query();
-        assertTrue(!cql.contains("FIRST_NAME"), cql);
-    }
-
-    @Test
-    public void testPAC_selectClassWithExcluded() {
-        final String cql = PAC.select(Account.class, N.asSet("firstName")).from("account").build().query();
-        assertTrue(!cql.contains("FIRST_NAME"), cql);
-    }
-
-    @Test
-    public void testPAC_selectClassWithSubEntities() {
-        final String cql = PAC.select(Account.class, false).from("account").build().query();
-        assertTrue(cql.startsWith("SELECT "), cql);
-    }
-
-    @Test
-    public void testPAC_selectCollection() {
-        final String cql = PAC.select(N.asList("firstName")).from("account").build().query();
-        assertTrue(cql.contains("FIRST_NAME"), cql);
-    }
-
-    @Test
-    public void testPAC_selectFromClass() {
-        final String cql = PAC.selectFrom(Users.class).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-    }
-
-    @Test
-    public void testPAC_selectFromClassAliasExcluded() {
-        final String cql = PAC.selectFrom(Users.class, null, N.asSet("createdTime")).build().query();
-        assertTrue(!cql.contains("CREATED_TIME"), cql);
-    }
-
-    @Test
-    public void testPAC_selectFromClassAliasSubEntities() {
-        final String cql = PAC.selectFrom(Users.class, null, false).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-    }
-
-    @Test
-    public void testPAC_selectFromClassFull() {
-        final String cql = PAC.selectFrom(Users.class, null, false, N.asSet("createdTime")).build().query();
-        assertTrue(!cql.contains("CREATED_TIME"), cql);
-    }
-
-    @Test
-    public void testPAC_selectFromClassSubEntitiesExcluded() {
-        final String cql = PAC.selectFrom(Account.class, false, N.asSet("firstName")).build().query();
-        assertTrue(!cql.contains("FIRST_NAME"), cql);
-    }
-
-    @Test
-    public void testPAC_selectFromClassWithAlias() {
-        final String cql = PAC.selectFrom(Users.class, (String) null).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-    }
-
-    @Test
-    public void testPAC_selectFromClassWithExcluded() {
-        final String cql = PAC.selectFrom(Account.class, N.asSet("firstName")).build().query();
-        assertTrue(!cql.contains("FIRST_NAME"), cql);
-    }
-
-    @Test
-    public void testPAC_selectFromClassWithSubEntities() {
-        final String cql = PAC.selectFrom(Account.class, false).build().query();
-        assertTrue(cql.startsWith("SELECT "), cql);
-    }
-
-    @Test
-    public void testPAC_selectMap() {
-        final String cql = PAC.select(N.asMap("firstName", "fn")).from("account").build().query();
-        assertTrue(cql.contains("FIRST_NAME"), cql);
-    }
-
-    @Test
-    public void testPAC_selectString() {
-        final String cql = PAC.select("firstName").from("account").build().query();
-        assertTrue(cql.contains("FIRST_NAME"), cql);
-    }
-
-    @Test
-    public void testPAC_selectStringArray() {
-        final String cql = PAC.select("firstName", "lastName").from("account").build().query();
-        assertTrue(cql.contains("FIRST_NAME") && cql.contains("LAST_NAME"), cql);
-    }
-
-    @Test
-    public void testPLC_countClass() {
-        final String cql = PLC.count(Users.class).build().query();
-        assertEquals("SELECT count(*) FROM simplex.users", cql);
-    }
-
-    @Test
-    public void testPLC_countString() {
-        final String cql = PLC.count("account").build().query();
-        assertEquals("SELECT count(*) FROM account", cql);
-    }
-
-    @Test
-    public void testPLC_selectClass() {
-        final String cql = PLC.select(Account.class).from("account").build().query();
-        assertTrue(cql.contains("firstName"), cql);
-    }
-
-    @Test
-    public void testPLC_selectClassFull() {
-        final String cql = PLC.select(Account.class, false, N.asSet("firstName")).from("account").build().query();
-        assertTrue(!cql.contains(" firstName"), cql);
-    }
-
-    @Test
-    public void testPLC_selectClassWithExcluded() {
-        final String cql = PLC.select(Account.class, N.asSet("firstName")).from("account").build().query();
-        assertTrue(!cql.contains(" firstName"), cql);
-    }
-
-    @Test
-    public void testPLC_selectClassWithSubEntities() {
-        final String cql = PLC.select(Account.class, false).from("account").build().query();
-        assertTrue(cql.startsWith("SELECT "), cql);
-    }
-
-    @Test
-    public void testPLC_selectCollection() {
-        final String cql = PLC.select(N.asList("firstName")).from("account").build().query();
-        assertTrue(cql.contains("firstName"), cql);
-    }
-
-    @Test
-    public void testPLC_selectFromClass() {
-        final String cql = PLC.selectFrom(Users.class).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-    }
-
-    @Test
-    public void testPLC_selectFromClassAliasExcluded() {
-        final String cql = PLC.selectFrom(Users.class, null, N.asSet("createdTime")).build().query();
-        assertTrue(!cql.contains("createdTime"), cql);
-    }
-
-    @Test
-    public void testPLC_selectFromClassAliasSubEntities() {
-        final String cql = PLC.selectFrom(Users.class, null, false).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-    }
-
-    @Test
-    public void testPLC_selectFromClassFull() {
-        final String cql = PLC.selectFrom(Users.class, null, false, N.asSet("createdTime")).build().query();
-        assertTrue(!cql.contains("createdTime"), cql);
-    }
-
-    @Test
-    public void testPLC_selectFromClassSubEntitiesExcluded() {
-        final String cql = PLC.selectFrom(Account.class, false, N.asSet("firstName")).build().query();
-        assertTrue(!cql.contains(" firstName"), cql);
-    }
-
-    @Test
-    public void testPLC_selectFromClassWithAlias() {
-        final String cql = PLC.selectFrom(Users.class, (String) null).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-    }
-
-    @Test
-    public void testPLC_selectFromClassWithExcluded() {
-        final String cql = PLC.selectFrom(Account.class, N.asSet("firstName")).build().query();
-        assertTrue(!cql.contains(" firstName"), cql);
-    }
-
-    @Test
-    public void testPLC_selectFromClassWithSubEntities() {
-        final String cql = PLC.selectFrom(Account.class, false).build().query();
-        assertTrue(cql.startsWith("SELECT "), cql);
-    }
-
-    @Test
-    public void testPLC_selectMap() {
-        final String cql = PLC.select(N.asMap("firstName", "fn")).from("account").build().query();
-        assertTrue(cql.contains("firstName"), cql);
-    }
-
-    @Test
-    public void testPLC_selectString() {
-        final String cql = PLC.select("firstName").from("account").build().query();
-        assertTrue(cql.contains("firstName"), cql);
-    }
-
-    @Test
-    public void testPLC_selectStringArray() {
-        final String cql = PLC.select("firstName", "lastName").from("account").build().query();
-        assertTrue(cql.contains("firstName") && cql.contains("lastName"), cql);
-    }
-
-    @Test
-    public void testPSB_countClass() {
-        final String cql = PSB.count(Users.class).build().query();
-        assertEquals("SELECT count(*) FROM simplex.users", cql);
-    }
+        assertEquals("SELECT count(*) FROM account WHERE id = :id", countCql);
+        assertFalse(countCql.toUpperCase().contains("LIMIT"), countCql);
+
+        final String explicitLimit = NSC.select(N.asList(SK.COUNT_ALL)).from("account").appendIf(true, Filters.eq("id", Filters.QME)).limit(1).build().query();
+        assertTrue(explicitLimit.endsWith("LIMIT 1"), explicitLimit);
+    }
+
+    // ---- Reserved keyword quoting & memoization in SELECT ----
+
+    @Test
+    public void selectFromQuotesReservedKeywordColumnsAcrossNamingPoliciesAndMemoizesPerPolicy() {
+        final String expected = "SELECT id AS \"id\", \"desc\" AS \"desc\", \"order\" AS \"order\", user_name AS \"userName\" FROM keyword_entity WHERE id = ?";
+
+        for (int i = 0; i < 3; i++) {
+            assertEquals(expected, PSC.selectFrom(KeywordEntity.class).where(Filters.eq("id", 1)).build().query());
+        }
+        assertEquals(expected, PSC.select(KeywordEntity.class).from(KeywordEntity.class).where(Filters.eq("id", 1)).build().query());
+
+        assertEquals("SELECT ID AS \"id\", \"desc\" AS \"desc\", \"order\" AS \"order\", USER_NAME AS \"userName\" FROM KEYWORD_ENTITY",
+                PAC.selectFrom(KeywordEntity.class).build().query());
+        assertEquals("SELECT id AS \"id\", \"desc\" AS \"desc\", \"order\" AS \"order\", userName AS \"userName\" FROM keywordEntity",
+                PLC.selectFrom(KeywordEntity.class).build().query());
+        assertEquals("SELECT id, \"desc\", \"order\", userName FROM KeywordEntity", PSB.selectFrom(KeywordEntity.class).build().query());
+        assertEquals("SELECT id AS \"id\", \"desc\" AS \"desc\", \"order\" AS \"order\", user_name AS \"userName\" FROM keyword_entity WHERE id = :id",
+                NSC.selectFrom(KeywordEntity.class).where(Filters.eq("id", 1)).build().query());
+
+        for (int i = 0; i < 2; i++) {
+            assertEquals("SELECT id AS \"id\", user_name AS \"userName\", note2 AS \"note2\" FROM plain_entity",
+                    PSC.selectFrom(PlainEntity.class).build().query());
+        }
+        assertEquals("SELECT id AS \"id\", \"desc\" AS \"desc\", \"order\" AS \"order\", user_name AS \"userName\" FROM keyword_entity",
+                PSC.selectFrom(KeywordEntity.class).build().query());
+        assertEquals("SELECT id AS \"id\", user_name AS \"userName\", note2 AS \"note2\" FROM plain_entity", PSC.selectFrom(PlainEntity.class).build().query());
+
+        final String snake = "SELECT id AS \"id\", in_to AS \"inTo\" FROM policy_keyword_entity_a";
+        final String camel = "SELECT id AS \"id\", \"into\" AS \"inTo\" FROM policyKeywordEntityA";
+        assertEquals(snake, PSC.selectFrom(PolicyKeywordEntityA.class).build().query());
+        assertEquals(camel, PLC.selectFrom(PolicyKeywordEntityA.class).build().query());
+        assertEquals(snake, PSC.selectFrom(PolicyKeywordEntityA.class).build().query());
+        assertEquals(camel.replace("EntityA", "EntityB"), PLC.selectFrom(PolicyKeywordEntityB.class).build().query());
+        assertEquals(snake.replace("entity_a", "entity_b"), PSC.selectFrom(PolicyKeywordEntityB.class).build().query());
+        assertEquals(camel.replace("EntityA", "EntityB"), PLC.selectFrom(PolicyKeywordEntityB.class).build().query());
+
+        final String mapped = "SELECT id AS \"id\", \"order\" AS \"orderNo\", user_name AS \"userName\" FROM mapped_row WHERE id = ?";
+        for (int i = 0; i < 2; i++) {
+            assertEquals(mapped, PSC.selectFrom(MappedRow.class).where(Filters.eq("id", 1)).build().query());
+        }
+    }
+
+    @Test
+    public void selectQuotesReservedDottedChainsAliasesAndQualifiedTableReferences() {
+        assertEquals("SELECT id AS \"id\", \"desc\" AS \"description\", addr.\"order\" AS \"address\", \"Addr\".\"desc\" AS \"extra\" "
+                + "FROM reserved_columns_entity", PSC.selectFrom(ReservedColumnsEntity.class).build().query());
+        assertEquals("SELECT \"order\".\"add\".\"desc\" AS \"order.add.desc\" FROM t", PSC.select("order.add.desc").from("t").build().query());
+        assertEquals("SELECT \"desc\" AS \"d\" FROM items", PSC.select(Collections.singletonMap("desc", "d")).from("items").build().query());
+        assertEquals("SELECT \"desc\" AS \"a b\" FROM items", PSC.select(Collections.singletonMap("desc", "a b")).from("items").build().query());
+        assertEquals("SELECT \"desc\" AS \"a,b\" FROM items", PSC.select(Collections.singletonMap("desc", "a,b")).from("items").build().query());
+        assertEquals("SELECT value FROM \"order\".\"order\"", PSC.select("value").from("order.order").build().query());
+        assertEquals("SELECT value FROM \"order\"", PSC.select("value").from("\"order\"").build().query());
+        assertEquals("SELECT \"desc\", \"order\", \"limit\", desc2, order_no, \"from\" FROM t",
+                PSB.select("DESC", "Order", "lImIt", "desc2", "order_no", "from").from("t").build().query());
+    }
+
+    // ---- Sub-entity SELECT and custom exclusion sets ----
+
+    @Test
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public void selectWithSubEntityPropertiesHonorsCustomExclusionSetsAndSelectFromRejectsSubEntities() {
+        final TreeSet<String> firstNameAnyCase = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        firstNameAnyCase.add("FIRSTNAME");
+
+        final TreeSet<String> homeAnyCase = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        homeAnyCase.add("HOME");
+
+        final TreeSet<Object> integers = new TreeSet<>();
+        integers.add(1);
+        final Set<String> wronglyTyped = (Set) integers;
+
+        final String all = "SELECT id AS \"id\", first_name AS \"firstName\", sub_entity_addr.street AS \"home.street\", sub_entity_addr.city AS \"home.city\" FROM p";
+
+        assertAll(() -> assertEquals("SELECT id AS \"id\" FROM p", PSC.select(SubEntityPerson.class, false, firstNameAnyCase).from("p").build().query()),
+                () -> assertEquals("SELECT id AS \"id\", sub_entity_addr.street AS \"home.street\", sub_entity_addr.city AS \"home.city\" FROM p",
+                        PSC.select(SubEntityPerson.class, true, firstNameAnyCase).from("p").build().query()),
+                () -> assertEquals("SELECT id AS \"id\", first_name AS \"firstName\" FROM p",
+                        PSC.select(SubEntityPerson.class, true, homeAnyCase).from("p").build().query()),
+                () -> assertEquals("SELECT id AS \"id\", first_name AS \"firstName\" FROM p",
+                        PSC.select(SubEntityPerson.class, true, Set.of("home")).from("p").build().query()),
+                () -> assertEquals("SELECT id AS \"id\", first_name AS \"firstName\", sub_entity_addr.street AS \"home.street\" FROM p",
+                        PSC.select(SubEntityPerson.class, true, new HashSet<>(List.of("home.city", "home.str", "home."))).from("p").build().query()),
+                () -> assertEquals(all, PSC.select(SubEntityPerson.class, true, Set.of("x", "y")).from("p").build().query()),
+                () -> assertEquals(all, PSC.select(SubEntityPerson.class, true, wronglyTyped).from("p").build().query()),
+                () -> assertEquals("SELECT id AS \"id\", first_name AS \"firstName\" FROM p",
+                        PSC.select(SubEntityPerson.class, false, wronglyTyped).from("p").build().query()));
 
-    @Test
-    public void testPSB_countString() {
-        final String cql = PSB.count("account").where(Filters.eq("id", 1)).build().query();
-        assertEquals("SELECT count(*) FROM account WHERE id = ?", cql);
-    }
+        final IllegalArgumentException subEntityError = assertThrows(IllegalArgumentException.class,
+                () -> PSC.selectFrom(SubEntityPerson.class, null, true, null));
+        assertEquals("Cassandra CQL does not support the multi-table FROM clause required by nested entity properties", subEntityError.getMessage());
+    }
 
-    @Test
-    public void testPSB_selectClass() {
-        final String cql = PSB.select(Account.class).from("account").build().query();
-        assertTrue(cql.contains("firstName"), cql);
-    }
+    // ---- Helpers & fixtures ----
 
-    @Test
-    public void testPSB_selectClassFull() {
-        final String cql = PSB.select(Account.class, false, N.asSet("firstName")).from("account").build().query();
-        assertTrue(!cql.contains(" firstName"), cql);
+    static Stream<Arguments> allDsls() {
+        return Stream.of(Arguments.of("NSB", NSB, "firstName", "lastName", "createdTime", "id = :id"),
+                Arguments.of("NSC", NSC, "first_name", "last_name", "created_time", "id = :id"),
+                Arguments.of("NAC", NAC, "FIRST_NAME", "LAST_NAME", "CREATED_TIME", "ID = :id"),
+                Arguments.of("NLC", NLC, "firstName", "lastName", "createdTime", "id = :id"),
+                Arguments.of("PSB", PSB, "firstName", "lastName", "createdTime", "id = ?"),
+                Arguments.of("PSC", PSC, "first_name", "last_name", "created_time", "id = ?"),
+                Arguments.of("PAC", PAC, "FIRST_NAME", "LAST_NAME", "CREATED_TIME", "ID = ?"),
+                Arguments.of("PLC", PLC, "firstName", "lastName", "createdTime", "id = ?"),
+                Arguments.of("SCCB", SCCB, "first_name", "last_name", "created_time", "id = 1"),
+                Arguments.of("ACCB", ACCB, "FIRST_NAME", "LAST_NAME", "CREATED_TIME", "ID = 1"),
+                Arguments.of("LCCB", LCCB, "firstName", "lastName", "createdTime", "id = 1"));
     }
 
-    @Test
-    public void testPSB_selectClassWithExcluded() {
-        final String cql = PSB.select(Account.class, N.asSet("firstName")).from("account").build().query();
-        assertTrue(!cql.contains(" firstName"), cql);
-    }
+    public static class SingleFieldNote {
+        private String body;
 
-    @Test
-    public void testPSB_selectClassWithSubEntities() {
-        final String cql = PSB.select(Account.class, false).from("account").build().query();
-        assertTrue(cql.startsWith("SELECT "), cql);
-    }
+        public String getBody() {
+            return body;
+        }
 
-    @Test
-    public void testPSB_selectCollection() {
-        final String cql = PSB.select(N.asList("firstName", "lastName")).from("account").build().query();
-        assertEquals("SELECT firstName, lastName FROM account", cql);
+        public void setBody(final String body) {
+            this.body = body;
+        }
     }
 
-    @Test
-    public void testPSB_selectFromClass() {
-        final String cql = PSB.selectFrom(Users.class).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-    }
+    public static class KeywordEntity {
+        @Id
+        private long id;
+        private String desc;
+        private String order;
+        private String userName;
 
-    @Test
-    public void testPSB_selectFromClassAliasExcluded() {
-        final String cql = PSB.selectFrom(Users.class, null, N.asSet("createdTime")).build().query();
-        assertTrue(!cql.contains("createdTime"), cql);
-    }
+        public long getId() {
+            return id;
+        }
 
-    @Test
-    public void testPSB_selectFromClassAliasSubEntities() {
-        final String cql = PSB.selectFrom(Users.class, null, false).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-    }
+        public void setId(final long id) {
+            this.id = id;
+        }
 
-    @Test
-    public void testPSB_selectFromClassFull() {
-        final String cql = PSB.selectFrom(Users.class, null, false, N.asSet("createdTime")).build().query();
-        assertTrue(!cql.contains("createdTime"), cql);
-    }
+        public String getDesc() {
+            return desc;
+        }
 
-    @Test
-    public void testPSB_selectFromClassSubEntitiesExcluded() {
-        final String cql = PSB.selectFrom(Account.class, false, N.asSet("firstName")).build().query();
-        assertTrue(!cql.contains(" firstName"), cql);
-    }
+        public void setDesc(final String desc) {
+            this.desc = desc;
+        }
 
-    @Test
-    public void testPSB_selectFromClassWithAlias() {
-        final String cql = PSB.selectFrom(Users.class, (String) null).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-    }
+        public String getOrder() {
+            return order;
+        }
 
-    @Test
-    public void testPSB_selectFromClassWithExcluded() {
-        final String cql = PSB.selectFrom(Account.class, N.asSet("firstName")).build().query();
-        assertTrue(!cql.contains(" firstName"), cql);
-    }
+        public void setOrder(final String order) {
+            this.order = order;
+        }
 
-    @Test
-    public void testPSB_selectFromClassWithSubEntities() {
-        final String cql = PSB.selectFrom(Account.class, false).build().query();
-        assertTrue(cql.startsWith("SELECT "), cql);
-    }
+        public String getUserName() {
+            return userName;
+        }
 
-    @Test
-    public void testPSB_selectMap() {
-        final String cql = PSB.select(N.asMap("firstName", "fn")).from("account").build().query();
-        assertTrue(cql.contains("\"fn\""), cql);
-    }
+        public void setUserName(final String userName) {
+            this.userName = userName;
+        }
+    }
 
-    @Test
-    public void testPSB_selectString() {
-        final String cql = PSB.select("firstName").from("account").build().query();
-        assertEquals("SELECT firstName FROM account", cql);
-    }
+    public static class PolicyKeywordEntityA {
+        @Id
+        private long id;
+        private String inTo;
 
-    @Test
-    public void testPSB_selectStringArray() {
-        final String cql = PSB.select("firstName", "lastName").from("account").build().query();
-        assertEquals("SELECT firstName, lastName FROM account", cql);
-    }
+        public long getId() {
+            return id;
+        }
 
-    @Test
-    public void testPSC_countClass() {
-        final String cql = PSC.count(Users.class).build().query();
-        assertEquals("SELECT count(*) FROM simplex.users", cql);
-    }
+        public void setId(final long id) {
+            this.id = id;
+        }
 
-    @Test
-    public void testPSC_countString() {
-        final String cql = PSC.count("account").where(Filters.eq("id", 1)).build().query();
-        assertEquals("SELECT count(*) FROM account WHERE id = ?", cql);
-    }
+        public String getInTo() {
+            return inTo;
+        }
 
-    @Test
-    public void testPSC_selectClass() {
-        final String cql = PSC.select(Account.class).from("account").build().query();
-        assertTrue(cql.startsWith("SELECT "), cql);
-        assertTrue(cql.contains("first_name"), cql);
+        public void setInTo(final String inTo) {
+            this.inTo = inTo;
+        }
     }
 
-    @Test
-    public void testPSC_selectClassFull() {
-        final String cql = PSC.select(Account.class, false, N.asSet("firstName")).from("account").build().query();
-        assertTrue(!cql.contains(" first_name"), cql);
+    public static class PolicyKeywordEntityB extends PolicyKeywordEntityA {
     }
 
-    @Test
-    public void testPSC_selectClassWithExcluded() {
-        final String cql = PSC.select(Account.class, N.asSet("firstName")).from("account").build().query();
-        assertTrue(!cql.contains(" first_name"), cql);
-    }
+    public static class PlainEntity {
+        @Id
+        private long id;
+        private String userName;
+        private String note2;
+
+        public long getId() {
+            return id;
+        }
 
-    @Test
-    public void testPSC_selectClassWithSubEntities() {
-        final String cql = PSC.select(Account.class, false).from("account").build().query();
-        assertTrue(cql.startsWith("SELECT "), cql);
-    }
+        public void setId(final long id) {
+            this.id = id;
+        }
 
-    @Test
-    public void testPSC_selectCollection() {
-        final String cql = PSC.select(N.asList("firstName", "lastName")).from("account").build().query();
-        assertEquals("SELECT first_name AS \"firstName\", last_name AS \"lastName\" FROM account", cql);
-    }
+        public String getUserName() {
+            return userName;
+        }
 
-    @Test
-    public void testPSC_selectFromClass() {
-        final String cql = PSC.selectFrom(Users.class).build().query();
-        assertTrue(cql.startsWith("SELECT "), cql);
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-    }
+        public void setUserName(final String userName) {
+            this.userName = userName;
+        }
 
-    @Test
-    public void testPSC_selectFromClassAliasExcluded() {
-        final String cql = PSC.selectFrom(Users.class, null, N.asSet("createdTime")).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-        assertTrue(!cql.contains("created_time"), cql);
-    }
+        public String getNote2() {
+            return note2;
+        }
 
-    @Test
-    public void testPSC_selectFromClassAliasSubEntities() {
-        final String cql = PSC.selectFrom(Users.class, null, false).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
+        public void setNote2(final String note2) {
+            this.note2 = note2;
+        }
     }
 
-    @Test
-    public void testPSC_selectFromClassFull() {
-        final String cql = PSC.selectFrom(Users.class, null, false, N.asSet("createdTime")).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-        assertTrue(!cql.contains("created_time"), cql);
-    }
+    public static class MappedRow {
+        @Id
+        private long id;
+        @Column("order")
+        private String orderNo;
+        private String userName;
 
-    @Test
-    public void testPSC_selectFromClassSubEntitiesExcluded() {
-        final String cql = PSC.selectFrom(Account.class, false, N.asSet("firstName")).build().query();
-        assertTrue(!cql.contains(" first_name"), cql);
-    }
+        public long getId() {
+            return id;
+        }
 
-    @Test
-    public void testPSC_selectFromClassWithAlias() {
-        final String cql = PSC.selectFrom(Users.class, (String) null).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-    }
+        public void setId(final long id) {
+            this.id = id;
+        }
 
-    @Test
-    public void testPSC_selectFromClassWithExcluded() {
-        final String cql = PSC.selectFrom(Account.class, N.asSet("firstName")).build().query();
-        assertTrue(!cql.contains(" first_name"), cql);
-    }
+        public String getOrderNo() {
+            return orderNo;
+        }
 
-    @Test
-    public void testPSC_selectFromClassWithSubEntities() {
-        final String cql = PSC.selectFrom(Account.class, false).build().query();
-        assertTrue(cql.startsWith("SELECT "), cql);
-    }
+        public void setOrderNo(final String orderNo) {
+            this.orderNo = orderNo;
+        }
 
-    @Test
-    public void testPSC_selectMap() {
-        final String cql = PSC.select(N.asMap("firstName", "fn")).from("account").build().query();
-        assertTrue(cql.startsWith("SELECT first_name"), cql);
-        assertTrue(cql.contains("\"fn\""), cql);
-    }
+        public String getUserName() {
+            return userName;
+        }
 
-    @Test
-    public void testPSC_selectString() {
-        // SNAKE_CASE select produces "snake AS \"camel\"" aliasing.
-        final String cql = PSC.select("firstName").from("account").build().query();
-        assertEquals("SELECT first_name AS \"firstName\" FROM account", cql);
+        public void setUserName(final String userName) {
+            this.userName = userName;
+        }
     }
 
-    @Test
-    public void testPSC_selectStringArray() {
-        final String cql = PSC.select("firstName", "lastName").from("account").build().query();
-        assertEquals("SELECT first_name AS \"firstName\", last_name AS \"lastName\" FROM account", cql);
-    }
+    @Table("reserved_columns_entity")
+    public static class ReservedColumnsEntity {
+        @Id
+        private long id;
+        @Column("desc")
+        private String description;
+        @Column("addr.order")
+        private String address;
+        @Column("\"Addr\".desc")
+        private String extra;
 
-    @Test
-    public void testSCCB_countClass() {
-        final String cql = SCCB.count(Users.class).build().query();
-        assertEquals("SELECT count(*) FROM simplex.users", cql);
-    }
+        public long getId() {
+            return id;
+        }
 
-    @Test
-    public void testSCCB_countString() {
-        final String cql = SCCB.count("account").build().query();
-        assertEquals("SELECT count(*) FROM account", cql);
-    }
+        public void setId(final long id) {
+            this.id = id;
+        }
 
-    @Test
-    public void testSCCB_selectClass() {
-        final String cql = SCCB.select(Account.class).from("account").build().query();
-        assertTrue(cql.contains("first_name"), cql);
-    }
+        public String getDescription() {
+            return description;
+        }
 
-    @Test
-    public void testSCCB_selectClassFull() {
-        final String cql = SCCB.select(Account.class, false, N.asSet("firstName")).from("account").build().query();
-        assertTrue(!cql.contains("first_name"), cql);
-    }
+        public void setDescription(final String description) {
+            this.description = description;
+        }
 
-    @Test
-    public void testSCCB_selectClassWithExcluded() {
-        final String cql = SCCB.select(Account.class, N.asSet("firstName")).from("account").build().query();
-        assertTrue(!cql.contains("first_name"), cql);
-    }
+        public String getAddress() {
+            return address;
+        }
 
-    @Test
-    public void testSCCB_selectClassWithSubEntities() {
-        final String cql = SCCB.select(Account.class, false).from("account").build().query();
-        assertTrue(cql.startsWith("SELECT "), cql);
-    }
+        public void setAddress(final String address) {
+            this.address = address;
+        }
 
-    @Test
-    public void testSCCB_selectCollection() {
-        final String cql = SCCB.select(N.asList("firstName")).from("account").build().query();
-        assertTrue(cql.contains("first_name"), cql);
-    }
+        public String getExtra() {
+            return extra;
+        }
 
-    @Test
-    public void testSCCB_selectFromClass() {
-        final String cql = SCCB.selectFrom(Users.class).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
+        public void setExtra(final String extra) {
+            this.extra = extra;
+        }
     }
 
-    @Test
-    public void testSCCB_selectFromClassAliasExcluded() {
-        final String cql = SCCB.selectFrom(Users.class, null, N.asSet("createdTime")).build().query();
-        assertTrue(!cql.contains("created_time"), cql);
-    }
+    public static class SubEntityAddr {
+        private String street;
+        private String city;
 
-    @Test
-    public void testSCCB_selectFromClassAliasSubEntities() {
-        final String cql = SCCB.selectFrom(Users.class, null, false).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-    }
+        public String getStreet() {
+            return street;
+        }
 
-    @Test
-    public void testSCCB_selectFromClassFull() {
-        final String cql = SCCB.selectFrom(Users.class, null, false, N.asSet("createdTime")).build().query();
-        assertTrue(!cql.contains("created_time"), cql);
-    }
+        public void setStreet(final String street) {
+            this.street = street;
+        }
 
-    @Test
-    public void testSCCB_selectFromClassSubEntitiesExcluded() {
-        final String cql = SCCB.selectFrom(Account.class, false, N.asSet("firstName")).build().query();
-        assertTrue(!cql.contains("first_name"), cql);
-    }
+        public String getCity() {
+            return city;
+        }
 
-    @Test
-    public void testSCCB_selectFromClassWithAlias() {
-        final String cql = SCCB.selectFrom(Users.class, (String) null).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
+        public void setCity(final String city) {
+            this.city = city;
+        }
     }
 
-    @Test
-    public void testSCCB_selectFromClassWithExcluded() {
-        final String cql = SCCB.selectFrom(Account.class, N.asSet("firstName")).build().query();
-        assertTrue(!cql.contains("first_name"), cql);
-    }
+    public static class SubEntityPerson {
+        @Id
+        private long id;
+        private String firstName;
+        private SubEntityAddr home;
 
-    @Test
-    public void testSCCB_selectFromClassWithSubEntities() {
-        final String cql = SCCB.selectFrom(Account.class, false).build().query();
-        assertTrue(cql.startsWith("SELECT "), cql);
-    }
+        public long getId() {
+            return id;
+        }
 
-    @Test
-    public void testSCCB_selectMap() {
-        final String cql = SCCB.select(N.asMap("firstName", "fn")).from("account").build().query();
-        assertTrue(cql.contains("first_name"), cql);
-        assertTrue(cql.contains("\"fn\""), cql);
-    }
+        public void setId(final long id) {
+            this.id = id;
+        }
 
-    @Test
-    public void testSCCB_selectString() {
-        final String cql = SCCB.select("firstName").from("account").build().query();
-        assertTrue(cql.contains("first_name"), cql);
-    }
+        public String getFirstName() {
+            return firstName;
+        }
 
-    @Test
-    public void testSCCB_selectStringArray() {
-        final String cql = SCCB.select("firstName", "lastName").from("account").build().query();
-        assertTrue(cql.contains("first_name") && cql.contains("last_name"), cql);
-    }
+        public void setFirstName(final String firstName) {
+            this.firstName = firstName;
+        }
 
-    // Resource lifecycle
+        public SubEntityAddr getHome() {
+            return home;
+        }
 
-    /**
-     * A second {@code from(...)} in the same statement would silently emit a second operation
-     * fragment; the builder must reject it up front (mirrors the parent builder's 4.8.9 guard).
-     */
-    @Test
-    public void test_from_calledTwice_throwsIllegalStateException() {
-        final CqlBuilder selectBuilder = PSC.select("firstName").from("account");
-        assertThrows(IllegalStateException.class, () -> selectBuilder.from("account2"));
-
-        final CqlBuilder deleteBuilder = PSC.delete("firstName").from(Account.class);
-        assertThrows(IllegalStateException.class, () -> deleteBuilder.from(Account.class));
+        public void setHome(final SubEntityAddr home) {
+            this.home = home;
+        }
     }
 }

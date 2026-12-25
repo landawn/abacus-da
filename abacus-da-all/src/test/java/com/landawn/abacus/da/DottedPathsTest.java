@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -16,8 +17,10 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.PriorityQueue;
 import java.util.Queue;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArraySet;
@@ -37,19 +40,8 @@ import com.landawn.abacus.parser.ParserUtil.PropInfo;
 import com.landawn.abacus.util.ImmutableSet;
 
 class DottedPathsTest {
-    public record View(Node writable) {
-        public Node getComputed() {
-            return new Node();
-        }
-    }
 
-    @Test
-    void immutableRootRequiresAConstructorSlotForAnIntermediate() {
-        final var info = ParserUtil.getBeanInfo(View.class);
-        assertFalse(DottedPaths.isWritable(info, List.of()));
-        assertFalse(DottedPaths.isWritable(info, info.getPropInfoChain("computed.text")));
-        assertTrue(DottedPaths.isWritable(info, info.getPropInfoChain("writable.text")));
-    }
+    // ---- hasColumnOverrides / property ------------------------------------------------------------------------------
 
     @Test
     void exactColumnsSurviveCaseFoldingInBeanAndSetPaths() {
@@ -72,22 +64,99 @@ class DottedPathsTest {
         assertEquals(7L, root.secondary.getFirst().lower);
     }
 
-    public static class CaseColumns {
-        @Column(name = "UPC")
-        public String upper;
-        @Column(name = "upc")
-        public Long lower;
+    @Test
+    void exactNamesWinOverColumnsAndExactColumnsWinOverCaseVariants() {
+        final var info = ParserUtil.getBeanInfo(Mixed.class);
+        assertFalse(DottedPaths.hasColumnOverrides(Mixed.class));
+        assertSame(info.getPropInfo("upc"), DottedPaths.property(info, "upc"));
+        assertEquals("code", DottedPaths.property(info, "UPC").name);
+        // A Java property name takes precedence over an equal column name of another property.
+        assertEquals("a", DottedPaths.property(info, "a").name);
+        assertEquals("b", DottedPaths.property(info, "b").name);
     }
 
-    public static class AliasedPaths {
-        @Column(name = "ROWS")
-        public LinkedHashSet<CaseColumns> primary = new LinkedHashSet<>(List.of(new CaseColumns()));
-        @Column(name = "rows")
-        public LinkedHashSet<CaseColumns> secondary = new LinkedHashSet<>(List.of(new CaseColumns()));
+    @Test
+    void exactColumnOverridesWorkWhenShadowedByUnannotatedField() {
+        final var info = ParserUtil.getBeanInfo(MixedCaseShadow.class);
+        assertEquals("upper", DottedPaths.property(info, "UPC").name);
+        assertEquals("upc", DottedPaths.property(info, "upc").name);
+
+        final var reverseInfo = ParserUtil.getBeanInfo(MixedCaseShadowReverse.class);
+        assertEquals("upper", DottedPaths.property(reverseInfo, "UPC").name);
+        assertEquals("upc", DottedPaths.property(reverseInfo, "upc").name);
+
+        final var rootInfo = ParserUtil.getBeanInfo(MixedCaseRoot.class);
+        final var resolved = DottedPaths.resolve(rootInfo, "item.UPC");
+        assertEquals(2, resolved.size());
+        assertEquals("upper", resolved.getLast().name);
+        assertEquals(Long.class, resolved.getLast().clazz);
+
+        final var resolvedReverse = DottedPaths.resolve(rootInfo, "reverseItem.UPC");
+        assertEquals(2, resolvedReverse.size());
+        assertEquals("upper", resolvedReverse.getLast().name);
+        assertEquals(Long.class, resolvedReverse.getLast().clazz);
     }
 
-    public record Swapped(@Column(name = "right") String left, @Column(name = "left") String right) {
+    // ---- resolve ----------------------------------------------------------------------------------------------------
+
+    @Test
+    void unresolvedPathsDoNotGuessAnElementOrDropEmptySegments() {
+        final var info = ParserUtil.getBeanInfo(Forest.class);
+        for (final String key : List.of("unknown", "unknown.text", "groups.unknown", "groups..text", "groups.branches.nodes.",
+                "groups.branches.nodes.text.value")) {
+            assertTrue(DottedPaths.resolve(info, key).isEmpty(), key);
+        }
     }
+
+    @Test
+    void cachedPathsDistinguishNamesWithTheSameHashAndSkipVeryLongNames() {
+        final var info = ParserUtil.getBeanInfo(Collisions.class);
+        assertEquals("Aa.text".hashCode(), "BB.text".hashCode());
+        for (int i = 0; i < 3; i++) {
+            assertEquals(CheckedNode.class, DottedPaths.resolve(info, "Aa.text").getLast().declaringClass);
+            assertEquals(Node.class, DottedPaths.resolve(info, "BB.text").getLast().declaringClass);
+            assertTrue(DottedPaths.resolve(info, "Aa.missing").isEmpty());
+            assertTrue(DottedPaths.resolve(info, "Aa.missing").isEmpty());
+        }
+
+        final var longPath = DottedPaths.resolve(ParserUtil.getBeanInfo(Node.class), "child.".repeat(64) + "text");
+        assertEquals(65, longPath.size());
+        assertEquals("text", longPath.getLast().name);
+    }
+
+    @Test
+    void parameterizedOwnersResolveDifferentTypesForTheSamePath() throws ReflectiveOperationException {
+        final var numbers = ParserUtil.getBeanInfo(Types.class.getDeclaredField("numbers").getGenericType());
+        final var words = ParserUtil.getBeanInfo(Types.class.getDeclaredField("words").getGenericType());
+        for (int i = 0; i < 3; i++) {
+            assertEquals(Long.class, DottedPaths.resolve(numbers, "entries.value").getLast().clazz);
+            assertEquals(String.class, DottedPaths.resolve(words, "entries.value").getLast().clazz);
+        }
+    }
+
+    @Test
+    void resolveRecoversOpenBoundedTypeVariablesOnIntermediateBeans() {
+        final var rootInfo = ParserUtil.getBeanInfo(BoundedBoxRoot.class);
+        final var direct = DottedPaths.resolve(rootInfo, "box.id");
+        assertEquals(2, direct.size());
+        assertEquals(Long.class, direct.getLast().clazz);
+
+        final var throughList = DottedPaths.resolve(rootInfo, "boxes.id");
+        assertEquals(2, throughList.size());
+        assertEquals(Long.class, throughList.getLast().clazz);
+    }
+
+    // ---- isWritable -------------------------------------------------------------------------------------------------
+
+    @Test
+    void immutableRootRequiresAConstructorSlotForAnIntermediate() {
+        final var info = ParserUtil.getBeanInfo(View.class);
+        assertFalse(DottedPaths.isWritable(info, List.of()));
+        assertFalse(DottedPaths.isWritable(info, info.getPropInfoChain("computed.text")));
+        assertTrue(DottedPaths.isWritable(info, info.getPropInfoChain("writable.text")));
+    }
+
+    // ---- setDirect --------------------------------------------------------------------------------------------------
 
     @Test
     void directAssignmentsOnlyNeedStorageForPotentialBuilderIntermediates() {
@@ -151,58 +220,7 @@ class DottedPathsTest {
         assertThrows(UnsupportedOperationException.class, result.getFrozen()::clear);
     }
 
-    public static final class BuiltNodes {
-        private final String name;
-        private final List<Node> rows;
-        private final ImmutableSet<CheckedNode> frozen;
-
-        private BuiltNodes(final Builder builder) {
-            name = builder.name;
-            rows = builder.rows;
-            frozen = builder.frozen;
-        }
-
-        public String getName() {
-            return name;
-        }
-
-        public List<Node> getRows() {
-            return rows;
-        }
-
-        public ImmutableSet<CheckedNode> getFrozen() {
-            return frozen;
-        }
-
-        public static Builder builder() {
-            return new Builder();
-        }
-
-        public static final class Builder {
-            private String name;
-            private List<Node> rows;
-            private ImmutableSet<CheckedNode> frozen;
-
-            public Builder name(final String value) {
-                name = value;
-                return this;
-            }
-
-            public Builder rows(final List<Node> value) {
-                rows = value;
-                return this;
-            }
-
-            public Builder frozen(final ImmutableSet<CheckedNode> value) {
-                frozen = value;
-                return this;
-            }
-
-            public BuiltNodes build() {
-                return new BuiltNodes(this);
-            }
-        }
-    }
+    // ---- set / setLazy ----------------------------------------------------------------------------------------------
 
     @Test
     void deepPathsOnlyWriteBackDetachedChildren() {
@@ -556,22 +574,6 @@ class DottedPathsTest {
         assertEquals("retry", member.getText());
     }
 
-    private static class DirectKey extends Node {
-        DirectKey(final String text) {
-            super.setText(text);
-        }
-
-        @Override
-        public boolean equals(final Object obj) {
-            return obj instanceof final DirectKey other && getText().equals(other.getText());
-        }
-
-        @Override
-        public int hashCode() {
-            return getText().hashCode();
-        }
-    }
-
     @Test
     void anOuterCollisionReversesFirstElementInsertionsAndNullReplacements() {
         final var root = new Node();
@@ -602,27 +604,6 @@ class DottedPathsTest {
                 assertEquals("retry", left.firstText());
                 assertTrue(root.members.contains(left));
             }
-        }
-    }
-
-    private static final class SlotKey extends Node {
-        Collection<Node> entries() {
-            return getChildren() != null ? getChildren() : getMembers();
-        }
-
-        String firstText() {
-            final Node first = entries().isEmpty() ? null : entries().iterator().next();
-            return first == null ? "" : first.getText();
-        }
-
-        @Override
-        public boolean equals(final Object obj) {
-            return obj instanceof final SlotKey other && firstText().equals(other.firstText());
-        }
-
-        @Override
-        public int hashCode() {
-            return firstText().hashCode();
         }
     }
 
@@ -733,10 +714,6 @@ class DottedPathsTest {
         assertThrows(UnsupportedOperationException.class, () -> DottedPaths.set(snapshot, text, "unwritable", null));
         assertSame(original, snapshot.children);
         assertTrue(original.isEmpty());
-    }
-
-    public static class Snapshot {
-        public ImmutableList<Node> children = ImmutableList.of();
     }
 
     @Test
@@ -864,11 +841,6 @@ class DottedPathsTest {
         assertSame(nested, root.nodes.getFirst());
     }
 
-    public static class Level {
-        public LinkedHashSet<Level> nodes = new LinkedHashSet<>();
-        public CheckedNode value = new CheckedNode();
-    }
-
     @Test
     void writingThroughAFreshListViewKeepsTheBackingListMutable() {
         final var bean = new ListView();
@@ -880,6 +852,248 @@ class DottedPathsTest {
             bean.nodes.add(new Node());
         }
         assertEquals(3, bean.getNodes().size());
+    }
+
+    @Test
+    void plainBeanPathsMatchTheRegularBeanMapperAndKeepSetsIndexed() {
+        final var info = ParserUtil.getBeanInfo(Item.class);
+        final String[] segments = { "child", "children", "members", "queue" };
+        final Random random = new Random(1216);
+        int delegated = 0;
+
+        for (int i = 0; i < 3000; i++) {
+            final long seed = random.nextLong();
+            final Item viaDottedPaths = generate(new Random(seed), 0);
+            final Item viaBeanInfo = generate(new Random(seed), 0);
+
+            final StringBuilder path = new StringBuilder();
+            for (int depth = 1 + random.nextInt(4); depth > 0; depth--) {
+                path.append(segments[random.nextInt(segments.length)]).append('.');
+            }
+            final boolean number = random.nextBoolean();
+            path.append(number ? "num" : "text");
+            final String name = path.toString();
+            final Object value = number ? (Object) random.nextInt(100) : "v" + i;
+
+            if (!DottedPaths.set(viaDottedPaths, DottedPaths.resolve(info, name), value, null)) {
+                delegated++;
+                info.setPropValue(viaDottedPaths, name, value, true);
+            }
+            info.setPropValue(viaBeanInfo, name, value, true);
+
+            final String actual = dump(viaDottedPaths, 0);
+            assertEquals(dump(viaBeanInfo, 0), actual, name);
+            assertFalse(actual.contains("STALE"), name);
+        }
+
+        // The hand-off to the regular path setter is exercised as well.
+        assertTrue(delegated > 0);
+    }
+
+    // ---- Helpers & fixtures -----------------------------------------------------------------------------------------
+
+    private static Item generate(final Random random, final int depth) {
+        final Item item = new Item();
+        if (random.nextInt(3) == 0) {
+            item.text = "t" + random.nextInt(9);
+        }
+        if (depth < 3) {
+            if (random.nextInt(3) == 0) {
+                item.child = generate(random, depth + 1);
+            }
+            switch (random.nextInt(5)) {
+                case 1 -> item.children = new ArrayList<>();
+                case 2 -> {
+                    item.children = new ArrayList<>();
+                    item.children.add(null);
+                    if (random.nextBoolean()) {
+                        item.children.add(generate(random, depth + 1));
+                    }
+                }
+                case 3 -> item.children = new ArrayList<>(List.of(generate(random, depth + 1)));
+                case 4 -> item.children = new ArrayList<>(List.of(generate(random, depth + 1), generate(random, depth + 1)));
+                default -> {
+                }
+            }
+            if (random.nextBoolean()) {
+                item.queue = new ArrayDeque<>();
+                if (random.nextBoolean()) {
+                    item.queue.add(generate(random, depth + 1));
+                }
+            }
+            switch (random.nextInt(4)) {
+                case 1 -> item.members = new LinkedHashSet<>();
+                case 2 -> item.members = new LinkedHashSet<>(List.of(generate(random, depth + 1)));
+                case 3 -> {
+                    item.members = new LinkedHashSet<>();
+                    item.members.add(generate(random, depth + 1));
+                    item.members.add(generate(random, depth + 1));
+                }
+                default -> {
+                }
+            }
+        }
+        return item;
+    }
+
+    private static String dump(final Object value, final int depth) {
+        if (value == null) {
+            return "null";
+        }
+        if (value instanceof final Item item) {
+            return "Item(" + item.text + "," + item.num + ",child=" + dump(item.child, depth + 1) + ",children=" + dump(item.children, depth + 1) + ",members="
+                    + dump(item.members, depth + 1) + ",queue=" + dump(item.queue, depth + 1) + ")";
+        }
+        final Collection<?> values = (Collection<?>) value;
+        final StringBuilder result = new StringBuilder(values.getClass().getSimpleName());
+        if (values instanceof final Set<?> set && !values.stream().allMatch(set::contains)) {
+            result.append("!STALE");
+        }
+        result.append('[');
+        for (final Object element : values) {
+            result.append(dump(element, depth + 1)).append(';');
+        }
+        return result.append(']').toString();
+    }
+
+    public record View(Node writable) {
+        public Node getComputed() {
+            return new Node();
+        }
+    }
+
+    public static class CaseColumns {
+        @Column(name = "UPC")
+        public String upper;
+        @Column(name = "upc")
+        public Long lower;
+    }
+
+    public static class AliasedPaths {
+        @Column(name = "ROWS")
+        public LinkedHashSet<CaseColumns> primary = new LinkedHashSet<>(List.of(new CaseColumns()));
+        @Column(name = "rows")
+        public LinkedHashSet<CaseColumns> secondary = new LinkedHashSet<>(List.of(new CaseColumns()));
+    }
+
+    public record Swapped(@Column(name = "right") String left, @Column(name = "left") String right) {
+    }
+
+    public static class Mixed {
+        public String upc;
+        @Column(name = "UPC")
+        public String code;
+        public String a;
+        @Column(name = "a")
+        public String b;
+    }
+
+    public static class MixedCaseShadow {
+        public String upc;
+        @Column(name = "UPC")
+        public Long upper;
+    }
+
+    public static class MixedCaseShadowReverse {
+        @Column(name = "UPC")
+        public Long upper;
+        public String upc;
+    }
+
+    public static class MixedCaseRoot {
+        public MixedCaseShadow item;
+        public MixedCaseShadowReverse reverseItem;
+    }
+
+    public static class BoundedBox<T extends Long> {
+        public T id;
+    }
+
+    public static class BoundedBoxRoot {
+        public BoundedBox<?> box;
+        public List<BoundedBox<?>> boxes;
+    }
+
+    public static final class BuiltNodes {
+        private final String name;
+        private final List<Node> rows;
+        private final ImmutableSet<CheckedNode> frozen;
+
+        private BuiltNodes(final Builder builder) {
+            name = builder.name;
+            rows = builder.rows;
+            frozen = builder.frozen;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public List<Node> getRows() {
+            return rows;
+        }
+
+        public ImmutableSet<CheckedNode> getFrozen() {
+            return frozen;
+        }
+
+        public static Builder builder() {
+            return new Builder();
+        }
+
+        public static final class Builder {
+            private String name;
+            private List<Node> rows;
+            private ImmutableSet<CheckedNode> frozen;
+
+            public Builder name(final String value) {
+                name = value;
+                return this;
+            }
+
+            public Builder rows(final List<Node> value) {
+                rows = value;
+                return this;
+            }
+
+            public Builder frozen(final ImmutableSet<CheckedNode> value) {
+                frozen = value;
+                return this;
+            }
+
+            public BuiltNodes build() {
+                return new BuiltNodes(this);
+            }
+        }
+    }
+
+    public static class Item {
+        public Item child;
+        public List<Item> children;
+        public LinkedHashSet<Item> members;
+        public ArrayDeque<Item> queue;
+        public String text;
+        public Integer num;
+
+        // Value-based hash with identity equality: a changed member must be reindexed in its set.
+        @Override
+        public int hashCode() {
+            return Objects.hashCode(text) * 31 + Objects.hashCode(num);
+        }
+
+        @Override
+        public boolean equals(final Object other) {
+            return this == other;
+        }
+    }
+
+    public static class Snapshot {
+        public ImmutableList<Node> children = ImmutableList.of();
+    }
+
+    public static class Level {
+        public LinkedHashSet<Level> nodes = new LinkedHashSet<>();
+        public CheckedNode value = new CheckedNode();
     }
 
     @AccessFieldByMethod
@@ -970,41 +1184,6 @@ class DottedPathsTest {
         @Override
         public int compareTo(final Delayed other) {
             return Long.compare(getDelay(TimeUnit.NANOSECONDS), other.getDelay(TimeUnit.NANOSECONDS));
-        }
-    }
-
-    @Test
-    void unresolvedPathsDoNotGuessAnElementOrDropEmptySegments() {
-        final var info = ParserUtil.getBeanInfo(Forest.class);
-        for (final String key : List.of("unknown", "unknown.text", "groups.unknown", "groups..text", "groups.branches.nodes.",
-                "groups.branches.nodes.text.value")) {
-            assertTrue(DottedPaths.resolve(info, key).isEmpty(), key);
-        }
-    }
-
-    @Test
-    void cachedPathsDistinguishNamesWithTheSameHashAndSkipVeryLongNames() {
-        final var info = ParserUtil.getBeanInfo(Collisions.class);
-        assertEquals("Aa.text".hashCode(), "BB.text".hashCode());
-        for (int i = 0; i < 3; i++) {
-            assertEquals(CheckedNode.class, DottedPaths.resolve(info, "Aa.text").getLast().declaringClass);
-            assertEquals(Node.class, DottedPaths.resolve(info, "BB.text").getLast().declaringClass);
-            assertTrue(DottedPaths.resolve(info, "Aa.missing").isEmpty());
-            assertTrue(DottedPaths.resolve(info, "Aa.missing").isEmpty());
-        }
-
-        final var longPath = DottedPaths.resolve(ParserUtil.getBeanInfo(Node.class), "child.".repeat(64) + "text");
-        assertEquals(65, longPath.size());
-        assertEquals("text", longPath.getLast().name);
-    }
-
-    @Test
-    void parameterizedOwnersResolveDifferentTypesForTheSamePath() throws ReflectiveOperationException {
-        final var numbers = ParserUtil.getBeanInfo(Types.class.getDeclaredField("numbers").getGenericType());
-        final var words = ParserUtil.getBeanInfo(Types.class.getDeclaredField("words").getGenericType());
-        for (int i = 0; i < 3; i++) {
-            assertEquals(Long.class, DottedPaths.resolve(numbers, "entries.value").getLast().clazz);
-            assertEquals(String.class, DottedPaths.resolve(words, "entries.value").getLast().clazz);
         }
     }
 
@@ -1124,6 +1303,7 @@ class DottedPathsTest {
     @AccessFieldByMethod
     public static class ReadOnly {
         private final List<ReadOnly> children;
+        private String id;
 
         public ReadOnly() {
             this(true);
@@ -1148,8 +1328,6 @@ class DottedPathsTest {
         public void setId(final String id) {
             this.id = id;
         }
-
-        private String id;
 
         public String getId() {
             return id;
@@ -1183,6 +1361,43 @@ class DottedPathsTest {
         }
     }
 
+    private static class DirectKey extends Node {
+        DirectKey(final String text) {
+            super.setText(text);
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            return obj instanceof final DirectKey other && getText().equals(other.getText());
+        }
+
+        @Override
+        public int hashCode() {
+            return getText().hashCode();
+        }
+    }
+
+    private static final class SlotKey extends Node {
+        Collection<Node> entries() {
+            return getChildren() != null ? getChildren() : getMembers();
+        }
+
+        String firstText() {
+            final Node first = entries().isEmpty() ? null : entries().iterator().next();
+            return first == null ? "" : first.getText();
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            return obj instanceof final SlotKey other && firstText().equals(other.firstText());
+        }
+
+        @Override
+        public int hashCode() {
+            return firstText().hashCode();
+        }
+    }
+
     private static final class TextKey extends Node {
         TextKey(final String text) {
             setChild(new Node());
@@ -1203,6 +1418,11 @@ class DottedPathsTest {
     @AccessFieldByMethod
     public static class Node {
         private Set<Node> members;
+        private Node child;
+        private List<Node> children;
+        private String text;
+        private boolean copyOnRead;
+        private int writes;
 
         public Set<Node> getMembers() {
             return members;
@@ -1211,12 +1431,6 @@ class DottedPathsTest {
         public void setMembers(final Set<Node> members) {
             this.members = members;
         }
-
-        private Node child;
-        private List<Node> children;
-        private String text;
-        private boolean copyOnRead;
-        private int writes;
 
         public Node getChild() {
             if (!copyOnRead || child == null) {
@@ -1251,65 +1465,5 @@ class DottedPathsTest {
         public void setText(final String text) {
             this.text = text;
         }
-    }
-
-    public static class MixedCaseShadow {
-        public String upc;
-        @Column(name = "UPC")
-        public Long upper;
-    }
-
-    public static class MixedCaseShadowReverse {
-        @Column(name = "UPC")
-        public Long upper;
-        public String upc;
-    }
-
-    public static class MixedCaseRoot {
-        public MixedCaseShadow item;
-        public MixedCaseShadowReverse reverseItem;
-    }
-
-    public static class BoundedBox<T extends Long> {
-        public T id;
-    }
-
-    public static class BoundedBoxRoot {
-        public BoundedBox<?> box;
-        public List<BoundedBox<?>> boxes;
-    }
-
-    @Test
-    void exactColumnOverridesWorkWhenShadowedByUnannotatedField() {
-        final var info = ParserUtil.getBeanInfo(MixedCaseShadow.class);
-        assertEquals("upper", DottedPaths.property(info, "UPC").name);
-        assertEquals("upc", DottedPaths.property(info, "upc").name);
-
-        final var reverseInfo = ParserUtil.getBeanInfo(MixedCaseShadowReverse.class);
-        assertEquals("upper", DottedPaths.property(reverseInfo, "UPC").name);
-        assertEquals("upc", DottedPaths.property(reverseInfo, "upc").name);
-
-        final var rootInfo = ParserUtil.getBeanInfo(MixedCaseRoot.class);
-        final var resolved = DottedPaths.resolve(rootInfo, "item.UPC");
-        assertEquals(2, resolved.size());
-        assertEquals("upper", resolved.getLast().name);
-        assertEquals(Long.class, resolved.getLast().clazz);
-
-        final var resolvedReverse = DottedPaths.resolve(rootInfo, "reverseItem.UPC");
-        assertEquals(2, resolvedReverse.size());
-        assertEquals("upper", resolvedReverse.getLast().name);
-        assertEquals(Long.class, resolvedReverse.getLast().clazz);
-    }
-
-    @Test
-    void resolveRecoversOpenBoundedTypeVariablesOnIntermediateBeans() {
-        final var rootInfo = ParserUtil.getBeanInfo(BoundedBoxRoot.class);
-        final var direct = DottedPaths.resolve(rootInfo, "box.id");
-        assertEquals(2, direct.size());
-        assertEquals(Long.class, direct.getLast().clazz);
-
-        final var throughList = DottedPaths.resolve(rootInfo, "boxes.id");
-        assertEquals(2, throughList.size());
-        assertEquals(Long.class, throughList.getLast().clazz);
     }
 }

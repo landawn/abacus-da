@@ -1,32 +1,73 @@
 package com.landawn.abacus.da.mongodb.reactivestreams;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.same;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Proxy;
+import java.nio.ByteBuffer;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Date;
+import java.util.GregorianCalendar;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TimeZone;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 
+import org.bson.BsonDocument;
+import org.bson.BsonRegularExpression;
+import org.bson.BsonString;
 import org.bson.Document;
 import org.bson.conversions.Bson;
+import org.bson.types.Binary;
+import org.bson.types.Code;
 import org.bson.types.ObjectId;
+import org.bson.types.Symbol;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.reactivestreams.Publisher;
+import org.reactivestreams.Subscriber;
 
 import com.landawn.abacus.da.mongodb.MongoCollectionSupport;
 import com.landawn.abacus.util.Dataset;
+import com.landawn.abacus.util.Holder;
+import com.landawn.abacus.util.MutableBoolean;
+import com.landawn.abacus.util.MutableInt;
+import com.landawn.abacus.util.Pair;
+import com.landawn.abacus.util.Triple;
 import com.mongodb.client.model.CountOptions;
 import com.mongodb.client.model.EstimatedDocumentCountOptions;
+import com.mongodb.client.model.Filters;
 import com.mongodb.client.model.Projections;
+import com.mongodb.reactivestreams.client.AggregatePublisher;
+import com.mongodb.reactivestreams.client.FindPublisher;
+import com.mongodb.reactivestreams.client.MongoCollection;
 
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -34,150 +75,413 @@ import reactor.test.StepVerifier;
 
 public class MongoCollectionQueryTest extends MongoCollectionExecutorTestSupport {
 
-    @Test
-    public void testCount() {
-        Publisher<Long> countPublisher = Mono.just(100L);
-        when(mockCollection.countDocuments()).thenReturn(countPublisher);
+    private static final Duration TIMEOUT = Duration.ofSeconds(10);
+    private static final Document EMPTY_FILTER = new Document();
+    private static final Bson ANY_FILTER = Filters.exists("_id");
+    private static final Bson VALUE_PROJECTION = new Document("v", 1).append("_id", 0);
+    private static final Binary BIN_1 = new Binary(new byte[] { 1, 2 });
+    private static final Binary BIN_4 = new Binary(new byte[] { 4 });
 
-        Mono<Long> result = executor.count();
-
-        StepVerifier.create(result).expectNext(100L).verifyComplete();
-    }
-
-    @Test
-    public void testCountWithFilter() {
-        Bson filter = new Document("status", "active");
-        Publisher<Long> countPublisher = Mono.just(50L);
-        when(mockCollection.countDocuments(filter)).thenReturn(countPublisher);
-
-        Mono<Long> result = executor.count(filter);
-
-        StepVerifier.create(result).expectNext(50L).verifyComplete();
-    }
+    // exists
 
     @Test
-    public void testCountWithFilterAndNullOptions() {
-        Bson filter = new Document("status", "active");
-        Publisher<Long> countPublisher = Mono.just(25L);
-        when(mockCollection.countDocuments(filter)).thenReturn(countPublisher);
-
-        Mono<Long> result = executor.count(filter, null);
-
-        StepVerifier.create(result).expectNext(25L).verifyComplete();
-    }
-
-    @Test
-    public void testCountWithFilterAndOptions() {
-        Bson filter = new Document("status", "active");
-        CountOptions options = new CountOptions().limit(10);
-        Publisher<Long> countPublisher = Mono.just(10L);
-        when(mockCollection.countDocuments(filter, options)).thenReturn(countPublisher);
-
-        Mono<Long> result = executor.count(filter, options);
-
-        StepVerifier.create(result).expectNext(10L).verifyComplete();
-    }
-
-    @Test
-    public void testDottedSelectNameCheckToleratesNullNames() {
-        // Pin: the dotted-name check runs when the Mono is assembled, so it must be null-safe: a null select name still fails
-        // through the publisher with the Dataset's IllegalArgumentException (as before the fix), whichever position it has.
-        final MongoCollectionExecutor exec = new MongoCollectionExecutor(
-                mockCollectionReturning(new Document("_id", 1).append("address", new Document("city", "Paris"))));
-        final Bson filter = new Document();
-
-        for (final List<String> names : Arrays.asList(Arrays.asList(null, "address.city"), Arrays.asList("address.city", null),
-                Arrays.asList("department", null))) {
-            StepVerifier.create(exec.query(names, filter, Map.class)).expectError(IllegalArgumentException.class).verify();
-        }
-    }
-
-    @Test
-    public void testEstimatedDocumentCount() {
-        Publisher<Long> countPublisher = Mono.just(1000L);
-        when(mockCollection.estimatedDocumentCount()).thenReturn(countPublisher);
-
-        Mono<Long> result = executor.estimatedDocumentCount();
-
-        StepVerifier.create(result).expectNext(1000L).verifyComplete();
-    }
-
-    @Test
-    public void testEstimatedDocumentCountWithNullOptionsUsesDefaults() {
-        // Null options fall back to the no-options driver call (family convention),
-        // instead of the driver's notNull IAE.
-        Publisher<Long> countPublisher = Mono.just(42L);
-        when(mockCollection.estimatedDocumentCount()).thenReturn(countPublisher);
-
-        Mono<Long> result = executor.estimatedDocumentCount((EstimatedDocumentCountOptions) null);
-
-        StepVerifier.create(result).expectNext(42L).verifyComplete();
-    }
-
-    @Test
-    public void testEstimatedDocumentCountWithOptions() {
-        EstimatedDocumentCountOptions options = new EstimatedDocumentCountOptions();
-        Publisher<Long> countPublisher = Mono.just(2000L);
-        when(mockCollection.estimatedDocumentCount(options)).thenReturn(countPublisher);
-
-        Mono<Long> result = executor.estimatedDocumentCount(options);
-
-        StepVerifier.create(result).expectNext(2000L).verifyComplete();
-    }
-
-    @Test
-    public void testExistsWithEmptyStringObjectId() {
-        assertThrows(IllegalArgumentException.class, () -> {
-            executor.exists("");
-        });
-    }
-
-    @Test
-    public void testExistsWithFilter() {
-        Bson filter = new Document("name", "test");
-        Publisher<Long> countPublisher = Mono.just(2L);
+    public void testExistsWithStringObjectId() {
+        final String objectId = "507f1f77bcf86cd799439011";
+        final Publisher<Long> countPublisher = Mono.just(1L);
         when(mockCollection.countDocuments(any(Bson.class), any(CountOptions.class))).thenReturn(countPublisher);
 
-        Mono<Boolean> result = executor.exists(filter);
+        final Mono<Boolean> result = executor.exists(objectId);
 
         StepVerifier.create(result).expectNext(true).verifyComplete();
     }
 
     @Test
     public void testExistsWithNullStringObjectId() {
-        assertThrows(IllegalArgumentException.class, () -> {
-            executor.exists((String) null);
-        });
+        assertThrows(IllegalArgumentException.class, () -> executor.exists((String) null));
+    }
+
+    @Test
+    public void testExistsWithEmptyStringObjectId() {
+        assertThrows(IllegalArgumentException.class, () -> executor.exists(""));
     }
 
     @Test
     public void testExistsWithObjectId() {
-        ObjectId objectId = new ObjectId();
-        Publisher<Long> countPublisher = Mono.just(0L);
+        final ObjectId objectId = new ObjectId();
+        final Publisher<Long> countPublisher = Mono.just(0L);
         when(mockCollection.countDocuments(any(Bson.class), any(CountOptions.class))).thenReturn(countPublisher);
 
-        Mono<Boolean> result = executor.exists(objectId);
+        final Mono<Boolean> result = executor.exists(objectId);
 
         StepVerifier.create(result).expectNext(false).verifyComplete();
     }
 
     @Test
-    public void testExistsWithStringObjectId() {
-        String objectId = "507f1f77bcf86cd799439011";
-        Publisher<Long> countPublisher = Mono.just(1L);
+    public void testExistsWithFilter() {
+        final Bson filter = new Document("name", "test");
+        final Publisher<Long> countPublisher = Mono.just(2L);
         when(mockCollection.countDocuments(any(Bson.class), any(CountOptions.class))).thenReturn(countPublisher);
 
-        Mono<Boolean> result = executor.exists(objectId);
+        final Mono<Boolean> result = executor.exists(filter);
 
         StepVerifier.create(result).expectNext(true).verifyComplete();
     }
 
     @Test
+    public void testExistsUsesIsolatedLimitOneAndZeroCountUsesEmptyResultFilter() {
+        final Bson filter = Filters.eq("status", "active");
+        when(mockCollection.countDocuments(eq(filter), any(CountOptions.class))).thenAnswer(inv -> {
+            final CountOptions options = inv.getArgument(1);
+            assertEquals(1, options.getLimit());
+            assertEquals(0, options.getSkip());
+            options.skip(1); // A decorator mutating one request must not affect the next one.
+            return Mono.just(1L);
+        });
+        StepVerifier.create(executor.exists(filter)).expectNext(true).verifyComplete();
+        StepVerifier.create(executor.exists(filter)).expectNext(true).verifyComplete();
+
+        when(mockCollection.find(same(MongoCollectionSupport.EMPTY_RESULT_FILTER))).thenReturn(mockFindPublisher);
+        stubEmits(mockFindPublisher);
+
+        StepVerifier.create(executor.list(filter, 0, 0, Document.class)).verifyComplete();
+        verify(mockCollection).find(same(MongoCollectionSupport.EMPTY_RESULT_FILTER));
+    }
+
+    // count & estimatedDocumentCount
+
+    @Test
+    public void testCount() {
+        final Publisher<Long> countPublisher = Mono.just(100L);
+        when(mockCollection.countDocuments()).thenReturn(countPublisher);
+
+        final Mono<Long> result = executor.count();
+
+        StepVerifier.create(result).expectNext(100L).verifyComplete();
+    }
+
+    @Test
+    public void testCountWithFilter() {
+        final Bson filter = new Document("status", "active");
+        final Publisher<Long> countPublisher = Mono.just(50L);
+        when(mockCollection.countDocuments(filter)).thenReturn(countPublisher);
+
+        final Mono<Long> result = executor.count(filter);
+
+        StepVerifier.create(result).expectNext(50L).verifyComplete();
+    }
+
+    @Test
+    public void testCountWithFilterAndOptions() {
+        final Bson filter = new Document("status", "active");
+        final CountOptions options = new CountOptions().limit(10);
+        final Publisher<Long> countPublisher = Mono.just(10L);
+        when(mockCollection.countDocuments(filter, options)).thenReturn(countPublisher);
+
+        final Mono<Long> result = executor.count(filter, options);
+
+        StepVerifier.create(result).expectNext(10L).verifyComplete();
+    }
+
+    @Test
+    public void testCountWithFilterAndNullOptions() {
+        final Bson filter = new Document("status", "active");
+        final Publisher<Long> countPublisher = Mono.just(25L);
+        when(mockCollection.countDocuments(filter)).thenReturn(countPublisher);
+
+        final Mono<Long> result = executor.count(filter, null);
+
+        StepVerifier.create(result).expectNext(25L).verifyComplete();
+    }
+
+    @Test
+    public void testEstimatedDocumentCount() {
+        final Publisher<Long> countPublisher = Mono.just(1000L);
+        when(mockCollection.estimatedDocumentCount()).thenReturn(countPublisher);
+
+        final Mono<Long> result = executor.estimatedDocumentCount();
+
+        StepVerifier.create(result).expectNext(1000L).verifyComplete();
+    }
+
+    @Test
+    public void testEstimatedDocumentCountWithOptions() {
+        final EstimatedDocumentCountOptions options = new EstimatedDocumentCountOptions();
+        final Publisher<Long> countPublisher = Mono.just(2000L);
+        when(mockCollection.estimatedDocumentCount(options)).thenReturn(countPublisher);
+
+        final Mono<Long> result = executor.estimatedDocumentCount(options);
+
+        StepVerifier.create(result).expectNext(2000L).verifyComplete();
+    }
+
+    @Test
+    public void testEstimatedDocumentCountWithNullOptionsUsesDefaults() {
+        final Publisher<Long> countPublisher = Mono.just(42L);
+        when(mockCollection.estimatedDocumentCount()).thenReturn(countPublisher);
+
+        final Mono<Long> result = executor.estimatedDocumentCount((EstimatedDocumentCountOptions) null);
+
+        StepVerifier.create(result).expectNext(42L).verifyComplete();
+    }
+
+    // get
+
+    @Test
+    public void testGetWithStringObjectId() {
+        final String objectId = "507f1f77bcf86cd799439011";
+        final Document doc = new Document("_id", new ObjectId(objectId)).append("name", "test");
+
+        when(mockCollection.find(any(Bson.class))).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
+        stubEmits(mockFindPublisher, doc);
+
+        final Mono<Document> result = executor.get(objectId);
+
+        StepVerifier.create(result).expectNext(doc).verifyComplete();
+    }
+
+    @Test
+    public void testGetWithInvalidObjectIdString() {
+        assertThrows(IllegalArgumentException.class, () -> executor.get("invalid"));
+    }
+
+    @Test
+    public void testGetWithObjectId() {
+        final ObjectId objectId = new ObjectId();
+        final Document doc = new Document("_id", objectId).append("name", "test");
+
+        when(mockCollection.find(any(Bson.class))).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
+        stubEmits(mockFindPublisher, doc);
+
+        final Mono<Document> result = executor.get(objectId);
+
+        StepVerifier.create(result).expectNext(doc).verifyComplete();
+    }
+
+    @Test
+    public void testGetWithStringObjectIdAndRowType() {
+        final String objectId = "507f1f77bcf86cd799439011";
+        final Document doc = new Document("_id", new ObjectId(objectId)).append("value", "test");
+
+        when(mockCollection.find(any(Bson.class))).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
+        stubEmits(mockFindPublisher, doc);
+
+        final Mono<String> result = executor.get(objectId, String.class);
+
+        StepVerifier.create(result).expectNext("test").verifyComplete();
+    }
+
+    @Test
+    @SuppressWarnings("rawtypes")
+    public void testGetWithObjectIdAndRowType() {
+        final ObjectId objectId = new ObjectId();
+        final Document doc = new Document("_id", objectId).append("name", "test");
+
+        when(mockCollection.find(any(Bson.class))).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
+        stubEmits(mockFindPublisher, doc);
+
+        final Mono<Map> result = executor.get(objectId, Map.class);
+
+        StepVerifier.create(result).expectNextMatches(map -> "test".equals(map.get("name"))).verifyComplete();
+    }
+
+    @Test
+    public void testGetWithStringObjectIdSelectPropNamesAndRowType() {
+        final String objectId = "507f1f77bcf86cd799439011";
+        final Collection<String> selectPropNames = Arrays.asList("name", "status");
+        final Document doc = new Document("name", "test").append("status", "active");
+
+        when(mockCollection.find(any(Bson.class))).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
+        stubEmits(mockFindPublisher, doc);
+
+        final Mono<Document> result = executor.get(objectId, selectPropNames, Document.class);
+
+        StepVerifier.create(result).expectNext(doc).verifyComplete();
+    }
+
+    @Test
+    public void testGetWithObjectIdSelectPropNamesAndRowType() {
+        final ObjectId objectId = new ObjectId();
+        final Collection<String> selectPropNames = Arrays.asList("name");
+        final Document doc = new Document("name", "test");
+
+        when(mockCollection.find(any(Bson.class))).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
+        stubEmits(mockFindPublisher, doc);
+
+        final Mono<Document> result = executor.get(objectId, selectPropNames, Document.class);
+
+        StepVerifier.create(result).expectNext(doc).verifyComplete();
+    }
+
+    // findFirst
+
+    @Test
+    public void testFindFirstWithFilter() {
+        final Bson filter = new Document("name", "test");
+        final Document doc = new Document("name", "test");
+
+        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
+        stubEmits(mockFindPublisher, doc);
+
+        final Mono<Document> result = executor.findFirst(filter);
+
+        StepVerifier.create(result).expectNext(doc).verifyComplete();
+    }
+
+    @Test
+    public void testFindFirstWithFilterAndRowType() {
+        final Bson filter = new Document("value", 123);
+        final Document doc = new Document("value", 123);
+
+        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
+        stubEmits(mockFindPublisher, doc);
+
+        final Mono<Integer> result = executor.findFirst(filter, Integer.class);
+
+        StepVerifier.create(result).expectNext(123).verifyComplete();
+    }
+
+    @Test
+    public void testFindFirstTypedWithEmptyDocumentDoesNotProduceDefaultValue() {
+        final Bson filter = new Document("id", 999);
+        final Document emptyDoc = new Document();
+
+        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
+        stubEmits(mockFindPublisher, emptyDoc);
+
+        final Mono<Integer> result = executor.findFirst(filter, Integer.class);
+
+        StepVerifier.create(result).verifyComplete();
+    }
+
+    @Test
+    public void testFindFirstTypedWithNonEmptyDocumentStillMaps() {
+        final Bson filter = new Document("id", 1);
+        final Document doc = new Document("value", 42);
+
+        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
+        stubEmits(mockFindPublisher, doc);
+
+        final Mono<Integer> result = executor.findFirst(filter, Integer.class);
+
+        StepVerifier.create(result).expectNext(42).verifyComplete();
+    }
+
+    @Test
+    public void testFindFirstWithSelectPropNamesFilterAndRowType() {
+        final Collection<String> selectPropNames = Arrays.asList("name", "age");
+        final Bson filter = new Document("active", true);
+        final Document doc = new Document("name", "John").append("age", 30);
+
+        stubSingleValueFind(filter);
+        stubEmits(mockFindPublisher, doc);
+
+        final Mono<Document> result = executor.findFirst(selectPropNames, filter, Document.class);
+
+        StepVerifier.create(result).expectNext(doc).verifyComplete();
+    }
+
+    @Test
+    public void testFindFirstWithEmptyDocumentReturnsDocument() {
+        final Collection<String> selectPropNames = Arrays.asList("name");
+        final Bson filter = new Document("active", true);
+        final Document emptyDoc = new Document();
+
+        stubSingleValueFind(filter);
+        stubEmits(mockFindPublisher, emptyDoc);
+
+        final Mono<Document> result = executor.findFirst(selectPropNames, filter, Document.class);
+
+        StepVerifier.create(result).expectNext(emptyDoc).verifyComplete();
+    }
+
+    @Test
+    public void testFindFirstSingleScalarProjectionDoesNotFallBackToObjectId() {
+        final Collection<String> selectPropNames = Arrays.asList("name");
+        final Bson filter = new Document("active", true);
+
+        stubSingleValueFind(filter);
+        stubEmits(mockFindPublisher, new Document("_id", new ObjectId()));
+
+        StepVerifier.create(executor.findFirst(selectPropNames, filter, String.class)).verifyComplete();
+    }
+
+    @Test
+    public void testFindFirstSingleDottedScalarProjectionReadsNestedValue() {
+        final Collection<String> selectPropNames = Arrays.asList("address.city");
+        final Bson filter = new Document("active", true);
+
+        stubSingleValueFind(filter);
+        stubEmits(mockFindPublisher, new Document("_id", new ObjectId()).append("address", new Document("city", "Paris")));
+
+        StepVerifier.create(executor.findFirst(selectPropNames, filter, String.class)).expectNext("Paris").verifyComplete();
+    }
+
+    @Test
+    public void testFindFirstSingleProjectionObjectRowTypeReturnsRawDocument() {
+        final Collection<String> selectPropNames = Arrays.asList("email");
+        final Bson filter = new Document("active", true);
+        final Document doc = new Document("_id", new ObjectId()).append("email", "a@b.c");
+
+        stubSingleValueFind(filter);
+        stubEmits(mockFindPublisher, doc);
+
+        StepVerifier.create(executor.findFirst(selectPropNames, filter, Object.class)).expectNext(doc).verifyComplete();
+    }
+
+    @Test
+    public void testFindFirstWithAllParameters() {
+        final Collection<String> selectPropNames = Arrays.asList("name");
+        final Bson filter = new Document("active", true);
+        final Bson sort = new Document("createdAt", -1);
+        final Document doc = new Document("name", "test");
+
+        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.sort(sort)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
+        stubEmits(mockFindPublisher, doc);
+
+        final Mono<Document> result = executor.findFirst(selectPropNames, filter, sort, Document.class);
+
+        StepVerifier.create(result).expectNext(doc).verifyComplete();
+    }
+
+    @Test
+    public void testFindFirstWithProjection() {
+        final Bson projection = Projections.include("name", "status");
+        final Bson filter = new Document("active", true);
+        final Bson sort = new Document("name", 1);
+        final Document doc = new Document("name", "test").append("status", "active");
+
+        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.projection(projection)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.sort(sort)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
+        stubEmits(mockFindPublisher, doc);
+
+        final Mono<Document> result = executor.findFirst(projection, filter, sort, Document.class);
+
+        StepVerifier.create(result).expectNext(doc).verifyComplete();
+    }
+
+    @Test
     public void testFindFirstBsonProjectionObjectRowTypeReturnsRawDocument() {
-        Bson projection = Projections.include("email");
-        Bson filter = new Document("active", true);
-        Bson sort = new Document("name", 1);
-        Document doc = new Document("_id", new ObjectId()).append("email", "a@b.c").append("name", "John");
+        final Bson projection = Projections.include("email");
+        final Bson filter = new Document("active", true);
+        final Bson sort = new Document("name", 1);
+        final Document doc = new Document("_id", new ObjectId()).append("email", "a@b.c").append("name", "John");
 
         when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
         when(mockFindPublisher.projection(projection)).thenReturn(mockFindPublisher);
@@ -189,432 +493,122 @@ public class MongoCollectionQueryTest extends MongoCollectionExecutorTestSupport
     }
 
     @Test
-    public void testFindFirstSingleDottedScalarProjectionReadsNestedValue() {
-        Collection<String> selectPropNames = Arrays.asList("address.city");
-        Bson filter = new Document("active", true);
-
-        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher, new Document("_id", new ObjectId()).append("address", new Document("city", "Paris")));
-
-        StepVerifier.create(executor.findFirst(selectPropNames, filter, String.class)).expectNext("Paris").verifyComplete();
-    }
-
-    @Test
-    public void testFindFirstSingleProjectionObjectRowTypeReturnsRawDocument() {
-        Collection<String> selectPropNames = Arrays.asList("email");
-        Bson filter = new Document("active", true);
-        Document doc = new Document("_id", new ObjectId()).append("email", "a@b.c");
-
-        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher, doc);
-
-        StepVerifier.create(executor.findFirst(selectPropNames, filter, Object.class)).expectNext(doc).verifyComplete();
-    }
-
-    @Test
-    public void testFindFirstSingleScalarProjectionDoesNotFallBackToObjectId() {
-        Collection<String> selectPropNames = Arrays.asList("name");
-        Bson filter = new Document("active", true);
-
-        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher, new Document("_id", new ObjectId()));
-
-        StepVerifier.create(executor.findFirst(selectPropNames, filter, String.class)).verifyComplete();
-    }
-
-    /**
-     * Regression test for empty scalar projections in the private {@code toEntity(Class)}
-     * mapper. Document.class keeps an empty document as a real result, but scalar row types
-     * must still treat a field-less document as no projected value.
-     *
-     * <p>{@code toEntity(Class)} maps an empty Document to {@code null}. The reactive
-     * pipeline uses {@code mapNotNull(...)} (not {@code map(...)}), so a {@code null}
-     * mapped value completes the {@code Mono} empty — matching the documented "empty if
-     * no match" contract and the synchronous sibling — rather than emitting a fabricated
-     * {@code 0} or surfacing a {@link NullPointerException}.</p>
-     */
-    @Test
-    public void testFindFirstTypedWithEmptyDocumentDoesNotProduceDefaultValue() {
-        Bson filter = new Document("id", 999);
-        Document emptyDoc = new Document();
-
-        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher, emptyDoc);
-
-        Mono<Integer> result = executor.findFirst(filter, Integer.class);
-
-        // An empty document produces neither a bogus 0 (default value of Integer) nor an
-        // error: mapNotNull completes the Mono empty.
-        StepVerifier.create(result).verifyComplete();
-    }
-
-    /**
-     * Companion positive test: a non-empty document is still mapped correctly after
-     * adding the {@code N.isEmpty(doc)} guard to {@code toEntity(Class)}.
-     */
-    @Test
-    public void testFindFirstTypedWithNonEmptyDocumentStillMaps() {
-        Bson filter = new Document("id", 1);
-        Document doc = new Document("value", 42);
-
-        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher, doc);
-
-        Mono<Integer> result = executor.findFirst(filter, Integer.class);
-
-        StepVerifier.create(result).expectNext(42).verifyComplete();
-    }
-
-    @Test
-    public void testFindFirstWithAllParameters() {
-        Collection<String> selectPropNames = Arrays.asList("name");
-        Bson filter = new Document("active", true);
-        Bson sort = new Document("createdAt", -1);
-        Document doc = new Document("name", "test");
-
-        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.sort(sort)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher, doc);
-
-        Mono<Document> result = executor.findFirst(selectPropNames, filter, sort, Document.class);
-
-        StepVerifier.create(result).expectNext(doc).verifyComplete();
-    }
-
-    // MongoDB document for Document.class and must not be treated as "no document".
-    @Test
-    public void testFindFirstWithEmptyDocumentReturnsDocument() {
-        Collection<String> selectPropNames = Arrays.asList("name");
-        Bson filter = new Document("active", true);
-        Document emptyDoc = new Document();
-
-        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher, emptyDoc);
-
-        Mono<Document> result = executor.findFirst(selectPropNames, filter, Document.class);
-
-        StepVerifier.create(result).expectNext(emptyDoc).verifyComplete();
-    }
-
-    @Test
-    public void testFindFirstWithFilter() {
-        Bson filter = new Document("name", "test");
-        Document doc = new Document("name", "test");
-
-        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher, doc);
-
-        Mono<Document> result = executor.findFirst(filter);
-
-        StepVerifier.create(result).expectNext(doc).verifyComplete();
-    }
-
-    @Test
-    public void testFindFirstWithFilterAndRowType() {
-        Bson filter = new Document("value", 123);
-        Document doc = new Document("value", 123);
-
-        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher, doc);
-
-        Mono<Integer> result = executor.findFirst(filter, Integer.class);
-
-        StepVerifier.create(result).expectNext(123).verifyComplete();
-    }
-
-    @Test
     public void testFindFirstWithNullRowTypeThrowsIAE() {
-        // Regression: the two terminal reactive findFirst overloads previously had no rowType guard, so a
-        // null rowType silently produced an empty Mono instead of the eager IllegalArgumentException thrown
-        // by the synchronous sibling (and by every other reactive read). The guard now throws at the call site.
         final Bson filter = new Document("_id", "x");
 
-        // findFirst(Collection, Bson, Bson, Class) terminal (routes through query(...)).
         assertThrows(IllegalArgumentException.class, () -> executor.findFirst(Arrays.asList("name"), filter, (Bson) null, (Class<Document>) null));
-        // findFirst(Bson, Bson, Bson, Class) terminal (routes through executeQuery(...)).
         assertThrows(IllegalArgumentException.class, () -> executor.findFirst((Bson) new Document(), filter, (Bson) null, (Class<Document>) null));
-        // The delegating convenience overload inherits the guard.
         assertThrows(IllegalArgumentException.class, () -> executor.findFirst(filter, (Class<Document>) null));
     }
 
-    @Test
-    public void testFindFirstWithProjection() {
-        Bson projection = Projections.include("name", "status");
-        Bson filter = new Document("active", true);
-        Bson sort = new Document("name", 1);
-        Document doc = new Document("name", "test").append("status", "active");
-
-        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.projection(projection)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.sort(sort)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher, doc);
-
-        Mono<Document> result = executor.findFirst(projection, filter, sort, Document.class);
-
-        StepVerifier.create(result).expectNext(doc).verifyComplete();
-    }
+    // list
 
     @Test
-    public void testFindFirstWithSelectPropNamesFilterAndRowType() {
-        Collection<String> selectPropNames = Arrays.asList("name", "age");
-        Bson filter = new Document("active", true);
-        Document doc = new Document("name", "John").append("age", 30);
+    public void testExecutorNoFilterListOverloads() {
+        assertThrows(IllegalArgumentException.class, () -> executor.list((Class<Document>) null));
+        verifyNoInteractions(mockCollection);
 
-        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher, doc);
+        final Document row1 = new Document("department", "eng").append("count", 5);
+        final Document row2 = new Document("department", "ops").append("count", 3);
+        when(mockCollection.find()).thenReturn(mockFindPublisher);
+        stubEmits(mockFindPublisher, row1, row2);
 
-        Mono<Document> result = executor.findFirst(selectPropNames, filter, Document.class);
-
-        StepVerifier.create(result).expectNext(doc).verifyComplete();
-    }
-
-    @Test
-    public void testGetWithInvalidObjectIdString() {
-        String invalidObjectId = "invalid";
-        assertThrows(IllegalArgumentException.class, () -> {
-            executor.get(invalidObjectId);
-        });
-    }
-
-    @Test
-    public void testGetWithObjectId() {
-        ObjectId objectId = new ObjectId();
-        Document doc = new Document("_id", objectId).append("name", "test");
-
-        when(mockCollection.find(any(Bson.class))).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher, doc);
-
-        Mono<Document> result = executor.get(objectId);
-
-        StepVerifier.create(result).expectNext(doc).verifyComplete();
-    }
-
-    @Test
-    public void testGetWithObjectIdAndRowType() {
-        ObjectId objectId = new ObjectId();
-        Map<String, Object> data = new HashMap<>();
-        data.put("name", "test");
-
-        Document doc = new Document("_id", objectId).append("name", "test");
-
-        when(mockCollection.find(any(Bson.class))).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher, doc);
-
-        Mono<Map> result = executor.get(objectId, Map.class);
-
-        StepVerifier.create(result).expectNextMatches(map -> map.get("name").equals("test")).verifyComplete();
-    }
-
-    @Test
-    public void testGetWithObjectIdSelectPropNamesAndRowType() {
-        ObjectId objectId = new ObjectId();
-        Collection<String> selectPropNames = Arrays.asList("name");
-        Document doc = new Document("name", "test");
-
-        when(mockCollection.find(any(Bson.class))).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher, doc);
-
-        Mono<Document> result = executor.get(objectId, selectPropNames, Document.class);
-
-        StepVerifier.create(result).expectNext(doc).verifyComplete();
-    }
-
-    @Test
-    public void testGetWithStringObjectId() {
-        String objectId = "507f1f77bcf86cd799439011";
-        Document doc = new Document("_id", new ObjectId(objectId)).append("name", "test");
-
-        when(mockCollection.find(any(Bson.class))).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher, doc);
-
-        Mono<Document> result = executor.get(objectId);
-
-        StepVerifier.create(result).expectNext(doc).verifyComplete();
-    }
-
-    @Test
-    public void testGetWithStringObjectIdAndRowType() {
-        String objectId = "507f1f77bcf86cd799439011";
-        Document doc = new Document("_id", new ObjectId(objectId)).append("value", "test");
-
-        when(mockCollection.find(any(Bson.class))).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher, doc);
-
-        Mono<String> result = executor.get(objectId, String.class);
-
-        StepVerifier.create(result).expectNext("test").verifyComplete();
-    }
-
-    @Test
-    public void testGetWithStringObjectIdSelectPropNamesAndRowType() {
-        String objectId = "507f1f77bcf86cd799439011";
-        Collection<String> selectPropNames = Arrays.asList("name", "status");
-        Document doc = new Document("name", "test").append("status", "active");
-
-        when(mockCollection.find(any(Bson.class))).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher, doc);
-
-        Mono<Document> result = executor.get(objectId, selectPropNames, Document.class);
-
-        StepVerifier.create(result).expectNext(doc).verifyComplete();
-    }
-
-    // Regression: a field-less document in a multi-result stream is still a Document.class result.
-    @Test
-    public void testListIncludesEmptyDocumentForDocumentRowType() {
-        Bson filter = new Document("active", true);
-        int offset = 10;
-        int count = 5;
-        Document populated = new Document("name", "doc1");
-        Document emptyDoc = new Document();
-
-        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.skip(offset)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.limit(count)).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher, populated, emptyDoc);
-
-        Flux<Document> result = executor.list(filter, offset, count, Document.class);
-
-        StepVerifier.create(result).expectNext(populated).expectNext(emptyDoc).verifyComplete();
-    }
-
-    @Test
-    public void testListWithAllParameters() {
-        Collection<String> selectPropNames = Arrays.asList("name");
-        Bson filter = new Document("active", true);
-        Bson sort = new Document("createdAt", -1);
-        int offset = 5;
-        int count = 10;
-
-        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.sort(sort)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.skip(offset)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.limit(count)).thenReturn(mockFindPublisher);
-
-        Flux<Document> result = executor.list(selectPropNames, filter, sort, offset, count, Document.class);
-
-        assertNotNull(result);
-    }
-
-    @Test
-    public void testListWithDocumentRowTypeReturnsRawDocumentInstances() {
-        // Regression: when the caller asks for Document, the raw documents must be returned untouched
-        // (same instances), not rebuilt through readRow.
-        Collection<String> selectPropNames = Arrays.asList("name");
-        Bson filter = new Document("active", true);
-        Bson sort = new Document("name", 1);
-        int offset = 2;
-        int count = 10;
-        Document doc1 = new Document("name", "a").append("value", 1).append("extra", true);
-        Document doc2 = new Document("name", "b").append("value", 2).append("extra", false);
-
-        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.sort(sort)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.skip(offset)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.limit(count)).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher, doc1, doc2);
-
-        Flux<Document> result = executor.list(selectPropNames, filter, sort, offset, count, Document.class);
-
-        StepVerifier.create(result).assertNext(d -> assertSame(doc1, d)).assertNext(d -> assertSame(doc2, d)).verifyComplete();
-    }
-
-    @Test
-    public void testListWithEmptySelectPropNames() {
-        Collection<String> selectPropNames = Collections.emptyList();
-        Bson filter = new Document("active", true);
-
-        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
-
-        Flux<Document> result = executor.list(selectPropNames, filter, Document.class);
-
-        assertNotNull(result);
+        StepVerifier.create(executor.list()).expectNext(row1, row2).verifyComplete();
+        StepVerifier.create(executor.list(Document.class)).expectNext(row1, row2).verifyComplete();
+        StepVerifier.create(executor.list(GroupRow.class)).assertNext(r -> {
+            assertEquals("eng", r.getDepartment());
+            assertEquals(5, r.getCount());
+        }).assertNext(r -> {
+            assertEquals("ops", r.getDepartment());
+            assertEquals(3, r.getCount());
+        }).verifyComplete();
     }
 
     @Test
     public void testListWithFilter() {
-        Bson filter = new Document("status", "active");
-        List<Document> docs = Arrays.asList(new Document("name", "doc1"), new Document("name", "doc2"));
+        final Bson filter = new Document("status", "active");
+        final List<Document> docs = Arrays.asList(new Document("name", "doc1"), new Document("name", "doc2"));
 
         when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
         stubEmits(mockFindPublisher, docs.get(0), docs.get(1));
 
-        Flux<Document> result = executor.list(filter);
+        final Flux<Document> result = executor.list(filter);
 
         StepVerifier.create(result).expectNext(docs.get(0)).expectNext(docs.get(1)).verifyComplete();
     }
 
     @Test
     public void testListWithFilterAndRowType() {
-        Bson filter = new Document("type", "number");
-        List<Document> docs = Arrays.asList(new Document("value", 1), new Document("value", 2));
+        final Bson filter = new Document("type", "number");
+        final List<Document> docs = Arrays.asList(new Document("value", 1), new Document("value", 2));
 
         when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
         stubEmits(mockFindPublisher, docs.get(0), docs.get(1));
 
-        Flux<Integer> result = executor.list(filter, Integer.class);
+        final Flux<Integer> result = executor.list(filter, Integer.class);
 
         StepVerifier.create(result).expectNext(1).expectNext(2).verifyComplete();
     }
 
     @Test
     public void testListWithFilterOffsetCountAndRowType() {
-        Bson filter = new Document("active", true);
-        int offset = 10;
-        int count = 5;
-        List<Document> docs = Arrays.asList(new Document("name", "doc1"), new Document("name", "doc2"));
+        final Bson filter = new Document("active", true);
+        final int offset = 10;
+        final int count = 5;
+        final List<Document> docs = Arrays.asList(new Document("name", "doc1"), new Document("name", "doc2"));
 
         when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
         when(mockFindPublisher.skip(offset)).thenReturn(mockFindPublisher);
         when(mockFindPublisher.limit(count)).thenReturn(mockFindPublisher);
         stubEmits(mockFindPublisher, docs.get(0), docs.get(1));
 
-        Flux<Document> result = executor.list(filter, offset, count, Document.class);
+        final Flux<Document> result = executor.list(filter, offset, count, Document.class);
 
         StepVerifier.create(result).expectNext(docs.get(0)).expectNext(docs.get(1)).verifyComplete();
     }
 
     @Test
-    public void testListWithNegativeCount() {
-        Bson filter = new Document("name", "test");
-        assertThrows(IllegalArgumentException.class, () -> {
-            executor.list(filter, 0, -1, Document.class);
-        });
+    public void testListIncludesEmptyDocumentForDocumentRowType() {
+        final Bson filter = new Document("active", true);
+        final int offset = 10;
+        final int count = 5;
+        final Document populated = new Document("name", "doc1");
+        final Document emptyDoc = new Document();
+
+        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.skip(offset)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.limit(count)).thenReturn(mockFindPublisher);
+        stubEmits(mockFindPublisher, populated, emptyDoc);
+
+        final Flux<Document> result = executor.list(filter, offset, count, Document.class);
+
+        StepVerifier.create(result).expectNext(populated).expectNext(emptyDoc).verifyComplete();
+    }
+
+    @Test
+    public void testListWithZeroCountReturnsEmptyAndDoesNotUseLimitZero() {
+        final Bson filter = new Document("status", "active");
+        final Bson alwaysFalse = MongoCollectionSupport.EMPTY_RESULT_FILTER;
+        when(mockCollection.find(eq(alwaysFalse))).thenReturn(mockFindPublisher);
+        stubEmits(mockFindPublisher);
+
+        final Flux<Document> result = executor.list(filter, 0, 0, Document.class);
+
+        StepVerifier.create(result).verifyComplete();
+        verify(mockCollection).find(eq(alwaysFalse));
+        verify(mockFindPublisher, never()).limit(0);
     }
 
     @Test
     public void testListWithNegativeOffset() {
-        Bson filter = new Document("name", "test");
-        assertThrows(IllegalArgumentException.class, () -> {
-            executor.list(filter, -1, 10, Document.class);
-        });
+        final Bson filter = new Document("name", "test");
+        assertThrows(IllegalArgumentException.class, () -> executor.list(filter, -1, 10, Document.class));
+    }
+
+    @Test
+    public void testListWithNegativeCount() {
+        final Bson filter = new Document("name", "test");
+        assertThrows(IllegalArgumentException.class, () -> executor.list(filter, 0, -1, Document.class));
     }
 
     @Test
@@ -627,49 +621,142 @@ public class MongoCollectionQueryTest extends MongoCollectionExecutorTestSupport
     }
 
     @Test
-    public void testListWithObjectRowTypeNoLongerThrowsForWideDocuments() {
-        // Regression: list(..., Object.class) previously rebuilt each row through readRow, which threw
-        // for documents with more than two fields. Object.class now short-circuits to the raw documents.
-        Bson projection = Projections.include("a", "b", "c");
-        Bson filter = new Document("active", true);
-        Bson sort = new Document("a", 1);
-        Document wideDoc = new Document("a", 1).append("b", 2).append("c", 3);
+    public void testListWithEmptySelectPropNames() {
+        final Collection<String> selectPropNames = Collections.emptyList();
+        final Bson filter = new Document("active", true);
 
         when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.projection(projection)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.sort(sort)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.limit(10)).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher, wideDoc);
 
-        Flux<Object> result = executor.list(projection, filter, sort, 0, 10, Object.class);
-
-        StepVerifier.create(result).assertNext(o -> assertSame(wideDoc, o)).verifyComplete();
-    }
-
-    @Test
-    public void testListWithProjection() {
-        Bson projection = Projections.include("name", "status");
-        Bson filter = new Document("active", true);
-        Bson sort = new Document("name", 1);
-
-        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.projection(projection)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.sort(sort)).thenReturn(mockFindPublisher);
-
-        Flux<Document> result = executor.list(projection, filter, sort, Document.class);
+        final Flux<Document> result = executor.list(selectPropNames, filter, Document.class);
 
         assertNotNull(result);
     }
 
-    // Covers list(Bson projection, Bson filter, Bson sort, int offset, int count, Class) overload.
+    @Test
+    public void testListWithSelectPropNamesAsList() {
+        final List<String> selectPropNames = Arrays.asList("name", "value");
+        final Bson filter = new Document("active", true);
+
+        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
+
+        final Flux<Document> result = executor.list(selectPropNames, filter, Document.class);
+
+        assertNotNull(result);
+    }
+
+    @Test
+    public void testListWithSelectPropNamesAsNonListCollection() {
+        final Collection<String> selectPropNames = new LinkedHashSet<>(Arrays.asList("name", "value"));
+        final Bson filter = new Document("active", true);
+        final Document doc = new Document("name", "x").append("value", 1);
+
+        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
+        stubEmits(mockFindPublisher, doc);
+
+        final Flux<Document> result = executor.list(selectPropNames, filter, Document.class);
+
+        StepVerifier.create(result).expectNext(doc).verifyComplete();
+    }
+
+    @Test
+    public void testListWithSelectPropNamesFilterAndRowType() {
+        final Collection<String> selectPropNames = Arrays.asList("name", "email");
+        final Bson filter = new Document("active", true);
+        final List<Document> docs = Arrays.asList(new Document("name", "John").append("email", "john@example.com"),
+                new Document("name", "Jane").append("email", "jane@example.com"));
+
+        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
+        stubEmits(mockFindPublisher, docs.get(0), docs.get(1));
+
+        final Flux<Document> result = executor.list(selectPropNames, filter, Document.class);
+
+        StepVerifier.create(result).expectNext(docs.get(0)).expectNext(docs.get(1)).verifyComplete();
+    }
+
+    @Test
+    public void testListWithSelectPropNamesFilterSortAndRowType() {
+        final Collection<String> selectPropNames = Arrays.asList("name", "score");
+        final Bson filter = new Document("active", true);
+        final Bson sort = new Document("score", -1);
+        final List<Document> docs = Arrays.asList(new Document("name", "a").append("score", 10), new Document("name", "b").append("score", 5));
+
+        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.sort(sort)).thenReturn(mockFindPublisher);
+        stubEmits(mockFindPublisher, docs.get(0), docs.get(1));
+
+        final Flux<Document> result = executor.list(selectPropNames, filter, sort, Document.class);
+
+        StepVerifier.create(result).expectNext(docs.get(0)).expectNext(docs.get(1)).verifyComplete();
+    }
+
+    @Test
+    public void testListWithAllParameters() {
+        final Collection<String> selectPropNames = Arrays.asList("name");
+        final Bson filter = new Document("active", true);
+        final Bson sort = new Document("createdAt", -1);
+        final int offset = 5;
+        final int count = 10;
+
+        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.sort(sort)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.skip(offset)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.limit(count)).thenReturn(mockFindPublisher);
+
+        final Flux<Document> result = executor.list(selectPropNames, filter, sort, offset, count, Document.class);
+
+        assertNotNull(result);
+    }
+
+    @Test
+    public void testListWithDocumentRowTypeReturnsRawDocumentInstances() {
+        final Collection<String> selectPropNames = Arrays.asList("name");
+        final Bson filter = new Document("active", true);
+        final Bson sort = new Document("name", 1);
+        final int offset = 2;
+        final int count = 10;
+        final Document doc1 = new Document("name", "a").append("value", 1).append("extra", true);
+        final Document doc2 = new Document("name", "b").append("value", 2).append("extra", false);
+
+        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.sort(sort)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.skip(offset)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.limit(count)).thenReturn(mockFindPublisher);
+        stubEmits(mockFindPublisher, doc1, doc2);
+
+        final Flux<Document> result = executor.list(selectPropNames, filter, sort, offset, count, Document.class);
+
+        StepVerifier.create(result).assertNext(d -> assertSame(doc1, d)).assertNext(d -> assertSame(doc2, d)).verifyComplete();
+    }
+
+    @Test
+    public void testListWithProjection() {
+        final Bson projection = Projections.include("name", "status");
+        final Bson filter = new Document("active", true);
+        final Bson sort = new Document("name", 1);
+
+        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.projection(projection)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.sort(sort)).thenReturn(mockFindPublisher);
+
+        final Flux<Document> result = executor.list(projection, filter, sort, Document.class);
+
+        assertNotNull(result);
+    }
+
     @Test
     public void testListWithProjectionAndOffsetCount() {
-        Bson projection = Projections.include("name");
-        Bson filter = new Document("active", true);
-        Bson sort = new Document("name", 1);
-        int offset = 5;
-        int count = 10;
-        Document doc = new Document("name", "test");
+        final Bson projection = Projections.include("name");
+        final Bson filter = new Document("active", true);
+        final Bson sort = new Document("name", 1);
+        final int offset = 5;
+        final int count = 10;
+        final Document doc = new Document("name", "test");
 
         when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
         when(mockFindPublisher.projection(projection)).thenReturn(mockFindPublisher);
@@ -678,88 +765,387 @@ public class MongoCollectionQueryTest extends MongoCollectionExecutorTestSupport
         when(mockFindPublisher.limit(count)).thenReturn(mockFindPublisher);
         stubEmits(mockFindPublisher, doc);
 
-        Flux<Document> result = executor.list(projection, filter, sort, offset, count, Document.class);
+        final Flux<Document> result = executor.list(projection, filter, sort, offset, count, Document.class);
 
         StepVerifier.create(result).expectNext(doc).verifyComplete();
     }
 
     @Test
-    public void testListWithSelectPropNamesAsList() {
-        List<String> selectPropNames = Arrays.asList("name", "value");
-        Bson filter = new Document("active", true);
+    public void testListWithObjectRowTypeNoLongerThrowsForWideDocuments() {
+        final Bson projection = Projections.include("a", "b", "c");
+        final Bson filter = new Document("active", true);
+        final Bson sort = new Document("a", 1);
+        final Document wideDoc = new Document("a", 1).append("b", 2).append("c", 3);
+
+        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.projection(projection)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.sort(sort)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.limit(10)).thenReturn(mockFindPublisher);
+        stubEmits(mockFindPublisher, wideDoc);
+
+        final Flux<Object> result = executor.list(projection, filter, sort, 0, 10, Object.class);
+
+        StepVerifier.create(result).assertNext(o -> assertSame(wideDoc, o)).verifyComplete();
+    }
+
+    @Test
+    public void testRepeatedSingleSelectPropNameAndNonListProjectionAndZeroCountShortCircuit() {
+        final Bson filter = new Document("k", 1);
+        final Document missingFieldDoc = new Document("_id", new ObjectId("507f1f77bcf86cd799439011"));
+        final Document dottedDoc = new Document("_id", new ObjectId("507f1f77bcf86cd799439012")).append("address", new Document("city", "Berlin"));
 
         when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
         when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
+        stubEmits(mockFindPublisher, missingFieldDoc);
+        assertEquals(Collections.emptyList(), executor.list(List.of("name", "name"), filter, String.class).collectList().block());
 
-        Flux<Document> result = executor.list(selectPropNames, filter, Document.class);
+        final Set<String> setPropNames = new LinkedHashSet<>(List.of("address.city"));
+        stubEmits(mockFindPublisher, dottedDoc);
+        assertEquals(List.of("Berlin"), executor.list(setPropNames, filter, String.class).collectList().block());
+
+        final Bson emptyResultFilter = MongoCollectionSupport.EMPTY_RESULT_FILTER;
+        when(mockCollection.find(emptyResultFilter)).thenReturn(mockFindPublisher);
+        stubEmits(mockFindPublisher);
+        assertEquals(Collections.emptyList(), executor.list(setPropNames, filter, 0, 0, String.class).collectList().block());
+        verify(mockCollection).find(emptyResultFilter);
+    }
+
+    @Test
+    public void testSplitPathPreservesEmptySegmentsAcrossQueryForSingleValueListAndDataset() {
+        final Bson filter = new Document("active", true);
+        final Document doc = new Document("_id", 1).append("address", new Document("", "trailingValue")).append("", new Document("", "dotOnlyValue"));
+
+        stubSingleValueFind(filter);
+        stubEmits(mockFindPublisher, doc);
+        assertEquals("trailingValue", executor.queryForSingleValue("address.", filter, String.class).block());
+        assertEquals("dotOnlyValue", executor.queryForSingleValue(".", filter, String.class).block());
+        assertEquals(List.of("trailingValue"), executor.list(List.of("address."), filter, String.class).collectList().block());
+
+        final Dataset ds = executor.query(List.of("address.", "."), filter, Map.class).block();
+        assertEquals(1, ds.size());
+        assertEquals("trailingValue", ds.get(0, 0));
+        assertEquals("dotOnlyValue", ds.get(0, 1));
+    }
+
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    @Test
+    public void testBsonValueRowTypesReadSelectedFieldAsSingleValue() {
+        final Bson filter = new Document("k", 1);
+        stubSingleValueFind(filter);
+        final Code code = new Code("x");
+        final Binary binary = new Binary(new byte[] { 1, 2 });
+
+        stubEmits(mockFindPublisher, new Document("_id", 1).append("c", code), new Document("_id", 2));
+        final Object codes = resultOrFailure(() -> executor.list(Arrays.asList("c"), filter, Code.class).collectList().block());
+
+        stubEmits(mockFindPublisher, new Document("_id", 1).append("bin", binary), new Document("_id", 2));
+        final Object binaries = resultOrFailure(() -> executor.list(Arrays.asList("bin"), filter, Binary.class).collectList().block());
+
+        stubEmits(mockFindPublisher, new Document("_id", 1).append("a", new Document("b", code)));
+        final Object nested = resultOrFailure(() -> executor.findFirst(Arrays.asList("a.b"), filter, Code.class).block());
+
+        stubEmits(mockFindPublisher, new Document("_id", 2));
+        final Object missing = resultOrFailure(() -> executor.findFirst(Arrays.asList("c"), filter, Code.class).block());
+
+        when(mockCollection.aggregate(anyList(), eq(Document.class))).thenReturn(mockAggregatePublisher);
+        stubEmits(mockAggregatePublisher, new Document("_id", code), new Document("_id", null));
+        final Object groups = resultOrFailure(() -> executor.groupBy("a.b", Code.class).collectList().block());
+        executor.groupBy("a.b", String.class);
+        final ArgumentCaptor<List> pipelines = ArgumentCaptor.forClass(List.class);
+        verify(mockCollection, times(2)).aggregate(pipelines.capture(), eq(Document.class));
+
+        assertAll(() -> assertEquals(Arrays.asList(code), codes, "missing field skipped, as for String"),
+                () -> assertEquals(Arrays.asList(binary), binaries, "missing field skipped, as for String"),
+                () -> assertEquals(code, nested, "dotted field value"), () -> assertNull(missing, "missing field completes empty"),
+                () -> assertEquals(pipelines.getAllValues().get(1), pipelines.getAllValues().get(0), "groupBy pipeline as for String"),
+                () -> assertEquals(Arrays.asList(code), groups, "group keys, null key not emitted"));
+    }
+
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    @Test
+    public void testEveryBsonValueRowTypeAndGroupRouteFollowsSingleValueRules() {
+        final Bson filter = new Document("k", 1);
+        stubSingleValueFind(filter);
+        final Symbol symbol = new Symbol("s");
+        final BsonRegularExpression regex = new BsonRegularExpression("^a", "i");
+        final Code code = new Code("x");
+
+        stubEmits(mockFindPublisher, new Document("_id", 1).append("s", symbol), new Document("_id", 2));
+        final Object symbols = resultOrFailure(() -> executor.list(Arrays.asList("s"), filter, Symbol.class).collectList().block());
+
+        stubEmits(mockFindPublisher, new Document("_id", 1).append("re", regex), new Document("_id", 2));
+        final Object regexes = resultOrFailure(() -> executor.list(Arrays.asList("re"), filter, BsonRegularExpression.class).collectList().block());
+
+        stubEmits(mockFindPublisher, new Document("_id", 2));
+        final Object missing = resultOrFailure(() -> executor.findFirst(Arrays.asList("re"), filter, BsonRegularExpression.class).block());
+
+        when(mockCollection.aggregate(anyList(), eq(Document.class))).thenReturn(mockAggregatePublisher);
+        stubEmits(mockAggregatePublisher, new Document("_id", code));
+        final Object groups = resultOrFailure(() -> executor.groupBy(Arrays.asList("a.b"), Code.class).collectList().block());
+        executor.groupBy(Arrays.asList("a.b"), String.class);
+        executor.groupBy("a.b", BsonDocument.class);
+        executor.groupBy("a.b", Map.class);
+        final ArgumentCaptor<List> pipelines = ArgumentCaptor.forClass(List.class);
+        verify(mockCollection, times(4)).aggregate(pipelines.capture(), eq(Document.class));
+
+        assertAll(() -> assertEquals(Arrays.asList(symbol), symbols, "Symbol: missing field skipped, as for String"),
+                () -> assertEquals(Arrays.asList(regex), regexes, "BsonRegularExpression: missing field skipped, as for String"),
+                () -> assertNull(missing, "BsonRegularExpression: missing field completes empty"),
+                () -> assertEquals(Arrays.asList(code), groups, "groupBy([a.b], Code) group keys"),
+                () -> assertEquals(pipelines.getAllValues().get(1), pipelines.getAllValues().get(0), "groupBy([a.b], Code): pipeline as for String"),
+                () -> assertEquals(pipelines.getAllValues().get(3), pipelines.getAllValues().get(2), "groupBy(a.b, BsonDocument): pipeline as for Map"),
+                () -> assertEquals(2, pipelines.getAllValues().get(2).size(), "$group and $project: " + pipelines.getAllValues().get(2)));
+    }
+
+    // query (Dataset)
+
+    @Test
+    public void testQueryWithFilter() {
+        final Bson filter = new Document("status", "active");
+        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
+
+        final Mono<Dataset> result = executor.query(filter);
 
         assertNotNull(result);
     }
 
-    // by passing selectPropNames as a non-List Collection (Set).
     @Test
-    public void testListWithSelectPropNamesAsNonListCollection() {
-        Collection<String> selectPropNames = new java.util.LinkedHashSet<>(Arrays.asList("name", "value"));
-        Bson filter = new Document("active", true);
-        Document doc = new Document("name", "x").append("value", 1);
+    public void testQueryWithFilterAndRowType() {
+        final Bson filter = new Document("type", "test");
+        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
+
+        final Mono<Dataset> result = executor.query(filter, Document.class);
+
+        assertNotNull(result);
+    }
+
+    @Test
+    public void testQueryWithFilterOffsetCountForDataset() {
+        final Bson filter = new Document("status", "active");
+        final int offset = 0;
+        final int count = 5;
+        final Document doc = new Document("name", "x").append("value", 1);
+
+        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.limit(count)).thenReturn(mockFindPublisher);
+        stubEmits(mockFindPublisher, doc);
+
+        final Mono<Dataset> result = executor.query(filter, offset, count, Document.class);
+
+        StepVerifier.create(result).expectNextMatches(ds -> ds.size() == 1).verifyComplete();
+    }
+
+    @Test
+    public void testQueryWithNegativeOffset() {
+        final Bson filter = new Document("name", "test");
+        assertThrows(IllegalArgumentException.class, () -> executor.query(filter, -1, 10, Document.class));
+    }
+
+    @Test
+    public void testQueryWithNegativeCount() {
+        final Bson filter = new Document("name", "test");
+        assertThrows(IllegalArgumentException.class, () -> executor.query(filter, 0, -1, Document.class));
+    }
+
+    @Test
+    public void testQueryWithSelectPropNamesAndFilterForDataset() {
+        final Collection<String> selectPropNames = Arrays.asList("name", "value");
+        final Bson filter = new Document("active", true);
+        final Document doc = new Document("name", "x").append("value", 1);
 
         when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
         when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
         stubEmits(mockFindPublisher, doc);
 
-        Flux<Document> result = executor.list(selectPropNames, filter, Document.class);
+        final Mono<Dataset> result = executor.query(selectPropNames, filter, Document.class);
 
-        StepVerifier.create(result).expectNext(doc).verifyComplete();
+        StepVerifier.create(result).expectNextMatches(ds -> ds.size() == 1).verifyComplete();
     }
 
     @Test
-    public void testListWithSelectPropNamesFilterAndRowType() {
-        Collection<String> selectPropNames = Arrays.asList("name", "email");
-        Bson filter = new Document("active", true);
-        List<Document> docs = Arrays.asList(new Document("name", "John").append("email", "john@example.com"),
-                new Document("name", "Jane").append("email", "jane@example.com"));
+    public void testQueryWithSelectPropNamesEmptyResults() {
+        final Collection<String> selectPropNames = Arrays.asList("name");
+        final Bson filter = new Document("active", true);
 
         when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
         when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher, docs.get(0), docs.get(1));
+        stubEmits(mockFindPublisher);
 
-        Flux<Document> result = executor.list(selectPropNames, filter, Document.class);
+        final Mono<Dataset> result = executor.query(selectPropNames, filter, Document.class);
 
-        StepVerifier.create(result).expectNext(docs.get(0)).expectNext(docs.get(1)).verifyComplete();
+        StepVerifier.create(result).expectNextMatches(ds -> ds.size() == 0).verifyComplete();
     }
 
-    // Cover list(Collection, Bson, Bson, Class) overload (with sort and projection collection).
     @Test
-    public void testListWithSelectPropNamesFilterSortAndRowType() {
-        Collection<String> selectPropNames = Arrays.asList("name", "score");
-        Bson filter = new Document("active", true);
-        Bson sort = new Document("score", -1);
-        List<Document> docs = Arrays.asList(new Document("name", "a").append("score", 10), new Document("name", "b").append("score", 5));
+    public void testQueryWithSelectPropNamesFilterOffsetCountForDataset() {
+        final Collection<String> selectPropNames = Arrays.asList("name");
+        final Bson filter = new Document("active", true);
+        final int offset = 0;
+        final int count = 10;
+        final Document doc = new Document("name", "x");
+
+        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.limit(count)).thenReturn(mockFindPublisher);
+        stubEmits(mockFindPublisher, doc);
+
+        final Mono<Dataset> result = executor.query(selectPropNames, filter, offset, count, Document.class);
+
+        StepVerifier.create(result).expectNextMatches(ds -> ds.size() == 1).verifyComplete();
+    }
+
+    @Test
+    public void testQueryWithSelectPropNamesFilterSortForDataset() {
+        final Collection<String> selectPropNames = Arrays.asList("name");
+        final Bson filter = new Document("active", true);
+        final Bson sort = new Document("name", 1);
+        final Document doc = new Document("name", "x");
 
         when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
         when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
         when(mockFindPublisher.sort(sort)).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher, docs.get(0), docs.get(1));
+        stubEmits(mockFindPublisher, doc);
 
-        Flux<Document> result = executor.list(selectPropNames, filter, sort, Document.class);
+        final Mono<Dataset> result = executor.query(selectPropNames, filter, sort, Document.class);
 
-        StepVerifier.create(result).expectNext(docs.get(0)).expectNext(docs.get(1)).verifyComplete();
+        StepVerifier.create(result).expectNextMatches(ds -> ds.size() == 1).verifyComplete();
     }
 
     @Test
-    public void testListWithZeroCountReturnsEmptyAndDoesNotUseLimitZero() {
-        // Regression: limit(0) is treated by the MongoDB driver as "no limit" (return ALL docs).
-        // A user-supplied count of 0 must yield zero results, not the whole collection.
-        Bson filter = new Document("status", "active");
-        Bson alwaysFalse = MongoCollectionSupport.EMPTY_RESULT_FILTER;
-        when(mockCollection.find(eq(alwaysFalse))).thenReturn(mockFindPublisher);
+    public void testQueryWithAllParametersForDataset() {
+        final Collection<String> selectPropNames = Arrays.asList("name", "value");
+        final Bson filter = new Document("active", true);
+        final Bson sort = new Document("createdAt", -1);
+        final int offset = 10;
+        final int count = 20;
+
+        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.sort(sort)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.skip(offset)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.limit(count)).thenReturn(mockFindPublisher);
+
+        final Mono<Dataset> result = executor.query(selectPropNames, filter, sort, offset, count, Document.class);
+
+        assertNotNull(result);
+    }
+
+    @Test
+    public void testQueryWithProjectionFilterSortForDataset() {
+        final Bson projection = Projections.include("name");
+        final Bson filter = new Document("active", true);
+        final Bson sort = new Document("name", 1);
+        final Document doc = new Document("name", "x");
+
+        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.projection(projection)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.sort(sort)).thenReturn(mockFindPublisher);
+        stubEmits(mockFindPublisher, doc);
+
+        final Mono<Dataset> result = executor.query(projection, filter, sort, Document.class);
+
+        StepVerifier.create(result).expectNextMatches(ds -> ds.size() == 1).verifyComplete();
+    }
+
+    @Test
+    public void testQueryWithProjectionEmptyResults() {
+        final Bson projection = Projections.include("name");
+        final Bson filter = new Document("active", true);
+
+        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.projection(projection)).thenReturn(mockFindPublisher);
         stubEmits(mockFindPublisher);
 
-        Flux<Document> result = executor.list(filter, 0, 0, Document.class);
+        final Mono<Dataset> result = executor.query(projection, filter, null, Document.class);
 
-        StepVerifier.create(result).verifyComplete();
-        verify(mockCollection).find(eq(alwaysFalse));
-        verify(mockFindPublisher, org.mockito.Mockito.never()).limit(0);
+        StepVerifier.create(result).expectNextMatches(ds -> ds.size() == 0).verifyComplete();
+    }
+
+    @Test
+    public void testQueryWithProjectionAllParametersForDataset() {
+        final Bson projection = Projections.include("name", "value");
+        final Bson filter = new Document("active", true);
+        final Bson sort = new Document("name", 1);
+        final int offset = 2;
+        final int count = 8;
+        final Document doc = new Document("name", "x").append("value", 1);
+
+        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.projection(projection)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.sort(sort)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.skip(offset)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.limit(count)).thenReturn(mockFindPublisher);
+        stubEmits(mockFindPublisher, doc);
+
+        final Mono<Dataset> result = executor.query(projection, filter, sort, offset, count, Document.class);
+
+        StepVerifier.create(result).expectNextMatches(ds -> ds.size() == 1).verifyComplete();
+    }
+
+    @Test
+    public void testQueryWithZeroCountReturnsEmpty() {
+        final Bson filter = new Document("active", true);
+        final Bson sort = new Document("name", 1);
+
+        when(mockCollection.find(any(Bson.class))).thenReturn(mockFindPublisher);
+        stubEmits(mockFindPublisher);
+
+        final Mono<Dataset> result = executor.query(Projections.include("name"), filter, sort, 0, 0, Document.class);
+
+        StepVerifier.create(result).expectNextMatches(ds -> ds.size() == 0).verifyComplete();
+    }
+
+    @Test
+    public void testQueryDatasetWithInvalidRowTypeThrowsIAESynchronously() {
+        final Collection<String> selectPropNames = Arrays.asList("name");
+        final Bson projection = Projections.include("name");
+        final Bson filter = new Document("active", true);
+        final Bson sort = new Document("name", 1);
+
+        assertThrows(IllegalArgumentException.class, () -> executor.query(selectPropNames, filter, sort, 0, 10, String.class));
+        assertThrows(IllegalArgumentException.class, () -> executor.query(projection, filter, sort, 0, 10, String.class));
+
+        verify(mockCollection, never()).find(any(Bson.class));
+    }
+
+    @Test
+    public void testQueryUnsupportedRowTypeRejectedAtCallTime() {
+        for (final Class<?> rowType : List.<Class<?>> of(MutableInt.class, Pair.class)) {
+            assertIaeContains("The target class must be an entity class", () -> executor.query(EMPTY_FILTER, rowType));
+            assertIaeContains("The target class must be an entity class", () -> executor.query(VALUE_PROJECTION, EMPTY_FILTER, null, rowType));
+            assertIaeContains("The target class must be an entity class", () -> executor.query(List.of("v"), EMPTY_FILTER, rowType));
+            verify(mockCollection, never()).find(any(Bson.class));
+        }
+    }
+
+    @Test
+    public void testQueryDatasetDottedSelectNamesOnEveryOverloadKeepOrderAndRawNestedValues() {
+        final Bson filter = new Document("status", "active");
+        final Bson sort = new Document("_id", 1);
+        stubFindChain(filter);
+        stubEmits(mockFindPublisher, new Document("_id", 1).append("department", "eng").append("address", new Document("city", "Paris").append("zip", 75001)),
+                new Document("_id", 2).append("department", "ops"),
+                new Document("_id", 3).append("department", "hr").append("address", new Document("city", null)),
+                new Document("_id", 4).append("department", "qa").append("address", null));
+        final List<String> names = Arrays.asList("address.zip", "department", "address.city");
+
+        for (final Class<?> rowType : Arrays.asList(Map.class, LinkedHashMap.class, Document.class, GroupRow.class)) {
+            for (final Mono<Dataset> mono : Arrays.asList(executor.query(names, filter, rowType), executor.query(names, filter, 1, 3, rowType),
+                    executor.query(names, filter, sort, rowType), executor.query(names, filter, sort, 1, 3, rowType))) {
+                final Dataset ds = mono.block();
+                assertEquals(names, ds.columnNames(), rowType.getName());
+                assertEquals(Arrays.asList("eng", "ops", "hr", "qa"), ds.getColumn("department"), rowType.getName());
+                assertEquals(Arrays.asList(75001, null, null, null), ds.getColumn("address.zip"), rowType.getName());
+                assertEquals(Arrays.asList("Paris", null, null, null), ds.getColumn("address.city"), rowType.getName());
+            }
+        }
+
+        final Dataset withId = executor.query(new LinkedHashSet<>(Arrays.asList("_id", "address.city")), filter, Map.class).block();
+        assertEquals(Arrays.asList("_id", "address.city"), withId.columnNames());
+        assertEquals(Arrays.asList(1, 2, 3, 4), withId.getColumn("_id"));
+
+        stubEmits(mockFindPublisher);
+        assertEquals(0, executor.query(names, filter, sort, 0, 10, Map.class).block().size());
     }
 
     @Test
@@ -776,303 +1162,13 @@ public class MongoCollectionQueryTest extends MongoCollectionExecutorTestSupport
         StepVerifier.create(executor.query(names, filter, sort, GroupRow.class)).expectError(ClassCastException.class).verify();
         StepVerifier.create(executor.query(names, filter, sort, 1, 5, Map.class)).expectError(ClassCastException.class).verify();
 
-        // Without a dotted name the same rows load as before: the array is just a column value.
         final Dataset plain = executor.query(Arrays.asList("department", "address"), filter, Map.class).block();
         assertEquals(Arrays.asList("eng", "ops"), plain.getColumn("department"));
         assertEquals(Arrays.asList(new Document("city", "Rome")), plain.getColumn("address").get(1));
     }
 
     @Test
-    public void testQueryDatasetDottedSelectNamesOnEveryOverloadKeepOrderAndRawNestedValues() {
-        // Every Collection-projection Dataset overload resolves dotted names from the nested documents (they were all-null
-        // columns): requested order kept, null for a missing/null parent or leaf, raw nested value (Integer zip although
-        // GroupRow declares no address), plain columns converted as before; an empty result still emits an empty Dataset.
-        final Bson filter = new Document("status", "active");
-        final Bson sort = new Document("_id", 1);
-        stubFindChain(filter);
-        stubEmits(mockFindPublisher, new Document("_id", 1).append("department", "eng").append("address", new Document("city", "Paris").append("zip", 75001)),
-                new Document("_id", 2).append("department", "ops"),
-                new Document("_id", 3).append("department", "hr").append("address", new Document("city", null)),
-                new Document("_id", 4).append("department", "qa").append("address", null));
-        final List<String> names = Arrays.asList("address.zip", "department", "address.city");
-
-        for (final Class<?> rowType : Arrays.asList(Map.class, java.util.LinkedHashMap.class, Document.class, GroupRow.class)) {
-            for (final Mono<Dataset> mono : Arrays.asList(executor.query(names, filter, rowType), executor.query(names, filter, 1, 3, rowType),
-                    executor.query(names, filter, sort, rowType), executor.query(names, filter, sort, 1, 3, rowType))) {
-                final Dataset ds = mono.block();
-                assertEquals(names, ds.columnNames(), rowType.getName());
-                assertEquals(Arrays.asList("eng", "ops", "hr", "qa"), ds.getColumn("department"), rowType.getName());
-                assertEquals(Arrays.asList(75001, null, null, null), ds.getColumn("address.zip"), rowType.getName());
-                assertEquals(Arrays.asList("Paris", null, null, null), ds.getColumn("address.city"), rowType.getName());
-            }
-        }
-
-        final Dataset withId = executor.query(new java.util.LinkedHashSet<>(Arrays.asList("_id", "address.city")), filter, Map.class).block();
-        assertEquals(Arrays.asList("_id", "address.city"), withId.columnNames());
-        assertEquals(Arrays.asList(1, 2, 3, 4), withId.getColumn("_id"));
-
-        stubEmits(mockFindPublisher);
-        assertEquals(0, executor.query(names, filter, sort, 0, 10, Map.class).block().size());
-    }
-
-    // ({address: {city: ...}}) while Dataset columns are read by flat map key / bean property, so the column was all null.
-    @Test
-    public void testQueryDatasetResolvesDottedSelectNamesFromNestedDocuments_sliceF() {
-        final Bson filter = new Document("status", "active");
-        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher, new Document("_id", 1).append("department", "eng").append("address", new Document("city", "Paris")),
-                new Document("_id", 2).append("department", "ops"));
-
-        final List<String> selectPropNames = Arrays.asList("department", "address.city");
-
-        for (final Class<?> rowType : Arrays.asList(Map.class, Document.class, GroupRow.class)) {
-            final Dataset dataset = executor.query(selectPropNames, filter, rowType).block();
-
-            assertEquals(selectPropNames, dataset.columnNames());
-            assertEquals(Arrays.asList("eng", "ops"), dataset.getColumn("department"));
-            assertEquals(Arrays.asList("Paris", null), dataset.getColumn("address.city"));
-        }
-
-        // A dotted path through a non-Document value fails through the publisher, as for list/findFirst.
-        stubEmits(mockFindPublisher, new Document("_id", 3).append("department", "x").append("address", Arrays.asList(new Document("city", "Rome"))));
-        StepVerifier.create(executor.query(selectPropNames, filter, Map.class)).expectError(ClassCastException.class).verify();
-    }
-
-    @Test
-    public void testQueryDatasetWithInvalidRowTypeThrowsIAESynchronously() {
-        // Regression: an invalid rowType (not a bean / Map / Document) is rejected synchronously at the
-        // call site (checkResultClass), mirroring the sync executor, instead of producing a malformed
-        // Dataset on subscription.
-        Collection<String> selectPropNames = Arrays.asList("name");
-        Bson projection = Projections.include("name");
-        Bson filter = new Document("active", true);
-        Bson sort = new Document("name", 1);
-
-        assertThrows(IllegalArgumentException.class, () -> executor.query(selectPropNames, filter, sort, 0, 10, String.class));
-        assertThrows(IllegalArgumentException.class, () -> executor.query(projection, filter, sort, 0, 10, String.class));
-
-        verify(mockCollection, org.mockito.Mockito.never()).find(any(Bson.class));
-    }
-
-    @Test
-    public void testQueryWithAllParametersForDataset() {
-        Collection<String> selectPropNames = Arrays.asList("name", "value");
-        Bson filter = new Document("active", true);
-        Bson sort = new Document("createdAt", -1);
-        int offset = 10;
-        int count = 20;
-
-        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.sort(sort)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.skip(offset)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.limit(count)).thenReturn(mockFindPublisher);
-
-        Mono<Dataset> result = executor.query(selectPropNames, filter, sort, offset, count, Document.class);
-
-        assertNotNull(result);
-    }
-
-    @Test
-    public void testQueryWithFilter() {
-        Bson filter = new Document("status", "active");
-        List<Document> docs = Arrays.asList(new Document("name", "doc1"), new Document("name", "doc2"));
-
-        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
-
-        Mono<Dataset> result = executor.query(filter);
-
-        assertNotNull(result);
-    }
-
-    @Test
-    public void testQueryWithFilterAndRowType() {
-        Bson filter = new Document("type", "test");
-
-        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
-
-        Mono<Dataset> result = executor.query(filter, Document.class);
-
-        assertNotNull(result);
-    }
-
-    // Covers query(Bson filter, int offset, int count, Class) -> Dataset overload.
-    @Test
-    public void testQueryWithFilterOffsetCountForDataset() {
-        Bson filter = new Document("status", "active");
-        int offset = 0;
-        int count = 5;
-        Document doc = new Document("name", "x").append("value", 1);
-
-        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.limit(count)).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher, doc);
-
-        Mono<Dataset> result = executor.query(filter, offset, count, Document.class);
-
-        StepVerifier.create(result).expectNextMatches(ds -> ds.size() == 1).verifyComplete();
-    }
-
-    @Test
-    public void testQueryWithNegativeCount() {
-        Bson filter = new Document("name", "test");
-        assertThrows(IllegalArgumentException.class, () -> {
-            executor.query(filter, 0, -1, Document.class);
-        });
-    }
-
-    @Test
-    public void testQueryWithNegativeOffset() {
-        Bson filter = new Document("name", "test");
-        assertThrows(IllegalArgumentException.class, () -> {
-            executor.query(filter, -1, 10, Document.class);
-        });
-    }
-
-    // Covers query(Bson projection, Bson filter, Bson sort, int offset, int count, Class) -> Dataset overload.
-    @Test
-    public void testQueryWithProjectionAllParametersForDataset() {
-        Bson projection = Projections.include("name", "value");
-        Bson filter = new Document("active", true);
-        Bson sort = new Document("name", 1);
-        int offset = 2;
-        int count = 8;
-        Document doc = new Document("name", "x").append("value", 1);
-
-        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.projection(projection)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.sort(sort)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.skip(offset)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.limit(count)).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher, doc);
-
-        Mono<Dataset> result = executor.query(projection, filter, sort, offset, count, Document.class);
-
-        StepVerifier.create(result).expectNextMatches(ds -> ds.size() == 1).verifyComplete();
-    }
-
-    // Covers the empty-results path for query(Bson projection, ...) -> Dataset.
-    @Test
-    public void testQueryWithProjectionEmptyResults() {
-        Bson projection = Projections.include("name");
-        Bson filter = new Document("active", true);
-
-        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.projection(projection)).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher);
-
-        Mono<Dataset> result = executor.query(projection, filter, null, Document.class);
-
-        StepVerifier.create(result).expectNextMatches(ds -> ds.size() == 0).verifyComplete();
-    }
-
-    // Covers query(Bson projection, Bson filter, Bson sort, Class) -> Dataset overload.
-    @Test
-    public void testQueryWithProjectionFilterSortForDataset() {
-        Bson projection = Projections.include("name");
-        Bson filter = new Document("active", true);
-        Bson sort = new Document("name", 1);
-        Document doc = new Document("name", "x");
-
-        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.projection(projection)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.sort(sort)).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher, doc);
-
-        Mono<Dataset> result = executor.query(projection, filter, sort, Document.class);
-
-        StepVerifier.create(result).expectNextMatches(ds -> ds.size() == 1).verifyComplete();
-    }
-
-    // Covers query(Collection, Bson, Class) -> Dataset overload.
-    @Test
-    public void testQueryWithSelectPropNamesAndFilterForDataset() {
-        Collection<String> selectPropNames = Arrays.asList("name", "value");
-        Bson filter = new Document("active", true);
-        Document doc = new Document("name", "x").append("value", 1);
-
-        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher, doc);
-
-        Mono<Dataset> result = executor.query(selectPropNames, filter, Document.class);
-
-        StepVerifier.create(result).expectNextMatches(ds -> ds.size() == 1).verifyComplete();
-    }
-
-    // Covers the empty-results path: extractData on an empty rowList yields an empty Dataset.
-    @Test
-    public void testQueryWithSelectPropNamesEmptyResults() {
-        Collection<String> selectPropNames = Arrays.asList("name");
-        Bson filter = new Document("active", true);
-
-        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher);
-
-        Mono<Dataset> result = executor.query(selectPropNames, filter, Document.class);
-
-        StepVerifier.create(result).expectNextMatches(ds -> ds.size() == 0).verifyComplete();
-    }
-
-    // Covers query(Collection, Bson, int, int, Class) -> Dataset overload.
-    @Test
-    public void testQueryWithSelectPropNamesFilterOffsetCountForDataset() {
-        Collection<String> selectPropNames = Arrays.asList("name");
-        Bson filter = new Document("active", true);
-        int offset = 0;
-        int count = 10;
-        Document doc = new Document("name", "x");
-
-        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.limit(count)).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher, doc);
-
-        Mono<Dataset> result = executor.query(selectPropNames, filter, offset, count, Document.class);
-
-        StepVerifier.create(result).expectNextMatches(ds -> ds.size() == 1).verifyComplete();
-    }
-
-    // Covers query(Collection, Bson, Bson, Class) -> Dataset overload.
-    @Test
-    public void testQueryWithSelectPropNamesFilterSortForDataset() {
-        Collection<String> selectPropNames = Arrays.asList("name");
-        Bson filter = new Document("active", true);
-        Bson sort = new Document("name", 1);
-        Document doc = new Document("name", "x");
-
-        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.sort(sort)).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher, doc);
-
-        Mono<Dataset> result = executor.query(selectPropNames, filter, sort, Document.class);
-
-        StepVerifier.create(result).expectNextMatches(ds -> ds.size() == 1).verifyComplete();
-    }
-
-    // uses an always-false EMPTY_RESULT_FILTER ({_id: {$in: []}}) instead of limit(0).
-    @Test
-    public void testQueryWithZeroCount_ReturnsEmpty() {
-        Bson filter = new Document("active", true);
-        Bson sort = new Document("name", 1);
-
-        when(mockCollection.find(any(Bson.class))).thenReturn(mockFindPublisher);
-        stubEmits(mockFindPublisher);
-
-        Mono<Dataset> result = executor.query(Projections.include("name"), filter, sort, 0, 0, Document.class);
-
-        StepVerifier.create(result).expectNextMatches(ds -> ds.size() == 0).verifyComplete();
-    }
-
-    // ---- 2026-10-20 sliceQ (reactive twin of the blocking regression test) ----
-
-    @Test
     public void testQueryDottedSelectNamesResultStaysMutableAndKeepsDeepPathsAndPlainColumns() {
-        // Dotted columns are overwritten in place on the extracted Dataset instead of rebuilding (copying) every column:
-        // the result must keep its values, column order, and mutability, and multi-level paths must still resolve.
         final Bson filter = new Document("status", "active");
         when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
         when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
@@ -1091,7 +1187,6 @@ public class MongoCollectionQueryTest extends MongoCollectionExecutorTestSupport
         assertEquals(Arrays.asList("Paris", null), ds.getColumn("address.city"));
         assertEquals(false, ds.isFrozen());
 
-        // "a.b" is the scalar 8 here, so traversing to "c" is not a Document path: signalled through the publisher.
         stubEmits(mockFindPublisher, new Document("_id", 1).append("a", new Document("b", 8)));
         StepVerifier.create(executor.query(Arrays.asList("a.b.c"), filter, Map.class)).expectError(ClassCastException.class).verify();
 
@@ -1105,24 +1200,30 @@ public class MongoCollectionQueryTest extends MongoCollectionExecutorTestSupport
         assertEquals(Arrays.asList("renamed"), single.getColumn("name"));
     }
 
-    // ---- 2026-10-24 sliceU ----
+    @Test
+    public void testDottedSelectNameCheckToleratesNullNames() {
+        final MongoCollectionExecutor exec = executorReturning(new Document("_id", 1).append("address", new Document("city", "Paris")));
+
+        for (final List<String> names : Arrays.asList(Arrays.asList(null, "address.city"), Arrays.asList("address.city", null),
+                Arrays.asList("department", null))) {
+            StepVerifier.create(exec.query(names, EMPTY_FILTER, Map.class)).expectError(IllegalArgumentException.class).verify();
+        }
+    }
 
     @Test
-    public void testQueryDatasetKeepsSelectNamesAsOfTheCallWhenTheCallerChangesThemBeforeSubscribing() {
-        // The projection is built when query(...) is called, but the Dataset columns were read from the caller's collection on
-        // each subscription: changing the collection in between gave columns that no longer matched the projected fields.
+    public void testQueryDatasetKeepsSelectNamesAsOfCallWhenCallerChangesThemBeforeSubscribing() {
         final Bson filter = new Document("status", "active");
         when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
         when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
         stubEmits(mockFindPublisher, new Document("_id", 1).append("department", "eng").append("address", new Document("city", "Paris")),
                 new Document("_id", 2).append("department", "ops"));
 
-        final List<String> dottedNames = new java.util.ArrayList<>(Arrays.asList("department", "address.city"));
+        final List<String> dottedNames = new ArrayList<>(Arrays.asList("department", "address.city"));
         final Mono<Dataset> dotted = executor.query(dottedNames, filter, Map.class);
         dottedNames.set(1, "address.zip");
         dottedNames.add("extra");
 
-        final java.util.Set<String> plainNames = new java.util.LinkedHashSet<>(Arrays.asList("department"));
+        final Set<String> plainNames = new LinkedHashSet<>(Arrays.asList("department"));
         final Mono<Dataset> plain = executor.query(plainNames, filter, GroupRow.class);
         plainNames.add("status");
 
@@ -1130,7 +1231,7 @@ public class MongoCollectionQueryTest extends MongoCollectionExecutorTestSupport
         final Dataset dottedAgain = dotted.block();
         final Dataset plainResult = plain.block();
 
-        org.junit.jupiter.api.Assertions.assertAll(() -> assertEquals(Arrays.asList("department", "address.city"), dottedResult.columnNames()),
+        assertAll(() -> assertEquals(Arrays.asList("department", "address.city"), dottedResult.columnNames()),
                 () -> assertEquals(Arrays.asList("Paris", null), dottedResult.getColumn("address.city")),
                 () -> assertEquals(Arrays.asList("department", "address.city"), dottedAgain.columnNames()),
                 () -> assertEquals(Arrays.asList("Paris", null), dottedAgain.getColumn("address.city")),
@@ -1138,103 +1239,401 @@ public class MongoCollectionQueryTest extends MongoCollectionExecutorTestSupport
                 () -> assertEquals(Arrays.asList("eng", "ops"), plainResult.getColumn("department")));
     }
 
-    // ---- 2026-10-27 sliceU ----
-
-    /**
-     * A BSON value row type (Binary, Code, Symbol) is a single value, as MongoDBBase.readRow now reads it, but the executor's
-     * projection guard classified it as a bean (its Type reports one): with one selected field, a document lacking the field
-     * had its _id converted (ParsingException failed the whole Flux), and a dotted field converted the parent document
-     * (Code{code=null}), as did groupBy on a dotted field. Such a row type now takes the single-value path like String.
-     */
-    @SuppressWarnings({ "unchecked", "rawtypes" })
     @Test
-    public void testBsonValueRowTypesReadTheSelectedFieldAsSingleValue_sliceU() {
-        final Bson filter = new Document("k", 1);
-        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
+    public void testSingleColumnSingleValueDatasetQueryHandlesMissingAndDottedBsonValueFields() {
+        final Binary bin = new Binary(new byte[] { 4, 5, 6 });
+        final Document presentDoc = new Document("_id", new ObjectId()).append("payload", bin);
+        final Document missingDoc = new Document("_id", new ObjectId());
+
+        when(mockCollection.find(EMPTY_FILTER)).thenReturn(mockFindPublisher);
         when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
-        final org.bson.types.Code code = new org.bson.types.Code("x");
-        final org.bson.types.Binary binary = new org.bson.types.Binary(new byte[] { 1, 2 });
+        stubEmits(mockFindPublisher, presentDoc, missingDoc);
+        final Dataset flatDs = executor.query(List.of("payload"), EMPTY_FILTER, Binary.class).block();
+        assertEquals(2, flatDs.size());
+        assertEquals(bin, flatDs.get(0, 0));
+        assertNull(flatDs.get(1, 0));
 
-        // Each result is kept as a value or as the failure, so every case below is checked.
-        stubEmits(mockFindPublisher, new Document("_id", 1).append("c", code), new Document("_id", 2));
-        final Object codes = resultOrFailure(() -> executor.list(Arrays.asList("c"), filter, org.bson.types.Code.class).collectList().block());
-
-        stubEmits(mockFindPublisher, new Document("_id", 1).append("bin", binary), new Document("_id", 2));
-        final Object binaries = resultOrFailure(() -> executor.list(Arrays.asList("bin"), filter, org.bson.types.Binary.class).collectList().block());
-
-        stubEmits(mockFindPublisher, new Document("_id", 1).append("a", new Document("b", code)));
-        final Object nested = resultOrFailure(() -> executor.findFirst(Arrays.asList("a.b"), filter, org.bson.types.Code.class).block());
-
-        stubEmits(mockFindPublisher, new Document("_id", 2));
-        final Object missing = resultOrFailure(() -> executor.findFirst(Arrays.asList("c"), filter, org.bson.types.Code.class).block());
-
-        when(mockCollection.aggregate(org.mockito.ArgumentMatchers.anyList(), eq(Document.class))).thenReturn(mockAggregatePublisher);
-        stubEmits(mockAggregatePublisher, new Document("_id", code), new Document("_id", null));
-        final Object groups = resultOrFailure(() -> executor.groupBy("a.b", org.bson.types.Code.class).collectList().block());
-        executor.groupBy("a.b", String.class);
-        final org.mockito.ArgumentCaptor<List> pipelines = org.mockito.ArgumentCaptor.forClass(List.class);
-        verify(mockCollection, org.mockito.Mockito.times(2)).aggregate(pipelines.capture(), eq(Document.class));
-
-        org.junit.jupiter.api.Assertions.assertAll( //
-                () -> assertEquals(Arrays.asList(code), codes, "missing field skipped, as for String"),
-                () -> assertEquals(Arrays.asList(binary), binaries, "missing field skipped, as for String"),
-                () -> assertEquals(code, nested, "dotted field value"), () -> assertEquals(null, missing, "missing field completes empty"),
-                () -> assertEquals(pipelines.getAllValues().get(1), pipelines.getAllValues().get(0), "groupBy pipeline as for String"),
-                () -> assertEquals(Arrays.asList(code), groups, "group keys, null key not emitted"));
+        final Document dottedDoc = new Document("_id", new ObjectId()).append("nested", new Document("script", new Code("x + 1")));
+        stubEmits(mockFindPublisher, dottedDoc, missingDoc);
+        final Dataset dottedDs = executor.query(List.of("nested.script"), EMPTY_FILTER, Code.class).block();
+        assertEquals(2, dottedDs.size());
+        assertEquals(new Code("x + 1"), dottedDs.get(0, 0));
+        assertNull(dottedDs.get(1, 0));
     }
 
-    /**
-     * r2Q: the same rule for the remaining row types and grouping routes. Symbol and a scalar BsonValue class
-     * (BsonRegularExpression, which a decoded Document holds for a BSON regex) are single values; groupBy(Collection) with one
-     * dotted field routes a BSON value row type like String; a BsonDocument row type is a Map and keeps the Map grouping route
-     * (guard against over-reach).
-     */
-    @SuppressWarnings({ "unchecked", "rawtypes" })
     @Test
-    public void testEveryBsonValueRowTypeAndGroupRouteFollowsTheSingleValueRules_sliceU() {
-        final Bson filter = new Document("k", 1);
-        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
+    public void testSingleColumnBeanLikeSingleValueDatasetQueryYieldsNullForMissingField() {
+        final Document presentDoc = new Document("_id", new ObjectId("507f1f77bcf86cd799439011")).append("a", "x");
+        final Document datedDoc = new Document("_id", new ObjectId("507f1f77bcf86cd799439013")).append("t", new Date(0L));
+        final Document missingDoc = new Document("_id", new ObjectId("507f1f77bcf86cd799439012"));
+
+        when(mockCollection.find(EMPTY_FILTER)).thenReturn(mockFindPublisher);
         when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
-        final org.bson.types.Symbol symbol = new org.bson.types.Symbol("s");
-        final org.bson.BsonRegularExpression regex = new org.bson.BsonRegularExpression("^a", "i");
-        final org.bson.types.Code code = new org.bson.types.Code("x");
+        stubEmits(mockFindPublisher, presentDoc, missingDoc);
+        final Dataset holderDs = executor.query(List.of("a"), EMPTY_FILTER, Holder.class).block();
+        assertEquals(List.of("a"), holderDs.columnNames());
+        assertEquals("x", ((Holder<?>) holderDs.get(0, 0)).value());
+        assertNull(holderDs.get(1, 0));
 
-        // Each result is kept as a value or as the failure, so every case below is checked.
-        stubEmits(mockFindPublisher, new Document("_id", 1).append("s", symbol), new Document("_id", 2));
-        final Object symbols = resultOrFailure(() -> executor.list(Arrays.asList("s"), filter, org.bson.types.Symbol.class).collectList().block());
-
-        stubEmits(mockFindPublisher, new Document("_id", 1).append("re", regex), new Document("_id", 2));
-        final Object regexes = resultOrFailure(() -> executor.list(Arrays.asList("re"), filter, org.bson.BsonRegularExpression.class).collectList().block());
-
-        stubEmits(mockFindPublisher, new Document("_id", 2));
-        final Object missing = resultOrFailure(() -> executor.findFirst(Arrays.asList("re"), filter, org.bson.BsonRegularExpression.class).block());
-
-        when(mockCollection.aggregate(org.mockito.ArgumentMatchers.anyList(), eq(Document.class))).thenReturn(mockAggregatePublisher);
-        stubEmits(mockAggregatePublisher, new Document("_id", code));
-        final Object groups = resultOrFailure(() -> executor.groupBy(Arrays.asList("a.b"), org.bson.types.Code.class).collectList().block());
-        executor.groupBy(Arrays.asList("a.b"), String.class);
-        executor.groupBy("a.b", org.bson.BsonDocument.class);
-        executor.groupBy("a.b", Map.class);
-        final org.mockito.ArgumentCaptor<List> pipelines = org.mockito.ArgumentCaptor.forClass(List.class);
-        verify(mockCollection, org.mockito.Mockito.times(4)).aggregate(pipelines.capture(), eq(Document.class));
-
-        org.junit.jupiter.api.Assertions.assertAll( //
-                () -> assertEquals(Arrays.asList(symbol), symbols, "Symbol: missing field skipped, as for String"),
-                () -> assertEquals(Arrays.asList(regex), regexes, "BsonRegularExpression: missing field skipped, as for String"),
-                () -> assertEquals(null, missing, "BsonRegularExpression: missing field completes empty"),
-                () -> assertEquals(Arrays.asList(code), groups, "groupBy([a.b], Code) group keys"),
-                () -> assertEquals(pipelines.getAllValues().get(1), pipelines.getAllValues().get(0), "groupBy([a.b], Code): pipeline as for String"),
-                () -> assertEquals(pipelines.getAllValues().get(3), pipelines.getAllValues().get(2), "groupBy(a.b, BsonDocument): pipeline as for Map"),
-                () -> assertEquals(2, pipelines.getAllValues().get(2).size(), "$group and $project: " + pipelines.getAllValues().get(2)));
+        stubEmits(mockFindPublisher, datedDoc, missingDoc);
+        final Dataset calendarDs = executor.query(List.of("t"), EMPTY_FILTER, GregorianCalendar.class).block();
+        assertEquals(0L, ((GregorianCalendar) calendarDs.get(0, 0)).getTimeInMillis());
+        assertNull(calendarDs.get(1, 0));
     }
 
-    private static Object resultOrFailure(final java.util.function.Supplier<?> call) {
+    @Test
+    public void testQuerySingleSelectedFieldSingleValueRowTypeBuildsColumn() {
+        final List<String> names = List.of("b");
+
+        assertBinaryColumn(executorReturning(binaryRows()).query(names, EMPTY_FILTER, Binary.class).block(TIMEOUT));
+        assertBinaryColumn(executorReturning(binaryRows()).query(names, EMPTY_FILTER, 0, 10, Binary.class).block(TIMEOUT));
+        assertBinaryColumn(executorReturning(binaryRows()).query(names, EMPTY_FILTER, null, Binary.class).block(TIMEOUT));
+        assertBinaryColumn(executorReturning(binaryRows()).query(names, EMPTY_FILTER, null, 0, 10, Binary.class).block(TIMEOUT));
+        assertBinaryColumn(executorReturning(binaryRows()).query(new LinkedHashSet<>(names), EMPTY_FILTER, Binary.class).block(TIMEOUT));
+        assertBinaryColumn(new MongoCollectionMapper<>(executorReturning(binaryRows()), Binary.class).query(names, EMPTY_FILTER).block(TIMEOUT));
+
+        // The Dataset owns mutable storage: a column can be added and a cell set.
+        final Dataset dataset = executorReturning(binaryRows()).query(names, EMPTY_FILTER, Binary.class).block(TIMEOUT);
+        dataset.addColumn("c", new ArrayList<>(Arrays.asList(1, 2, 3, 4)));
+        dataset.set(1, 0, BIN_4);
+        assertEquals(List.of("b", "c"), dataset.columnNames());
+        assertEquals(BIN_4, dataset.get(1, 0));
+
+        // No match: the selected column is kept, with no rows.
+        final Dataset empty = executorReturning(List.of()).query(names, EMPTY_FILTER, Binary.class).block(TIMEOUT);
+        assertEquals(List.of("b"), empty.columnNames());
+        assertEquals(0, empty.size());
+
+        // Dotted single field: the leaf is read, a missing or null parent is a null cell.
+        final List<Document> nested = Arrays.asList(new Document("a", new Document("b", BIN_1)), new Document("a", null), new Document("_id", 3));
+        final Dataset dotted = executorReturning(nested).query(List.of("a.b"), EMPTY_FILTER, Binary.class).block(TIMEOUT);
+        assertEquals(List.of("a.b"), dotted.columnNames());
+        assertEquals(Arrays.asList(BIN_1, null, null), dotted.getColumn("a.b"));
+
+        // A value that cannot be converted fails the Mono with the first failure.
+        final ObjectId oid = new ObjectId("507f1f77bcf86cd799439011");
+        assertIaeContains(oid.toHexString(),
+                () -> executorReturning(Arrays.asList(new Document("b", BIN_1), new Document("b", oid), new Document("b", new ObjectId())))
+                        .query(names, EMPTY_FILTER, Binary.class)
+                        .block(TIMEOUT));
+    }
+
+    @Test
+    public void testReadDatasetSingleColumnFastPathWrapsUnconvertibleValuesAsIllegalArgumentException() {
+        final Bson filter = Filters.empty();
+        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
+        stubEmits(mockFindPublisher, new Document("_id", 1).append("payload", "not-binary"));
+
+        StepVerifier.create(executor.query(List.of("payload"), filter, Binary.class)).expectErrorSatisfies(err -> {
+            assertTrue(err instanceof IllegalArgumentException, String.valueOf(err));
+            assertTrue(err.getMessage().contains("Binary"), err.getMessage());
+        }).verify();
+
+        stubEmits(mockFindPublisher, new Document("_id", 1).append("tz", "Not/A_Real_Zone"));
+
+        StepVerifier.create(executor.query(List.of("tz"), filter, TimeZone.class)).expectErrorSatisfies(err -> {
+            assertTrue(err instanceof IllegalArgumentException, String.valueOf(err));
+            assertTrue(err.getMessage().contains("Not/A_Real_Zone") || err.getMessage().contains("tz"), err.getMessage());
+        }).verify();
+    }
+
+    @Test
+    public void testQuerySingleValueRowTypeNamesColumnAfterField() {
+        for (final SingleValueCase c : singleValueCases()) {
+            final List<Document> projected = List.of(new Document("v", c.stored()));
+            final List<Document> stored = List.of(new Document("_id", 1).append("v", c.stored()));
+
+            assertSingleColumn(c, "v", executorReturning(projected).query(VALUE_PROJECTION, EMPTY_FILTER, null, c.rowType()).block(TIMEOUT));
+            assertSingleColumn(c, "v", executorReturning(projected).query(VALUE_PROJECTION, EMPTY_FILTER, null, 0, 10, c.rowType()).block(TIMEOUT));
+            assertSingleColumn(c, "v",
+                    new MongoCollectionMapper<>(executorReturning(projected), c.rowType()).query(VALUE_PROJECTION, EMPTY_FILTER, null).block(TIMEOUT));
+            assertSingleColumn(c, "v", executorReturning(stored).query(List.of("v"), EMPTY_FILTER, c.rowType()).block(TIMEOUT));
+            assertSingleColumn(c, "v", executorReturning(stored).query(List.of("v"), EMPTY_FILTER, null, 0, 10, c.rowType()).block(TIMEOUT));
+        }
+    }
+
+    @Test
+    public void testQuerySingleValueRowTypeRejectsDocumentsWithMoreThanOneField() {
+        for (final SingleValueCase c : singleValueCases()) {
+            final List<Document> stored = List.of(new Document("_id", 1).append("v", c.stored()));
+
+            assertIaeContains("against the columns [_id, v]: a scalar row needs exactly one column",
+                    () -> executorReturning(stored).query(EMPTY_FILTER, c.rowType()).block(TIMEOUT));
+            assertIaeContains("against the columns [_id, v]: a scalar row needs exactly one column",
+                    () -> executorReturning(stored).query(EMPTY_FILTER, 0, 10, c.rowType()).block(TIMEOUT));
+            assertIaeContains("against the columns [_id, v]: a scalar row needs exactly one column",
+                    () -> executorReturning(stored).query(List.of(), EMPTY_FILTER, c.rowType()).block(TIMEOUT));
+            assertIaeContains("against the columns [_id, v]: a scalar row needs exactly one column",
+                    () -> new MongoCollectionMapper<>(executorReturning(stored), c.rowType()).query(EMPTY_FILTER).block(TIMEOUT));
+            assertIaeContains("Cannot convert document with multiple non-_id fields to single-value type",
+                    () -> executorReturning(stored).query(List.of("v", "w"), EMPTY_FILTER, c.rowType()).block(TIMEOUT));
+            assertIaeContains("Cannot convert document with multiple non-_id fields to single-value type",
+                    () -> executorReturning(List.of(new Document("v", c.stored()).append("w", c.stored())))
+                            .query(new Document("_id", 0), EMPTY_FILTER, null, c.rowType())
+                            .block(TIMEOUT));
+        }
+
+        final Dataset idOnly = executorReturning(List.of(new Document("_id", 7))).query(EMPTY_FILTER, Holder.class).block(TIMEOUT);
+        assertEquals(List.of("_id"), idOnly.columnNames());
+        assertEquals(7, ((Holder<?>) idOnly.get(0, 0)).value());
+    }
+
+    @Test
+    public void testDatasetQueriesAreColdAndEachSubscriptionCollectsItsOwnRows() {
+        final Document a = new Document("_id", 1).append("name", "a").append("addr", new Document("city", "x"));
+        final Document b = new Document("_id", 2).append("name", "b").append("addr", new Document("city", "y"));
+
+        final FakeCollection inferred = new FakeCollection(a, b);
+        final List<Dataset> inferredResults = subscribeTwice(inferred, new MongoCollectionExecutor(inferred.collection()).query(ANY_FILTER));
+        assertEquals(Arrays.asList("_id", "name", "addr"), inferredResults.get(1).columnNames());
+        assertEquals(2, inferredResults.get(1).size());
+        assertEquals(inferredResults.get(0).getColumn("name"), inferredResults.get(1).getColumn("name"));
+
+        final FakeCollection named = new FakeCollection(a, b);
+        final List<Dataset> namedResults = subscribeTwice(named,
+                new MongoCollectionExecutor(named.collection()).query(Arrays.asList("name", "addr.city"), ANY_FILTER, Document.class));
+        assertEquals(Arrays.asList("name", "addr.city"), namedResults.get(1).columnNames());
+        assertEquals(Arrays.asList("x", "y"), namedResults.get(1).getColumn("addr.city"));
+        assertEquals(namedResults.get(0).getColumn("addr.city"), namedResults.get(1).getColumn("addr.city"));
+
+        final FakeCollection single = new FakeCollection(a, b);
+        final List<Dataset> singleResults = subscribeTwice(single,
+                new MongoCollectionExecutor(single.collection()).query(Arrays.asList("name"), ANY_FILTER, Holder.class));
+        assertEquals(Arrays.asList("name"), singleResults.get(1).columnNames());
+        assertEquals(2, singleResults.get(0).size());
+        assertEquals(2, singleResults.get(1).size());
+
+        final FakeCollection beans = new FakeCollection(a, b);
+        final List<Dataset> beanResults = subscribeTwice(beans,
+                new MongoCollectionExecutor(beans.collection()).query(Arrays.asList("name"), ANY_FILTER, Item.class));
+        assertEquals(Arrays.asList("a", "b"), beanResults.get(0).getColumn("name"));
+        assertEquals(Arrays.asList("a", "b"), beanResults.get(1).getColumn("name"));
+
+        final FakeCollection dotted = new FakeCollection(a, b);
+        final List<Dataset> dottedResults = subscribeTwice(dotted,
+                new MongoCollectionExecutor(dotted.collection()).query(Arrays.asList("name", "addr.city"), ANY_FILTER, Item.class));
+        assertEquals(Arrays.asList("x", "y"), dottedResults.get(0).getColumn("addr.city"));
+        assertEquals(Arrays.asList("x", "y"), dottedResults.get(1).getColumn("addr.city"));
+    }
+
+    @Test
+    public void testNullSelectedNameSignalsOnSubscriptionAlsoForZeroCount() {
+        for (final Class<?> rowType : Arrays.<Class<?>> asList(Document.class, Item.class)) {
+            final FakeCollection fake = new FakeCollection();
+            final Mono<Dataset> mono = new MongoCollectionExecutor(fake.collection()).query(Arrays.asList((String) null), ANY_FILTER, null, 0, 0, rowType);
+
+            assertEquals(0, fake.subscriptions);
+            final IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> mono.block(TIMEOUT), rowType::getName);
+            assertTrue(error.getMessage().contains("column name"), error.getMessage());
+        }
+    }
+
+    @Test
+    public void testQueryWithNullColumnNameShortCircuitsBeforeHittingCollection() {
+        final Bson filter = Filters.eq("active", true);
+        final Mono<Dataset> mono = executor.query(Arrays.asList("a", null), filter, Document.class);
+        final Mono<Dataset> singleNullMono = executor.query(Arrays.asList((String) null), filter, Document.class);
+
+        final IllegalArgumentException first = assertThrows(IllegalArgumentException.class, mono::block);
+        final IllegalArgumentException second = assertThrows(IllegalArgumentException.class, mono::block);
+        final IllegalArgumentException third = assertThrows(IllegalArgumentException.class, singleNullMono::block);
+
+        assertTrue(first.getMessage().contains("column name"), first.getMessage());
+        assertTrue(third.getMessage().contains("column name"), third.getMessage());
+        assertNotSame(first, second);
+        verifyNoInteractions(mockCollection);
+    }
+
+    @Test
+    public void testQueryDuplicatedSelectedNamesSingleValueRowTypeSignalsDuplicate() {
+        final List<String> names = List.of("b", "b");
+        final Document row = new Document("_id", new ObjectId("507f1f77bcf86cd799439011")).append("b", BIN_1);
+
+        for (final Class<?> rowType : List.of(Binary.class, Holder.class)) {
+            assertIaeContains("Duplicated column names found in: [b, b]",
+                    () -> executorReturning(List.of(row)).query(names, EMPTY_FILTER, rowType).block(TIMEOUT));
+            assertIaeContains("Duplicated column names found in: [b, b]",
+                    () -> executorReturning(List.of()).query(names, EMPTY_FILTER, rowType).block(TIMEOUT));
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testQueryDuplicatedSelectedNamesRejectedWithoutSubscribing() {
+        for (final List<String> names : List.of(List.of("b", "b"), List.of("a.b", "a.b"), List.of("b", "a.b", "b"))) {
+            final String expected = "Duplicated column names found in: " + names;
+
+            for (final Class<?> rowType : List.of(Binary.class, Holder.class, Map.class, Document.class)) {
+                final MongoCollection<Document> collection = mock(MongoCollection.class);
+                final MongoCollectionExecutor exec = new MongoCollectionExecutor(collection);
+                final List<Mono<Dataset>> monos = List.of(exec.query(names, EMPTY_FILTER, rowType), exec.query(names, EMPTY_FILTER, 0, 10, rowType),
+                        exec.query(names, EMPTY_FILTER, null, rowType), exec.query(names, EMPTY_FILTER, null, 0, 10, rowType),
+                        exec.query(names, EMPTY_FILTER, null, 0, 0, rowType));
+
+                for (final Mono<Dataset> mono : monos) {
+                    final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> mono.block(TIMEOUT));
+                    assertEquals(expected, e.getMessage());
+                }
+
+                verifyNoInteractions(collection);
+            }
+
+            final MongoCollection<Document> collection = mock(MongoCollection.class);
+            final MongoCollectionMapper<Document> mapper = new MongoCollectionMapper<>(new MongoCollectionExecutor(collection), Document.class);
+            final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> mapper.query(names, EMPTY_FILTER).block(TIMEOUT));
+            assertEquals(expected, e.getMessage());
+            verifyNoInteractions(collection);
+        }
+
+        // Neighbours: distinct names still run the query, and a Set can hold no duplicate.
+        assertEquals(List.of("b", "a.b"),
+                executorReturning(List.of(new Document("b", 1))).query(List.of("b", "a.b"), EMPTY_FILTER, Map.class).block(TIMEOUT).columnNames());
+        assertEquals(List.of("b"),
+                executorReturning(binaryRows()).query(new LinkedHashSet<>(List.of("b", "b")), EMPTY_FILTER, Binary.class).block(TIMEOUT).columnNames());
+    }
+
+    @Test
+    public void testQueryDuplicatedNamesSignalsFreshExceptionPerSubscriptionWithoutReachingCollection() {
+        final Mono<Dataset> mono = executor.query(List.of("a", "a"), EMPTY_FILTER, Map.class);
+
+        final IllegalArgumentException first = assertThrows(IllegalArgumentException.class, () -> mono.block(TIMEOUT));
+        final IllegalArgumentException second = assertThrows(IllegalArgumentException.class, () -> mono.block(TIMEOUT));
+
+        assertNotSame(first, second);
+        assertTrue(second.getMessage().contains("Duplicated column names found in: [a, a]"), second.getMessage());
+        assertTrue(second.getSuppressed().length <= 1, "suppressed: " + List.of(second.getSuppressed()));
+        assertEquals(first.getSuppressed().length, second.getSuppressed().length);
+        verifyNoInteractions(mockCollection);
+    }
+
+    // Helpers & fixture types
+
+    private static List<Document> binaryRows() {
+        return Arrays.asList(new Document("_id", 1).append("b", BIN_1), new Document("_id", 2), new Document("_id", 3).append("b", null),
+                new Document("_id", 4).append("b", BIN_4));
+    }
+
+    private static void assertBinaryColumn(final Dataset dataset) {
+        assertEquals(List.of("b"), dataset.columnNames());
+        assertEquals(Arrays.asList(BIN_1, null, null, BIN_4), dataset.getColumn("b"));
+    }
+
+    private static List<SingleValueCase> singleValueCases() {
+        final Binary binary = new Binary(new byte[] { 1, 2 });
+
+        return List.of(new SingleValueCase(Holder.class, "x", cell -> assertEquals("x", ((Holder<?>) cell).value())),
+                new SingleValueCase(MutableBoolean.class, true, cell -> assertTrue(((MutableBoolean) cell).value())),
+                new SingleValueCase(Triple.class, List.of(1, 2, 3), cell -> assertEquals(Triple.of(1, 2, 3), cell)),
+                new SingleValueCase(Binary.class, binary, cell -> assertEquals(binary, cell)),
+                new SingleValueCase(BsonString.class, "s", cell -> assertEquals(new BsonString("s"), cell)),
+                new SingleValueCase(GregorianCalendar.class, new Date(86_400_000L), cell -> {
+                    final GregorianCalendar calendar = (GregorianCalendar) cell;
+                    assertEquals(86_400_000L, calendar.getTimeInMillis());
+                    assertEquals("UTC", calendar.getTimeZone().getID());
+                }),
+                new SingleValueCase(ByteBuffer.class, new Binary(new byte[] { 1, 2, 3 }), cell -> assertEquals(ByteBuffer.wrap(new byte[] { 1, 2, 3 }), cell)),
+                new SingleValueCase(TimeZone.class, "Asia/Tokyo", cell -> assertEquals("Asia/Tokyo", ((TimeZone) cell).getID())));
+    }
+
+    private static void assertSingleColumn(final SingleValueCase c, final String column, final Dataset dataset) {
+        assertEquals(List.of(column), dataset.columnNames(), c.rowType().getName());
+        assertEquals(1, dataset.size(), c.rowType().getName());
+        assertInstanceOf(c.rowType(), dataset.get(0, 0), c.rowType().getName());
+        c.cellCheck().accept(dataset.get(0, 0));
+    }
+
+    private static <T> List<T> subscribeTwice(final FakeCollection fake, final Mono<T> mono) {
+        assertEquals(0, fake.subscriptions, "nothing may be fetched before subscription");
+
+        final List<T> results = Arrays.asList(mono.block(TIMEOUT), mono.block(TIMEOUT));
+        assertEquals(2, fake.subscriptions, "each subscription runs the query again");
+        return results;
+    }
+
+    private static Object resultOrFailure(final Supplier<?> call) {
         try {
             return call.get();
         } catch (final RuntimeException e) {
             return e;
+        }
+    }
+
+    private record SingleValueCase(Class<?> rowType, Object stored, Consumer<Object> cellCheck) {
+    }
+
+    public static class Item {
+        private String name;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    private static final class FakeCollection {
+        final List<Document> rows;
+        final List<String> calls = new ArrayList<>();
+        int subscriptions;
+
+        FakeCollection(final Document... rows) {
+            this.rows = Arrays.asList(rows);
+        }
+
+        @SuppressWarnings("unchecked")
+        MongoCollection<Document> collection() {
+            final InvocationHandler handler = (proxy, method, args) -> {
+                final String name = method.getName();
+                calls.add(name);
+
+                switch (name) {
+                    case "find":
+                        return publisher(FindPublisher.class);
+                    case "aggregate":
+                        return publisher(AggregatePublisher.class);
+                    case "toString":
+                        return "FakeCollection";
+                    case "hashCode":
+                        return System.identityHashCode(proxy);
+                    case "equals":
+                        return proxy == args[0];
+                    default:
+                        throw new UnsupportedOperationException(name);
+                }
+            };
+
+            return (MongoCollection<Document>) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] { MongoCollection.class }, handler);
+        }
+
+        @SuppressWarnings("unchecked")
+        <P extends Publisher<Document>> P publisher(final Class<P> type) {
+            final Object[] self = new Object[1];
+            final InvocationHandler handler = (proxy, method, args) -> {
+                final String name = method.getName();
+
+                if ("subscribe".equals(name)) {
+                    subscriptions++;
+                    Flux.fromIterable(rows).subscribe((Subscriber<? super Document>) args[0]);
+                    return null;
+                } else if ("toString".equals(name)) {
+                    return type.getSimpleName();
+                } else if ("hashCode".equals(name)) {
+                    return System.identityHashCode(proxy);
+                } else if ("equals".equals(name)) {
+                    return proxy == args[0];
+                } else if (method.getReturnType().isInstance(self[0])) {
+                    calls.add(type.getSimpleName() + "." + name);
+                    return self[0];
+                }
+
+                throw new UnsupportedOperationException(name);
+            };
+
+            self[0] = Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] { type }, handler);
+            return (P) self[0];
         }
     }
 }

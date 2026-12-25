@@ -1,3 +1,7 @@
+/*
+ * Copyright (c) 2026, Haiyang Li. All rights reserved.
+ */
+
 package com.landawn.abacus.da.cassandra;
 
 import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.ACCB;
@@ -11,21 +15,39 @@ import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.PLC;
 import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.PSB;
 import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.PSC;
 import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.SCCB;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.reflect.Field;
+import java.time.LocalDate;
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
+import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import com.landawn.abacus.annotation.Column;
+import com.landawn.abacus.annotation.Id;
+import com.landawn.abacus.annotation.JsonXmlField;
+import com.landawn.abacus.annotation.Table;
 import com.landawn.abacus.da.QueryBuilderLeakAssertions;
 import com.landawn.abacus.da.TestBase;
 import com.landawn.abacus.da.entity.Account;
 import com.landawn.abacus.da.entity.Users;
+import com.landawn.abacus.query.AbstractQueryBuilder;
 import com.landawn.abacus.query.AbstractQueryBuilder.SP;
 import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.condition.Condition;
@@ -33,106 +55,32 @@ import com.landawn.abacus.util.N;
 
 public class CqlBuilderValidationTest extends TestBase {
 
-    // Row and entity mapping
+    // ---- Factory argument validation & leak safety ----
 
-    @Test
-    public void testNSC_parse_NullCondition() {
-        assertThrows(IllegalArgumentException.class, () -> NSC.renderCondition(null, Account.class));
-    }
-
-    // Factories and insert operations
-
-    /**
-     * Regression guard: the batch-insert {@code into()} override dereferences the internal buffer
-     * directly ({@code _propsList} survives {@code build()}), so without an up-front
-     * {@code assertNotClosed()} a closed batch builder threw NullPointerException instead of the
-     * documented closed-state IllegalStateException.
-     */
-    @Test
-    public void test_batchInsert_intoAfterBuild_throwsIllegalStateException() {
-        final CqlBuilder builder = PSC.batchInsert(N.asList(N.asMap("id", 1), N.asMap("id", 2))).into("account");
-        builder.build();
-        assertThrows(IllegalStateException.class, () -> builder.into("account2"));
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("allDsls")
+    public void factoryMethodsRejectNullAndEmptyArgumentsSymmetrically(final String name, final CqlBuilder.Dsl dsl) {
+        assertAll(name, () -> assertThrows(IllegalArgumentException.class, () -> dsl.insert((String) null)),
+                () -> assertThrows(IllegalArgumentException.class, () -> dsl.insert("")),
+                () -> assertThrows(IllegalArgumentException.class, () -> dsl.update((String) null)),
+                () -> assertThrows(IllegalArgumentException.class, () -> dsl.deleteFrom((String) null)),
+                () -> assertThrows(IllegalArgumentException.class, () -> dsl.select((String) null)),
+                () -> assertThrows(IllegalArgumentException.class, () -> dsl.count((String) null)),
+                () -> assertThrows(IllegalArgumentException.class, () -> dsl.count((Class<?>) null)),
+                () -> assertThrows(IllegalArgumentException.class, () -> dsl.renderCondition(null, Account.class)));
     }
 
     @Test
-    public void test_batchInsert_rejectsEmptyRows() {
-        assertThrows(IllegalArgumentException.class, () -> PSC.batchInsert(N.asList(N.<String, Object> newHashMap())).into("account"));
+    public void renderConditionAcceptsNullEntityClassAndRejectsNullCondition() {
+        final String cql = PSC.renderCondition(Filters.eq("firstName", "John"), null).build().query();
+        assertTrue(cql.contains("first_name") && cql.contains("?"), cql);
+        assertEquals("firstName = :firstName", NSB.renderCondition(Filters.eq("firstName", "John"), null).build().query().trim());
+        assertThrows(IllegalArgumentException.class, () -> PSC.renderCondition(null, null));
     }
 
     @Test
-    public void test_batchInsert_rejectsRowsWithDifferentPropertySets() {
-        assertThrows(IllegalArgumentException.class,
-                () -> PSC.batchInsert(N.asList(N.asMap("id", 1, "name", "a"), N.asMap("id", 2, "email", "b"))).into("account"));
-    }
-
-    // Argument-validation smoke tests for each variant (exercise the precondition branches).
-
-    @Test
-    public void testFactoryValidation_NullArgsThrow() {
-        // Ensure each variant rejects null/empty inputs symmetrically.
-        assertThrows(IllegalArgumentException.class, () -> NSB.insert((String) null));
-        assertThrows(IllegalArgumentException.class, () -> PSB.insert((String) null));
-        assertThrows(IllegalArgumentException.class, () -> NAC.insert((String) null));
-        assertThrows(IllegalArgumentException.class, () -> PAC.insert((String) null));
-        assertThrows(IllegalArgumentException.class, () -> PLC.insert((String) null));
-        assertThrows(IllegalArgumentException.class, () -> NLC.insert((String) null));
-        assertThrows(IllegalArgumentException.class, () -> ACCB.insert((String) null));
-
-        assertThrows(IllegalArgumentException.class, () -> NSB.update((String) null));
-        assertThrows(IllegalArgumentException.class, () -> PSB.update((String) null));
-
-        assertThrows(IllegalArgumentException.class, () -> NSB.deleteFrom((String) null));
-        assertThrows(IllegalArgumentException.class, () -> PSB.deleteFrom((String) null));
-
-        assertThrows(IllegalArgumentException.class, () -> NSB.select((String) null));
-        assertThrows(IllegalArgumentException.class, () -> PSB.select((String) null));
-
-        assertThrows(IllegalArgumentException.class, () -> NSB.renderCondition(null, Account.class));
-        assertThrows(IllegalArgumentException.class, () -> PSB.renderCondition(null, Account.class));
-
-        assertThrows(IllegalArgumentException.class, () -> NSB.count((String) null));
-        assertThrows(IllegalArgumentException.class, () -> NSB.count((Class<?>) null));
-    }
-
-    @Test
-    public void testLCCB_insert_EmptyString() {
-        assertThrows(IllegalArgumentException.class, () -> LCCB.insert(""));
-    }
-
-    @Test
-    public void testNSB_insert_EmptyString() {
-        assertThrows(IllegalArgumentException.class, () -> NSB.insert(""));
-    }
-
-    @Test
-    public void testNSC_insert_EmptyString() {
-        assertThrows(IllegalArgumentException.class, () -> NSC.insert(""));
-    }
-
-    @Test
-    public void testNSC_insert_NullString() {
-        assertThrows(IllegalArgumentException.class, () -> NSC.insert((String) null));
-    }
-
-    @Test
-    public void testPSC_insert_EmptyString() {
-        assertThrows(IllegalArgumentException.class, () -> PSC.insert(""));
-    }
-
-    @Test
-    public void testSCCB_insert_EmptyString() {
-        assertThrows(IllegalArgumentException.class, () -> SCCB.insert(""));
-    }
-
-    /**
-     * A Dsl factory that failed after allocating its builder (non-bean class, unsupported condition, mismatched batch
-     * rows, ...) never released it, permanently inflating the parent's active-builder count (which logs a warning/error
-     * on every builder once it passes 512/1024). The parent SqlBuilder Dsl releases such builders.
-     */
-    @Test
-    public void test_sliceQ_failedDslFactory_releasesBuilder() throws Exception {
-        final java.util.concurrent.atomic.AtomicInteger counter = QueryBuilderLeakAssertions.activeStringBuilderCounter();
+    public void failedDslFactoriesReleasePooledBuffers() throws Exception {
+        final AtomicInteger counter = QueryBuilderLeakAssertions.activeStringBuilderCounter();
         final int before = counter.get();
 
         assertThrows(IllegalArgumentException.class, () -> PSC.insert(Integer.valueOf(3)));
@@ -147,118 +95,108 @@ public class CqlBuilderValidationTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> PSC.count(Integer.class));
         assertThrows(IllegalArgumentException.class, () -> PSC.renderCondition(Filters.or(Filters.eq("a", 1), Filters.eq("b", 2)), Account.class));
 
-        assertEquals(before, counter.get());
-    }
+        assertThrows(UnsupportedOperationException.class, () -> PSC.update("t", LongDateFormatEntity.class));
+        assertThrows(UnsupportedOperationException.class, () -> PSC.deleteFrom("t", LongDateFormatEntity.class));
+        assertThrows(UnsupportedOperationException.class, () -> NSC.update(LongDateFormatEntity.class));
+        assertThrows(UnsupportedOperationException.class, () -> NSC.insert(new LongDateFormatEntity()));
+        assertThrows(UnsupportedOperationException.class, () -> PSC.renderCondition(Filters.eq("id", 1), LongDateFormatEntity.class));
 
-    /** Factories whose set-up fails in a later step (entity metadata, derived table name) release their builder too. */
-    @Test
-    public void test_verifyQB_failedDslFactory_releasesBuilder_afterLaterSetUpStep() throws Exception {
-        final java.util.concurrent.atomic.AtomicInteger counter = QueryBuilderLeakAssertions.activeStringBuilderCounter();
-        final int before = counter.get();
-
-        assertThrows(UnsupportedOperationException.class, () -> PSC.update("t", VerifyQbLongDateEntity.class));
-        assertThrows(UnsupportedOperationException.class, () -> PSC.deleteFrom("t", VerifyQbLongDateEntity.class));
-        assertThrows(UnsupportedOperationException.class, () -> NSC.update(VerifyQbLongDateEntity.class));
-        assertThrows(UnsupportedOperationException.class, () -> NSC.insert(new VerifyQbLongDateEntity()));
-        assertThrows(UnsupportedOperationException.class, () -> PSC.renderCondition(Filters.eq("id", 1), VerifyQbLongDateEntity.class));
-
-        // insert(Class)/select(..) succeed; the derived table "a b" is rejected by the factory's own into(..)/from(..) step.
-        assertThrows(IllegalArgumentException.class, () -> PSC.insertInto(VerifyQbBadTableEntity.class));
-        assertThrows(IllegalArgumentException.class, () -> PSC.selectFrom(VerifyQbBadTableEntity.class));
-        assertThrows(IllegalArgumentException.class, () -> PSC.count(VerifyQbBadTableEntity.class));
-
-        // update(Class)/deleteFrom(Class) also reject the derived table "a b" up front; previously they assigned
-        // it without validation and silently rendered invalid CQL.
-        assertThrows(IllegalArgumentException.class, () -> PSC.update(VerifyQbBadTableEntity.class));
-        assertThrows(IllegalArgumentException.class, () -> PSC.update(VerifyQbBadTableEntity.class, null));
-        assertThrows(IllegalArgumentException.class, () -> PSC.deleteFrom(VerifyQbBadTableEntity.class));
-        assertThrows(IllegalArgumentException.class, () -> NSC.update(VerifyQbBadTableEntity.class));
-        assertThrows(IllegalArgumentException.class, () -> NSC.deleteFrom(VerifyQbBadTableEntity.class));
+        assertThrows(IllegalArgumentException.class, () -> PSC.insertInto(BadTableEntity.class));
+        assertThrows(IllegalArgumentException.class, () -> PSC.selectFrom(BadTableEntity.class));
+        assertThrows(IllegalArgumentException.class, () -> PSC.count(BadTableEntity.class));
+        assertThrows(IllegalArgumentException.class, () -> PSC.update(BadTableEntity.class));
+        assertThrows(IllegalArgumentException.class, () -> PSC.update(BadTableEntity.class, null));
+        assertThrows(IllegalArgumentException.class, () -> PSC.deleteFrom(BadTableEntity.class));
+        assertThrows(IllegalArgumentException.class, () -> NSC.update(BadTableEntity.class));
+        assertThrows(IllegalArgumentException.class, () -> NSC.deleteFrom(BadTableEntity.class));
 
         assertEquals(before, counter.get());
 
-        // A successful factory still hands its live builder to the caller, whose build() releases it.
         final CqlBuilder builder = PSC.selectFrom(Account.class);
         assertEquals(before + 1, counter.get());
         builder.build();
         assertEquals(before, counter.get());
     }
 
-    // Updates and deletes
+    // ---- Builder lifecycle & state validation ----
 
-    /**
-     * A column DELETE whose {@code from(...)} was never called used to build as "DELETE FROM null ...", silently
-     * dropping the columns; it is now rejected like a SELECT without FROM. Whole-row {@code deleteFrom(...)} is unaffected.
-     */
     @Test
-    public void test_deleteColumns_withoutFrom_isRejectedInsteadOfDeleteFromNull() {
-        assertThrows(IllegalStateException.class, () -> PSC.delete("firstName").where(Filters.eq("id", 1)));
-        assertThrows(IllegalStateException.class, () -> PSC.delete("firstName").build());
-        assertThrows(IllegalStateException.class, () -> PSC.delete(Account.class).where(Filters.eq("id", 1)));
+    public void closedBuilderRejectsSubsequentCallsWithIllegalStateException() {
+        final CqlBuilder ttlBuilder = PSC.select("firstName").from("account");
+        ttlBuilder.build();
+        assertThrows(IllegalStateException.class, () -> ttlBuilder.usingTTL(1));
 
-        assertEquals("DELETE FROM account WHERE id = ?", PSC.deleteFrom("account").where(Filters.eq("id", 1)).build().query());
-        assertEquals("DELETE FROM account WHERE id = ?", PSC.deleteFrom(Account.class).where(Filters.eq("id", 1)).build().query());
-        assertEquals("DELETE FROM account", PSC.deleteFrom("account").build().query());
-    }
+        final CqlBuilder ifExistsBuilder = PSC.select("firstName").from("account");
+        ifExistsBuilder.build();
+        assertThrows(IllegalStateException.class, ifExistsBuilder::ifExists);
 
-    /**
-     * {@code deleteFrom(...)} already names the table, but a following {@code from(...)} was accepted: before any
-     * other clause it silently retargeted the statement, and after {@code where(...)} it appended a second statement
-     * ("DELETE FROM account WHERE id = ?DELETE FROM other"). It is now rejected and the builder is left usable.
-     */
-    @Test
-    public void test_deleteFrom_thenFrom_isRejected() {
-        final CqlBuilder afterWhere = PSC.deleteFrom("account").where(Filters.eq("id", 1));
-        assertThrows(IllegalStateException.class, () -> afterWhere.from("other"));
-        assertEquals("DELETE FROM account WHERE id = ?", afterWhere.build().query());
+        final CqlBuilder allowFilteringBuilder = PSC.select("firstName").from("account");
+        allowFilteringBuilder.build();
+        assertThrows(IllegalStateException.class, allowFilteringBuilder::allowFiltering);
 
-        final CqlBuilder beforeWhere = PSC.deleteFrom(Account.class);
-        assertThrows(IllegalStateException.class, () -> beforeWhere.from("other"));
-        assertThrows(IllegalStateException.class, () -> beforeWhere.from(Account.class));
-        assertThrows(IllegalStateException.class, () -> beforeWhere.from("other", Account.class));
-        assertThrows(IllegalStateException.class, () -> beforeWhere.from(N.asList("other")));
-        assertEquals("DELETE FROM account WHERE id = ?", beforeWhere.where(Filters.eq("id", 1)).build().query());
-
-        // A column DELETE still takes its table from from(...).
-        assertEquals("DELETE first_name FROM account WHERE id = ?", PSC.delete("firstName").from("account").where(Filters.eq("id", 1)).build().query());
+        final CqlBuilder batchBuilder = PSC.batchInsert(N.asList(N.asMap("id", 1), N.asMap("id", 2))).into("account");
+        batchBuilder.build();
+        assertThrows(IllegalStateException.class, () -> batchBuilder.into("account2"));
     }
 
     @Test
-    public void testNSC_deleteFrom_NullString() {
-        assertThrows(IllegalArgumentException.class, () -> NSC.deleteFrom((String) null));
+    public void insertSelectIsRejectedByEveryIntoOverloadWithoutMutatingSelect() {
+        final CqlBuilder byName = PSC.select("id");
+        assertThrows(IllegalStateException.class, () -> byName.into("archived_items"));
+        assertEquals("SELECT id FROM items", byName.from("items").build().query());
+
+        final CqlBuilder byClass = PSC.select("id");
+        assertThrows(IllegalStateException.class, () -> byClass.into(Account.class));
+        assertEquals("SELECT id FROM items", byClass.from("items").build().query());
+
+        final CqlBuilder byNameAndClass = PSC.select("id");
+        assertThrows(IllegalStateException.class, () -> byNameAndClass.into("archived_items", Account.class));
+        assertEquals("SELECT id FROM items", byNameAndClass.from("items").build().query());
     }
 
     @Test
-    public void testNSC_update_NullString() {
-        assertThrows(IllegalArgumentException.class, () -> NSC.update((String) null));
+    public void trailingClausesRejectUnsupportedStatementsMissingTableAndDuplicates() {
+        assertAll(() -> assertThrows(IllegalStateException.class, () -> PSC.insert("id").usingTTL(60)),
+                () -> assertThrows(IllegalStateException.class, () -> PSC.insert("id").ifNotExists()),
+                () -> assertThrows(IllegalStateException.class, () -> PSC.insert("id").onlyIf(Filters.isNull("name"))),
+                () -> assertThrows(IllegalStateException.class, () -> PSC.insert("value").into("items").onlyIf("value = 1")),
+                () -> assertThrows(IllegalStateException.class, () -> PSC.update("account").set("name").ifNotExists()),
+                () -> assertThrows(IllegalStateException.class, () -> PSC.select("id").from("account").ifExists()),
+                () -> assertEquals("IF conditions are valid only for UPDATE and DELETE statements",
+                        assertThrows(IllegalStateException.class, () -> PSC.select("id").from("t").onlyIf("a = 1")).getMessage()),
+                () -> assertThrows(IllegalStateException.class, () -> PSC.deleteFrom("account").allowFiltering()),
+                () -> assertThrows(IllegalStateException.class, () -> PSC.select("id").allowFiltering()),
+                () -> assertThrows(IllegalStateException.class, () -> PSC.delete("name").usingTimestamp("42")),
+                () -> assertThrows(IllegalStateException.class, () -> PSC.delete("name").onlyIf("name = 'old'")),
+                () -> assertThrows(IllegalStateException.class, () -> PSC.update("account").set("name").ifExists()),
+                () -> assertThrows(IllegalStateException.class, () -> PSC.deleteFrom("account").onlyIf("name = 'old'")),
+                () -> assertThrows(IllegalStateException.class, () -> PSC.insert("id").into("account").usingTTL(60).usingTTL(120)),
+                () -> assertThrows(IllegalStateException.class, () -> PSC.update("account").set("name").usingTimestamp("1").usingTimestamp("2")),
+                () -> assertThrows(IllegalStateException.class,
+                        () -> PSC.update("account").set("name").where(Filters.eq("id", 1)).ifExists().onlyIf("name = 'old'")),
+                () -> assertThrows(IllegalStateException.class, () -> PSC.insert("id").into("account").ifNotExists().ifNotExists()),
+                () -> assertThrows(IllegalStateException.class, () -> PSC.select("id").from("account").allowFiltering().allowFiltering()),
+                () -> assertThrows(IllegalStateException.class, () -> PSC.select("id").from("account").usingTTL(60)),
+                () -> assertThrows(IllegalStateException.class, () -> PSC.select("id").from("account").usingTimestamp("42")),
+                () -> assertThrows(IllegalStateException.class, () -> PSC.deleteFrom("account").usingTTL(60)),
+                () -> assertEquals("DELETE FROM account USING TIMESTAMP 42 WHERE id = ?",
+                        PSC.deleteFrom("account").usingTimestamp("42").where(Filters.eq("id", 1)).build().query()));
+
+        final CqlBuilder select = PSC.select("value").from("items").where(Filters.eq("value", 1));
+        assertThrows(IllegalStateException.class, () -> select.onlyIf(Filters.eq("value", 2)));
+        assertEquals("SELECT value FROM items WHERE value = ?", select.build().query());
+
+        final CqlBuilder update = PSC.update("items").set("value").where(Filters.eq("key", 1));
+        assertThrows(IllegalArgumentException.class, () -> update.onlyIf(Filters.gt("value", null)));
+        assertEquals("UPDATE items SET value = ? WHERE key = ?", update.build().query());
     }
 
-    // Queries and results
-
     @Test
-    public void testNSC_count_NullClass() {
-        assertThrows(IllegalArgumentException.class, () -> NSC.count((Class<?>) null));
-    }
-
-    @Test
-    public void testNSC_select_NullString() {
-        assertThrows(IllegalArgumentException.class, () -> NSC.select((String) null));
-    }
-
-    @Test
-    public void testOnlyIfRejectsMissingCondition() {
+    public void onlyIfRejectsMissingOrInvalidConditionsAtomically() {
         assertThrows(IllegalArgumentException.class, () -> PSC.update("account").set("name").where(Filters.eq("id", 1)).onlyIf((String) null));
         assertThrows(IllegalArgumentException.class, () -> PSC.update("account").set("name").where(Filters.eq("id", 1)).onlyIf("   "));
         assertThrows(IllegalArgumentException.class, () -> PSC.update("account").set("name").where(Filters.eq("id", 1)).onlyIf((Condition) null));
-    }
 
-    /**
-     * onlyIf(Condition) renders the IF clause atomically. appendCondition rejects the constructs CQL has no
-     * syntax for; without a rollback the half-emitted clause would remain and build() would silently return
-     * corrupt CQL such as "... IF ", "... IF s = ? AND " or "... IF s IN (?, ".
-     */
-    @Test
-    public void test_onlyIf_rejectedCondition_leavesBuilderUnchanged() {
         final String expected = "UPDATE account SET first_name = ? WHERE id = ?";
 
         final CqlBuilder afterBetween = PSC.update("account").set("firstName").where(Filters.eq("id", 1));
@@ -273,185 +211,63 @@ public class CqlBuilderValidationTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> afterNullInElement.onlyIf(Filters.in("status", N.asList("a", null))));
         assertEquals(expected, afterNullInElement.build().query());
 
-        // After a rejected onlyIf the builder is still usable: a valid IF clause renders normally,
-        // and no stale bind value was left behind by the rejected attempt.
         final CqlBuilder recovered = PSC.update("account").set("firstName").where(Filters.eq("id", 1));
         assertThrows(IllegalArgumentException.class, () -> recovered.onlyIf(Filters.between("age", 1, 2)));
         final SP recoveredSp = recovered.onlyIf(Filters.eq("status", "inactive")).build();
         assertEquals(expected + " IF status = ?", recoveredSp.query());
         assertEquals(2, recoveredSp.parameters().size());
-    }
 
-    @Test
-    public void test_onlyIf_rejectedCondition_restoresNamedParameterState() {
-        final CqlBuilder recovered = NSC.update("account").set(Map.of("name", "new")).where(Filters.eq("id", 1));
-        final Condition rejected = Filters.and(Filters.eq("status", "unused"), Filters.between("version", 1, 2));
-
-        assertThrows(IllegalArgumentException.class, () -> recovered.onlyIf(rejected));
-
-        final SP actual = recovered.onlyIf(Filters.eq("status", "old")).build();
-        final SP expected = NSC.update("account").set(Map.of("name", "new")).where(Filters.eq("id", 1)).onlyIf(Filters.eq("status", "old")).build();
-        assertEquals(expected.query(), actual.query());
-        assertEquals(expected.parameters(), actual.parameters());
+        final CqlBuilder namedRecovered = NSC.update("account").set(Map.of("name", "new")).where(Filters.eq("id", 1));
+        assertThrows(IllegalArgumentException.class,
+                () -> namedRecovered.onlyIf(Filters.and(Filters.eq("status", "unused"), Filters.between("version", 1, 2))));
+        final SP actual = namedRecovered.onlyIf(Filters.eq("status", "old")).build();
+        final SP expectedNamed = NSC.update("account").set(Map.of("name", "new")).where(Filters.eq("id", 1)).onlyIf(Filters.eq("status", "old")).build();
+        assertEquals(expectedNamed.query(), actual.query());
+        assertEquals(expectedNamed.parameters(), actual.parameters());
         assertEquals(Map.of(0, "name", 1, "id", 2, "status"), ParsedCql.parse(actual.query()).namedParameters());
-    }
 
-    /**
-     * {@code renderCondition(cond, null)} is a documented null-as-default: without an entity class the
-     * property names are still normalized by the DSL's naming policy, only the entity-based
-     * column mapping is skipped. A null condition remains an illegal argument.
-     */
-    @Test
-    public void test_renderCondition_nullEntityClass_isAccepted() {
-        final String cql = PSC.renderCondition(Filters.eq("firstName", "John"), null).build().query();
-        assertTrue(cql.contains("first_name"), cql);
-        assertTrue(cql.contains("?"), cql);
+        final CqlBuilder stringUpdate = PSC.update("account").set("firstName").where(Filters.eq("id", 1));
+        assertThrows(IllegalArgumentException.class, () -> stringUpdate.onlyIf("/* c */"));
+        assertEquals("UPDATE account SET first_name = ? WHERE id = ? IF status = 1", stringUpdate.onlyIf("status = 1").build().query());
 
-        assertEquals("firstName = :firstName", NSB.renderCondition(Filters.eq("firstName", "John"), null).build().query().trim());
-
-        assertThrows(IllegalArgumentException.class, () -> PSC.renderCondition(null, null));
-    }
-
-    /** Cassandra CQL has no subqueries; both positional and named builders must fail fast. */
-    @Test
-    public void test_subQuery_isRejected() {
-        final Condition cond = Filters.in("id", Filters.subQuery("account", N.asList("id"), Filters.eq("lastName", "Smith")));
-        assertThrows(IllegalArgumentException.class, () -> PSC.select("firstName").from("account").where(cond).build());
-
-        final Condition namedCond = Filters.in("id", Filters.subQuery("account", N.asList("id"), Filters.eq("lastName", "Smith")));
-        assertThrows(IllegalArgumentException.class, () -> NSC.select("firstName").from("account").where(namedCond).build());
+        final CqlBuilder stringDelete = PSC.deleteFrom("account").where(Filters.eq("id", 1));
+        assertThrows(IllegalArgumentException.class, () -> stringDelete.onlyIf("-- c"));
+        assertEquals("DELETE FROM account WHERE id = ?", stringDelete.build().query());
     }
 
     @Test
-    public void test_subQuery_withNullCondition_isRejected() {
-        final Condition cond = Filters.in("id", Filters.subQuery("account", N.asList("id"), (Condition) null));
-        assertThrows(IllegalArgumentException.class, () -> PSC.select("firstName").from("account").where(cond).build());
-    }
-
-    // Resource lifecycle
-
-    /**
-     * Regression guard for {@code assertNotClosed}: after {@code build()} releases the internal
-     * buffer, calling clause methods must throw IllegalStateException (not NullPointerException).
-     */
-    @Test
-    public void test_builder_usedAfterBuild_throwsIllegalStateException() {
-        final CqlBuilder ttlBuilder = PSC.select("firstName").from("account");
-        ttlBuilder.build();
-        assertThrows(IllegalStateException.class, () -> ttlBuilder.usingTTL(1));
-
-        final CqlBuilder ifExistsBuilder = PSC.select("firstName").from("account");
-        ifExistsBuilder.build();
-        assertThrows(IllegalStateException.class, ifExistsBuilder::ifExists);
-
-        final CqlBuilder allowFilteringBuilder = PSC.select("firstName").from("account");
-        allowFilteringBuilder.build();
-        assertThrows(IllegalStateException.class, allowFilteringBuilder::allowFiltering);
-    }
-
-    // Additional contracts
-
-    /** BETWEEN is SQL syntax, not a Cassandra CQL relation. */
-    @Test
-    public void test_between_namedParams_areRejected() {
-        assertThrows(IllegalArgumentException.class, () -> NSC.select("firstName").from("account").where(Filters.between("o.orderDate", "a", "b")).build());
-        assertThrows(IllegalArgumentException.class, () -> NSC.select("id").from("account").where(Filters.between("age", 18, 65)).build());
-    }
-
-    @Test
-    public void testComposableCellPredicatesAreRejected() {
-        final IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
-                () -> PSC.select("id").from("account").where(Filters.not(Filters.eq("status", "X"))));
-
-        assertTrue(error.getMessage().contains("does not support composable predicate"), error.getMessage());
-    }
-
-    /**
-     * A FROM rejected while rendering the staged columns must leave the builder as it was: no partial
-     * "DELETE ..." text, no FROM flag, and no entity mapping installed by {@code from(Class)} /
-     * {@code from(String, Class)} (they used to call {@code setEntityClass} before the rendering that failed).
-     */
-    @Test
-    public void test_from_rejectedColumn_leavesBuilderUnchanged() throws Exception {
+    public void fromRollbackDerivedTableIntoAndProtectedHooksMaintainState() throws Exception {
         final CqlBuilder deleteBuilder = PSC.delete("first--name");
-
         assertThrows(IllegalArgumentException.class, () -> deleteBuilder.from(Account.class));
         assertNull(entityClassOf(deleteBuilder));
         assertThrows(IllegalArgumentException.class, () -> deleteBuilder.from("account", Account.class));
         assertNull(entityClassOf(deleteBuilder));
-        // Still no FROM: a retry fails on the column again (not on "from() has already been called"), and build()
-        // reports the missing FROM instead of returning a truncated statement.
         assertThrows(IllegalArgumentException.class, () -> deleteBuilder.from("account"));
         assertThrows(IllegalStateException.class, deleteBuilder::build);
 
         final CqlBuilder selectBuilder = PSC.select("first--name");
-
         assertThrows(IllegalArgumentException.class, () -> selectBuilder.from(Account.class));
         assertNull(entityClassOf(selectBuilder));
         assertThrows(IllegalArgumentException.class, () -> selectBuilder.from("account", Account.class));
         assertNull(entityClassOf(selectBuilder));
-    }
 
-    /**
-     * abacus-query 4.9.3 added {@code from(builder, alias)} (derived table), which rendered
-     * {@code SELECT * FROM (SELECT ...) u} — CQL has neither sub-queries in FROM nor table aliases. It is rejected
-     * without consuming the child builder, and the rejected call leaves the outer builder usable.
-     */
-    @Test
-    public void test_fromDerivedTable_isRejected() {
         final CqlBuilder child = PSC.select("id").from("users").where(Filters.eq("id", 1));
         final CqlBuilder outer = PSC.select("*");
-
         assertThrows(IllegalArgumentException.class, () -> outer.from(child, "u"));
-
         assertEquals("SELECT id FROM users WHERE id = ?", child.build().query());
         assertEquals("SELECT * FROM users", outer.from("users").build().query());
 
-        // Builder state is still checked first.
         final CqlBuilder closed = PSC.select("id").from("users");
         closed.build();
         assertThrows(IllegalStateException.class, () -> closed.from(PSC.select("id"), "u"));
         assertThrows(IllegalStateException.class, () -> PSC.update("account").from(PSC.select("id"), "u"));
-    }
 
-    /**
-     * {@code into(String, Class)} applies the same single-table check as {@code into(String)}; with abacus-query
-     * 4.9.3 it rendered {@code INSERT INTO account a (...)}. A rejected call leaves the builder usable.
-     */
-    @Test
-    public void test_intoTableNameAndEntityClass_rejectsAlias() {
-        final CqlBuilder builder = PSC.insert("firstName");
-        assertThrows(IllegalArgumentException.class, () -> builder.into("account a", Account.class));
-        assertEquals("INSERT INTO account (first_name) VALUES (?)", builder.into("account", Account.class).build().query());
-
+        final CqlBuilder insert = PSC.insert("firstName");
+        assertThrows(IllegalArgumentException.class, () -> insert.into("account a", Account.class));
+        assertEquals("INSERT INTO account (first_name) VALUES (?)", insert.into("account", Account.class).build().query());
         assertThrows(IllegalArgumentException.class, () -> PSC.insert("firstName").into((Class<?>) null));
         assertThrows(IllegalStateException.class, () -> PSC.update("account").into(Account.class));
-    }
 
-    /**
-     * abacus-query 4.9.4 rejects a comment-only raw expression, but {@code onlyIf(String)} had already emitted
-     * " IF ": build() returned "... IF " and a retry produced "IF  IF ...". The call is now atomic.
-     */
-    @Test
-    public void test_onlyIfString_rejectedExpression_leavesBuilderUnchanged() {
-        final CqlBuilder builder = PSC.update("account").set("firstName").where(Filters.eq("id", 1));
-
-        assertThrows(IllegalArgumentException.class, () -> builder.onlyIf("/* c */"));
-        assertEquals("UPDATE account SET first_name = ? WHERE id = ? IF status = 1", builder.onlyIf("status = 1").build().query());
-
-        final CqlBuilder unchanged = PSC.deleteFrom("account").where(Filters.eq("id", 1));
-        assertThrows(IllegalArgumentException.class, () -> unchanged.onlyIf("-- c"));
-        assertEquals("DELETE FROM account WHERE id = ?", unchanged.build().query());
-    }
-
-    /**
-     * The protected rendering hooks reject a {@code null} argument with {@link IllegalArgumentException}
-     * (not a bare NullPointerException), matching the public entry points ({@code onlyIf(Condition)},
-     * {@code renderCondition}, {@code from(...)}) and the parent builder's hook contract. The rejected call
-     * leaves the builder usable.
-     */
-    @Test
-    public void test_protectedHooks_nullArgument_throwIAE() {
         final CqlBuilder conditionBuilder = PSC.select("id").from("account");
         assertThrows(IllegalArgumentException.class, () -> conditionBuilder.appendCondition(null));
         assertEquals("SELECT id FROM account", conditionBuilder.build().query());
@@ -460,106 +276,184 @@ public class CqlBuilderValidationTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> fromBuilder.appendOperationBeforeFrom(null));
         assertEquals("SELECT id FROM account", fromBuilder.from("account").build().query());
 
-        // State is still checked before the argument: an UPDATE builder reports IllegalStateException.
         final CqlBuilder updateBuilder = PSC.update("account").set("firstName");
         assertThrows(IllegalStateException.class, () -> updateBuilder.appendOperationBeforeFrom(null));
         updateBuilder.build();
     }
 
+    // ---- Diagnostics, aliases & table references ----
+
     @Test
-    public void testReturnNotNull() {
-        // createInstance() is exercised via every public factory; verify the chain returns a usable
-        // builder (the build() result is non-null and yields a non-null query string).
-        assertNotNull(NSB.select("a").from("t").build());
-        assertNotNull(NSB.select("a").from("t").build().query());
-        assertNotNull(PSB.select("a").from("t").build().query());
-        assertNotNull(NAC.select("a").from("t").build().query());
-        assertNotNull(PAC.select("a").from("t").build().query());
-        assertNotNull(PLC.select("a").from("t").build().query());
-        assertNotNull(NLC.select("a").from("t").build().query());
-        assertNotNull(ACCB.select("a").from("t").build().query());
+    public void diagnosticsIdentifyInvalidExpressionsDuplicateColumnsAndPrimaryKeyWrites() {
+        final IllegalArgumentException blank = assertThrows(IllegalArgumentException.class, () -> PSC.update("t").set("  "));
+        assertTrue(blank.getMessage().contains("SET expression"), blank::getMessage);
+
+        final IllegalArgumentException duplicate = assertThrows(IllegalArgumentException.class, () -> PSC.insert("firstName", "first_name").into("t").build());
+        assertTrue(duplicate.getMessage().contains("Duplicate CQL column"), duplicate::getMessage);
+
+        final IllegalArgumentException key = assertThrows(IllegalArgumentException.class, () -> PSC.delete("id").from(Keyed.class).build());
+        assertTrue(key.getMessage().contains("Cannot modify a primary-key column"), key::getMessage);
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = { "", " ", "a\"b", "a`b", "a\rb", "a\nb", "a--b", "a/*b", "a*/b" })
+    public void unsafeColumnAliasesAreRejectedBeforeRendering(final String alias) {
+        assertThrows(IllegalArgumentException.class, () -> PSC.select(Collections.singletonMap("value", alias)).from("items").build());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "1items", "_items", "1ks.items", "ks.1items", "ks._items" })
+    public void unquotedTablePartsMustStartWithALetter(final String tableName) {
+        final CqlBuilder select = PSC.select("id");
+        assertThrows(IllegalArgumentException.class, () -> select.from(tableName));
+        assertEquals("SELECT id FROM items", select.from("items").build().query());
+
+        final CqlBuilder insert = PSC.insert("id");
+        assertThrows(IllegalArgumentException.class, () -> insert.into(tableName));
+        assertEquals("INSERT INTO items (id) VALUES (?)", insert.into("items").build().query());
+
+        assertThrows(IllegalArgumentException.class, () -> PSC.update(tableName));
+        assertThrows(IllegalArgumentException.class, () -> PSC.deleteFrom(tableName));
     }
 
     @Test
-    public void test_tableAliases_areRejectedButNullAliasIsAccepted() {
-        assertThrows(IllegalArgumentException.class, () -> PSC.selectFrom(Users.class, "u"));
-        assertThrows(IllegalArgumentException.class, () -> PSC.select("id").from(Users.class, "u"));
-        assertThrows(IllegalArgumentException.class, () -> PSC.select("id").from("account a"));
-        assertThrows(IllegalArgumentException.class, () -> PSC.select("id").from("account AS a"));
-        assertThrows(IllegalArgumentException.class, () -> PSC.select("id").from("account a", Account.class));
-        assertThrows(IllegalArgumentException.class, () -> PSC.select("id").from(new String[] { "account", "other_account" }));
-        assertThrows(IllegalArgumentException.class, () -> PSC.select("id").from("account", "other_account"));
-        assertThrows(IllegalArgumentException.class, () -> PSC.select("id").from(N.asList("account", "other_account")));
-        assertThrows(IllegalArgumentException.class, () -> PSC.select("id").from("account, other_account"));
-        assertThrows(IllegalArgumentException.class, () -> PSC.select("id").from("account JOIN other_account ON account.id = other_account.id"));
-        assertThrows(IllegalArgumentException.class, () -> PSC.select("id").from("(SELECT id FROM account) nested"));
-        assertThrows(IllegalArgumentException.class, () -> PSC.delete("name").from("account a"));
-        assertThrows(IllegalArgumentException.class, () -> PSC.insert("id").into("account a"));
-        assertThrows(IllegalArgumentException.class, () -> PSC.update("account a"));
-        assertThrows(IllegalArgumentException.class, () -> PSC.deleteFrom("account a"));
+    public void tableReferenceRulesAcceptValidIdentifiersAndRejectAliasesMultiTablesAndInvalidChars() {
+        assertEquals("SELECT id FROM item_2", PSC.select("id").from("item_2").build().query());
+        assertEquals("SELECT id FROM ks_2.item_2", PSC.select("id").from("ks_2.item_2").build().query());
 
-        final String emptyQuotedTable = String.valueOf('"') + '"';
-        final String unclosedQuotedTable = String.valueOf('"') + "account";
-        assertThrows(IllegalArgumentException.class, () -> PSC.select("id").from(emptyQuotedTable));
-        assertThrows(IllegalArgumentException.class, () -> PSC.select("id").from(unclosedQuotedTable));
-
-        final String cql = PSC.selectFrom(Users.class, (String) null).build().query();
-        assertTrue(cql.contains("FROM simplex.users"), cql);
-        assertFalse(cql.contains("simplex.users u"), cql);
-
-        final String quotedTable = '"' + "key space" + '"' + "." + '"' + "user table" + '"';
+        final String quotedTable = "\"key space\".\"user table\"";
         assertEquals("SELECT id FROM " + quotedTable, PSC.select("id").from(quotedTable).build().query());
         assertEquals("SELECT id FROM simplex . users", PSC.select("id").from("simplex . users").build().query());
+
+        final String nullAlias = PSC.selectFrom(Users.class, (String) null).build().query();
+        assertTrue(nullAlias.contains("FROM simplex.users") && !nullAlias.contains("simplex.users u"), nullAlias);
+
+        final IllegalArgumentException trailingDot = assertThrows(IllegalArgumentException.class, () -> PSC.select("id").from("users."));
+        assertEquals(
+                "expr must be one CQL table name (optionally keyspace-qualified); aliases, joins, subqueries, and multiple tables are not supported: users.",
+                trailingDot.getMessage());
+
+        assertAll(() -> assertThrows(IllegalArgumentException.class, () -> PSC.selectFrom(Users.class, "u")),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.select("id").from(Users.class, "u")),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.select("id").from("account a")),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.select("id").from("account AS a")),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.select("id").from("account a", Account.class)),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.select("id").from(new String[] { "account", "other_account" })),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.select("id").from("account", "other_account")),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.select("id").from(N.asList("account", "other_account"))),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.select("id").from("account, other_account")),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.select("id").from("account JOIN other_account ON account.id = other_account.id")),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.select("id").from("(SELECT id FROM account) nested")),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.delete("name").from("account a")),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.insert("id").into("account a")),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.update("account a")),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.deleteFrom("account a")),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.select("id").from("\"\"")),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.select("id").from("\"account")),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.select("value").from("~ab")),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.select("value").from("a~b")),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.select("value").from("a b")),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.insert("value").into("a.")));
     }
 
-    /** Regression guard for operation-specific trailing clauses and required FROM/INTO ordering. */
+    // ---- Mapped @Column quote and semicolon validation ----
+
     @Test
-    public void testTrailingClausesRejectInvalidOperationOrMissingTable() {
-        assertThrows(IllegalStateException.class, () -> PSC.insert("id").usingTTL(60));
-        assertThrows(IllegalStateException.class, () -> PSC.insert("id").ifNotExists());
-        assertThrows(IllegalStateException.class, () -> PSC.insert("id").onlyIf(Filters.isNull("name")));
-        assertThrows(IllegalStateException.class, () -> PSC.update("account").set("name").ifNotExists());
-        assertThrows(IllegalStateException.class, () -> PSC.select("id").from("account").ifExists());
-        assertThrows(IllegalStateException.class, () -> PSC.deleteFrom("account").allowFiltering());
-        assertThrows(IllegalStateException.class, () -> PSC.select("id").allowFiltering());
-        assertThrows(IllegalStateException.class, () -> PSC.delete("name").usingTimestamp("42"));
-        assertThrows(IllegalStateException.class, () -> PSC.delete("name").onlyIf("name = 'old'"));
-        assertThrows(IllegalStateException.class, () -> PSC.update("account").set("name").ifExists());
-        assertThrows(IllegalStateException.class, () -> PSC.deleteFrom("account").onlyIf("name = 'old'"));
+    public void mappedColumnWithUnclosedQuoteIsRejectedInEveryStatementKind() {
+        final Class<?> c = QuoteColumnEntity.class;
+        final List<Supplier<Object>> statements = List.of(() -> PSC.selectFrom(c).build(), () -> PSC.selectFrom(c).build(), () -> PSC.select(c).from(c).build(),
+                () -> PSC.select(c).from("t").build(), () -> PSC.select(c).from("t", c).build(), () -> PSC.select(c, Set.of("id")).from(c).build(),
+                () -> PSC.select("id").from(c).where(Filters.eq("x", 1)).build(),
+                () -> PSC.select("id").from(c).where(Filters.eq("id", 1)).orderBy("x").build(), () -> PSC.insertInto(c).build(),
+                () -> PSC.insert(quoteEntity("1")).into(c).usingTTL(60).usingTimestamp(5).build(),
+                () -> PSC.batchInsert(List.of(quoteEntity("1"), quoteEntity("2"))).into(c).usingTTL(60).build(),
+                () -> PSC.update(c).where(Filters.eq("id", 1)).build(), () -> PSC.update(c).set("x").where(Filters.eq("id", 1)).build(),
+                () -> PSC.update("t", c).set("x").where(Filters.eq("id", 1)).build(), () -> PSC.update("t").set(c).where(Filters.eq("id", 1)).build(),
+                () -> PSC.update(c).set("other").where(Filters.eq("id", 1)).onlyIf(Filters.eq("x", 2)).build(),
+                () -> PSC.delete(c).from(c).where(Filters.eq("id", 1)).build(), () -> PSC.deleteFrom(c).where(Filters.eq("x", 1)).build(),
+                () -> NSC.selectFrom(c).where(Filters.eq("id", 1)).build());
+
+        for (int i = 0; i < statements.size(); i++) {
+            final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, statements.get(i)::get, "statement #" + i);
+            assertTrue(e.getMessage().contains("unclosed CQL string literal"), "statement #" + i + ": " + e.getMessage());
+        }
+
+        assertAll(
+                () -> assertEquals("SELECT id AS \"id\", \"it's\" AS \"x\" FROM quoted_identifier_column_entity",
+                        PSC.selectFrom(QuotedIdentifierColumnEntity.class).build().query()),
+                () -> assertEquals("UPDATE quoted_identifier_column_entity SET \"it's\" = ? WHERE id = ?",
+                        PSC.update(QuotedIdentifierColumnEntity.class).where(Filters.eq("id", 1)).build().query()));
     }
 
     @Test
-    public void testTrailingClausesRejectDuplicates() {
-        assertThrows(IllegalStateException.class, () -> PSC.insert("id").into("account").usingTTL(60).usingTTL(120));
-        assertThrows(IllegalStateException.class, () -> PSC.update("account").set("name").usingTimestamp("1").usingTimestamp("2"));
-        assertThrows(IllegalStateException.class, () -> PSC.update("account").set("name").where(Filters.eq("id", 1)).ifExists().onlyIf("name = 'old'"));
-        assertThrows(IllegalStateException.class, () -> PSC.insert("id").into("account").ifNotExists().ifNotExists());
-        assertThrows(IllegalStateException.class, () -> PSC.select("id").from("account").allowFiltering().allowFiltering());
+    public void mappedQuotedColumnFailuresAreLocalAndEmptyQuotedIdentifiersRenderUnchanged() {
+        final IllegalArgumentException full = assertThrows(IllegalArgumentException.class, () -> PSC.selectFrom(OpenIdentifierEntity.class).build());
+        assertTrue(full.getMessage().contains("unclosed CQL quoted identifier"), full.getMessage());
+
+        final CqlBuilder select = PSC.select("id").from(OpenIdentifierEntity.class);
+        final IllegalArgumentException predicate = assertThrows(IllegalArgumentException.class, () -> select.where(Filters.eq("broken", "bad")));
+        assertTrue(predicate.getMessage().contains("unclosed CQL quoted identifier"), predicate.getMessage());
+        final SP result = select.where(Filters.eq("id", "ok")).build();
+        assertEquals("SELECT id AS \"id\" FROM open_identifier_entity WHERE id = ?", result.query());
+        assertEquals(List.of("ok"), result.parameters());
+
+        assertThrows(IllegalArgumentException.class, () -> PSC.select(OpenQuoteEntity.class).from("t").build());
+        assertEquals("SELECT \"\" AS \"label\" FROM t", PSC.select(EmptyQuoteEntity.class).from("t").build().query());
+
+        assertThrows(IllegalArgumentException.class, () -> PSC.delete("label").from(OpenQuoteEntity.class).build());
+        assertEquals("DELETE \"\" FROM empty_quote_entity", PSC.delete("label").from(EmptyQuoteEntity.class).build().query());
     }
 
     @Test
-    public void testUsingOptionsRejectUnsupportedStatementTypes() {
-        assertThrows(IllegalStateException.class, () -> PSC.select("id").from("account").usingTTL(60));
-        assertThrows(IllegalStateException.class, () -> PSC.select("id").from("account").usingTimestamp("42"));
-        assertThrows(IllegalStateException.class, () -> PSC.deleteFrom("account").usingTTL(60));
-
-        assertEquals("DELETE FROM account USING TIMESTAMP 42 WHERE id = ?",
-                PSC.deleteFrom("account").usingTimestamp("42").where(Filters.eq("id", 1)).build().query());
+    public void columnsWithTopLevelSemicolonAreRejected() {
+        final List<Map<String, Object>> badRows = List.of(Map.of("a;b", 1), Map.of("a;b", 2));
+        assertAll(() -> assertThrows(IllegalArgumentException.class, () -> PSC.batchInsert(badRows).into("t").usingTTL(5)),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.batchInsert(badRows).into("t").ifNotExists()),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.insert(Map.of("a;b", 1)).into("t")),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.insert("a;b").into("t")),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.select("a;b").from("t")),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.select("a", "b;c").from("t")),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.delete("a;b").from("t")),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.update("t").set("a;b").where(Filters.eq("id", 1))),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.select("a").from("t").where(Filters.eq("a;b", 1))),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.select("a").from("t").orderBy("a;b")),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.selectFrom(SemicolonColumnEntity.class)),
+                () -> assertThrows(IllegalArgumentException.class, () -> NSC.selectFrom(SemicolonColumnEntity.class)),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.insert(SemicolonColumnEntity.class).into(SemicolonColumnEntity.class)));
     }
 
-    // ---- slice Q (2026-09-27): abacus-query 4.9.4 column-DELETE regression and FROM atomicity ----
+    // ---- Helpers & fixtures ----
+
+    static Stream<Arguments> allDsls() {
+        return Stream.of(Arguments.of("NSB", NSB), Arguments.of("NSC", NSC), Arguments.of("NAC", NAC), Arguments.of("NLC", NLC), Arguments.of("PSB", PSB),
+                Arguments.of("PSC", PSC), Arguments.of("PAC", PAC), Arguments.of("PLC", PLC), Arguments.of("SCCB", SCCB), Arguments.of("ACCB", ACCB),
+                Arguments.of("LCCB", LCCB));
+    }
 
     private static Object entityClassOf(final CqlBuilder builder) throws Exception {
-        final java.lang.reflect.Field field = com.landawn.abacus.query.AbstractQueryBuilder.class.getDeclaredField("_entityClass");
+        final Field field = AbstractQueryBuilder.class.getDeclaredField("_entityClass");
         field.setAccessible(true);
         return field.get(builder);
     }
 
-    /** Bean whose metadata cannot be loaded (a LocalDate with the "long" date format), so setEntityClass fails. */
-    public static class VerifyQbLongDateEntity {
+    private static QuoteColumnEntity quoteEntity(final String id) {
+        final QuoteColumnEntity entity = new QuoteColumnEntity();
+        entity.setId(id);
+        entity.setX("v" + id);
+        return entity;
+    }
+
+    public static class Keyed {
+        @Id
+        public long id;
+        public String name;
+    }
+
+    public static class LongDateFormatEntity {
         private long id;
-        @com.landawn.abacus.annotation.JsonXmlField(dateFormat = "long")
-        private java.time.LocalDate day;
+        @JsonXmlField(dateFormat = "long")
+        private LocalDate day;
 
         public long getId() {
             return id;
@@ -569,18 +463,17 @@ public class CqlBuilderValidationTest extends TestBase {
             this.id = id;
         }
 
-        public java.time.LocalDate getDay() {
+        public LocalDate getDay() {
             return day;
         }
 
-        public void setDay(final java.time.LocalDate day) {
+        public void setDay(final LocalDate day) {
             this.day = day;
         }
     }
 
-    /** Valid bean whose derived table name is not one CQL table, so only the factory's later into(..)/from(..) step fails. */
-    @com.landawn.abacus.annotation.Table(name = "a b")
-    public static class VerifyQbBadTableEntity {
+    @Table(name = "a b")
+    public static class BadTableEntity {
         private long id;
         private String name;
 
@@ -598,6 +491,107 @@ public class CqlBuilderValidationTest extends TestBase {
 
         public void setName(final String name) {
             this.name = name;
+        }
+    }
+
+    public static class QuoteColumnEntity {
+        @Id
+        private String id;
+        @Column("it's")
+        private String x;
+
+        public String getId() {
+            return id;
+        }
+
+        public void setId(final String id) {
+            this.id = id;
+        }
+
+        public String getX() {
+            return x;
+        }
+
+        public void setX(final String x) {
+            this.x = x;
+        }
+    }
+
+    public static class QuotedIdentifierColumnEntity {
+        @Id
+        private String id;
+        @Column("\"it's\"")
+        private String x;
+
+        public String getId() {
+            return id;
+        }
+
+        public void setId(final String id) {
+            this.id = id;
+        }
+
+        public String getX() {
+            return x;
+        }
+
+        public void setX(final String x) {
+            this.x = x;
+        }
+    }
+
+    public static class OpenIdentifierEntity {
+        public String id;
+        @Column("\"open")
+        public String broken;
+    }
+
+    public static class OpenQuoteEntity {
+        @Column("\"unterminated")
+        private String label;
+
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(final String label) {
+            this.label = label;
+        }
+    }
+
+    public static class EmptyQuoteEntity {
+        @Column("\"\"")
+        private String label;
+
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(final String label) {
+            this.label = label;
+        }
+    }
+
+    public static class SemicolonColumnEntity {
+        @Id
+        private String id;
+        @Column("a;b")
+        private String ab;
+
+        public String getId() {
+            return id;
+        }
+
+        public void setId(final String id) {
+            this.id = id;
+        }
+
+        public String getAb() {
+            return ab;
+        }
+
+        public void setAb(final String ab) {
+            this.ab = ab;
         }
     }
 }

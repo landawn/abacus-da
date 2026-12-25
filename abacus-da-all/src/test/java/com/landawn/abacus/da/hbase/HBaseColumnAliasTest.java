@@ -4,6 +4,7 @@
 
 package com.landawn.abacus.da.hbase;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -17,6 +18,7 @@ import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -30,11 +32,17 @@ import org.apache.hadoop.hbase.client.Connection;
 import org.apache.hadoop.hbase.client.Result;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 
 import com.landawn.abacus.annotation.Column;
+import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.da.hbase.annotation.ColumnFamily;
 import com.landawn.abacus.util.HBaseColumn;
 import com.landawn.abacus.util.NamingPolicy;
+
+import lombok.AllArgsConstructor;
+import lombok.Data;
+import lombok.NoArgsConstructor;
 
 /** The entity reader must recover every unambiguous cell written by the entity writer. */
 class HBaseColumnAliasTest {
@@ -476,6 +484,254 @@ class HBaseColumnAliasTest {
         assertEquals(new ComputedView("sibling"), HBaseExecutor.toEntity(row, ComputedView.class));
     }
 
+    // --- Cross-family & same-family naming-variant routing ---
+
+    @Test
+    void namingVariantQualifierClaimedInAnotherFamilyIsStillReadBack() {
+        final CrossFamilyColumnEntity source = new CrossFamilyColumnEntity("r1", "legacy", "first");
+        assertAll(Arrays.stream(NamingPolicy.values()).map(policy -> (Executable) () -> {
+            final CrossFamilyColumnEntity back = roundTrip(source, CrossFamilyColumnEntity.class, policy);
+            assertEquals("legacy", back.getLegacyName(), policy.name());
+            assertEquals("first", back.getFirstName(), policy.name());
+        }));
+    }
+
+    @Test
+    void namingVariantFamilyClaimedByEarlierExplicitFamilyOrNestedBeanIsStillReadBack() {
+        final CrossFamilyScalarEntity scalar = new CrossFamilyScalarEntity("r2", "o", "a@b.c");
+        final CrossFamilyNestedEntity nested = new CrossFamilyNestedEntity("r3", new FirstNameBean("John"), "John Smith");
+
+        assertAll(Arrays.stream(NamingPolicy.values()).flatMap(policy -> Arrays.stream(new Executable[] { () -> {
+            final CrossFamilyScalarEntity back = roundTrip(scalar, CrossFamilyScalarEntity.class, policy);
+            assertEquals("o", back.getOther(), policy.name());
+            assertEquals("a@b.c", back.getEmailAddress(), policy.name());
+        }, () -> {
+            final CrossFamilyNestedEntity back = roundTrip(nested, CrossFamilyNestedEntity.class, policy);
+            assertEquals("John Smith", back.getFullName(), policy.name());
+            assertNotNull(back.getPrimary(), policy.name());
+            assertEquals("John", back.getPrimary().getFirstName(), policy.name());
+        } })));
+    }
+
+    @Test
+    void namingVariantQualifierNeverDisplacesExplicitColumnOrNestedCellOfSameFamily() {
+        final SameFamilyColumnEntity explicit = HBaseExecutor.toEntity(rowOf("r4", "cf", "first_name", "explicit", "firstName", "camel"),
+                SameFamilyColumnEntity.class);
+        assertAll(() -> assertEquals("explicit", explicit.getLegacyName()), () -> assertEquals("camel", explicit.getFirstName()));
+
+        final NestedQualifierEntity source = new NestedQualifierEntity("r5", "l", new SnakeNamedBean("nested", "x"), "top");
+        assertAll(Arrays.stream(new NamingPolicy[] { NamingPolicy.CAMEL_CASE, NamingPolicy.NO_CHANGE }).map(policy -> (Executable) () -> {
+            final NestedQualifierEntity back = roundTrip(source, NestedQualifierEntity.class, policy);
+            assertEquals("l", back.getLegacy(), policy.name());
+            assertEquals("top", back.getUserName(), policy.name());
+            assertEquals("nested", back.getInner().getUser_name(), policy.name());
+            assertEquals("x", back.getInner().getA(), policy.name());
+        }));
+    }
+
+    @Test
+    void scalarFamilyVariantDoesNotDisplaceOnlyEntryOrRoutingBetweenNestedBeans() {
+        final OnlyFallbackNestedEntity source = new OnlyFallbackNestedEntity("v1", new PersonName("John", "Smith", "js"), "p1", "p2", "info");
+        final OnlyFallbackNestedLateEntity late = new OnlyFallbackNestedLateEntity("v2", "p0", "info", new PersonName("Ann", "Lee", "al"), "p1", "p2");
+
+        assertAll(Arrays.stream(NamingPolicy.values()).flatMap(policy -> Arrays.stream(new Executable[] { () -> {
+            final OnlyFallbackNestedEntity back = roundTrip(source, OnlyFallbackNestedEntity.class, policy);
+            assertNotNull(back.getX(), policy.name());
+            assertEquals("John", back.getX().getFirstName(), policy.name());
+            assertEquals("Smith", back.getX().getLastName(), policy.name());
+            assertEquals("js", back.getX().getUserName(), policy.name());
+            assertEquals("p1", back.getP1(), policy.name());
+            assertEquals("p2", back.getP2(), policy.name());
+        }, () -> {
+            final OnlyFallbackNestedLateEntity back = roundTrip(late, OnlyFallbackNestedLateEntity.class, policy);
+            assertNotNull(back.getX(), policy.name());
+            assertEquals("Ann", back.getX().getFirstName(), policy.name());
+            assertEquals("al", back.getX().getUserName(), policy.name());
+            assertEquals("p0", back.getP0(), policy.name());
+        } })));
+
+        final TwoNestedBeansEntity two = new TwoNestedBeansEntity("v3", new SnakeNamedBean("first-un", "first-a"), new PersonName("Bob", "Ray", "second-un"),
+                "info");
+        assertAll(Arrays.stream(new NamingPolicy[] { NamingPolicy.CAMEL_CASE, NamingPolicy.NO_CHANGE }).map(policy -> (Executable) () -> {
+            final TwoNestedBeansEntity back = roundTrip(two, TwoNestedBeansEntity.class, policy);
+            assertEquals("first-un", back.getFirst().getUser_name(), policy.name());
+            assertEquals("first-a", back.getFirst().getA(), policy.name());
+            assertEquals("second-un", back.getSecond().getUserName(), policy.name());
+            assertEquals("Bob", back.getSecond().getFirstName(), policy.name());
+            assertEquals("info", back.getInfoData(), policy.name());
+        }));
+    }
+
+    @Test
+    void columnPropertyAndNestedBeanWithoutFixedFamilyReadBackUnderRegisteredFamilyVariant() {
+        final ColumnVariantEntity column = new ColumnVariantEntity("c2", "o", "un");
+        final NestedVariantEntity nested = new NestedVariantEntity("c3", "o", new PersonName("John", "Smith", "js"));
+
+        assertAll(Arrays.stream(NamingPolicy.values()).flatMap(policy -> Arrays.stream(new Executable[] { () -> {
+            final ColumnVariantEntity back = roundTrip(column, ColumnVariantEntity.class, policy);
+            assertEquals("o", back.getOther(), policy.name());
+            assertEquals("un", back.getUserName(), policy.name());
+        }, () -> {
+            final NestedVariantEntity back = roundTrip(nested, NestedVariantEntity.class, policy);
+            assertEquals("o", back.getOther(), policy.name());
+            assertNotNull(back.getUserName(), policy.name());
+            assertEquals("John", back.getUserName().getFirstName(), policy.name());
+            assertEquals("Smith", back.getUserName().getLastName(), policy.name());
+            assertEquals("js", back.getUserName().getUserName(), policy.name());
+        } })));
+    }
+
+    @Test
+    void cellWrittenByAnotherPropertyAndContestedCellsPreserveRouting() {
+        final SharedQualifierEntity shared = new SharedQualifierEntity("c4", "o", new QHolder("nq"), "un");
+        assertAll(Arrays.stream(NamingPolicy.values()).filter(policy -> policy != NamingPolicy.SNAKE_CASE).map(policy -> (Executable) () -> {
+            final SharedQualifierEntity back = roundTrip(shared, SharedQualifierEntity.class, policy);
+            assertEquals("o", back.getOther(), policy.name());
+            assertEquals("nq", back.getNested().getQ(), policy.name());
+            assertEquals("un", back.getUserName(), policy.name());
+        }));
+
+        final Result row = rowOf("c7", "info_data", "USER_NAME", "v", "a", "x");
+        final OwnNameFamilyEntity back = HBaseExecutor.toEntity(row, OwnNameFamilyEntity.class);
+        final OwnNameFamilyReversedEntity reversed = HBaseExecutor.toEntity(row, OwnNameFamilyReversedEntity.class);
+        assertAll(() -> assertEquals("v", back.getFirst() == null ? null : back.getFirst().getUser_name()),
+                () -> assertNull(back.getSecond() == null ? null : back.getSecond().getUserName()),
+                () -> assertEquals("x", back.getFirst() == null ? null : back.getFirst().getA()),
+                () -> assertEquals("v", reversed.getSecond() == null ? null : reversed.getSecond().getUserName()),
+                () -> assertNull(reversed.getFirst() == null ? null : reversed.getFirst().getUser_name()),
+                () -> assertEquals("x", reversed.getFirst() == null ? null : reversed.getFirst().getA()));
+    }
+
+    @Test
+    void cellListedOnlyForOrSharedWithRowKeyRoutesToActualWriter() {
+        final RowKeyVariantEntity back = HBaseExecutor.toEntity(rowOf("r1", "addr", "ID", "v", "street", "s"), RowKeyVariantEntity.class);
+        assertAll(() -> assertEquals("r1", back.getId()), () -> assertNotNull(back.getAddr()), () -> assertEquals("v", back.getAddr().getId()),
+                () -> assertEquals("s", back.getAddr().getStreet()));
+
+        final RowKeyVariantEntity source = new RowKeyVariantEntity("xv", new IdStreet("child-id", "st"), "r2");
+        assertAll(Arrays.stream(NamingPolicy.values()).map(policy -> (Executable) () -> {
+            final RowKeyVariantEntity read = roundTrip(source, RowKeyVariantEntity.class, policy);
+            assertEquals("r2", read.getId(), policy.name());
+            assertEquals("xv", read.getX(), policy.name());
+            assertEquals("child-id", read.getAddr().getId(), policy.name());
+            assertEquals("st", read.getAddr().getStreet(), policy.name());
+        }));
+
+        final RowKeySharedCellEntity sharedRowKey = new RowKeySharedCellEntity("xv", "rk", "v");
+        assertAll(Arrays.stream(NamingPolicy.values()).map(policy -> (Executable) () -> {
+            final RowKeySharedCellEntity read = roundTrip(sharedRowKey, RowKeySharedCellEntity.class, policy);
+            assertEquals("rk", read.getUserName(), policy.name());
+            assertEquals("xv", read.getX(), policy.name());
+            assertEquals("v", read.getUserNAME(), policy.name());
+        }));
+    }
+
+    @Test
+    void nestedBeanQualifierVariantsSingleCellColumnAndContestedNestedOwners() {
+        final Result result = sorted(
+                List.of(cell("other", "primaryName", 1, "top"), cell("cfq", "primary_name", 1, "alice"), cell("cfq", "nb", 1, "{\"deep\":\"d\"}")));
+        final NestedQualifierByColumnEntity restored = HBaseExecutor.toEntity(result, NestedQualifierByColumnEntity.class);
+        assertEquals("top", restored.getPrimaryName());
+        assertEquals("alice", restored.getPrimaryNameBean().getValue());
+        assertEquals("d", restored.getNestedBlob().getDeep());
+
+        final NestedQualifierByColumnEntity source = new NestedQualifierByColumnEntity("rq1", "top", new NameHolder("alice"), new InnerBean("d"));
+        final AnyPut put = AnyPut.create(source);
+        boolean singleCellFound = false;
+        for (final List<Cell> cells : put.val().getFamilyCellMap().values()) {
+            for (final Cell cell : cells) {
+                if ("nb".equals(Bytes.toString(cell.getQualifierArray(), cell.getQualifierOffset(), cell.getQualifierLength()))) {
+                    singleCellFound = true;
+                    assertTrue(Bytes.toString(cell.getValueArray(), cell.getValueOffset(), cell.getValueLength()).contains("d"));
+                }
+            }
+        }
+        assertTrue(singleCellFound);
+
+        final Result unknownRes = sorted(List.of(cell("other2", "primaryName", 1, "top"), cell("cfu", "dz", 1, "dv"), cell("cfu", "primary_name", 1, "pv")));
+        final NestedQualifierUnknownEntity unknownRestored = HBaseExecutor.toEntity(unknownRes, NestedQualifierUnknownEntity.class);
+        assertEquals("top", unknownRestored.getPrimaryName());
+        assertEquals("dv", unknownRestored.getDeepHolder().getZ());
+
+        final PropFamilyNestedQualifierEntity dropped = HBaseExecutor.toEntity(sorted(List.of(cell("cf3", "deep_holder", 1, "v"))),
+                PropFamilyNestedQualifierEntity.class);
+        assertNull(dropped.getDeepHolder());
+
+        final FixedFamilyHolder fixed = HBaseExecutor
+                .toEntity(sorted(List.of(cell("cff", "plain", 1, "p"), cell("cff", "fx", 1, "fv"), cell("cff", "foo_bar", 1, "fb"))), FixedFamilyHolder.class);
+        assertEquals("p", fixed.getInner().getPlain());
+        assertEquals("fv", fixed.getInner().getLabeled());
+        assertEquals("fb", fixed.getInner().getFoo_bar());
+
+        final ContestedNestedEntity contested = HBaseExecutor.toEntity(
+                sorted(List.of(cell("cfc", "sc", 1, "sv"), cell("cfc", "note", 1, "nv"), cell("cfc", "qa", 1, "av"), cell("cfc", "q", 1, "shared"))),
+                ContestedNestedEntity.class);
+        assertEquals("sv", contested.getLabeledScalar());
+        assertEquals("nv", contested.getNote());
+        assertEquals("av", contested.getBeanA().getA());
+        assertEquals("shared", contested.getBeanB().getQ());
+        assertNull(contested.getBeanC());
+    }
+
+    @Test
+    void qualifierVariantClaimsOnScalarAndBeanOwnedFamilies() {
+        final VariantClaimEntity scalarClaim = new VariantClaimEntity("rq2", "first", "second");
+        final VariantClaimEntity scalarRestored = roundTrip(scalarClaim, VariantClaimEntity.class, NamingPolicy.CAMEL_CASE);
+        assertEquals("first", scalarRestored.getFoo_bar());
+        assertEquals("second", scalarRestored.getFooBar());
+
+        final ClaimAcceptedEntity accepted = new ClaimAcceptedEntity("rq3", new NameHolder("held"), "fbv", "ev");
+        final ClaimAcceptedEntity acceptedRestored = roundTrip(accepted, ClaimAcceptedEntity.class, NamingPolicy.CAMEL_CASE);
+        assertEquals("held", acceptedRestored.getFoo_bar().getValue());
+        assertEquals("fbv", acceptedRestored.getFooBar());
+        assertEquals("ev", acceptedRestored.getExtra());
+
+        final ClaimRejectedEntity rejected = new ClaimRejectedEntity("rq4", new NameHolder("held"), "fbv", new PlainHolder("wv"));
+        final ClaimRejectedEntity rejectedRestored = roundTrip(rejected, ClaimRejectedEntity.class, NamingPolicy.CAMEL_CASE);
+        assertEquals("held", rejectedRestored.getFoo_bar().getValue());
+        assertEquals("fbv", rejectedRestored.getFooBar());
+        assertEquals("wv", rejectedRestored.getExtraBean().getW());
+    }
+
+    @Test
+    void nestedQualifierRoutingRespectsExplicitNamesExactMatchesAndSharedFlattenedFamilies() {
+        final RoutingParent exact = HBaseExecutor.toEntity(sorted(List.of(cell("info", "exact_q", 1, "title"))), RoutingParent.class);
+        assertEquals("title", exact.nestedExact.titled);
+        assertNull(exact.exactQ);
+        assertNull(exact.otherTitle);
+        assertNull(HBaseExecutor.toEntity(sorted(List.of(cell("info", "missing", 1, "v"))), RoutingParent.class).nestedExact);
+
+        final RoutingParent collision = HBaseExecutor.toEntity(sorted(List.of(cell("shared", "user_name", 1, "user"))), RoutingParent.class);
+        assertEquals("user", collision.nestedCollision.user_name);
+        assertNull(collision.nestedCollision.userName);
+
+        final RoutingParent emptyQualParent = HBaseExecutor
+                .toEntity(sorted(List.of(cell("street_name", "", 1, "name"), cell("street_name", "street", 1, "road"))), RoutingParent.class);
+        assertEquals("name", emptyQualParent.streetName);
+        assertEquals("road", emptyQualParent.address.street);
+
+        final RoutingParent scalarExact = HBaseExecutor.toEntity(sorted(List.of(cell("account_name", "", 1, "first"))), RoutingParent.class);
+        assertEquals("first", scalarExact.account_name);
+        assertNull(scalarExact.accountName);
+
+        for (final String name : List.of("emailAddress", "EmailAddress", "EMAIL_ADDRESS", "email-address")) {
+            final RoutingParent row = HBaseExecutor.toEntity(sorted(List.of(cell("details", name, 1, "alias"))), RoutingParent.class);
+            assertEquals("alias", row.details.emailAddress, name);
+            assertNull(row.details.email_address, name);
+        }
+
+        final RoutingParent explicitCol = HBaseExecutor.toEntity(sorted(List.of(cell("details", "explicit_col", 1, "title"))), RoutingParent.class);
+        assertEquals("title", explicitCol.details.titled);
+        final RoutingParent exactEmail = HBaseExecutor.toEntity(sorted(List.of(cell("details", "email_address", 1, "exact"))), RoutingParent.class);
+        assertEquals("exact", exactEmail.details.email_address);
+        assertNull(exactEmail.details.emailAddress);
+
+        final OwnerParent owner = HBaseExecutor.toEntity(sorted(List.of(cell("info", "city_code", 1, "SFO"), cell("info", "street", 1, "Market"))),
+                OwnerParent.class);
+        assertEquals("SFO", owner.primary.city);
+        assertEquals("Market", owner.secondary.street);
+    }
+
     public static class AlternateNames {
         public String first_name;
         public String firstName;
@@ -542,6 +798,498 @@ class HBaseColumnAliasTest {
 
     private static Cell cell(final String family, final String column, final long version, final String value) {
         return new KeyValue(Bytes.toBytes("row"), Bytes.toBytes(family), Bytes.toBytes(column), version, Bytes.toBytes(value));
+    }
+
+    private static Result rowOf(final String row, final String family, final String... qualifierValuePairs) {
+        final byte[] rowBytes = Bytes.toBytes(row);
+        final List<Cell> cells = new ArrayList<>();
+        for (int i = 0; i < qualifierValuePairs.length; i += 2) {
+            cells.add(new KeyValue(rowBytes, Bytes.toBytes(family), Bytes.toBytes(qualifierValuePairs[i]), Bytes.toBytes(qualifierValuePairs[i + 1])));
+        }
+        return sorted(cells);
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class FirstNameBean {
+        private String firstName;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class SnakeNamedBean {
+        private String user_name;
+        private String a;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class PersonName {
+        private String firstName;
+        private String lastName;
+        private String userName;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class CrossFamilyColumnEntity {
+        @Id
+        private String id;
+        @ColumnFamily("a")
+        @Column("first_name")
+        private String legacyName;
+        @ColumnFamily("b")
+        private String firstName;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class CrossFamilyScalarEntity {
+        @Id
+        private String id;
+        @ColumnFamily("email_address")
+        private String other;
+        private String emailAddress;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class CrossFamilyNestedEntity {
+        @Id
+        private String id;
+        @ColumnFamily("full_name")
+        private FirstNameBean primary;
+        private String fullName;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @ColumnFamily("cf")
+    public static class SameFamilyColumnEntity {
+        @Id
+        private String id;
+        private String firstName;
+        @Column("first_name")
+        private String legacyName;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class NestedQualifierEntity {
+        @Id
+        private String id;
+        @ColumnFamily("a")
+        @Column("user_name")
+        private String legacy;
+        @ColumnFamily("b")
+        private SnakeNamedBean inner;
+        @ColumnFamily("b")
+        private String userName;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class OnlyFallbackNestedEntity {
+        @Id
+        private String id;
+        @ColumnFamily("info_data")
+        private PersonName x;
+        @ColumnFamily("info_data")
+        @Column("x")
+        private String p1;
+        @ColumnFamily("info_data")
+        @Column("X")
+        private String p2;
+        private String infoData;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class OnlyFallbackNestedLateEntity {
+        @Id
+        private String id;
+        @ColumnFamily("info_data")
+        @Column("q")
+        private String p0;
+        private String infoData;
+        @ColumnFamily("info_data")
+        private PersonName x;
+        @ColumnFamily("info_data")
+        @Column("x")
+        private String p1;
+        @ColumnFamily("info_data")
+        @Column("X")
+        private String p2;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class TwoNestedBeansEntity {
+        @Id
+        private String id;
+        @ColumnFamily("info_data")
+        private SnakeNamedBean first;
+        @ColumnFamily("info_data")
+        private PersonName second;
+        private String infoData;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class ColumnVariantEntity {
+        @Id
+        private String id;
+        @ColumnFamily("user_name")
+        private String other;
+        @Column("q")
+        private String userName;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class NestedVariantEntity {
+        @Id
+        private String id;
+        @ColumnFamily("user_name")
+        private String other;
+        private PersonName userName;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class QHolder {
+        private String q;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class SharedQualifierEntity {
+        @Id
+        private String id;
+        @ColumnFamily("user_name")
+        private String other;
+        @ColumnFamily("user_name")
+        private QHolder nested;
+        @Column("q")
+        private String userName;
+    }
+
+    @Data
+    @NoArgsConstructor
+    public static class OwnNameFamilyEntity {
+        @Id
+        private String id;
+        @ColumnFamily("info_data")
+        private SnakeNamedBean first;
+        @ColumnFamily("info_data")
+        private PersonName second;
+        private String info_data;
+    }
+
+    @Data
+    @NoArgsConstructor
+    public static class OwnNameFamilyReversedEntity {
+        @Id
+        private String id;
+        @ColumnFamily("info_data")
+        private PersonName second;
+        @ColumnFamily("info_data")
+        private SnakeNamedBean first;
+        private String info_data;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class IdStreet {
+        private String id;
+        private String street;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class RowKeyVariantEntity {
+        @ColumnFamily("g")
+        @Column("ID")
+        private String x;
+        private IdStreet addr;
+        @Id
+        @ColumnFamily("addr")
+        private String id;
+    }
+
+    public static class RowKeySharedCellEntity {
+        @ColumnFamily("user_name")
+        private String x;
+        @Id
+        @Column("k")
+        private String userName;
+        @Column("k")
+        private String userNAME;
+
+        public RowKeySharedCellEntity() {
+        }
+
+        RowKeySharedCellEntity(final String x, final String userName, final String userNAME) {
+            this.x = x;
+            this.userName = userName;
+            this.userNAME = userNAME;
+        }
+
+        public String getX() {
+            return x;
+        }
+
+        public void setX(final String x) {
+            this.x = x;
+        }
+
+        public String getUserName() {
+            return userName;
+        }
+
+        public void setUserName(final String userName) {
+            this.userName = userName;
+        }
+
+        public String getUserNAME() {
+            return userNAME;
+        }
+
+        public void setUserNAME(final String userNAME) {
+            this.userNAME = userNAME;
+        }
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class NameHolder {
+        @Column("primary_name")
+        private String value;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class InnerBean {
+        private String deep;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    @ColumnFamily("cfq")
+    public static class NestedQualifierByColumnEntity {
+        private String id;
+        @ColumnFamily("other")
+        private String primaryName;
+        private NameHolder primaryNameBean;
+        @Column("nb")
+        private InnerBean nestedBlob;
+    }
+
+    @Data
+    @NoArgsConstructor
+    public static class DeepHolder {
+        @Column("dz")
+        private String z;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @ColumnFamily("cfu")
+    public static class NestedQualifierUnknownEntity {
+        @ColumnFamily("other2")
+        private String primaryName;
+        private DeepHolder deepHolder;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class PlainHolder {
+        private String w;
+    }
+
+    @Data
+    @NoArgsConstructor
+    public static class PropFamilyNestedQualifierEntity {
+        @ColumnFamily("o3")
+        private String deep_holder;
+        @ColumnFamily("cf3")
+        private DeepHolder deepHolder;
+        private PlainHolder otherHolder;
+    }
+
+    @Data
+    @NoArgsConstructor
+    public static class InnerDeeper {
+        private String leaf;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @ColumnFamily("cfi")
+    public static class FixedFamilyInner {
+        private String plain;
+        @Column("fx")
+        private String labeled;
+        private String foo_bar;
+        private String fooBar;
+        private InnerDeeper deeper;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @ColumnFamily("cff")
+    public static class FixedFamilyHolder {
+        private FixedFamilyInner inner;
+    }
+
+    @Data
+    @NoArgsConstructor
+    public static class BeanA {
+        @Column("qa")
+        private String a;
+    }
+
+    @Data
+    @NoArgsConstructor
+    public static class BeanB {
+        @Column("q")
+        private String q;
+    }
+
+    @Data
+    @NoArgsConstructor
+    public static class BeanC {
+        @Column("q")
+        private String q;
+    }
+
+    @Data
+    @NoArgsConstructor
+    public static class BeanQ {
+        @Column("qq")
+        private String qq;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @ColumnFamily("cfc")
+    public static class ContestedNestedEntity {
+        private BeanA beanA;
+        private BeanB beanB;
+        private BeanC beanC;
+        private BeanQ beanQ;
+        @Column("sc")
+        private String labeledScalar;
+        private String note;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class VariantClaimEntity {
+        private String id;
+        private String foo_bar;
+        private String fooBar;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class ClaimAcceptedEntity {
+        private String id;
+        private NameHolder foo_bar;
+        private String fooBar;
+        @ColumnFamily("foo_bar")
+        private String extra;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class ClaimRejectedEntity {
+        private String id;
+        private NameHolder foo_bar;
+        private String fooBar;
+        @ColumnFamily("foo_bar")
+        private PlainHolder extraBean;
+    }
+
+    @Data
+    public static class RoutingAddress {
+        private String street;
+    }
+
+    @Data
+    public static class RoutingExact {
+        @Column("exact_q")
+        private String titled;
+    }
+
+    @Data
+    public static class RoutingCollision {
+        private String userName;
+        private String user_name;
+    }
+
+    @Data
+    @ColumnFamily("fam")
+    public static class FixedFamilyNested {
+        @Column("explicit_col")
+        private String titled;
+        private String emailAddress;
+        private String email_address;
+    }
+
+    @Data
+    public static class RoutingParent {
+        @ColumnFamily("street_name")
+        private RoutingAddress address;
+        private String streetName;
+        private String account_name;
+        private String accountName;
+        @ColumnFamily("other")
+        @Column(name = "exact_q")
+        private String otherTitle;
+        @ColumnFamily("shared")
+        private RoutingCollision nestedCollision;
+        @ColumnFamily("info")
+        private RoutingExact nestedExact;
+        @ColumnFamily("info")
+        private String exactQ;
+        private FixedFamilyNested details;
+    }
+
+    @Data
+    public static class OwnerCity {
+        @Column("city_code")
+        private String city;
+    }
+
+    @Data
+    @ColumnFamily("info")
+    public static class OwnerParent {
+        private OwnerCity primary;
+        private RoutingAddress secondary;
     }
 
     public static class Keyed {

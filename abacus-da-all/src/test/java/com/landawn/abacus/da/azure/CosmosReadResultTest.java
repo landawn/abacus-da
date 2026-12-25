@@ -1,5 +1,10 @@
+/*
+ * Copyright (c) 2026, Haiyang Li. All rights reserved.
+ */
+
 package com.landawn.abacus.da.azure;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -19,12 +24,17 @@ import com.azure.cosmos.models.CosmosItemResponse;
 import com.azure.cosmos.models.CosmosPatchItemRequestOptions;
 import com.azure.cosmos.models.CosmosPatchOperations;
 import com.azure.cosmos.models.PartitionKey;
+import com.landawn.abacus.util.u.Optional;
 
+/**
+ * Point-read absence handling ({@code get}, {@code gett}), HTTP status/substatus propagation,
+ * conditional read (HTTP 304) handling, and empty vs. blank item-ID validation.
+ */
 class CosmosReadResultTest {
 
     @Test
     @SuppressWarnings("unchecked")
-    void gettReturnsTheBodyForBothRequestOptionOverloads() {
+    void getReturnsPresentOptionalForBothRequestOptionOverloads() {
         final CosmosContainer container = mock(CosmosContainer.class);
         final CosmosContainerExecutor executor = new CosmosContainerExecutor(container);
         final PartitionKey key = new PartitionKey("partition");
@@ -34,13 +44,37 @@ class CosmosReadResultTest {
         when(response.getItem()).thenReturn(value);
         when(container.readItem("id", key, String.class)).thenReturn(response);
         when(container.readItem("id", key, options, String.class)).thenReturn(response);
+
+        final Optional<String> withoutOptions = executor.get("id", key, String.class);
+        final Optional<String> withOptions = executor.get("id", key, options, String.class);
+
+        assertTrue(withoutOptions.isPresent());
+        assertEquals(value, withoutOptions.get());
+        assertSame(value, withoutOptions.get());
+        assertTrue(withOptions.isPresent());
+        assertSame(value, withOptions.get());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void gettReturnsBodyForBothRequestOptionOverloads() {
+        final CosmosContainer container = mock(CosmosContainer.class);
+        final CosmosContainerExecutor executor = new CosmosContainerExecutor(container);
+        final PartitionKey key = new PartitionKey("partition");
+        final CosmosItemRequestOptions options = new CosmosItemRequestOptions();
+        final CosmosItemResponse<String> response = mock(CosmosItemResponse.class);
+        final String value = new String("body");
+        when(response.getItem()).thenReturn(value);
+        when(container.readItem("id", key, String.class)).thenReturn(response);
+        when(container.readItem("id", key, options, String.class)).thenReturn(response);
+
         assertSame(value, executor.gett("id", key, String.class));
         assertSame(value, executor.gett("id", key, options, String.class));
     }
 
     @ParameterizedTest
     @ValueSource(ints = { 404, 429, 500 })
-    void onlyNotFoundIsConvertedToAnAbsentValue(final int status) {
+    void onlyNotFoundIsConvertedToAbsentValue(final int status) {
         final CosmosContainer container = mock(CosmosContainer.class);
         final CosmosContainerExecutor executor = new CosmosContainerExecutor(container);
         final PartitionKey key = new PartitionKey("partition");
@@ -49,14 +83,17 @@ class CosmosReadResultTest {
         when(failure.getStatusCode()).thenReturn(status);
         when(container.readItem("id", key, String.class)).thenThrow(failure);
         when(container.readItem("id", key, options, String.class)).thenThrow(failure);
+
         if (status == 404) {
+            assertTrue(executor.get("id", key, String.class).isEmpty());
+            assertTrue(executor.get("id", key, options, String.class).isEmpty());
             assertNull(executor.gett("id", key, String.class));
             assertNull(executor.gett("id", key, options, String.class));
-            assertTrue(executor.get("id", key, options, String.class).isEmpty());
         } else {
+            assertSame(failure, assertThrows(CosmosException.class, () -> executor.get("id", key, String.class)));
+            assertSame(failure, assertThrows(CosmosException.class, () -> executor.get("id", key, options, String.class)));
             assertSame(failure, assertThrows(CosmosException.class, () -> executor.gett("id", key, String.class)));
             assertSame(failure, assertThrows(CosmosException.class, () -> executor.gett("id", key, options, String.class)));
-            assertSame(failure, assertThrows(CosmosException.class, () -> executor.get("id", key, options, String.class)));
         }
     }
 
@@ -94,8 +131,7 @@ class CosmosReadResultTest {
         assertTrue(executor.get("id", key, options, String.class).isEmpty());
     }
 
-    // An empty id addresses the item collection itself (.../colls/c/docs): the SDK read the feed of the partition as if it were one item, so
-    // get("") returned a present item without properties, and a delete, replace or patch was sent to the collection.
+    // An empty id addresses the item collection itself (.../colls/c/docs): reject before any SDK request is issued.
     @Test
     void emptyItemIdIsRejectedBeforeAnyRequestIsSent() {
         final CosmosContainer container = mock(CosmosContainer.class);
@@ -119,7 +155,7 @@ class CosmosReadResultTest {
         verifyNoInteractions(container);
     }
 
-    // Only an empty id is rejected: a blank one is an id Cosmos DB accepts, and it addresses that item.
+    // Only an empty id is rejected: a blank id is accepted by Cosmos DB and addresses that item.
     @Test
     @SuppressWarnings("unchecked")
     void blankItemIdIsPassedOn() {

@@ -1,14 +1,26 @@
+/*
+ * Copyright (c) 2026, Haiyang Li. All rights reserved.
+ */
+
 package com.landawn.abacus.da.cassandra.v3;
 
+import static com.landawn.abacus.da.cassandra.v3.CassandraBindingTestSupport.ADDR;
+import static com.landawn.abacus.da.cassandra.v3.CassandraBindingTestSupport.POSITIONAL;
+import static com.landawn.abacus.da.cassandra.v3.CassandraBindingTestSupport.REGISTRY;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -28,7 +40,14 @@ import com.datastax.driver.core.SimpleStatement;
 import com.datastax.driver.core.Statement;
 import com.datastax.driver.core.policies.DefaultRetryPolicy;
 import com.landawn.abacus.annotation.Id;
+import com.landawn.abacus.da.cassandra.v3.CassandraBindingTestSupport.Fixture;
+import com.landawn.abacus.da.cassandra.v3.CassandraBindingTestSupport.Item;
+import com.landawn.abacus.query.condition.SqlExpression;
 
+/**
+ * Unit tests for driver 3 batch statement preparation and statement configuration.
+ */
+@SuppressWarnings("deprecation")
 class CassandraBatchTest {
 
     @ParameterizedTest(name = "{0}")
@@ -96,6 +115,75 @@ class CassandraBatchTest {
         }
     }
 
+    @Test
+    void generatedInsertDistinguishesLiteralValuesFromExplicitNulls() {
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            fixture.executor.prepareBatchInsertStatement(ContainerBean.class, List.of(Map.of("labels", SqlExpression.of("now()"))), null);
+            assertEquals(1, fixture.values.size());
+            assertEquals(0, fixture.values.getFirst().length);
+        }
+
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            fixture.columns(DataType.text(), "labels");
+            fixture.executor.prepareBatchInsertStatement(ContainerBean.class, List.of(Collections.singletonMap("labels", null)), null);
+            assertEquals(1, fixture.values.size());
+            assertEquals(1, fixture.values.getFirst().length);
+            assertNull(fixture.values.getFirst()[0]);
+        }
+    }
+
+    @Test
+    void generatedInsertRejectsMismatchedDriverMetadataBeforeBinding() {
+        final Map<String, Object> one = Map.of("labels", "a");
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            final var error = assertThrows(IllegalArgumentException.class,
+                    () -> fixture.executor.prepareBatchInsertStatement(ContainerBean.class, List.of(one), null));
+            assertTrue(error.getMessage().startsWith("Too many parameters for parameterless query: expected 0 but got 1"), error::getMessage);
+            assertTrue(fixture.values.isEmpty());
+        }
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            fixture.columns(DataType.text(), "labels");
+            final var error = assertThrows(IllegalArgumentException.class,
+                    () -> fixture.executor.prepareBatchInsertStatement(ContainerBean.class, List.of(Map.of("labels", "a", "notes", "b")), null));
+            assertTrue(error.getMessage().startsWith("Too many parameters for parameterized query: expected 1 but got 2"), error::getMessage);
+            assertTrue(fixture.values.isEmpty());
+        }
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            fixture.columns(DataType.text(), "labels", "notes");
+            final var error = assertThrows(IllegalArgumentException.class,
+                    () -> fixture.executor.prepareBatchInsertStatement(ContainerBean.class, List.of(one), null));
+            assertTrue(error.getMessage().startsWith("Not enough parameters for parameterized query: expected 2 but got 1"), error::getMessage);
+            assertTrue(fixture.values.isEmpty());
+        }
+    }
+
+    @Test
+    void batchInsertBindsASingleArrayValueToItsCollectionColumn() {
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            fixture.columns(DataType.list(DataType.text()), "tags");
+
+            final BatchStatement batch = fixture.executor.prepareBatchInsertStatement(TagsBean.class,
+                    List.of(Map.<String, Object> of("tags", new String[] { "a", "b" }), Map.<String, Object> of("tags", new String[] { "c" })),
+                    BatchStatement.Type.LOGGED);
+
+            assertEquals(2, batch.size());
+            assertEquals(2, fixture.values.size());
+            assertEquals(List.of("a", "b"), fixture.values.get(0)[0]);
+            assertEquals(List.of("c"), fixture.values.get(1)[0]);
+        }
+    }
+
+    @Test
+    void oversizedBatchFailsBeforePreparingOrGeneratingAnyStatements() {
+        try (Fixture fixture = Fixture.of(REGISTRY, ADDR)) {
+            // Deliberately invalid rows: exceeding the protocol limit must fail before any statement is built.
+            final List<Object> rows = Collections.nCopies(65_536, new Object());
+            assertThrows(IllegalStateException.class, () -> fixture.executor.prepareBatchUpdateStatement(POSITIONAL, rows, null));
+            assertThrows(IllegalStateException.class, () -> fixture.executor.prepareBatchInsertStatement(rows, null));
+            verify(fixture.executor.session(), never()).prepare(anyString());
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = { true, false })
     void configuredTracingCanBeEnabledAndDisabled(final boolean enabled) {
@@ -134,33 +222,46 @@ class CassandraBatchTest {
         return result;
     }
 
-    public static class Item {
+    public static class ContainerBean {
+        private List<String> labels;
+        private List<String> notes;
+
+        public List<String> getLabels() {
+            return labels;
+        }
+
+        public void setLabels(final List<String> labels) {
+            this.labels = labels;
+        }
+
+        public List<String> getNotes() {
+            return notes;
+        }
+
+        public void setNotes(final List<String> notes) {
+            this.notes = notes;
+        }
+    }
+
+    public static class TagsBean {
         @Id
-        private long id;
-        private long value;
+        private String id;
+        private List<String> tags;
 
-        public Item() {
-        }
-
-        Item(final long id, final long value) {
-            this.id = id;
-            this.value = value;
-        }
-
-        public long getId() {
+        public String getId() {
             return id;
         }
 
-        public void setId(final long id) {
+        public void setId(final String id) {
             this.id = id;
         }
 
-        public long getValue() {
-            return value;
+        public List<String> getTags() {
+            return tags;
         }
 
-        public void setValue(final long value) {
-            this.value = value;
+        public void setTags(final List<String> tags) {
+            this.tags = tags;
         }
     }
 }

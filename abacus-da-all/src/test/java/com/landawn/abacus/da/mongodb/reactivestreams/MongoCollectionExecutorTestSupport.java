@@ -1,6 +1,9 @@
 package com.landawn.abacus.da.mongodb.reactivestreams;
 
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
@@ -8,13 +11,17 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import java.util.Arrays;
+import java.util.List;
 
 import org.bson.Document;
 import org.bson.conversions.Bson;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.function.Executable;
 import org.mockito.Mock;
+import org.mockito.Mockito;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.mockito.quality.Strictness;
 import org.reactivestreams.Publisher;
 import org.reactivestreams.Subscriber;
 
@@ -110,8 +117,19 @@ abstract class MongoCollectionExecutorTestSupport extends TestBase {
         when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
         when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
         when(mockFindPublisher.sort(any(Bson.class))).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.skip(org.mockito.ArgumentMatchers.anyInt())).thenReturn(mockFindPublisher);
-        when(mockFindPublisher.limit(org.mockito.ArgumentMatchers.anyInt())).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.skip(anyInt())).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.limit(anyInt())).thenReturn(mockFindPublisher);
+    }
+
+    protected void stubSingleValueFind(final Bson filter) {
+        when(mockCollection.find(filter)).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.projection(any(Bson.class))).thenReturn(mockFindPublisher);
+        when(mockFindPublisher.limit(1)).thenReturn(mockFindPublisher);
+    }
+
+    protected static void assertIaeContains(final String expectedPart, final Executable action) {
+        final IllegalArgumentException exception = assertThrows(IllegalArgumentException.class, action);
+        assertTrue(exception.getMessage().contains(expectedPart), exception.getMessage());
     }
 
     public static class CountDocument extends Document {
@@ -119,28 +137,46 @@ abstract class MongoCollectionExecutorTestSupport extends TestBase {
     }
 
     // A collection whose every read (find, aggregate, findOneAndUpdate/Delete) emits the given row on each subscription.
-    @SuppressWarnings("unchecked")
     public static MongoCollection<Document> mockCollectionReturning(final Document row) {
-        final org.mockito.MockSettings lenient = org.mockito.Mockito.withSettings().strictness(org.mockito.quality.Strictness.LENIENT);
+        return mockCollectionReturning(List.of(row));
+    }
+
+    // A collection whose every read emits the given rows on each subscription.
+    @SuppressWarnings("unchecked")
+    public static MongoCollection<Document> mockCollectionReturning(final List<Document> rows) {
+        final org.mockito.MockSettings lenient = Mockito.withSettings().strictness(Strictness.LENIENT);
         final MongoCollection<Document> collection = mock(MongoCollection.class, lenient);
         final FindPublisher<Document> findPublisher = mock(FindPublisher.class, lenient);
         final AggregatePublisher<Document> aggregatePublisher = mock(AggregatePublisher.class, lenient);
         when(collection.find(any(Bson.class))).thenReturn(findPublisher);
         when(findPublisher.projection(any())).thenReturn(findPublisher);
         when(findPublisher.sort(any())).thenReturn(findPublisher);
-        when(findPublisher.skip(org.mockito.ArgumentMatchers.anyInt())).thenReturn(findPublisher);
-        when(findPublisher.limit(org.mockito.ArgumentMatchers.anyInt())).thenReturn(findPublisher);
+        when(findPublisher.skip(anyInt())).thenReturn(findPublisher);
+        when(findPublisher.limit(anyInt())).thenReturn(findPublisher);
         when(collection.aggregate(anyList(), eq(Document.class))).thenReturn(aggregatePublisher);
-        when(collection.findOneAndUpdate(any(Bson.class), any(Bson.class))).thenReturn(Mono.just(row));
-        when(collection.findOneAndDelete(any(Bson.class))).thenReturn(Mono.just(row));
+        final Mono<Document> firstMono = rows.isEmpty() ? Mono.empty() : Mono.just(rows.get(0));
+        when(collection.findOneAndUpdate(any(Bson.class), any(Bson.class))).thenReturn(firstMono);
+        when(collection.findOneAndDelete(any(Bson.class))).thenReturn(firstMono);
 
         for (final Publisher<Document> publisher : Arrays.<Publisher<Document>> asList(findPublisher, aggregatePublisher)) {
             doAnswer(invocation -> {
-                Flux.just(row).subscribe((Subscriber<? super Document>) invocation.getArgument(0));
+                Flux.fromIterable(rows).subscribe((Subscriber<? super Document>) invocation.getArgument(0));
                 return null;
             }).when(publisher).subscribe(any());
         }
 
         return collection;
+    }
+
+    public static MongoCollectionExecutor executorReturning(final Document... rows) {
+        return new MongoCollectionExecutor(mockCollectionReturning(Arrays.asList(rows)));
+    }
+
+    public static MongoCollectionExecutor executorReturning(final List<Document> rows) {
+        return new MongoCollectionExecutor(mockCollectionReturning(rows));
+    }
+
+    public static <E> MongoCollectionMapper<E> mapperReturning(final Class<E> entityClass, final Document... rows) {
+        return new MongoCollectionMapper<>(executorReturning(rows), entityClass);
     }
 }

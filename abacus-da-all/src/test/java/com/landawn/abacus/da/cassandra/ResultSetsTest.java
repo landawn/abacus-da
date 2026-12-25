@@ -1,7 +1,24 @@
+/*
+ * Copyright (C) 2026 HaiYang Li
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except
+ * in compliance with the License. You may obtain a copy of the License at
+ *
+ * https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software distributed under the License
+ * is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
+ * or implied. See the License for the specific language governing permissions and limitations under
+ * the License.
+ */
+
 package com.landawn.abacus.da.cassandra;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -10,17 +27,84 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.io.IOException;
+import java.util.Iterator;
 import java.util.List;
+import java.util.NoSuchElementException;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Test;
 
+import com.datastax.oss.driver.api.core.DriverTimeoutException;
 import com.datastax.oss.driver.api.core.cql.AsyncResultSet;
 import com.datastax.oss.driver.api.core.cql.ExecutionInfo;
+import com.datastax.oss.driver.api.core.cql.ResultSet;
 import com.datastax.oss.driver.api.core.cql.Row;
+import com.datastax.oss.driver.internal.core.util.concurrent.BlockingOperation;
+import com.landawn.abacus.exception.UncheckedIOException;
 import com.landawn.abacus.exception.UncheckedInterruptedException;
 
 class ResultSetsTest {
+
+    // ---- rowIterator: hasNext, next, driver-thread guard, interrupts & page fetch failures ----
+
+    @Test
+    void nextOnAnEmptyPageThrowsNoSuchElementException() {
+        final AsyncResultSet page = mock(AsyncResultSet.class);
+        when(page.currentPage()).thenReturn(List.of());
+        when(page.hasMorePages()).thenReturn(false);
+        when(page.getExecutionInfo()).thenReturn(mock(ExecutionInfo.class));
+
+        final ResultSet result = ResultSets.wrap(page);
+        final Iterator<Row> rows = result.iterator();
+
+        assertFalse(rows.hasNext());
+        final NoSuchElementException exception = assertThrows(NoSuchElementException.class, rows::next);
+        assertNull(exception.getMessage());
+        verify(page, never()).fetchNextPage();
+    }
+
+    @Test
+    void fetchingAnotherPageFailsBeforeBlockingADriverThread() throws InterruptedException {
+        final AsyncResultSet first = mock(AsyncResultSet.class);
+        final AsyncResultSet second = mock(AsyncResultSet.class);
+        when(first.currentPage()).thenReturn(List.of());
+        when(first.hasMorePages()).thenReturn(true);
+        when(first.fetchNextPage()).thenReturn(CompletableFuture.completedFuture(second));
+        when(second.currentPage()).thenReturn(List.of());
+
+        final ResultSet result = ResultSets.wrap(first);
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+        final Thread driverThread = new BlockingOperation.SafeThreadFactory().newThread(() -> {
+            try {
+                result.iterator().hasNext();
+            } catch (final Throwable e) {
+                failure.set(e);
+            }
+        });
+
+        driverThread.start();
+        driverThread.join(10_000);
+
+        assertFalse(driverThread.isAlive());
+        assertInstanceOf(IllegalStateException.class, failure.get());
+        verify(first, never()).fetchNextPage();
+    }
+
+    @Test
+    void interruptedWaitThrowsUncheckedInterruptedExceptionAndKeepsTheFlag() {
+        final ResultSet resultSet = failingSecondPage(new CompletableFuture<>());
+        Thread.currentThread().interrupt();
+
+        try {
+            assertThrows(UncheckedInterruptedException.class, () -> resultSet.iterator().hasNext());
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
 
     @Test
     void resumingAfterAnInterruptUsesThePageAlreadyRequested() {
@@ -37,7 +121,7 @@ class ResultSetsTest {
         when(second.currentPage()).thenReturn(List.of(row));
         when(second.getExecutionInfo()).thenReturn(secondInfo);
 
-        final var result = ResultSets.wrap(first);
+        final ResultSet result = ResultSets.wrap(first);
         Thread.currentThread().interrupt();
 
         try {
@@ -58,6 +142,52 @@ class ResultSetsTest {
     }
 
     @Test
+    void laterPageErrorIsRethrownAsIsAndCheckedCauseIsWrapped() {
+        final AssertionError error = new AssertionError("page failed");
+        final OutOfMemoryError oom = new OutOfMemoryError("page failed");
+        final IllegalStateException runtime = new IllegalStateException("page failed");
+        final IOException checked = new IOException("page failed");
+
+        assertAll(() -> assertSame(error, assertThrows(AssertionError.class, () -> ResultSets.wrap(pageThenFailure(error)).all())), () -> {
+            final Iterator<Row> iter = ResultSets.wrap(pageThenFailure(oom)).iterator();
+            iter.next(); // the first page's row is still delivered
+            assertSame(oom, assertThrows(OutOfMemoryError.class, iter::hasNext));
+        }, () -> assertSame(runtime, assertThrows(IllegalStateException.class, () -> ResultSets.wrap(pageThenFailure(runtime)).all())),
+                () -> assertSame(checked, assertThrows(UncheckedIOException.class, () -> ResultSets.wrap(pageThenFailure(checked)).all()).getCause()));
+    }
+
+    @Test
+    void nextPageFailureCausesAreUnwrappedOnEmptyFirstPage() {
+        final DriverTimeoutException timeout = new DriverTimeoutException("slow");
+        final IOException checked = new IOException("checked");
+        final CompletableFuture<AsyncResultSet> cancelled = new CompletableFuture<>();
+        cancelled.cancel(false);
+
+        assertAll(
+                () -> assertSame(timeout,
+                        assertThrows(DriverTimeoutException.class, () -> failingSecondPage(CompletableFuture.failedFuture(timeout)).iterator().hasNext())),
+                () -> assertSame(checked,
+                        assertThrows(RuntimeException.class, () -> failingSecondPage(CompletableFuture.failedFuture(checked)).all()).getCause()),
+                () -> assertThrows(CancellationException.class, () -> failingSecondPage(cancelled).one()));
+    }
+
+    @Test
+    void clampsNegativeRemainingAndRejectsNullNextPage() {
+        final AsyncResultSet firstPage = mock(AsyncResultSet.class);
+        when(firstPage.remaining()).thenReturn(-5);
+        when(firstPage.currentPage()).thenReturn(List.of());
+        when(firstPage.hasMorePages()).thenReturn(true);
+        when(firstPage.fetchNextPage()).thenReturn(CompletableFuture.completedFuture(null));
+
+        final ResultSet wrapped = ResultSets.wrap(firstPage);
+        assertEquals(0, wrapped.getAvailableWithoutFetching());
+        final IllegalStateException ex = assertThrows(IllegalStateException.class, () -> wrapped.iterator().hasNext());
+        assertTrue(ex.getMessage().contains("null"));
+    }
+
+    // ---- wasApplied, all ----
+
+    @Test
     void appliedStatusTracksTheCurrentPageWithoutFetchingAhead() {
         final AsyncResultSet first = mock(AsyncResultSet.class);
         final AsyncResultSet second = mock(AsyncResultSet.class);
@@ -68,7 +198,8 @@ class ResultSetsTest {
         when(first.fetchNextPage()).thenReturn(CompletableFuture.completedFuture(second));
         when(second.currentPage()).thenReturn(List.of(row));
         when(second.wasApplied()).thenReturn(false);
-        final var result = ResultSets.wrap(first);
+
+        final ResultSet result = ResultSets.wrap(first);
         assertTrue(result.wasApplied());
         verify(first, never()).fetchNextPage();
         assertSame(row, result.iterator().next());
@@ -77,14 +208,8 @@ class ResultSetsTest {
         verify(first).fetchNextPage();
     }
 
-    // ---- 2026-10-19 sliceG ----
-
-    /**
-     * all() is pre-sized from the current page's remaining() (perf change): it must still drain every later page,
-     * return a mutable list (also when empty), and tolerate a custom page that reports a negative remaining count.
-     */
     @Test
-    void allDrainsEveryPageIntoAMutableListAndToleratesANegativeRemainingCount_sliceG() {
+    void allDrainsEveryPageIntoMutableListAndToleratesNegativeRemainingCount() {
         final AsyncResultSet first = mock(AsyncResultSet.class);
         final AsyncResultSet second = mock(AsyncResultSet.class);
         final AsyncResultSet empty = mock(AsyncResultSet.class);
@@ -101,14 +226,13 @@ class ResultSetsTest {
         final List<Row> rows = ResultSets.wrap(first).all();
         final List<Row> none = ResultSets.wrap(empty).all();
 
-        org.junit.jupiter.api.Assertions.assertAll(() -> org.junit.jupiter.api.Assertions.assertEquals(List.of(r1, r2, r3), rows),
-                () -> assertTrue(rows.add(r1)), () -> assertTrue(none.isEmpty()), () -> assertTrue(none.add(r1)));
+        assertAll(() -> assertEquals(List.of(r1, r2, r3), rows), () -> assertTrue(rows.add(r1)), () -> assertTrue(none.isEmpty()),
+                () -> assertTrue(none.add(r1)));
     }
 
-    // ---- 2026-10-24 sliceG ----
+    // ---- Helpers ----
 
-    /** A one-row first page whose next page's future fails with {@code failure}. */
-    private static AsyncResultSet sliceGPageThenFailure(final Throwable failure) {
+    private static AsyncResultSet pageThenFailure(final Throwable failure) {
         final AsyncResultSet first = mock(AsyncResultSet.class);
         when(first.currentPage()).thenReturn(List.of(mock(Row.class)));
         when(first.hasMorePages()).thenReturn(true);
@@ -118,31 +242,11 @@ class ResultSetsTest {
         return first;
     }
 
-    /**
-     * A later page whose future fails with an Error must surface that Error itself, as the driver's synchronous
-     * MultiPageResultSet does (and as a RuntimeException cause already did); it used to be wrapped in a plain
-     * RuntimeException. A checked cause is still converted to a runtime exception.
-     */
-    @Test
-    void laterPageErrorIsRethrownAsIsLikeTheDriversSyncResultSet_sliceG() {
-        final AssertionError error = new AssertionError("page failed");
-        final OutOfMemoryError oom = new OutOfMemoryError("page failed");
-        final IllegalStateException runtime = new IllegalStateException("page failed");
-        final java.io.IOException checked = new java.io.IOException("page failed");
-
-        org.junit.jupiter.api.Assertions
-                .assertAll(
-                        () -> assertSame(error,
-                                org.junit.jupiter.api.Assertions.assertThrows(AssertionError.class, () -> ResultSets.wrap(sliceGPageThenFailure(error)).all())),
-                        () -> {
-                            final java.util.Iterator<Row> iter = ResultSets.wrap(sliceGPageThenFailure(oom)).iterator();
-                            iter.next(); // the first page's row is still delivered
-                            assertSame(oom, org.junit.jupiter.api.Assertions.assertThrows(OutOfMemoryError.class, iter::hasNext));
-                        },
-                        () -> assertSame(runtime,
-                                org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
-                                        () -> ResultSets.wrap(sliceGPageThenFailure(runtime)).all())),
-                        () -> assertSame(checked, org.junit.jupiter.api.Assertions.assertThrows(com.landawn.abacus.exception.UncheckedIOException.class,
-                                () -> ResultSets.wrap(sliceGPageThenFailure(checked)).all()).getCause()));
+    private static ResultSet failingSecondPage(final CompletableFuture<AsyncResultSet> next) {
+        final AsyncResultSet first = mock(AsyncResultSet.class);
+        when(first.currentPage()).thenReturn(List.of());
+        when(first.hasMorePages()).thenReturn(true);
+        when(first.fetchNextPage()).thenReturn(next);
+        return ResultSets.wrap(first);
     }
 }
