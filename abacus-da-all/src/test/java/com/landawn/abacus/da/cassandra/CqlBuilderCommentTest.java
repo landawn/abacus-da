@@ -12,6 +12,7 @@ import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.SCCB;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -213,6 +214,52 @@ public class CqlBuilderCommentTest extends TestBase {
                         PSC.deleteFrom("t").where("tenantId = 1 # AND userId = 2").ifExists().build().query()),
                 () -> assertEquals("SELECT id FROM t WHERE first_name = #{firstName} AND last_name = '#'",
                         PSC.select("id").from("t").where("firstName = #{firstName} AND lastName = '#'").build().query()));
+    }
+
+    @Test
+    public void expressionEdgeCasesCoverBlankDoubleSlashCrStrayBracketStandInAndAppendErrors() {
+        // appendStringExpr blank branch (L1900-1901)
+        final CqlBuilder blankExprBuilder = PSC.select("id").from("t");
+        assertThrows(IllegalArgumentException.class, () -> blankExprBuilder.appendStringExpr("   ", false));
+        assertNotNull(blankExprBuilder.build().query());
+
+        // stripCqlDoubleSlashComments with two // comments and \r terminator (L1866, L1872)
+        assertEquals("SELECT id FROM t WHERE a = 1 AND b = 2", squash(PSC.select("id").from("t").where("a = 1 // c1\r AND b = 2 // c2").build().query()));
+
+        // Stray ']' outside list, trailing lone '$', '-', '/', '*' at end of expression/column (L1198-1263, L1740-1780, L1989, L1997, L2004)
+        assertAll(() -> assertTrue(PSC.select("id").from("t").where("a = 'x\\' AND b ] 1").build().query().contains("b ] 1")),
+                () -> assertTrue(PSC.select("id").from("t").where("a = [1 # 2] AND b = #{p} AND c = $$x$$").build().query().contains("$$x$$")),
+                () -> assertTrue(PSC.select("id").from("t").where("a = $$x$$ -- c\n AND b = 1").build().query().contains("$$x$$")),
+                () -> assertTrue(PSC.select("id").from("t").where("a = 1 + $").build().query().endsWith("$")),
+                () -> assertTrue(PSC.select("id").from("t").where("a = 1 -").build().query().endsWith("-")),
+                () -> assertTrue(PSC.select("id").from("t").where("a = 1 /").build().query().endsWith("/")),
+                () -> assertTrue(PSC.select("a$").from("t").build().query().contains("a$")),
+                () -> assertTrue(PSC.select("a-").from("t").build().query().contains("a-")),
+                () -> assertTrue(PSC.select("a/").from("t").build().query().contains("a/")),
+                () -> assertTrue(PSC.select("a*").from("t").build().query().contains("a*")),
+                // Non-EOF non-comment $, -, /, * in columns and expressions (L1198, L1261, L1263, L1740, L1772, L1780)
+                () -> assertTrue(PSC.select("a$b", "a-b", "a/b", "a*b").from("t").build().query().contains("a$b")),
+                () -> assertTrue(PSC.select("id").from("t").where("- 1").build().query().contains("- 1")),
+                () -> assertTrue(PSC.select("id").from("t").where("/ 1").build().query().contains("/ 1")),
+                () -> assertTrue(PSC.select("id").from("t").where("-").build().query().endsWith("-")),
+                () -> assertTrue(PSC.select("id").from("t").where("/").build().query().endsWith("/")),
+                () -> assertTrue(PSC.select("id").from("t").where("a = 1 $ b").build().query().contains("$")),
+                // literalStandIn: '\uE000 at exact end of string (next == expr.length() L2063) + balance > 0 (L2068)
+                () -> assertTrue(PSC.select("id").from("t").where("a = $$x$$ -- '\uE000").build().query().contains("$$x$$")),
+                () -> assertTrue(
+                        PSC.select("id").from("t").where("a = $$x$$ AND b = '\uE000\uE000\uE000' AND c = '\uE000\uE000'").build().query().contains("$$x$$")),
+                () -> assertTrue(PSC.select("id").from("t").where("a = $$x$$ AND b = '\uE000\uE001' AND c = '\uE000'").build().query().contains("$$x$$")),
+                // L2129: batchInsert().usingTTL(...) before into(...)
+                () -> assertThrows(IllegalStateException.class, () -> PSC.batchInsert(List.of(Map.of("a", 1))).usingTTL(5)),
+                // L3852: selectModifier on condition-only builder
+                () -> assertThrows(IllegalStateException.class, () -> PSC.renderCondition(Filters.eq("a", 1), null).selectModifier("DISTINCT")),
+                // append(String) with unclosed construct and top-level semicolon (L4004)
+                () -> {
+                    final CqlBuilder b = PSC.select("id").from("t");
+                    assertThrows(IllegalArgumentException.class, () -> b.append(" WHERE a = 'unclosed"));
+                    assertThrows(IllegalArgumentException.class, () -> b.append(" WHERE a = 1; DROP TABLE t"));
+                    assertEquals("SELECT id FROM t", b.build().query());
+                });
     }
 
     // ---- Comments, unclosed constructs & semicolons in raw expressions, columns & GROUP BY ----

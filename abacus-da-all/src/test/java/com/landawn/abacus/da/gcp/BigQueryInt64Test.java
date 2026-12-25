@@ -6,6 +6,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.when;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -884,6 +886,13 @@ class BigQueryInt64Test extends BigQueryExecutorTestSupport {
     void singletonPromotionRejectsAnExpandingCollectionType() {
         final var input = row(cell(7));
         assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(FieldList.of(N), input, Hierarchy.class));
+        // String cell on INT64 invokes isIntegralSequence(Tree<Long>) -> singletonTarget == null (L1474)
+        assertThrows(RuntimeException.class, () -> BigQueryExecutor.toEntity(FieldList.of(N), row(cell("7")), Hierarchy.class));
+        // String array cell on INT64 targeting Iterable<Long> covers targetClass == Iterable.class (L3848)
+        assertEquals(List.of(1L, 2L), BigQueryExecutor.toEntity(FieldList.of(N), row(cell("[1,2]")), IterableInt64Holder.class).n());
+    }
+
+    public record IterableInt64Holder(Iterable<Long> n) {
     }
 
     public record TwoNames(@Column(name = "UPC") BigInteger first, @Column(name = "upc") BigInteger second) {
@@ -925,5 +934,271 @@ class BigQueryInt64Test extends BigQueryExecutorTestSupport {
                 () -> BigQueryExecutor.toEntity(fields, FieldValueList.of(List.of(fixBqRepeated(verifyCell(overflow))), fields), RepeatedBigIntegers.class));
         assertThrows(ArithmeticException.class,
                 () -> BigQueryExecutor.toEntity(fields, FieldValueList.of(List.of(fixBqRepeated(verifyCell("1.5"))), fields), RepeatedBigIntegers.class));
+    }
+
+    public record NonIntegralContainers(List<String> flat, List<List<String>> nested, String[][] matrix) {
+    }
+
+    public record RepeatedNonIntegralLists(List<List<String>> n) {
+    }
+
+    public record RepeatedNestedLongArrays(List<Long[]> n) {
+    }
+
+    public record AllIntegralTargets(long pLong, Long bLong, int pInt, Integer bInt, short pShort, Short bShort, byte pByte, Byte bByte, BigInteger big) {
+    }
+
+    public record FormattedBigIntBean(@JsonXmlField(numberFormat = "#,##0") BigInteger plain,
+            @JsonXmlField(numberFormat = "#,##0") Optional<BigInteger> wrapped, @JsonXmlField(numberFormat = "#,##0.00") Double decimal,
+            @JsonXmlField(numberFormat = "#,##0") List<Long> formattedList, @JsonXmlField(numberFormat = "#,##0") Map<String, Long> formattedMap) {
+    }
+
+    public record EncodedFormattedHolder(FormattedBigIntBean bean) {
+    }
+
+    public record PlainNumberArrays(long[] longs, int[] ints, double[] doubles, float[] floats, short[] shorts, boolean[] bools, Long[] boxedLongs,
+            Integer[] boxedInts, Double[] boxedDoubles, Float[] boxedFloats, String[] strings, List<Long> listLongs, List<Integer> listInts,
+            List<Double> listDoubles, List<Float> listFloats) {
+    }
+
+    public record WrappedPlainStructs(List<Optional<List<Long>>> longLists, List<Optional<List<String>>> stringLists, List<List<Double>> doubleLists,
+            List<List<Boolean>> boolLists) {
+    }
+
+    public record EncodedNumericBigInt(BigInteger n) {
+    }
+
+    public record EncodedNumericBigIntHolder(List<EncodedNumericBigInt> rows) {
+    }
+
+    public record StructManualNumbers(Map<String, Long> longs, Map<String, String> texts) {
+    }
+
+    public record SuppliedScalarTargets(BigDecimal decimal, String text, Boolean flag, int primitiveInt, int[] intArray, double[] doubleArray, byte[] bytes) {
+    }
+
+    @Test
+    void nonIntegralSingletonTargetsFallbackCleanlyForScalarAndRepeatedInt64() throws Exception {
+        final FieldList scalarFields = FieldList.of(Field.of("flat", StandardSQLTypeName.INT64), Field.of("nested", StandardSQLTypeName.INT64),
+                Field.of("matrix", StandardSQLTypeName.INT64));
+        final FieldValueList scalarRow = FieldValueList.of(List.of(cell(7L), cell(8L), cell(9L)), scalarFields);
+        final NonIntegralContainers containers = BigQueryExecutor.toEntity(scalarFields, scalarRow, NonIntegralContainers.class);
+        assertEquals(List.of("7"), containers.flat());
+        assertEquals(List.of(List.of("8")), containers.nested());
+        assertArrayEquals(new String[][] { { "9" } }, containers.matrix());
+
+        // Class-only queryForSingleValue (declaredType == null) for Long[] vs String[] on INT64
+        final FieldList oneInt = FieldList.of(N);
+        fixBqStubResult(oneInt, FieldValueList.of(List.of(cell(42L)), oneInt));
+        assertArrayEquals(new Long[] { 42L }, executor.queryForSingleValue(Long[].class, "SELECT n FROM t").orElseThrow());
+        assertArrayEquals(new String[] { "42" }, executor.queryForSingleValue(String[].class, "SELECT n FROM t").orElseThrow());
+        fixBqStubResult(oneInt, FieldValueList.of(List.of(cell("[1,2]")), oneInt));
+        assertArrayEquals(new Long[] { 1L, 2L }, executor.queryForSingleValue(Long[].class, "SELECT n FROM t").orElseThrow());
+        assertArrayEquals(new String[] { "[1,2]" }, executor.queryForSingleValue(String[].class, "SELECT n FROM t").orElseThrow());
+
+        // REPEATED INT64 into List<List<String>> (singleton=true, integralSequence=false) and List<Long[]> with null element
+        final FieldList repeatedFields = FieldList.of(fixBqRepeatedField("n", StandardSQLTypeName.INT64));
+        final RepeatedNonIntegralLists repStr = BigQueryExecutor.toEntity(repeatedFields,
+                FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.REPEATED, Arrays.asList(cell(5L), cell(null)))), repeatedFields),
+                RepeatedNonIntegralLists.class);
+        assertEquals(Arrays.asList(List.of("5"), null), repStr.n());
+
+        final RepeatedNestedLongArrays repArr = BigQueryExecutor.toEntity(repeatedFields,
+                FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.REPEATED, Arrays.asList(cell(11L), cell(null)))), repeatedFields),
+                RepeatedNestedLongArrays.class);
+        assertArrayEquals(new Long[] { 11L }, repArr.n().get(0));
+        assertNull(repArr.n().get(1));
+
+        // Supplied Number on INT64 into List<String> / String[] via readSuppliedValue
+        final FieldValueList suppliedNonIntegral = FieldValueList.of(List.of(cell(Optional.of(7L)), cell(Optional.of(8L)), cell(Optional.of(9L))),
+                scalarFields);
+        final NonIntegralContainers suppliedResult = BigQueryExecutor.toEntity(scalarFields, suppliedNonIntegral, NonIntegralContainers.class);
+        assertEquals(List.of("7"), suppliedResult.flat());
+        assertEquals(List.of(List.of("8")), suppliedResult.nested());
+        assertArrayEquals(new String[][] { { "9" } }, suppliedResult.matrix());
+    }
+
+    @Test
+    void allIntegralTargetTypesAndFormattedBigIntegerBranches() {
+        final FieldList fields = FieldList.of(Field.of("p_long", StandardSQLTypeName.INT64), Field.of("b_long", StandardSQLTypeName.INT64),
+                Field.of("p_int", StandardSQLTypeName.INT64), Field.of("b_int", StandardSQLTypeName.INT64), Field.of("p_short", StandardSQLTypeName.INT64),
+                Field.of("b_short", StandardSQLTypeName.INT64), Field.of("p_byte", StandardSQLTypeName.INT64), Field.of("b_byte", StandardSQLTypeName.INT64),
+                Field.of("big", StandardSQLTypeName.INT64));
+        final FieldValueList values = FieldValueList
+                .of(List.of(cell(1L), cell(2L), cell(3), cell(4), cell((short) 5), cell((short) 6), cell((byte) 7), cell((byte) 8), cell("")), fields);
+        final AllIntegralTargets targets = BigQueryExecutor.toEntity(fields, values, AllIntegralTargets.class);
+        assertEquals(1L, targets.pLong());
+        assertEquals(2L, targets.bLong());
+        assertEquals(3, targets.pInt());
+        assertEquals(4, targets.bInt());
+        assertEquals((short) 5, targets.pShort());
+        assertEquals((short) 6, targets.bShort());
+        assertEquals((byte) 7, targets.pByte());
+        assertEquals((byte) 8, targets.bByte());
+        assertNull(targets.big());
+
+        // Formatted BigInteger / Optional<BigInteger> / Double / array / object in both direct and encoded STRUCT reads
+        final FieldList fmtSubFields = FieldList.of(Field.of("plain", StandardSQLTypeName.INT64), Field.of("wrapped", StandardSQLTypeName.INT64),
+                Field.of("decimal", StandardSQLTypeName.INT64), Field.of("formatted_list", StandardSQLTypeName.INT64),
+                Field.of("formatted_map", StandardSQLTypeName.JSON));
+        final FieldValueList directRow = FieldValueList.of(List.of(cell(null), cell("1,000"), cell("25"), cell(null), cell(null)), fmtSubFields);
+        final FormattedBigIntBean direct = BigQueryExecutor.toEntity(fmtSubFields, directRow, FormattedBigIntBean.class);
+        assertNull(direct.plain());
+        assertEquals(Optional.of(BigInteger.valueOf(1000L)), direct.wrapped());
+        assertEquals(25.0, direct.decimal());
+
+        // BigInteger with numberFormat on NUMERIC (non-INT64) column
+        final FieldList numericFmtFields = FieldList.of(Field.of("plain", StandardSQLTypeName.NUMERIC));
+        final FormattedBigIntBean numericDirect = BigQueryExecutor.toEntity(numericFmtFields, FieldValueList.of(List.of(cell("2,500")), numericFmtFields),
+                FormattedBigIntBean.class);
+        assertEquals(BigInteger.valueOf(2500L), numericDirect.plain());
+
+        // Encoded STRUCT bean with formatted properties: bare Double on INT64, array input, object input
+        final FieldList structFields = FieldList.of(fixBq2Struct("bean", fmtSubFields));
+        final FieldValueList encodedRow = FieldValueList.of(
+                List.of(cell("{\"plain\":\"1,200\",\"wrapped\":\"3,400\",\"decimal\":12,\"formattedList\":[4,5],\"formattedMap\":{\"a\":6}}")), structFields);
+        final FormattedBigIntBean encoded = BigQueryExecutor.toEntity(structFields, encodedRow, EncodedFormattedHolder.class).bean();
+        assertEquals(BigInteger.valueOf(1200L), encoded.plain());
+        assertEquals(Optional.of(BigInteger.valueOf(3400L)), encoded.wrapped());
+        assertEquals(12.0, encoded.decimal());
+        assertEquals(List.of(4L, 5L), encoded.formattedList());
+        assertEquals(Map.of("a", 6L), encoded.formattedMap());
+
+        // Encoded NUMERIC BigInteger with both quoted and unquoted tokens exceeding Long.MAX_VALUE
+        final BigInteger huge = BigInteger.ONE.shiftLeft(80);
+        final FieldList numericRows = FieldList.of(verifyRepeatedStruct("rows", FieldList.of(Field.of("n", StandardSQLTypeName.NUMERIC))));
+        final List<EncodedNumericBigInt> decoded = BigQueryExecutor
+                .toEntity(numericRows, records("{\"n\":\"" + huge + "\"}", "{\"n\":" + huge + "}"), EncodedNumericBigIntHolder.class)
+                .rows();
+        assertEquals(List.of(new EncodedNumericBigInt(huge), new EncodedNumericBigInt(huge)), decoded);
+    }
+
+    @Test
+    void plainNumberFastPathAndFallbackCoverAllNumericTypesAndSpellings() throws Exception {
+        final FieldList fields = FieldList.of(fixBqRepeatedField("longs", StandardSQLTypeName.INT64), fixBqRepeatedField("ints", StandardSQLTypeName.INT64),
+                fixBqRepeatedField("doubles", StandardSQLTypeName.FLOAT64), fixBqRepeatedField("floats", StandardSQLTypeName.FLOAT64),
+                fixBqRepeatedField("shorts", StandardSQLTypeName.INT64), fixBqRepeatedField("bools", StandardSQLTypeName.BOOL),
+                fixBqRepeatedField("boxed_longs", StandardSQLTypeName.INT64), fixBqRepeatedField("boxed_ints", StandardSQLTypeName.INT64),
+                fixBqRepeatedField("boxed_doubles", StandardSQLTypeName.FLOAT64), fixBqRepeatedField("boxed_floats", StandardSQLTypeName.FLOAT64),
+                fixBqRepeatedField("strings", StandardSQLTypeName.STRING), fixBqRepeatedField("list_longs", StandardSQLTypeName.INT64),
+                fixBqRepeatedField("list_ints", StandardSQLTypeName.INT64), fixBqRepeatedField("list_doubles", StandardSQLTypeName.FLOAT64),
+                fixBqRepeatedField("list_floats", StandardSQLTypeName.FLOAT64));
+        final FieldValueList validRow = FieldValueList.of(List.of(fixBqRepeated(cell("-1"), cell("2")), fixBqRepeated(cell("-3"), cell("4")),
+                fixBqRepeated(cell("-1.5"), cell("2e-1"), cell("3E+1")), fixBqRepeated(cell("1.25"), cell("-2.5")), fixBqRepeated(cell("7"), cell("8")),
+                fixBqRepeated(cell("true"), cell("false")), fixBqRepeated(cell("10"), cell(null)), fixBqRepeated(cell("20"), cell(null)),
+                fixBqRepeated(cell("1.5"), cell(null)), fixBqRepeated(cell("2.5"), cell(null)), fixBqRepeated(cell("a"), cell(null)),
+                fixBqRepeated(cell("100"), cell(null)), fixBqRepeated(cell("200")), fixBqRepeated(cell("3.5")), fixBqRepeated(cell("4.5"))), fields);
+        final PlainNumberArrays parsed = BigQueryExecutor.toEntity(fields, validRow, PlainNumberArrays.class);
+        assertArrayEquals(new long[] { -1L, 2L }, parsed.longs());
+        assertArrayEquals(new int[] { -3, 4 }, parsed.ints());
+        assertArrayEquals(new double[] { -1.5, 0.2, 30.0 }, parsed.doubles());
+        assertArrayEquals(new float[] { 1.25f, -2.5f }, parsed.floats());
+        assertArrayEquals(new short[] { 7, 8 }, parsed.shorts());
+        assertArrayEquals(new boolean[] { true, false }, parsed.bools());
+        assertArrayEquals(new Long[] { 10L, null }, parsed.boxedLongs());
+        assertArrayEquals(new Integer[] { 20, null }, parsed.boxedInts());
+        assertArrayEquals(new Double[] { 1.5, null }, parsed.boxedDoubles());
+        assertArrayEquals(new Float[] { 2.5f, null }, parsed.boxedFloats());
+        assertArrayEquals(new String[] { "a", null }, parsed.strings());
+        assertEquals(Arrays.asList(100L, null), parsed.listLongs());
+        assertEquals(List.of(200), parsed.listInts());
+        assertEquals(List.of(3.5), parsed.listDoubles());
+        assertEquals(List.of(4.5f), parsed.listFloats());
+
+        // Trigger plainNumber fallback branches: trailing '.', mid-string '-', '+' sign, non-decimal '.', float NaN, overflow
+        final FieldList fallbackFields = FieldList.of(fixBqRepeatedField("ints", StandardSQLTypeName.INT64),
+                fixBqRepeatedField("doubles", StandardSQLTypeName.FLOAT64), fixBqRepeatedField("floats", StandardSQLTypeName.FLOAT64));
+        final FieldValueList fallbackRow = FieldValueList
+                .of(List.of(fixBqRepeated(cell("+5")), fixBqRepeated(cell("1."), cell("NaN")), fixBqRepeated(cell("2.5e1"), cell("Infinity"))), fallbackFields);
+        final PlainNumberArrays fallback = BigQueryExecutor.toEntity(fallbackFields, fallbackRow, PlainNumberArrays.class);
+        assertArrayEquals(new int[] { 5 }, fallback.ints());
+        assertEquals(1.0, fallback.doubles()[0]);
+        assertTrue(Double.isNaN(fallback.doubles()[1]));
+        assertEquals(25.0f, fallback.floats()[0]);
+        assertTrue(Float.isInfinite(fallback.floats()[1]));
+
+        // Schema-less REPEATED -> short[] (hits field == null at convertRepeatedValue)
+        final FieldValueList schemaless = FieldValueList.of(List.of(fixBqRepeated(cell("3"), cell("4"))));
+        when(mockTableResult.getSchema()).thenReturn(null);
+        when(mockTableResult.getTotalRows()).thenReturn(1L);
+        when(mockTableResult.getValues()).thenReturn(List.of(schemaless));
+        when(mockBigQuery.query(any(com.google.cloud.bigquery.QueryJobConfiguration.class))).thenReturn(mockTableResult);
+        assertArrayEquals(new short[] { 3, 4 }, executor.queryForSingleValue(short[].class, "SELECT x FROM t").orElseThrow());
+    }
+
+    @Test
+    void readPlainStructCoversNumericArrayTypesWrappedTargetsAndNonIntegralArrays() {
+        final FieldList fields = FieldList.of(verifyRepeatedStruct("long_lists", FieldList.of(N, TOTAL)),
+                verifyRepeatedStruct("string_lists", FieldList.of(Field.of("a", StandardSQLTypeName.STRING), Field.of("b", StandardSQLTypeName.STRING))),
+                verifyRepeatedStruct("double_lists", FieldList.of(Field.of("x", StandardSQLTypeName.FLOAT64), Field.of("y", StandardSQLTypeName.FLOAT64))),
+                verifyRepeatedStruct("bool_lists", FieldList.of(Field.of("p", StandardSQLTypeName.BOOL), Field.of("q", StandardSQLTypeName.BOOL))));
+        final FieldValueList input = FieldValueList.of(List.of(
+                FieldValue.of(FieldValue.Attribute.REPEATED,
+                        Arrays.asList(new long[] { 1L, 2L }, new int[] { 3, 4 }, new short[] { 5, 6 }, new byte[] { 7, 8 }, new double[] { 9.0, 10.0 },
+                                new float[] { 11.0f, 12.0f }, "[13,14]")),
+                FieldValue.of(FieldValue.Attribute.REPEATED, List.of("[\"u\",\"v\"]")),
+                FieldValue.of(FieldValue.Attribute.REPEATED, List.of(new int[] { 1, 2 })),
+                FieldValue.of(FieldValue.Attribute.REPEATED, List.of(new boolean[] { true, false }))), fields);
+
+        final WrappedPlainStructs result = BigQueryExecutor.toEntity(fields, input, WrappedPlainStructs.class);
+        assertEquals(List.of(Optional.of(List.of(1L, 2L)), Optional.of(List.of(3L, 4L)), Optional.of(List.of(5L, 6L)), Optional.of(List.of(7L, 8L)),
+                Optional.of(List.of(9L, 10L)), Optional.of(List.of(11L, 12L)), Optional.of(List.of(13L, 14L))), result.longLists());
+        assertEquals(List.of(Optional.of(List.of("u", "v"))), result.stringLists());
+        assertEquals(List.of(List.of(1.0, 2.0)), result.doubleLists());
+        assertEquals(List.of(List.of(true, false)), result.boolLists());
+    }
+
+    @Test
+    void manualNumbersInStructsAndSuppliedScalarsCoverDirectAndNumericByteConversions() {
+        // typedStructElementType manual Number on INT64 vs FLOAT64 with Map<String, Long> and Map<String, String>
+        final FieldList structFields = FieldList.of(
+                fixBq2Struct("longs", FieldList.of(Field.of("i", StandardSQLTypeName.INT64), Field.of("f", StandardSQLTypeName.FLOAT64))),
+                fixBq2Struct("texts", FieldList.of(Field.of("i", StandardSQLTypeName.INT64), Field.of("f", StandardSQLTypeName.FLOAT64))));
+        final FieldValueList structRow = FieldValueList.of(List.of(fixBqRecord(cell(10L), cell(20.0)), fixBqRecord(cell(11L), cell(21.5))), structFields);
+        final StructManualNumbers structNums = BigQueryExecutor.toEntity(structFields, structRow, StructManualNumbers.class);
+        assertEquals(Map.of("i", 10L, "f", 20L), structNums.longs());
+        assertEquals(Map.of("i", "11", "f", "21.5"), structNums.texts());
+
+        // Supplied scalar conversions: Short/Byte/Integer/Long -> BigDecimal/String/Boolean, primitive int on STRUCT, primitive arrays, numericByte Character & errors
+        final FieldList scalarFields = FieldList.of(Field.of("decimal", StandardSQLTypeName.INT64), Field.of("text", StandardSQLTypeName.STRING),
+                Field.of("flag", StandardSQLTypeName.BOOL), fixBq2Struct("primitive_int", FieldList.of(Field.of("v", StandardSQLTypeName.INT64))),
+                fixBqRepeatedField("int_array", StandardSQLTypeName.INT64), fixBqRepeatedField("double_array", StandardSQLTypeName.FLOAT64),
+                Field.of("bytes", StandardSQLTypeName.BYTES));
+        final FieldValueList supplied = FieldValueList.of(List.of(cell(Optional.of((short) 12)), cell(Optional.of((byte) 9)), cell(Optional.of(Boolean.TRUE)),
+                cell(Optional.of(42L)), cell(Optional.of(new Object[] { 1L, 2L })), cell(Optional.of(List.of(1.5, 2.5))), cell(List.of('A', "66", (byte) 67))),
+                scalarFields);
+        final SuppliedScalarTargets out = BigQueryExecutor.toEntity(scalarFields, supplied, SuppliedScalarTargets.class);
+        assertEquals(BigDecimal.valueOf(12), out.decimal());
+        assertEquals("9", out.text());
+        assertEquals(Boolean.TRUE, out.flag());
+        assertEquals(42, out.primitiveInt());
+        assertArrayEquals(new int[] { 1, 2 }, out.intArray());
+        assertArrayEquals(new double[] { 1.5, 2.5 }, out.doubleArray());
+        assertArrayEquals(new byte[] { 65, 66, 67 }, out.bytes());
+
+        // Non-numeric scalar conversions via readSuppliedValue: char / int[] / Map -> String, and numericByte rejecting Map/Iterable/Object[]
+        final FieldList textOnly = FieldList.of(Field.of("text", StandardSQLTypeName.STRING));
+        assertEquals("Z",
+                BigQueryExecutor.toEntity(textOnly, FieldValueList.of(List.of(cell(Optional.of('Z'))), textOnly), SuppliedScalarTargets.class).text());
+        assertEquals("[1, 2]",
+                BigQueryExecutor.toEntity(textOnly, FieldValueList.of(List.of(cell(Optional.of(new int[] { 1, 2 }))), textOnly), SuppliedScalarTargets.class)
+                        .text());
+        assertEquals(com.landawn.abacus.util.N.toJson(Map.of("k", 1)),
+                BigQueryExecutor.toEntity(textOnly, FieldValueList.of(List.of(cell(Optional.of(Map.of("k", 1)))), textOnly), SuppliedScalarTargets.class)
+                        .text());
+
+        final FieldList bytesOnly = FieldList.of(Field.of("bytes", StandardSQLTypeName.BYTES));
+        for (final Object invalidByte : List.of(Map.of("a", 1), List.of(1), new Object[] { 1 })) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> BigQueryExecutor.toEntity(bytesOnly, FieldValueList.of(List.of(cell(List.of(invalidByte))), bytesOnly), SuppliedScalarTargets.class));
+        }
+
+        // Non-REPEATED INT64 with Object[] -> int[] and double[]
+        final FieldList scalarIntArr = FieldList.of(Field.of("int_array", StandardSQLTypeName.INT64), Field.of("double_array", StandardSQLTypeName.INT64));
+        final SuppliedScalarTargets nonRepArr = BigQueryExecutor.toEntity(scalarIntArr,
+                FieldValueList.of(List.of(cell(Optional.of(new Object[] { 3L, 4L })), cell(Optional.of(new double[] { 5.0, 6.0 }))), scalarIntArr),
+                SuppliedScalarTargets.class);
+        assertArrayEquals(new int[] { 3, 4 }, nonRepArr.intArray());
+        assertArrayEquals(new double[] { 5.0, 6.0 }, nonRepArr.doubleArray());
     }
 }

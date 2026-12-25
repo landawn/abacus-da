@@ -140,6 +140,16 @@ public class AsyncCassandraExecutorTest extends TestBase {
         assertSame(mockExecutor, async.sync());
     }
 
+    @Test
+    public void executeWithNullParameterMapPreparesParameterlessStatement() throws Exception {
+        when(mockExecutor.prepareStatement("SELECT * FROM t")).thenReturn(mockStatement);
+        when(mockSession.executeAsync(mockStatement)).thenReturn(completed(mockAsyncRS));
+
+        final ResultSet rs = async.execute("SELECT * FROM t", (Map<String, Object>) null).get();
+        assertNotNull(rs);
+        verify(mockExecutor).prepareStatement("SELECT * FROM t");
+    }
+
     // ---- Validation ----
 
     @Test

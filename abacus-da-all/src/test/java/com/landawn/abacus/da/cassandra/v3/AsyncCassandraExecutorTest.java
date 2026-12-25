@@ -353,6 +353,18 @@ public class AsyncCassandraExecutorTest extends TestBase {
     }
 
     @Test
+    public void executeStringAndNullMapParamsDelegatesToParameterlessPrepareStatement() {
+        when(mockExecutor.prepareStatement("SELECT * FROM t")).thenReturn(mockStatement);
+        when(mockSession.executeAsync(any(Statement.class))).thenReturn(mockFuture);
+
+        final ContinuableFuture<ResultSet> future = async.execute("SELECT * FROM t", (Map<String, Object>) null);
+
+        assertNotNull(future);
+        verify(mockExecutor).prepareStatement("SELECT * FROM t");
+        verify(mockSession).executeAsync(mockStatement);
+    }
+
+    @Test
     public void executeStatementDelegatesToSession() {
         final Statement stmt = new SimpleStatement("SELECT * FROM t");
         when(mockSession.executeAsync(eq(stmt))).thenReturn(mockFuture);

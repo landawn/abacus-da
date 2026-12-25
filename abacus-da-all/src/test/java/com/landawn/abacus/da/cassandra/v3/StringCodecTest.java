@@ -69,6 +69,17 @@ public class StringCodecTest extends TestBase {
         assertEquals("p3", parsed.getTitle());
     }
 
+    @Test
+    public void deserializeNonDeclaredScalarUsesFromJsonFallback() {
+        final CassandraExecutor.StringCodec<String> stringCodec = new CassandraExecutor.StringCodec<>(String.class);
+        assertEquals("hello", stringCodec.deserialize("hello"));
+        assertEquals("hello", stringCodec.parse("'hello'"));
+
+        final CassandraExecutor.StringCodec<Integer> intCodec = new CassandraExecutor.StringCodec<>(Integer.class);
+        assertEquals(42, intCodec.deserialize("42"));
+        assertEquals(42, intCodec.parse("'42'"));
+    }
+
     @ParameterizedTest
     @ValueSource(strings = { "", "NULL", "nUlL" })
     void parseEmptyOrNullLiteralReturnsNull(final String literal) {

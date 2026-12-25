@@ -334,6 +334,92 @@ class CassandraRowMappingTest {
         assertEquals("kept", CassandraExecutor.toList(rs, Child.class).getFirst().getName());
     }
 
+    @Test
+    void sameColumnsNullDefinitionsColumnIndexesAndRowClassTargetsCoverEdgeBranches() {
+        // Second row with null ColumnDefinitions hits SameColumns.test(null) (L2588)
+        final Row first = row(new String[] { "name" }, "Ada");
+        final Row nullDefsRow = mock(Row.class);
+        when(nullDefsRow.getColumnDefinitions()).thenReturn(null);
+        final ColumnDefinitions secondDiffName = defs("other");
+        final Row diffNameRow = rowForDefs(secondDiffName, "Ignored");
+        final ColumnDefinitions secondDiffType = DefaultColumnDefinitions
+                .valueOf(List.of(new DefaultColumnDefinition(
+                        new com.datastax.oss.protocol.internal.response.result.ColumnSpec("ks", "t", "name", 0,
+                                com.datastax.oss.protocol.internal.response.result.RawType.PRIMITIVES.get(ProtocolConstants.DataType.INT)),
+                        AttachmentPoint.NONE)));
+        final Row diffTypeRow = rowForDefs(secondDiffType, 7);
+
+        final List<Child> listDiff = CassandraExecutor.toList(result(first, diffNameRow, diffTypeRow), Child.class);
+        assertEquals(3, listDiff.size());
+        assertEquals("Ada", listDiff.get(0).getName());
+
+        // Trigger SameColumns.test(null) (L2588) AFTER lastEquivalent is set to a non-null equivalent ColumnDefinitions
+        final ColumnDefinitions firstDefs = first.getColumnDefinitions();
+        final Row equivRow = row(new String[] { "name" }, "Grace");
+        final ResultSet rsWithNullDefs = mock(ResultSet.class);
+        when(rsWithNullDefs.getColumnDefinitions()).thenReturn(firstDefs);
+        when(rsWithNullDefs.iterator()).thenReturn(List.of(first, equivRow, nullDefsRow).iterator());
+        assertThrows(NullPointerException.class, () -> CassandraExecutor.toList(rsWithNullDefs, Child.class));
+
+        // SameColumns with a null ColumnDefinition entry (L2601)
+        final ColumnDefinitions colsWithNullDef = mock(ColumnDefinitions.class);
+        when(colsWithNullDef.size()).thenReturn(1);
+        when(colsWithNullDef.get(0)).thenReturn(null);
+        final Row rowWithNullColDef = mock(Row.class);
+        when(rowWithNullColDef.getColumnDefinitions()).thenReturn(colsWithNullDef);
+        final ResultSet rsNullColDef = mock(ResultSet.class);
+        when(rsNullColDef.getColumnDefinitions()).thenReturn(firstDefs);
+        when(rsNullColDef.iterator()).thenReturn(List.of(first, rowWithNullColDef).iterator());
+        assertThrows(NullPointerException.class, () -> CassandraExecutor.toList(rsNullColDef, Child.class));
+
+        // extractData columnIndexes with null ColumnDefinition / null ColumnDefinition.getName() (L914)
+        final ColumnDefinitions expectedNullName = mock(ColumnDefinitions.class);
+        final ColumnDefinition unnamedCol = mock(ColumnDefinition.class);
+        when(unnamedCol.getName()).thenReturn(null);
+        when(expectedNullName.size()).thenReturn(2);
+        when(expectedNullName.get(0)).thenReturn(null);
+        when(expectedNullName.get(1)).thenReturn(unnamedCol);
+        final Row secondRowForIndexes = row(new String[] { "a", "b" }, "x", "y");
+        final ResultSet rsExtract = mock(ResultSet.class);
+        when(rsExtract.getColumnDefinitions()).thenReturn(firstDefs);
+        when(rsExtract.iterator()).thenReturn(List.of(first, secondRowForIndexes).iterator());
+        assertEquals(2, CassandraExecutor.extractData(rsExtract).size());
+
+        // Nested Row with Row.class / Object.class / null rowClass in extractData and toList (L437, L879, L1156, L2617, L5075)
+        final Row inner = row(new String[] { "name" }, "Inner");
+        final Row outer = row(new String[] { "rawRow", "child" }, inner, inner);
+        assertSame(outer, CassandraExecutor.toList(result(outer), Row.class).getFirst());
+        assertSame(outer, CassandraExecutor.toList(result(outer), Object.class).getFirst());
+        final RowHolderBean holder = CassandraExecutor.toEntity(outer, RowHolderBean.class);
+        assertSame(inner, holder.getRawRow());
+        assertEquals("Inner", holder.getChild().getName());
+        final Dataset extracted = CassandraExecutor.extractData(result(outer), RowHolderBean.class);
+        assertSame(inner, extracted.getColumn("rawRow").getFirst());
+        assertEquals("Inner", ((Child) extracted.getColumn("child").getFirst()).getName());
+        assertArrayEquals(new Object[] { "Inner" }, (Object[]) CassandraExecutor.extractData(result(outer), Row.class).getColumn("rawRow").getFirst());
+    }
+
+    public static class RowHolderBean {
+        private Row rawRow;
+        private Child child;
+
+        public Row getRawRow() {
+            return rawRow;
+        }
+
+        public void setRawRow(final Row rawRow) {
+            this.rawRow = rawRow;
+        }
+
+        public Child getChild() {
+            return child;
+        }
+
+        public void setChild(final Child child) {
+            this.child = child;
+        }
+    }
+
     // ---- toEntity ----
 
     @Test

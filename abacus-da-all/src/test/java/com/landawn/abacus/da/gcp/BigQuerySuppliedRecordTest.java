@@ -6,12 +6,16 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.when;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -1232,5 +1236,498 @@ class BigQuerySuppliedRecordTest extends BigQueryExecutorTestSupport {
         assertEquals(List.of('a', 'b'), direct.chars());
         assertArrayEquals(new float[] { 1.5f, 2.5f }, direct.narrowFloats());
         assertEquals(N.toJson(List.of(1.5, 2.5)), direct.doubleText());
+    }
+
+    public record ListFieldBean(List<String> items) {
+    }
+
+    public record ClassCastRecord(List<String> items) {
+        public ClassCastRecord {
+            throw new ClassCastException("ctor-cce");
+        }
+    }
+
+    public record PrimitiveStructArrayBean(double[] coords, FieldValueList rawList, StringBuilder sbText, String text) {
+    }
+
+    public record UntypedStructMembers(Map<String, Object> byName, List<Object> byPos, Object directObj, Map<String, Holder<Map<String, Long>>> holderMap) {
+    }
+
+    public record SuppliedMapKeyVariants(Map<Long, BigInteger> bigs, Map<Long, String> strings, Map<Long, List<Long>> lists, Map<Long, int[]> arrays,
+            Map<Long, Object> objs, Map<String, Optional<Boolean>> optBools, Map<String, List<Long>> jsonLists, Map<String, Map<String, Long>> jsonMaps) {
+    }
+
+    public record SuppliedBeanCellVariants(String label, String rangeText, String structText, String repText, Optional<FieldValueList> optRawList) {
+    }
+
+    public record RepeatedVisitStrings(List<Visit> rows) {
+    }
+
+    @Test
+    void readSuppliedPropertyWrapsClassCastExceptionForNamedAndSchemalessFields() throws Exception {
+        // field != null: Map supplied for ClassCastRecord on JSON column triggers ClassCastException -> IllegalArgumentException (L2918-L2919)
+        final FieldList fields = FieldList.of(Field.of("record", StandardSQLTypeName.JSON));
+        final FieldValueList row = FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, Map.of("items", List.of("a")))), fields);
+        final IllegalArgumentException namedError = assertThrows(IllegalArgumentException.class,
+                () -> BigQueryExecutor.toEntity(fields, row, ClassCastRecordHolder.class));
+        assertTrue(namedError.getMessage().contains("Cannot decode record as "), namedError::getMessage);
+        assertTrue(namedError.getCause() instanceof ClassCastException);
+
+        // field == null: schema-less decodeClassValue -> readSuppliedProperty(null, map, ClassCastRecord) -> ClassCastException wrapped as "Cannot decode value as ..." (L2919)
+        final FieldValueList schemaless = FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, Map.of("items", List.of("a")))));
+        when(mockTableResult.getSchema()).thenReturn(null);
+        when(mockTableResult.getTotalRows()).thenReturn(1L);
+        when(mockTableResult.getValues()).thenReturn(List.of(schemaless));
+        when(mockBigQuery.query(any(com.google.cloud.bigquery.QueryJobConfiguration.class))).thenReturn(mockTableResult);
+        final IllegalArgumentException schemalessError = assertThrows(IllegalArgumentException.class,
+                () -> executor.queryForSingleValue(ClassCastRecord.class, "SELECT x FROM t"));
+        assertTrue(schemalessError.getMessage().contains("Cannot decode value as "), schemalessError::getMessage);
+        assertTrue(schemalessError.getCause() instanceof ClassCastException);
+    }
+
+    public record ClassCastRecordHolder(ClassCastRecord record) {
+    }
+
+    @Test
+    void suppliedPrimitiveStructArraysAndTextMembersCoverJsonElementAndStringBuilderPaths() {
+        final FieldList coordSub = FieldList.of(Field.of("x", StandardSQLTypeName.FLOAT64), Field.of("y", StandardSQLTypeName.FLOAT64));
+        final FieldList fields = FieldList.of(fixBq2Struct("coords", coordSub), Field.of("raw_list", StandardSQLTypeName.STRING),
+                fixBq2Struct("sb_text", FieldList.of(Field.of("a", StandardSQLTypeName.STRING))), fixBqRepeatedField("text", StandardSQLTypeName.STRING));
+
+        // Different primitive array (int[]) for double[] STRUCT -> hits readJsonElement at L3024; same primitive array (double[]) -> hits L3023 false
+        final FieldValueList row1 = FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, Optional.of(new int[] { 1, 2 })),
+                FieldValue.of(FieldValue.Attribute.PRIMITIVE, null), FieldValue.of(FieldValue.Attribute.PRIMITIVE, Optional.of(Map.of("a", "hi"))),
+                FieldValue.of(FieldValue.Attribute.PRIMITIVE, Optional.of(Map.of("k", "v")))), fields);
+        final PrimitiveStructArrayBean b1 = BigQueryExecutor.toEntity(fields, row1, PrimitiveStructArrayBean.class);
+        assertArrayEquals(new double[] { 1.0, 2.0 }, b1.coords());
+        assertEquals("{\"a\": \"hi\"}", b1.sbText().toString());
+        assertEquals("{\"k\": \"v\"}", b1.text());
+
+        // Plain ArrayList supplied for FieldValueList on non-REPEATED field skips repeatedPayload (L3055 false) and fails conversion
+        final FieldList rawListOnly = FieldList.of(Field.of("raw_list", StandardSQLTypeName.STRING));
+        assertThrows(IllegalArgumentException.class,
+                () -> BigQueryExecutor.toEntity(rawListOnly,
+                        FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, Optional.of(new ArrayList<>(List.of("a"))))), rawListOnly),
+                        PrimitiveStructArrayBean.class));
+
+        final FieldValueList row2 = FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, Optional.of(new double[] { 3.5, 4.5 })),
+                FieldValue.of(FieldValue.Attribute.PRIMITIVE, null), FieldValue.of(FieldValue.Attribute.PRIMITIVE, null),
+                FieldValue.of(FieldValue.Attribute.PRIMITIVE, null)), fields);
+        assertArrayEquals(new double[] { 3.5, 4.5 }, BigQueryExecutor.toEntity(fields, row2, PrimitiveStructArrayBean.class).coords());
+
+        // binaryValue: byte[] -> StringBuilder (CharSequence, not String) and FieldValueList -> byte[] (L3335, L3346)
+        final FieldList bytesToSb = FieldList.of(Field.of("sb_text", StandardSQLTypeName.BYTES));
+        final PrimitiveStructArrayBean sbFromBytes = BigQueryExecutor.toEntity(bytesToSb,
+                FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, new byte[] { 1, 2 })), bytesToSb), PrimitiveStructArrayBean.class);
+        assertEquals("AQI=", sbFromBytes.sbText().toString());
+    }
+
+    @Test
+    void untypedObjectMembersTypedCellAndRepeatedPayloadCoverNullFieldAndNestedCells() throws Exception {
+        final Field subStruct = fixBq2Struct("s", FieldList.of(Field.of("k", StandardSQLTypeName.STRING)));
+        final Field subRep = fixBqRepeatedField("r", StandardSQLTypeName.STRING);
+        final FieldList fields = FieldList.of(fixBq2Struct("by_name", FieldList.of(subStruct, subRep, Field.of("p", StandardSQLTypeName.STRING))),
+                fixBq2Struct("by_pos", FieldList.of(subStruct, subRep)), fixBq2Struct("direct_obj", FieldList.of(Field.of("k", StandardSQLTypeName.STRING))),
+                fixBq2Struct("holder_map", FieldList.of(Field.of("k", StandardSQLTypeName.JSON))));
+
+        final FieldValueList innerRec = FieldValueList.of(List.of(verifyCell("v")), FieldList.of(Field.of("k", StandardSQLTypeName.STRING)));
+        final Map<String, Object> suppliedNameMap = new LinkedHashMap<>();
+        suppliedNameMap.put("s", Map.of("k", verifyCell("inner")));
+        suppliedNameMap.put("r", fixBqRepeated(verifyCell("x")));
+        suppliedNameMap.put("p", "plain");
+
+        final FieldValueList row = FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, suppliedNameMap),
+                FieldValue.of(FieldValue.Attribute.PRIMITIVE, Optional.of(Arrays.asList(new Object[] { verifyCell("arr") }, fixBqRepeated(verifyCell("y"))))),
+                FieldValue.of(FieldValue.Attribute.RECORD, Optional.of(innerRec)),
+                FieldValue.of(FieldValue.Attribute.PRIMITIVE, Map.of("k", FieldValue.of(FieldValue.Attribute.PRIMITIVE, "null")))), fields);
+        final UntypedStructMembers res = BigQueryExecutor.toEntity(fields, row, UntypedStructMembers.class);
+        assertEquals(Map.of("k", "inner"), res.byName().get("s"));
+        assertEquals(List.of("x"), res.byName().get("r"));
+        assertEquals("plain", res.byName().get("p"));
+        assertEquals(List.of("arr"), res.byPos().get(0));
+        assertEquals(List.of("y"), res.byPos().get(1));
+        assertNull(res.holderMap().get("k"));
+
+        // unwrapRepeatedValue with elementType == null -> typedCell(cell, null) (L2065)
+        final FieldList repField = FieldList.of(fixBqRepeatedField("items", StandardSQLTypeName.STRING));
+        final FieldValueList repRow = FieldValueList.of(
+                List.of(FieldValue.of(FieldValue.Attribute.REPEATED, List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, Optional.of("wrapped"))))),
+                repField);
+        final Map<String, Object> mapped = BigQueryExecutor.toMap(repField, repRow);
+        assertEquals(List.of(Optional.of("wrapped")), mapped.get("items"));
+
+        // Schema-less repeatedPayload failure (field == null at L3499)
+        when(mockTableResult.getSchema()).thenReturn(null);
+        when(mockTableResult.getTotalRows()).thenReturn(1L);
+        when(mockTableResult.getValues()).thenReturn(List.of(FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.REPEATED, List.of(new Object()))))));
+        when(mockBigQuery.query(any(com.google.cloud.bigquery.QueryJobConfiguration.class))).thenReturn(mockTableResult);
+        assertThrows(IllegalArgumentException.class, () -> executor.queryForSingleValue(FieldValueList.class, "SELECT x FROM t"));
+
+        // Non-object string element in REPEATED STRUCT for Visit bean (L3110: !startsWith("{"))
+        final FieldList repVisits = FieldList.of(verifyRepeatedStruct("rows", FieldList.of(Field.of("city", StandardSQLTypeName.STRING))));
+        assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(repVisits, records("\"not-an-object\""), RepeatedVisitStrings.class));
+    }
+
+    @Test
+    void suppliedMapsWithPreconvertedKeysCollisionsAndJsonNestedValuesCoverRemainingMapBranches() throws Exception {
+        // Duplicate/colliding field names in indexSuppliedFields: same name "1"+"1", and 3 distinct names colliding on key 2L ("2","02","002") (L3604)
+        final FieldList bigSub = FieldList.of(Field.of("1", StandardSQLTypeName.INT64), Field.of("1", StandardSQLTypeName.INT64),
+                Field.of("2", StandardSQLTypeName.INT64), Field.of("02", StandardSQLTypeName.INT64), Field.of("002", StandardSQLTypeName.INT64),
+                Field.of("3", StandardSQLTypeName.INT64));
+        final FieldList fields = FieldList.of(fixBq2Struct("bigs", bigSub), fixBq2Struct("strings", FieldList.of(Field.of("1", StandardSQLTypeName.BYTES))),
+                fixBq2Struct("lists", FieldList.of(Field.of("1", StandardSQLTypeName.INT64))),
+                fixBq2Struct("arrays", FieldList.of(Field.of("1", StandardSQLTypeName.INT64))),
+                fixBq2Struct("objs", FieldList.of(Field.of("1", StandardSQLTypeName.BYTES))), Field.of("opt_bools", StandardSQLTypeName.JSON),
+                Field.of("json_lists", StandardSQLTypeName.JSON), Field.of("json_maps", StandardSQLTypeName.JSON));
+
+        final Map<Long, Object> bigInput = new LinkedHashMap<>();
+        bigInput.put(1L, BigInteger.ONE);
+        bigInput.put(3L, 7L);
+        bigInput.put(null, null);
+
+        final Map<String, Object> optBoolInput = new LinkedHashMap<>();
+        optBoolInput.put("b", Boolean.TRUE);
+        optBoolInput.put("f", FieldValue.of(FieldValue.Attribute.PRIMITIVE, Map.of("x", "y")));
+
+        final Map<String, Object> jsonListInput = new LinkedHashMap<>();
+        jsonListInput.put("arr", new Long[] { 1L, 2L });
+        jsonListInput.put("str", "[3,4]");
+
+        final Map<String, Object> jsonMapInput = new LinkedHashMap<>();
+        jsonMapInput.put("m", Map.of("k", 5L));
+        jsonMapInput.put("s", "{\"k\":6}");
+
+        final FieldValueList row = FieldValueList.of(
+                List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, bigInput), FieldValue.of(FieldValue.Attribute.PRIMITIVE, Map.of(1L, new byte[] { 1, 2 })),
+                        FieldValue.of(FieldValue.Attribute.PRIMITIVE, Map.of(1L, new int[] { 3, 4 })),
+                        FieldValue.of(FieldValue.Attribute.PRIMITIVE, Map.of(1L, new int[] { 5, 6 })),
+                        FieldValue.of(FieldValue.Attribute.PRIMITIVE, Map.of(1L, new byte[] { 7, 8 })),
+                        FieldValue.of(FieldValue.Attribute.PRIMITIVE, Map.of("b", Boolean.TRUE)), FieldValue.of(FieldValue.Attribute.PRIMITIVE, jsonListInput),
+                        FieldValue.of(FieldValue.Attribute.PRIMITIVE, jsonMapInput)),
+                fields);
+        final SuppliedMapKeyVariants result = BigQueryExecutor.toEntity(fields, row, SuppliedMapKeyVariants.class);
+        assertEquals(BigInteger.ONE, result.bigs().get(1L));
+        assertEquals(BigInteger.valueOf(7L), result.bigs().get(3L));
+        assertNull(result.bigs().get(null));
+        assertEquals("AQI=", result.strings().get(1L));
+        assertEquals(List.of(3L, 4L), result.lists().get(1L));
+        assertArrayEquals(new int[] { 5, 6 }, result.arrays().get(1L));
+        assertArrayEquals(new byte[] { 7, 8 }, (byte[]) result.objs().get(1L));
+        assertEquals(Optional.of(Boolean.TRUE), result.optBools().get("b"));
+        assertEquals(List.of(1L, 2L), result.jsonLists().get("arr"));
+        assertEquals(List.of(3L, 4L), result.jsonLists().get("str"));
+        assertEquals(Map.of("k", 5L), result.jsonMaps().get("m"));
+        assertEquals(Map.of("k", 6L), result.jsonMaps().get("s"));
+
+        // BigInteger exceeding signed 64-bit triggers needsSuppliedField bitLength() > 63 and fails range check (L3582)
+        final FieldList bigOnly = FieldList.of(fixBq2Struct("bigs", bigSub));
+        assertThrows(ArithmeticException.class,
+                () -> BigQueryExecutor.toEntity(bigOnly,
+                        FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, Map.of(1L, BigInteger.ONE.shiftLeft(64)))), bigOnly),
+                        SuppliedMapKeyVariants.class));
+        // Colliding key 2L fails with "No unique field for key 2" (L3604)
+        assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(bigOnly,
+                FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, Map.of(2L, 9L))), bigOnly), SuppliedMapKeyVariants.class));
+
+        // JSON map holding FieldValue wrapping a Map (L3079)
+        final FieldList jsonObjField = FieldList.of(Field.of("objs", StandardSQLTypeName.JSON));
+        final FieldValueList nestedFvRow = FieldValueList.of(
+                List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, Map.of(1L, FieldValue.of(FieldValue.Attribute.PRIMITIVE, Map.of("a", "b"))))),
+                jsonObjField);
+        assertEquals(Map.of("a", "b"), BigQueryExecutor.toEntity(jsonObjField, nestedFvRow, SuppliedMapKeyVariants.class).objs().get(1L));
+
+        // suppliedBeanCell: unmapped wrapped field (L3455), wrapped FieldValueList & Range (L3462), text property with Range/STRUCT/REPEATED (L3467), Optional<FieldValueList> (L2245)
+        final FieldList beanSub = FieldList.of(Field.of("label", StandardSQLTypeName.STRING), Field.of("range_text", StandardSQLTypeName.RANGE),
+                fixBq2Struct("struct_text", FieldList.of(Field.of("k", StandardSQLTypeName.STRING))),
+                fixBqRepeatedField("rep_text", StandardSQLTypeName.STRING), fixBqRepeatedField("opt_raw_list", StandardSQLTypeName.STRING),
+                Field.of("unmapped_col", StandardSQLTypeName.STRING));
+        final FieldList beanOuter = FieldList.of(verifyRepeatedStruct("rows", beanSub));
+        final Range range = Range.newBuilder().setStart("2024-01-01").setEnd("2024-01-02").build();
+        final FieldValueList rawList = FieldValueList.of(List.of(verifyCell("z")));
+        final Map<String, Object> suppliedBeanMap = new LinkedHashMap<>();
+        suppliedBeanMap.put("label", Optional.of("hi"));
+        suppliedBeanMap.put("range_text", Optional.of(range));
+        suppliedBeanMap.put("rep_text", List.of("a"));
+        suppliedBeanMap.put("opt_raw_list", Optional.of(rawList));
+        suppliedBeanMap.put("unmapped_col", Optional.of("ignored"));
+        final FieldList beanHolderFields = FieldList.of(fixBq2Struct("bean", beanSub));
+        final SuppliedBeanCellVariants beanRes = BigQueryExecutor
+                .toEntity(beanHolderFields, FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, suppliedBeanMap)), beanHolderFields),
+                        SuppliedBeanCellHolder.class)
+                .bean();
+        assertEquals("hi", beanRes.label());
+        assertEquals("[2024-01-01, 2024-01-02)", beanRes.rangeText());
+        assertEquals("[\"a\"]", beanRes.repText());
+        assertEquals(rawList, beanRes.optRawList().orElseThrow());
+
+        // Map supplied directly for String property on STRUCT field triggers ClassCastException -> wrapped IAE (L2918-L2919, L3162)
+        suppliedBeanMap.put("struct_text", Map.of("k", "v"));
+        assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(beanHolderFields,
+                FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, suppliedBeanMap)), beanHolderFields), SuppliedBeanCellHolder.class));
+
+        // checkConversionSource: Map -> Object[] (L3254) and Map -> Collection (L3257)
+        final FieldList mapToCollField = FieldList.of(Field.of("c", StandardSQLTypeName.STRING));
+        final Map<String, Object> smallMap = Map.of("k", "v");
+        final FieldValueList mapRow = FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, smallMap)), mapToCollField);
+        fixBqStubResult(mapToCollField, mapRow);
+        assertEquals(1, executor.queryForSingleValue(Collection.class, "SELECT c FROM t").orElseThrow().size());
+        assertEquals(1, executor.queryForSingleValue(Object[].class, "SELECT c FROM t").orElseThrow().length);
+    }
+
+    public record SuppliedBeanCellHolder(SuppliedBeanCellVariants bean) {
+    }
+
+    public record SuppliedStructDoubleArrays(Map<String, double[]> coords) {
+    }
+
+    public record TypedCellTargets(Object obj, Visit visit, Optional<Iterable<Long>> optIter, Optional<int[]> optPrimArr, Optional<List<Long>> optList,
+            Optional<String> optStr, List<Optional<String>> optSingleton) {
+    }
+
+    public record SuppliedValueBranches(BigDecimal fromShort, String fromByte, Boolean fromLong, String fromBool, String fromChar, String fromSb,
+            String fromPrimArr, String fromMap, List<String> fromIntToStrList, String[] fromIntToStrArr, int[] intFromObjArr, int[] intFromList,
+            double[] dblFromInt64, double[] dblSame, int[] intFromRepFloat, double[] dblFromRepInt, int[] intFromRepStr, Visit existingVisit,
+            List<Long> repInBean, String repStructText, String fvText, String fvlText) {
+    }
+
+    public record SuppliedValueBranchesHolder(SuppliedValueBranches bean) {
+    }
+
+    public record SuppliedMemberVariants(Map<String, StringBuilder> sbMembers, Map<String, FieldValueList> fvlMembers, Map<String, byte[]> byteMembers,
+            Map<String, String> binaryStrMembers, Map<String, Object> untypedMembers, List<Object> untypedList, Map<Object, Long> objKeyMap,
+            Map<Long, List<Long>> longKeyListMap, Map<Long, String> longKeyStrMap, Map<Long, List<Double>> longKeyDblListMap, Map<Long, Long> longKeyNullFv,
+            Map<String, Integer> jsonNullInt, Map<String, String> jsonMapToStr, Map<String, Object> jsonRecordFv) {
+    }
+
+    public record RawObjectJsonBean(Object raw) {
+    }
+
+    public record BinaryAcceptTargets(List<Object> objs, List<byte[]> arrs, List<ByteBuffer> bufs, List<String> strs) {
+    }
+
+    @Test
+    void suppliedStructPrimitiveArraysTypedCellAndSuppliedValueBranches() throws Exception {
+        // Map<String, double[]> on STRUCT(k: STRUCT(FLOAT64, FLOAT64)) with int[] -> hits readJsonElement at L3023-L3024
+        final FieldList doubleArrFields = FieldList.of(fixBq2Struct("coords",
+                FieldList.of(fixBq2Struct("k", FieldList.of(Field.of("x", StandardSQLTypeName.FLOAT64), Field.of("y", StandardSQLTypeName.FLOAT64))))));
+        final SuppliedStructDoubleArrays convertedCoords = BigQueryExecutor.toEntity(doubleArrFields,
+                FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, Map.of("k", new int[] { 1, 2 }))), doubleArrFields),
+                SuppliedStructDoubleArrays.class);
+        assertArrayEquals(new double[] { 1.0, 2.0 }, convertedCoords.coords().get("k"));
+
+        // typedCell: targetClass==Object (L2065), isObjectWrapperClass (L2065 via queryForSingleValue(Optional)), Optional<FieldValueList> for Visit (L2078),
+        // isRepeatedContentType all arms (L2245), List<Optional<String>> with Optional.empty() (L2902, L2916, L2917)
+        final FieldList visitSub = FieldList.of(Field.of("city", StandardSQLTypeName.STRING));
+        final FieldValueList visitRec = FieldValueList.of(List.of(verifyCell("Seattle")), visitSub);
+        final FieldList tcFields = FieldList.of(Field.of("obj", StandardSQLTypeName.STRING), fixBq2Struct("visit", visitSub),
+                fixBqRepeatedField("opt_iter", StandardSQLTypeName.INT64), fixBqRepeatedField("opt_prim_arr", StandardSQLTypeName.INT64),
+                fixBqRepeatedField("opt_list", StandardSQLTypeName.INT64), fixBqRepeatedField("opt_str", StandardSQLTypeName.STRING),
+                Field.of("opt_singleton", StandardSQLTypeName.STRING));
+        final FieldValueList tcRow = FieldValueList.of(
+                List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, Optional.of("wrapped")),
+                        FieldValue.of(FieldValue.Attribute.RECORD, Optional.of(visitRec)), fixBqRepeated(verifyCell("1")), fixBqRepeated(verifyCell("2")),
+                        fixBqRepeated(verifyCell("3")), fixBqRepeated(verifyCell("s")), FieldValue.of(FieldValue.Attribute.PRIMITIVE, Optional.empty())),
+                tcFields);
+        final TypedCellTargets tc = BigQueryExecutor.toEntity(tcFields, tcRow, TypedCellTargets.class);
+        assertEquals(Optional.of("wrapped"), tc.obj());
+        assertEquals("Seattle", tc.visit().getCity());
+        assertEquals(List.of(1L), tc.optIter().orElseThrow());
+        assertArrayEquals(new int[] { 2 }, tc.optPrimArr().orElseThrow());
+        assertEquals(List.of(3L), tc.optList().orElseThrow());
+        assertEquals("[\"s\"]", tc.optStr().orElseThrow());
+        assertEquals(List.of(Optional.empty()), tc.optSingleton());
+
+        // queryForSingleValue(Optional.class) with manual Optional payload -> typedCell isObjectWrapperClass (L2065)
+        final FieldList oneStr = FieldList.of(Field.of("s", StandardSQLTypeName.STRING));
+        fixBqStubResult(oneStr, FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, Optional.of("ok"))), oneStr));
+        assertEquals(Optional.of("ok"), executor.queryForSingleValue(Optional.class, "SELECT s FROM t").orElseThrow());
+
+        // acceptsBinaryElement all arms (L2897) and INT64 Map -> List<Long> (L2880)
+        final FieldList binFields = FieldList.of(Field.of("objs", StandardSQLTypeName.BYTES), Field.of("arrs", StandardSQLTypeName.BYTES),
+                Field.of("bufs", StandardSQLTypeName.BYTES), Field.of("strs", StandardSQLTypeName.BYTES));
+        final byte[] bytes = { 1, 2 };
+        final BinaryAcceptTargets binRes = BigQueryExecutor.toEntity(binFields,
+                FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, bytes), FieldValue.of(FieldValue.Attribute.PRIMITIVE, bytes),
+                        FieldValue.of(FieldValue.Attribute.PRIMITIVE, bytes), FieldValue.of(FieldValue.Attribute.PRIMITIVE, bytes)), binFields),
+                BinaryAcceptTargets.class);
+        assertArrayEquals(bytes, (byte[]) binRes.objs().getFirst());
+        assertArrayEquals(bytes, binRes.arrs().getFirst());
+        assertEquals(2, binRes.bufs().getFirst().remaining());
+        assertEquals(List.of("1", "2"), binRes.strs());
+
+        // Comprehensive readSuppliedValue & readSuppliedSequence branches via supplied bean Map on STRUCT
+        final FieldList branchSub = FieldList.of(Field.of("from_short", StandardSQLTypeName.INT64), Field.of("from_byte", StandardSQLTypeName.INT64),
+                Field.of("from_long", StandardSQLTypeName.FLOAT64), Field.of("from_bool", StandardSQLTypeName.STRING),
+                Field.of("from_char", StandardSQLTypeName.STRING), Field.of("from_sb", StandardSQLTypeName.STRING),
+                Field.of("from_prim_arr", StandardSQLTypeName.STRING), Field.of("from_map", StandardSQLTypeName.STRING),
+                Field.of("from_int_to_str_list", StandardSQLTypeName.INT64), Field.of("from_int_to_str_arr", StandardSQLTypeName.INT64),
+                Field.of("int_from_obj_arr", StandardSQLTypeName.INT64), Field.of("int_from_list", StandardSQLTypeName.INT64),
+                Field.of("dbl_from_int64", StandardSQLTypeName.INT64), fixBqRepeatedField("dbl_same", StandardSQLTypeName.FLOAT64),
+                fixBqRepeatedField("int_from_rep_float", StandardSQLTypeName.FLOAT64), fixBqRepeatedField("dbl_from_rep_int", StandardSQLTypeName.INT64),
+                fixBqRepeatedField("int_from_rep_str", StandardSQLTypeName.INT64), fixBq2Struct("existing_visit", visitSub),
+                fixBqRepeatedField("rep_in_bean", StandardSQLTypeName.INT64), verifyRepeatedStruct("rep_struct_text", visitSub),
+                Field.of("fv_text", StandardSQLTypeName.STRING), Field.of("fvl_text", StandardSQLTypeName.STRING));
+        final FieldList branchOuter = FieldList.of(fixBq2Struct("bean", branchSub));
+        final Visit existingVisit = new Visit();
+        existingVisit.setCity("Denver");
+        final double[] sameDoubles = { 1.5, 2.5 };
+        final Map<String, Object> bm = new LinkedHashMap<>();
+        bm.put("from_short", (short) 7);
+        bm.put("from_byte", (byte) 8);
+        bm.put("from_long", 1L);
+        bm.put("from_bool", Boolean.TRUE);
+        bm.put("from_char", 'Q');
+        bm.put("from_sb", new StringBuilder("sb"));
+        bm.put("from_prim_arr", new int[] { 1, 2 });
+        bm.put("from_map", Map.of("a", 1));
+        bm.put("from_int_to_str_list", 5L);
+        bm.put("from_int_to_str_arr", 6L);
+        bm.put("int_from_obj_arr", new Object[] { 3L, 4L });
+        bm.put("int_from_list", List.of(5L, 6L));
+        bm.put("dbl_from_int64", new double[] { 9.0 });
+        bm.put("dbl_same", sameDoubles);
+        bm.put("int_from_rep_float", List.of(1.0, 2.0));
+        bm.put("dbl_from_rep_int", List.of(3L, 4L));
+        bm.put("int_from_rep_str", List.of("7", "8"));
+        bm.put("existing_visit", existingVisit);
+        bm.put("rep_in_bean", new Object[] { 10L, 11L });
+        bm.put("rep_struct_text", List.of(Map.of("city", "Austin")));
+        bm.put("fv_text", verifyCell("via-fv"));
+        final SuppliedValueBranches bres = BigQueryExecutor
+                .toEntity(branchOuter, FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, bm)), branchOuter),
+                        SuppliedValueBranchesHolder.class)
+                .bean();
+        assertEquals(BigDecimal.valueOf(7), bres.fromShort());
+        assertEquals("8", bres.fromByte());
+        assertEquals(Boolean.TRUE, bres.fromLong());
+        assertEquals("true", bres.fromBool());
+        assertEquals("Q", bres.fromChar());
+        assertEquals("sb", bres.fromSb());
+        assertEquals("[1, 2]", bres.fromPrimArr());
+        assertEquals("{\"a\": 1}", bres.fromMap());
+        assertEquals(List.of("5"), bres.fromIntToStrList());
+        assertArrayEquals(new String[] { "6" }, bres.fromIntToStrArr());
+        assertArrayEquals(new int[] { 3, 4 }, bres.intFromObjArr());
+        assertArrayEquals(new int[] { 5, 6 }, bres.intFromList());
+        assertArrayEquals(new double[] { 9.0 }, bres.dblFromInt64());
+        assertSame(sameDoubles, bres.dblSame());
+        assertArrayEquals(new int[] { 1, 2 }, bres.intFromRepFloat());
+        assertArrayEquals(new double[] { 3.0, 4.0 }, bres.dblFromRepInt());
+        assertArrayEquals(new int[] { 7, 8 }, bres.intFromRepStr());
+        assertSame(existingVisit, bres.existingVisit());
+        assertEquals(List.of(10L, 11L), bres.repInBean());
+        assertEquals("[{\"city\": \"Austin\"}]", bres.repStructText());
+        assertEquals("via-fv", bres.fvText());
+
+        // SuppliedBeanCell with FieldValueList on String field (L3467) and INT64 Map -> List<String> (L2880)
+        final Map<String, Object> fvlMap = Map.of("fvl_text",
+                FieldValueList.of(List.of(verifyCell("x")), FieldList.of(Field.of("k", StandardSQLTypeName.STRING))));
+        assertEquals("x",
+                BigQueryExecutor
+                        .toEntity(branchOuter, FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, fvlMap)), branchOuter),
+                                SuppliedValueBranchesHolder.class)
+                        .bean()
+                        .fvlText());
+        assertEquals(List.of("{\"a\": 1}"), BigQueryExecutor.toEntity(
+                FieldList.of(Field.of("items", StandardSQLTypeName.INT64)), FieldValueList
+                        .of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, Map.of("a", 1))), FieldList.of(Field.of("items", StandardSQLTypeName.INT64))),
+                ListFieldBean.class).items());
+    }
+
+    @Test
+    void suppliedMapAndMemberVariantsCoverTextBinaryUntypedAndJsonEdgeBranches() throws Exception {
+        final Field subStruct = fixBq2Struct("s", FieldList.of(Field.of("a", StandardSQLTypeName.STRING)));
+        final Field nestedStruct = fixBq2Struct("outer", FieldList.of(subStruct));
+        final Field subRepStruct = verifyRepeatedStruct("rs", FieldList.of(Field.of("a", StandardSQLTypeName.STRING)));
+        final Field subRepStr = fixBqRepeatedField("r", StandardSQLTypeName.STRING);
+        final FieldList fields = FieldList.of(
+                fixBq2Struct("sb_members", FieldList.of(subStruct, fixBq2Struct("s2", FieldList.of(Field.of("a", StandardSQLTypeName.STRING))))),
+                fixBq2Struct("fvl_members", FieldList.of(subRepStr)),
+                fixBq2Struct("byte_members", FieldList.of(Field.of("b1", StandardSQLTypeName.BYTES), Field.of("b2", StandardSQLTypeName.BYTES))),
+                fixBq2Struct("binary_str_members", FieldList.of(Field.of("b", StandardSQLTypeName.BYTES), Field.of("n", StandardSQLTypeName.INT64))),
+                fixBq2Struct("untyped_members", FieldList.of(nestedStruct, subStruct, subRepStruct)),
+                fixBq2Struct("untyped_list", FieldList.of(subStruct, fixBq2Struct("s2", FieldList.of(Field.of("a", StandardSQLTypeName.STRING))))),
+                fixBq2Struct("obj_key_map", FieldList.of(Field.of("1", StandardSQLTypeName.INT64))),
+                fixBq2Struct("long_key_list_map", FieldList.of(Field.of("1", StandardSQLTypeName.INT64))),
+                fixBq2Struct("long_key_str_map", FieldList.of(Field.of("1", StandardSQLTypeName.INT64))),
+                fixBq2Struct("long_key_dbl_list_map", FieldList.of(Field.of("1", StandardSQLTypeName.FLOAT64))),
+                fixBq2Struct("long_key_null_fv", FieldList.of(Field.of("1", StandardSQLTypeName.INT64))), Field.of("json_null_int", StandardSQLTypeName.JSON),
+                Field.of("json_map_to_str", StandardSQLTypeName.JSON), Field.of("json_record_fv", StandardSQLTypeName.JSON));
+
+        final FieldValueList innerRec = FieldValueList.of(List.of(verifyCell("v")), FieldList.of(Field.of("a", StandardSQLTypeName.STRING)));
+        final Map<String, Object> untypedMap = new LinkedHashMap<>();
+        untypedMap.put("outer", Map.of("s", Map.of("a", verifyCell("deep"))));
+        untypedMap.put("s", new Object[] { "arr-in-map" });
+        untypedMap.put("rs", Map.of("a", "rep-non-seq"));
+
+        final Map<String, Object> byteMap = new LinkedHashMap<>();
+        byteMap.put("b1", Optional.empty());
+        byteMap.put("b2", FieldValueList.of(List.of(verifyCell("65")), FieldList.of(Field.of("x", StandardSQLTypeName.INT64))));
+
+        final Map<String, Object> binStrMap = new LinkedHashMap<>();
+        binStrMap.put("b", ByteBuffer.wrap(new byte[] { 1, 2 }));
+        binStrMap.put("n", new byte[] { 3, 4 });
+
+        final Map<String, Object> jsonRecFvMap = new LinkedHashMap<>();
+        jsonRecFvMap.put("rec", FieldValue.of(FieldValue.Attribute.RECORD, innerRec));
+        jsonRecFvMap.put("plain", FieldValue.of(FieldValue.Attribute.PRIMITIVE, "ok"));
+
+        final FieldValueList row = FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, Map.of("s", Map.of("a", "hi"), "s2", "plain")),
+                FieldValue.of(FieldValue.Attribute.PRIMITIVE, Map.of("r", List.of("a"))), FieldValue.of(FieldValue.Attribute.PRIMITIVE, byteMap),
+                FieldValue.of(FieldValue.Attribute.PRIMITIVE, binStrMap), FieldValue.of(FieldValue.Attribute.PRIMITIVE, untypedMap),
+                FieldValue.of(FieldValue.Attribute.PRIMITIVE, Optional.of(List.of(List.of(verifyCell("v1")), Map.of("a", "v2")))),
+                FieldValue.of(FieldValue.Attribute.PRIMITIVE, Map.of(1L, 10L)), FieldValue.of(FieldValue.Attribute.PRIMITIVE, Map.of(1L, 7L)),
+                FieldValue.of(FieldValue.Attribute.PRIMITIVE, Map.of(1L, 8L)), FieldValue.of(FieldValue.Attribute.PRIMITIVE, Map.of(1L, new int[] { 1, 2 })),
+                FieldValue.of(FieldValue.Attribute.PRIMITIVE, Map.of(1L, FieldValue.of(FieldValue.Attribute.PRIMITIVE, null))),
+                FieldValue.of(FieldValue.Attribute.PRIMITIVE, Map.of("k", "")), FieldValue.of(FieldValue.Attribute.PRIMITIVE, Map.of("k", Map.of("x", 1))),
+                FieldValue.of(FieldValue.Attribute.PRIMITIVE, jsonRecFvMap)), fields);
+
+        final SuppliedMemberVariants res = BigQueryExecutor.toEntity(fields, row, SuppliedMemberVariants.class);
+        assertEquals("{\"a\": \"hi\"}", res.sbMembers().get("s").toString());
+        assertEquals("plain", res.sbMembers().get("s2").toString());
+
+        // Non-record scalar on STRUCT StringBuilder member skips isSuppliedRecord (L3049 false) and throws wrapped CCE
+        final FieldList sbOnly = FieldList
+                .of(fixBq2Struct("sb_members", FieldList.of(fixBq2Struct("s2", FieldList.of(Field.of("a", StandardSQLTypeName.STRING))))));
+        assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(sbOnly,
+                FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, Map.of("s2", 123))), sbOnly), SuppliedMemberVariants.class));
+        assertEquals("a", res.fvlMembers().get("r").get(0).getStringValue());
+        assertNull(res.byteMembers().get("b1"));
+        assertArrayEquals(new byte[] { 65 }, res.byteMembers().get("b2"));
+        assertEquals("AQI=", res.binaryStrMembers().get("b"));
+        assertEquals("[3, 4]", res.binaryStrMembers().get("n"));
+        assertEquals(Map.of("s", Map.of("a", "deep")), res.untypedMembers().get("outer"));
+        assertArrayEquals(new Object[] { "arr-in-map" }, (Object[]) res.untypedMembers().get("s"));
+        assertEquals(List.of("v1"), res.untypedList().get(0));
+        assertEquals(Map.of("a", "v2"), res.untypedList().get(1));
+        assertEquals(10L, res.objKeyMap().get(1L));
+        assertEquals(List.of(7L), res.longKeyListMap().get(1L));
+        assertEquals("8", res.longKeyStrMap().get(1L));
+        assertEquals(List.of(1.0, 2.0), res.longKeyDblListMap().get(1L));
+        assertNull(res.longKeyNullFv().get(1L));
+        assertNull(res.jsonNullInt().get("k"));
+        assertEquals("{\"x\": 1}", res.jsonMapToStr().get("k"));
+        assertEquals(Map.of("a", "v"), res.jsonRecordFv().get("rec"));
+        assertEquals("ok", res.jsonRecordFv().get("plain"));
+
+        // JSON bean with Object property holding RECORD cell -> readSuppliedValue untyped PROPERTY recordShape==null (L2947)
+        final FieldList jsonBeanField = FieldList.of(Field.of("b", StandardSQLTypeName.JSON));
+        final RawObjectJsonBean rawBean = BigQueryExecutor.toEntity(jsonBeanField, FieldValueList
+                .of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, Map.of("raw", FieldValue.of(FieldValue.Attribute.RECORD, innerRec)))), jsonBeanField),
+                RawObjectJsonBeanHolder.class).b();
+        assertEquals(innerRec, rawBean.raw());
+
+        // Schema-less binaryText with byte[] (field == null at L3360) and ByteBuffer -> StringBuilder (L3346)
+        when(mockTableResult.getSchema()).thenReturn(null);
+        when(mockTableResult.getTotalRows()).thenReturn(1L);
+        when(mockBigQuery.query(any(com.google.cloud.bigquery.QueryJobConfiguration.class))).thenReturn(mockTableResult);
+        when(mockTableResult.getValues()).thenReturn(List.of(FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, new byte[] { 1, 2 })))));
+        assertEquals("[1, 2]", executor.queryForSingleValue(String.class, "SELECT x FROM t").orElseThrow());
+        when(mockTableResult.getValues())
+                .thenReturn(List.of(FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, ByteBuffer.wrap(new byte[] { 1, 2 }))))));
+        assertEquals("AQI=", executor.queryForSingleValue(StringBuilder.class, "SELECT x FROM t").orElseThrow().toString());
+    }
+
+    public record RawObjectJsonBeanHolder(RawObjectJsonBean b) {
     }
 }

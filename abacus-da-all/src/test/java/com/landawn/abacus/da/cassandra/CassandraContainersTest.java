@@ -417,6 +417,120 @@ class CassandraContainersTest {
         assertTrue(CassandraContainers.membersMatch(objectMap, Map.of("k", 1, 2, "v")));
     }
 
+    @Test
+    void hasElementTypeAndReadDeclaredTextCoverEdgeTargetsAndShims() {
+        assertFalse(CassandraContainers.hasElementType(null));
+        assertTrue(CassandraContainers.hasElementType(Type.of(String[].class)));
+        assertFalse(CassandraContainers.hasElementType(Type.of(int[].class)));
+        assertFalse(CassandraContainers.hasElementType(Type.of(String.class)));
+        assertTrue(CassandraContainers.hasElementType(Type.of(List.class)));
+        assertTrue(CassandraContainers.hasElementType(Type.of("List<String>")));
+        assertTrue(CassandraContainers.hasElementType(Type.of(AmountList.class)));
+        assertTrue(CassandraContainers.hasElementType(Type.of("Iterable<String>")));
+        assertFalse(CassandraContainers.hasElementType(Type.of(Iterable.class)));
+
+        // readDeclaredText(Type, Object, boolean) guards and fallbacks
+        assertSame(CassandraValues.NOT_A_WRAPPER, CassandraContainers.readDeclaredText(Type.of("List<String>"), 123, false));
+        assertSame(CassandraValues.NOT_A_WRAPPER, CassandraContainers.readDeclaredText(Type.of(String.class), "abc", false));
+        assertSame(CassandraValues.NOT_A_WRAPPER, CassandraContainers.readDeclaredText(Type.of(ByteBuffer.class), "QQ==", false));
+        assertSame(CassandraValues.NOT_A_WRAPPER, CassandraContainers.readDeclaredText(Type.of(List.class), "plain", false));
+        assertSame(CassandraValues.NOT_A_WRAPPER, CassandraContainers.readDeclaredText(Type.of(Map.class), "plain", false));
+        assertEquals(Map.of("a", 1), CassandraContainers.readDeclaredText(Type.of(Map.class), "a:1", false));
+        // Iterable<String> with leading quote bypasses isPlainTextMember and falls through to iterableAsList
+        assertEquals(List.of("abc"), CassandraContainers.readDeclaredText(Type.of("Iterable<String>"), "\"abc\"", false));
+        assertEquals(List.of("\"abc\""), CassandraContainers.readDeclaredText(Type.of(Iterable.class), "\"abc\"", false));
+        assertEquals(List.of("plain"), CassandraContainers.readDeclaredText(Type.of("Iterable<String>"), "plain", false));
+        assertEquals(List.of("a,b"), CassandraContainers.readDeclaredText(Type.of("List<String>"), "a,b", true));
+        assertArrayEquals(new String[] { "a,b" }, (String[]) CassandraContainers.readDeclaredText(Type.of(String[].class), "a,b", true));
+        assertSame(CassandraValues.NOT_A_WRAPPER, CassandraContainers.readDeclaredText(Type.of(Integer.class), "1", true));
+        assertSame(CassandraValues.NOT_A_WRAPPER, CassandraContainers.readDeclaredText(Type.of("Set<String>"), "  \"quoted\"", false));
+        assertSame(CassandraValues.NOT_A_WRAPPER, CassandraContainers.readDeclaredText(Type.of("Set<Integer>"), "123", false));
+        assertThrows(ParsingException.class, () -> CassandraContainers.readDeclaredText(Type.of("Set<Map<String, Integer>>"), "plain", false));
+
+        // readDeclaredText(Class, Object) and readDeclaredJson(Class, Object) guards and shorthands
+        assertEquals(Map.of("a", 1), CassandraContainers.readDeclaredText(Map.class, "a:1"));
+        assertSame(CassandraValues.NOT_A_WRAPPER, CassandraContainers.readDeclaredText(List.class, 123));
+        assertSame(CassandraValues.NOT_A_WRAPPER, CassandraContainers.readDeclaredText(CharSequence.class, "abc"));
+        assertSame(CassandraValues.NOT_A_WRAPPER, CassandraContainers.readDeclaredText(List.class, "plain"));
+        assertSame(CassandraValues.NOT_A_WRAPPER, CassandraContainers.readDeclaredText(String[].class, "plain"));
+        assertSame(CassandraValues.NOT_A_WRAPPER, CassandraContainers.readDeclaredText(Integer.class, "plain"));
+        assertSame(CassandraValues.NOT_A_WRAPPER, CassandraContainers.readDeclaredText(Integer.class, "a:b"));
+
+        assertSame(CassandraValues.NOT_A_WRAPPER, CassandraContainers.readDeclaredJson(Number.class, 123));
+        assertSame(CassandraValues.NOT_A_WRAPPER, CassandraContainers.readDeclaredJson(Number.class, "   "));
+        assertSame(CassandraValues.NOT_A_WRAPPER, CassandraContainers.readDeclaredJson(Number.class, "\"123\""));
+        assertSame(CassandraValues.NOT_A_WRAPPER, CassandraContainers.readDeclaredJson(Number.class, "null"));
+        assertEquals(42, CassandraContainers.readDeclaredJson(Number.class, "42"));
+        assertSame(CassandraValues.NOT_A_WRAPPER, CassandraContainers.readDeclaredJson(Integer.class, 123));
+        assertSame(CassandraValues.NOT_A_WRAPPER, CassandraContainers.readDeclaredJson(String.class, "abc"));
+    }
+
+    @Test
+    void membersMatchHandlesNonParameterizedTypesCustomSubclassesAndPartialObjectArgs() throws NoSuchFieldException {
+        // Non-class / non-ParameterizedType (TypeVariable) and ParameterizedType with non-Class rawType
+        final var typeVar = CodecValues.class.getTypeParameters()[0];
+        assertTrue(CassandraContainers.membersMatch(typeVar, "anything"));
+        final ParameterizedType nonClassRaw = new ParameterizedType() {
+            @Override
+            public java.lang.reflect.Type[] getActualTypeArguments() {
+                return new java.lang.reflect.Type[] { String.class };
+            }
+
+            @Override
+            public java.lang.reflect.Type getRawType() {
+                return typeVar;
+            }
+
+            @Override
+            public java.lang.reflect.Type getOwnerType() {
+                return null;
+            }
+        };
+        assertTrue(CassandraContainers.membersMatch(nonClassRaw, "anything"));
+
+        // Non-collection/non-map ParameterizedType (Optional<String>)
+        final var optionalString = ExtraCodecTypes.class.getDeclaredField("opt").getGenericType();
+        assertTrue(CassandraContainers.membersMatch(optionalString, Optional.of("x")));
+
+        // List<Object> (arguments[0] == Object.class)
+        final var objList = ExtraCodecTypes.class.getDeclaredField("objList").getGenericType();
+        assertTrue(CassandraContainers.membersMatch(objList, List.of(1, "a")));
+
+        // Collection subclass that does not forward declared arguments (e.g. two type parameters)
+        final var taggedList = ExtraCodecTypes.class.getDeclaredField("taggedList").getGenericType();
+        assertTrue(CassandraContainers.membersMatch(taggedList, new TaggedList<Integer, String>()));
+
+        // Map subclass forwarding declared arguments (LinkedHashMap<String, Integer>)
+        final var linkedMap = ExtraCodecTypes.class.getDeclaredField("linkedMap").getGenericType();
+        final LinkedHashMap<Object, Object> goodMap = new LinkedHashMap<>();
+        goodMap.put("a", 1);
+        assertTrue(CassandraContainers.membersMatch(linkedMap, goodMap));
+        final LinkedHashMap<Object, Object> badMap = new LinkedHashMap<>();
+        badMap.put("a", "bad");
+        assertFalse(CassandraContainers.membersMatch(linkedMap, badMap));
+
+        // Map subclass NOT forwarding declared arguments (Flip<V, K>)
+        final var flipMap = ExtraCodecTypes.class.getDeclaredField("flipMap").getGenericType();
+        assertTrue(CassandraContainers.membersMatch(flipMap, new Flip<Integer, String>()));
+
+        // Map<Object, String>, Map<String, Object>, and single-arg Map subclass
+        final var objKeyMap = ExtraCodecTypes.class.getDeclaredField("objKeyMap").getGenericType();
+        assertTrue(CassandraContainers.membersMatch(objKeyMap, Map.of(1, "v")));
+        assertFalse(CassandraContainers.membersMatch(objKeyMap, Map.of(1, 2)));
+
+        final var objValMap = ExtraCodecTypes.class.getDeclaredField("objValMap").getGenericType();
+        assertTrue(CassandraContainers.membersMatch(objValMap, Map.of("k", 1)));
+        assertFalse(CassandraContainers.membersMatch(objValMap, Map.of(1, "v")));
+
+        final var stringKeyMap = ExtraCodecTypes.class.getDeclaredField("stringKeyMap").getGenericType();
+        assertTrue(CassandraContainers.membersMatch(stringKeyMap, new StringKeyMap<Integer>()));
+
+        // Collection and Map values tested against a non-Collection/non-Map generic interface (L325, L334)
+        final var boxed = ExtraCodecTypes.class.getDeclaredField("boxed").getGenericType();
+        assertTrue(CassandraContainers.membersMatch(boxed, new BoxedList<String>()));
+        assertTrue(CassandraContainers.membersMatch(boxed, new BoxedMap<String, Integer>()));
+    }
+
     // ---- convertElements, convertEntries, checkMapSize ----
 
     @Test
@@ -559,6 +673,30 @@ class CassandraContainersTest {
 
     @SuppressWarnings("serial")
     public static class Flip<V, K> extends LinkedHashMap<K, V> {
+    }
+
+    @SuppressWarnings("serial")
+    public static class TaggedList<T, U> extends ArrayList<U> {
+    }
+
+    @SuppressWarnings("serial")
+    public static class StringKeyMap<V> extends LinkedHashMap<String, V> {
+    }
+
+    public interface Boxed<T> {
+    }
+
+    @SuppressWarnings("serial")
+    public static class BoxedList<T> extends ArrayList<T> implements Boxed<T> {
+    }
+
+    @SuppressWarnings("serial")
+    public static class BoxedMap<K, V> extends LinkedHashMap<K, V> implements Boxed<K> {
+    }
+
+    private record ExtraCodecTypes(Optional<String> opt, List<Object> objList, TaggedList<Integer, String> taggedList, LinkedHashMap<String, Integer> linkedMap,
+            Flip<Integer, String> flipMap, Map<Object, String> objKeyMap, Map<String, Object> objValMap, StringKeyMap<Integer> stringKeyMap,
+            Boxed<String> boxed) {
     }
 
     public record NestedArray(Flip<Flip<ByteBuffer, Long>[], Long> arrays) {

@@ -64,6 +64,7 @@ import com.datastax.driver.core.Cluster;
 import com.datastax.driver.core.CodecRegistry;
 import com.datastax.driver.core.ColumnDefinitions;
 import com.datastax.driver.core.Configuration;
+import com.datastax.driver.core.ConsistencyLevel;
 import com.datastax.driver.core.DataType;
 import com.datastax.driver.core.GettableData;
 import com.datastax.driver.core.Metadata;
@@ -78,6 +79,7 @@ import com.datastax.driver.core.SimpleStatement;
 import com.datastax.driver.core.Statement;
 import com.datastax.driver.core.TypeCodec;
 import com.datastax.driver.core.UserType;
+import com.datastax.driver.core.policies.DefaultRetryPolicy;
 import com.datastax.driver.mapping.Mapper;
 import com.datastax.driver.mapping.MappingManager;
 import com.landawn.abacus.annotation.Column;
@@ -1338,6 +1340,95 @@ class CassandraExecutorTest {
             verify(poolOnly.session).close();
             verify(poolOnly.cluster).close();
         });
+    }
+
+    @Test
+    void statementSettingsConstructorCopiesEverySingleFieldVariantAndAppliesConfig() {
+        final List<StatementSettings> singleFieldSettings = List.of(new StatementSettings(),
+                StatementSettings.builder().consistency(ConsistencyLevel.QUORUM).build(),
+                StatementSettings.builder().serialConsistency(ConsistencyLevel.LOCAL_SERIAL).build(),
+                StatementSettings.builder().retryPolicy(DefaultRetryPolicy.INSTANCE).build(), StatementSettings.builder().fetchSize(250).build(),
+                StatementSettings.builder().readTimeoutMillis(1500).build(), StatementSettings.builder().traceQuery(true).build(),
+                StatementSettings.builder().traceQuery(false).build());
+
+        for (final StatementSettings settings : singleFieldSettings) {
+            try (CassandraTestFixture fixture = new CassandraTestFixture(settings)) {
+                final Statement stmt = fixture.executor.prepareBatchStatement(null);
+                assertEquals(settings.consistency(), stmt.getConsistencyLevel());
+                assertEquals(settings.serialConsistency(), stmt.getSerialConsistencyLevel());
+                assertEquals(settings.retryPolicy(), stmt.getRetryPolicy());
+                if (settings.fetchSize() != null) {
+                    assertEquals(settings.fetchSize(), stmt.getFetchSize());
+                }
+                if (settings.readTimeoutMillis() != null) {
+                    assertEquals(settings.readTimeoutMillis(), stmt.getReadTimeoutMillis());
+                }
+                if (settings.traceQuery() != null) {
+                    assertEquals(settings.traceQuery(), stmt.isTracing());
+                } else {
+                    assertFalse(stmt.isTracing());
+                }
+            }
+        }
+    }
+
+    @Test
+    void findFirstWithTargetClassReturnsEmptyAndPresentResults() {
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            fixture.columns(DataType.cint(), "id");
+            final ResultSet empty = rows(new String[] { "name" }, DataType.text(), new Object[0][]);
+            final ResultSet present = rows(new String[] { "name" }, DataType.text(), new Object[][] { { "alice" } });
+            when(fixture.session.execute(any(Statement.class))).thenReturn(empty, present);
+
+            assertTrue(fixture.executor.findFirst(String.class, "SELECT name FROM t WHERE id = ?", 1).isEmpty());
+            assertEquals("alice", fixture.executor.findFirst(String.class, "SELECT name FROM t WHERE id = ?", 2).orElseThrow());
+        }
+    }
+
+    @Test
+    void readRowAndCreateRowMapperHandleNullTargetClass() {
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            assertNull(fixture.executor.readRow((Class<Object>) null, (Row) null));
+            assertEquals(0, fixture.executor.readRow(int.class, (Row) null));
+
+            final Function<Row, Object[]> mapper = fixture.executor.createRowMapper((Class<Object[]>) null);
+            final Row input = row(new String[] { "id", "name" }, 7L, "bob");
+            assertArrayEquals(new Object[] { 7L, "bob" }, mapper.apply(input));
+        }
+    }
+
+    @Test
+    void registerRowConverterSkipsNonRowClass() throws Exception {
+        final Method registerRowConverter = CassandraExecutor.class.getDeclaredMethod("registerRowConverter", String.class, BiFunction.class);
+        registerRowConverter.setAccessible(true);
+        registerRowConverter.invoke(null, String.class.getName(), (BiFunction<Row, Class<?>, Object>) (r, c) -> null);
+    }
+
+    @Test
+    void parameterlessQueryRejectsPositionalSpMultipleParamsAndNonEmptyContainers() {
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            when(fixture.columns.size()).thenReturn(0);
+
+            // Empty containers are accepted for direct parameterless queries.
+            fixture.executor.prepareStatement("SELECT * FROM t", Collections.emptyMap());
+            fixture.executor.prepareStatement("SELECT * FROM t", Collections.emptyList());
+            fixture.executor.prepareStatement("SELECT * FROM t", (Object) new Object[0]);
+
+            // Non-empty containers, multiple parameters, and positional SP parameters are rejected.
+            assertThrows(IllegalArgumentException.class, () -> fixture.executor.prepareStatement("SELECT * FROM t", Map.of("k", 1)));
+            assertThrows(IllegalArgumentException.class, () -> fixture.executor.prepareStatement("SELECT * FROM t", List.of(1)));
+            assertThrows(IllegalArgumentException.class, () -> fixture.executor.prepareStatement("SELECT * FROM t", (Object) new Object[] { 1 }));
+            assertThrows(IllegalArgumentException.class, () -> fixture.executor.prepareStatement("SELECT * FROM t", 1, 2));
+            assertThrows(IllegalArgumentException.class, () -> fixture.executor.query(Item.class, Filters.eq("value", Collections.emptyMap())));
+        }
+    }
+
+    @Test
+    void multiParameterQueryRejectsSingleNullParameter() {
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            fixture.columns(DataType.cint(), "a", "b");
+            assertThrows(IllegalArgumentException.class, () -> fixture.executor.prepareStatement("SELECT * FROM t WHERE a = ? AND b = ?", (Object) null));
+        }
     }
 
     // ---- Helpers & fixtures ----

@@ -582,4 +582,129 @@ class BigQueryTimestampContainerTest extends BigQueryExecutorTestSupport {
         assertNull(read(SCALAR, verifyCell(null), Instants.class).values());
         assertThrows(RuntimeException.class, () -> read(SCALAR, verifyCell("noon"), Instants.class));
     }
+
+    public record FormattedSqlTimestamp(@JsonXmlField(dateFormat = "yyyy/MM/dd HH:mm:ss", timeZone = "UTC") List<java.sql.Timestamp> values) {
+    }
+
+    public record FormattedSqlDate(@JsonXmlField(dateFormat = "yyyy/MM/dd", timeZone = "UTC") List<java.sql.Date> values) {
+    }
+
+    public record FormattedSqlTime(@JsonXmlField(dateFormat = "HH:mm:ss", timeZone = "UTC") List<java.sql.Time> values) {
+    }
+
+    public record FormattedCalendar(@JsonXmlField(dateFormat = "yyyy/MM/dd HH:mm:ss", timeZone = "UTC") List<java.util.Calendar> values) {
+    }
+
+    public record LongFormatInstants(@JsonXmlField(dateFormat = "long") List<Instant> values) {
+    }
+
+    public record FormattedDateList(@JsonXmlField(dateFormat = "yyyy/MM/dd", timeZone = "UTC") List<Date> values) {
+    }
+
+    public record FormattedOptionalDateList(@JsonXmlField(dateFormat = "yyyy/MM/dd", timeZone = "UTC") List<Optional<Date>> values) {
+    }
+
+    public record FormattedScalarInstant(@JsonXmlField(dateFormat = "yyyy/MM/dd", timeZone = "UTC") Instant values) {
+    }
+
+    public record RepeatedIterableStrings(List<Iterable<String>> values) {
+    }
+
+    public record EncodedTimestampNonDateMember(@JsonXmlField(numberFormat = "#,##0") String event, long count) {
+    }
+
+    public record EncodedTimestampNonDateHolder(EncodedTimestampNonDateMember values) {
+    }
+
+    @Test
+    void timestampFormatParsesSqlDateTimeCalendarLongAndNullPattern() {
+        final Instant expectedInstant = Instant.parse("2024-01-02T03:04:05Z");
+        final FieldValue formatted = verifyCell("2024/01/02 03:04:05");
+        assertEquals(List.of(java.sql.Timestamp.from(expectedInstant)), read(SCALAR, formatted, FormattedSqlTimestamp.class).values());
+
+        final List<java.sql.Date> sqlDates = read(SCALAR, verifyCell("2024/01/02"), FormattedSqlDate.class).values();
+        assertEquals(1, sqlDates.size());
+        assertEquals(Instant.parse("2024-01-02T00:00:00Z").toEpochMilli(), sqlDates.getFirst().getTime());
+
+        final List<java.sql.Time> sqlTimes = read(SCALAR, verifyCell("03:04:05"), FormattedSqlTime.class).values();
+        assertEquals(1, sqlTimes.size());
+        assertEquals(11_045_000L, sqlTimes.getFirst().getTime());
+
+        final List<java.util.Calendar> calendars = read(SCALAR, formatted, FormattedCalendar.class).values();
+        assertEquals(1, calendars.size());
+        assertEquals(expectedInstant.toEpochMilli(), calendars.getFirst().getTimeInMillis());
+
+        // "long" date format rejects non-numeric text
+        assertThrows(IllegalArgumentException.class, () -> read(SCALAR, verifyCell("2024-01-02T03:04:05Z"), LongFormatInstants.class));
+
+        // useInt64Timestamps=true creates TimestampFormat.MICROSECONDS (pattern == null) for quoted ISO strings inside arrays
+        final FieldValue microsIsoArray = FieldValue.of(FieldValue.Attribute.PRIMITIVE, "[\"2024-01-02T03:04:05Z\"]", true);
+        assertEquals(List.of(expectedInstant), read(SCALAR, microsIsoArray, Instants.class).values());
+    }
+
+    @Test
+    void formattedRepeatedTimestampElementsHandleBareStringsNullsBlanksAndSuppliedDates() {
+        final Date midnight = Date.from(Instant.parse("2024-01-02T00:00:00Z"));
+        final Date supplied = Date.from(Instant.parse("2024-01-03T00:00:00Z"));
+        final FieldValue repeatedDates = FieldValue.of(FieldValue.Attribute.REPEATED,
+                Arrays.asList("2024/01/02", "   ", "null", supplied, null, verifyCell(null)));
+        assertEquals(Arrays.asList(midnight, null, null, supplied, null, null), read(REPEATED, repeatedDates, FormattedDateList.class).values());
+
+        final FieldValue repeatedOptionals = FieldValue.of(FieldValue.Attribute.REPEATED, Arrays.asList("2024/01/02", "   ", verifyCell("")));
+        assertEquals(List.of(Optional.of(midnight), Optional.empty(), Optional.empty()),
+                read(REPEATED, repeatedOptionals, FormattedOptionalDateList.class).values());
+
+        // Non-String cells and JSON null literal on formatted/sequence properties
+        assertNull(read(SCALAR, verifyCell(null), FormattedDateList.class).values());
+        assertEquals(List.of(Optional.empty()), read(SCALAR, verifyCell("null"), Wrapped.class).values().orElseThrow());
+        assertEquals(List.of(supplied), read(SCALAR, FieldValue.of(FieldValue.Attribute.PRIMITIVE, supplied), FormattedDateList.class).values());
+    }
+
+    @Test
+    void suppliedAndClassLevelTimestampReadsCoverIterableAndEncodedMemberBranches() throws Exception {
+        final Instant instant = Instant.parse("2024-01-02T03:04:05Z");
+        final Date date = Date.from(instant);
+
+        // Class-only read (declaredType == null) for TIMESTAMP -> Instant[]
+        final FieldValueList singleRow = FieldValueList.of(List.of(verifyCell("1700000000")), SCALAR);
+        fixBqStubResult(SCALAR, singleRow);
+        assertArrayEquals(new Instant[] { Instant.ofEpochSecond(1_700_000_000L) },
+                executor.queryForSingleValue(Instant[].class, "SELECT values FROM t").orElseThrow());
+
+        // Repeated TIMESTAMP with supplied Date/Instant/Long across scalar, List, Iterable<Instant>, and Iterable<String>
+        final FieldValue repeatedSupplied = FieldValue.of(FieldValue.Attribute.REPEATED, Arrays.asList(instant, date, 1500L));
+        assertEquals(List.of(instant, instant, Instant.ofEpochMilli(1500L)), read(REPEATED, repeatedSupplied, Instants.class).values());
+
+        // FormattedDateList enters readSuppliedValue L3092 with both matching Date and non-matching Instant/Long
+        assertEquals(List.of(date, date, new Date(1500L)), read(REPEATED, repeatedSupplied, FormattedDateList.class).values());
+
+        // Recursive collection target causes isDateTimeSequence -> singletonTarget == null (L1484)
+        assertThrows(RuntimeException.class, () -> read(SCALAR, verifyCell("1700000000"), RecursiveTimestampTreeHolder.class));
+
+        final FieldValue repeatedNested = FieldValue.of(FieldValue.Attribute.REPEATED, Arrays.asList(instant, 1500L));
+        assertEquals(List.of(List.of(instant), List.of(Instant.ofEpochMilli(1500L))), read(REPEATED, repeatedNested, Nested.class).values());
+
+        final FieldValue scalarInIterable = FieldValue.of(FieldValue.Attribute.REPEATED, List.of(instant));
+        assertThrows(IllegalArgumentException.class, () -> read(REPEATED, scalarInIterable, NestedIterable.class));
+        assertThrows(IllegalArgumentException.class, () -> read(REPEATED, scalarInIterable, RepeatedIterableStrings.class));
+
+        // Encoded STRUCT with TIMESTAMP member targeting non-date formatted property and bare/null values
+        final FieldList multiStruct = FieldList
+                .of(fixBq2Struct("values", FieldList.of(Field.of("event", StandardSQLTypeName.TIMESTAMP), Field.of("count", StandardSQLTypeName.INT64))));
+        final FieldValueList encodedRow = FieldValueList.of(List.of(verifyCell("{\"event\":\"1,234\",\"count\":null}")), multiStruct);
+        final EncodedTimestampNonDateHolder holder = BigQueryExecutor.toEntity(multiStruct, encodedRow, EncodedTimestampNonDateHolder.class);
+        assertEquals("1234", holder.values().event());
+        assertEquals(0L, holder.values().count());
+
+        // Bare JSON number and blank quoted string for Instant member in encoded STRUCT
+        assertEquals(Map.of("event", Instant.ofEpochMilli(1500L)), read(STRUCT, verifyCell("{\"event\":1500}"), InstantByName.class).values());
+        assertEquals(Collections.singletonMap("event", null), read(STRUCT, verifyCell("{\"event\":\"\"}"), InstantByName.class).values());
+    }
+
+    public static final class RecursiveTimestampTree<T> extends java.util.ArrayList<RecursiveTimestampTree<List<T>>> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public record RecursiveTimestampTreeHolder(RecursiveTimestampTree<Instant> values) {
+    }
 }

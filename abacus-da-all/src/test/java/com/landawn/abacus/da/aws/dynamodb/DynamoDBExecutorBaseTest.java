@@ -20,15 +20,19 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.io.Serializable;
 import java.nio.ByteBuffer;
+import java.time.DayOfWeek;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Hashtable;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -55,10 +59,12 @@ import com.amazonaws.services.dynamodbv2.model.GetItemRequest;
 import com.amazonaws.services.dynamodbv2.model.GetItemResult;
 import com.amazonaws.services.dynamodbv2.model.QueryResult;
 import com.landawn.abacus.annotation.Column;
+import com.landawn.abacus.annotation.Entity;
 import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.annotation.JsonXmlField;
 import com.landawn.abacus.annotation.Table;
 import com.landawn.abacus.da.MockitoTestBase;
+import com.landawn.abacus.da.StoredJson;
 import com.landawn.abacus.da.TypedJson;
 import com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.Amounts;
 import com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.Labels;
@@ -126,6 +132,14 @@ class DynamoDBExecutorBaseTest extends MockitoTestBase {
         assertTrue(TypedJson.hasReachableJsonNumberFormat(N.typeOf(SerializeThenFormat.class), new HashSet<>()));
     }
 
+    @Test
+    void readNestedPropValueReturnsNullForNullText() {
+        final BeanInfo beanInfo = ParserUtil.getBeanInfo(AmountEnvelope.class);
+        final PropInfo body = beanInfo.getPropInfo("body");
+
+        assertNull(DynamoDBExecutorBase.readNestedPropValue(beanInfo, body, null));
+    }
+
     // ---- asProps ----
 
     @Test
@@ -167,6 +181,9 @@ class DynamoDBExecutorBaseTest extends MockitoTestBase {
 
         assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutorBase.asProps(new Object[] { "name", "John", "age" }));
         assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutorBase.asProps(new Object[] { 100, "hundred", true, "yes" }));
+        final IllegalArgumentException nullKeyEx = assertThrows(IllegalArgumentException.class,
+                () -> DynamoDBExecutorBase.asProps(new Object[] { null, "value" }));
+        assertTrue(nullKeyEx.getMessage().contains("null"));
         assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutorBase.asProps(new Object[] { "a", 1, "", 2 }));
     }
 
@@ -192,6 +209,41 @@ class DynamoDBExecutorBaseTest extends MockitoTestBase {
 
         final byte[] raw = new byte[] { 1, 2, 3 };
         assertSame(raw, DynamoDBExecutorBase.convertValue(raw, Object.class));
+    }
+
+    @Test
+    void convertValueHandlesNullEmptyBase64AlreadyNumberAndBoundContainers() {
+        assertNull(DynamoDBExecutorBase.convertValue(null, String.class));
+        assertEquals(List.of(1L, 2L), DynamoDBExecutorBase.convertValue("[1, 2]", Longs.class));
+        assertEquals(Set.of("1"), DynamoDBExecutorBase.convertValue(List.of("1"), HashSet.class));
+        assertEquals(Map.of("a", "1"), DynamoDBExecutorBase.convertValue(Map.of("a", "1"), HashMap.class));
+        assertEquals(List.of("a"), DynamoDBExecutorBase.convertValue(List.of("a"), RawObjects.class));
+        assertEquals(Map.of("a", "1"), DynamoDBExecutorBase.convertValue(Map.of("a", "1"), ObjectKeyMap.class));
+        assertEquals(Map.of(1L, "one"), DynamoDBExecutorBase.convertValue(Map.of("1", "one"), LongKeyObjectMap.class));
+
+        assertEquals(List.of(1L, 2L), DynamoDBExecutorBase.convertValue(List.of("1", "2"), Longs.class));
+        assertEquals(Map.of("a", 1L), DynamoDBExecutorBase.convertValue(Map.of("a", "1"), Metrics.class));
+        assertEquals(List.of(7L), DynamoDBExecutorBase.convertValue(7, Longs.class));
+        assertThrows(RuntimeException.class, () -> DynamoDBExecutorBase.convertValue(List.of("1"), Metrics.class));
+        assertThrows(RuntimeException.class, () -> DynamoDBExecutorBase.convertValue(Map.of("a", "1"), Longs.class));
+
+        final ByteBuffer emptyBuf = assertInstanceOf(ByteBuffer.class, DynamoDBExecutorBase.convertValue("", ByteBuffer.class));
+        assertEquals(0, emptyBuf.remaining());
+        assertEquals(42, DynamoDBExecutorBase.convertValue(42, Number.class));
+    }
+
+    @Test
+    void readableBytesOfBufferAndNativeNumberHandleEdgeInputs() {
+        final ByteBuffer buf = ByteBuffer.wrap(new byte[] { 1, 2, 3 });
+        assertSame("text", DynamoDBExecutorBase.readableBytesOfBuffer("text", String.class));
+        assertSame(buf, DynamoDBExecutorBase.readableBytesOfBuffer(buf, ByteBuffer.class));
+        assertSame(buf, DynamoDBExecutorBase.readableBytesOfBuffer(buf, List.class));
+        assertSame(buf, DynamoDBExecutorBase.readableBytesOfBuffer(buf, ByteBuffer[].class));
+        assertSame(buf, DynamoDBExecutorBase.readableBytesOfBuffer(buf, Object[].class));
+        assertArrayEquals(new byte[] { 1, 2, 3 }, (byte[]) DynamoDBExecutorBase.readableBytesOfBuffer(buf, String[].class));
+        assertArrayEquals(new byte[] { 1, 2, 3 }, (byte[]) DynamoDBExecutorBase.readableBytesOfBuffer(buf, String.class));
+
+        assertNull(DynamoDBExecutorBase.nativeNumber(null));
     }
 
     @Test
@@ -463,6 +515,23 @@ class DynamoDBExecutorBaseTest extends MockitoTestBase {
         }
     }
 
+    @Test
+    void storedElementClassStoredBooleanDecodeSetMembersAndObjectBoundRowMapper() {
+        assertEquals(AttributeValue.class, DynamoDBExecutorBase.storedElementClass(createType(new TypeReference<NestedList<NestedList<AttributeValue>>>() {
+        })));
+
+        assertTrue(DynamoDBExecutorBase.storedBoolean(StoredJson.parse("true")));
+        assertFalse(DynamoDBExecutorBase.storedBoolean(StoredJson.parse("false")));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutorBase.storedBoolean(StoredJson.parse("{}")));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutorBase.storedBoolean(StoredJson.parse("[]")));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutorBase.storedBoolean(StoredJson.parse("\"true\"")));
+
+        assertEquals(Arrays.asList("A", null, "B"), DynamoDBExecutorBase.decodeSetMembers(Arrays.asList("a", null, "b"), String::toUpperCase));
+
+        final var rawMapper = DynamoDBExecutorBase.rowMapper(RawObjects.class, Fn.<String> identity(), (v, c) -> v);
+        assertEquals(List.of("x"), rawMapper.apply(Map.of("a", "x")));
+    }
+
     // ---- storedContainerText ----
 
     @Test
@@ -479,6 +548,26 @@ class DynamoDBExecutorBaseTest extends MockitoTestBase {
             return snapshot.size();
         });
         assertEquals("[2]", json);
+    }
+
+    @Test
+    void storedContainerTextEncodesMapKeysAcrossScalarAndCustomKeyTypes() {
+        final Map<Object, AttributeValue> map = new LinkedHashMap<>();
+        map.put("s", new AttributeValue("v1"));
+        map.put(1, new AttributeValue("v2"));
+        map.put(2L, new AttributeValue("v3"));
+        map.put(Boolean.TRUE, new AttributeValue("v4"));
+        map.put(DayOfWeek.MONDAY, new AttributeValue("v5"));
+
+        final String json = DynamoDBExecutorBase.storedContainerText(map, AttributeValue.class::isInstance,
+                (value, encode) -> Map.of("s", ((AttributeValue) value).getS()));
+
+        assertNotNull(json);
+        assertTrue(json.contains("\"s\""));
+        assertTrue(json.contains("\"1\""));
+        assertTrue(json.contains("\"2\""));
+        assertTrue(json.contains("\"true\""));
+        assertTrue(json.contains("\"MONDAY\""));
     }
 
     // ---- PageIterator & ItemColumns ----
@@ -534,6 +623,16 @@ class DynamoDBExecutorBaseTest extends MockitoTestBase {
         final var dataset = DynamoDBExecutor.extractData(List.of(other, Map.of(), Map.of(), other), 1, 2);
         assertEquals(0, dataset.size());
         assertEquals(0, dataset.columnCount());
+    }
+
+    @Test
+    void mapRowsAndItemColumnsHandleSequentialOffsetOverflowAndNegativeBounds() {
+        final List<String> sequential = new LinkedList<>(List.of("a"));
+        assertEquals(List.of(), DynamoDBExecutorBase.mapRows(sequential, 3, 2, Fn.identity()));
+
+        final DynamoDBExecutorBase.ItemColumns<String> columns = new DynamoDBExecutorBase.ItemColumns<>(Fn.identity());
+        assertThrows(IllegalArgumentException.class, () -> columns.addRows(List.of(), -1, 1));
+        assertThrows(IllegalArgumentException.class, () -> columns.addRows(List.of(), 0, -1));
     }
 
     // ---- readCollectionRow & fillMapRow ----
@@ -700,6 +799,23 @@ class DynamoDBExecutorBaseTest extends MockitoTestBase {
         assertEquals(Map.of("original", 42), row);
     }
 
+    @Test
+    void fillMapRowRethrowsIllegalArgumentExceptionFromNonBiMap() {
+        final IllegalArgumentException custom = new IllegalArgumentException("custom map rejection");
+        final Map<String, Object> rejectingMap = new LinkedHashMap<>() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public Object put(final String key, final Object value) {
+                throw custom;
+            }
+        };
+
+        final IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class,
+                () -> DynamoDBExecutorBase.fillMapRow(Map.of("k", "v"), rejectingMap, Fn.identity()));
+        assertSame(custom, thrown);
+    }
+
     // ---- convertContainerElement, convertMismatchedValue, acceptsWholeBinary ----
 
     @Test
@@ -749,6 +865,48 @@ class DynamoDBExecutorBaseTest extends MockitoTestBase {
         })));
         assertFalse(DynamoDBExecutorBase.acceptsWholeBinary(createType(new TypeReference<Optional<String>>() {
         })));
+    }
+
+    @Test
+    void convertContainerElementHandlesNonFiniteWrappersEnumMapNumberKeysAndBinaryTargets() {
+        assertEquals(Double.NaN, DynamoDBExecutorBase.convertContainerElement("NaN", N.typeOf(Double.class), DynamoDBExecutorBase.MappingContext.ITEM));
+        assertEquals(Optional.of(Double.NaN), DynamoDBExecutorBase.convertContainerElement("NaN", createType(new TypeReference<Optional<Double>>() {
+        }), DynamoDBExecutorBase.MappingContext.ITEM));
+        assertEquals(Optional.of(Double.NaN), DynamoDBExecutorBase.convertContainerElement("NaN", createType(new TypeReference<Optional<Number>>() {
+        }), DynamoDBExecutorBase.MappingContext.ITEM));
+
+        final Object enumMap = DynamoDBExecutorBase.convertContainerElement(Map.of("MONDAY", "a"), createType(new TypeReference<EnumMap<DayOfWeek, String>>() {
+        }), DynamoDBExecutorBase.MappingContext.MAPPED_BEAN);
+        assertInstanceOf(EnumMap.class, enumMap);
+        assertEquals("a", ((EnumMap<?, ?>) enumMap).get(DayOfWeek.MONDAY));
+
+        final Object numberKeyMap = DynamoDBExecutorBase.convertContainerElement(Map.of(1, "one"), createType(new TypeReference<Map<Number, String>>() {
+        }), DynamoDBExecutorBase.MappingContext.MAPPED_BEAN);
+        assertEquals(Map.of(1, "one"), numberKeyMap);
+
+        final byte[] bytes = new byte[] { 1, 2 };
+        assertArrayEquals(bytes,
+                (byte[]) DynamoDBExecutorBase.convertContainerElement(bytes, N.typeOf(Serializable.class), DynamoDBExecutorBase.MappingContext.MAPPED_BEAN));
+        assertNotNull(DynamoDBExecutorBase.convertContainerElement(bytes, N.typeOf(String.class), DynamoDBExecutorBase.MappingContext.MAPPED_BEAN));
+        final Object buf = DynamoDBExecutorBase.convertContainerElement(bytes, N.typeOf(ByteBuffer.class), DynamoDBExecutorBase.MappingContext.MAPPED_BEAN);
+        assertInstanceOf(ByteBuffer.class, buf);
+        assertEquals(2, ((ByteBuffer) buf).remaining());
+    }
+
+    @Test
+    void convertMismatchedValueRejectsBinaryForContainerBeanAndArrayLeaves() {
+        final ByteBuffer bin = ByteBuffer.wrap(new byte[] { 1, 2 });
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutorBase.convertMismatchedValue(bin, createType(new TypeReference<List<List<Byte>>>() {
+        }), DynamoDBExecutorBase.MappingContext.ITEM));
+        assertThrows(IllegalArgumentException.class,
+                () -> DynamoDBExecutorBase.convertMismatchedValue(bin, createType(new TypeReference<List<Map<String, Object>>>() {
+                }), DynamoDBExecutorBase.MappingContext.ITEM));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutorBase.convertMismatchedValue(bin, createType(new TypeReference<List<Count>>() {
+        }), DynamoDBExecutorBase.MappingContext.ITEM));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutorBase.convertMismatchedValue(bin, createType(new TypeReference<List<int[]>>() {
+        }), DynamoDBExecutorBase.MappingContext.ITEM));
+        assertEquals(List.of((byte) 1, (byte) 2), DynamoDBExecutorBase.convertMismatchedValue(bin, createType(new TypeReference<List<Byte>>() {
+        }), DynamoDBExecutorBase.MappingContext.ITEM));
     }
 
     // ---- getAttrName ----
@@ -812,6 +970,27 @@ class DynamoDBExecutorBaseTest extends MockitoTestBase {
         final ArgumentCaptor<Map> delete = ArgumentCaptor.forClass(Map.class);
         verify(client).deleteItem(eq("Events"), delete.capture());
         assertEquals(List.of("pk", "sk"), new ArrayList<>(delete.getValue().keySet()));
+    }
+
+    @Test
+    void entityMappingRejectsNonBeanNonMapSubclassAndTableRowsHandlesNullResponse() {
+        final DynamoDBExecutorBase.EntityMapping<Event> mapping = new DynamoDBExecutorBase.EntityMapping<>(Event.class, NamingPolicy.CAMEL_CASE,
+                ConcurrentHashMap.newKeySet());
+        final CharSeqEvent nonBeanSubclass = new CharSeqEvent();
+        nonBeanSubclass.setPk("p1");
+        nonBeanSubclass.setSk("s1");
+
+        assertThrows(IllegalArgumentException.class, () -> mapping.item(nonBeanSubclass, (name, value) -> value, Fn.identity()));
+        assertEquals(List.of(), DynamoDBExecutorBase.tableRows(null, "Events"));
+    }
+
+    @Test
+    void checkReadableEntityClassAcceptsMutableAbstractAndBuilderImmutableClassesAndRejectsUnreadable() {
+        DynamoDBExecutorBase.checkReadableEntityClass(ParserUtil.getBeanInfo(Event.class));
+        DynamoDBExecutorBase.checkReadableEntityClass(ParserUtil.getBeanInfo(AbstractImmutableEntity.class));
+        DynamoDBExecutorBase.checkReadableEntityClass(ParserUtil.getBeanInfo(BuilderImmutableEntity.class));
+        assertThrows(IllegalArgumentException.class,
+                () -> DynamoDBExecutorBase.checkReadableEntityClass(ParserUtil.getBeanInfo(UnreadableImmutableEntity.class)));
     }
 
     // ---- Helpers & fixtures ----
@@ -1071,6 +1250,100 @@ class DynamoDBExecutorBaseTest extends MockitoTestBase {
 
         public void setBody(final String body) {
             this.body = body;
+        }
+    }
+
+    public static class RawObjects extends ArrayList<Object> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public static class ObjectKeyMap extends LinkedHashMap<Object, Object> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public static class LongKeyObjectMap extends LinkedHashMap<Long, Object> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public static class NestedList<T> extends ArrayList<List<T>> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public static class CharSeqEvent extends Event implements CharSequence {
+        @Override
+        public int length() {
+            return 0;
+        }
+
+        @Override
+        public char charAt(final int index) {
+            throw new IndexOutOfBoundsException(index);
+        }
+
+        @Override
+        public CharSequence subSequence(final int start, final int end) {
+            return "";
+        }
+    }
+
+    @Entity
+    public abstract static class AbstractImmutableEntity {
+        private final String id;
+
+        protected AbstractImmutableEntity(final String id) {
+            this.id = id;
+        }
+
+        public String getId() {
+            return id;
+        }
+    }
+
+    public static final class BuilderImmutableEntity {
+        private final String id;
+
+        private BuilderImmutableEntity(final String id) {
+            this.id = id;
+        }
+
+        public String getId() {
+            return id;
+        }
+
+        public static Builder builder() {
+            return new Builder();
+        }
+
+        public static final class Builder {
+            private String id;
+
+            public Builder id(final String id) {
+                this.id = id;
+                return this;
+            }
+
+            public BuilderImmutableEntity build() {
+                return new BuilderImmutableEntity(id);
+            }
+        }
+    }
+
+    @Entity
+    public static final class UnreadableImmutableEntity {
+        private final String id;
+        private final String name;
+
+        public UnreadableImmutableEntity() {
+            this.id = "1";
+            this.name = "n";
+        }
+
+        public String getId() {
+            return id;
+        }
+
+        public String getName() {
+            return name;
         }
     }
 }

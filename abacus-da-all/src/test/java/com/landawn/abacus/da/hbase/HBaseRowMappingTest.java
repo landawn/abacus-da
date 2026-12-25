@@ -18,6 +18,7 @@ import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -32,6 +33,7 @@ import org.apache.hadoop.hbase.client.Result;
 import org.apache.hadoop.hbase.util.Bytes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
+import org.mockito.Mockito;
 
 import com.landawn.abacus.annotation.AccessFieldByMethod;
 import com.landawn.abacus.annotation.Column;
@@ -528,6 +530,40 @@ public class HBaseRowMappingTest extends TestBase {
                 () -> assertEquals("null:5", String.valueOf(withCells.getHomeValue())),
                 () -> assertEquals(new NestedRecord("builderDefault", 9), withoutCells.getRecord()),
                 () -> assertEquals("builderDefault:9", String.valueOf(withoutCells.getHomeValue())));
+    }
+
+    @Test
+    void entityAnnotatedMapRejectedForValueConversionAndRowMapper() {
+        final Result result = Result.create(List.of(rowCell("name", "", 1, "v")));
+        assertThrows(IllegalArgumentException.class, () -> HBaseExecutor.toValue(result, EntityAnnotatedMap.class));
+        assertThrows(IllegalArgumentException.class, () -> HBaseExecutor.toList(List.of(result), EntityAnnotatedMap.class));
+    }
+
+    @Test
+    void customResultSubclassAndSeparateCellScannerMapEntities() {
+        final Cell[] cells = new Cell[] { rowCell("name", "", 2, "Alice"), rowCell("age", "", 2, "30") };
+        final Result nativeResult = Result.create(cells);
+        final Result subclassSameScanner = Mockito.spy(nativeResult);
+        final PlainRow fromSpy = HBaseExecutor.toEntity(subclassSameScanner, PlainRow.class);
+        assertEquals("row", fromSpy.getId());
+        assertEquals("Alice", fromSpy.getName());
+        assertEquals(30, fromSpy.getAge());
+
+        final Result customScannerResult = Mockito.spy(nativeResult);
+        Mockito.doAnswer(inv -> CellUtil.createCellScanner(cells)).when(customScannerResult).cellScanner();
+        final PlainRow fromCustomScanner = HBaseExecutor.toEntity(customScannerResult, PlainRow.class);
+        assertEquals("row", fromCustomScanner.getId());
+        assertEquals("Alice", fromCustomScanner.getName());
+        assertEquals(30, fromCustomScanner.getAge());
+    }
+
+    @Test
+    void readOnlyHeldNestedBeansResolvePublicAndPrivateFields() {
+        final Result result = Result.create(sortedCells(rowXCell("publicAddr", "city", 1, "Paris"), rowXCell("privateAddr", "city", 1, "Rome")));
+
+        final HeldNestedBeanVariants entity = HBaseExecutor.toEntity(result, HeldNestedBeanVariants.class);
+        assertEquals("Paris", entity.publicAddr.getCity());
+        assertEquals("Rome", entity.getPrivateAddr().getCity());
     }
 
     // --- Helpers ---
@@ -1828,6 +1864,44 @@ public class HBaseRowMappingTest extends TestBase {
             public BuilderDefaultsEntity build() {
                 return new BuilderDefaultsEntity(name, record, homeValue);
             }
+        }
+    }
+
+    @Entity
+    public static class EntityAnnotatedMap extends HashMap<String, Object> {
+        private static final long serialVersionUID = 1L;
+        private String name;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    @Entity
+    @AccessFieldByMethod
+    public static class HeldNestedBeanVariants {
+        private String id;
+        public final SimpleAddress publicAddr = new SimpleAddress();
+        private final SimpleAddress privateAddr = new SimpleAddress();
+
+        public String getId() {
+            return id;
+        }
+
+        public void setId(final String id) {
+            this.id = id;
+        }
+
+        public SimpleAddress getPublicAddr() {
+            return new SimpleAddress();
+        }
+
+        public SimpleAddress getPrivateAddr() {
+            return privateAddr;
         }
     }
 }

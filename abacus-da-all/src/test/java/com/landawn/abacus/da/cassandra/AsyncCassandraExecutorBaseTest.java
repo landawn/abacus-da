@@ -195,6 +195,74 @@ class AsyncCassandraExecutorBaseTest {
         assertInstanceOf(InterruptedException.class, waiterFailure.get());
     }
 
+    @Test
+    void memoizedFunctionSneakyThrowsDirectThrowableAndSharesCompletionAcrossWaiters() throws Exception {
+        final Throwable customThrowable = new Throwable("direct-throwable");
+        final Throwables.Function<String, String, Exception> throwingMemo = AsyncCassandraExecutorBase.memoize(input -> {
+            throw sneaky(customThrowable);
+        });
+        final Throwable thrown = assertThrows(Throwable.class, () -> throwingMemo.apply("a"));
+        assertSame(customThrowable, thrown);
+        // Replay on second invocation hits the cached failure branch directly.
+        assertSame(customThrowable, assertThrows(Throwable.class, () -> throwingMemo.apply("a")));
+
+        final CountDownLatch ownerEntered = new CountDownLatch(1);
+        final CountDownLatch releaseOwner = new CountDownLatch(1);
+        final AtomicInteger calls = new AtomicInteger();
+        final Throwables.Function<String, String, Exception> sharedMemo = AsyncCassandraExecutorBase.memoize(input -> {
+            calls.incrementAndGet();
+            ownerEntered.countDown();
+            releaseOwner.await(10, TimeUnit.SECONDS);
+            return "done-" + input;
+        });
+
+        final AtomicReference<String> ownerResult = new AtomicReference<>();
+        final AtomicReference<String> waiter1Result = new AtomicReference<>();
+        final AtomicReference<String> waiter2Result = new AtomicReference<>();
+
+        final Thread owner = new Thread(() -> {
+            try {
+                ownerResult.set(sharedMemo.apply("v"));
+            } catch (final Exception ignored) {
+                // ignored
+            }
+        });
+        owner.start();
+        assertTrue(ownerEntered.await(5, TimeUnit.SECONDS));
+
+        final Thread waiter1 = new Thread(() -> {
+            try {
+                waiter1Result.set(sharedMemo.apply("v"));
+            } catch (final Exception ignored) {
+                // ignored
+            }
+        });
+        final Thread waiter2 = new Thread(() -> {
+            try {
+                waiter2Result.set(sharedMemo.apply("v"));
+            } catch (final Exception ignored) {
+                // ignored
+            }
+        });
+        waiter1.start();
+        waiter2.start();
+        // Give both waiters a moment to queue on the shared completion future.
+        Thread.sleep(50);
+        releaseOwner.countDown();
+
+        owner.join(5_000);
+        waiter1.join(5_000);
+        waiter2.join(5_000);
+
+        assertAll(() -> assertEquals(1, calls.get()), () -> assertEquals("done-v", ownerResult.get()), () -> assertEquals("done-v", waiter1Result.get()),
+                () -> assertEquals("done-v", waiter2Result.get()));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <E extends Throwable> RuntimeException sneaky(final Throwable t) throws E {
+        throw (E) t;
+    }
+
     // ---- Helpers & fixtures ----
 
     private static final class QueryAsync extends AsyncCassandraExecutorBase<String, Iterable<String>, Object, Object, Object> {

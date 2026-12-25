@@ -17,6 +17,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.lang.reflect.Method;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.CharBuffer;
@@ -30,6 +31,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.GregorianCalendar;
 import java.util.HashMap;
@@ -81,6 +83,7 @@ import com.landawn.abacus.util.ImmutableNavigableSet;
 import com.landawn.abacus.util.ImmutableSet;
 import com.landawn.abacus.util.ImmutableSortedMap;
 import com.landawn.abacus.util.ImmutableSortedSet;
+import com.landawn.abacus.util.N;
 
 import lombok.Data;
 import lombok.NoArgsConstructor;
@@ -679,6 +682,43 @@ public class HBaseVersionedMappingTest extends TestBase {
         assertEquals("v0", serverRead.getObjects().get(1_700_000_000_001L).value());
         assertEquals("v0", serverRead.getStrings().get("1700000000001").value());
         assertEquals("v0", serverRead.getDoubles().get(1_700_000_000_001d).value());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void versionedValueTypeRawContainersDuplicateCellsGregorianCalendarFloatOverflowAndCharSequenceCompare() throws Exception {
+        assertNull(HBaseExecutor.versionedValueType(N.typeOf(List.class)));
+        assertNull(HBaseExecutor.versionedValueType(N.typeOf(Map.class)));
+
+        final Result duplicateMapAndSet = Result.create(new Cell[] { rowCell("r1", "f", "map", 5L, "first"), rowCell("r1", "f", "map", 5L, "second"),
+                rowCell("r1", "f", "set", 7L, "42"), rowCell("r1", "f", "set", 7L, "42") });
+        final DuplicateVersionRow dupRead = HBaseExecutor.toEntity(duplicateMapAndSet, DuplicateVersionRow.class);
+        assertEquals(Map.of(5L, HBaseColumn.valueOf("second", 5L)), dupRead.getMap());
+        assertEquals(Set.of(HBaseColumn.valueOf(42, 7L)), dupRead.getSet());
+
+        final GregorianVersionKeys calRead = HBaseExecutor.toEntity(Result.create(List.of(rowCell("r1", "f", "calendars", 10L, "ten"))),
+                GregorianVersionKeys.class);
+        assertEquals(1, calRead.getCalendars().size());
+        final GregorianCalendar calKey = calRead.getCalendars().keySet().iterator().next();
+        assertEquals(10L, calKey.getTimeInMillis());
+        assertEquals("ten", calRead.getCalendars().get(calKey).value());
+
+        assertBadKeyReadFails("f", "floats", Long.MAX_VALUE, "'floats'", "Float", "does not fit");
+
+        final VersionKeys sorted = HBaseExecutor.toEntity(Result.create(List.of(rowCell("r1", "f", "treeStrings", 10L, "ten"))), VersionKeys.class);
+        final Comparator<Object> versionOrder = (Comparator<Object>) (Comparator<?>) sorted.getTreeStrings().comparator();
+        assertTrue(versionOrder.compare("10", new StringBuilder("9")) > 0);
+        assertTrue(versionOrder.compare(new StringBuilder("9"), "10") < 0);
+        assertEquals(0, versionOrder.compare(new StringBuilder("10"), CharBuffer.wrap("10")));
+
+        final Method keyKindOf = HBaseExecutor.class.getDeclaredMethod("versionKeyKindOf", Class.class);
+        keyKindOf.setAccessible(true);
+        assertEquals("LONG", keyKindOf.invoke(null, long.class).toString());
+        assertEquals("INTEGER", keyKindOf.invoke(null, int.class).toString());
+        assertEquals("SHORT", keyKindOf.invoke(null, short.class).toString());
+        assertEquals("BYTE", keyKindOf.invoke(null, byte.class).toString());
+        assertEquals("DOUBLE", keyKindOf.invoke(null, double.class).toString());
+        assertEquals("FLOAT", keyKindOf.invoke(null, float.class).toString());
     }
 
     // --- Helpers ---
@@ -1297,5 +1337,25 @@ public class HBaseVersionedMappingTest extends TestBase {
         private Map<String, HBaseColumn<String>> strings;
         @ColumnFamily("g")
         private ValueBox<Map<Short, HBaseColumn<String>>> generic;
+    }
+
+    @Data
+    @NoArgsConstructor
+    public static class DuplicateVersionRow {
+        @Id
+        private String id;
+        @ColumnFamily("f")
+        private Map<Long, HBaseColumn<String>> map;
+        @ColumnFamily("f")
+        private Set<HBaseColumn<Integer>> set;
+    }
+
+    @Data
+    @NoArgsConstructor
+    public static class GregorianVersionKeys {
+        @Id
+        private String id;
+        @ColumnFamily("f")
+        private Map<GregorianCalendar, HBaseColumn<String>> calendars;
     }
 }

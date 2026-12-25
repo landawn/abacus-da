@@ -682,6 +682,12 @@ public class DynamoDBMappingTest extends DynamoDBExecutorTestSupport {
 
     @Test
     public void testToValueEdgeCases() {
+        assertNull(DynamoDBExecutor.toValue((AttributeValue) null));
+        assertNull(DynamoDBExecutor.toValue(null, null));
+        assertNull(DynamoDBExecutor.toValue(null, Object.class));
+        assertEquals("42", DynamoDBExecutor.toValue(AttributeValue.fromN("42"), null));
+        assertEquals("42", DynamoDBExecutor.toValue(AttributeValue.fromN("42"), Object.class));
+
         final AttributeValue empty = AttributeValue.builder().build();
         final IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toValue(empty));
         assertEquals("Unsupported Attribute type: " + empty, ex.getMessage());
@@ -1105,8 +1111,12 @@ public class DynamoDBMappingTest extends DynamoDBExecutorTestSupport {
 
     @Test
     public void testToListHandlesNoItemsEmptyItemsAndAttributeLessItems() {
+        assertEquals(List.of(), DynamoDBExecutor.toList((QueryResponse) null, TestEntity.class));
+        assertEquals(List.of(), DynamoDBExecutor.toList((QueryResponse) null, 0, 10, TestEntity.class));
         assertEquals(List.of(), DynamoDBExecutor.toList(QueryResponse.builder().build(), TestEntity.class));
         assertEquals(List.of(), DynamoDBExecutor.toList(QueryResponse.builder().items(List.of()).build(), TestEntity.class));
+        assertEquals(List.of(), DynamoDBExecutor.toList((ScanResponse) null, TestEntity.class));
+        assertEquals(List.of(), DynamoDBExecutor.toList((ScanResponse) null, 0, 10, TestEntity.class));
         assertEquals(List.of(), DynamoDBExecutor.toList(ScanResponse.builder().build(), String.class));
         assertEquals(List.of(), DynamoDBExecutor.toList(ScanResponse.builder().items(new ArrayList<>()).build(), Map.class));
 

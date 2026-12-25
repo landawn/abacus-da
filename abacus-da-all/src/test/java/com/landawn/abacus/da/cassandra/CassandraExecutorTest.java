@@ -160,6 +160,114 @@ public class CassandraExecutorTest extends TestBase {
     }
 
     @Test
+    public void constructorSettingsSessionKeyspaceAndProtocolVersionCoverAllFlags() {
+        final List<StatementSettings> settingVariants = List.of(new StatementSettings(), new StatementSettings().consistency(ConsistencyLevel.ONE),
+                new StatementSettings().serialConsistency(ConsistencyLevel.LOCAL_SERIAL), new StatementSettings().fetchSize(100),
+                new StatementSettings().timeout(Duration.ofSeconds(5)), new StatementSettings().traceQuery(true));
+
+        for (final StatementSettings settings : settingVariants) {
+            final CqlSession session = mockSession(CodecRegistry.DEFAULT);
+            try (CassandraExecutor exec = new CassandraExecutor(session, settings)) {
+                assertSame(session, exec.session());
+            }
+        }
+
+        // Session keyspace null vs empty vs present, and ProtocolVersion V5/V6/V4 (L4806, L4823)
+        for (final ProtocolVersion pv : List.of(ProtocolVersion.V4, ProtocolVersion.V5, ProtocolVersion.V6)) {
+            final CqlSession session = mock(CqlSession.class);
+            final DriverContext ctx = mock(DriverContext.class);
+            when(session.getContext()).thenReturn(ctx);
+            when(ctx.getCodecRegistry()).thenReturn(CodecRegistry.DEFAULT);
+            when(ctx.getProtocolVersion()).thenReturn(pv);
+            when(session.getKeyspace())
+                    .thenReturn(pv == ProtocolVersion.V4 ? null : pv == ProtocolVersion.V5 ? Optional.empty() : Optional.of(CqlIdentifier.fromInternal("ks")));
+            final PreparedStatement ps = mock(PreparedStatement.class);
+            final BoundStatement bs = mock(BoundStatement.class);
+            final ColumnDefinitions intVar = variableDefinitions(new String[] { "a" }, DataTypes.INT);
+            when(ps.getVariableDefinitions()).thenReturn(intVar);
+            when(ps.bind(any(Object[].class))).thenReturn(bs);
+            when(session.prepare(anyString())).thenReturn(ps);
+            when(session.prepare(any(SimpleStatement.class))).thenReturn(ps);
+            try (CassandraExecutor exec = new CassandraExecutor(session)) {
+                assertSame(bs, exec.prepareStatement("SELECT * FROM t WHERE a = ?", 1));
+            }
+        }
+    }
+
+    @Test
+    public void bindStatementEmptyBatchParamsOutOfRangeDateAndContainerCodecNotFoundEdges() {
+        // prepareBatchUpdateStatement with empty Object[] for a parameterized query rejects parameter count mismatch
+        final PreparedStatement paramStmt = mock(PreparedStatement.class);
+        final ColumnDefinitions paramVars = variableDefinitions(new String[] { "a" }, DataTypes.INT);
+        when(paramStmt.getVariableDefinitions()).thenReturn(paramVars);
+        final CqlSession session = sessionFor(CodecRegistry.DEFAULT, paramStmt);
+        try (CassandraExecutor exec = new CassandraExecutor(session)) {
+            assertThrows(IllegalArgumentException.class, () -> exec.prepareBatchUpdateStatement("UPDATE t SET a = ?", List.of(new Object[0]), null));
+        }
+
+        // Parameterless query with empty Map, empty Collection, empty Object[], non-empty Map, and positional SP with empty Map (L3751-3752)
+        final PreparedStatement noParamStmt = mock(PreparedStatement.class);
+        final BoundStatement bound = mock(BoundStatement.class);
+        final ColumnDefinitions emptyVars = variableDefinitions(new String[0]);
+        when(noParamStmt.getVariableDefinitions()).thenReturn(emptyVars);
+        when(noParamStmt.bind()).thenReturn(bound);
+        final CqlSession noParamSession = sessionFor(CodecRegistry.DEFAULT, noParamStmt);
+        try (CassandraExecutor exec = new CassandraExecutor(noParamSession)) {
+            assertSame(bound, exec.prepareStatement("SELECT * FROM t", Map.of()));
+            assertSame(bound, exec.prepareStatement("SELECT * FROM t", List.of()));
+            assertSame(bound, exec.prepareStatement("SELECT * FROM t", (Object) new Object[0]));
+            assertThrows(IllegalArgumentException.class, () -> exec.prepareStatement("SELECT * FROM t", Map.of("k", 1)));
+            assertThrows(IllegalArgumentException.class, () -> exec.prepareStatement("SELECT * FROM t", List.of(1)));
+            assertThrows(IllegalArgumentException.class, () -> exec.prepareStatement("SELECT * FROM t", (Object) new Object[] { 1 }));
+        }
+
+        // bind() with LocalDate when getVariableDefinitions() is null or shorter than parameters.length (L4858-4859)
+        final PreparedStatement nullVarsStmt = mock(PreparedStatement.class);
+        when(nullVarsStmt.getVariableDefinitions()).thenReturn(null);
+        when(nullVarsStmt.bind(any(Object[].class))).thenReturn(bound);
+        final PreparedStatement shortVarsStmt = mock(PreparedStatement.class);
+        final ColumnDefinitions shortVars = variableDefinitions(new String[] { "a" }, DataTypes.TEXT);
+        when(shortVarsStmt.getVariableDefinitions()).thenReturn(shortVars);
+        when(shortVarsStmt.bind(any(Object[].class))).thenReturn(bound);
+        try (CassandraExecutor exec = new CassandraExecutor(sessionFor(CodecRegistry.DEFAULT, nullVarsStmt))) {
+            assertSame(bound, exec.bind(nullVarsStmt, java.time.LocalDate.of(2025, 1, 1)));
+            assertSame(bound, exec.bind(shortVarsStmt, "x", java.time.LocalDate.of(2025, 1, 1)));
+        }
+
+        // containerCodecNotFound branches: null codecRegistry, null context, null variable, null variable type, non-container ClassCastException (L4946-4970)
+        final ClassCastException cce = new ClassCastException("bad-cast");
+        final PreparedStatement failingBind = mock(PreparedStatement.class);
+        when(failingBind.bind(any(Object[].class))).thenThrow(cce);
+
+        final CqlSession nullRegistrySession = mockSession(null);
+        try (CassandraExecutor exec = new CassandraExecutor(nullRegistrySession)) {
+            assertSame(cce, assertThrows(ClassCastException.class, () -> exec.bind(failingBind, List.of(1))));
+        }
+
+        final ColumnDefinitions nullDefVars = mock(ColumnDefinitions.class);
+        when(nullDefVars.size()).thenReturn(1);
+        when(nullDefVars.get(0)).thenReturn(null);
+        when(failingBind.getVariableDefinitions()).thenReturn(nullDefVars);
+        final CqlSession nullCtxSession = mock(CqlSession.class);
+        final DriverContext ctx = mock(DriverContext.class);
+        when(ctx.getCodecRegistry()).thenReturn(CodecRegistry.DEFAULT);
+        when(ctx.getProtocolVersion()).thenReturn(null);
+        when(nullCtxSession.getContext()).thenReturn(ctx);
+        try (CassandraExecutor exec = new CassandraExecutor(nullCtxSession)) {
+            assertSame(cce, assertThrows(ClassCastException.class, () -> exec.bind(failingBind, "scalar")));
+            final ColumnDefinition nullTypeCol = mock(ColumnDefinition.class);
+            when(nullTypeCol.getType()).thenReturn(null);
+            when(nullDefVars.get(0)).thenReturn(nullTypeCol);
+            assertSame(cce, assertThrows(ClassCastException.class, () -> exec.bind(failingBind, "scalar")));
+            when(nullTypeCol.getType()).thenReturn(DataTypes.INT);
+            assertSame(cce, assertThrows(ClassCastException.class, () -> exec.bind(failingBind, "scalar")));
+            // context == null branch in containerCodecNotFound (L4950) and container ClassCastException during codecFor (L4970)
+            when(nullCtxSession.getContext()).thenReturn(null);
+            assertThrows(com.datastax.oss.driver.api.core.type.codec.CodecNotFoundException.class, () -> exec.bind(failingBind, List.of(1)));
+        }
+    }
+
+    @Test
     public void failedModernConstructorDoesNotRetainPool() throws Exception {
         final CqlSession failedSession = (CqlSession) Proxy.newProxyInstance(CqlSession.class.getClassLoader(), new Class<?>[] { CqlSession.class },
                 (proxy, method, args) -> {

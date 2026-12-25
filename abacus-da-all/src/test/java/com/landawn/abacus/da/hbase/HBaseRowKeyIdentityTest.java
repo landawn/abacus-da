@@ -51,6 +51,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 import org.mockito.ArgumentCaptor;
 
+import com.google.common.collect.HashMultiset;
+import com.google.common.collect.Multiset;
 import com.google.protobuf.Descriptors;
 import com.google.protobuf.Message;
 import com.google.protobuf.Service;
@@ -532,6 +534,37 @@ class HBaseRowKeyIdentityTest {
         assertArrayEquals(key, batch.getValue().getFirst().getRow());
     }
 
+    @Test
+    @SuppressWarnings("deprecation")
+    void rowKeyRegistrationRejectsMissingGetterMissingSetterAndSkippedRecordProperty() {
+        assertThrows(IllegalArgumentException.class, () -> HBaseExecutor.registerRowKeyProperty(GetterOnlyRowKey.class, "id"));
+        assertThrows(IllegalArgumentException.class, () -> HBaseExecutor.registerRowKeyProperty(SetterOnlyRowKey.class, "id"));
+        assertThrows(IllegalArgumentException.class, () -> HBaseExecutor.registerRowKeyProperty(RecordWithExtraRowKey.class, "id"));
+    }
+
+    @Test
+    void builderReturningNullFailsRowKeyVerification() {
+        assertThrows(IllegalArgumentException.class, () -> read("row", NullReturningBuilt.class));
+    }
+
+    @Test
+    void primitiveBuilderSetterWithBoxedGetterUsesSetterParameterTypeToDecodeRowKey() {
+        final PrimitiveBuilderSetterRowKey read = read("42", PrimitiveBuilderSetterRowKey.class);
+        assertEquals(Long.valueOf(42L), read.getId());
+        assertEquals("present", read.getMarker());
+    }
+
+    @Test
+    void multisetCollectionRowKeyValidatesElementsAndKeepsMultisetCodec() {
+        final Multiset<Object> valid = HashMultiset.create(List.of("a", "a", "b"));
+        final byte[] encoded = HBaseExecutor.toRowKeyBytes(valid);
+        assertTrue(encoded.length > 0);
+        assertTrue(Bytes.toString(encoded).contains("\"a\": 2") || Bytes.toString(encoded).contains("\"a\":2"));
+
+        final Multiset<Object> invalid = HashMultiset.create(List.of(AnyGet.of("r")));
+        assertThrows(IllegalArgumentException.class, () -> HBaseExecutor.toRowKeyBytes(invalid));
+    }
+
     private static <T> T roundTrip(final T input, final Class<T> type) {
         final AnyPut put = AnyPut.create(input);
         final T read = HBaseExecutor.toEntity(result(put), type);
@@ -874,6 +907,132 @@ class HBaseRowKeyIdentityTest {
 
         public void setAlternate(final String alternate) {
             this.alternate = alternate;
+        }
+    }
+
+    public static class GetterOnlyRowKey {
+        private String id;
+
+        public String getId() {
+            return id;
+        }
+    }
+
+    public static class SetterOnlyRowKey {
+        @SuppressWarnings("unused")
+        private String id;
+
+        public void setId(final String id) {
+            this.id = id;
+        }
+    }
+
+    public record RecordWithExtraRowKey(String marker) {
+        public String getId() {
+            return "x";
+        }
+
+        public void setId(final String id) {
+        }
+    }
+
+    @ColumnFamily("f")
+    public static class NullReturningBuilt {
+        @Id
+        private String id;
+        private String marker;
+
+        private NullReturningBuilt(final String id, final String marker) {
+            this.id = id;
+            this.marker = marker;
+        }
+
+        public String getId() {
+            return id;
+        }
+
+        public void setId(final String id) {
+            this.id = id;
+        }
+
+        public String getMarker() {
+            return marker;
+        }
+
+        public void setMarker(final String marker) {
+            this.marker = marker;
+        }
+
+        public static Builder builder() {
+            return new Builder();
+        }
+
+        public static class Builder {
+            @SuppressWarnings("unused")
+            private String id;
+            @SuppressWarnings("unused")
+            private String marker;
+
+            public Builder id(final String id) {
+                this.id = id;
+                return this;
+            }
+
+            public Builder marker(final String marker) {
+                this.marker = marker;
+                return this;
+            }
+
+            public NullReturningBuilt build() {
+                return null;
+            }
+        }
+    }
+
+    @ColumnFamily("f")
+    public static class PrimitiveBuilderSetterRowKey {
+        @Id
+        private Long id;
+        private final String marker;
+
+        private PrimitiveBuilderSetterRowKey(final Long id, final String marker) {
+            this.id = id;
+            this.marker = marker;
+        }
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+
+        public String getMarker() {
+            return marker;
+        }
+
+        public static Builder builder() {
+            return new Builder();
+        }
+
+        public static class Builder {
+            private Long id;
+            private String marker;
+
+            public Builder id(final long id) {
+                this.id = id;
+                return this;
+            }
+
+            public Builder marker(final String marker) {
+                this.marker = marker;
+                return this;
+            }
+
+            public PrimitiveBuilderSetterRowKey build() {
+                return new PrimitiveBuilderSetterRowKey(id, marker);
+            }
         }
     }
 }

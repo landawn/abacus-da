@@ -432,6 +432,111 @@ public class CassandraCodecAndBindingTest {
         }
     }
 
+    @Test
+    void mapCollectionMismatchCustomPrimitiveRegistryVectorElementsAndDateArraysCoverBindingBranches() {
+        // L1451-1454: Map bound to List/Set and List bound to Map stay unchanged (driver rejects with CodecNotFoundException)
+        try (Fixture fList = Fixture.of(DataTypes.listOf(DataTypes.TEXT));
+             Fixture fSet = Fixture.of(DataTypes.setOf(DataTypes.TEXT));
+             Fixture fMap = Fixture.of(DataTypes.mapOf(DataTypes.TEXT, DataTypes.TEXT))) {
+            final Map<String, String> m = Map.of("k", "v");
+            final List<String> l = List.of("a", "b");
+            assertThrows(CodecNotFoundException.class, () -> fList.bind(POSITIONAL, m, 1));
+            assertThrows(CodecNotFoundException.class, () -> fSet.bind(POSITIONAL, m, 1));
+            assertThrows(CodecNotFoundException.class, () -> fMap.bind(POSITIONAL, l, 1));
+        }
+
+        // L1473: custom app object without converter bound to BLOB leaves buffer at limit -> kept unchanged -> CodecNotFoundException
+        try (Fixture fBlob = Fixture.of(DataTypes.BLOB)) {
+            assertThrows(CodecNotFoundException.class, () -> fBlob.bind(POSITIONAL, new PlainAppObject("QUI="), 1));
+        }
+
+        // L1520: vector of List/Set/Map/UDT/Tuple returns null from toVectorBindValue -> CodecNotFoundException
+        for (final DataType elemType : List.of(DataTypes.listOf(DataTypes.INT), DataTypes.setOf(DataTypes.INT), DataTypes.mapOf(DataTypes.TEXT, DataTypes.INT),
+                ADDR, DataTypes.tupleOf(DataTypes.INT))) {
+            try (Fixture fVec = Fixture.of(DataTypes.vectorOf(elemType, 1))) {
+                assertThrows(CodecNotFoundException.class, () -> fVec.bind(POSITIONAL, List.of("x"), 1), elemType.toString());
+            }
+        }
+
+        // L1617, L1638, L1641: checkDateRange with Object[] of LocalDate (empty & out-of-range) and Map<LocalDate, Text> / Map<Text, LocalDate>
+        final LocalDate outOfRange = LocalDate.ofEpochDay((long) Integer.MAX_VALUE + 1L);
+        final DefaultCodecRegistry arrayDateRegistry = new DefaultCodecRegistry("date-array");
+        arrayDateRegistry.register(com.datastax.oss.driver.api.core.type.codec.ExtraTypeCodecs.listToArrayOf(TypeCodecs.DATE));
+        try (Fixture fListDate = new Fixture(arrayDateRegistry, false, new String[] { "v", "id" }, DataTypes.listOf(DataTypes.DATE), DataTypes.INT);
+             Fixture fMapKeyDate = Fixture.of(DataTypes.mapOf(DataTypes.DATE, DataTypes.TEXT));
+             Fixture fMapValDate = Fixture.of(DataTypes.mapOf(DataTypes.TEXT, DataTypes.DATE))) {
+            org.junit.jupiter.api.Assertions.assertNotNull(fListDate.bind(POSITIONAL, new LocalDate[0], 1));
+            assertThrows(IllegalArgumentException.class, () -> fListDate.bind(POSITIONAL, new LocalDate[] { outOfRange }, 1));
+            assertThrows(IllegalArgumentException.class, () -> fMapKeyDate.bind(POSITIONAL, Map.of(outOfRange, "x"), 1));
+            assertThrows(IllegalArgumentException.class, () -> fMapValDate.bind(POSITIONAL, Map.of("x", outOfRange), 1));
+        }
+
+        // L4593, L4673: custom CodecRegistry not extending DefaultCodecRegistry and DefaultCodecRegistry with custom primitive codecs
+        final DefaultCodecRegistry customPrims = new DefaultCodecRegistry("custom-prims", TypeCodecs.INT);
+        try (Fixture fCustom = new Fixture(customPrims, false, new String[] { "v", "id" }, DataTypes.INT, DataTypes.INT)) {
+            assertEquals(7, fCustom.bind(POSITIONAL, 7, 1)[0]);
+        }
+        final CodecRegistry nonDefaultRegistry = mock(CodecRegistry.class);
+        when(nonDefaultRegistry.codecFor(DataTypes.INT)).thenReturn((TypeCodec) TypeCodecs.INT);
+        when(nonDefaultRegistry.codecFor(org.mockito.ArgumentMatchers.eq(DataTypes.INT), (Object) any())).thenReturn((TypeCodec) TypeCodecs.INT);
+        try (Fixture fNonDefault = new Fixture(nonDefaultRegistry, false, new String[] { "v", "id" }, DataTypes.INT, DataTypes.INT)) {
+            assertEquals(9, fNonDefault.bind(POSITIONAL, 9, 1)[0]);
+        }
+
+        // L3830, L3797-3813: single-param VectorType with singleton Collection/Object[] holding null/CqlVector/Collection/int[]/Optional
+        try (Fixture fVec1 = Fixture.single(DataTypes.vectorOf(DataTypes.FLOAT, 2))) {
+            final CqlVector<Float> vec = CqlVector.newInstance(1f, 2f);
+            assertEquals(vec, fVec1.bind(SINGLE_POSITIONAL, List.of(vec))[0]);
+            assertEquals(vec, fVec1.bind(SINGLE_POSITIONAL, (Object) new Object[] { vec })[0]);
+            assertEquals(vec, fVec1.bind(SINGLE_POSITIONAL, List.of(List.of(1f, 2f)))[0]);
+            assertEquals(vec, fVec1.bind(SINGLE_POSITIONAL, List.of(new float[] { 1f, 2f }))[0]);
+            assertEquals(vec, fVec1.bind(SINGLE_POSITIONAL, List.of(Optional.of(vec)))[0]);
+            assertNull(fVec1.bind(SINGLE_POSITIONAL, java.util.Collections.singletonList(null))[0]);
+        }
+
+        // Round 2: codecRegistry == null single-param Map & Collection branches (L3797, L3808-3809, L3813, L3864-3865, L3880)
+        try (Fixture fNullMap = new Fixture(null, false, new String[] { "v" }, DataTypes.mapOf(DataTypes.TEXT, DataTypes.TEXT));
+             Fixture fNullInt = new Fixture(null, false, new String[] { "v" }, DataTypes.INT)) {
+            final Map<String, String> innerMap = Map.of("k", "val");
+            assertEquals(innerMap, fNullMap.bind(SINGLE_POSITIONAL, Map.of("v", innerMap))[0]);
+            assertEquals(innerMap, fNullMap.bind(SINGLE_POSITIONAL, innerMap)[0]);
+            assertEquals(Map.of("v", "scalar"), fNullMap.bind(SINGLE_POSITIONAL, Map.of("v", "scalar"))[0]);
+            assertEquals(42, fNullInt.bind(SINGLE_POSITIONAL, Map.of("v", 42))[0]);
+            assertEquals(42, fNullInt.bind(SINGLE_POSITIONAL, List.of(42))[0]);
+        }
+
+        // L3968-3970: collectionDepth with list<vector<float, 2>> containing nested collections / CqlVector / float[] / empty list
+        try (Fixture fListVec = Fixture.single(DataTypes.listOf(DataTypes.vectorOf(DataTypes.FLOAT, 2)))) {
+            final CqlVector<Float> vec = CqlVector.newInstance(1f, 2f);
+            assertEquals(List.of(vec), fListVec.bind(SINGLE_POSITIONAL, List.of(List.of(vec)))[0]);
+            assertEquals(List.of(vec), fListVec.bind(SINGLE_POSITIONAL, List.of(List.of(List.of(1f, 2f))))[0]);
+            assertEquals(List.of(vec), fListVec.bind(SINGLE_POSITIONAL, List.of(List.of(new float[] { 1f, 2f })))[0]);
+        }
+
+        // L1520, L4543, L3790: unknown protocol code DataType (javaTypeOf == null)
+        final DataType unknownType = mock(DataType.class);
+        when(unknownType.getProtocolCode()).thenReturn(999);
+        when(unknownType.asCql(false, true)).thenReturn("unknown_cql");
+        try (Fixture fUnknownVec = Fixture.of(DataTypes.vectorOf(unknownType, 1));
+             Fixture fUnknownNamed = new Fixture(CodecRegistry.DEFAULT, false, new String[] { "v" }, unknownType)) {
+            assertThrows(CodecNotFoundException.class, () -> fUnknownVec.bind(POSITIONAL, List.of("x"), 1));
+            assertEquals(Map.of("other", 1), fUnknownNamed.bind("SELECT * FROM t WHERE v = :v", Map.of("other", 1))[0]);
+        }
+    }
+
+    public static final class PlainAppObject {
+        private final String text;
+
+        PlainAppObject(final String text) {
+            this.text = text;
+        }
+
+        @Override
+        public String toString() {
+            return text;
+        }
+    }
+
     // ---- Token binding ----
 
     @Test

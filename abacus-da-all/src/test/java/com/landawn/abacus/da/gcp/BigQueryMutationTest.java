@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -747,6 +748,39 @@ public class BigQueryMutationTest extends BigQueryExecutorTestSupport {
         }
     }
 
+    @Test
+    public void updateResolvesKeyNameThroughColumnToPropNameMapWhenBeanInfoLookupMisses() throws Exception {
+        final var map = com.landawn.abacus.query.QueryUtil.columnToPropNameMap(SharpFoldCustomer.class);
+        final var beanInfo = com.landawn.abacus.parser.ParserUtil.getBeanInfo(SharpFoldCustomer.class);
+        assertNull(com.landawn.abacus.da.DottedPaths.property(beanInfo, "STRASSE"));
+        assertEquals("code", map.get("STRASSE"));
+
+        final SharpFoldCustomer entity = new SharpFoldCustomer();
+        entity.setCode("C-42");
+        entity.setName("Ada");
+
+        final QueryJobConfiguration config = captureRunnable(() -> executor.update(entity, Set.of("STRASSE")));
+        assertTrue(config.getQuery().contains("SET name = ? WHERE "), config::getQuery);
+        assertEquals(List.of("Ada", "C-42"), parameterTexts(config));
+
+        assertThrows(IllegalArgumentException.class, () -> executor.update(entity, Set.of("nonexistent_col")));
+    }
+
+    @Test
+    public void arrayQueryParameterKeyDistinguishesNullFromPopulatedArray() throws Exception {
+        final KeyMapEntity emptyKey = new KeyMapEntity();
+        emptyKey.put("tags", QueryParameterValue.newBuilder().setType(StandardSQLTypeName.ARRAY).setArrayType(StandardSQLTypeName.STRING).build());
+        emptyKey.put("label", "v1");
+        assertThrows(IllegalArgumentException.class, () -> executor.update(emptyKey, Set.of("tags")));
+
+        final KeyMapEntity presentKey = new KeyMapEntity();
+        presentKey.put("tags", QueryParameterValue.array(new String[] { "a", "b" }, StandardSQLTypeName.STRING));
+        presentKey.put("label", "v2");
+        final QueryJobConfiguration config = captureRunnable(() -> executor.update(presentKey, Set.of("tags")));
+        assertEquals(2, config.getPositionalParameters().size());
+        assertEquals(StandardSQLTypeName.ARRAY, config.getPositionalParameters().get(1).getType());
+    }
+
     // ---------------------------------------------------------------------------------------------------------------------
     // Helpers & fixture types
     // ---------------------------------------------------------------------------------------------------------------------
@@ -1226,6 +1260,39 @@ public class BigQueryMutationTest extends BigQueryExecutorTestSupport {
 
         public void setInner(final KeyInner inner) {
             this.inner = inner;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    @Table("customers")
+    public static class SharpFoldCustomer {
+        @com.landawn.abacus.annotation.JsonXmlField(name = "fixed")
+        private String straße;
+        @Column("straße")
+        private String code;
+        private String name;
+
+        public String getStraße() {
+            return straße;
+        }
+
+        public void setStraße(final String straße) {
+            this.straße = straße;
+        }
+
+        public String getCode() {
+            return code;
+        }
+
+        public void setCode(final String code) {
+            this.code = code;
         }
 
         public String getName() {

@@ -469,6 +469,91 @@ public class CassandraUdtMappingTest {
     }
 
     @Test
+    void toStructValueFallbackUntypedUdtMapKeyAndWrongKindNestedCollectionCoverBranches() throws Throwable {
+        final UserDefinedType innerAb = new UserDefinedTypeBuilder(CqlIdentifier.fromInternal("ks"), CqlIdentifier.fromInternal("inner_ab"))
+                .withField(CqlIdentifier.fromInternal("a"), DataTypes.INT)
+                .withField(CqlIdentifier.fromInternal("b"), DataTypes.TEXT)
+                .frozen()
+                .build();
+        final UdtValue innerVal = innerAb.newValue().setInt(0, 5).setString(1, "hi");
+
+        // L2278 & L2284: toStructValue with StringBuilder (CharSequence subclass), Object (L2284 returns normally!), and Integer
+        final Object sb = invokeToStructValue("StringBuilder", innerVal);
+        assertEquals("{a:5,b:'hi'}", sb.toString());
+        assertSame(innerVal, invokeToStructValue("Object", innerVal));
+        assertThrows(RuntimeException.class, () -> invokeToStructValue("Integer", innerVal));
+
+        final var tupleType = DataTypes.tupleOf(DataTypes.INT, DataTypes.TEXT);
+        final var tupleVal = tupleType.newValue(5, "hi");
+        assertEquals("(5,'hi')", invokeToStructValue("StringBuilder", tupleVal).toString());
+        assertSame(tupleVal, invokeToStructValue("Object", tupleVal));
+        assertThrows(RuntimeException.class, () -> invokeToStructValue("Integer", tupleVal));
+
+        // L1539 & L1647: vector<int, 2> UDT field overflow (ArithmeticException) and lossy float (IllegalArgumentException) with null variables/namedParameters
+        final UserDefinedType vecUdt = new UserDefinedTypeBuilder(CqlIdentifier.fromInternal("ks"), CqlIdentifier.fromInternal("vec_udt"))
+                .withField(CqlIdentifier.fromInternal("v"), DataTypes.vectorOf(DataTypes.INT, 2))
+                .build();
+        assertThrows(ArithmeticException.class, () -> invokeSetUdtField(vecUdt, vecUdt.newValue(), 0, List.of((long) Integer.MAX_VALUE + 1L, 2L)));
+        assertThrows(IllegalArgumentException.class, () -> invokeSetUdtField(vecUdt, vecUdt.newValue(), 0, List.of(1.5, 2.0)));
+
+        // L2345, L2358, L2359: cqlLiteral with mocked UdtValue / TupleValue whose codecRegistry() returns null
+        final UserDefinedType listTupleUdt = new UserDefinedTypeBuilder(CqlIdentifier.fromInternal("ks"), CqlIdentifier.fromInternal("lt_udt"))
+                .withField(CqlIdentifier.fromInternal("items"), DataTypes.listOf(tupleType, true))
+                .build();
+        final com.datastax.oss.driver.api.core.data.TupleValue mockTuple = mock(com.datastax.oss.driver.api.core.data.TupleValue.class);
+        when(mockTuple.codecRegistry()).thenReturn(null);
+        when(mockTuple.getType()).thenReturn(tupleType);
+        when(mockTuple.getFormattedContents()).thenReturn("(5,'hi')");
+        final UdtValue mockOwner = mock(UdtValue.class);
+        when(mockOwner.getType()).thenReturn(listTupleUdt);
+        when(mockOwner.codecRegistry()).thenReturn(null);
+        when(mockOwner.getObject(0)).thenReturn(List.of(tupleVal));
+        assertEquals(Map.of("items", "[(5,'hi')]"), invokeToStructValue("Map<String, String>", mockOwner));
+
+        // L5484 & L5555: registeredStructValue with AttachmentPoint whose ProtocolVersion is null & non-NONE AttachmentPoint
+        final DefaultCodecRegistry customReg = new DefaultCodecRegistry("null-pv-udt");
+        customReg.register(UDTCodec.create(innerAb, Map.class));
+        final AttachmentPoint nullPvPoint = new AttachmentPoint() {
+            @Override
+            public ProtocolVersion getProtocolVersion() {
+                return null;
+            }
+
+            @Override
+            public CodecRegistry getCodecRegistry() {
+                return customReg;
+            }
+        };
+        final UserDefinedType attachedOuter = new UserDefinedTypeBuilder(CqlIdentifier.fromInternal("ks"), CqlIdentifier.fromInternal("attached_outer"))
+                .withField(CqlIdentifier.fromInternal("child"), innerAb.copy(true))
+                .withAttachmentPoint(nullPvPoint)
+                .build();
+        final UdtValue attachedVal = attachedOuter.newValue();
+        invokeSetUdtField(attachedOuter, attachedVal, 0, Map.of("a", 7, "b", "z"));
+        assertEquals(7, attachedVal.getUdtValue(0).getInt(0));
+
+        // L2295, L2333, L2403: untypedStructValue with Map<UDT, String> (UDT key) and non-UDT List<String>
+        final UserDefinedType keyMapUdt = new UserDefinedTypeBuilder(CqlIdentifier.fromInternal("ks"), CqlIdentifier.fromInternal("key_map_udt"))
+                .withField(CqlIdentifier.fromInternal("byKey"), DataTypes.mapOf(innerAb, DataTypes.TEXT))
+                .withField(CqlIdentifier.fromInternal("plainList"), DataTypes.listOf(DataTypes.TEXT))
+                .build();
+        final UdtValue kmVal = keyMapUdt.newValue()
+                .setMap(0, Map.of(innerVal, "label"), UdtValue.class, String.class)
+                .setList(1, List.of("x", "y"), String.class);
+        final Map<?, ?> decodedKm = (Map<?, ?>) invokeToStructValue("Map<String, Object>", kmVal);
+        assertEquals(Map.of(Map.of("a", 5, "b", "hi"), "label"), decodedKm.get("byKey"));
+        assertEquals(List.of("x", "y"), decodedKm.get("plainList"));
+
+        // L5596, L5608, L5630: toDriverStructValue falling through to return value when nested collection has wrong kind
+        final UserDefinedType nestedWrongKind = new UserDefinedTypeBuilder(CqlIdentifier.fromInternal("ks"), CqlIdentifier.fromInternal("nested_wk"))
+                .withField(CqlIdentifier.fromInternal("ml"), DataTypes.mapOf(DataTypes.TEXT, DataTypes.listOf(innerAb, true)))
+                .withField(CqlIdentifier.fromInternal("lm"), DataTypes.listOf(DataTypes.mapOf(DataTypes.TEXT, innerAb, true)))
+                .build();
+        assertThrows(RuntimeException.class, () -> invokeSetUdtField(nestedWrongKind, nestedWrongKind.newValue(), 0, Map.of("k", "not-a-list")));
+        assertThrows(RuntimeException.class, () -> invokeSetUdtField(nestedWrongKind, nestedWrongKind.newValue(), 1, List.of("not-a-map")));
+    }
+
+    @Test
     void registeredMapAndListCodecsEncodeUdtCollectionFieldsAndEmptyInputs() throws Throwable {
         final DefaultCodecRegistry mapReg = new DefaultCodecRegistry("udt-map-coll");
         final UserDefinedType inner = new UserDefinedTypeBuilder(CqlIdentifier.fromInternal("ks"), CqlIdentifier.fromInternal("inner"))

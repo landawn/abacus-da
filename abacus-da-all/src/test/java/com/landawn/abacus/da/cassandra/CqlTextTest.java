@@ -32,4 +32,21 @@ class CqlTextTest extends TestBase {
         assertEquals(4, CqlText.skipDollarQuoted(dollar, 0, 5));
         assertEquals(6, CqlText.skipDollarQuoted(dollar, 0, 7));
     }
+
+    @Test
+    void skipQuotedOrCommentHandlesBoundaryAndTrailingDelimiters() {
+        assertEquals(-1, CqlText.skipQuotedOrComment("$", 0, 1));
+        assertEquals(-1, CqlText.skipQuotedOrComment("-", 0, 1));
+        assertEquals(-1, CqlText.skipQuotedOrComment("/", 0, 1));
+        assertEquals(-1, CqlText.skipQuotedOrComment("x", 0, 1));
+        assertEquals(-1, CqlText.skipQuotedOrComment("$x", 0, 2));
+        assertEquals(-1, CqlText.skipQuotedOrComment("-x", 0, 2));
+        assertEquals(-1, CqlText.skipQuotedOrComment("/x", 0, 2));
+        assertEquals(3, CqlText.skipQuotedOrComment("'ab'", 0, 4));
+        assertEquals(3, CqlText.skipQuotedOrComment("\"ab\"", 0, 4));
+        assertEquals(5, CqlText.skipQuotedOrComment("$$ab$$", 0, 6));
+        assertEquals(4, CqlText.skipQuotedOrComment("--ab\nc", 0, 6));
+        assertEquals(4, CqlText.skipQuotedOrComment("//ab\nc", 0, 6));
+        assertEquals(5, CqlText.skipQuotedOrComment("/*ab*/c", 0, 7));
+    }
 }

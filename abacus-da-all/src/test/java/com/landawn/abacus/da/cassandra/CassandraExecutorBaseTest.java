@@ -775,6 +775,119 @@ public class CassandraExecutorBaseTest extends CassandraExecutorBaseTestSupport 
                 exception.getMessage());
     }
 
+    @Test
+    @SuppressWarnings({ "deprecation", "rawtypes" })
+    public void helperEdgeCasesCoverValueClassNameUdtBindingMapsScalarKeysAndInsertEmpty() throws Exception {
+        // valueClassName: private java.* List/Set/Map/Collection/non-collection and private non-java class
+        assertAll(() -> assertEquals("List", CassandraExecutorBase.valueClassName(Collections.singletonList(1))),
+                () -> assertEquals("Set", CassandraExecutorBase.valueClassName(Collections.singleton(1))),
+                () -> assertEquals("Map", CassandraExecutorBase.valueClassName(Collections.singletonMap("a", 1))),
+                () -> assertEquals("Collection", CassandraExecutorBase.valueClassName(Collections.unmodifiableCollection(new ArrayList<>(List.of(1))))),
+                () -> assertFalse(CassandraExecutorBase.valueClassName(Collections.emptyIterator()).isEmpty()),
+                () -> assertEquals("PackagePrivateBean", CassandraExecutorBase.valueClassName(new PackagePrivateBean())));
+
+        // udtBeanBinding: same userType with different parameterized BeanInfo + cleared WeakReference (null userType)
+        final Object sharedUserType = new Object();
+        final java.lang.reflect.Type stringBox = GenericBoxHolder.class.getDeclaredField("stringBox").getGenericType();
+        final java.lang.reflect.Type intBox = GenericBoxHolder.class.getDeclaredField("intBox").getGenericType();
+        final var b1 = CassandraExecutorBase.udtBeanBinding(stringBox, sharedUserType, u -> List.of("value"));
+        final var b2 = CassandraExecutorBase.udtBeanBinding(intBox, sharedUserType, u -> List.of("value"));
+        assertNotSame(b1, b2);
+        // Seed a WeakReference(null) entry and trigger cache update with another userType to prune it
+        CassandraExecutorBase.udtBeanBinding(GenericBox.class, null, u -> List.of("value"));
+        assertNotNull(CassandraExecutorBase.udtBeanBinding(GenericBox.class, new Object(), u -> List.of("value")));
+
+        // exactUdtFields: all 6 fast-path maps + non-fast-path TreeMap & Collections.singletonMap
+        final Map<String, Object> hm = new HashMap<>();
+        final Map<String, Object> lhm = new LinkedHashMap<>();
+        final Map<String, Object> chm = new ConcurrentHashMap<>();
+        final Map<String, Object> map1 = Map.of("a", 1);
+        final Map<String, Object> mapN = Map.of("a", 1, "b", 2);
+        final Map<String, Object> em = Map.of();
+        final Map<String, Object> sm = Collections.singletonMap("a", 1);
+        final TreeMap<String, Object> tm = new TreeMap<>();
+        tm.put("a", 1);
+        assertAll(() -> assertSame(hm, CassandraExecutorBase.exactUdtFields(hm)), () -> assertSame(lhm, CassandraExecutorBase.exactUdtFields(lhm)),
+                () -> assertSame(chm, CassandraExecutorBase.exactUdtFields(chm)), () -> assertSame(map1, CassandraExecutorBase.exactUdtFields(map1)),
+                () -> assertSame(mapN, CassandraExecutorBase.exactUdtFields(mapN)), () -> assertSame(em, CassandraExecutorBase.exactUdtFields(em)),
+                () -> assertEquals(Map.of("a", 1), CassandraExecutorBase.exactUdtFields(sm)),
+                () -> assertEquals(Map.of("a", 1), CassandraExecutorBase.exactUdtFields(tm)));
+
+        // datasetColumnTypes: GenericArrayType and TypeVariable properties
+        final Class<?>[] genericClasses = new Class<?>[2];
+        final Type<?>[] genericTypes = CassandraExecutorBase.datasetColumnTypes(StringArrayGenericRow.class, List.of("item", "items"), genericClasses);
+        assertEquals(String.class, genericClasses[0]);
+        assertEquals(String[].class, genericClasses[1]);
+        assertNotNull(genericTypes[0]);
+
+        // canonicalKeyPropNames & keyIndex: unknown registered key + multiple aliases resolving to same property
+        try {
+            CassandraExecutorBase.entityKeyNamesMap.put(MismatchedGetterKeyRow.class,
+                    Tuple.of(ImmutableList.of("userId", "user_id", "unknown"), ImmutableSet.of("userId", "user_id", "unknown")));
+            final List<String> canonical = CassandraExecutorBase.canonicalKeyPropNames(MismatchedGetterKeyRow.class);
+            assertTrue(canonical.contains("userID"));
+            assertEquals(1, canonical.stream().filter("userID"::equals).count());
+
+            // keyIndex with unknown registered key before real key
+            CassandraExecutorBase.entityKeyNamesMap.put(MismatchedGetterKeyRow.class,
+                    Tuple.of(ImmutableList.of("unknown", "userID"), ImmutableSet.of("unknown", "userID")));
+            assertNotNull(CassandraExecutorBase.idsToCondition(MismatchedGetterKeyRow.class, Map.of("unknown", "u", "userId", "k")));
+
+            // isScalarKey(null): single unregistered key name not in BeanInfo
+            CassandraExecutorBase.entityKeyNamesMap.put(MismatchedGetterKeyRow.class, Tuple.of(ImmutableList.of("unknown"), ImmutableSet.of("unknown")));
+            assertNotNull(CassandraExecutorBase.idsToCondition(MismatchedGetterKeyRow.class, Map.of("unknown", "v")));
+        } finally {
+            CassandraExecutorBase.entityKeyNamesMap.remove(MismatchedGetterKeyRow.class);
+        }
+
+        // isScalarKey branches: primitive, primitive wrapper, enum, UUID, ByteBuffer, Date, raw Optional
+        for (final String field : List.of("primInt", "boxedInt", "kind", "uuid", "buf", "legacyDate", "rawOptional", "abacusCount", "jdkCount")) {
+            try {
+                seedKey(ExtraScalarKeys.class, field);
+                assertNotNull(CassandraExecutorBase.idsToCondition(ExtraScalarKeys.class, Map.of(field, "val")), field);
+            } finally {
+                CassandraExecutorBase.entityKeyNamesMap.remove(ExtraScalarKeys.class);
+            }
+        }
+
+        // entityMapper & readEntity: leading-dot and unknown column names
+        final CassandraExecutorBase.PropertyReader<String> reader = (prop, row, i) -> "v";
+        final List<String> weirdCols = Arrays.asList(".leading", "unknown", "name");
+        assertEquals("v", CassandraExecutorBase.entityMapper(Projection.class, weirdCols.size(), weirdCols::get, reader).apply("r").getName());
+        assertEquals("v", CassandraExecutorBase.readEntity("r", Projection.class, weirdCols.size(), weirdCols::get, reader).getName());
+
+        // checkRowMapNames: ConcurrentHashMap fast path + TreeMap slow path
+        final Map<String, Object> concurrentRow = new ConcurrentHashMap<>();
+        concurrentRow.put("a", 1);
+        CassandraExecutorBase.checkRowMapNames(concurrentRow, 1, i -> "a");
+        final Map<String, Object> treeRow = new TreeMap<>();
+        treeRow.put("a", 1);
+        CassandraExecutorBase.checkRowMapNames(treeRow, 1, i -> "a");
+
+        // defaultUpdatePropNamesOf: Map entity entry matching key alias via BeanInfo (L2396-2397)
+        final AliasedColumnKeyMapEntity mapEntity = new AliasedColumnKeyMapEntity();
+        mapEntity.put("userId", "k1");
+        mapEntity.put("USERID", "k2");
+        mapEntity.put("label", "L1");
+        mapEntity.put("unknownExtra", "X");
+        final Collection<String> updateCols = CassandraExecutorBase.defaultUpdatePropNamesOf(mapEntity, NamingPolicy.SNAKE_CASE);
+        assertEquals(List.of("label", "unknownExtra"), new ArrayList<>(updateCols));
+
+        // prepareInsert(entity) with zero insertable values catches IllegalStateException -> IllegalArgumentException (L5042-5045)
+        assertThrows(IllegalArgumentException.class, () -> executor.exposedPrepareInsert(new AllNullInsertEntity()));
+
+        // removeKeyPropValue when registered key is not a bean property (L5357)
+        try {
+            CassandraExecutorBase.entityKeyNamesMap.put(MismatchedGetterKeyRow.class,
+                    Tuple.of(ImmutableList.of("missing_key"), ImmutableSet.of("missing_key")));
+            final Map<String, Object> row = new LinkedHashMap<>();
+            row.put("label", "L");
+            assertThrows(IllegalArgumentException.class, () -> executor.prepareBatchMapUpdateForTest(MismatchedGetterKeyRow.class, row));
+        } finally {
+            CassandraExecutorBase.entityKeyNamesMap.remove(MismatchedGetterKeyRow.class);
+        }
+    }
+
     // ---- idsToCondition & entityToCondition ----
 
     @Test
@@ -2107,5 +2220,103 @@ public class CassandraExecutorBaseTest extends CassandraExecutorBaseTestSupport 
         public Map<String, String> id;
         @Id
         public long sequence;
+    }
+
+    static class PackagePrivateBean {
+    }
+
+    public static class GenericBox<T> {
+        private T value;
+
+        public T getValue() {
+            return value;
+        }
+
+        public void setValue(final T value) {
+            this.value = value;
+        }
+    }
+
+    private record GenericBoxHolder(GenericBox<String> stringBox, GenericBox<Integer> intBox) {
+    }
+
+    public static class BaseGenericArrayRow<T> {
+        private T item;
+        private T[] items;
+
+        public T getItem() {
+            return item;
+        }
+
+        public void setItem(final T item) {
+            this.item = item;
+        }
+
+        public T[] getItems() {
+            return items;
+        }
+
+        public void setItems(final T[] items) {
+            this.items = items;
+        }
+    }
+
+    public static class StringArrayGenericRow extends BaseGenericArrayRow<String> {
+    }
+
+    public enum SampleKind {
+        A, B
+    }
+
+    @SuppressWarnings("rawtypes")
+    public static class ExtraScalarKeys {
+        public int primInt;
+        public Integer boxedInt;
+        public SampleKind kind;
+        public UUID uuid;
+        public java.nio.ByteBuffer buf;
+        public Date legacyDate;
+        public java.util.Optional rawOptional;
+        public OptionalInt abacusCount;
+        public java.util.OptionalLong jdkCount;
+    }
+
+    @Entity
+    @Table("aliased_map_entity")
+    public static class AliasedColumnKeyMapEntity extends LinkedHashMap<String, Object> {
+        private static final long serialVersionUID = 1L;
+        @Id
+        @Column("pk_col")
+        private String userID;
+        private String label;
+
+        public String getUserId() {
+            return userID;
+        }
+
+        public void setUserId(final String userID) {
+            this.userID = userID;
+        }
+
+        public String getLabel() {
+            return label;
+        }
+
+        public void setLabel(final String label) {
+            this.label = label;
+        }
+    }
+
+    @Table("all_null_insert")
+    public static class AllNullInsertEntity {
+        private String name;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
     }
 }

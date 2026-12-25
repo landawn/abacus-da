@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -12,12 +13,14 @@ import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.util.BitSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import com.landawn.abacus.annotation.JsonXmlField;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.type.TypeFactory;
@@ -117,6 +120,42 @@ class JsonBuffersTest {
     void recursiveInnerClassInspectsEnclosingOwnerTypeArgumentsForByteBuffer() throws Exception {
         final Type<?> type = TypeFactory.getType(EnclosingDeclarations.class.getDeclaredField("stringNode").getGenericType());
         assertTrue(JsonBuffers.holdsByteBufferType(type));
+    }
+
+    @Test
+    void readScalarReturnsNullForBlankContainersAndDelegatesOtherValues() {
+        assertNull(JsonBuffers.READABLE.readScalar("   ", Type.of("List<ByteBuffer>"), false));
+        assertNull(JsonBuffers.READABLE.readScalar("", Type.of("Iterable<ByteBuffer>"), false));
+        assertNull(JsonBuffers.READABLE.readScalar(" ", Type.of(ByteBuffer[].class), false));
+        assertEquals(List.of(), JsonBuffers.READABLE.readScalar("[]", Type.of("List<ByteBuffer>"), false));
+        assertEquals("plain", JsonBuffers.READABLE.readScalar("plain", Type.of(String.class), false));
+    }
+
+    @Test
+    void writtenDuplicateCheckInspectsCompositeArrayAndObjectElements() {
+        final Type<?> listSet = Type.of("Set<List<ByteBuffer>>");
+        final ByteBuffer written = ByteBuffer.wrap(new byte[] { 1, 2 });
+        written.position(written.limit());
+        assertEquals(Set.of(List.of(written)), WRITTEN.decode("[[\"AQI=\"],[\"AQI=\"]]", listSet));
+        assertThrows(IllegalArgumentException.class, () -> WRITTEN.decode("[[\"AQI=\"],[\"AwQ=\"]]", listSet));
+
+        final Type<?> mapSet = Type.of("Set<Map<String, ByteBuffer>>");
+        assertEquals(Set.of(Map.of("k", written)), WRITTEN.decode("[{\"k\":\"AQI=\"},{\"k\":\"AQI=\"}]", mapSet));
+        assertThrows(IllegalArgumentException.class, () -> WRITTEN.decode("[{\"k\":\"AQI=\"},{\"k\":\"AwQ=\"}]", mapSet));
+    }
+
+    @Test
+    void holdsByteBufferTypeIgnoresNonWritableAndSerializeOnlyProperties() {
+        assertFalse(JsonBuffers.holdsByteBufferType(Type.of(SkippedBufferBean.class)));
+    }
+
+    public static class SkippedBufferBean {
+        @JsonXmlField(direction = JsonXmlField.Direction.SERIALIZE_ONLY)
+        public ByteBuffer exportOnly;
+
+        public ByteBuffer getComputed() {
+            return ByteBuffer.allocate(0);
+        }
     }
 
     public record Amount(ByteBuffer bytes, Number amount) {

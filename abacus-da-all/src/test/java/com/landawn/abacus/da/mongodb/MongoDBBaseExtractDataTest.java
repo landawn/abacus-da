@@ -42,14 +42,19 @@ import java.util.Set;
 import java.util.TimeZone;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.DelayQueue;
 import java.util.concurrent.PriorityBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
+import org.bson.BsonArray;
+import org.bson.BsonDocument;
 import org.bson.BsonInt32;
+import org.bson.BsonNull;
 import org.bson.BsonString;
+import org.bson.BsonValue;
 import org.bson.Document;
 import org.bson.conversions.Bson;
 import org.bson.types.Binary;
@@ -1202,6 +1207,58 @@ class MongoDBBaseExtractDataTest {
         assertThrows(IllegalArgumentException.class, () -> executor.query(names, new Document(), Stock.class));
     }
 
+    @Test
+    void extractDataCoversMultiColumnScalarAllNullScalarDelayQueueBsonRowsAndBeanProjectionCache() {
+        // Multi-column selectPropNames with _id + 1 field on scalar rowType hits readDatasetRow multi-column guard (L7268)
+        assertThrows(IllegalArgumentException.class,
+                () -> MongoDBBase.extractData(List.of("_id", "a"), List.of(new Document("_id", 1).append("a", "x")), String.class));
+
+        // All-null scalar results without selectPropNames hits newDatasetNamedByRows fallback (L7523, L7527, L7534)
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.extractData(null, List.of(new Document("a", null)), String.class));
+
+        // Primitive array single-cell row with selectPropNames (L7271)
+        final Dataset primitiveArrayDs = MongoDBBase.extractData(List.of("a"), List.of(new Document("a", List.of(1, 2))), int[].class);
+        assertArrayEquals(new int[] { 1, 2 }, (int[]) primitiveArrayDs.get(0, 0));
+
+        // Single-value BsonDocument row missing selected field (L7419), present BsonValue field (L7419),
+        // empty column name (L7390), and mixed Map/non-Map rows (L7390)
+        final Dataset missingBsonDs = MongoDBBase.extractData(List.of("missing"), List.of(new BsonDocument("a", new BsonInt32(1))), Binary.class);
+        assertNull(missingBsonDs.get(0, 0));
+
+        final Binary b1 = new Binary(new byte[] { 1 });
+        final Binary b2 = new Binary(new byte[] { 2 });
+        final Dataset presentBsonDs = MongoDBBase.extractData(List.of("a"), List.of(new BsonDocument("a", new org.bson.BsonBinary(new byte[] { 1 }))),
+                Binary.class);
+        assertEquals(b1, presentBsonDs.get(0, 0));
+
+        final Dataset mixedBinaryDs = MongoDBBase.extractData(List.of("a"), List.of(new Document("a", b1), b2), Binary.class);
+        assertEquals(b1, mixedBinaryDs.get(0, 0));
+        assertEquals(b2, mixedBinaryDs.get(1, 0));
+
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.extractData(List.of(""), List.of(new Document("", b1)), Binary.class));
+
+        // Literal dotted key present in document (L7581)
+        final Dataset literalDotDs = MongoDBBase.extractData(List.of("a.b"), List.of(new Document("a.b", 9)), LinkedHashMap.class);
+        assertEquals(9, (Integer) literalDotDs.get(0, 0));
+
+        // DelayQueue rejected for multi-column positional extractData (L8175) & BsonArray with BsonDocument first row (L8168)
+        assertThrows(IllegalArgumentException.class,
+                () -> MongoDBBase.extractData(List.of("a", "b"), List.of(new Document("a", 1).append("b", 2)), DelayQueue.class));
+        final Dataset bsonArrDs = MongoDBBase.extractData(null, List.of(new BsonDocument("a", new BsonInt32(1))), BsonArray.class);
+        assertEquals(1, bsonArrDs.size());
+
+        // BeanProjection.toMap repeated bean type (L7105) & record without id property selecting _id (L7142-7143)
+        final Dataset mapFromRecs = MongoDBBase.extractData(List.of("name", "_id"),
+                List.of(new NoIdRecord("a"), new NoIdRecord("b"), new Document("name", "c")), LinkedHashMap.class);
+        assertEquals(3, mapFromRecs.size());
+        assertEquals("a", mapFromRecs.get(0, 0));
+        assertEquals("b", mapFromRecs.get(1, 0));
+
+        // positionalField with BsonNull targeting BsonValue[] vs BsonString[] (L6679)
+        assertArrayEquals(new BsonValue[] { BsonNull.VALUE }, MongoDBBase.readRow(new Document("a", BsonNull.VALUE), BsonValue[].class));
+        assertArrayEquals(new BsonString[] { null }, MongoDBBase.readRow(new Document("a", BsonNull.VALUE), BsonString[].class));
+    }
+
     // ---- Helpers ----
 
     private static List<Object> rows(final Object... values) {
@@ -1433,5 +1490,8 @@ class MongoDBBaseExtractDataTest {
     }
 
     public record Stock(Item item, Integer count) {
+    }
+
+    public record NoIdRecord(String name) {
     }
 }

@@ -52,6 +52,8 @@ import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.da.TestBase;
 import com.landawn.abacus.da.hbase.HBaseExecutor.HBaseMapper;
 import com.landawn.abacus.da.hbase.annotation.ColumnFamily;
+import com.landawn.abacus.parser.ParserUtil;
+import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.Beans;
 import com.landawn.abacus.util.HBaseColumn;
 import com.landawn.abacus.util.Holder;
@@ -767,6 +769,21 @@ public class HBaseBinaryCodecTest extends TestBase {
         assertTrue(put.has("f", "text", Optional.of(TEXT_1_2.clone())));
         assertFalse(put.has("f", "empty", EMPTY));
         assertFalse(put.has("f", "text", TEXT_1_2));
+    }
+
+    @Test
+    void rawWrapperTypeNullValueTypeAndMismatchedEmptyWrapperSkipChecks() {
+        final Result rawOptResult = Result
+                .create(new Cell[] { new KeyValue(Bytes.toBytes("r1"), Bytes.toBytes("f"), Bytes.toBytes("q"), Bytes.toBytes("abc")) });
+        final Optional<?> rawOpt = HBaseExecutor.toValue(rawOptResult, Optional.class);
+        assertEquals(Optional.of("abc"), rawOpt);
+
+        final ParserUtil.BeanInfo beanInfo = ParserUtil.getBeanInfo(BinaryCellEntity.class);
+        assertNull(HBaseExecutor.legacyVersionedTextType(beanInfo, beanInfo.getPropInfo("name"), null));
+
+        assertTrue(HBaseExecutor.isSkippedValue(Optional.of(Optional.empty()), N.typeOf(Integer.class)));
+        assertTrue(HBaseExecutor.isSkippedValue(Optional.of(Optional.empty()), N.typeOf(String.class)));
+        assertTrue(HBaseExecutor.isSkippedValue(Holder.of(Optional.empty()), Type.of("Holder<Holder<Integer>>")));
     }
 
     private static byte[] queuedValue(final AnyMutation<?> mutation, final String family, final String qualifier) {

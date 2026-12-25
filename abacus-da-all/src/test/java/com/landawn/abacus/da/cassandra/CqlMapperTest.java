@@ -937,6 +937,72 @@ public class CqlMapperTest extends TestBase {
         assertSame(failure, ioFailureOrSelf.invoke(null, failure));
     }
 
+    @Test
+    public void requireCqlMapperRootRejectsDocumentWithNullRootElement() throws Exception {
+        final Document emptyDoc = DocumentBuilderFactory.newInstance().newDocumentBuilder().newDocument();
+        final ParsingException ex = assertThrows(ParsingException.class, () -> CqlMapper.requireCqlMapperRoot(emptyDoc, "empty-doc"));
+        assertTrue(ex.getMessage().contains("empty-doc"), ex.getMessage());
+    }
+
+    @Test
+    public void saveToFileHandlesNullParentAndConcurrentParentCreation() throws Exception {
+        final CqlMapper mapper = new CqlMapper();
+        mapper.add("q", "SELECT * FROM t");
+
+        final Path target1 = tempDir.resolve("null-parent.xml");
+        final File fileWithNullParent = new File(target1.toString()) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public File getParentFile() {
+                return null;
+            }
+        };
+        mapper.saveTo(fileWithNullParent);
+        assertEquals("SELECT * FROM t", CqlMapper.loadFrom(target1.toFile()).get("q").originalCql());
+
+        final Path target2 = tempDir.resolve("raced-parent.xml");
+        final AtomicBoolean firstExistsCheck = new AtomicBoolean(true);
+        final File racedParent = new File(tempDir.toString()) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public boolean exists() {
+                return !firstExistsCheck.getAndSet(false);
+            }
+
+            @Override
+            public boolean mkdirs() {
+                return false;
+            }
+        };
+        final File fileWithRacedParent = new File(target2.toString()) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public File getParentFile() {
+                return racedParent;
+            }
+        };
+        mapper.saveTo(fileWithRacedParent);
+        assertEquals("SELECT * FROM t", CqlMapper.loadFrom(target2.toFile()).get("q").originalCql());
+    }
+
+    @Test
+    public void saveToValidatesXml10CodePointBoundaries() {
+        final CqlMapper valid = new CqlMapper();
+        valid.add("ok", "SELECT '\t\n\r \uD7FF\uE000\uFFFD" + new String(Character.toChars(0x10000)) + "' FROM t");
+        final ByteArrayOutputStream os = new ByteArrayOutputStream();
+        valid.saveTo(os);
+        assertTrue(os.size() > 0);
+
+        for (final String badChar : List.of("\u0000", "\u000B", "\u001F", "\uD800", "\uDFFF", "\uFFFE", "\uFFFF")) {
+            final CqlMapper invalid = new CqlMapper();
+            invalid.add("bad", "SELECT '" + badChar + "' FROM t");
+            assertThrows(IllegalStateException.class, () -> invalid.saveTo(new ByteArrayOutputStream()));
+        }
+    }
+
     // ---- size(), isEmpty(), hashCode(), equals(), toString() ----
 
     @Test

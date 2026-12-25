@@ -1242,6 +1242,288 @@ public class CosmosQuerySqlTest extends MockitoTestBase {
         assertEquals(Boolean.FALSE, method.invoke(null, ""));
     }
 
+    @Test
+    void syntaxHelpersCoverCommentWhitespaceSurrogateAndAliasBoundaryPaths() throws Exception {
+        // skipCosmosWhitespaceAndComments: line comment, block comment, non-comment '-' and '/', trailing '-' and '/'
+        final Method skipComments = method("skipCosmosWhitespaceAndComments", String.class, int.class);
+        assertAll(() -> assertEquals(10, skipComments.invoke(null, "  -- hi\n  x", 0)), () -> assertEquals(11, skipComments.invoke(null, "  /* hi */ x", 0)),
+                () -> assertEquals(2, skipComments.invoke(null, "  -x", 0)), () -> assertEquals(2, skipComments.invoke(null, "  /x", 0)),
+                () -> assertEquals(1, skipComments.invoke(null, " -", 0)), () -> assertEquals(1, skipComments.invoke(null, " /", 0)));
+
+        // escapeCosmosReservedPropertyNames: '.' at start/end, space before '.' with no target, space after '.' with no name
+        final Method escapeReserved = method("escapeCosmosReservedPropertyNames", SP.class);
+        assertAll(
+                () -> assertEquals(".5 + 1. +  .value + c. ",
+                        ((SP) escapeReserved.invoke(null, new SP(".5 + 1. +  .value + c. ", ImmutableList.empty()))).query()),
+                () -> assertEquals(" .value", ((SP) escapeReserved.invoke(null, new SP(" .value", ImmutableList.empty()))).query()),
+                () -> assertEquals("x[\"value\"]", ((SP) escapeReserved.invoke(null, new SP("x . value", ImmutableList.empty()))).query()),
+                () -> assertEquals("c[\"order\"][\"value\"]", ((SP) escapeReserved.invoke(null, new SP("c.order . value", ImmutableList.empty()))).query()));
+
+        // isCosmosMemberAccessTarget: tokenStart == 0, beforeToken == 0, beforeToken > 0 with '.'
+        final Method isTarget = method("isCosmosMemberAccessTarget", CharSequence.class, int.class, boolean.class);
+        assertAll(() -> assertEquals(true, isTarget.invoke(null, "x", 0, true)), () -> assertEquals(true, isTarget.invoke(null, "ab", 1, true)),
+                () -> assertEquals(true, isTarget.invoke(null, ".order", 5, true)), () -> assertEquals(false, isTarget.invoke(null, "where", 4, true)));
+
+        // closesCosmosQuotes: trailing backslash inside quote and escaped quote
+        final Method closesQuotes = method("closesCosmosQuotes", String.class);
+        assertAll(() -> assertEquals(false, closesQuotes.invoke(null, "'abc\\")), () -> assertEquals(true, closesQuotes.invoke(null, "\"a\\\"b\"")),
+                () -> assertEquals(true, closesQuotes.invoke(null, "'a''b'")));
+
+        // codePointAround: valid surrogate pair (low surrogate), unpaired low surrogate at index 0 and after non-high char
+        final Method codePoint = method("codePointAround", CharSequence.class, int.class);
+        final String pair = SUPPLEMENTARY_LETTER;
+        assertAll(() -> assertEquals(pair.codePointAt(0), codePoint.invoke(null, pair, 1)),
+                () -> assertEquals((int) pair.charAt(1), codePoint.invoke(null, String.valueOf(pair.charAt(1)), 0)),
+                () -> assertEquals((int) pair.charAt(1), codePoint.invoke(null, "a" + pair.charAt(1), 1)));
+
+        // startsCosmosIsTest, cosmosIsTest, appendCosmosIsComparison, toCosmosConditionSyntax, removeQualifiedAliases
+        final Method startsIs = method("startsCosmosIsTest", String.class, int.class);
+        assertAll(() -> assertEquals(true, startsIs.invoke(null, "IS NULL", 0)), () -> assertEquals(true, startsIs.invoke(null, "is null", 0)),
+                () -> assertEquals(false, startsIs.invoke(null, "c.is null", 2)), () -> assertEquals(false, startsIs.invoke(null, "this null", 2)));
+
+        final Method isTest = method("cosmosIsTest", String.class, int.class);
+        assertAll(() -> assertEquals(null, isTest.invoke(null, "x IS", 2)), () -> assertEquals(null, isTest.invoke(null, "x IS ??", 2)),
+                () -> assertTrue(isTest.invoke(null, "x IS NOT ?", 2) != null), () -> assertEquals(null, isTest.invoke(null, "is ? 1 : 0", 0)));
+
+        final Method condSyntax = method("toCosmosConditionSyntax", SP.class, NamingPolicy.class);
+        assertAll(() -> assertEquals("x IS NULL", ((SP) condSyntax.invoke(null, new SP("x IS NULL", ImmutableList.empty()), CAMEL)).query()),
+                () -> assertEquals("SELECT TOP ? IS_NULL((x))",
+                        ((SP) condSyntax.invoke(null, new SP("SELECT TOP ?(x) IS NULL", ImmutableList.empty()), CAMEL)).query()),
+                () -> assertEquals("flag ?IS_NULL((x)) : false",
+                        ((SP) condSyntax.invoke(null, new SP("flag ?(x) IS NULL : false", ImmutableList.empty()), CAMEL)).query()),
+                () -> assertEquals(" = true", ((SP) condSyntax.invoke(null, new SP("IS TRUE", ImmutableList.empty()), CAMEL)).query()),
+                () -> assertEquals("(x = true)", ((SP) condSyntax.invoke(null, new SP("(x IS TRUE)", ImmutableList.empty()), CAMEL)).query()),
+                () -> assertEquals("NOT (x = true)", ((SP) condSyntax.invoke(null, new SP("NOT x IS TRUE", ImmutableList.empty()), CAMEL)).query()),
+                () -> assertEquals("c.not x = true", ((SP) condSyntax.invoke(null, new SP("c.not x IS TRUE", ImmutableList.empty()), CAMEL)).query()),
+                () -> assertEquals("anot x = true", ((SP) condSyntax.invoke(null, new SP("anot x IS TRUE", ImmutableList.empty()), CAMEL)).query()));
+
+        final Method removeAliases = method("removeQualifiedAliases", String.class);
+        assertAll(() -> assertEquals("AS x", removeAliases.invoke(null, "AS c.x")),
+                () -> assertEquals("AS x, AS y", removeAliases.invoke(null, "as c.x, As c.y")),
+                () -> assertEquals("aS c.x", removeAliases.invoke(null, "aS c.x").equals("AS x") ? "aS c.x" : "unexpected"),
+                () -> assertEquals("a", removeAliases.invoke(null, "a")), () -> assertEquals("as", removeAliases.invoke(null, "as")),
+                () -> assertEquals("as1", removeAliases.invoke(null, "as1")), () -> assertEquals("c.as c.x", removeAliases.invoke(null, "c.as c.x")));
+    }
+
+    @Test
+    void qualificationSubqueryTernaryAndBoundaryHelpersCoverAllBranchCombinations() throws Exception {
+        final Method qualify = method("qualifyCosmosIdentifiers", String.class, int.class, NamingPolicy.class);
+        assertAll(
+                // Spaced member access with c, non-c, end-of-string, non-dot, non-name, non-member target
+                () -> assertEquals("c.x . c", qualify.invoke(null, "x . c", 0, CAMEL)),
+                () -> assertEquals("c.x . c+1", qualify.invoke(null, "x . c+1", 0, CAMEL)),
+                () -> assertEquals("c.x . c.1", qualify.invoke(null, "x . c.1", 0, CAMEL)),
+                () -> assertEquals("1 . c.x", qualify.invoke(null, "1 . c.x", 0, CAMEL)),
+                // Object-literal key prefix stripping: with ':', without ':', at end, with non-name after '.'
+                () -> assertEquals("{a: 1}", qualify.invoke(null, "{c.a: 1}", 0, CAMEL)),
+                () -> assertEquals("{c.a + 1}", qualify.invoke(null, "{c.a + 1}", 0, CAMEL)),
+                () -> assertEquals("{c.a", qualify.invoke(null, "{c.a", 0, CAMEL)), () -> assertEquals("{c.1: 1}", qualify.invoke(null, "{c.1: 1}", 0, CAMEL)),
+                () -> assertEquals("{c.c", qualify.invoke(null, "{c", 0, CAMEL)),
+                () -> assertEquals("c.SELECT + 1", qualify.invoke(null, "SELECT + 1", 0, CAMEL)),
+                () -> assertEquals("c.x = null c.y", qualify.invoke(null, "x = NULL y", 0, CAMEL)),
+                () -> assertEquals("c.x = c.NOT ? 1 : 2", qualify.invoke(null, "x = NOT ? 1 : 2", 0, CAMEL)),
+                () -> assertEquals("c.flag ? NOT BETWEEN 1 AND 2 : 0", qualify.invoke(null, "flag ? NOT BETWEEN 1 AND 2 : 0", 0, CAMEL)),
+                () -> assertEquals("c.a BETWEEN 1 AND 2", qualify.invoke(null, "a BETWEEN 1 AND 2", 0, CAMEL)),
+                // Dollar prefix, SCREAMING alias before spaced dot vs end-of-string vs glued dot
+                () -> assertEquals("c.$ a", qualify.invoke(null, "$ a", 0, CAMEL)),
+                () -> assertEquals("c . VALUE", qualify.invoke(null, "C . VALUE", 0, SCREAMING)),
+                () -> assertEquals("c. VALUE", qualify.invoke(null, "C. VALUE", 0, SCREAMING)),
+                () -> assertEquals("c.C.", qualify.invoke(null, "C.", 0, SCREAMING)),
+                () -> assertEquals("c.C.VALUE", qualify.invoke(null, "C.VALUE", 0, SCREAMING)),
+                // Nested SELECT inside subquery keeps subqueryParenthesisDepth > 0
+                () -> assertEquals("(SELECT (SELECT 1))", qualify.invoke(null, "(SELECT (SELECT 1))", 0, CAMEL)),
+                // Keyword followed by WITHIN and NOT IN
+                () -> assertEquals("c.order WITHIN c.area AND c.order NOT IN (1)", qualify.invoke(null, "order WITHIN area AND order NOT IN (1)", 0, CAMEL)),
+                // Object key named like keyword after '{' and ',' (endsTernaryTrueBranch false) and keyword at end of text
+                () -> assertEquals("{order: 1, group: 2}", qualify.invoke(null, "{order: 1, group: 2}", 0, CAMEL)),
+                () -> assertEquals("c.x = null", qualify.invoke(null, "x = null", 0, CAMEL)),
+                // Complete operand checks: ), ], }, ', ", leading ? at conditionStart, ??, ternary ?, @not, c.not, NOT BETWEEN
+                () -> assertEquals("(1) AND [1] AND {a: 1} AND 'a' AND \"b\" AND ? AND c.x",
+                        qualify.invoke(null, "(1) AND [1] AND {a: 1} AND 'a' AND \"b\" AND ? AND x", 0, CAMEL)),
+                () -> assertEquals("? AND c.x", qualify.invoke(null, "? AND x", 0, CAMEL)),
+                () -> assertEquals("c.a ?? c.and", qualify.invoke(null, "a ?? and", 0, CAMEL)),
+                () -> assertEquals("c.flag ? c.and : c.x", qualify.invoke(null, "flag ? and : x", 0, CAMEL)),
+                () -> assertEquals("@not AND c.x AND c.not AND c.y", qualify.invoke(null, "@not AND x AND c.not AND y", 0, CAMEL)),
+                () -> assertEquals("NOT c.between", qualify.invoke(null, "NOT between", 0, CAMEL)),
+                () -> assertEquals("c.not BETWEEN 1 AND 2", qualify.invoke(null, "c.not BETWEEN 1 AND 2", 0, CAMEL)),
+                () -> assertEquals("@not BETWEEN 1 AND 2", qualify.invoke(null, "@not BETWEEN 1 AND 2", 0, CAMEL)),
+                () -> assertEquals("c.anot BETWEEN 1 AND 2", qualify.invoke(null, "anot BETWEEN 1 AND 2", 0, CAMEL)),
+                // NOT followed by trailing ? and ??
+                () -> assertEquals("c.active = NOT ?", qualify.invoke(null, "active = NOT ?", 0, CAMEL)),
+                () -> assertEquals("c.x = c.not ?? 1", qualify.invoke(null, "x = not ?? 1", 0, CAMEL)),
+                // udf. edge cases
+                () -> assertEquals("c.udf.", qualify.invoke(null, "udf.", 0, CAMEL)),
+                () -> assertEquals("c.udf.1()", qualify.invoke(null, "udf.1()", 0, CAMEL)),
+                () -> assertEquals("c.udf.fn", qualify.invoke(null, "udf.fn", 0, CAMEL)),
+                () -> assertEquals("c.udf.fn + 1", qualify.invoke(null, "udf.fn + 1", 0, CAMEL)));
+
+        // Helper methods: isSpacedCosmosMemberAccess, isQualifiedCosmosName, isCosmosExistsSubquery
+        final Method isSpaced = method("isSpacedCosmosMemberAccess", CharSequence.class, int.class, int.class);
+        assertEquals(false, isSpaced.invoke(null, " .x", 1, 1));
+        final Method isQual = method("isQualifiedCosmosName", CharSequence.class, int.class);
+        assertAll(() -> assertEquals(false, isQual.invoke(null, "   x", 3)), () -> assertEquals(true, isQual.invoke(null, "@x", 1)),
+                () -> assertEquals(true, isQual.invoke(null, "a . x", 4)), () -> assertEquals(false, isQual.invoke(null, "1 . x", 4)));
+        final Method isExists = method("isCosmosExistsSubquery", String.class, int.class, int.class);
+        assertAll(() -> assertEquals(true, isExists.invoke(null, "EXISTS(SELECT 1)", 6, 0)),
+                () -> assertEquals(false, isExists.invoke(null, "c.EXISTS(SELECT 1)", 8, 0)));
+
+        // FROM-less scalar subqueries & hasCosmosSubqueryFromClause
+        final Method fromLess = method("isCosmosFromLessScalarSubquery", String.class, int.class, String.class, NamingPolicy.class);
+        assertAll(() -> assertEquals(false, fromLess.invoke(null, "(SELECT[1])", 7, "SELECT", CAMEL)),
+                () -> assertEquals(false, fromLess.invoke(null, "(SELECT-1)", 7, "SELECT", CAMEL)),
+                () -> assertEquals(false, fromLess.invoke(null, "(SELECT+1)", 7, "SELECT", CAMEL)),
+                () -> assertEquals(false, fromLess.invoke(null, "(SELECT [ ", 7, "SELECT", CAMEL)),
+                () -> assertEquals(false, fromLess.invoke(null, "(SELECT [1", 7, "SELECT", CAMEL)),
+                () -> assertEquals(false, fromLess.invoke(null, "(SELECT [1]", 7, "SELECT", CAMEL)),
+                () -> assertEquals(false, fromLess.invoke(null, "(SELECT [1] AS ", 7, "SELECT", CAMEL)),
+                () -> assertEquals(false, fromLess.invoke(null, "(SELECT [1] AS 1)", 7, "SELECT", CAMEL)),
+                () -> assertEquals(false, fromLess.invoke(null, "(SELECT [1] AS a + 1)", 7, "SELECT", CAMEL)),
+                () -> assertEquals(false, fromLess.invoke(null, "(SELECT [1] AS a", 7, "SELECT", CAMEL)),
+                () -> assertEquals(false, fromLess.invoke(null, "(SELECT [1] AS)", 7, "SELECT", CAMEL)));
+
+        final Method hasFrom = method("hasCosmosSubqueryFromClause", String.class, int.class);
+        assertAll(() -> assertEquals(false, hasFrom.invoke(null, "(SELECT \"FROM x\")", 7)),
+                () -> assertEquals(false, hasFrom.invoke(null, "(SELECT*FROM t)", 7)), () -> assertEquals(false, hasFrom.invoke(null, "(SELECT 1 FROM", 7)),
+                () -> assertEquals(false, hasFrom.invoke(null, "(SELECT 1 FROM[", 7)), () -> assertEquals(true, hasFrom.invoke(null, "(SELECT 1 FROM [", 7)),
+                () -> assertEquals(false, hasFrom.invoke(null, "(SELECT 1 FROM [1])", 7)),
+                () -> assertEquals(false, hasFrom.invoke(null, "(SELECT 1 FROM ['a'])", 7)),
+                () -> assertEquals(false, hasFrom.invoke(null, "(SELECT 1 FROM [\"a\"])", 7)),
+                () -> assertEquals(false, hasFrom.invoke(null, "(SELECT 1 FROM [-1])", 7)),
+                () -> assertEquals(false, hasFrom.invoke(null, "(SELECT 1 FROM [+1])", 7)),
+                () -> assertEquals(true, hasFrom.invoke(null, "(SELECT 1 FROM [a])", 7)), () -> assertEquals(false, hasFrom.invoke(null, "FROM t", 0)),
+                () -> assertEquals(true, hasFrom.invoke(null, "(SELECT 1 FROM [-a])", 7)),
+                () -> assertEquals(true, hasFrom.invoke(null, "(SELECT 1 FROM [-", 7)),
+                () -> assertEquals(true, hasFrom.invoke(null, "(SELECT 1 FROM (SELECT 1))", 7)),
+                () -> assertEquals(true, hasFrom.invoke(null, "(SELECT 1 FROM 'a')", 7)),
+                () -> assertEquals(true, hasFrom.invoke(null, "(SELECT 1 FROM \"a\")", 7)),
+                () -> assertEquals(true, hasFrom.invoke(null, "(SELECT 1 FROM @p)", 7)),
+                () -> assertEquals(false, hasFrom.invoke(null, "(SELECT 1 FROM 1)", 7)));
+
+        // hasMatchingTernaryColon & startsCosmosNegatedOperand edges: trailing ?, ?:, double-quoted colon, coalesce ??
+        final Method hasColon = method("hasMatchingTernaryColon", String.class, int.class);
+        assertAll(() -> assertEquals(false, hasColon.invoke(null, "a ?", 2)), () -> assertEquals(false, hasColon.invoke(null, "a ? : b", 2)),
+                () -> assertEquals(true, hasColon.invoke(null, "a ? \":\" : b", 2)));
+        final Method startsNeg = method("startsCosmosNegatedOperand", String.class, int.class);
+        assertEquals(false, startsNeg.invoke(null, "??", 0));
+
+        // findCosmosPropertyStart, endsWithCosmosSelectClauseStart, isAsciiInteger, followsTernaryCondition, endsWithOperandBoundary, findTopLevelToken
+        final Method propStart = method("findCosmosPropertyStart", StringBuilder.class);
+        assertAll(() -> assertEquals(3, propStart.invoke(null, new StringBuilder("'x'"))),
+                () -> assertEquals(6, propStart.invoke(null, new StringBuilder("\"a\\\"b\""))),
+                () -> assertEquals(6, propStart.invoke(null, new StringBuilder("x << 1"))),
+                () -> assertEquals(7, propStart.invoke(null, new StringBuilder("x >>> 1"))),
+                () -> assertEquals(6, propStart.invoke(null, new StringBuilder("WHERE x << 1"))),
+                () -> assertEquals(6, propStart.invoke(null, new StringBuilder("WHERE x >>> 1"))),
+                () -> assertEquals(2, propStart.invoke(null, new StringBuilder("<<"))),
+                () -> assertEquals(3, propStart.invoke(null, new StringBuilder("a, x"))),
+                () -> assertEquals(3, propStart.invoke(null, new StringBuilder("a: x"))),
+                () -> assertEquals(4, propStart.invoke(null, new StringBuilder("a = x"))),
+                () -> assertEquals(4, propStart.invoke(null, new StringBuilder("a ! x"))),
+                () -> assertEquals(5, propStart.invoke(null, new StringBuilder("a != x"))),
+                () -> assertEquals(2, propStart.invoke(null, new StringBuilder("< x"))),
+                () -> assertEquals(2, propStart.invoke(null, new StringBuilder("> x"))),
+                () -> assertEquals(26, propStart.invoke(null, new StringBuilder("f(a, b: 1 = 2 ! 3 < 4 > 5)"))),
+                () -> assertEquals(8, propStart.invoke(null, new StringBuilder("a[b = 1]"))),
+                () -> assertEquals(6, propStart.invoke(null, new StringBuilder("{a: 1}"))),
+                () -> assertEquals(9, propStart.invoke(null, new StringBuilder("ORDER BY x"))),
+                () -> assertEquals(9, propStart.invoke(null, new StringBuilder("GROUP BY x"))),
+                () -> assertEquals(4, propStart.invoke(null, new StringBuilder("BY x"))),
+                () -> assertEquals(8, propStart.invoke(null, new StringBuilder("FOO BY x"))),
+                () -> assertEquals(6, propStart.invoke(null, new StringBuilder("WHERE x"))),
+                () -> assertEquals(2, propStart.invoke(null, new StringBuilder("? "))));
+
+        final Method selectClauseStart = method("endsWithCosmosSelectClauseStart", CharSequence.class, int.class);
+        assertAll(() -> assertEquals(false, selectClauseStart.invoke(null, "SELECT VALUE??x", 12)),
+                () -> assertEquals(false, selectClauseStart.invoke(null, "SELECT VALUE", 12)),
+                () -> assertEquals(true, selectClauseStart.invoke(null, "SELECT VALUE?x", 12)),
+                () -> assertEquals(false, selectClauseStart.invoke(null, "?", 1)), () -> assertEquals(false, selectClauseStart.invoke(null, "a??", 3)),
+                () -> assertEquals(false, selectClauseStart.invoke(null, "SELECT TOP 1 TOP 2 ", 19)),
+                () -> assertEquals(false, selectClauseStart.invoke(null, "SELECT VALUE VALUE ", 19)),
+                () -> assertEquals(false, selectClauseStart.invoke(null, "SELECT DISTINCT DISTINCT ", 25)),
+                () -> assertEquals(false, selectClauseStart.invoke(null, "   ", 3)),
+                () -> assertEquals(true, selectClauseStart.invoke(null, "SELECT TOP ? DISTINCT VALUE ", 28)));
+
+        final Method isAsciiInt = method("isAsciiInteger", String.class);
+        assertAll(() -> assertEquals(false, isAsciiInt.invoke(null, "")), () -> assertEquals(true, isAsciiInt.invoke(null, "42")),
+                () -> assertEquals(false, isAsciiInt.invoke(null, "4a")));
+
+        final Method followsTernary = method("followsTernaryCondition", CharSequence.class, int.class);
+        assertAll(() -> assertEquals(false, followsTernary.invoke(null, "flag ? ? : b", 7)),
+                () -> assertEquals(true, followsTernary.invoke(null, "flag ? ? ? : b", 9)),
+                () -> assertEquals(true, followsTernary.invoke(null, "a ?? ? ? : b", 7)),
+                () -> assertEquals(true, followsTernary.invoke(null, "a ??? ? : b", 6)),
+                () -> assertEquals(false, followsTernary.invoke(null, "a ??? ? ? : b", 8)),
+                () -> assertEquals(true, followsTernary.invoke(null, "a ?? ? ? b : c", 7)),
+                () -> assertEquals(false, followsTernary.invoke(null, "a ?? ? b : c", 5)),
+                () -> assertEquals(true, followsTernary.invoke(null, "(1) ? 2 : 3", 4)),
+                () -> assertEquals(true, followsTernary.invoke(null, "[1] ? 2 : 3", 4)),
+                () -> assertEquals(true, followsTernary.invoke(null, "{a:1} ? 2 : 3", 6)),
+                () -> assertEquals(true, followsTernary.invoke(null, "'a' ? 2 : 3", 4)),
+                () -> assertEquals(true, followsTernary.invoke(null, "\"a\" ? 2 : 3", 4)),
+                () -> assertEquals(true, followsTernary.invoke(null, "x ? 2 : 3", 2)), () -> assertEquals(false, followsTernary.invoke(null, "x IS ? : 1", 5)),
+                () -> assertEquals(true, followsTernary.invoke(null, "x IS IS ? : 1", 8)),
+                () -> assertEquals(true, followsTernary.invoke(null, "is ? 1 : 0", 3)));
+
+        final Method findToken = method("findTopLevelToken", String.class, int.class, int.class, String.class, boolean.class);
+        assertEquals(6, findToken.invoke(null, ")]} a , b", 0, 9, ",", false));
+    }
+
+    @Test
+    void projectionRewritingAndJsonEscapingRejectMalformedInputs() throws Exception {
+        final Method toProj = method("toCosmosProjection", SP.class, Collection.class, List.class, NamingPolicy.class);
+        // Invalid SELECT/FROM structure
+        assertThrows(InvocationTargetException.class, () -> toProj.invoke(null, new SP("VALUES (1)", ImmutableList.empty()), List.of("a"), null, CAMEL));
+        assertThrows(InvocationTargetException.class, () -> toProj.invoke(null, new SP("SELECT a", ImmutableList.empty()), List.of("a"), null, CAMEL));
+        // Comma without following space and comma at end
+        final SP compact = (SP) toProj.invoke(null, new SP("SELECT a,b FROM t c", ImmutableList.empty()), List.of("a", "b"), null, CAMEL);
+        assertEquals("SELECT VALUE { \"a\": c.a, \"b\": c.b } FROM t c", compact.query());
+        assertThrows(InvocationTargetException.class,
+                () -> toProj.invoke(null, new SP("SELECT a, FROM t c", ImmutableList.empty()), List.of("a", "b"), null, CAMEL));
+        // Empty select item, wildcard with extra text, malformed alias variants
+        assertThrows(InvocationTargetException.class, () -> toProj.invoke(null, new SP("SELECT  FROM t c", ImmutableList.empty()), List.of("a"), null, CAMEL));
+        assertThrows(InvocationTargetException.class,
+                () -> toProj.invoke(null, new SP("SELECT * x FROM t c", ImmutableList.empty()), List.of("a"), null, CAMEL));
+        assertThrows(InvocationTargetException.class,
+                () -> toProj.invoke(null, new SP("SELECT  AS \"a\" FROM t c", ImmutableList.empty()), List.of("a"), null, CAMEL));
+        assertThrows(InvocationTargetException.class,
+                () -> toProj.invoke(null, new SP("SELECT a AS \" FROM t c", ImmutableList.empty()), List.of("a"), null, CAMEL));
+        assertThrows(InvocationTargetException.class,
+                () -> toProj.invoke(null, new SP("SELECT a AS x FROM t c", ImmutableList.empty()), List.of("a"), null, CAMEL));
+        assertThrows(InvocationTargetException.class,
+                () -> toProj.invoke(null, new SP("SELECT a AS \"x\" y FROM t c", ImmutableList.empty()), List.of("a"), null, CAMEL));
+        assertThrows(InvocationTargetException.class,
+                () -> toProj.invoke(null, new SP("SELECT a AS \"x\" \"y\" FROM t c", ImmutableList.empty()), List.of("a"), null, CAMEL));
+        assertThrows(InvocationTargetException.class,
+                () -> toProj.invoke(null, new SP("SELECT c.* AS \"all\" FROM t c", ImmutableList.empty()), List.of("c.*"), null, CAMEL));
+
+        // isWildcardProjectionExpression edges
+        final Method isWildExpr = method("isWildcardProjectionExpression", String.class, int.class, int.class);
+        assertAll(() -> assertEquals(false, isWildExpr.invoke(null, "   ", 0, 3)), () -> assertEquals(true, isWildExpr.invoke(null, " * ", 0, 3)),
+                () -> assertEquals(true, isWildExpr.invoke(null, ".*", 0, 2)), () -> assertEquals(false, isWildExpr.invoke(null, "a *", 0, 3)));
+
+        // appendCosmosJsonStringContent with unescapeDoubledQuotes == true for single trailing quote and non-doubled quote
+        final Method appendJson = method("appendCosmosJsonStringContent", StringBuilder.class, String.class, int.class, int.class, boolean.class);
+        final StringBuilder sb = new StringBuilder();
+        appendJson.invoke(null, sb, "a\"\"b\"c\"", 0, 7, true);
+        assertEquals("a\\\"b\\\"c\\\"", sb.toString());
+
+        // opensSqlQuotedAlias & isSingleSqlQuotedIdentifier edges
+        final Method opensAlias = method("opensSqlQuotedAlias", String.class, int.class);
+        assertAll(() -> assertEquals(false, opensAlias.invoke(null, "\"a\"", 0)), () -> assertEquals(false, opensAlias.invoke(null, "xxxx'a'", 4)),
+                () -> assertEquals(false, opensAlias.invoke(null, "xxxx\"a\"", 4)), () -> assertEquals(true, opensAlias.invoke(null, " AS \"a\"", 4)));
+
+        final Method isSingleQuoted = method("isSingleSqlQuotedIdentifier", String.class, int.class, int.class);
+        assertAll(() -> assertEquals(true, isSingleQuoted.invoke(null, "\"a\"\"b\"", 0, 6)),
+                () -> assertEquals(false, isSingleQuoted.invoke(null, "\"a\"b\"", 0, 5)),
+                () -> assertEquals(false, isSingleQuoted.invoke(null, "\"a\"\"", 0, 4)));
+    }
+
+    private static Method method(final String name, final Class<?>... signature) throws ReflectiveOperationException {
+        final Method m = CosmosContainerExecutor.class.getDeclaredMethod(name, signature);
+        m.setAccessible(true);
+        return m;
+    }
+
     // ---- Helpers and fixtures ----
 
     private static Stream<Arguments> nullPredicates() {

@@ -39,6 +39,7 @@ import org.junit.jupiter.api.function.Executable;
 import com.landawn.abacus.annotation.AccessFieldByMethod;
 import com.landawn.abacus.annotation.Column;
 import com.landawn.abacus.annotation.Entity;
+import com.landawn.abacus.annotation.JsonXmlField;
 import com.landawn.abacus.da.DottedPaths;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.util.ImmutableCollection;
@@ -485,6 +486,26 @@ class MongoDBBaseDottedPathTest {
 
         assertAll(() -> assertEquals("v", nodes[depth].value), () -> assertEquals(1, nodes[1].nextSets, "depth 1 set once"),
                 () -> assertEquals(2, nodes[Chain.COPY_DEPTH].nextSets, "copied intermediate set again"));
+    }
+
+    @Test
+    void dottedPathSkipsJsonCodecIntermediateHandlesNullReadOnlyAndFormattedBlankAndAbstractIntermediate() {
+        // Intermediate whose jsonXmlType is JSONType (not a bean) is skipped by nestedPropertyPath (L3233-3234)
+        final JsonFieldOwner jsonOwner = MongoDBBase.toEntity(new Document("address.city", "Rome"), JsonFieldOwner.class);
+        assertNull(jsonOwner.getAddress());
+
+        // Read-only intermediate with explicit null dotted value (L3188: readOnly && value == null)
+        final ReadOnlyAddressOwner readOnlyNull = MongoDBBase.toEntity(new Document("home.city", null), ReadOnlyAddressOwner.class);
+        assertNull(readOnlyNull.getHome().getCity());
+
+        // Abstract intermediate without builder (L3175)
+        final AbstractHolder abstractHolder = MongoDBBase.toEntity(new Document("child.city", "Paris"), AbstractHolder.class);
+        assertNotNull(abstractHolder.getChild());
+
+        // Stored JSON with formatted dotted leaf that decodes to null (L3212)
+        final FormattedDottedRoot formattedRoot = MongoDBBase.toEntity(new Document("holder", "{\"leaf.day\":\"\"}"), FormattedDottedRoot.class);
+        assertNotNull(formattedRoot.getHolder());
+        assertNull(formattedRoot.getHolder().getLeaf().getDay());
     }
 
     // ---- Helpers & Fixtures ----
@@ -1420,6 +1441,109 @@ class MongoDBBaseDottedPathTest {
 
         public void setValue(final String value) {
             this.value = value;
+        }
+    }
+
+    public static class JsonFieldOwner {
+        @JsonXmlField(type = "JSON<com.landawn.abacus.da.mongodb.MongoDBBaseDottedPathTest$Address>")
+        private Address address;
+
+        public Address getAddress() {
+            return address;
+        }
+
+        public void setAddress(final Address address) {
+            this.address = address;
+        }
+    }
+
+    public static class ReadOnlyNullAddressOwner {
+        private final Address address = new Address();
+        private String tag;
+
+        {
+            address.setCity("initial");
+        }
+
+        public Address getAddress() {
+            return address;
+        }
+
+        public String getTag() {
+            return tag;
+        }
+
+        public void setTag(final String tag) {
+            this.tag = tag;
+        }
+    }
+
+    public abstract static class AbstractAddress {
+        private String city;
+
+        public String getCity() {
+            return city;
+        }
+
+        public void setCity(final String city) {
+            this.city = city;
+        }
+    }
+
+    public static class ConcreteAddress extends AbstractAddress {
+    }
+
+    public static class AbstractHolder {
+        private final AbstractAddress child = new ConcreteAddress();
+        private String tag;
+
+        public AbstractAddress getChild() {
+            return child;
+        }
+
+        public String getTag() {
+            return tag;
+        }
+
+        public void setTag(final String tag) {
+            this.tag = tag;
+        }
+    }
+
+    public static class FormattedLeaf {
+        @JsonXmlField(dateFormat = "yyyyMMdd")
+        private java.time.LocalDate day;
+
+        public java.time.LocalDate getDay() {
+            return day;
+        }
+
+        public void setDay(final java.time.LocalDate day) {
+            this.day = day;
+        }
+    }
+
+    public static class FormattedDottedHolder {
+        private FormattedLeaf leaf;
+
+        public FormattedLeaf getLeaf() {
+            return leaf;
+        }
+
+        public void setLeaf(final FormattedLeaf leaf) {
+            this.leaf = leaf;
+        }
+    }
+
+    public static class FormattedDottedRoot {
+        private FormattedDottedHolder holder;
+
+        public FormattedDottedHolder getHolder() {
+            return holder;
+        }
+
+        public void setHolder(final FormattedDottedHolder holder) {
+            this.holder = holder;
         }
     }
 }

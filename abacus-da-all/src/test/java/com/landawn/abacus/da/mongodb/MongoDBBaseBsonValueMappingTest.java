@@ -1211,6 +1211,64 @@ class MongoDBBaseBsonValueMappingTest {
         assertEquals(new BsonInt32(7), encodedDag.getDocument("second").getInt32("v"));
     }
 
+    @Test
+    void legacyBinaryDocumentsNonStringKeysAndNativeArrayNullHandlingCoverRemainingBranches() {
+        // legacyBinary with Short, Byte, Long subtypes and non-integral subtype (L4965)
+        assertEquals(new Binary((byte) 2, new byte[] { 9 }),
+                MongoDBBase.convertBsonValue(new Document("type", (short) 2).append("data", new byte[] { 9 }), Binary.class));
+        assertEquals(new Binary((byte) 3, new byte[] { 9 }),
+                MongoDBBase.convertBsonValue(new Document("type", (byte) 3).append("data", new byte[] { 9 }), Binary.class));
+        assertEquals(new Binary((byte) 4, new byte[] { 9 }),
+                MongoDBBase.convertBsonValue(new Document("type", 4L).append("data", new byte[] { 9 }), Binary.class));
+        assertEquals(new Binary((byte) 1, new byte[] { 9 }),
+                MongoDBBase.convertBsonValue(new Document("type", 1.5).append("data", new byte[] { 9 }), Binary.class));
+
+        // toBsonValueClassFromDocument with ByteBuffer/Collection/Object[]/Integer data (L4912)
+        assertArrayEquals(new byte[] { 1, 2 },
+                MongoDBBase
+                        .toEntity(
+                                new Document("binaries", List.of(new Document("type", (byte) 0).append("data", java.nio.ByteBuffer.wrap(new byte[] { 1, 2 })))),
+                                NativeEdgeBean.class)
+                        .getBinaries()
+                        .get(0)
+                        .getData());
+        assertArrayEquals(new byte[] { 1, 2 }, MongoDBBase
+                .toEntity(new Document("binaries", List.of(new Document("type", (byte) 0).append("data", List.of((byte) 1, (byte) 2)))), NativeEdgeBean.class)
+                .getBinaries()
+                .get(0)
+                .getData());
+        assertArrayEquals(new byte[] { 1, 2 },
+                MongoDBBase
+                        .toEntity(new Document("binaries", List.of(new Document("type", (byte) 0).append("data", new Object[] { (byte) 1, (byte) 2 }))),
+                                NativeEdgeBean.class)
+                        .getBinaries()
+                        .get(0)
+                        .getData());
+        assertThrows(IllegalArgumentException.class,
+                () -> MongoDBBase.toEntity(new Document("binaries", List.of(new Document("type", (byte) 0).append("data", 123))), NativeEdgeBean.class));
+
+        // legacyCodeWithScope non-String code / non-Map scope (L4932) and non-String map key in isBsonValueBeanDocument (L7034)
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(new Document("code", 1).append("scope", new Document()), Code.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(new Document("code", "f()").append("scope", "bad"), Code.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(Map.of(1, "x"), Code.class));
+
+        // decodedField with BsonArray containing / not containing BsonNull for BsonValue[] vs BsonInt32[] (L6450-6451)
+        final BsonDocument withNullArr = new BsonDocument("a", new BsonArray(List.of(new BsonInt32(1), BsonNull.VALUE)));
+        final BsonDocument withoutNullArr = new BsonDocument("a", new BsonArray(List.of(new BsonInt32(1))));
+        assertArrayEquals(new BsonValue[] { new BsonInt32(1), BsonNull.VALUE }, read(BsonValue[].class, withNullArr).get(0));
+        assertArrayEquals(new BsonInt32[] { new BsonInt32(1), null }, read(BsonInt32[].class, withNullArr).get(0));
+        assertArrayEquals(new BsonInt32[] { new BsonInt32(1) }, read(BsonInt32[].class, withoutNullArr).get(0));
+
+        // decodedNativeValue with Nullable<BsonNull> (L6473), raw Optional with BsonNull (L6473),
+        // BsonString into List<Map<String, Object>> (L6481), and BsonDocument into String (L6485)
+        final NativeEdgeBean nativeEdge = MongoDBBase.toEntity(
+                new Document("nullWrapper", BsonNull.VALUE).append("rawOpt", BsonNull.VALUE).append("optInt", new BsonInt32(5)), NativeEdgeBean.class);
+        assertEquals(com.landawn.abacus.util.u.Nullable.of(BsonNull.VALUE), nativeEdge.getNullWrapper());
+        assertEquals(Optional.of(5L), nativeEdge.getOptInt());
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("maps", new BsonString("{\"a\":1}")), NativeEdgeBean.class));
+        assertEquals("{\"a\": 1}", MongoDBBase.toEntity(new Document("text", new BsonDocument("a", new BsonInt32(1))), NativeEdgeBean.class).getText());
+    }
+
     // ---- Helpers ----
 
     private static NativeItem item(final String name, final Object value) {
@@ -1734,6 +1792,66 @@ class MongoDBBaseBsonValueMappingTest {
 
         public void setLs(final List<Symbol> ls) {
             this.ls = ls;
+        }
+    }
+
+    public static class NativeEdgeBean {
+        private com.landawn.abacus.util.u.Nullable<BsonNull> nullWrapper;
+        private List<Map<String, Object>> maps;
+        private List<Binary> binaries;
+        @SuppressWarnings("rawtypes")
+        private Optional rawOpt;
+        private Optional<Long> optInt;
+        private String text;
+
+        public com.landawn.abacus.util.u.Nullable<BsonNull> getNullWrapper() {
+            return nullWrapper;
+        }
+
+        public void setNullWrapper(final com.landawn.abacus.util.u.Nullable<BsonNull> nullWrapper) {
+            this.nullWrapper = nullWrapper;
+        }
+
+        public List<Map<String, Object>> getMaps() {
+            return maps;
+        }
+
+        public void setMaps(final List<Map<String, Object>> maps) {
+            this.maps = maps;
+        }
+
+        public List<Binary> getBinaries() {
+            return binaries;
+        }
+
+        public void setBinaries(final List<Binary> binaries) {
+            this.binaries = binaries;
+        }
+
+        @SuppressWarnings("rawtypes")
+        public Optional getRawOpt() {
+            return rawOpt;
+        }
+
+        @SuppressWarnings("rawtypes")
+        public void setRawOpt(final Optional rawOpt) {
+            this.rawOpt = rawOpt;
+        }
+
+        public Optional<Long> getOptInt() {
+            return optInt;
+        }
+
+        public void setOptInt(final Optional<Long> optInt) {
+            this.optInt = optInt;
+        }
+
+        public String getText() {
+            return text;
+        }
+
+        public void setText(final String text) {
+            this.text = text;
         }
     }
 }

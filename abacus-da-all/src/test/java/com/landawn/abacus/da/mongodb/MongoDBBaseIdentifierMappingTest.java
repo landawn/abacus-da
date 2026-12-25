@@ -714,6 +714,115 @@ class MongoDBBaseIdentifierMappingTest {
         cycle.setValue(cycle);
         assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("_id", cycle), ScalarMutable.class));
         assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("_id", OID.toByteArray()), ScalarItem.class));
+        assertThrows(IllegalArgumentException.class,
+                () -> MongoDBBase.toEntity(new Document("_id", new BsonArray(List.of(new BsonInt32(1)))), ScalarMutable.class));
+        assertThrows(IllegalArgumentException.class,
+                () -> MongoDBBase.toEntity(new Document("_id", new BsonDocument("k", new BsonInt32(1))), ScalarMutable.class));
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    void idSetterDiscoveryHandlesSetterOnlyUnderscoreLegacyFieldsAndSuperclassShadowing() throws Exception {
+        // Setter-only id property (no getter): hits buildObjectIdSetter fallback & legacyWrittenKey(getter == null)
+        final var buildSetter = MongoDBBase.class.getDeclaredMethod("buildObjectIdSetter", Class.class, String.class, java.lang.reflect.Method.class);
+        buildSetter.setAccessible(true);
+        assertNotNull(buildSetter.invoke(null, SetterOnlyIdEntity.class, "id", SetterOnlyIdEntity.class.getMethod("setId", String.class)));
+        assertNotNull(buildSetter.invoke(null, SetterOnlyIdEntity.class, "missing", SetterOnlyIdEntity.class.getMethod("setId", String.class)));
+
+        // Legacy field name resolution: _urlId (_ + normalized), _uRLId (_ + uncapitalized), get_id/set_id (prefixable == false)
+        final UnderscoreNormalizedIdEntity normId = new UnderscoreNormalizedIdEntity();
+        normId.setURLId(HEX);
+        assertEquals(OID, MongoDBBase.toDocument(normId).get("_id"));
+        assertEquals(HEX, MongoDBBase.toEntity(new Document("_id", OID), UnderscoreNormalizedIdEntity.class).getURLId());
+
+        final UnderscoreUncapIdEntity uncapId = new UnderscoreUncapIdEntity();
+        uncapId.setURLId(HEX);
+        assertEquals(OID, MongoDBBase.toDocument(uncapId).get("_id"));
+        assertEquals(HEX, MongoDBBase.toEntity(new Document("_id", OID), UnderscoreUncapIdEntity.class).getURLId());
+
+        final LeadingUnderscoreAccessorIdEntity underId = new LeadingUnderscoreAccessorIdEntity();
+        underId.set_id(HEX);
+        assertEquals(OID, MongoDBBase.toDocument(underId).get("_id"));
+        assertEquals(HEX, MongoDBBase.toEntity(new Document("_id", OID), LeadingUnderscoreAccessorIdEntity.class).get_id());
+
+        // Superclass field walk: NoSuchFieldException on subclass & static field shadowing superclass instance field
+        final SubInheritedAcronymIdEntity subInherited = new SubInheritedAcronymIdEntity();
+        subInherited.setID(HEX);
+        assertEquals(OID, MongoDBBase.toDocument(subInherited).get("_id"));
+        assertEquals(HEX, MongoDBBase.toEntity(new Document("_id", OID), SubInheritedAcronymIdEntity.class).getID());
+
+        final SubStaticShadowAcronymIdEntity subStatic = new SubStaticShadowAcronymIdEntity();
+        subStatic.setID(HEX);
+        assertEquals(OID, MongoDBBase.toDocument(subStatic).get("_id"));
+        assertEquals(HEX, MongoDBBase.toEntity(new Document("_id", OID), SubStaticShadowAcronymIdEntity.class).getID());
+
+        MongoDBBase.registerIdProperty(NoFieldAcronymIdEntity.class, "ID");
+        final NoFieldAcronymIdEntity noField = new NoFieldAcronymIdEntity();
+        noField.setID(HEX);
+        assertEquals(OID, MongoDBBase.toDocument(noField).get("_id"));
+        assertEquals(HEX, MongoDBBase.toEntity(new Document("_id", OID), NoFieldAcronymIdEntity.class).getID());
+
+        // Non-ObjectId _id, null keys in document, CharSequence & BsonObjectId _id targets, @Column("other")
+        assertEquals(OID, MongoDBBase.toEntity(new Document("_id", HEX), ObjectIdEntity.class).getId());
+        final CharSeqIdEntity csEntity = MongoDBBase.toEntity(new Document("_id", OID), CharSeqIdEntity.class);
+        assertEquals(HEX, csEntity.get_id());
+        final BsonOidIdEntity boidEntity = MongoDBBase.toEntity(new Document("_id", OID), BsonOidIdEntity.class);
+        assertEquals(new BsonObjectId(OID), boidEntity.get_id());
+
+        final OtherColumnIdEntity otherCol = MongoDBBase.toEntity(new Document("_id", OID).append("other_col", "val"), OtherColumnIdEntity.class);
+        assertEquals("val", otherCol.getCode());
+
+        // @Column("_id") when doc also contains the Java property name (L3007), numeric _id rejecting ObjectId (L3019),
+        // non-ObjectId _id in legacyStoredId (L3062), and LeadingUnderscoreNoFieldIdEntity (L8565, L8569)
+        final ExplicitColumnIdEntity explicitCol = MongoDBBase.toEntity(new Document("_id", OID).append("key", "explicit"), ExplicitColumnIdEntity.class);
+        assertEquals("explicit", explicitCol.getKey());
+        final IntUnderscoreIdEntity intId = MongoDBBase.toEntity(new Document("_id", OID), IntUnderscoreIdEntity.class);
+        assertNull(intId.get_id());
+        assertEquals("str-id", MongoDBBase.toEntity(new Document("_id", "str-id").append("ID", "ignored-legacy"), SubInheritedAcronymIdEntity.class).getID());
+
+        MongoDBBase.registerIdProperty(LeadingUnderscoreNoFieldIdEntity.class, "_id");
+        assertEquals(HEX, MongoDBBase.toEntity(new Document("_id", OID), LeadingUnderscoreNoFieldIdEntity.class).get_id());
+
+        // @JsonXmlField(ignore = true) id bean hits buildObjectIdSetter L8482-8483 and L8488-8490
+        MongoDBBase.registerIdProperty(IgnoredIdBean.class, "id");
+        final java.lang.reflect.Method ignoredSetId = IgnoredIdBean.class.getMethod("setId", String.class);
+        assertNotNull(buildSetter.invoke(null, IgnoredIdBean.class, "aliasForIgnored", ignoredSetId));
+
+        final Document withNullKey = new Document();
+        withNullKey.put(null, "ignored");
+        withNullKey.put("_id", OID);
+        withNullKey.put("ID", "legacy-val");
+        assertEquals("legacy-val", MongoDBBase.toEntity(withNullKey, SubInheritedAcronymIdEntity.class).getID());
+
+        final Map<String, Object> embeddedWithNullKey = new HashMap<>();
+        embeddedWithNullKey.put(null, "ignored");
+        embeddedWithNullKey.put("_id", OID);
+        embeddedWithNullKey.put("name", "child");
+        final SimpleChildHolder holder = MongoDBBase.toEntity(new Document("child", embeddedWithNullKey), SimpleChildHolder.class);
+        assertEquals(HEX, holder.getChild().getId());
+
+        // Direct legacyIdLookupName / legacyWrittenKey edge cases (non-prefixed, short prefix, is/has getters)
+        final var legacyLookup = MongoDBBase.class.getDeclaredMethod("legacyIdLookupName", java.lang.reflect.Method.class);
+        legacyLookup.setAccessible(true);
+        assertEquals("plain", legacyLookup.invoke(null, LegacyMethodSamples.class.getMethod("plain", String.class)));
+        assertEquals("set", legacyLookup.invoke(null, LegacyMethodSamples.class.getMethod("set", String.class)));
+        assertEquals("flag", legacyLookup.invoke(null, LegacyMethodSamples.class.getMethod("isFlag")));
+        assertEquals("tag", legacyLookup.invoke(null, LegacyMethodSamples.class.getMethod("hasTag")));
+
+        final var legacyWritten = MongoDBBase.class.getDeclaredMethod("legacyWrittenKey", Class.class, String.class, java.lang.reflect.Method.class);
+        legacyWritten.setAccessible(true);
+        assertEquals("flag", legacyWritten.invoke(null, LegacyMethodSamples.class, "flag", LegacyMethodSamples.class.getMethod("isFlag")));
+        assertEquals("tag", legacyWritten.invoke(null, LegacyMethodSamples.class, "tag", LegacyMethodSamples.class.getMethod("hasTag")));
+        assertEquals("plain", legacyWritten.invoke(null, LegacyMethodSamples.class, "plain", LegacyMethodSamples.class.getMethod("plain")));
+        assertEquals("tag", legacyWritten.invoke(null, LegacyMethodSamples.class, "unrelated", LegacyMethodSamples.class.getMethod("hasTag")));
+        assertEquals("flag", legacyWritten.invoke(null, LegacyMethodSamples.class, "_flag", LegacyMethodSamples.class.getMethod("isFlag")));
+        assertEquals("flag", legacyWritten.invoke(null, LegacyMethodSamples.class, "_other", LegacyMethodSamples.class.getMethod("isFlag")));
+        assertEquals("id", legacyWritten.invoke(null, InterfaceIdSample.class, "id", InterfaceIdSample.class.getMethod("getId")));
+
+        // buildObjectIdSetter fallback branches when propName is absent from BeanInfo or getters
+        final java.lang.reflect.Method setIdMethod = SimpleEntity.class.getMethod("setId", String.class);
+        assertNotNull(buildSetter.invoke(null, SimpleEntity.class, "nonExistentAlias", setIdMethod));
+        assertNotNull(buildSetter.invoke(null, GetterSetterMismatchEntity.class, "id", GetterSetterMismatchEntity.class.getMethod("setId", String.class)));
     }
 
     // ---- @Entity Map subclass with ID accessor ----
@@ -1567,5 +1676,241 @@ class MongoDBBaseIdentifierMappingTest {
         public void setReference(final ScalarReference reference) {
             this.reference = reference;
         }
+    }
+
+    public static class SetterOnlyIdEntity {
+        private String id;
+        private String name;
+
+        public void setId(final String id) {
+            this.id = id;
+        }
+
+        public String readId() {
+            return id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    public static class UnderscoreNormalizedIdEntity {
+        @Id
+        private String _urlId;
+
+        public String getURLId() {
+            return _urlId;
+        }
+
+        public void setURLId(final String urlId) {
+            this._urlId = urlId;
+        }
+    }
+
+    public static class UnderscoreUncapIdEntity {
+        @Id
+        private String _uRLId;
+
+        public String getURLId() {
+            return _uRLId;
+        }
+
+        public void setURLId(final String urlId) {
+            this._uRLId = urlId;
+        }
+    }
+
+    public static class LeadingUnderscoreAccessorIdEntity {
+        @Id
+        private String _id;
+
+        public String get_id() {
+            return _id;
+        }
+
+        public void set_id(final String id) {
+            this._id = id;
+        }
+    }
+
+    public static class SuperAcronymIdEntity {
+        @Id
+        protected String ID;
+
+        public String getID() {
+            return ID;
+        }
+
+        public void setID(final String id) {
+            this.ID = id;
+        }
+    }
+
+    public static class SubInheritedAcronymIdEntity extends SuperAcronymIdEntity {
+    }
+
+    public static class SubStaticShadowAcronymIdEntity extends SuperAcronymIdEntity {
+        public static String ID = "static-shadow";
+    }
+
+    public static class NoFieldAcronymIdEntity {
+        private String backing;
+
+        public String getID() {
+            return backing;
+        }
+
+        public void setID(final String id) {
+            this.backing = id;
+        }
+    }
+
+    public static class CharSeqIdEntity {
+        private CharSequence _id;
+
+        public CharSequence get_id() {
+            return _id;
+        }
+
+        public void set_id(final CharSequence id) {
+            this._id = id;
+        }
+    }
+
+    public static class BsonOidIdEntity {
+        private BsonObjectId _id;
+
+        public BsonObjectId get_id() {
+            return _id;
+        }
+
+        public void set_id(final BsonObjectId id) {
+            this._id = id;
+        }
+    }
+
+    public static class OtherColumnIdEntity {
+        @Column("other_col")
+        private String code;
+
+        public String getCode() {
+            return code;
+        }
+
+        public void setCode(final String code) {
+            this.code = code;
+        }
+    }
+
+    public static class LegacyMethodSamples {
+        public void plain(final String v) {
+        }
+
+        public String plain() {
+            return "";
+        }
+
+        public void set(final String v) {
+        }
+
+        public boolean isFlag() {
+            return false;
+        }
+
+        public boolean hasTag() {
+            return false;
+        }
+    }
+
+    public static class GetterSetterMismatchEntity {
+        private String value;
+
+        public String getId() {
+            return value;
+        }
+
+        public void setId(final String v) {
+            this.value = v;
+        }
+    }
+
+    public static class SimpleChildHolder {
+        private SimpleEntity child;
+
+        public SimpleEntity getChild() {
+            return child;
+        }
+
+        public void setChild(final SimpleEntity child) {
+            this.child = child;
+        }
+    }
+
+    public static class ExplicitColumnIdEntity {
+        @Column("_id")
+        private String key;
+
+        public String getKey() {
+            return key;
+        }
+
+        public void setKey(final String key) {
+            this.key = key;
+        }
+    }
+
+    public static class IntUnderscoreIdEntity {
+        private Integer _id;
+
+        public Integer get_id() {
+            return _id;
+        }
+
+        public void set_id(final Integer id) {
+            this._id = id;
+        }
+    }
+
+    public static class LeadingUnderscoreNoFieldIdEntity {
+        private String backing;
+
+        public String get_id() {
+            return backing;
+        }
+
+        public void set_id(final String id) {
+            this.backing = id;
+        }
+    }
+
+    public static class IgnoredIdBean {
+        @JsonXmlField(ignore = true)
+        private String id;
+        private String name;
+
+        public String getId() {
+            return id;
+        }
+
+        public void setId(final String id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    public interface InterfaceIdSample {
+        String getId();
     }
 }

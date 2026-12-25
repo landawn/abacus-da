@@ -1282,6 +1282,109 @@ class CassandraScalarMappingTest {
         }
     }
 
+    @Test
+    void convertValueAndMisconvertedDriverValueEdgeCases() throws UnknownHostException {
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            assertThrows(RuntimeException.class,
+                    () -> fixture.executor.readFirstColumn(row(definitions(DataType.cboolean(), "v"), Boolean.TRUE), Number.class));
+            assertThrows(RuntimeException.class,
+                    () -> fixture.executor.readFirstColumn(row(definitions(DataType.blob(), "v"), new byte[] { 1, 2 }), Integer.class));
+            assertThrows(RuntimeException.class,
+                    () -> fixture.executor.readFirstColumn(row(definitions(DataType.inet(), "v"), InetAddress.getByName("127.0.0.1")), Integer.class));
+            assertThrows(RuntimeException.class,
+                    () -> fixture.executor.readFirstColumn(row(definitions(DataType.text(), "v"), "10:15:30+01:00"), OffsetTime.class));
+
+            // CharBuffer is a CharSequence that is not a blob-text class (String/StringBuilder/StringBuffer).
+            final Row charBufRow = row(definitions(DataType.text(), "bb"), CharBuffer.wrap("QUI="));
+            CassandraExecutor.toEntity(charBufRow, EdgeScalarBean.class);
+            fixture.executor.readFirstColumn(charBufRow, ByteBuffer.class);
+
+            // Driver LocalDate to String property is neither start-of-day nor date-value target.
+            final Row dateToTextRow = row(definitions(DataType.date(), "text"), LocalDate.fromYearMonthDay(2025, 1, 2));
+            assertEquals("2025-01-02", CassandraExecutor.toEntity(dateToTextRow, EdgeScalarBean.class).getText());
+
+            // byte[] to non-blob-text bean property hits isMisconvertedDriverValue false branch.
+            final Row bytesToIntRow = row(definitions(DataType.blob(), "intVal"), new byte[] { 1, 2 });
+            assertThrows(RuntimeException.class, () -> CassandraExecutor.toEntity(bytesToIntRow, EdgeScalarBean.class));
+
+            // Raw Optional wrapper property hits toWrapperValue with elementType == null.
+            final Row rawOptRow = row(definitions(DataType.text(), "rawOpt"), "raw-value");
+            assertEquals(java.util.Optional.of("raw-value"), CassandraExecutor.toEntity(rawOptRow, EdgeScalarBean.class).getRawOpt());
+
+            // Key-context bean with Number property receiving non-CharSequence non-Number value hits L1712 false arm.
+            final UserType keyNumType = userType(REGISTRY, "key_num", "num", DataType.cboolean());
+            final UDTValue keyNumVal = keyNumType.newValue().setBool("num", true);
+            final Row keySetRow = row(definitions(DataType.set(keyNumType), "keyNumBeans"), Set.of(keyNumVal));
+            assertThrows(RuntimeException.class, () -> CassandraExecutor.toEntity(keySetRow, EdgeScalarBean.class));
+
+            // textElements with null, Boolean, Integer, and Long (both null cqlType and bigint cqlType).
+            final Row nullDefListRow = mock(Row.class);
+            when(nullDefListRow.getColumnDefinitions()).thenReturn(null);
+            when(nullDefListRow.getObject(0)).thenReturn(Arrays.asList(null, Boolean.TRUE, 5, 123L));
+            final String textWithNullType = fixture.executor.readFirstColumn(nullDefListRow, String.class);
+            assertTrue(textWithNullType.contains("true"));
+            assertTrue(textWithNullType.contains("123"));
+
+            final Row bigintListRow = row(definitions(DataType.list(DataType.bigint()), "v"), List.of(123L, 456L));
+            assertEquals("[123, 456]", fixture.executor.readFirstColumn(bigintListRow, String.class));
+        }
+    }
+
+    @Test
+    void toBindValueCoversCollectionMapMismatchCustomBlobConverterAndCharBufferTime() {
+        N.registerConverter(org.opentest4j.TestSkippedException.class, (v, target) -> {
+            if (target != ByteBuffer.class) {
+                return null;
+            }
+            return switch (v.getMessage()) {
+                case "zero" -> ByteBuffer.wrap(new byte[] { 1, 2 });
+                case "partial" -> ByteBuffer.wrap(new byte[] { 1, 2, 3 }).position(1);
+                case "exhausted" -> ByteBuffer.wrap(new byte[] { 1, 2 }).position(2);
+                default -> null;
+            };
+        });
+
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            // Map bound to list/set and Collection bound to map are left unchanged by toBindValue.
+            fixture.columns(DataType.list(DataType.cint()), "a", "id");
+            final Map<String, Integer> sampleMap = Map.of("k", 1);
+            fixture.executor.prepareStatement(POSITIONAL, sampleMap, 1);
+            assertSame(sampleMap, fixture.values.get(fixture.values.size() - 1)[0]);
+
+            fixture.columns(DataType.set(DataType.cint()), "a", "id");
+            fixture.executor.prepareStatement(POSITIONAL, sampleMap, 1);
+            assertSame(sampleMap, fixture.values.get(fixture.values.size() - 1)[0]);
+
+            fixture.columns(DataType.map(DataType.text(), DataType.cint()), "a", "id");
+            final List<Integer> sampleList = List.of(1, 2);
+            fixture.executor.prepareStatement(POSITIONAL, sampleList, 1);
+            assertSame(sampleList, fixture.values.get(fixture.values.size() - 1)[0]);
+
+            // Custom application class converted to ByteBuffer covers every branch of L1569.
+            fixture.columns(DataType.blob(), "b", "id");
+            fixture.executor.prepareStatement(POSITIONAL, new org.opentest4j.TestSkippedException("zero"), 1);
+            assertEquals(ByteBuffer.wrap(new byte[] { 1, 2 }), fixture.values.get(fixture.values.size() - 1)[0]);
+
+            fixture.executor.prepareStatement(POSITIONAL, new org.opentest4j.TestSkippedException("partial"), 1);
+            final ByteBuffer partial = assertInstanceOf(ByteBuffer.class, fixture.values.get(fixture.values.size() - 1)[0]);
+            assertEquals(1, partial.position());
+            assertEquals(2, partial.remaining());
+
+            final var exhausted = new org.opentest4j.TestSkippedException("exhausted");
+            fixture.executor.prepareStatement(POSITIONAL, exhausted, 1);
+            assertSame(exhausted, fixture.values.get(fixture.values.size() - 1)[0]);
+
+            fixture.executor.prepareStatement(POSITIONAL, new org.opentest4j.TestSkippedException("null"), 1);
+            assertNull(fixture.values.get(fixture.values.size() - 1)[0]);
+
+            // CharBuffer bound to TIME column bypasses timeOfDayOfText (not a blob-text class) and hits L4743.
+            fixture.columns(DataType.time(), "t", "id");
+            final CharBuffer timeChars = CharBuffer.wrap("01:02:03");
+            fixture.executor.prepareStatement(POSITIONAL, timeChars, 1);
+            assertSame(timeChars, fixture.values.get(fixture.values.size() - 1)[0]);
+        }
+    }
+
     // ---- Parameter providers & helpers ----
 
     static Stream<Arguments> scalarTypes() {
@@ -2092,6 +2195,67 @@ class CassandraScalarMappingTest {
 
         public void setLsbb(final List<Set<ByteBuffer>> lsbb) {
             this.lsbb = lsbb;
+        }
+    }
+
+    @SuppressWarnings("rawtypes")
+    public static class EdgeScalarBean {
+        private ByteBuffer bb;
+        private String text;
+        private Integer intVal;
+        private java.util.Optional rawOpt;
+        private Set<KeyNumBean> keyNumBeans;
+
+        public ByteBuffer getBb() {
+            return bb;
+        }
+
+        public void setBb(final ByteBuffer bb) {
+            this.bb = bb;
+        }
+
+        public String getText() {
+            return text;
+        }
+
+        public void setText(final String text) {
+            this.text = text;
+        }
+
+        public Integer getIntVal() {
+            return intVal;
+        }
+
+        public void setIntVal(final Integer intVal) {
+            this.intVal = intVal;
+        }
+
+        public java.util.Optional getRawOpt() {
+            return rawOpt;
+        }
+
+        public void setRawOpt(final java.util.Optional rawOpt) {
+            this.rawOpt = rawOpt;
+        }
+
+        public Set<KeyNumBean> getKeyNumBeans() {
+            return keyNumBeans;
+        }
+
+        public void setKeyNumBeans(final Set<KeyNumBean> keyNumBeans) {
+            this.keyNumBeans = keyNumBeans;
+        }
+    }
+
+    public static class KeyNumBean {
+        private Number num;
+
+        public Number getNum() {
+            return num;
+        }
+
+        public void setNum(final Number num) {
+            this.num = num;
         }
     }
 }

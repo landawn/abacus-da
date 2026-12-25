@@ -47,6 +47,12 @@ class StoredJsonTest {
         assertEquals("quoted", value.key(4).text());
         assertEquals("{\"n\": 3}", value.get(4).source());
         assertEquals(value.key(2), value.key(3));
+        assertEquals(value.key(2), value.key(2));
+        assertFalse(value.key(2).equals(null));
+        assertFalse(value.key(2).equals("n"));
+        assertFalse(value.key(2).equals(value.key(4)));
+        assertFalse(StoredJson.parse("1").equals(StoredJson.parse("2")));
+        assertFalse(StoredJson.parse("nope").isNull());
         assertEquals(value.key(2).hashCode(), value.key(3).hashCode());
         assertEquals("[1.00]", value.key(0).toString());
         assertThrows(IllegalStateException.class, () -> value.key(0).key(0));
@@ -164,7 +170,8 @@ class StoredJsonTest {
     void rejectsInvalidStructureAndEscapesEvenInIgnoredFields() {
         assertThrows(NullPointerException.class, () -> StoredJson.parse(null));
         for (final String text : List.of("", " ", "[", "{", "[[]", "[] {}", "{:2}", "{1 2}", "{n:}", "{a:1,,b:2}", "[1:2]", "[1 2]",
-                "{\"amount\":1,\"other\":\"\\uZZZZ\"}", "{\"amount\":1,\"other\":\"x\\", "{n:1]", "[ab{d}]", "[]\0x", "[bare\\", "{ignored:\\")) {
+                "{\"amount\":1,\"other\":\"\\uZZZZ\"}", "{\"amount\":1,\"other\":\"x\\", "{n:1]", "[ab{d}]", "[ab[d]]", "[ab\"d]", "[ab'd]", "[]\0x", "[bare\\",
+                "{ignored:\\")) {
             assertThrows(ParsingException.class, () -> StoredJson.parse(text), text);
         }
         assertThrows(ParsingException.class, () -> TypedJson.readStored("{\"other\":\"\\u12\"}", Type.of(Amount.class)));
@@ -218,7 +225,13 @@ class StoredJsonTest {
         assertFalse(StoredJson.hasDynamicTokens("InfinityPool"));
         assertFalse(StoredJson.hasDynamicTokens("{\"text\":\"unclosed"));
         assertFalse(StoredJson.hasDynamicTokens("{\"text\":\"NaN\\"));
+        assertFalse(StoredJson.hasDynamicTokens("[- Infinity]"));
         assertTrue(StoredJson.hasDynamicTokens("[NaN]"));
+        assertTrue(StoredJson.hasDynamicTokens("[1,NaN]"));
+        assertTrue(StoredJson.hasDynamicTokens("{NaN}"));
+        assertTrue(StoredJson.hasDynamicTokens("[NaN ]"));
+        assertTrue(StoredJson.hasDynamicTokens("[NaN,1]"));
+        assertTrue(StoredJson.hasDynamicTokens("{NaN:1}"));
         assertTrue(StoredJson.hasDynamicTokens("[-Infinity]"));
         assertTrue(StoredJson.hasDynamicTokens("{a:NaN}"));
         assertTrue(StoredJson.hasDynamicTokens("NaN"));
@@ -229,9 +242,9 @@ class StoredJsonTest {
 
     @Test
     void decimalTokensHaveAnExactSignedLongValueIndependentOfTheirPosition() {
-        final String text = "[0,+15,-3,0027,42.000,1e3,-2E+7,10e-1,-0.00,1.0000000000000000000,"
+        final String text = "[0,.0,+15,-3,0027,42.000,1e3,-2E+7,10e-1,-0.00,1.0000000000000000000,"
                 + "9223372036854775807,-9223372036854775808,9223372036854775807.00,-9.223372036854775808E18]";
-        final long[] expected = { 0, 15, -3, 27, 42, 1000, -20_000_000, 1, 0, 1, Long.MAX_VALUE, Long.MIN_VALUE, Long.MAX_VALUE, Long.MIN_VALUE };
+        final long[] expected = { 0, 0, 15, -3, 27, 42, 1000, -20_000_000, 1, 0, 1, Long.MAX_VALUE, Long.MIN_VALUE, Long.MAX_VALUE, Long.MIN_VALUE };
         final StoredJson values = StoredJson.parse(text);
         assertEquals(expected.length, values.size());
         for (int i = 0; i < expected.length; i++) {
@@ -275,6 +288,9 @@ class StoredJsonTest {
             assertFalse(StoredJson.parse(text).isSmallInteger(), text);
         }
         assertEquals(20, StoredJson.parse("020").scalar());
+        assertEquals(0.5d, StoredJson.parse("00.5").scalar());
+        assertEquals(0.0d, StoredJson.parse("00E1").scalar());
+        assertEquals(0.0d, StoredJson.parse("00e1").scalar());
         assertEquals(0, StoredJson.parse("-0").scalar());
         assertEquals(1000000000000000000L, StoredJson.parse("1000000000000000000").scalar());
         assertEquals("5", StoredJson.parse("\"5\"").scalar());

@@ -94,6 +94,7 @@ import com.landawn.abacus.da.cassandra.v3.CassandraBindingTestSupport.Fixture;
 import com.landawn.abacus.da.cassandra.v3.CassandraExecutor.UDTCodec;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.query.Filters;
+import com.landawn.abacus.util.BiMap;
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.ImmutableBiMap;
@@ -1834,6 +1835,162 @@ class CassandraRowMappingTest {
         assertEquals(List.of(Map.of("k", "2020-01-02T03:04:05.678Z")),
                 readMapTexts(DataType.map(DataType.text(), DataType.timestamp()), Map.of("k", SAMPLE_DATE), "lm"));
         assertEquals(List.of(Map.of("k", "01:02:03")), readMapTexts(DataType.map(DataType.text(), DataType.time()), Map.of("k", NANOS), "lm"));
+    }
+
+    @Test
+    void extractDataReusesAlternateDefinitionsAndPreservesRowAndAlreadyWrappedColumns() {
+        final ColumnDefinitions defsA = idNameDefinitions("id", "name");
+        final ColumnDefinitions defsB = mock(ColumnDefinitions.class);
+        when(defsB.size()).thenReturn(3);
+        when(defsB.getName(0)).thenReturn("name");
+        when(defsB.getType(0)).thenReturn(DataType.varchar());
+        when(defsB.getName(1)).thenReturn(null);
+        when(defsB.getType(1)).thenReturn(DataType.varchar());
+        when(defsB.getName(2)).thenReturn("id");
+        when(defsB.getType(2)).thenReturn(DataType.cint());
+
+        final ResultSet rs = result(row(defsA, 1, "first"), row(defsB, "second", "ignored", 2), row(defsB, "third", "ignored", 3));
+        final Dataset ds = CassandraExecutor.extractData(rs, IdName.class);
+        assertEquals(3, ds.size());
+        assertEquals(List.of(1, 2, 3), ds.getColumn("id"));
+        assertEquals(List.of("first", "second", "third"), ds.getColumn("name"));
+
+        final Row nestedRow = row(idNameDefinitions("id"), 99);
+        final Optional<String> wrapped = Optional.of("already-wrapped");
+        final ColumnDefinitions rwDefs = definitions(new String[] { "nested", "wrapped" }, new DataType[] { DataType.text(), DataType.text() });
+        final Row rwRow = row(rwDefs, nestedRow, wrapped);
+
+        final RowAndWrapperBean entity = CassandraExecutor.toEntity(rwRow, RowAndWrapperBean.class);
+        assertSame(nestedRow, entity.getNested());
+        assertSame(wrapped, entity.getWrapped());
+
+        final Dataset rwDs = CassandraExecutor.extractData(result(rwRow), RowAndWrapperBean.class);
+        assertSame(nestedRow, rwDs.get(0, 0));
+        assertSame(wrapped, rwDs.get(0, 1));
+    }
+
+    @Test
+    void toMapWithEmptyRowAndNullSupplierReturnsNull() {
+        final ColumnDefinitions emptyDefs = mock(ColumnDefinitions.class);
+        when(emptyDefs.size()).thenReturn(0);
+        final Row emptyRow = mock(Row.class);
+        when(emptyRow.getColumnDefinitions()).thenReturn(emptyDefs);
+
+        assertNull(CassandraExecutor.toMap(emptyRow, n -> null));
+
+        // Prefilled map triggers checkRowMapNames with columnNames == null (toMap path).
+        final Row sampleRow = row(idNameDefinitions("id", "name"), 1, "alice");
+        final Map<String, Object> prefilledResult = CassandraExecutor.toMap(sampleRow, n -> {
+            final Map<String, Object> m = new LinkedHashMap<>();
+            m.put("existing", "keep");
+            return m;
+        });
+        assertEquals("keep", prefilledResult.get("existing"));
+        assertEquals(1, prefilledResult.get("id"));
+        assertEquals("alice", prefilledResult.get("name"));
+
+        // Duplicate column names in toList(ResultSet, Map.class) trigger checkRowMapNames with columnNames != null.
+        final ColumnDefinitions dupDefs = idNameDefinitions("id", "id");
+        final Row dupRow = row(dupDefs, 1, 2);
+        final List<Map> dupList = CassandraExecutor.toList(result(dupRow), Map.class);
+        assertEquals(1, dupList.size());
+        assertEquals(2, dupList.get(0).get("id"));
+    }
+
+    @Test
+    void readFirstColumnCoversNullColumnDefinitionsAndUnmatchedTargetKinds() {
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            final Row nullDefListRow = mock(Row.class);
+            when(nullDefListRow.getObject(0)).thenReturn(List.of(1, 2));
+            when(nullDefListRow.getColumnDefinitions()).thenReturn(null);
+
+            final BoundLongList longList = fixture.executor.readFirstColumn(nullDefListRow, BoundLongList.class);
+            assertEquals(List.of(1L, 2L), longList);
+            assertArrayEquals(new String[] { "1", "2" }, fixture.executor.readFirstColumn(nullDefListRow, String[].class));
+            assertArrayEquals(new int[] { 1, 2 }, fixture.executor.readFirstColumn(nullDefListRow, int[].class));
+            assertThrows(RuntimeException.class, () -> fixture.executor.readFirstColumn(nullDefListRow, BoundStringIntMap.class));
+            assertThrows(RuntimeException.class, () -> fixture.executor.readFirstColumn(nullDefListRow, Integer.class));
+
+            final Row nullDefUdtRow = mock(Row.class);
+            when(nullDefUdtRow.getObject(0)).thenReturn(addr("Main", 10));
+            when(nullDefUdtRow.getColumnDefinitions()).thenReturn(null);
+            assertEquals(Map.of("street", "Main", "zip", 10), fixture.executor.readFirstColumn(nullDefUdtRow, Map.class));
+            assertThrows(RuntimeException.class, () -> fixture.executor.readFirstColumn(nullDefUdtRow, int[].class));
+            assertThrows(RuntimeException.class, () -> fixture.executor.readFirstColumn(nullDefUdtRow, Integer.class));
+
+            final Row mapRow = row(definitions(DataType.map(DataType.text(), DataType.cint()), "m"), Map.of("a", 1));
+            assertEquals(Map.of("a", 1), fixture.executor.readFirstColumn(mapRow, HashMap.class));
+            assertThrows(RuntimeException.class, () -> fixture.executor.readFirstColumn(mapRow, Integer[].class));
+            assertThrows(RuntimeException.class, () -> fixture.executor.readFirstColumn(mapRow, Integer.class));
+        }
+    }
+
+    @Test
+    void toEntityCoversRawContainersBiMapSetElementsAndArrayElementChecks() throws UnknownHostException {
+        final Row rawRow = row(definitions(new String[] { "rawList", "rawMap" },
+                new DataType[] { DataType.list(DataType.cint()), DataType.map(DataType.text(), DataType.cint()) }), List.of(1, 2), Map.of("k", 3));
+        final RawAndSpecializedBean rawBean = CassandraExecutor.toEntity(rawRow, RawAndSpecializedBean.class);
+        assertEquals(List.of(1, 2), rawBean.getRawList());
+        assertEquals(Map.of("k", 3), rawBean.getRawMap());
+
+        final Row rawBlobRow = row(definitions(DataType.blob(), "rawList"), ByteBuffer.wrap(AB));
+        final RawAndSpecializedBean rawBlobBean = CassandraExecutor.toEntity(rawBlobRow, RawAndSpecializedBean.class);
+        assertEquals(1, rawBlobBean.getRawList().size());
+        assertInstanceOf(ByteBuffer.class, rawBlobBean.getRawList().get(0));
+
+        final Row setBlobRow = row(
+                definitions(
+                        new String[] { "collStr", "listStr", "biMap", "listOpt", "setStr", "setMapNum", "setListStr", "setTime", "setListNum", "listCompStr",
+                                "listIntArr" },
+                        new DataType[] { DataType.set(DataType.blob()), DataType.set(DataType.blob()), DataType.map(DataType.text(), DataType.text()),
+                                DataType.list(DataType.text()), DataType.blob(), DataType.map(DataType.text(), DataType.text()), DataType.list(DataType.blob()),
+                                DataType.time(), DataType.list(DataType.text()), DataType.list(DataType.inet()), DataType.list(DataType.text()) }),
+                Set.of(ByteBuffer.wrap(AB)), Set.of(ByteBuffer.wrap(AB)), Map.of("k", "1.00"), List.of(Optional.of("kept")), ByteBuffer.wrap(AB),
+                Map.of("a", "2.00"), List.of(ByteBuffer.wrap(AB)), NANOS, List.of("3.00"), List.of(InetAddress.getByName("127.0.0.1")), new String[] { "7" });
+        final RawAndSpecializedBean specialized = CassandraExecutor.toEntity(setBlobRow, RawAndSpecializedBean.class);
+        assertEquals(Set.of("QUI="), specialized.getCollStr());
+        assertEquals(List.of("QUI="), specialized.getListStr());
+        assertEquals(new BigDecimal("1.00"), specialized.getBiMap().get("k"));
+        assertEquals(List.of(Optional.of("kept")), specialized.getListOpt());
+        assertEquals(Set.of("QUI="), specialized.getSetStr());
+        assertEquals(Set.of(Map.of("a", new BigDecimal("2.00"))), specialized.getSetMapNum());
+        assertEquals(Set.of(List.of("QUI=")), specialized.getSetListStr());
+        assertEquals(Set.of(LocalTime.ofNanoOfDay(NANOS)), specialized.getSetTime());
+        assertEquals(Set.of(List.of(new BigDecimal("3.00"))), specialized.getSetListNum());
+        assertEquals(List.of("127.0.0.1"), specialized.getListCompStr());
+        assertEquals(1, specialized.getListIntArr().size());
+        assertArrayEquals(new int[] { 7 }, specialized.getListIntArr().get(0));
+
+        // ByteBuffer for String[] hits isSingleElementOf's ByteBuffer exclusion and is rejected by convertBlob.
+        assertThrows(IllegalArgumentException.class,
+                () -> CassandraExecutor.toEntity(row(definitions(DataType.blob(), "strArr"), ByteBuffer.wrap(AB)), RawAndSpecializedBean.class));
+
+        final Row listToCollAndSameArrayRow = row(
+                definitions(new String[] { "collStr", "setStr", "strArr" },
+                        new DataType[] { DataType.list(DataType.blob()), DataType.map(DataType.text(), DataType.cint()), DataType.list(DataType.text()) }),
+                List.of(ByteBuffer.wrap(AB)), Map.of("x", 1), new String[] { "same" });
+        final RawAndSpecializedBean second = CassandraExecutor.toEntity(listToCollAndSameArrayRow, RawAndSpecializedBean.class);
+        assertEquals(List.of("QUI="), second.getCollStr());
+        assertEquals(1, second.getSetStr().size());
+        assertArrayEquals(new String[] { "same" }, second.getStrArr());
+
+        final Row inetNonTextRow = row(definitions(DataType.list(DataType.inet()), "listMapObj"), List.of(InetAddress.getByName("127.0.0.1")));
+        assertThrows(RuntimeException.class, () -> CassandraExecutor.toEntity(inetNonTextRow, RawAndSpecializedBean.class));
+
+        // Key-context nested containers cover key == true arms of L1795, L1880, L1930, L1943, L2094 and Object[] subtype array at L2444.
+        final Row keyNestedRow = row(
+                definitions(new String[] { "setListNum", "setListMapNum", "setListStr", "setListTime", "setListUdtMap", "objArr" },
+                        new DataType[] { DataType.set(DataType.list(DataType.text())), DataType.set(DataType.map(DataType.text(), DataType.text())),
+                                DataType.set(DataType.blob()), DataType.set(DataType.time()), DataType.set(ADDR), DataType.list(DataType.text()) }),
+                Set.of(List.of("1.00")), Set.of(Map.of("k", "2.00")), Set.of(ByteBuffer.wrap(AB)), Set.of(NANOS), Set.of(addr("Main", 1)),
+                new String[] { "a", "b" });
+        final RawAndSpecializedBean keyNested = CassandraExecutor.toEntity(keyNestedRow, RawAndSpecializedBean.class);
+        assertEquals(Set.of(List.of(new BigDecimal("1.00"))), keyNested.getSetListNum());
+        assertEquals(Set.of(List.of(Map.of("k", new BigDecimal("2.00")))), keyNested.getSetListMapNum());
+        assertEquals(Set.of(List.of("QUI=")), keyNested.getSetListStr());
+        assertEquals(Set.of(List.of(LocalTime.ofNanoOfDay(NANOS))), keyNested.getSetListTime());
+        assertEquals(Set.of(List.of(Map.of("street", "Main", "zip", 1))), keyNested.getSetListUdtMap());
+        assertArrayEquals(new Object[] { "a", "b" }, keyNested.getObjArr());
     }
 
     // ---- Helpers ----
@@ -3724,6 +3881,210 @@ class CassandraRowMappingTest {
 
         public void setLm(final List<Map<String, String>> lm) {
             this.lm = lm;
+        }
+    }
+
+    public static class RowAndWrapperBean {
+        private Row nested;
+        private Optional<String> wrapped;
+
+        public Row getNested() {
+            return nested;
+        }
+
+        public void setNested(final Row nested) {
+            this.nested = nested;
+        }
+
+        public Optional<String> getWrapped() {
+            return wrapped;
+        }
+
+        public void setWrapped(final Optional<String> wrapped) {
+            this.wrapped = wrapped;
+        }
+    }
+
+    public static class BoundLongList extends ArrayList<Long> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public static class BoundStringIntMap extends HashMap<String, Integer> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    @SuppressWarnings("rawtypes")
+    public static class RawAndSpecializedBean {
+        private List rawList;
+        private Map rawMap;
+        private Collection<String> collStr;
+        private List<String> listStr;
+        private BiMap<String, Number> biMap;
+        private List<Optional<String>> listOpt;
+        private Set<String> setStr;
+        private Set<Map<String, Number>> setMapNum;
+        private Set<List<String>> setListStr;
+        private Set<LocalTime> setTime;
+        private Set<List<Number>> setListNum;
+        private List<Comparable<String>> listCompStr;
+        private List<Map<String, Object>> listMapObj;
+        private String[] strArr;
+        private List<int[]> listIntArr;
+        private Set<List<Map<String, Number>>> setListMapNum;
+        private Set<List<LocalTime>> setListTime;
+        private Set<List<Map<String, Object>>> setListUdtMap;
+        private Object[] objArr;
+
+        public List getRawList() {
+            return rawList;
+        }
+
+        public void setRawList(final List rawList) {
+            this.rawList = rawList;
+        }
+
+        public Map getRawMap() {
+            return rawMap;
+        }
+
+        public void setRawMap(final Map rawMap) {
+            this.rawMap = rawMap;
+        }
+
+        public Collection<String> getCollStr() {
+            return collStr;
+        }
+
+        public void setCollStr(final Collection<String> collStr) {
+            this.collStr = collStr;
+        }
+
+        public List<String> getListStr() {
+            return listStr;
+        }
+
+        public void setListStr(final List<String> listStr) {
+            this.listStr = listStr;
+        }
+
+        public BiMap<String, Number> getBiMap() {
+            return biMap;
+        }
+
+        public void setBiMap(final BiMap<String, Number> biMap) {
+            this.biMap = biMap;
+        }
+
+        public List<Optional<String>> getListOpt() {
+            return listOpt;
+        }
+
+        public void setListOpt(final List<Optional<String>> listOpt) {
+            this.listOpt = listOpt;
+        }
+
+        public Set<String> getSetStr() {
+            return setStr;
+        }
+
+        public void setSetStr(final Set<String> setStr) {
+            this.setStr = setStr;
+        }
+
+        public Set<Map<String, Number>> getSetMapNum() {
+            return setMapNum;
+        }
+
+        public void setSetMapNum(final Set<Map<String, Number>> setMapNum) {
+            this.setMapNum = setMapNum;
+        }
+
+        public Set<List<String>> getSetListStr() {
+            return setListStr;
+        }
+
+        public void setSetListStr(final Set<List<String>> setListStr) {
+            this.setListStr = setListStr;
+        }
+
+        public Set<LocalTime> getSetTime() {
+            return setTime;
+        }
+
+        public void setSetTime(final Set<LocalTime> setTime) {
+            this.setTime = setTime;
+        }
+
+        public Set<List<Number>> getSetListNum() {
+            return setListNum;
+        }
+
+        public void setSetListNum(final Set<List<Number>> setListNum) {
+            this.setListNum = setListNum;
+        }
+
+        public List<Comparable<String>> getListCompStr() {
+            return listCompStr;
+        }
+
+        public void setListCompStr(final List<Comparable<String>> listCompStr) {
+            this.listCompStr = listCompStr;
+        }
+
+        public List<Map<String, Object>> getListMapObj() {
+            return listMapObj;
+        }
+
+        public void setListMapObj(final List<Map<String, Object>> listMapObj) {
+            this.listMapObj = listMapObj;
+        }
+
+        public String[] getStrArr() {
+            return strArr;
+        }
+
+        public void setStrArr(final String[] strArr) {
+            this.strArr = strArr;
+        }
+
+        public List<int[]> getListIntArr() {
+            return listIntArr;
+        }
+
+        public void setListIntArr(final List<int[]> listIntArr) {
+            this.listIntArr = listIntArr;
+        }
+
+        public Set<List<Map<String, Number>>> getSetListMapNum() {
+            return setListMapNum;
+        }
+
+        public void setSetListMapNum(final Set<List<Map<String, Number>>> setListMapNum) {
+            this.setListMapNum = setListMapNum;
+        }
+
+        public Set<List<LocalTime>> getSetListTime() {
+            return setListTime;
+        }
+
+        public void setSetListTime(final Set<List<LocalTime>> setListTime) {
+            this.setListTime = setListTime;
+        }
+
+        public Set<List<Map<String, Object>>> getSetListUdtMap() {
+            return setListUdtMap;
+        }
+
+        public void setSetListUdtMap(final Set<List<Map<String, Object>>> setListUdtMap) {
+            this.setListUdtMap = setListUdtMap;
+        }
+
+        public Object[] getObjArr() {
+            return objArr;
+        }
+
+        public void setObjArr(final Object[] objArr) {
+            this.objArr = objArr;
         }
     }
 }

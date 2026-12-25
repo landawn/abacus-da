@@ -55,6 +55,7 @@ import java.util.Calendar;
 import java.util.Collections;
 import java.util.Date;
 import java.util.GregorianCalendar;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -1370,6 +1371,140 @@ class CassandraCodecAndBindingTest {
 
             assertEquals(7, fixture.bind(POSITIONAL, Holder.of(com.landawn.abacus.util.u.Optional.of(OptionalInt.of(7))), 1)[0]);
             assertNull(fixture.bind(POSITIONAL, Holder.of(com.landawn.abacus.util.u.Optional.empty()), 1)[0]);
+        }
+    }
+
+    @Test
+    void singleMapParameterWithNullRegistryAndNullColumnNameDisambiguatesContainerAndValue() {
+        try (CassandraTestFixture fixture = new CassandraTestFixture((CodecRegistry) null)) {
+            fixture.columns(DataType.map(DataType.text(), DataType.cint()), "m");
+
+            final Map<String, Integer> inner = Map.of("k", 1);
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, Map.of("m", inner));
+            assertEquals(inner, fixture.values.get(fixture.values.size() - 1)[0]);
+
+            final Map<String, Integer> direct = Map.of("m", 1);
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, direct);
+            assertEquals(direct, fixture.values.get(fixture.values.size() - 1)[0]);
+
+            fixture.columns(DataType.cint(), "id");
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, Map.of("id", 7));
+            assertEquals(7, fixture.values.get(fixture.values.size() - 1)[0]);
+
+            when(fixture.columns.size()).thenReturn(1);
+            when(fixture.columns.getType(0)).thenReturn(DataType.map(DataType.text(), DataType.cint()));
+            when(fixture.columns.getName(0)).thenReturn(null);
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, inner);
+            assertEquals(inner, fixture.values.get(fixture.values.size() - 1)[0]);
+        }
+    }
+
+    @Test
+    void defaultBindingCodecHandlesNonCollectionCauseAndJavaTypeMissingCodecs() {
+        final CodecRegistry nonColMiss = mock(CodecRegistry.class);
+        when(nonColMiss.codecFor(DataType.cint())).thenThrow(new CodecNotFoundException("missing", DataType.cint(), null));
+        try (CassandraTestFixture fixture = new CassandraTestFixture(nonColMiss)) {
+            fixture.columns(DataType.cint(), "a");
+            assertThrows(CodecNotFoundException.class, () -> fixture.executor.prepareStatement(SINGLE_POSITIONAL, "1"));
+        }
+
+        final DataType listInt = DataType.list(DataType.cint());
+        final CodecRegistry causeMiss = mock(CodecRegistry.class);
+        when(causeMiss.codecFor(listInt)).thenThrow(new CodecNotFoundException(new RuntimeException("cause"), listInt, null));
+        try (CassandraTestFixture fixture = new CassandraTestFixture(causeMiss)) {
+            fixture.columns(listInt, "a");
+            assertThrows(CodecNotFoundException.class, () -> fixture.executor.prepareStatement(SINGLE_POSITIONAL, List.of(1)));
+        }
+
+        final CodecRegistry javaTypeMiss = mock(CodecRegistry.class);
+        when(javaTypeMiss.codecFor(listInt)).thenThrow(new CodecNotFoundException("missing", listInt, TypeToken.of(List.class)));
+        try (CassandraTestFixture fixture = new CassandraTestFixture(javaTypeMiss)) {
+            fixture.columns(listInt, "a");
+            assertThrows(CodecNotFoundException.class, () -> fixture.executor.prepareStatement(SINGLE_POSITIONAL, List.of(1)));
+        }
+
+        final CodecRegistry plainCollectionMiss = mock(CodecRegistry.class);
+        when(plainCollectionMiss.codecFor(listInt)).thenThrow(new CodecNotFoundException("missing", listInt, null));
+        try (CassandraTestFixture fixture = new CassandraTestFixture(plainCollectionMiss)) {
+            fixture.columns(listInt, "a");
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, List.of(List.of(1)));
+            verify(fixture.statements.get(0)).set(eq(0), eq(List.of(1)), any(TypeCodec.class));
+        }
+    }
+
+    @Test
+    void acceptsScalarCodecAndHasNoCodecHandleNullsAndNullMapEntries() throws Exception {
+        assertFalse(hasNoCodec(null, DataType.cint(), "x"));
+        assertFalse(hasNoCodec(REGISTRY, null, "x"));
+        assertFalse(hasNoCodec(REGISTRY, DataType.cint(), null));
+
+        final Map<String, Integer> nullKeyMap = new HashMap<>();
+        nullKeyMap.put(null, 1);
+        assertFalse(hasNoCodec(REGISTRY, DataType.map(DataType.text(), DataType.cint()), nullKeyMap));
+
+        final Map<String, Integer> nullValMap = new HashMap<>();
+        nullValMap.put("k", null);
+        assertFalse(hasNoCodec(REGISTRY, DataType.map(DataType.text(), DataType.cint()), nullValMap));
+
+        final CodecRegistry nullCodecRegistry = mock(CodecRegistry.class);
+        when(nullCodecRegistry.codecFor(DataType.cint())).thenReturn((TypeCodec) TypeCodec.cint());
+        when(nullCodecRegistry.codecFor(eq(DataType.cint()), any(Object.class))).thenReturn(null);
+        try (CassandraTestFixture fixture = new CassandraTestFixture(nullCodecRegistry)) {
+            fixture.columns(DataType.cint(), "a");
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, "42");
+            assertEquals(42, fixture.values.get(0)[0]);
+        }
+    }
+
+    @Test
+    @SuppressWarnings("rawtypes")
+    void singleCollectionParameterCoversNonSequenceNullRegistryAndElementCodecBranches() {
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            fixture.columns(DataType.map(DataType.text(), DataType.cint()), "m");
+            assertThrows(IllegalArgumentException.class, () -> fixture.executor.prepareStatement(SINGLE_POSITIONAL, List.of(1, 2)));
+
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, List.of(Map.of("k", 1)));
+            assertEquals(Map.of("k", 1), fixture.values.get(fixture.values.size() - 1)[0]);
+
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, List.of(List.of(1)));
+            assertEquals(List.of(1), fixture.values.get(fixture.values.size() - 1)[0]);
+
+            fixture.columns(DataType.cint(), "a");
+            assertThrows(IllegalArgumentException.class, () -> fixture.executor.prepareStatement(SINGLE_POSITIONAL, List.of(1, 2)));
+        }
+
+        try (CassandraTestFixture fixture = new CassandraTestFixture((CodecRegistry) null)) {
+            fixture.columns(DataType.list(DataType.cint()), "xs");
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, List.of(List.of(1)));
+            assertEquals(List.of(1), fixture.values.get(fixture.values.size() - 1)[0]);
+
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, List.of("1"));
+            assertEquals(List.of("1"), fixture.values.get(fixture.values.size() - 1)[0]);
+
+            fixture.columns(DataType.list(ADDR, true), "addrs");
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, List.of(Map.of("street", "s", "zip", 1)));
+            assertEquals(1, ((List<?>) fixture.values.get(fixture.values.size() - 1)[0]).size());
+        }
+
+        final CodecRegistry scalarRegistry = new CodecRegistry();
+        scalarRegistry.register(new MappedCodec<>(WrapPayload.class, TypeCodec.cint(), WrapPayload::n, WrapPayload::new));
+        scalarRegistry
+                .register(new MappedCodec<>(Optional.class, TypeCodec.cint(), opt -> opt.isPresent() ? ((Number) opt.get()).intValue() : 0, Optional::of));
+
+        try (CassandraTestFixture fixture = new CassandraTestFixture(scalarRegistry)) {
+            fixture.columns(DataType.cint(), "a");
+            final WrapPayload payload = new WrapPayload(5);
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, List.of(payload));
+            assertSame(payload, fixture.values.get(fixture.values.size() - 1)[0]);
+
+            fixture.columns(DataType.list(DataType.cint()), "xs");
+            final Optional<Integer> elem = Optional.of(5);
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, List.of(elem));
+            verify(fixture.statements.get(fixture.statements.size() - 1)).set(eq(0), eq(List.of(elem)), any(TypeCodec.class));
+
+            // Singleton Set holding an Optional accepted by the element codec reaches L3969 with !acceptsBindValue == false.
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, Set.of(elem));
+            verify(fixture.statements.get(fixture.statements.size() - 1)).set(eq(0), eq(List.of(elem)), any(TypeCodec.class));
         }
     }
 

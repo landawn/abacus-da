@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -266,6 +267,18 @@ class RowContainersTest {
         assertEquals(filled, result);
         result.clear();
         assertEquals(3, filled.size());
+    }
+
+    @Test
+    void finishFallsBackToConversionWhenBufferDoesNotMatchImmutableTargetShape() {
+        assertEquals(List.of("a"), RowContainers.finish(java.util.Set.of("a"), ImmutableList.class));
+        assertEquals(java.util.Set.of("a", "b"), RowContainers.finish(List.of("a", "b"), ImmutableSet.class));
+        assertEquals(List.of("a", "b"), List.copyOf(RowContainers.finish(List.of("b", "a"), ImmutableSortedSet.class)));
+        assertEquals(List.of("a", "b"), List.copyOf(RowContainers.finish(List.of("b", "a"), ImmutableNavigableSet.class)));
+        assertNull(RowContainers.finish(null, ImmutableMap.class));
+        assertEquals(Map.of("a", 1, "b", 2), RowContainers.finish(Map.of("b", 2, "a", 1), ImmutableSortedMap.class));
+        assertEquals(Map.of("a", 1, "b", 2), RowContainers.finish(Map.of("b", 2, "a", 1), ImmutableNavigableMap.class));
+        assertEquals(Map.of("a", 1), RowContainers.finish(Map.of("a", 1), ImmutableBiMap.class));
     }
 
     public static class CapacityList extends ArrayList<Object> {

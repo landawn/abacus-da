@@ -732,6 +732,44 @@ class HBaseColumnAliasTest {
         assertEquals("Market", owner.secondary.street);
     }
 
+    @Test
+    void nestedBeanQualifierAndContestedOwnersHandleVariantFamiliesSelfNamedChildrenAndEmptyQualifiers() {
+        final Result variantFamilyRow = sorted(
+                List.of(cell("user_profile", "user_name", 1, "nested-user"), cell("user_profile", "other_field", 1, "nested-other"),
+                        cell("user_profile", "userName", 1, "top-user"), cell("other", "user_name", 1, "other-user")));
+        final VariantFamilyQualifierParent variantParent = HBaseExecutor.toEntity(variantFamilyRow, VariantFamilyQualifierParent.class);
+        assertEquals("other-user", variantParent.user_name);
+        assertEquals("top-user", variantParent.userName);
+        assertNotNull(variantParent.userProfile);
+        assertEquals("nested-user", variantParent.userProfile.userName);
+        assertEquals("nested-other", variantParent.userProfile.otherField);
+
+        final Result selfNamedRow = sorted(List.of(cell("cf", "foo", 1, "from-foo")));
+        final DirectFlattenedContestedParent directContested = HBaseExecutor.toEntity(selfNamedRow, DirectFlattenedContestedParent.class);
+        assertNotNull(directContested.foo);
+        assertEquals("from-foo", directContested.foo.foo);
+        assertNull(directContested.other);
+
+        final Result multiNestedRow = sorted(List.of(cell("cf", "shared", 1, "winner")));
+        final MultiNestedContestedParent multiNested = HBaseExecutor.toEntity(multiNestedRow, MultiNestedContestedParent.class);
+        assertNull(multiNested.first);
+        assertNull(multiNested.second);
+        assertNotNull(multiNested.third);
+        assertEquals("winner", multiNested.third.shared);
+        assertNull(multiNested.fourth);
+
+        final Result emptyContestedRow = sorted(List.of(cell("user_name", "", 1, "scalar-val"), cell("user_name", "email", 1, "a@b.c")));
+        final ContestedEmptyQualifierParent emptyContested = HBaseExecutor.toEntity(emptyContestedRow, ContestedEmptyQualifierParent.class);
+        assertNotNull(emptyContested.userName);
+        assertEquals("a@b.c", emptyContested.userName.email);
+        assertEquals("scalar-val", emptyContested.user_name);
+
+        final Result propFamilyRow = sorted(List.of(cell("cfp", "propVal", 1, "pv")));
+        final PropFamilyChildParent propFamilyParent = HBaseExecutor.toEntity(propFamilyRow, PropFamilyChildParent.class);
+        assertNotNull(propFamilyParent.child);
+        assertEquals("pv", propFamilyParent.child.propVal);
+    }
+
     public static class AlternateNames {
         public String first_name;
         public String firstName;
@@ -1357,5 +1395,59 @@ class HBaseColumnAliasTest {
     public static class Contacts {
         public Migration home;
         public Migration work;
+    }
+
+    public static class VariantFamilyNestedChild {
+        public String otherField;
+        public String userName;
+    }
+
+    public static class VariantFamilyQualifierParent extends Keyed {
+        @ColumnFamily("other")
+        public String user_name;
+        @ColumnFamily("user_profile")
+        @Column("blob")
+        public VariantFamilyNestedChild blobChild;
+        public VariantFamilyNestedChild userProfile;
+        @ColumnFamily("user_profile")
+        public String userName;
+    }
+
+    public static class FooChild {
+        public String foo;
+    }
+
+    @ColumnFamily("cf")
+    public static class DirectFlattenedContestedParent extends Keyed {
+        public FooChild foo;
+        public FooChild other;
+    }
+
+    public static class SharedOnlyChild {
+        public String shared;
+    }
+
+    @ColumnFamily("cf")
+    public static class MultiNestedContestedParent extends Keyed {
+        public Contact first;
+        public Profile second;
+        public SharedOnlyChild third;
+        public SharedOnlyChild fourth;
+    }
+
+    public static class ContestedEmptyQualifierParent extends Keyed {
+        public Contact userName;
+        public String user_name;
+        public String USER_NAME;
+    }
+
+    public static class PropFamilyChild {
+        @ColumnFamily("inner_cf")
+        public String propVal;
+    }
+
+    @ColumnFamily("cfp")
+    public static class PropFamilyChildParent extends Keyed {
+        public PropFamilyChild child;
     }
 }

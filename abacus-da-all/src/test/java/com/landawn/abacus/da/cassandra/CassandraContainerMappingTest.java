@@ -416,6 +416,329 @@ class CassandraContainerMappingTest {
     }
 
     @Test
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    void rawContainerSubclassesWithoutElementTypeUnpackVectorsAndPreserveContainers() {
+        final CqlVector<Float> vector = CqlVector.newInstance(List.of(1.5f, 2.5f));
+        final RawUnparameterizedBean fromVector = CassandraExecutor.toEntity(
+                row(new String[] { "rawCol", "rawIterable", "rawObj", "rawArr", "rawMap" }, vector, List.of(1, 2), vector, vector, Map.of("k", "v")),
+                RawUnparameterizedBean.class);
+        assertAll(() -> assertEquals(List.of(1.5f, 2.5f), new ArrayList<>(fromVector.getRawCol())),
+                () -> assertEquals(List.of(1, 2), fromVector.getRawIterable()), () -> assertSame(vector, fromVector.getRawObj()),
+                () -> assertArrayEquals(new int[] { 1, 2 }, fromVector.getRawArr()), () -> assertEquals("v", fromVector.getRawMap().get("k")));
+
+        // extractData with CqlVector into Iterable<Float>, ByteBuffer into List<ByteBuffer>, Optional<String>, and Object[] (L888-893)
+        final ByteBuffer blob = ByteBuffer.wrap(new byte[] { 65, 66 });
+        final Row dsRow = row(new String[] { "iter", "blobs", "opt", "arr" }, vector, blob, "hi", List.of("a", "b"));
+        final Dataset ds = CassandraExecutor.extractData(result(dsRow), ExtractContainerBean.class);
+        assertEquals(vector, ds.getColumn("iter").getFirst());
+        assertEquals(List.of(blob), ds.getColumn("blobs").getFirst());
+        assertEquals(java.util.Optional.of("hi"), ds.getColumn("opt").getFirst());
+        assertArrayEquals(new String[] { "a", "b" }, (String[]) ds.getColumn("arr").getFirst());
+
+        // decodeValue CqlVector -> int[].class (L1782)
+        try (Fixture fixture = new Fixture(CodecRegistry.DEFAULT, false, new String[0])) {
+            assertArrayEquals(new int[] { 1, 2 }, fixture.executor.readFirstColumn(row(new String[] { "v" }, vector), int[].class));
+        }
+
+        // Round 2 branch sweep: convertValue, decodeValue, toPropValue, toElementValue, extractData edges (L888-893, L1306-1332, L1744-1770, L1818-1867, L2066-2220)
+        final CharSequence customCs = new CustomCharSeq("QUI=");
+        final java.net.InetAddress loopback = java.net.InetAddress.getLoopbackAddress();
+        assertAll(() -> assertEquals(123, CassandraExecutor.convertValue(123, Number.class)),
+                () -> assertSame(loopback, CassandraExecutor.convertValue(loopback, Object.class)),
+                () -> assertInstanceOf(ByteBuffer.class, CassandraExecutor.convertValue(customCs, ByteBuffer.class)));
+
+        // extractData with ByteBuffer into ByteBuffer[], Optional already Optional, and CqlVector into raw Iterable
+        final Row dsEdgeRow = row(new String[] { "blobArr", "opt", "rawIter" }, blob, java.util.Optional.of("already"), vector);
+        final Dataset dsEdge = CassandraExecutor.extractData(result(dsEdgeRow), ExtractEdgeBean.class);
+        assertEquals(java.util.Optional.of("already"), dsEdge.getColumn("opt").getFirst());
+        assertSame(vector, dsEdge.getColumn("rawIter").getFirst());
+
+        // decodeValue edges: List -> int[], Map -> Integer[], CqlVector -> Integer (L1761, L1766, L1770)
+        try (Fixture fixture = new Fixture(CodecRegistry.DEFAULT, false, new String[0])) {
+            assertArrayEquals(new int[] { 1, 2 }, fixture.executor.readFirstColumn(row(new String[] { "v" }, List.of(1, 2)), int[].class));
+            assertThrows(RuntimeException.class, () -> fixture.executor.readFirstColumn(row(new String[] { "v" }, Map.of("a", 1)), Integer[].class));
+            assertThrows(RuntimeException.class, () -> fixture.executor.readFirstColumn(row(new String[] { "v" }, vector), Integer.class));
+        }
+
+        // toPropValue & toElementValue Set/StringBuilder/Optional/LocalTime/byte[] edges (L1818-1867, L2066-2220)
+        final LocalTime noon = LocalTime.NOON;
+        final Row propEdgeRow = row(new String[] { "bb", "bytesObj", "lt", "optStr", "setInt", "setBlob", "setMap", "sb", "inetObj" }, blob,
+                new byte[] { 1, 2 }, noon, java.util.Optional.of("ok"), 5, blob, Map.of("k", 1), "hello", loopback);
+        final PropEdgeBean propBean = CassandraExecutor.toEntity(propEdgeRow, PropEdgeBean.class);
+        assertAll(() -> assertSame(blob, propBean.getBb()), () -> assertInstanceOf(byte[].class, propBean.getBytesObj()),
+                () -> assertEquals(noon, propBean.getLt()), () -> assertEquals(java.util.Optional.of("ok"), propBean.getOptStr()),
+                () -> assertEquals(Set.of(5), propBean.getSetInt()), () -> assertEquals(Set.of(blob), propBean.getSetBlob()),
+                () -> assertEquals(Set.of(Map.of("k", 1)), propBean.getSetMap()), () -> assertEquals("hello", propBean.getSb().toString()),
+                () -> assertSame(loopback, propBean.getInetObj()));
+    }
+
+    private static final class CustomCharSeq implements CharSequence {
+        private final String s;
+
+        CustomCharSeq(final String s) {
+            this.s = s;
+        }
+
+        @Override
+        public int length() {
+            return s.length();
+        }
+
+        @Override
+        public char charAt(final int index) {
+            return s.charAt(index);
+        }
+
+        @Override
+        public CharSequence subSequence(final int start, final int end) {
+            return s.subSequence(start, end);
+        }
+
+        @Override
+        public String toString() {
+            return s;
+        }
+    }
+
+    @SuppressWarnings("rawtypes")
+    public static class ExtractEdgeBean {
+        private ByteBuffer[] blobArr;
+        private java.util.Optional<String> opt;
+        private Iterable rawIter;
+
+        public ByteBuffer[] getBlobArr() {
+            return blobArr;
+        }
+
+        public void setBlobArr(final ByteBuffer[] blobArr) {
+            this.blobArr = blobArr;
+        }
+
+        public java.util.Optional<String> getOpt() {
+            return opt;
+        }
+
+        public void setOpt(final java.util.Optional<String> opt) {
+            this.opt = opt;
+        }
+
+        public Iterable getRawIter() {
+            return rawIter;
+        }
+
+        public void setRawIter(final Iterable rawIter) {
+            this.rawIter = rawIter;
+        }
+    }
+
+    public static class PropEdgeBean {
+        private ByteBuffer bb;
+        private Object bytesObj;
+        private LocalTime lt;
+        private java.util.Optional<String> optStr;
+        private Set<Integer> setInt;
+        private Set<ByteBuffer> setBlob;
+        private Set<Map<String, Integer>> setMap;
+        private StringBuilder sb;
+        private Object inetObj;
+
+        public ByteBuffer getBb() {
+            return bb;
+        }
+
+        public void setBb(final ByteBuffer bb) {
+            this.bb = bb;
+        }
+
+        public Object getBytesObj() {
+            return bytesObj;
+        }
+
+        public void setBytesObj(final Object bytesObj) {
+            this.bytesObj = bytesObj;
+        }
+
+        public LocalTime getLt() {
+            return lt;
+        }
+
+        public void setLt(final LocalTime lt) {
+            this.lt = lt;
+        }
+
+        public java.util.Optional<String> getOptStr() {
+            return optStr;
+        }
+
+        public void setOptStr(final java.util.Optional<String> optStr) {
+            this.optStr = optStr;
+        }
+
+        public Set<Integer> getSetInt() {
+            return setInt;
+        }
+
+        public void setSetInt(final Set<Integer> setInt) {
+            this.setInt = setInt;
+        }
+
+        public Set<ByteBuffer> getSetBlob() {
+            return setBlob;
+        }
+
+        public void setSetBlob(final Set<ByteBuffer> setBlob) {
+            this.setBlob = setBlob;
+        }
+
+        public Set<Map<String, Integer>> getSetMap() {
+            return setMap;
+        }
+
+        public void setSetMap(final Set<Map<String, Integer>> setMap) {
+            this.setMap = setMap;
+        }
+
+        public StringBuilder getSb() {
+            return sb;
+        }
+
+        public void setSb(final StringBuilder sb) {
+            this.sb = sb;
+        }
+
+        public Object getInetObj() {
+            return inetObj;
+        }
+
+        public void setInetObj(final Object inetObj) {
+            this.inetObj = inetObj;
+        }
+    }
+
+    @SuppressWarnings("rawtypes")
+    public static class RawUnparameterizedCol extends java.util.AbstractCollection {
+        private final List items = new ArrayList();
+
+        @Override
+        public boolean add(final Object e) {
+            return items.add(e);
+        }
+
+        @Override
+        public java.util.Iterator iterator() {
+            return items.iterator();
+        }
+
+        @Override
+        public int size() {
+            return items.size();
+        }
+    }
+
+    @SuppressWarnings("rawtypes")
+    public static class RawUnparameterizedMap extends java.util.AbstractMap {
+        private final Map delegate = new LinkedHashMap();
+
+        @Override
+        public Object put(final Object key, final Object value) {
+            return delegate.put(key, value);
+        }
+
+        @Override
+        public Set entrySet() {
+            return delegate.entrySet();
+        }
+    }
+
+    @SuppressWarnings("rawtypes")
+    public static class RawUnparameterizedBean {
+        private RawUnparameterizedCol rawCol;
+        private Iterable rawIterable;
+        private Object rawObj;
+        private int[] rawArr;
+        private RawUnparameterizedMap rawMap;
+
+        public RawUnparameterizedCol getRawCol() {
+            return rawCol;
+        }
+
+        public void setRawCol(final RawUnparameterizedCol rawCol) {
+            this.rawCol = rawCol;
+        }
+
+        public Iterable getRawIterable() {
+            return rawIterable;
+        }
+
+        public void setRawIterable(final Iterable rawIterable) {
+            this.rawIterable = rawIterable;
+        }
+
+        public Object getRawObj() {
+            return rawObj;
+        }
+
+        public void setRawObj(final Object rawObj) {
+            this.rawObj = rawObj;
+        }
+
+        public int[] getRawArr() {
+            return rawArr;
+        }
+
+        public void setRawArr(final int[] rawArr) {
+            this.rawArr = rawArr;
+        }
+
+        public RawUnparameterizedMap getRawMap() {
+            return rawMap;
+        }
+
+        public void setRawMap(final RawUnparameterizedMap rawMap) {
+            this.rawMap = rawMap;
+        }
+    }
+
+    public static class ExtractContainerBean {
+        private Iterable<Float> iter;
+        private List<ByteBuffer> blobs;
+        private java.util.Optional<String> opt;
+        private String[] arr;
+
+        public Iterable<Float> getIter() {
+            return iter;
+        }
+
+        public void setIter(final Iterable<Float> iter) {
+            this.iter = iter;
+        }
+
+        public List<ByteBuffer> getBlobs() {
+            return blobs;
+        }
+
+        public void setBlobs(final List<ByteBuffer> blobs) {
+            this.blobs = blobs;
+        }
+
+        public java.util.Optional<String> getOpt() {
+            return opt;
+        }
+
+        public void setOpt(final java.util.Optional<String> opt) {
+            this.opt = opt;
+        }
+
+        public String[] getArr() {
+            return arr;
+        }
+
+        public void setArr(final String[] arr) {
+            this.arr = arr;
+        }
+    }
+
+    @Test
     void vectorIsReadAsListOfItsElementsAndPrimitiveArrays() {
         final DataType type = DataTypes.vectorOf(DataTypes.FLOAT, 3);
         final CqlVector<Float> vector = CqlVector.newInstance(1.5f, 2.0f, 3.25f);

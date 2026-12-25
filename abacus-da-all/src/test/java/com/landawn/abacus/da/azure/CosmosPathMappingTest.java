@@ -16,14 +16,17 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
@@ -50,10 +53,19 @@ import com.landawn.abacus.da.BoundedBeanFixtures.Root;
 import com.landawn.abacus.da.MockitoTestBase;
 import com.landawn.abacus.da.QueryBuilderLeakAssertions;
 import com.landawn.abacus.da.azure.CosmosTestFixtures.Shipment;
+import com.landawn.abacus.parser.ParserUtil;
+import com.landawn.abacus.parser.ParserUtil.BeanInfo;
+import com.landawn.abacus.parser.ParserUtil.PropInfo;
+import com.landawn.abacus.query.Dsl;
 import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.QueryUtil;
 import com.landawn.abacus.query.QueryUtil.ColumnInfo;
+import com.landawn.abacus.query.SqlBuilder;
+import com.landawn.abacus.query.condition.Cell;
 import com.landawn.abacus.query.condition.Condition;
+import com.landawn.abacus.query.condition.Operator;
+import com.landawn.abacus.query.condition.Where;
+import com.landawn.abacus.util.ImmutableMap;
 import com.landawn.abacus.util.NamingPolicy;
 
 /**
@@ -1294,6 +1306,188 @@ public class CosmosPathMappingTest extends MockitoTestBase {
         }
     }
 
+    @Test
+    void subEntityChecksColumnRewriteAndCosmosSqlBuilderCoverEdgeBranches() throws Exception {
+        // checkNoSubEntitySelection & checkNoSubEntityCondition for empty/null, Map, non-bean, Cell with SubQuery, empty propName
+        final Class<?> mappingType = Class.forName(CosmosContainerExecutor.class.getName() + "$CosmosSqlBuilder$Mapping");
+        final var mappingCtor = mappingType.getDeclaredConstructor(ImmutableMap.class,
+                Class.forName(CosmosContainerExecutor.class.getName() + "$CosmosSqlBuilder$CosmosPathMap"));
+        mappingCtor.setAccessible(true);
+        final Object nullMapMapping = mappingCtor.newInstance(null, null);
+
+        final Method checkSel = method(CosmosContainerExecutor.class, "checkNoSubEntitySelection", Class.class, Collection.class, NamingPolicy.class,
+                mappingType);
+        checkSel.invoke(null, SubEntityHomeItem.class, List.of(), CAMEL, nullMapMapping);
+        checkSel.invoke(null, Map.class, List.of("id"), CAMEL, nullMapMapping);
+        checkSel.invoke(null, String.class, List.of("id"), CAMEL, nullMapMapping);
+
+        final Method checkCond = method(CosmosContainerExecutor.class, "checkNoSubEntityCondition", Class.class, Condition.class);
+        checkCond.invoke(null, SubEntityHomeItem.class, new Cell(Operator.EXISTS, Filters.subQuery("SELECT 1")) {
+        });
+        assertThrows(InvocationTargetException.class, () -> checkCond.invoke(null, SubEntityHomeItem.class, new Where(Filters.eq("home", "x"))));
+        checkCond.invoke(null, SubEntityHomeItem.class, null);
+        checkCond.invoke(null, Map.class, Filters.eq("home", "x"));
+        checkCond.invoke(null, String.class, Filters.eq("home", "x"));
+
+        final Method checkCondProp = method(CosmosContainerExecutor.class, "checkNoSubEntityConditionProperty", Class.class, BeanInfo.class, String.class);
+        checkCondProp.invoke(null, SubEntityHomeItem.class, ParserUtil.getBeanInfo(SubEntityHomeItem.class), "");
+        checkCondProp.invoke(null, SubEntityHomeItem.class, ParserUtil.getBeanInfo(SubEntityHomeItem.class), null);
+
+        // cosmosSubEntityRemedy with null propInfo, @NonColumn, regular
+        final Method remedy = method(CosmosContainerExecutor.class, "cosmosSubEntityRemedy", PropInfo.class, String.class, String.class, String.class);
+        assertTrue(((String) remedy.invoke(null, null, "home", "select", "c[\"home\"]")).contains("Annotate 'home'"));
+
+        // findSubEntityPathRoot with null mapping.map() and non-null mapping.map()
+        assertEquals(false, method(mappingType, "isArrayPath", String.class).invoke(nullMapMapping, "homes.city"));
+        final Method findRoot = method(CosmosContainerExecutor.class, "findSubEntityPathRoot", String.class, Map.class, mappingType);
+        assertEquals("home", findRoot.invoke(null, "home.city", Map.of("home.city", "address.city"), nullMapMapping));
+        assertNull(findRoot.invoke(null, "home.city", Map.of("home.city", "address.city"), mappingCtor.newInstance(ImmutableMap.empty(), null)));
+
+        // findMappedPath: escaped quotes, trailing backslash, doubled quotes, double quotes, trailing dot, dot+digit, '.', '@', name part, '('
+        final Method findMapped = method(CosmosContainerExecutor.class, "findMappedPath", String.class, Predicate.class);
+        final Predicate<String> alwaysTrue = p -> true;
+        assertAll(() -> assertNull(findMapped.invoke(null, "'a\\'b' 'a''b' \"a.b\" home. home.1 .home.city @home.city 1home.city home.city()", alwaysTrue)),
+                () -> assertNull(findMapped.invoke(null, "home.", alwaysTrue)), () -> assertNull(findMapped.invoke(null, "'unterminated\\", alwaysTrue)),
+                () -> assertEquals("home.city", findMapped.invoke(null, "c.home.city", alwaysTrue)));
+
+        // nonPathCosmosColumnNames: duplicate @Column, @NonColumn with @Column, literal column, path column
+        final Method nonPathCols = method(CosmosContainerExecutor.class, "nonPathCosmosColumnNames", Class.class, NamingPolicy.class);
+        assertEquals(List.of("dup-col"), nonPathCols.invoke(null, DuplicateAndNonColumnItem.class, CAMEL));
+
+        // rewriteCosmosColumnNames: fromClause at end, followed by non-space, column at index 0 / after . / @ / name, comments (--, /*, -, /, trailing -), unmatched closers
+        final Method rewriteCols = method(CosmosContainerExecutor.class, "rewriteCosmosColumnNames", String.class, List.class, String.class, boolean.class,
+                boolean.class);
+        assertAll(() -> assertEquals("SELECT * FROM c", rewriteCols.invoke(null, "SELECT * FROM bad c", null, " FROM bad c", true, false)),
+                () -> assertEquals("SELECT * FROM bad c2", rewriteCols.invoke(null, "SELECT * FROM bad c2", null, " FROM bad c", true, false)),
+                () -> assertEquals("c[\"a-b\"] + .a-b + @a-b + xa-b + a-b.z + a-bx + c[\"a-b\"]",
+                        rewriteCols.invoke(null, "a-b + .a-b + @a-b + xa-b + a-b.z + a-bx + a-b", List.of("a-b"), null, false, false)),
+                () -> assertEquals("1 - 2 / 3  \n +   )]} -", rewriteCols.invoke(null, "1 - 2 / 3 -- c\n + /* d */ )]} -", null, null, false, true)));
+
+        // isCosmosPathExpression: empty and non-name-start
+        final Method isPathExpr = method(CosmosContainerExecutor.class, "isCosmosPathExpression", String.class);
+        assertAll(() -> assertEquals(false, isPathExpr.invoke(null, "")), () -> assertEquals(false, isPathExpr.invoke(null, "1abc")));
+
+        // CosmosPathMap & isPlainSqlDottedName edge cases
+        final Class<?> pathMapType = Class.forName(CosmosContainerExecutor.class.getName() + "$CosmosSqlBuilder$CosmosPathMap");
+        final var pathMapCtor = pathMapType.getDeclaredConstructor(Map.class, Class.class, NamingPolicy.class, boolean.class, boolean.class);
+        pathMapCtor.setAccessible(true);
+        final Map<?, ?> pathMapNoResolve = (Map<?, ?>) pathMapCtor.newInstance(Map.of(), PlainCacheItem.class, CAMEL, false, false);
+        assertAll(() -> assertNull(pathMapNoResolve.get(123)), () -> assertNull(pathMapNoResolve.get("id")), () -> assertNull(pathMapNoResolve.get(".id")),
+                () -> assertNull(pathMapNoResolve.get("a.b")));
+
+        final Method isPlainDotted = method(pathMapType, "isPlainSqlDottedName", String.class);
+        assertAll(() -> assertEquals(false, isPlainDotted.invoke(null, "")), () -> assertEquals(false, isPlainDotted.invoke(null, "abc")),
+                () -> assertEquals(false, isPlainDotted.invoke(null, ".abc")), () -> assertEquals(false, isPlainDotted.invoke(null, "!a.b")),
+                () -> assertEquals(false, isPlainDotted.invoke(null, "1a.b")), () -> assertEquals(false, isPlainDotted.invoke(null, "${a}.b")),
+                () -> assertEquals(true, isPlainDotted.invoke(null, "$a.b")), () -> assertEquals(false, isPlainDotted.invoke(null, "a.")),
+                () -> assertEquals(false, isPlainDotted.invoke(null, "c.a")), () -> assertEquals(false, isPlainDotted.invoke(null, "a..b")),
+                () -> assertEquals(false, isPlainDotted.invoke(null, "a b.c")), () -> assertEquals(false, isPlainDotted.invoke(null, "a.${b}")),
+                () -> assertEquals(true, isPlainDotted.invoke(null, "a.b$")), () -> assertEquals(true, isPlainDotted.invoke(null, "a.$x")));
+
+        // CosmosSqlBuilder.columnNames with null and unclosed-quote @Table subquery
+        final Method colNamesMethod = method(cosmosSqlBuilder(), "columnNames", Class.class, NamingPolicy.class);
+        assertSame(colNamesMethod.invoke(null, Map.class, CAMEL), colNamesMethod.invoke(null, null, CAMEL));
+        assertEquals(Boolean.TRUE, component(colNamesMethod.invoke(null, UnclosedQuoteSubqueryTableItem.class, CAMEL), "dropFromSource"));
+
+        // CosmosSqlBuilder.cosmosPropColumnInfoMap: null, Map, String, preMapped-only (@NonColumn @Column("1.5")), raw bounded @Column/@NonColumn, same-name @Column, nested @NonColumn
+        final Method propColMapMethod = method(cosmosSqlBuilder(), "cosmosPropColumnInfoMap", Class.class, NamingPolicy.class);
+        assertSame(propColMapMethod.invoke(null, Map.class, CAMEL), propColMapMethod.invoke(null, null, CAMEL));
+        assertSame(propColMapMethod.invoke(null, Map.class, CAMEL), propColMapMethod.invoke(null, String.class, CAMEL));
+        assertNotNull(component(propColMapMethod.invoke(null, PreMappedOnlyNonColumnItem.class, CAMEL), "map"));
+        assertNotNull(component(propColMapMethod.invoke(null, RawErasedMarkedColumnLeaf.class, CAMEL), "map"));
+        assertNull(component(propColMapMethod.invoke(null, RawErasedNonColumnLeaf.class, CAMEL), "map"));
+        assertNull(component(propColMapMethod.invoke(null, SameNameColumnItem.class, CAMEL), "map"));
+        assertEquals("SELECT * FROM nestedNonColOwner c WHERE c.child.secret = @p0", where(CAMEL, NestedNonColOwner.class, Filters.eq("child.secret", "x")));
+        final Method colPath = method(cosmosSqlBuilder(), "columnPath", Class.class, String.class, NamingPolicy.class);
+        assertNull(colPath.invoke(null, NestedNonColOwner.class, "id.x", CAMEL));
+        assertNull(colPath.invoke(null, NestedNonColOwner.class, "child.secret", CAMEL));
+
+        // isPreMappedBracketColumn & isLiteralColumnName: backtick, dollar, empty, double quote
+        final Method isPreMapped = method(cosmosSqlBuilder(), "isPreMappedBracketColumn", String.class);
+        assertAll(() -> assertEquals(true, isPreMapped.invoke(null, "a`b")), () -> assertEquals(true, isPreMapped.invoke(null, "a$b-c")),
+                () -> assertEquals(false, isPreMapped.invoke(null, "a$b")), () -> assertEquals(true, isPreMapped.invoke(null, "\"id\"")));
+        final Method isLitCol = method(cosmosSqlBuilder(), "isLiteralColumnName", String.class);
+        assertAll(() -> assertEquals(false, isLitCol.invoke(null, "")), () -> assertEquals(true, isLitCol.invoke(null, "\"id\"")),
+                () -> assertEquals(true, isLitCol.invoke(null, "'id'")));
+
+        // appendCosmosMemberName: bracketAccessors=true with path @Column vs plain @Column, @Column("c"), @Column("cat.x"), @Column("c.x"), @Column("c[\"x\"]")
+        final Method appendMember = method(cosmosSqlBuilder(), "appendCosmosMemberName", StringBuilder.class, PropInfo.class, NamingPolicy.class,
+                boolean.class);
+        final BeanInfo memberBean = ParserUtil.getBeanInfo(MemberNameVariants.class);
+        assertAll(() -> {
+            final StringBuilder sb = new StringBuilder("c");
+            appendMember.invoke(null, sb, memberBean.getPropInfo("pathCol"), CAMEL, true);
+            assertEquals("c.a.b", sb.toString());
+        }, () -> {
+            final StringBuilder sb = new StringBuilder("c");
+            appendMember.invoke(null, sb, memberBean.getPropInfo("plainCol"), CAMEL, true);
+            assertEquals("c[\"plain\"]", sb.toString());
+        }, () -> {
+            final StringBuilder sb = new StringBuilder("c");
+            appendMember.invoke(null, sb, memberBean.getPropInfo("singleC"), CAMEL, true);
+            assertEquals("c[\"c\"]", sb.toString());
+        }, () -> {
+            final StringBuilder sb = new StringBuilder("c");
+            appendMember.invoke(null, sb, memberBean.getPropInfo("catDot"), CAMEL, false);
+            assertEquals("c.cat.x", sb.toString());
+        }, () -> {
+            final StringBuilder sb = new StringBuilder("c");
+            appendMember.invoke(null, sb, memberBean.getPropInfo("cDot"), CAMEL, false);
+            assertEquals("c.x", sb.toString());
+        }, () -> {
+            final StringBuilder sb = new StringBuilder("c");
+            appendMember.invoke(null, sb, memberBean.getPropInfo("cBracket"), CAMEL, false);
+            assertEquals("c[\"x\"]", sb.toString());
+        }, () -> {
+            final StringBuilder sb = new StringBuilder("c");
+            appendMember.invoke(null, sb, memberBean.getPropInfo("singleDollar"), CAMEL, false);
+            assertEquals("c.$", sb.toString());
+        });
+
+        // arrayPathRejection with an unresolved rest member falls back to iterator + "." + rest
+        final Method arrayRej = method(cosmosSqlBuilder(), "arrayPathRejection", Class.class, String.class, NamingPolicy.class, String.class);
+        final IllegalArgumentException rej = (IllegalArgumentException) arrayRej.invoke(null, ArrayFallbackOwner.class, "homes.unknownProp", CAMEL, null);
+        assertTrue(rej.getMessage().contains("t.unknownProp = ?"), rej::getMessage);
+
+        // CosmosSqlBuilder: appendStringExpr error paths, isPlainRenderedName, restoreMappedNames, setEntityClass / addPropColumnMapForAlias with other classes
+        final Method builderSelect = method(cosmosSqlBuilder(), "select", Dsl.class, Collection.class, Class.class, ImmutableMap.class);
+        final ImmutableMap<String, ColumnInfo> colMap = QueryUtil.propToColumnInfoMap(ColumnItem.class, CAMEL);
+        final SqlBuilder sb1 = (SqlBuilder) builderSelect.invoke(null, Dsl.PSB, List.of("*"), ColumnItem.class, colMap);
+        sb1.from("t c");
+        final Method setEntity = method(cosmosSqlBuilder(), "setEntityClass", Class.class);
+        final Method addAliasMap = method(cosmosSqlBuilder(), "addPropColumnMapForAlias", Class.class, String.class);
+        setEntity.invoke(sb1, PlainCacheItem.class);
+        setEntity.invoke(sb1, Map.class);
+        addAliasMap.invoke(sb1, PlainCacheItem.class, "p");
+        final Method appendExpr = method(cosmosSqlBuilder(), "appendStringExpr", String.class, boolean.class);
+        assertThrows(InvocationTargetException.class, () -> appendExpr.invoke(sb1, "'unterminated", true));
+        assertThrows(InvocationTargetException.class, () -> appendExpr.invoke(sb1, "", false));
+        assertThrows(InvocationTargetException.class, () -> appendExpr.invoke(sb1, "a = 'unterminated", false));
+        sb1.build();
+        // setEntityClass with mappedClass == Map.class so mappedClass.equals(entityClass) is true while _propColumnNameMap == null
+        final SqlBuilder sbMap = (SqlBuilder) builderSelect.invoke(null, Dsl.PSB, List.of("*"), Map.class, colMap);
+        setEntity.invoke(sbMap, Map.class);
+        sbMap.from("t c").build();
+
+        final Method isPlainRendered = method(cosmosSqlBuilder(), "isPlainRenderedName", String.class);
+        assertAll(() -> assertEquals(true, isPlainRendered.invoke(null, "A_z09$.x")), () -> assertEquals(false, isPlainRendered.invoke(null, "a!b")),
+                () -> assertEquals(false, isPlainRendered.invoke(null, "a@b")), () -> assertEquals(false, isPlainRendered.invoke(null, "a[b")),
+                () -> assertEquals(false, isPlainRendered.invoke(null, "a`b")), () -> assertEquals(false, isPlainRendered.invoke(null, "a{b")),
+                () -> assertEquals(false, isPlainRendered.invoke(null, "a-b")));
+
+        final SqlBuilder sb2 = (SqlBuilder) builderSelect.invoke(null, Dsl.PSB, List.of("*"), ColumnItem.class, colMap);
+        final String prefix = "__cosmos_mapped_name_";
+        sb2.from("t c").where(Filters.expr(prefix + "__ = " + prefix + "0 AND " + prefix + "0__"));
+        method(cosmosSqlBuilder(), "restoreMappedNames", int.class, String.class, Map.class).invoke(sb2, "SELECT * FROM t c WHERE ".length(), prefix,
+                Map.of(prefix + "0__", "c[\"x\"]"));
+        assertEquals("SELECT * FROM t c WHERE " + prefix + "__ = " + prefix + "0 AND c[\"x\"]", sb2.build().query());
+        final SqlBuilder sb3 = (SqlBuilder) builderSelect.invoke(null, Dsl.PSB, List.of("*"), ColumnItem.class, colMap);
+        sb3.from("t c").where(Filters.expr(prefix + "0"));
+        method(cosmosSqlBuilder(), "restoreMappedNames", int.class, String.class, Map.class).invoke(sb3, "SELECT * FROM t c WHERE ".length(), prefix,
+                Map.of(prefix + "0__", "c[\"x\"]"));
+        assertEquals("SELECT * FROM t c WHERE " + prefix + "0", sb3.build().query());
+    }
+
     // ---- Helpers and fixtures ----
 
     private static Class<?> cosmosSqlBuilder() throws ClassNotFoundException {
@@ -2011,5 +2205,96 @@ public class CosmosPathMappingTest extends MockitoTestBase {
         public RawAddress home;
         @Column("first-name")
         public String firstName;
+    }
+
+    public static class DuplicateAndNonColumnItem {
+        public String id;
+        @Column("dup-col")
+        public String first;
+        @Column("dup-col")
+        public String second;
+        @NonColumn
+        @Column("ignored-col")
+        public String ignored;
+        @Column("1.5")
+        public String numCol;
+        @Column("a.b")
+        public String pathCol;
+    }
+
+    @Table("(SELECT VALUE 'unclosed)")
+    public static class UnclosedQuoteSubqueryTableItem {
+        public String id;
+    }
+
+    public static class PreMappedOnlyNonColumnItem {
+        public String id;
+        @NonColumn
+        @Column("1.5")
+        public String hiddenNum;
+    }
+
+    public static class RawErasedMarkedBase<T> {
+        @Column
+        public T marked;
+    }
+
+    public static class RawErasedMarkedMid<T extends RawAddress> extends RawErasedMarkedBase<T> {
+    }
+
+    @SuppressWarnings("rawtypes")
+    public static class RawErasedMarkedColumnLeaf extends RawErasedMarkedMid {
+        public String id;
+    }
+
+    public static class RawErasedNonColBase<T> {
+        public T ignored;
+    }
+
+    public static class RawErasedNonColMid<T extends RawAddress> extends RawErasedNonColBase<T> {
+    }
+
+    @Table(nonColumnFields = "ignored")
+    @SuppressWarnings("rawtypes")
+    public static class RawErasedNonColumnLeaf extends RawErasedNonColMid {
+        public String id;
+    }
+
+    public static class SameNameColumnItem {
+        @Column("id")
+        public String id;
+    }
+
+    public static class NestedNonColChild {
+        public String city;
+        @NonColumn
+        public String secret;
+    }
+
+    public static class NestedNonColOwner {
+        public String id;
+        public NestedNonColChild child;
+    }
+
+    public static class MemberNameVariants {
+        @Column("a.b")
+        public String pathCol;
+        @Column("plain")
+        public String plainCol;
+        @Column("c")
+        public String singleC;
+        @Column("cat.x")
+        public String catDot;
+        @Column("c.x")
+        public String cDot;
+        @Column("c[\"x\"]")
+        public String cBracket;
+        @Column("$")
+        public String singleDollar;
+    }
+
+    public static class ArrayFallbackOwner {
+        public String id;
+        public List<RawAddress> homes;
     }
 }

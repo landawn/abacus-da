@@ -6,6 +6,7 @@ package com.landawn.abacus.da.hbase;
 
 import static com.landawn.abacus.da.hbase.HBaseTestFixtures.executorFor;
 import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -528,6 +529,22 @@ public class HBaseMapperTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> m.mapper.delete((User) null));
     }
 
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testDelete_subclassWithoutOwnRowKeyFallsBackToMapperRowKeyPropName() throws Exception {
+        HBaseExecutor.registerRowKeyProperty(RegisteredBaseItem.class, "rowKey");
+        final Mocks m = new Mocks();
+        final HBaseMapper<RegisteredBaseItem, String> mapper = m.executor.mapper(RegisteredBaseItem.class, "rows", null);
+        final UnregisteredSubItem sub = new UnregisteredSubItem();
+        sub.setRowKey("rk-fallback");
+
+        mapper.delete(sub);
+
+        final ArgumentCaptor<Delete> captor = ArgumentCaptor.forClass(Delete.class);
+        verify(m.table).delete(captor.capture());
+        assertArrayEquals(Bytes.toBytes("rk-fallback"), captor.getValue().getRow());
+    }
+
     // --- Helpers & Fixtures ---
 
     @SuppressWarnings("unchecked")
@@ -810,5 +827,21 @@ public class HBaseMapperTest extends TestBase {
         @ColumnFamily("info")
         @Column("role")
         private String role;
+    }
+
+    @Data
+    @NoArgsConstructor
+    public static class RegisteredBaseItem {
+        private String rowKey;
+        @ColumnFamily("i")
+        private String label;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @EqualsAndHashCode(callSuper = true)
+    public static class UnregisteredSubItem extends RegisteredBaseItem {
+        @ColumnFamily("i")
+        private String extra;
     }
 }

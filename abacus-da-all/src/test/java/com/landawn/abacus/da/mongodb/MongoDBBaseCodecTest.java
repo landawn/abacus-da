@@ -1471,6 +1471,154 @@ class MongoDBBaseCodecTest {
                 () -> assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(legacy, Binary.class)));
     }
 
+    @Test
+    void generalCodecCoversDeepSubclassHierarchyNullContextsLegacyDocumentRejectionsAndLocaleEdges() throws Exception {
+        // 2-level user Binary subclass (L8964) and null EncoderContext on CodeWithScope (L9049, L9055, L9059)
+        final GrandChildBinary grand = new GrandChildBinary((byte) 0, new byte[] { 1, 2 });
+        final BsonValue encodedGrand = encode(GrandChildBinary.class, grand);
+        assertEquals(grand, decode(GrandChildBinary.class, encodedGrand));
+
+        final MongoDBBase.GeneralCodec<Code> codeCodec = new MongoDBBase.GeneralCodec<>(Code.class, MongoDBBase.codecRegistry);
+        final BsonDocument holder = new BsonDocument();
+        try (BsonDocumentWriter writer = new BsonDocumentWriter(holder)) {
+            writer.writeStartDocument();
+            writer.writeName("v");
+            codeCodec.encode(writer, new CodeWithScope("f()", new Document("k", 1)), null);
+            writer.writeEndDocument();
+        }
+        assertEquals(new BsonJavaScriptWithScope("f()", new BsonDocument("k", new BsonInt32(1))), holder.get("v"));
+
+        // GeneralCodec.encode with null on BsonValue class (L9049) & BsonInt32 on BsonValue codec (L9055)
+        final MongoDBBase.GeneralCodec<Binary> binaryCodec = new MongoDBBase.GeneralCodec<>(Binary.class, MongoDBBase.codecRegistry);
+        assertThrows(RuntimeException.class, () -> {
+            try (BsonDocumentWriter writer = new BsonDocumentWriter(new BsonDocument())) {
+                writer.writeStartDocument();
+                writer.writeName("v");
+                binaryCodec.encode(writer, null, EncoderContext.builder().build());
+                writer.writeEndDocument();
+            }
+        });
+        assertEquals(new BsonInt32(7), encode(BsonValue.class, new BsonInt32(7)));
+
+        // Non-bean BsonValue (BsonNull / BsonMinKey) receiving non-empty document hits checkOwnPropertyDocument beanInfo==null (L9321-9332)
+        // RawBsonArray receiving a BsonDocument hits L9283 (!isBsonContainerClass == false)
+        assertThrows(IllegalArgumentException.class, () -> decode(BsonNull.class, new BsonDocument("x", new BsonInt32(1))));
+        assertThrows(IllegalArgumentException.class, () -> decode(BsonMinKey.class, new BsonDocument("x", new BsonInt32(1))));
+        assertThrows(IllegalArgumentException.class, () -> decode(RawBsonArray.class, new BsonDocument("x", new BsonInt32(1))));
+
+        // RawBsonDocument top-level decode with fresh BsonDocumentReader (L9246)
+        final MongoDBBase.GeneralCodec<org.bson.RawBsonDocument> rawDocCodec = new MongoDBBase.GeneralCodec<>(org.bson.RawBsonDocument.class,
+                MongoDBBase.codecRegistry);
+        try (BsonDocumentReader reader = new BsonDocumentReader(new BsonDocument("a", new BsonInt32(1)))) {
+            assertEquals(new BsonDocument("a", new BsonInt32(1)), rawDocCodec.decode(reader, null));
+        }
+
+        // readBeanDocument legacy shape edge rejections (L9359-9388)
+        assertEquals(new BsonDateTime(42L), decode(BsonDateTime.class, new BsonDocument("value", new BsonInt32(42))));
+        assertThrows(IllegalArgumentException.class, () -> decode(BsonDateTime.class, new BsonDocument("other", new BsonInt32(1))));
+        assertThrows(IllegalArgumentException.class, () -> decode(BsonDateTime.class, new BsonDocument("value", new BsonString("bad"))));
+        assertThrows(IllegalArgumentException.class,
+                () -> decode(BsonDateTime.class, new BsonDocument("value", new BsonInt64(1)).append("extra", new BsonInt32(2))));
+        assertThrows(IllegalArgumentException.class, () -> decode(BsonJavaScript.class, new BsonDocument("code", new BsonInt32(1))));
+        assertThrows(IllegalArgumentException.class, () -> decode(BsonJavaScript.class, new BsonDocument("other", new BsonString("x"))));
+        assertThrows(IllegalArgumentException.class,
+                () -> decode(BsonJavaScript.class, new BsonDocument("code", new BsonString("x")).append("extra", new BsonInt32(1))));
+        assertThrows(IllegalArgumentException.class, () -> decode(BsonSymbol.class, new BsonDocument("symbol", new BsonInt32(1))));
+        assertThrows(IllegalArgumentException.class,
+                () -> decode(BsonSymbol.class, new BsonDocument("symbol", new BsonString("s")).append("extra", new BsonInt32(1))));
+        assertThrows(IllegalArgumentException.class, () -> decode(BsonRegularExpression.class, new BsonDocument("pattern", new BsonString("a"))));
+        assertThrows(IllegalArgumentException.class,
+                () -> decode(BsonRegularExpression.class, new BsonDocument("pattern", new BsonString("a")).append("options", new BsonInt32(1))));
+        assertThrows(IllegalArgumentException.class,
+                () -> decode(BsonRegularExpression.class, new BsonDocument("pattern", new BsonInt32(1)).append("options", new BsonString("i"))));
+        assertThrows(IllegalArgumentException.class, () -> decode(BsonBinary.class, new BsonDocument("type", new BsonInt32(0))));
+        assertThrows(IllegalArgumentException.class, () -> decode(BsonBinary.class, new BsonDocument("x", new BsonInt32(0)).append("y", new BsonInt32(1))));
+        assertThrows(IllegalArgumentException.class,
+                () -> decode(BsonBinary.class, new BsonDocument("type", new BsonInt32(0)).append("other", new BsonInt32(1))));
+        assertThrows(IllegalArgumentException.class,
+                () -> decode(BsonBinary.class, new BsonDocument("type", new BsonInt32(-129)).append("data", new BsonBinary(new byte[] { 1 }))));
+        assertThrows(IllegalArgumentException.class,
+                () -> decode(BsonBinary.class, new BsonDocument("type", new BsonInt32(256)).append("data", new BsonBinary(new byte[] { 1 }))));
+        assertThrows(IllegalArgumentException.class,
+                () -> decode(BsonBinary.class, new BsonDocument("type", new BsonString("0")).append("data", new BsonBinary(new byte[] { 1 }))));
+        assertThrows(IllegalArgumentException.class,
+                () -> decode(BsonBinary.class, new BsonDocument("type", new BsonInt32(0)).append("data", new BsonString("bad"))));
+        assertThrows(IllegalArgumentException.class, () -> decode(BsonJavaScriptWithScope.class, new BsonDocument("code", new BsonString("x"))));
+        assertThrows(IllegalArgumentException.class,
+                () -> decode(BsonJavaScriptWithScope.class, new BsonDocument("other", new BsonString("x")).append("scope", new BsonDocument())));
+        assertThrows(IllegalArgumentException.class,
+                () -> decode(BsonJavaScriptWithScope.class, new BsonDocument("code", new BsonString("x")).append("scope", new BsonString("bad"))));
+        assertThrows(IllegalArgumentException.class,
+                () -> decode(BsonJavaScriptWithScope.class, new BsonDocument("code", new BsonInt32(1)).append("scope", new BsonDocument())));
+        assertThrows(IllegalArgumentException.class,
+                () -> decode(Code.class, new BsonDocument("other", new BsonString("x")).append("scope", new BsonDocument())));
+        assertThrows(IllegalArgumentException.class, () -> decode(Code.class, new BsonDocument("code", new BsonInt32(1)).append("scope", new BsonDocument())));
+        assertThrows(IllegalArgumentException.class, () -> decode(BsonDbPointer.class, new BsonDocument("namespace", new BsonString("ns"))));
+        assertThrows(IllegalArgumentException.class,
+                () -> decode(BsonDbPointer.class, new BsonDocument("namespace", new BsonString("ns")).append("id", new BsonString("bad"))));
+        assertThrows(IllegalArgumentException.class,
+                () -> decode(BsonDbPointer.class, new BsonDocument("namespace", new BsonInt32(1)).append("id", new BsonObjectId(new ObjectId()))));
+
+        // parseLegacyContainerText / unwrapLegacyValue / legacyBinary edges (L9455, L9534-9559)
+        final BsonJavaScriptWithScope sampleJsScope = new BsonJavaScriptWithScope("f()", new BsonDocument("a", new BsonInt32(1)));
+        assertArrayEquals(new BsonJavaScriptWithScope[] { sampleJsScope },
+                MongoDBBase.convertBsonValue("[" + com.landawn.abacus.util.N.stringOf(sampleJsScope) + "]", BsonJavaScriptWithScope[].class));
+        final var parseLegacy = MongoDBBase.GeneralCodec.class.getDeclaredMethod("parseLegacyContainerText", String.class, Class.class);
+        parseLegacy.setAccessible(true);
+        assertNull(parseLegacy.invoke(null, "not-json", BsonJavaScriptWithScope.class));
+        assertThrows(IllegalArgumentException.class, () -> decode(BsonJavaScriptWithScope.class, new BsonString("not-json")));
+        assertThrows(IllegalArgumentException.class, () -> decode(BsonDocument.class, new BsonString("{\"a\":{\"pattern\":\"x\",\"options\":1}}")));
+        assertThrows(IllegalArgumentException.class, () -> decode(BsonDocument.class, new BsonString("{\"a\":{\"type\":0,\"data\":\"bad\"}}")));
+        assertThrows(IllegalArgumentException.class, () -> decode(BsonDocument.class, new BsonString("{\"a\":{\"code\":\"x\",\"scope\":1}}")));
+        assertThrows(IllegalArgumentException.class, () -> decode(BsonDocument.class, new BsonString("{\"a\":{\"namespace\":\"ns\",\"id\":1}}")));
+        assertThrows(IllegalArgumentException.class, () -> decode(BsonDocument.class, new BsonString("{\"a\":{\"namespace\":\"ns\",\"id\":\"not-hex\"}}")));
+        assertThrows(IllegalArgumentException.class, () -> decode(BsonDocument.class, new BsonString("{\"a\":{\"type\":200,\"data\":[1]}}")));
+        assertThrows(IllegalArgumentException.class, () -> decode(BsonDocument.class, new BsonString("{\"a\":{\"type\":-200,\"data\":[1]}}")));
+        assertThrows(IllegalArgumentException.class, () -> decode(BsonDocument.class, new BsonString("{\"a\":{\"type\":0,\"data\":[\"bad\"]}}")));
+        assertThrows(IllegalArgumentException.class, () -> decode(BsonDocument.class, new BsonString("{\"a\":{\"type\":0,\"data\":[200]}}")));
+        assertThrows(IllegalArgumentException.class, () -> decode(BsonDocument.class, new BsonString("{\"a\":{\"type\":0,\"data\":[-200]}}")));
+
+        // valueOfText primitive class (L9651), ByteBuffer[] (L9648), YearMonth 5-digit & negative (L9678), MaxKey mismatch (L9699)
+        assertEquals(42, decode(int.class, new BsonString("42")));
+        final ByteBuffer[] bufs = decode(ByteBuffer[].class, new BsonString("[\"AQI=\"]"));
+        assertEquals(1, bufs.length);
+        assertEquals(2, bufs[0].remaining());
+        assertEquals(YearMonth.of(10000, 1), decode(YearMonth.class, new BsonString("10000-01")));
+        assertEquals(YearMonth.of(10000, 1), decode(YearMonth.class, new BsonString("+10000-01")));
+        assertEquals(YearMonth.of(-1, 1), decode(YearMonth.class, new BsonString("-0001-01")));
+        assertThrows(IllegalArgumentException.class, () -> decode(org.bson.types.MaxKey.class, new BsonString("not-max")));
+
+        // parseLocale edge spellings (L10255, L10272, L10273, L10299)
+        assertThrows(IllegalArgumentException.class, () -> decode(Locale.class, new BsonString("#Latn")));
+        assertThrows(IllegalArgumentException.class, () -> decode(Locale.class, new BsonString("en#Latn")));
+        assertThrows(IllegalArgumentException.class, () -> decode(Locale.class, new BsonString("en_#1234")));
+        assertThrows(IllegalArgumentException.class, () -> decode(Locale.class, new BsonString("en_us_#Latn")));
+
+        // Legacy BSONTimestamp out-of-int-range year (2050) & DST gap time (L9886)
+        assertThrows(IllegalArgumentException.class, () -> decode(BSONTimestamp.class, new BsonString("TS time:Sat Jan 01 00:00:00 UTC 2050 inc:1")));
+        assertThrows(IllegalArgumentException.class, () -> decode(BSONTimestamp.class, new BsonString("TS time:Sun Mar 10 02:30:00 PDT 2024 inc:1")));
+
+        // Abstract subclasses (L10397, L10425), Binary fallback constructor after mutating (byte,byte[]) (L10434, L10466),
+        // and mutating Code/Symbol/CodeWithScope subclasses (L10468-10497)
+        assertThrows(IllegalArgumentException.class, () -> decode(AbstractBinarySub.class, new BsonBinary(new byte[] { 1 })));
+        assertThrows(IllegalArgumentException.class, () -> decode(AbstractCodeSub.class, new BsonJavaScript("f()")));
+        final FallbackBinarySub fallbackBin = decode(FallbackBinarySub.class, new BsonBinary((byte) 0, new byte[] { 1, 2 }));
+        assertArrayEquals(new byte[] { 1, 2 }, fallbackBin.getData());
+        assertThrows(IllegalArgumentException.class, () -> decode(MutatingBinaryTypeSub.class, new BsonBinary((byte) 1, new byte[] { 1 })));
+        assertThrows(IllegalArgumentException.class, () -> decode(MutatingCodeSub.class, new BsonJavaScript("f()")));
+        assertThrows(IllegalArgumentException.class, () -> decode(MutatingSymbolSub.class, new BsonSymbol("sym")));
+        assertThrows(IllegalArgumentException.class,
+                () -> decode(MutatingScopeCodeTextSub.class, new BsonJavaScriptWithScope("f()", new BsonDocument("a", new BsonInt32(1)))));
+        assertThrows(IllegalArgumentException.class,
+                () -> decode(MutatingScopeSizeSub.class, new BsonJavaScriptWithScope("f()", new BsonDocument("a", new BsonInt32(1)))));
+        assertThrows(IllegalArgumentException.class, () -> decode(MutatingScopeListSizeSub.class,
+                new BsonJavaScriptWithScope("f()", new BsonDocument("a", new BsonArray(List.of(new BsonInt32(1)))))));
+        assertThrows(IllegalArgumentException.class, () -> decode(MutatingScopeListTypeSub.class,
+                new BsonJavaScriptWithScope("f()", new BsonDocument("a", new BsonArray(List.of(new BsonInt32(1)))))));
+        assertThrows(IllegalArgumentException.class, () -> decode(MutatingScopeMapTypeSub.class,
+                new BsonJavaScriptWithScope("f()", new BsonDocument("nested", new BsonDocument("k", new BsonInt32(1))))));
+    }
+
     // ---- Helpers ----
 
     private static BsonValue encode(final Class<?> cls, final Object value) {
@@ -2409,6 +2557,112 @@ class MongoDBBaseCodecTest {
 
         public void setOther(final Object v) {
             other = v;
+        }
+    }
+
+    public static class ChildBinary extends Binary {
+        private static final long serialVersionUID = 1L;
+
+        public ChildBinary(final byte type, final byte[] data) {
+            super(type, data);
+        }
+    }
+
+    public static class GrandChildBinary extends ChildBinary {
+        private static final long serialVersionUID = 1L;
+
+        public GrandChildBinary(final byte type, final byte[] data) {
+            super(type, data);
+        }
+    }
+
+    public abstract static class AbstractBinarySub extends Binary {
+        private static final long serialVersionUID = 1L;
+
+        protected AbstractBinarySub(final byte type, final byte[] data) {
+            super(type, data);
+        }
+    }
+
+    public abstract static class AbstractCodeSub extends Code {
+        private static final long serialVersionUID = 1L;
+
+        protected AbstractCodeSub(final String code) {
+            super(code);
+        }
+    }
+
+    public static class FallbackBinarySub extends Binary {
+        private static final long serialVersionUID = 1L;
+
+        public FallbackBinarySub(final byte type, final byte[] data) {
+            super((byte) (type + 1), data);
+        }
+
+        public FallbackBinarySub(final byte[] data) {
+            super(data);
+        }
+    }
+
+    public static class MutatingBinaryTypeSub extends Binary {
+        private static final long serialVersionUID = 1L;
+
+        public MutatingBinaryTypeSub(final byte type, final byte[] data) {
+            super(type, new byte[] { 99 });
+        }
+    }
+
+    public static class MutatingCodeSub extends Code {
+        private static final long serialVersionUID = 1L;
+
+        public MutatingCodeSub(final String code) {
+            super(code + "!");
+        }
+    }
+
+    public static class MutatingSymbolSub extends Symbol {
+        public MutatingSymbolSub(final String symbol) {
+            super(symbol + "!");
+        }
+    }
+
+    public static class MutatingScopeCodeTextSub extends CodeWithScope {
+        private static final long serialVersionUID = 1L;
+
+        public MutatingScopeCodeTextSub(final String code, final Document scope) {
+            super(code + "!", scope);
+        }
+    }
+
+    public static class MutatingScopeSizeSub extends CodeWithScope {
+        private static final long serialVersionUID = 1L;
+
+        public MutatingScopeSizeSub(final String code, final Document scope) {
+            super(code, new Document(scope).append("extra", 2));
+        }
+    }
+
+    public static class MutatingScopeListSizeSub extends CodeWithScope {
+        private static final long serialVersionUID = 1L;
+
+        public MutatingScopeListSizeSub(final String code, final Document scope) {
+            super(code, new Document("a", List.of(1, 2)));
+        }
+    }
+
+    public static class MutatingScopeListTypeSub extends CodeWithScope {
+        private static final long serialVersionUID = 1L;
+
+        public MutatingScopeListTypeSub(final String code, final Document scope) {
+            super(code, new Document("a", "not-a-list"));
+        }
+    }
+
+    public static class MutatingScopeMapTypeSub extends CodeWithScope {
+        private static final long serialVersionUID = 1L;
+
+        public MutatingScopeMapTypeSub(final String code, final Document scope) {
+            super(code, new Document("nested", "not-a-map"));
         }
     }
 }

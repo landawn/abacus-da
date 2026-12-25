@@ -207,6 +207,13 @@ public class CqlBuilderConditionTest extends TestBase {
         final SP singleNamed = NSC.deleteFrom("t").where("id = 1").onlyIf(Filters.in(List.of("ck"), List.of(List.of(1), List.of(2)))).build();
         assertEquals("DELETE FROM t WHERE id = 1 IF ck IN (:ck1, :ck2)", singleNamed.query());
         assertEquals(List.of(1, 2), singleNamed.parameters());
+
+        // IBATIS_SQL policy for single-column IN and multi-column tuple IN (L4680, L4773)
+        final CqlBuilder.Dsl ibatisDsl = CqlBuilder.Dsl
+                .forDialect(SqlDialect.builder().namingPolicy(NamingPolicy.SNAKE_CASE).sqlPolicy(SqlDialect.SqlPolicy.IBATIS_SQL).build());
+        assertEquals("SELECT id FROM t WHERE id IN (#{id1}, #{id2})", ibatisDsl.select("id").from("t").where(Filters.in("id", List.of(1, 2))).build().query());
+        assertEquals("SELECT id FROM t WHERE (first_name, \"order\") IN ((#{firstName1}, #{order1}), (#{firstName2}, #{order2}))",
+                ibatisDsl.select("id").from("t").where(tupleIn).build().query());
     }
 
     @Test

@@ -885,6 +885,26 @@ public class AsyncMongoCollectionStreamingTest extends AsyncMongoCollectionExecu
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    public void testLateNullStreamAfterCancelIsIgnored() throws Exception {
+        final Class<?> futureClass = Class.forName(AsyncMongoCollectionExecutor.class.getName() + "$CloseOnCancelFuture");
+        final var constructor = futureClass.getDeclaredConstructor();
+        constructor.setAccessible(true);
+        final Future<Stream<Document>> future = (Future<Stream<Document>>) constructor.newInstance();
+        final Method setDelegate = futureClass.getDeclaredMethod("setDelegate", Future.class);
+        final Method onResult = futureClass.getDeclaredMethod("onResult", Stream.class);
+        setDelegate.setAccessible(true);
+        onResult.setAccessible(true);
+
+        final FutureTask<Stream<Document>> delegate = new FutureTask<>(() -> null);
+        setDelegate.invoke(future, delegate);
+        assertTrue(future.cancel(false));
+
+        assertDoesNotThrow(() -> onResult.invoke(future, new Object[] { null }));
+        assertTrue(future.isCancelled());
+    }
+
+    @Test
     public void testCancelWithInterruptClosesLateStreamWithInterruptClearedAndThenRestoresIt() throws Exception {
         final CountDownLatch syncCallStarted = new CountDownLatch(1);
         final CountDownLatch allowSyncCallToReturn = new CountDownLatch(1);

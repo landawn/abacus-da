@@ -397,6 +397,56 @@ public class BigQueryScalarMappingTest extends BigQueryExecutorTestSupport {
         return result;
     }
 
+    @Test
+    public void scalarJsonByteBufferAndRawRecordReadsCoverClassLevelAndFallbackBranches() throws Exception {
+        // checkBufferSource with declaredType == null (INT64 -> ByteBuffer[] rejects non-BYTES/STRING/JSON source at L1502)
+        final FieldList intField = FieldList.of(Field.of("n", StandardSQLTypeName.INT64));
+        fixBqStubResult(intField, FieldValueList.of(List.of(verifyCell("123")), intField));
+        assertThrows(IllegalArgumentException.class, () -> executor.queryForSingleValue(ByteBuffer[].class, "SELECT n FROM t"));
+
+        // decodeClassValue: JSON -> Object[] (L3778), STRING -> BufferHolder (holdsByteBufferType at L3779), schema-less -> ArrayDeque with null (L3780)
+        final FieldList jsonField = FieldList.of(Field.of("payload", StandardSQLTypeName.JSON));
+        fixBqStubResult(jsonField, FieldValueList.of(List.of(verifyCell("[1,2]")), jsonField));
+        final Object[] jsonArr = executor.queryForSingleValue(Object[].class, "SELECT payload FROM t").orElseThrow();
+        assertEquals(2, jsonArr.length);
+
+        final FieldList strField = FieldList.of(Field.of("payload", StandardSQLTypeName.STRING));
+        fixBqStubResult(strField, FieldValueList.of(List.of(verifyCell("{\"buf\":\"AQI=\"}")), strField));
+        final BufferHolder holder = executor.queryForSingleValue(BufferHolder.class, "SELECT payload FROM t").orElseThrow();
+        assertArrayEquals(new byte[] { 1, 2 }, new byte[] { holder.buf().get(), holder.buf().get() });
+
+        // REPEATED JSON -> BufferHolder[] (L2416 holdsByteBufferType on ObjectArray)
+        final FieldList repJson = FieldList.of(fixBqRepeatedField("arr", StandardSQLTypeName.JSON));
+        final BufferHolderArray bha = BigQueryExecutor.toEntity(repJson, FieldValueList.of(List.of(fixBqRepeated(verifyCell("{\"buf\":\"AQI=\"}"))), repJson),
+                BufferHolderArray.class);
+        assertEquals(1, bha.arr().length);
+        assertEquals(2, bha.arr()[0].buf().remaining());
+
+        // Schema-less queryForSingleValue(BufferDeque.class) with "[null]" -> decodeJson field == null (L3780)
+        when(mockTableResult.getSchema()).thenReturn(null);
+        when(mockTableResult.getTotalRows()).thenReturn(1L);
+        when(mockTableResult.getValues()).thenReturn(List.of(FieldValueList.of(List.of(verifyCell("[null]")))));
+        when(mockBigQuery.query(any(QueryJobConfiguration.class))).thenReturn(mockTableResult);
+        assertThrows(IllegalArgumentException.class, () -> executor.queryForSingleValue(BufferDeque.class, "SELECT payload FROM t"));
+
+        // JSON "null" read into StringBuilder (CharSequence != String, L3926) and Optional (wrapper, L3927), plus unquoted JSON Base64 -> ByteBuffer (L3878)
+        fixBqStubResult(jsonField, FieldValueList.of(List.of(verifyCell("null")), jsonField));
+        assertEquals("null", executor.queryForSingleValue(StringBuilder.class, "SELECT payload FROM t").orElseThrow().toString());
+        assertEquals(Optional.of("null"), executor.queryForSingleValue(Optional.class, "SELECT payload FROM t").orElseThrow());
+
+        fixBqStubResult(jsonField, FieldValueList.of(List.of(verifyCell("AQI=")), jsonField));
+        final ByteBuffer unquoted = executor.queryForSingleValue(ByteBuffer.class, "SELECT payload FROM t").orElseThrow();
+        assertArrayEquals(new byte[] { 1, 2 }, new byte[] { unquoted.get(), unquoted.get() });
+
+        // Single-column row holding a RECORD read into Serializable via readRow keeps raw FieldValueList (keepsRawRecord true at L4564)
+        final FieldList recCol = FieldList.of(fixBq2Struct("s", FieldList.of(Field.of("k", StandardSQLTypeName.STRING))));
+        final FieldValueList inner = FieldValueList.of(List.of(verifyCell("v")), FieldList.of(Field.of("k", StandardSQLTypeName.STRING)));
+        final FieldValueList outerRow = FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.RECORD, inner)), recCol);
+        final java.lang.reflect.Method readRow = BigQueryExecutor.class.getDeclaredMethod("readRow", FieldList.class, FieldValueList.class, Class.class);
+        readRow.setAccessible(true);
+        assertEquals(inner, readRow.invoke(null, recCol, outerRow, java.io.Serializable.class));
+    }
+
     private static ObjectListRow rowOf(final String name, final String json) {
         final FieldList fields = FieldList.of(Field.of(name, StandardSQLTypeName.JSON));
         return BigQueryExecutor.toEntity(fields, FieldValueList.of(List.of(verifyCell(json)), fields), ObjectListRow.class);
@@ -460,5 +510,15 @@ public class BigQueryScalarMappingTest extends BigQueryExecutorTestSupport {
         public Object[] array;
         public LongList longs;
         public List<ByteBuffer> buffers;
+    }
+
+    public record BufferHolder(ByteBuffer buf) {
+    }
+
+    public record BufferHolderArray(BufferHolder[] arr) {
+    }
+
+    public static class BufferDeque extends ArrayDeque<ByteBuffer> {
+        private static final long serialVersionUID = 1L;
     }
 }

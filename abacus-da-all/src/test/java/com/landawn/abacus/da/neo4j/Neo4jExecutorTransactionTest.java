@@ -211,6 +211,15 @@ public class Neo4jExecutorTransactionTest {
         assertAll(() -> verify(sessionFactory, times(1)).openSession(), () -> verify(session, times(2)).clear());
     }
 
+    @Test
+    public void nullSessionReturnedByFactoryIsSkippedDuringClose() {
+        when(sessionFactory.openSession()).thenReturn(null);
+
+        assertNull(executor.call(s -> s));
+        executor.run(s -> assertNull(s));
+        verify(sessionFactory, times(2)).openSession();
+    }
+
     // ---- Unwind bounds and stuck / terminal transaction states ----
 
     @Test
@@ -518,6 +527,19 @@ public class Neo4jExecutorTransactionTest {
     }
 
     @Test
+    public void rollbackFailure_nullTransactionManagerStillClearsSession() {
+        final Neo4jSession neo4jSession = neo4jSessionWithTransactionManager(null);
+        when(transaction.status()).thenReturn(Transaction.Status.OPEN);
+        final RuntimeException rollbackFailure = new RuntimeException("rollback failed");
+        doThrow(rollbackFailure).when(transaction).rollback();
+
+        executor.run(s -> {
+        });
+
+        assertAll(() -> verify(neo4jSession).clear(), () -> assertEquals(0, rollbackFailure.getSuppressed().length));
+    }
+
+    @Test
     public void rollbackFailure_realOgmTransactionIsDetachedFromThreadLocalWithoutCommit() {
         final Neo4jSession neo4jSession = mock(Neo4jSession.class);
         final AtomicInteger rollback0Calls = new AtomicInteger();
@@ -703,6 +725,68 @@ public class Neo4jExecutorTransactionTest {
                     () -> assertTrue(clearWarning.contains("Failed to clear") && !clearWarning.contains("bookmark"), clearWarning),
                     () -> verify(failingClear, never()).withBookmark(any()), () -> verify(sessionFactory, times(2)).openSession());
         } finally {
+            julLogger.removeHandler(handler);
+        }
+    }
+
+    @Test
+    public void cleanupFailuresSkipWarningLogWhenWarnDisabled() {
+        final Logger julLogger = Logger.getLogger(Neo4jExecutor.class.getName());
+        final Level previous = julLogger.getLevel();
+        final List<LogRecord> records = new CopyOnWriteArrayList<>();
+        final Handler handler = capturingHandler(records);
+
+        julLogger.addHandler(handler);
+        julLogger.setLevel(Level.SEVERE);
+        try {
+            assertTrue(!com.landawn.abacus.logging.LoggerFactory.getLogger(Neo4jExecutor.class).isWarnEnabled());
+
+            // 1) getTransaction() throws RuntimeException
+            when(session.getTransaction()).thenThrow(new RuntimeException("inspect failed"));
+            executor.run(s -> {
+            });
+
+            // 2) discardSession() via rollback failure
+            final Session s2 = mock(Session.class);
+            final Transaction tx2 = mock(Transaction.class);
+            when(s2.getTransaction()).thenReturn(tx2);
+            when(tx2.status()).thenReturn(Transaction.Status.OPEN);
+            doThrow(new RuntimeException("rollback failed")).when(tx2).rollback();
+            when(sessionFactory.openSession()).thenReturn(s2);
+            executor.run(s -> {
+            });
+
+            // 3) rollback failure followed by post-rollback close Error
+            final Session s3 = mock(Session.class);
+            final Transaction tx3 = mock(Transaction.class);
+            when(s3.getTransaction()).thenReturn(tx3);
+            when(tx3.status()).thenReturn(Transaction.Status.OPEN);
+            doThrow(new RuntimeException("rollback failed")).when(tx3).rollback();
+            final CleanupError closeError = new CleanupError("post-rollback close error");
+            doThrow(closeError).when(tx3).close();
+            when(sessionFactory.openSession()).thenReturn(s3);
+            assertSame(closeError, assertThrows(CleanupError.class, () -> executor.run(s -> {
+            })));
+
+            // 4) clear() throws RuntimeException
+            final Session s4 = mock(Session.class);
+            when(s4.getTransaction()).thenReturn(null);
+            doThrow(new RuntimeException("clear failed")).when(s4).clear();
+            when(sessionFactory.openSession()).thenReturn(s4);
+            executor.run(s -> {
+            });
+
+            // 5) withBookmark(null) throws RuntimeException
+            final Session s5 = mock(Session.class);
+            when(s5.getTransaction()).thenReturn(null);
+            doThrow(new RuntimeException("bookmark failed")).when(s5).withBookmark(null);
+            when(sessionFactory.openSession()).thenReturn(s5);
+            executor.run(s -> {
+            });
+
+            assertTrue(records.stream().noneMatch(r -> r.getLevel() == Level.WARNING), records::toString);
+        } finally {
+            julLogger.setLevel(previous);
             julLogger.removeHandler(handler);
         }
     }

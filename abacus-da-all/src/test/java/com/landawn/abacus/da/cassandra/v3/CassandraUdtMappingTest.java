@@ -2072,6 +2072,256 @@ public class CassandraUdtMappingTest extends TestBase {
         assertEquals(Map.of("starts", Map.of("01:02:03", "open"), "ends", Map.of("close", "01:02:03.000000001"), "empty", Map.of()), fromEntity);
     }
 
+    @Test
+    void setByRuntimeClassSetsUdtFieldDirectly() throws Exception {
+        final UDTValue value = ADDR.newValue();
+        final Method setByRuntimeClass = CassandraExecutor.class.getDeclaredMethod("setByRuntimeClass", UDTValue.class, int.class, Object.class, Class.class);
+        setByRuntimeClass.setAccessible(true);
+        setByRuntimeClass.invoke(null, value, 0, "Main", String.class);
+        assertEquals("Main", value.getString(0));
+    }
+
+    @Test
+    void frozenUdtFieldCodecNotFoundExceptionStripsFrozenWrapper() {
+        final UserType frozenAddr = (UserType) ADDR.copy(true);
+        try (Fixture fixture = Fixture.of(REGISTRY, DataType.list(frozenAddr))) {
+            final CodecNotFoundException e = assertThrows(CodecNotFoundException.class,
+                    () -> fixture.bind(POSITIONAL, List.of(mapOf("street", new Object())), 1));
+            assertTrue(e.getMessage().contains("of ks.addr has no codec"), e.getMessage());
+        }
+    }
+
+    @Test
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    void udtStructLiteralMapKeysRawMapCharSequenceAndTextFieldEdgeCases() {
+        // holdsDriverStruct / firstUdtValue with null ColumnDefinitions: Map keyed by UDTValue, empty Map, and TupleValue-only Map.
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            final Row udtKeyRow = mock(Row.class);
+            when(udtKeyRow.getColumnDefinitions()).thenReturn(null);
+            when(udtKeyRow.getObject(0)).thenReturn(Map.of(addr("Main", 1), "home"));
+            final String udtKeyLiteral = fixture.executor.readFirstColumn(udtKeyRow, String.class);
+            assertTrue(udtKeyLiteral.contains("Main"), udtKeyLiteral);
+
+            final Row tupleOnlyRow = mock(Row.class);
+            when(tupleOnlyRow.getColumnDefinitions()).thenReturn(null);
+            when(tupleOnlyRow.getObject(0)).thenReturn(List.of(Map.of(), Map.of("t", INT_TEXT.newValue(1, "x"))));
+            final String tupleOnlyLiteral = fixture.executor.readFirstColumn(tupleOnlyRow, String.class);
+            assertTrue(tupleOnlyLiteral.contains("(1,'x')"), tupleOnlyLiteral);
+        }
+
+        // toStructValue into Set<Map<String, Object>>, raw Map, and CharSequence.
+        final UDTValue sample = addr("Elm", 42);
+        final Row structRow = row(definitions(new String[] { "setOfMaps", "rawMap", "cs" }, new DataType[] { ADDR, ADDR, ADDR }), sample, sample, sample);
+        final UdtEdgeTargetsBean targets = CassandraExecutor.toEntity(structRow, UdtEdgeTargetsBean.class);
+        assertEquals(Set.of(Map.of("street", "Elm", "zip", 42)), targets.getSetOfMaps());
+        assertEquals(Map.of("street", "Elm", "zip", 42), targets.getRawMap());
+        assertEquals("{street:'Elm',zip:42}", targets.getCs().toString());
+
+        // textFieldValue edge cases: null field, bigint field, list<time> -> Map<String, Map<String, String>>,
+        // map<text, time> -> Map<String, List<String>>, time -> Map<String, Integer> and Map<String, List<String>>.
+        final UserType mixed = userType(REGISTRY, "mixed_text_field", "empty", DataType.text(), "big", DataType.bigint(), "t", DataType.time(), "lt",
+                DataType.list(DataType.time()), "mt", DataType.map(DataType.text(), DataType.time()), "li", DataType.list(DataType.cint()), "mbt",
+                DataType.map(DataType.bigint(), DataType.time()));
+        final UDTValue mixedVal = mixed.newValue()
+                .setToNull("empty")
+                .setLong("big", 99L)
+                .setTime("t", NANOS)
+                .setList("lt", List.of(NANOS))
+                .setMap("mt", Map.of("k", NANOS))
+                .setList("li", List.of(1, 2))
+                .setMap("mbt", Map.of(7L, NANOS));
+
+        final Row strMapRow = row(definitions(mixed, "strMap"), mixedVal);
+        final Map<String, String> asStrMap = CassandraExecutor.toEntity(strMapRow, UdtEdgeTargetsBean.class).getStrMap();
+        assertNull(asStrMap.get("empty"));
+        assertEquals("99", asStrMap.get("big"));
+        assertEquals("01:02:03", asStrMap.get("t"));
+
+        // untypedStructValue with map<bigint, time> and list<int>.
+        final Row objMapRow = row(definitions(mixed, "objMap"), mixedVal);
+        final Map<String, Object> asObjMap = CassandraExecutor.toEntity(objMapRow, UdtEdgeTargetsBean.class).getObjMap();
+        assertEquals(Map.of(7L, LocalTime.ofNanoOfDay(NANOS)), asObjMap.get("mbt"));
+        assertEquals(List.of(1, 2), asObjMap.get("li"));
+
+        // textFieldValue with non-matching container targets (list<time> -> Map<String, Map<String, String>>, map<text, time> -> Map<String, List<String>>).
+        final UserType ltOnly = userType(REGISTRY, "lt_only", "lt", DataType.list(DataType.time()));
+        assertThrows(RuntimeException.class, () -> CassandraExecutor
+                .toEntity(row(definitions(ltOnly, "mapOfMaps"), ltOnly.newValue().setList("lt", List.of(NANOS))), UdtEdgeTargetsBean.class));
+
+        final UserType mtOnly = userType(REGISTRY, "mt_only", "mt", DataType.map(DataType.text(), DataType.time()));
+        final Map<String, List<String>> mtToList = CassandraExecutor
+                .toEntity(row(definitions(mtOnly, "mapOfLists"), mtOnly.newValue().setMap("mt", Map.of("k", NANOS))), UdtEdgeTargetsBean.class)
+                .getMapOfLists();
+        assertEquals(1, mtToList.get("mt").size());
+
+        final UserType timeOnly = userType(REGISTRY, "time_only", "t", DataType.time());
+        final Map<String, List<String>> timeToList = CassandraExecutor
+                .toEntity(row(definitions(timeOnly, "mapOfLists"), timeOnly.newValue().setTime("t", NANOS)), UdtEdgeTargetsBean.class)
+                .getMapOfLists();
+        assertEquals(List.of("01:02:03"), timeToList.get("t"));
+
+        // textFieldValue L2203, L2208, L2215 mismatched cqlType / container combinations.
+        final UDTValue mockCollForTime = mock(UDTValue.class);
+        when(mockCollForTime.getType()).thenReturn(timeOnly);
+        when(mockCollForTime.getObject(0)).thenReturn(List.of("a"));
+        assertEquals(Map.of("t", List.of("a")),
+                CassandraExecutor.toEntity(row(definitions(timeOnly, "mapOfLists"), mockCollForTime), UdtEdgeTargetsBean.class).getMapOfLists());
+
+        final UDTValue mockMapForTime = mock(UDTValue.class);
+        when(mockMapForTime.getType()).thenReturn(timeOnly);
+        when(mockMapForTime.getObject(0)).thenReturn(Map.of("k", "v"));
+        assertEquals(Map.of("t", Map.of("k", "v")),
+                CassandraExecutor.toEntity(row(definitions(timeOnly, "mapOfMaps"), mockMapForTime), UdtEdgeTargetsBean.class).getMapOfMaps());
+
+        final UDTValue mockLongForListTime = mock(UDTValue.class);
+        when(mockLongForListTime.getType()).thenReturn(ltOnly);
+        when(mockLongForListTime.getObject(0)).thenReturn(NANOS);
+        assertEquals(Map.of("lt", List.of(String.valueOf(NANOS))),
+                CassandraExecutor.toEntity(row(definitions(ltOnly, "mapOfLists"), mockLongForListTime), UdtEdgeTargetsBean.class).getMapOfLists());
+
+        assertThrows(RuntimeException.class,
+                () -> CassandraExecutor.toEntity(row(definitions(timeOnly, "mapOfMaps"), timeOnly.newValue().setTime("t", NANOS)), UdtEdgeTargetsBean.class));
+
+        // Mocked UDTValue with non-Long decoded value for a time field (e.g. from a custom LocalTime codec) and null getCodecRegistry().
+        final UDTValue mockTimeUdt = mock(UDTValue.class);
+        when(mockTimeUdt.getType()).thenReturn(timeOnly);
+        when(mockTimeUdt.getObject(0)).thenReturn(LocalTime.of(1, 2, 3));
+        assertEquals(Map.of("t", "01:02:03"),
+                CassandraExecutor.toEntity(row(definitions(timeOnly, "strMap"), mockTimeUdt), UdtEdgeTargetsBean.class).getStrMap());
+        assertEquals(Map.of("t", List.of("01:02:03")),
+                CassandraExecutor.toEntity(row(definitions(timeOnly, "mapOfLists"), mockTimeUdt), UdtEdgeTargetsBean.class).getMapOfLists());
+
+        final UDTValue mockListUdt = mock(UDTValue.class);
+        final UserType listAddrType = userType(REGISTRY, "list_addr_null_reg", "items", DataType.list(ADDR, true));
+        when(mockListUdt.getType()).thenReturn(listAddrType);
+        when(mockListUdt.getObject(0)).thenReturn(Arrays.asList(sample, null));
+        final Map<String, String> cqlLitMap = CassandraExecutor.toEntity(row(definitions(listAddrType, "strMap"), mockListUdt), UdtEdgeTargetsBean.class)
+                .getStrMap();
+        assertTrue(cqlLitMap.get("items").contains("Elm"));
+
+        // timeOfDayElements and holdsDriverStructValues with a registered UDTCodec (non-driver UDT values in maps).
+        final CodecRegistry codecReg = new CodecRegistry();
+        final UserType regAddr = userType(codecReg, "addr_codec", "a", DataType.cint(), "b", DataType.text());
+        codecReg.register(UDTCodec.create(regAddr, UdtAddr.class));
+        final UserType nestedMapUdt = userType(codecReg, "nested_map_udt", "m1", DataType.map(DataType.bigint(), DataType.map(DataType.time(), regAddr, true)),
+                "m2", DataType.map(DataType.text(), regAddr, true), "m3", DataType.map(regAddr, DataType.text(), true));
+        final UDTValue mockNested = mock(UDTValue.class);
+        when(mockNested.getType()).thenReturn(nestedMapUdt);
+        when(mockNested.getObject(0)).thenReturn(Map.of(5L, Map.of(NANOS, new UdtAddr(1, "x"))));
+        when(mockNested.getObject(1)).thenReturn(Map.of("k", new UdtAddr(2, "y")));
+        when(mockNested.getObject(2)).thenReturn(Map.of(new UdtAddr(3, "z"), "v"));
+        final Map<String, String> codecStrMap = CassandraExecutor.toEntity(row(definitions(nestedMapUdt, "strMap"), mockNested), UdtEdgeTargetsBean.class)
+                .getStrMap();
+        assertTrue(codecStrMap.get("m1").contains("01:02:03"), codecStrMap.get("m1"));
+        assertTrue(codecStrMap.get("m2").contains("y"), codecStrMap.get("m2"));
+        assertTrue(codecStrMap.get("m3").contains("z"), codecStrMap.get("m3"));
+    }
+
+    @Test
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    void setUdtFieldNativeFallbackTupleAndCodecParseEdgeCases() throws Throwable {
+        // Setting a text field with a UDTValue or TupleValue hits L5299 false arms.
+        final UserType textUdt = userType(REGISTRY, "text_only_udt", "s", DataType.text());
+        assertThrows(CodecNotFoundException.class, () -> setUdtField(textUdt, textUdt.newValue(), "s", addr("Main", 1)));
+        assertThrows(CodecNotFoundException.class, () -> setUdtField(textUdt, textUdt.newValue(), "s", INT_TEXT.newValue(1, "a")));
+
+        // setNativeField with mocked UDTValue (udtRegistry == null) hits L5368 false.
+        final UserType nestedType = userType(REGISTRY, "nested_native", "a", ADDR);
+        final UDTValue mockTarget = mock(UDTValue.class);
+        setUdtField(nestedType, mockTarget, "a", addr("Main", 1));
+        verify(mockTarget).setUDTValue(0, addr("Main", 1));
+
+        // setNativeField and setUdtFieldFallback with mocked CodecRegistry throwing CodecNotFoundException.
+        final CodecRegistry missingReg = mock(CodecRegistry.class);
+        final UserType mockRegNested = userType(missingReg, "mock_reg_nested", "a", ADDR, "b", DataType.blob(), "i", DataType.inet(), "s", DataType.text());
+        when(missingReg.codecFor(org.mockito.ArgumentMatchers.any(DataType.class), org.mockito.ArgumentMatchers.any(Object.class)))
+                .thenThrow(new CodecNotFoundException("missing", DataType.blob(), null));
+        when(missingReg.codecFor(ADDR, UDTValue.class)).thenReturn(TypeCodec.userType(ADDR));
+        when(missingReg.codecFor(DataType.blob(), ByteBuffer.class)).thenReturn(TypeCodec.blob());
+        when(missingReg.codecFor(DataType.inet(), InetAddress.class)).thenReturn(TypeCodec.inet());
+
+        final UDTValue regVal = mockRegNested.newValue();
+        setUdtField(mockRegNested, regVal, "a", addr("Main", 1));
+        assertEquals(addr("Main", 1), regVal.getUDTValue("a"));
+
+        setUdtField(mockRegNested, regVal, "b", ByteBuffer.wrap(new byte[] { 1, 2 }));
+        assertEquals(ByteBuffer.wrap(new byte[] { 1, 2 }), regVal.getBytes("b"));
+
+        final InetAddress loopback = InetAddress.getByName("127.0.0.1");
+        setUdtField(mockRegNested, regVal, "i", loopback);
+        assertEquals(loopback, regVal.getInet("i"));
+
+        assertThrows(CodecNotFoundException.class, () -> setUdtField(mockRegNested, regVal, "s", loopback));
+
+        // udtFieldCodec rethrows NullPointerException when value is neither Collection nor Map, and wraps it for Collection/Map (L5574).
+        final CodecRegistry npeReg = mock(CodecRegistry.class);
+        when(npeReg.codecFor(org.mockito.ArgumentMatchers.any(DataType.class), org.mockito.ArgumentMatchers.any(Object.class)))
+                .thenThrow(new NullPointerException("boom"));
+        final UserType npeUdt = userType(npeReg, "npe_udt", "s", DataType.text());
+        assertThrows(NullPointerException.class, () -> setUdtField(npeUdt, npeUdt.newValue(), "s", "scalar"));
+        assertThrows(CodecNotFoundException.class, () -> setUdtField(npeUdt, npeUdt.newValue(), "s", List.of(1)));
+        assertThrows(CodecNotFoundException.class, () -> setUdtField(npeUdt, npeUdt.newValue(), "s", Map.of("k", 1)));
+
+        // toDriverStructValue with null element in list<frozen<addr>>, non-TupleValue in list<tuple>, and shorter tuple with codec.
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            fixture.columns(DataType.list(ADDR, true), "addrs", "id");
+            final List<Object> withNull = Arrays.asList(mapOf("street", "s", "zip", 1), null);
+            fixture.executor.prepareStatement(POSITIONAL, withNull, 1);
+            assertEquals(2, ((List<?>) fixture.values.get(fixture.values.size() - 1)[0]).size());
+
+            fixture.columns(DataType.list(INT_TEXT), "tuples", "id");
+            fixture.executor.prepareStatement(POSITIONAL, List.of("not-a-tuple"), 1);
+            assertEquals(List.of("not-a-tuple"), fixture.values.get(fixture.values.size() - 1)[0]);
+        }
+
+        // Shorter tuple accepted by a registered tuple codec hits L5621 acceptsRegistration == true.
+        final CodecRegistry tupleReg = new CodecRegistry();
+        final TupleType expectedTuple = TupleType.of(ProtocolVersion.V4, tupleReg, DataType.cint(), DataType.text());
+        final TupleType shortTuple = TupleType.of(ProtocolVersion.V4, tupleReg, DataType.cint());
+        tupleReg.register(new TypeCodec<TupleValue>(expectedTuple, TupleValue.class) {
+            @Override
+            public ByteBuffer serialize(final TupleValue value, final ProtocolVersion protocolVersion) {
+                return TypeCodec.tuple(expectedTuple).serialize(expectedTuple.newValue(value.getInt(0), "reg"), protocolVersion);
+            }
+
+            @Override
+            public TupleValue deserialize(final ByteBuffer bytes, final ProtocolVersion protocolVersion) {
+                return TypeCodec.tuple(expectedTuple).deserialize(bytes, protocolVersion);
+            }
+
+            @Override
+            public TupleValue parse(final String value) {
+                return TypeCodec.tuple(expectedTuple).parse(value);
+            }
+
+            @Override
+            public String format(final TupleValue value) {
+                return TypeCodec.tuple(expectedTuple).format(value);
+            }
+        });
+        try (CassandraTestFixture fixture = new CassandraTestFixture(tupleReg)) {
+            fixture.columns(DataType.list(expectedTuple), "tuples", "id");
+            final TupleValue shortVal = shortTuple.newValue(7);
+            fixture.executor.prepareStatement(POSITIONAL, List.of(shortVal), 1);
+            verify(fixture.statements.get(fixture.statements.size() - 1)).set(org.mockito.ArgumentMatchers.eq(0),
+                    org.mockito.ArgumentMatchers.eq(List.of(shortVal)), org.mockito.ArgumentMatchers.any(TypeCodec.class));
+        }
+
+        // UDTCodec bean with missing field (property == null at L6084) and UDTCodec.parse null/empty/"NULL"/valid (L6246).
+        final UDTCodec<PartialStreetBean> partialCodec = UDTCodec.create(ADDR, PartialStreetBean.class);
+        final PartialStreetBean partial = new PartialStreetBean();
+        partial.setStreet("OnlyStreet");
+        final UDTValue serialized = partialCodec.serialize(partial);
+        assertEquals("OnlyStreet", serialized.getString("street"));
+        assertTrue(serialized.isNull("zip"));
+
+        assertNull(partialCodec.parse(null));
+        assertNull(partialCodec.parse(""));
+        assertNull(partialCodec.parse("NULL"));
+        assertNull(partialCodec.parse("null"));
+        assertEquals("Parsed", partialCodec.parse("{street:'Parsed',zip:9}").getStreet());
+    }
+
     // ---- Forked JVM probe for time-zone changes ----
 
     public static final class ZoneChangeProbe {
@@ -3273,6 +3523,85 @@ public class CassandraUdtMappingTest extends TestBase {
 
         public void setFields(final Map<String, Map<String, String>> fields) {
             this.fields = fields;
+        }
+    }
+
+    @SuppressWarnings("rawtypes")
+    public static class UdtEdgeTargetsBean {
+        private Set<Map<String, Object>> setOfMaps;
+        private Map rawMap;
+        private CharSequence cs;
+        private Map<String, String> strMap;
+        private Map<String, Object> objMap;
+        private Map<String, Map<String, String>> mapOfMaps;
+        private Map<String, List<String>> mapOfLists;
+
+        public Set<Map<String, Object>> getSetOfMaps() {
+            return setOfMaps;
+        }
+
+        public void setSetOfMaps(final Set<Map<String, Object>> setOfMaps) {
+            this.setOfMaps = setOfMaps;
+        }
+
+        public Map getRawMap() {
+            return rawMap;
+        }
+
+        public void setRawMap(final Map rawMap) {
+            this.rawMap = rawMap;
+        }
+
+        public CharSequence getCs() {
+            return cs;
+        }
+
+        public void setCs(final CharSequence cs) {
+            this.cs = cs;
+        }
+
+        public Map<String, String> getStrMap() {
+            return strMap;
+        }
+
+        public void setStrMap(final Map<String, String> strMap) {
+            this.strMap = strMap;
+        }
+
+        public Map<String, Object> getObjMap() {
+            return objMap;
+        }
+
+        public void setObjMap(final Map<String, Object> objMap) {
+            this.objMap = objMap;
+        }
+
+        public Map<String, Map<String, String>> getMapOfMaps() {
+            return mapOfMaps;
+        }
+
+        public void setMapOfMaps(final Map<String, Map<String, String>> mapOfMaps) {
+            this.mapOfMaps = mapOfMaps;
+        }
+
+        public Map<String, List<String>> getMapOfLists() {
+            return mapOfLists;
+        }
+
+        public void setMapOfLists(final Map<String, List<String>> mapOfLists) {
+            this.mapOfLists = mapOfLists;
+        }
+    }
+
+    public static class PartialStreetBean {
+        private String street;
+
+        public String getStreet() {
+            return street;
+        }
+
+        public void setStreet(final String street) {
+            this.street = street;
         }
     }
 }

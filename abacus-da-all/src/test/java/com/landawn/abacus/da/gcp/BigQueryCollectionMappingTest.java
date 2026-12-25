@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -537,6 +538,179 @@ public class BigQueryCollectionMappingTest extends BigQueryExecutorTestSupport {
         return stringRow(values);
     }
 
+    @Test
+    public void nameRejectedElementHandlesNonContainerMapAndCollectionCleanDiagnosis() throws Exception {
+        // Non-collection, non-map target throwing NPE during decodeJson -> nameRejectedElement returns e directly (L3663)
+        final FieldList jsonField = FieldList.of(Field.of("payload", StandardSQLTypeName.JSON));
+        final FieldValueList beanRow = FieldValueList.of(List.of(verifyCell("{\"x\":\"boom\"}")), jsonField);
+        fixBqStubResult(jsonField, beanRow);
+        assertThrows(NullPointerException.class, () -> executor.queryForSingleValue(ExplodingRecord.class, "SELECT payload FROM t"));
+
+        // Map diagnosis via readStructValue -> valueOfJson -> decodeJson where second instance accepts every entry so map loop finishes cleanly (L3674, L3684)
+        RejectFirstInstanceMap.armed = true;
+        final FieldList structMapField = FieldList.of(fixBq2Struct("values", FieldList.of(Field.of("a", StandardSQLTypeName.STRING))));
+        final FieldValueList structMapRow = FieldValueList.of(List.of(fixBqRecord(verifyCell("ok"))), structMapField);
+        try {
+            assertThrows(NullPointerException.class, () -> BigQueryExecutor.toEntity(structMapField, structMapRow, RejectFirstMapHolder.class));
+        } finally {
+            RejectFirstInstanceMap.armed = false;
+        }
+
+        // Collection diagnosis via decodeClassValue -> decodeJson where second instance accepts every element so collection loop finishes cleanly (L3689, L3702)
+        RejectFirstInstanceList.armed = true;
+        final FieldValueList listRow = FieldValueList.of(List.of(verifyCell("[\"a\",\"b\"]")), jsonField);
+        fixBqStubResult(jsonField, listRow);
+        try {
+            assertThrows(NullPointerException.class, () -> executor.queryForSingleValue(RejectFirstInstanceList.class, "SELECT payload FROM t"));
+        } finally {
+            RejectFirstInstanceList.armed = false;
+        }
+    }
+
+    @Test
+    public void rowMapAndCollectionEdgeCasesCoverNullMapCustomIaeAndSingleElementCopyOnWriteSet() {
+        // Empty row with null mapSupplier -> map == null at L4317
+        assertNull(BigQueryExecutor.toMap(FieldList.of(), FieldValueList.of(List.of()), n -> null));
+
+        // Non-empty row with null mapSupplier -> map == null at L4345
+        final FieldList oneField = FieldList.of(Field.of("a", StandardSQLTypeName.STRING));
+        final FieldValueList oneRow = FieldValueList.of(List.of(verifyCell("v")), oneField);
+        assertThrows(NullPointerException.class, () -> BigQueryExecutor.toMap(oneField, oneRow, n -> null));
+
+        // Non-BiMap throwing IllegalArgumentException preserves the original exception (L4345)
+        final IllegalArgumentException customIae = new IllegalArgumentException("custom-reject");
+        final IllegalArgumentException thrown = assertThrows(IllegalArgumentException.class,
+                () -> BigQueryExecutor.toMap(oneField, oneRow, n -> new LinkedHashMap<>() {
+                    private static final long serialVersionUID = 1L;
+
+                    @Override
+                    public Object put(final String key, final Object value) {
+                        throw customIae;
+                    }
+                }));
+        assertTrue(thrown == customIae);
+
+        // CopyOnWriteArraySet with 1 element (values.size() <= 1 at L4358)
+        final CopyOnWriteArraySet<?> singleSet = BigQueryExecutor.toList(result(stringRow("only")), CopyOnWriteArraySet.class).getFirst();
+        assertEquals(Set.of("only"), singleSet);
+    }
+
+    @Test
+    public void repeatedCollectionEdgePathsCoverRecordCellsBareNumbersNullsAndSchemalessReads() throws Exception {
+        // REPEATED STRUCT mapped to List<Iterable<Long>> with a RECORD cell (L2338)
+        final Field repStruct = verifyRepeatedStruct("values", FieldList.of(Field.of("n", StandardSQLTypeName.INT64)));
+        assertThrows(IllegalArgumentException.class, () -> read(repStruct, fixBqRepeated(fixBqRecord(verifyCell("1"))), IterableListHolder.class));
+
+        // REPEATED TIMESTAMP with a 1-field RECORD cell carrying attached schema -> decodeRepeatedElement isRecordCell (L3744)
+        final FieldList tsSchema = FieldList.of(Field.of("t", StandardSQLTypeName.TIMESTAMP));
+        final FieldValueList tsRecord = FieldValueList.of(List.of(verifyCell("1700000000")), tsSchema);
+        final Field repTs = fixBqRepeatedField("values", StandardSQLTypeName.TIMESTAMP);
+        final InstantListHolder tsHolder = read(repTs, FieldValue.of(Attribute.REPEATED, List.of(FieldValue.of(Attribute.RECORD, tsRecord))),
+                InstantListHolder.class);
+        assertEquals(List.of(Instant.ofEpochSecond(1_700_000_000L)), tsHolder.values());
+
+        // REPEATED FLOAT64 and INT64 into List<Number> with bare Strings ("NaN", "1.5", "42") and null (L2354, L2363)
+        final Field repFloat = fixBqRepeatedField("values", StandardSQLTypeName.FLOAT64);
+        final NumberListHolder floats = read(repFloat, FieldValue.of(Attribute.REPEATED, Arrays.asList("NaN", "1.5", null)), NumberListHolder.class);
+        assertTrue(Double.isNaN(floats.values().get(0).doubleValue()));
+        assertEquals(1.5, floats.values().get(1).doubleValue());
+        assertNull(floats.values().get(2));
+
+        final Field repInt = fixBqRepeatedField("values", StandardSQLTypeName.INT64);
+        final NumberListHolder ints = read(repInt, FieldValue.of(Attribute.REPEATED, Arrays.asList("42", null)), NumberListHolder.class);
+        assertEquals(42L, ints.values().get(0).longValue());
+        assertNull(ints.values().get(1));
+
+        // REPEATED STRUCT into List<Visit> starting with null element before a Visit (L2320)
+        final Field repVisit = verifyRepeatedStruct("values", FieldList.of(Field.of("city", StandardSQLTypeName.STRING)));
+        final Visit readyVisit = new Visit();
+        readyVisit.setCity("LA");
+        final VisitListHolder visits = read(repVisit, FieldValue.of(Attribute.REPEATED, Arrays.asList(null, readyVisit)), VisitListHolder.class);
+        assertNull(visits.values().get(0));
+        assertEquals("LA", visits.values().get(1).getCity());
+
+        // List<FieldValueList> on RECORD with null element, on STRING field, and schema-less with invalid element (L2289, L2345-L2346)
+        final FieldValueList oneRec = FieldValueList.of(List.of(verifyCell("7")), FieldList.of(Field.of("n", StandardSQLTypeName.INT64)));
+        final RawRecordListHolder rawRecs = read(repStruct, FieldValue.of(Attribute.REPEATED, Arrays.asList(FieldValue.of(Attribute.RECORD, oneRec), null)),
+                RawRecordListHolder.class);
+        assertEquals(oneRec, rawRecs.values().get(0));
+        assertNull(rawRecs.values().get(1));
+
+        final Field repStr = fixBqRepeatedField("values", StandardSQLTypeName.STRING);
+        assertThrows(RuntimeException.class, () -> read(repStr, fixBqRepeated(verifyCell("x")), RawRecordListHolder.class));
+
+        // REPEATED without subFields into List<Map<String, Object>> (L2154, L2162, L2407), List<List<String>> (L2161, L2394), empty REPEATED STRUCT (L2502), Holder<List<Long>> with null (L2533, L2535)
+        final FieldValueList attachedRec = FieldValueList.of(List.of(verifyCell("hello")), FieldList.of(Field.of("k", StandardSQLTypeName.STRING)));
+        assertThrows(RuntimeException.class,
+                () -> read(repStr, FieldValue.of(Attribute.REPEATED, List.of(FieldValue.of(Attribute.RECORD, attachedRec))), MapListHolder.class));
+
+        final NestedStringListHolder nestedLists = read(repStr, FieldValue.of(Attribute.REPEATED, List.of(FieldValue.of(Attribute.RECORD, attachedRec))),
+                NestedStringListHolder.class);
+        assertEquals(List.of(List.of("hello")), nestedLists.values());
+
+        assertEquals(List.of(), read(repStruct, FieldValue.of(Attribute.REPEATED, List.of()), NestedLongListHolder.class).values());
+        final HolderListHolder holderLists = read(repStruct, FieldValue.of(Attribute.REPEATED, Arrays.asList(null, verifyCell(null))), HolderListHolder.class);
+        assertEquals(Arrays.asList(null, null), holderLists.values());
+
+        // Schema-less REPEATED (field == null) -> List<byte[]> (L2373), List<Long> (L3729), List<FieldValueList> invalid (L2346), ArrayDeque with null (L2417), RECORD cell (L2162)
+        when(mockTableResult.getSchema()).thenReturn(null);
+        when(mockTableResult.getTotalRows()).thenReturn(1L);
+        when(mockBigQuery.query(any(QueryJobConfiguration.class))).thenReturn(mockTableResult);
+
+        final FieldValueList schemalessBytes = FieldValueList.of(List.of(FieldValue.of(Attribute.REPEATED, List.of(new byte[] { 1, 2 }))));
+        when(mockTableResult.getValues()).thenReturn(List.of(schemalessBytes));
+        assertArrayEquals(new byte[] { 1, 2 }, executor.queryForSingleValue(byte[][].class, "SELECT x FROM t").orElseThrow()[0]);
+
+        final FieldValueList schemalessLongs = FieldValueList.of(List.of(fixBqRepeated(verifyCell("5"), verifyCell("6"))));
+        when(mockTableResult.getValues()).thenReturn(List.of(schemalessLongs));
+        assertEquals(List.of("5", "6"), executor.queryForSingleValue(List.class, "SELECT x FROM t").orElseThrow());
+
+        final FieldValueList schemalessDequeNull = FieldValueList.of(List.of(fixBqRepeated(verifyCell("a"), verifyCell(null))));
+        when(mockTableResult.getValues()).thenReturn(List.of(schemalessDequeNull));
+        assertThrows(IllegalArgumentException.class, () -> executor.queryForSingleValue(ArrayDeque.class, "SELECT x FROM t"));
+
+        final FieldValueList schemalessInvalidRec = FieldValueList.of(List.of(FieldValue.of(Attribute.REPEATED, List.of("not-a-record"))));
+        when(mockTableResult.getValues()).thenReturn(List.of(schemalessInvalidRec));
+        assertThrows(IllegalArgumentException.class, () -> executor.queryForSingleValue(FieldValueList[].class, "SELECT x FROM t"));
+
+        // Schema-less REPEATED -> List<byte[]> via ByteBufferList (L2373), String[] with RECORD (L2154), IterableLongList error (L2849)
+        final FieldValueList schemalessWithRecord = FieldValueList
+                .of(List.of(FieldValue.of(Attribute.REPEATED, List.of(FieldValue.of(Attribute.RECORD, attachedRec)))));
+        when(mockTableResult.getValues()).thenReturn(List.of(schemalessWithRecord));
+        assertArrayEquals(new Object[] { "hello" }, (Object[]) executor.queryForSingleValue(List.class, "SELECT x FROM t").orElseThrow().getFirst());
+        assertArrayEquals(new String[] { "{\"k\": \"hello\"}" }, executor.queryForSingleValue(String[].class, "SELECT x FROM t").orElseThrow());
+
+        when(mockTableResult.getValues()).thenReturn(List.of(schemalessBytes));
+        final ByteBufferList bbList = executor.queryForSingleValue(ByteBufferList.class, "SELECT x FROM t").orElseThrow();
+        assertEquals(1, bbList.size());
+        assertEquals(2, bbList.getFirst().remaining());
+
+        final FieldValueList schemalessBadIter = FieldValueList.of(List.of(FieldValue.of(Attribute.REPEATED, List.of("not-an-iterable"))));
+        when(mockTableResult.getValues()).thenReturn(List.of(schemalessBadIter));
+        assertThrows(IllegalArgumentException.class, () -> executor.queryForSingleValue(IterableLongList.class, "SELECT x FROM t"));
+
+        // REPEATED STRING into BufferBean[], NumberBean[], LinkedList-backed String[] (L2415-L2416), and REPEATED RECORD without subFields (L2502)
+        final BufferBeanArrayHolder bba = read(repStr, fixBqRepeated(verifyCell("{\"buf\":\"AQI=\"}")), BufferBeanArrayHolder.class);
+        assertEquals(1, bba.values().length);
+        assertEquals(2, bba.values()[0].buf().remaining());
+
+        final NumberBeanArrayHolder nba = read(repStr, fixBqRepeated(verifyCell("{\"n\":123}")), NumberBeanArrayHolder.class);
+        assertEquals(1, nba.values().length);
+        assertEquals(123, nba.values()[0].n().intValue());
+
+        final java.util.LinkedList<FieldValue> linked = new java.util.LinkedList<>(List.of(verifyCell("x"), verifyCell("y")));
+        assertArrayEquals(new String[] { "x", "y" }, read(repStr, FieldValue.of(Attribute.REPEATED, linked), StringArrayHolder.class).values());
+
+        // isDecodedElementClass false arms on TIME/DATE/RANGE (L3729) and toMap on REPEATED JSON -> isTypedJsonTarget(null) (L3926)
+        assertEquals(List.of("12:00:00"), repeated("values", StandardSQLTypeName.TIME, StringListHolder.class, "12:00:00").values());
+        assertEquals(List.of("2024-01-02"), repeated("values", StandardSQLTypeName.DATE, StringListHolder.class, "2024-01-02").values());
+        assertEquals(List.of("[1, 2)"), repeated("values", StandardSQLTypeName.RANGE, ObjectListHolder.class, "[1, 2)").values());
+
+        final FieldList repJsonFields = FieldList.of(fixBqRepeatedField("j", StandardSQLTypeName.JSON));
+        final FieldValueList repJsonRow = FieldValueList.of(List.of(fixBqRepeated(verifyCell("null"), verifyCell("1"))), repJsonFields);
+        assertEquals(List.of("null", "1"), BigQueryExecutor.toMap(repJsonFields, repJsonRow).get("j"));
+    }
+
     private static FieldValueList stringRow(final String... values) {
         final List<Field> fields = new ArrayList<>();
         final List<FieldValue> cells = new ArrayList<>();
@@ -728,5 +902,124 @@ public class BigQueryCollectionMappingTest extends BigQueryExecutorTestSupport {
     }
 
     public record Scalars(Long id, int count, String name, Boolean active, Timestamp at, Object raw, List<Long> longs) {
+    }
+
+    public record ExplodingRecord(String x, java.nio.ByteBuffer buf) {
+        public ExplodingRecord {
+            if ("boom".equals(x)) {
+                throw new NullPointerException("ctor-npe");
+            }
+        }
+    }
+
+    public record StringConcurrentMap(ConcurrentHashMap<String, String> values) {
+    }
+
+    public static class RejectFirstInstanceList<E> extends ArrayList<E> {
+        private static final long serialVersionUID = 1L;
+        static boolean armed;
+        private final boolean reject;
+
+        public RejectFirstInstanceList() {
+            if (armed) {
+                armed = false;
+                reject = true;
+            } else {
+                reject = false;
+            }
+        }
+
+        @Override
+        public boolean add(final E e) {
+            if (reject) {
+                throw new NullPointerException("first-instance-reject");
+            }
+            return super.add(e);
+        }
+    }
+
+    public record RejectFirstListHolder(RejectFirstInstanceList<String> values) {
+    }
+
+    public record IterableListHolder(List<Iterable<Long>> values) {
+    }
+
+    public record InstantListHolder(List<Instant> values) {
+    }
+
+    public record NumberListHolder(List<Number> values) {
+    }
+
+    public record VisitListHolder(List<Visit> values) {
+    }
+
+    public record RawRecordListHolder(List<FieldValueList> values) {
+    }
+
+    public record MapListHolder(List<Map<String, Object>> values) {
+    }
+
+    public record NestedStringListHolder(List<List<String>> values) {
+    }
+
+    public record NestedLongListHolder(List<List<Long>> values) {
+    }
+
+    public record HolderListHolder(List<com.landawn.abacus.util.Holder<List<Long>>> values) {
+    }
+
+    public static class RejectFirstInstanceMap<K, V> extends LinkedHashMap<K, V> {
+        private static final long serialVersionUID = 1L;
+        static boolean armed;
+        private final boolean reject;
+
+        public RejectFirstInstanceMap() {
+            if (armed) {
+                armed = false;
+                reject = true;
+            } else {
+                reject = false;
+            }
+        }
+
+        @Override
+        public V put(final K key, final V value) {
+            if (reject) {
+                throw new NullPointerException("first-map-instance-reject");
+            }
+            return super.put(key, value);
+        }
+    }
+
+    public record RejectFirstMapHolder(RejectFirstInstanceMap<String, String> values) {
+    }
+
+    public static class ByteBufferList extends ArrayList<java.nio.ByteBuffer> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public static class IterableLongList extends ArrayList<Iterable<Long>> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public record BufferBean(java.nio.ByteBuffer buf) {
+    }
+
+    public record BufferBeanArrayHolder(BufferBean[] values) {
+    }
+
+    public record NumberBean(Number n) {
+    }
+
+    public record NumberBeanArrayHolder(NumberBean[] values) {
+    }
+
+    public record StringArrayHolder(String[] values) {
+    }
+
+    public record StringListHolder(List<String> values) {
+    }
+
+    public record ObjectListHolder(List<Object> values) {
     }
 }

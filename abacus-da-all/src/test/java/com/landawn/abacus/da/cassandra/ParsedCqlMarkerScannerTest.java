@@ -152,6 +152,34 @@ public class ParsedCqlMarkerScannerTest extends TestBase {
         assertEquals(0, ParsedCql.parse("UPDATE t SET u = {and:5} WHERE k = 1").parameterCount());
     }
 
+    @Test
+    public void dataOperationBoundariesAndWordStartsCoverQuotesDollarsAndColons() {
+        assertEquals(0, ParsedCql.parse("SELECT").parameterCount());
+        assertEquals(0, ParsedCql.parse("SELECT\"col\" FROM t").parameterCount());
+        assertEquals(0, ParsedCql.parse("SELECT'lit' FROM t").parameterCount());
+        assertEquals(0, ParsedCql.parse("SELECT$$lit$$ FROM t").parameterCount());
+        assertEquals(1, ParsedCql.parse("SELECT:x FROM t").parameterCount());
+        // Non-SELECT keyword immediately followed by ':' is not treated as a data operation.
+        assertEquals(0, ParsedCql.parse("INSERT:x").parameterCount());
+        assertEquals(0, ParsedCql.parse("SELECTx FROM t WHERE a = :x").parameterCount());
+
+        // markerBoundary branches: after single quote, double quote, single dot, colon outside map value
+        assertParsed("SELECT 'a':x FROM t", "SELECT 'a'? FROM t", "x");
+        assertParsed("SELECT \"a\":x FROM t", "SELECT \"a\"? FROM t", "x");
+        assertEquals(0, ParsedCql.parse("SELECT a.:x FROM t").parameterCount());
+        assertParsed("SELECT * FROM t WHERE a = :x AND b = 'c'", "SELECT * FROM t WHERE a = ? AND b = 'c'", "x");
+        assertEquals(1, ParsedCql.parse("SELECT a::text FROM t WHERE id = :id").parameterCount());
+
+        // startsWord branches: double quote, single dollar vs double dollar before value keyword
+        assertParsed("SELECT * FROM t WHERE k BETWEEN \"a\"AND:b", "SELECT * FROM t WHERE k BETWEEN \"a\"AND?", "b");
+        assertEquals(0, ParsedCql.parse("SELECT * FROM t WHERE k = $AND:b").parameterCount());
+
+        // entryStart branches: underscore, double-quote, letter, and non-identifier digit; map value ":: " vs "::}"
+        assertParsed("UPDATE t SET m = {:_k: 1} WHERE id = 1", "UPDATE t SET m = {?: 1} WHERE id = 1", "_k");
+        assertParsed("UPDATE t SET m = {a:: } WHERE id = :id", "UPDATE t SET m = {a:: } WHERE id = ?", "id");
+        assertParsed("UPDATE t SET m = {a::} WHERE id = :id", "UPDATE t SET m = {a::} WHERE id = ?", "id");
+    }
+
     // ---- Native markers in map/UDT/set literals ({...}), tuples & operators ----
 
     @Test

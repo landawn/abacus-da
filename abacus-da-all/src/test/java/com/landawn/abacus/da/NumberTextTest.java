@@ -75,6 +75,7 @@ class NumberTextTest {
     @Test
     void scientificDecimalsWithHighPrecisionStayExact() {
         assertEquals(new BigDecimal("1234567890123456789e-5"), NumberText.parse("1234567890123456789e-5"));
+        assertEquals(new BigDecimal("1234567890123456789E-5"), NumberText.parse("1234567890123456789E-5"));
         assertEquals(1.5d, NumberText.parse("1.5"));
     }
 

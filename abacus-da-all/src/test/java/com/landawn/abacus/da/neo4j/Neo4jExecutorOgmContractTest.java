@@ -214,6 +214,31 @@ public class Neo4jExecutorOgmContractTest {
         assertEquals(MappingContext.class.getDeclaredField("primaryIdToNativeId"), lookup.invoke(null, "primaryIdToNativeId", "sessions are not pooled"));
     }
 
+    @Test
+    public void contextMapsWarningsAreSkippedWhenWarnLoggingIsDisabled() throws Exception {
+        final java.util.logging.Logger julLogger = java.util.logging.Logger.getLogger(Neo4jExecutor.class.getName());
+        final java.util.logging.Level previous = julLogger.getLevel();
+        julLogger.setLevel(java.util.logging.Level.SEVERE);
+        try {
+            assertFalse(com.landawn.abacus.logging.LoggerFactory.getLogger(Neo4jExecutor.class).isWarnEnabled());
+
+            final SessionFactory sessionFactory = mock(SessionFactory.class);
+            final Neo4jSession failing = mock(Neo4jSession.class);
+            when(failing.context()).thenThrow(new IllegalStateException("no context"));
+            when(sessionFactory.openSession()).thenReturn(failing);
+            final Neo4jExecutor unpooled = new Neo4jExecutor(sessionFactory);
+            assertSame(failing, unpooled.call(session -> session));
+
+            final Class<?> maps = Class.forName(Neo4jExecutor.class.getName() + "$ContextMaps");
+            final var lookup = maps.getDeclaredMethod("mapField", String.class, String.class);
+            lookup.setAccessible(true);
+            assertNull(lookup.invoke(null, "absentRegister", "cannot inspect this OGM version"));
+            assertNull(lookup.invoke(null, "relationshipRegister", "relationships are stored in a set"));
+        } finally {
+            julLogger.setLevel(previous);
+        }
+    }
+
     // ---- load and loadAll ----
 
     @Test

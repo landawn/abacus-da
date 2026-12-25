@@ -26,6 +26,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedList;
@@ -96,6 +97,7 @@ import com.landawn.abacus.util.ImmutableSortedMap;
 import com.landawn.abacus.util.ImmutableSortedSet;
 import com.landawn.abacus.util.MutableBoolean;
 import com.landawn.abacus.util.NamingPolicy;
+import com.landawn.abacus.util.u.Nullable;
 import com.landawn.abacus.util.stream.Stream;
 
 public class DynamoDBExecutorTest extends DynamoDBExecutorTestSupport {
@@ -183,6 +185,38 @@ public class DynamoDBExecutorTest extends DynamoDBExecutorTestSupport {
         assertNotNull(result);
         assertNull(result.getValue());
         assertEquals(AttributeAction.DELETE.toString(), result.getAction());
+    }
+
+    @Test
+    public void testToAttributeValue_StoredMapRejectsNullNameNullChildAndDuplicateName() {
+        final Map<String, AttributeValue> nullKeyMap = new HashMap<>();
+        nullKeyMap.put(null, new AttributeValue("a"));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toAttributeValue(List.of(new AttributeValue().withM(nullKeyMap))));
+
+        final Map<String, AttributeValue> nullChildMap = new HashMap<>();
+        nullChildMap.put("k", null);
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toAttributeValue(List.of(new AttributeValue().withM(nullChildMap))));
+
+        final Map<String, AttributeValue> dupKeyMap = new IdentityHashMap<>();
+        dupKeyMap.put(new String("k"), new AttributeValue("a"));
+        dupKeyMap.put(new String("k"), new AttributeValue("b"));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toAttributeValue(List.of(new AttributeValue().withM(dupKeyMap))));
+    }
+
+    @Test
+    public void testToKeyAttributeValue_EmptyWrappersThrowIAE() {
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toKeyAttributeValue("id", Optional.empty()));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toKeyAttributeValue("id", Nullable.empty()));
+        assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toKeyAttributeValue("id", Holder.of(null)));
+    }
+
+    @Test
+    public void testToValue_NullAndFalseNullAttributes() {
+        assertNull(DynamoDBExecutor.toValue((AttributeValue) null));
+        assertNull(DynamoDBExecutor.toValue((AttributeValue) null, String.class));
+        assertEquals(0, DynamoDBExecutor.toValue((AttributeValue) null, int.class));
+        assertEquals(Boolean.FALSE, DynamoDBExecutor.toValue(new AttributeValue().withNULL(Boolean.FALSE)));
+        assertEquals("false", DynamoDBExecutor.toValue(new AttributeValue().withNULL(Boolean.FALSE), String.class));
     }
 
     // Row and entity mapping
@@ -1519,6 +1553,20 @@ public class DynamoDBExecutorTest extends DynamoDBExecutorTestSupport {
                 () -> assertEquals(expectedMap, DynamoDBExecutor.toList(queryResult, ImmutableBiMap.class).getFirst()),
                 () -> assertEquals(List.of("a", "2"), new ArrayList<>(DynamoDBExecutor.toList(queryResult, ImmutableCollection.class).getFirst())),
                 () -> assertTrue(DynamoDBExecutor.toList(new QueryResult().withItems(new ArrayList<>()), EnumMap.class).isEmpty()));
+    }
+
+    @Test
+    public void testList_WithExclusiveStartKeyStopsAfterSinglePageEvenWithLastEvaluatedKey() {
+        final Map<String, AttributeValue> startKey = Map.of("id", new AttributeValue("start"));
+        final Map<String, AttributeValue> nextKey = Map.of("id", new AttributeValue("next"));
+        final QueryRequest request = new QueryRequest("T").withExclusiveStartKey(startKey);
+        when(mockDynamoDBClient.query(request)).thenReturn(new QueryResult().withItems(List.of(idItem("1"))).withLastEvaluatedKey(nextKey));
+
+        final List<Map<String, Object>> rows = executor.list(request);
+
+        assertEquals(1, rows.size());
+        assertEquals("1", rows.get(0).get("id"));
+        verify(mockDynamoDBClient, times(1)).query(any(QueryRequest.class));
     }
 
     // ---- Helpers & fixtures ----

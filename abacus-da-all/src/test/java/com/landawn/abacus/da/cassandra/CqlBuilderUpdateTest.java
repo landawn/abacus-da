@@ -18,6 +18,7 @@ import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.SCCB;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -398,6 +399,67 @@ public class CqlBuilderUpdateTest extends TestBase {
                 PSC.update("users").set("status").where(Filters.eq("id", 123)).onlyIf("status = 'inactive'").build().query());
         assertEquals("UPDATE users SET last_login = ? WHERE id = ? IF EXISTS",
                 PSC.update("users").set("lastLogin").where(Filters.eq("id", 123)).ifExists().build().query());
+    }
+
+    @Test
+    public void setOverloadsCoverNullsInvalidStatesKeylessClassMapEntityClassAndSubclass() {
+        final SimpleValue simple = new SimpleValue();
+        simple.setValue("v");
+
+        // Keyless class with null/empty AND non-empty excludedPropNames (withIdPropNames L2752 all 4 branches)
+        assertEquals("UPDATE simple_value SET value = ?", PSC.update(SimpleValue.class).build().query());
+        assertEquals("UPDATE simple_value SET value = ?", PSC.update(SimpleValue.class, Set.of("other")).build().query());
+        assertEquals("UPDATE simple_value SET value = ?", PSC.update("simple_value").set(SimpleValue.class, null).build().query());
+        assertEquals("UPDATE simple_value SET value = ?", PSC.update("simple_value").set(SimpleValue.class, Set.of("other")).build().query());
+        assertEquals("UPDATE simple_value SET value = ?", PSC.update("simple_value").set(simple, null).build().query());
+        assertEquals("UPDATE simple_value SET value = ?", PSC.update("simple_value").set(simple, Set.of()).build().query());
+        assertEquals("UPDATE simple_value SET value = ?", PSC.update("simple_value").set(simple, Set.of("other")).build().query());
+
+        // L4626: onlyIf with != null (allowed in IF) and where with != null (rejected in WHERE)
+        assertEquals("UPDATE items SET value = ? WHERE id = ? IF deleted_at != ?",
+                PSC.update("items").set("value").where(Filters.eq("id", 1)).onlyIf(Filters.ne("deletedAt", null)).build().query());
+        assertThrows(IllegalArgumentException.class, () -> PSC.update("items").set("value").where(Filters.ne("id", null)));
+
+        // L1402 & L2450: update without set() and build() failing before releasing _sb without allowFiltering
+        assertThrows(IllegalStateException.class, () -> PSC.update("items").append(" SET value = 1"));
+        final CqlBuilder incompleteJoin = PSC.select("a").from("t").join("u");
+        assertThrows(IllegalStateException.class, incompleteJoin::build);
+        assertEquals("SELECT a FROM t JOIN u ON t.id = u.id", incompleteJoin.on("t.id = u.id").build().query());
+
+        // set(Object, Set) / set(Collection) / set(Map) / set(Class, Set) invalid state & null branches (L2539, L2556-2557, L2573, L2598, L2721, L2729)
+        assertAll(() -> assertThrows(IllegalStateException.class, () -> PSC.select("id").from("t").set(simple, Set.of())),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.update("t").set((Object) null, Set.of())),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.update("t").set((Object) List.of("a"), Set.of())),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.update("t").set((Object) new String[] { "a" }, Set.of())),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.update("t").set((Object) 42, Set.of())),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.update("t").set((String) null)),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.update("t").set((String) null, 1)),
+                () -> assertThrows(IllegalStateException.class, () -> PSC.select("id").from("t").set("a")),
+                () -> assertThrows(IllegalStateException.class, () -> PSC.select("id").from("t").set("a", 1)),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.update("t").set((Map<String, Object>) null)),
+                () -> assertThrows(IllegalStateException.class, () -> PSC.select("id").from("t").set(Map.of("a", 1))),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.update("t").set((java.util.Collection<String>) null)),
+                () -> assertThrows(IllegalStateException.class, () -> PSC.select("id").from("t").set(List.of("a"))),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.update("t").set((Class<?>) null, Set.of())),
+                () -> assertThrows(IllegalStateException.class, () -> PSC.select("id").from("t").set(SimpleValue.class, Set.of())),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.update("t").set(String.class, Set.of())),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.update("t").set(MapRow.class, Set.of())),
+                // Map entity table + set(otherBean) (L2636 isMapEntityClass(tableClass))
+                () -> assertEquals("UPDATE map_rows SET value = ?", PSC.update("map_rows", MapRow.class).set(simple).build().query()));
+
+        // Custom CqlBuilder subclass exercising getClass() != CqlBuilder.class in set(String) and set(String, Object) (L2486, L2502)
+        final CqlBuilder sub = new CustomCqlBuilder("items");
+        assertEquals("UPDATE items SET value = ?", sub.set("value").build().query());
+        final CqlBuilder sub2 = new CustomCqlBuilder("items");
+        assertEquals("UPDATE items SET value = ?", sub2.set("value", "x").build().query());
+    }
+
+    private static final class CustomCqlBuilder extends CqlBuilder {
+        CustomCqlBuilder(final String tableName) {
+            super(null);
+            _op = com.landawn.abacus.util.OperationType.UPDATE;
+            _tableName = tableName;
+        }
     }
 
     // ---- Helpers & fixtures ----

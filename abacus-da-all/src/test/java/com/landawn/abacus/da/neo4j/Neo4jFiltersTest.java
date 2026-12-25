@@ -25,6 +25,7 @@ import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.AbstractCollection;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -32,6 +33,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
@@ -68,12 +70,17 @@ import org.neo4j.ogm.cypher.query.Pagination;
 import org.neo4j.ogm.cypher.query.SortOrder;
 import org.neo4j.ogm.driver.Driver;
 import org.neo4j.ogm.exception.core.MissingOperatorException;
+import org.neo4j.ogm.metadata.ClassInfo;
+import org.neo4j.ogm.metadata.FieldInfo;
+import org.neo4j.ogm.metadata.MetaData;
+import org.neo4j.ogm.metadata.ObjectAnnotations;
 import org.neo4j.ogm.request.GraphModelRequest;
 import org.neo4j.ogm.request.GraphRowListModelRequest;
 import org.neo4j.ogm.request.Request;
 import org.neo4j.ogm.request.RestModelRequest;
 import org.neo4j.ogm.session.Session;
 import org.neo4j.ogm.session.SessionFactory;
+import org.neo4j.ogm.typeconversion.AttributeConverter;
 import org.neo4j.ogm.types.spatial.GeographicPoint2d;
 
 import com.landawn.abacus.da.neo4j.Neo4jOgmTestFixtures.Adoption;
@@ -579,6 +586,53 @@ public class Neo4jFiltersTest {
                         countStatements.get(0) + " / " + loadStatements.get(0)));
     }
 
+    @Test
+    public void directCopyHelpersHandleNullFilterEmptyFiltersDrainedCollectionAndNullFunction() {
+        assertNull(Neo4jFilters.copyOf(null, Owner.class, null));
+
+        final Filters empty = new Filters();
+        assertSame(empty, Neo4jFilters.copiesOf(empty, Owner.class, null));
+        assertSame(empty, Neo4jFilters.indexedCopiesOf(empty, Owner.class, null));
+
+        // Simulates a concurrent collection drained between isEmpty() and iterator().
+        final AbstractCollection<Filter> drained = new AbstractCollection<>() {
+            @Override
+            public boolean isEmpty() {
+                return false;
+            }
+
+            @Override
+            public Iterator<Filter> iterator() {
+                return Collections.emptyIterator();
+            }
+
+            @Override
+            public int size() {
+                return 0;
+            }
+        };
+        assertSame(drained, Neo4jFilters.indexedCopiesOf(drained, Owner.class, null));
+
+        final Filter nullFunction = new Filter("name", (FilterFunction<?>) null);
+        final Filter copied = Neo4jFilters.copyOf(nullFunction, Owner.class, null);
+        assertNotSame(nullFunction, copied);
+        assertEquals("name", copied.getPropertyName());
+    }
+
+    @Test
+    public void instanceFieldNamesSkipsStaticAndSyntheticFields() throws Exception {
+        class NonStaticFixture {
+            @SuppressWarnings("unused")
+            static final String STATIC_FIELD = "s";
+            @SuppressWarnings("unused")
+            String instanceField;
+        }
+
+        final var method = Neo4jFilters.class.getDeclaredMethod("instanceFieldNames", Class.class);
+        method.setAccessible(true);
+        assertEquals(Set.of("instanceField"), method.invoke(null, NonStaticFixture.class));
+    }
+
     // =========================================================================
     // Part 2: Neo4jFilters - node filter normalization
     // =========================================================================
@@ -825,6 +879,21 @@ public class Neo4jFiltersTest {
         three.setNestedPath(step, step, step);
         assertThrows(UnsupportedOperationException.class, () -> friends.count(FriendNode.class, two.and(three)));
         assertThrows(UnsupportedOperationException.class, () -> friends.loadAll(FriendNode.class, three.and(two), 0));
+        verifyNoInteractions(request);
+    }
+
+    @Test
+    public void nodeSamePathDistinguishesDifferentOwnersAndDifferentNestedTargetTypes() {
+        final Neo4jExecutor pets = petExecutor();
+        final Filter ownerPet = nested("pets", Pet.class, eqFilter("name", "rex"));
+        final Filter petVet = nested("vet", Vet.class, eqFilter("age", 30));
+        petVet.setOwnerEntityType(Pet.class);
+        assertThrows(UnsupportedOperationException.class, () -> pets.count(Owner.class, ownerPet.or(petVet)));
+
+        final Neo4jExecutor narrowed = narrowedExecutor(NarrowedDomain.Company.class, NarrowedDomain.Firm.class, NarrowedDomain.Person.class);
+        final Filter asCompany = nested("owned", NarrowedDomain.Company.class, eqFilter("name", "a"));
+        final Filter asFirm = nested("owned", NarrowedDomain.Firm.class, eqFilter("name", "b"));
+        assertThrows(UnsupportedOperationException.class, () -> narrowed.count(NarrowedDomain.Person.class, asCompany.or(asFirm)));
         verifyNoInteractions(request);
     }
 
@@ -1115,6 +1184,38 @@ public class Neo4jFiltersTest {
         }
         assertEquals(Map.of("owner_name_0", "bob", "referrer_age_1", 50, "pet_name_2", "rex"), countParameters.getFirst());
         assertNull(incoming.getNestedPropertyName());
+    }
+
+    @Test
+    public void relationshipNormalizationHandlesMixedDepthsRepeatedStartJoinAndStartOnlyPathCheck() {
+        captureCountQueries();
+        final Neo4jExecutor pets = petExecutor();
+
+        // 1) deepCount > 1 alongside direct and 1-step filters on the two endpoints.
+        final Filter ownerPetsVet = new Filter("age", ComparisonOperator.EQUALS, 30);
+        ownerPetsVet.setNestedPath(new Filter.NestedPathSegment("owner", Owner.class), new Filter.NestedPathSegment("pets", Pet.class),
+                new Filter.NestedPathSegment("vet", Vet.class));
+        final Filter petVet = adoptionVetAge();
+        final Filter ownerDirect = nested("owner", Owner.class, eqFilter("name", "bob"));
+        final Filter petOneStep = eqFilter("name", "rex");
+        petOneStep.setNestedPath(new Filter.NestedPathSegment("pet", Pet.class));
+        countCaptured(pets, Adoption.class, new Filters().add(ownerPetsVet).and(petVet).and(ownerDirect).and(petOneStep));
+        assertTrue(countStatements.getLast().contains("MATCH (n)-[r0:`ADOPTED`]->(m)"), countStatements::getLast);
+
+        // 2) Third start filter after startJoin is already recorded.
+        final Filter startDirect1 = nested("owner", Owner.class, eqFilter("name", "bob"));
+        final Filter startPath1 = eqFilter("age", 30);
+        startPath1.setNestedPath(new Filter.NestedPathSegment("owner", Owner.class));
+        final Filter startDirect2 = nested("owner", Owner.class, eqFilter("title", "vip"));
+        countCaptured(pets, Adoption.class, new Filters().add(startDirect1).and(startPath1).and(startDirect2));
+        assertEquals(3, countParameters.getLast().size());
+
+        // 3) hasStartPath=true, hasEndPath=false with a direct end filter skips end-label check.
+        final Filter startOnlyPath = eqFilter("name", "bob");
+        startOnlyPath.setNestedPath(new Filter.NestedPathSegment("owner", Owner.class));
+        final Filter endDirect = nested("pet", Pet.class, eqFilter("name", "rex"));
+        countCaptured(pets, Adoption.class, new Filters().add(startOnlyPath).and(endDirect));
+        assertTrue(countStatements.getLast().contains("WHERE ( n.`name` = $`owner_name_0` AND m.`name` = $`pet_name_1` )"), countStatements::getLast);
     }
 
     @Test
@@ -1592,6 +1693,126 @@ public class Neo4jFiltersTest {
         assertTrue(e.getMessage().contains("an unlabelled type"), e::getMessage);
         assertThrows(UnsupportedOperationException.class, () -> withUnion.count(NarrowedDomain.Invites.class,
                 new Filters(narrowedPath("from", NarrowedDomain.Society.class, "founder")).and(narrowedDirect("from", NarrowedDomain.Party.class))));
+
+        // Even a direct filter of the same unlabelled abstract type cannot supply a label for either endpoint.
+        for (final String endpoint : List.of("from", "to")) {
+            final UnsupportedOperationException sameUnlabelled = assertThrows(UnsupportedOperationException.class, () -> withUnion.count(
+                    NarrowedDomain.Invites.class,
+                    new Filters(narrowedPath(endpoint, NarrowedDomain.Society.class, "founder")).and(narrowedDirect(endpoint, NarrowedDomain.Society.class))));
+            assertTrue(sameUnlabelled.getMessage().contains("an unlabelled type"), sameUnlabelled::getMessage);
+        }
+    }
+
+    @Test
+    public void narrowedEndpointChecksRelEntityTargetNonMatchingRelEntityAndUndirectedMapped() {
+        // 1) Relationship entity with same relationship type (WORKS_FOR) but non-matching endpoints (Tool -> Tool) does not join.
+        final Neo4jExecutor toolJobExec = narrowedExecutor(NarrowedDomain.Company.class, NarrowedDomain.Person.class, NarrowedDomain.Employee.class,
+                NarrowedDomain.Tool.class, NarrowedDomain.ToolJob.class, NarrowedDomain.Knows.class);
+        assertThrows(StopException.class,
+                () -> toolJobExec.count(NarrowedDomain.Knows.class, List.of(narrowedPath("from", NarrowedDomain.Employee.class, "company"))));
+
+        // 2) Multi-hop path whose 2nd step targets a @RelationshipEntity (target.isRelationshipEntity() == true).
+        final Neo4jExecutor workerExec = narrowedExecutor(NarrowedDomain.Company.class, NarrowedDomain.Person.class, NarrowedDomain.Worker.class,
+                NarrowedDomain.Contractor.class, NarrowedDomain.Job.class, NarrowedDomain.Knows.class);
+        assertThrows(UnsupportedOperationException.class, () -> workerExec.count(NarrowedDomain.Knows.class,
+                List.of(narrowedPath("from", NarrowedDomain.Worker.class, "job", NarrowedDomain.Job.class))));
+
+        // 3) Outgoing step (Boss.contacts) matched against an UNDIRECTED mapped relationship (Client.contact).
+        final Neo4jExecutor undirectedMappedExec = narrowedExecutor(NarrowedDomain.Company.class, NarrowedDomain.Person.class, NarrowedDomain.Client.class,
+                NarrowedDomain.Advisor.class, NarrowedDomain.Tool.class, NarrowedDomain.Boss.class, NarrowedDomain.Knows.class);
+        assertThrows(UnsupportedOperationException.class, () -> undirectedMappedExec.count(NarrowedDomain.Knows.class,
+                List.of(narrowedPath("from", NarrowedDomain.Boss.class, "contacts", NarrowedDomain.Advisor.class))));
+    }
+
+    @Test
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public void narrowedEndpointMetadataEdgeCasesCoverNullAndObjectDescriptorsMissingRelEndpointsAndNullAnnotations() {
+        // 1) FieldInfo with getAnnotations() == null defaults direction to UNDIRECTED (atStart == false).
+        final MetaData nullAnnMeta = mock(MetaData.class);
+        final ClassInfo ownerInfo = mock(ClassInfo.class);
+        final ClassInfo targetInfo = mock(ClassInfo.class);
+        final FieldInfo unannotatedField = mock(FieldInfo.class);
+        when(ownerInfo.name()).thenReturn("Owner");
+        when(ownerInfo.relationshipFields()).thenReturn(List.of(unannotatedField));
+        when(unannotatedField.getName()).thenReturn("rel");
+        when(unannotatedField.getAnnotations()).thenReturn(null);
+        when(targetInfo.neo4jName()).thenReturn("Target");
+        when(targetInfo.propertyFields()).thenReturn(List.of());
+        when(nullAnnMeta.classInfo(Owner.class.getName())).thenReturn(ownerInfo);
+        when(nullAnnMeta.classInfo(Pet.class.getName())).thenReturn(targetInfo);
+
+        final Filter unannotatedFilter = nested("rel", Pet.class, eqFilter("name", "x"));
+        final Filter copiedUnannotated = Neo4jFilters.copyOf(unannotatedFilter, Owner.class, nullAnnMeta);
+        assertInstanceOf(MappedFilter.class, copiedUnannotated);
+        assertFalse(((MappedFilter) copiedUnannotated).atStart());
+
+        // 2) Step-0 FieldInfo with unresolvable descriptor (declared == null) and Object descriptor (declared == Object.class).
+        final MetaData nullDeclMeta = mock(MetaData.class);
+        final ClassInfo relTarget = mock(ClassInfo.class);
+        final ClassInfo step1Info = mock(ClassInfo.class);
+        final ClassInfo leafInfo = mock(ClassInfo.class);
+        final FieldInfo step0Field = mock(FieldInfo.class);
+        final FieldInfo step1Field = mock(FieldInfo.class);
+        final ObjectAnnotations startAnns = mock(ObjectAnnotations.class);
+        when(startAnns.get(StartNode.class)).thenReturn(mock(org.neo4j.ogm.metadata.AnnotationInfo.class));
+        when(relTarget.isRelationshipEntity()).thenReturn(true);
+        when(relTarget.name()).thenReturn("Rel");
+        when(relTarget.relationshipFields()).thenReturn(List.of(step0Field));
+        when(step0Field.getName()).thenReturn("from");
+        when(step0Field.getAnnotations()).thenReturn(startAnns);
+        when(step1Info.name()).thenReturn("Step1");
+        when(step1Info.neo4jName()).thenReturn("Step1");
+        when(step1Info.getUnderlyingClass()).thenReturn((Class) NarrowedDomain.Employee.class);
+        when(step1Info.relationshipFields()).thenReturn(List.of(step1Field));
+        when(step1Field.getName()).thenReturn("company");
+        when(step1Field.getAnnotations()).thenReturn(null);
+        when(leafInfo.name()).thenReturn("Leaf");
+        when(leafInfo.neo4jName()).thenReturn("Leaf");
+        when(leafInfo.propertyFields()).thenReturn(List.of());
+        when(nullDeclMeta.classInfo(Adoption.class.getName())).thenReturn(relTarget);
+        when(nullDeclMeta.classInfo(NarrowedDomain.Employee.class.getName())).thenReturn(step1Info);
+        when(nullDeclMeta.classInfo(NarrowedDomain.Company.class.getName())).thenReturn(leafInfo);
+
+        for (final String descriptor : List.of("com.example.MissingType", Object.class.getName())) {
+            when(step0Field.getTypeDescriptor()).thenReturn(descriptor);
+            final Filter copied = Neo4jFilters.copyOf(narrowedPath("from", NarrowedDomain.Employee.class, "company"), Adoption.class, nullDeclMeta);
+            assertInstanceOf(MappedFilter.class, copied);
+            assertFalse(((MappedFilter) copied).narrowsEndpoint());
+        }
+
+        // 3) canJoin skips rel entities with null start/end readers and hasSubtype returns true when declared == null.
+        final MetaData joinMeta = mock(MetaData.class);
+        final ClassInfo personInfo = mock(ClassInfo.class);
+        final ClassInfo relNoStart = mock(ClassInfo.class);
+        final ClassInfo relNoEnd = mock(ClassInfo.class);
+        final ClassInfo contractorInfo = mock(ClassInfo.class);
+        final FieldInfo contractorRelField = mock(FieldInfo.class);
+        when(personInfo.getUnderlyingClass()).thenReturn((Class) NarrowedDomain.Person.class);
+        when(relNoStart.isRelationshipEntity()).thenReturn(true);
+        when(relNoStart.getStartNodeReader()).thenReturn(null);
+        when(relNoStart.getUnderlyingClass()).thenReturn((Class) NarrowedDomain.Job.class);
+        when(relNoEnd.isRelationshipEntity()).thenReturn(true);
+        when(relNoEnd.getStartNodeReader()).thenReturn(step0Field);
+        when(relNoEnd.getEndNodeReader()).thenReturn(null);
+        when(relNoEnd.getUnderlyingClass()).thenReturn((Class) NarrowedDomain.ToolJob.class);
+        when(contractorInfo.getUnderlyingClass()).thenReturn((Class) NarrowedDomain.Contractor.class);
+        when(contractorInfo.staticLabels()).thenReturn(List.of("Contractor"));
+        when(contractorInfo.relationshipFields()).thenReturn(List.of(contractorRelField));
+        when(contractorRelField.relationship()).thenReturn("WORKS_FOR");
+        when(contractorRelField.getAnnotations()).thenReturn(null);
+        when(contractorRelField.getTypeDescriptor()).thenReturn("com.example.UnmappedFarType");
+        when(step0Field.getTypeDescriptor()).thenReturn(NarrowedDomain.Person.class.getName());
+        when(step1Field.relationship()).thenReturn("WORKS_FOR");
+        when(leafInfo.getUnderlyingClass()).thenReturn((Class) NarrowedDomain.Company.class);
+        when(leafInfo.staticLabels()).thenReturn(List.of("Leaf"));
+        when(joinMeta.classInfo(Adoption.class.getName())).thenReturn(relTarget);
+        when(joinMeta.classInfo(NarrowedDomain.Person.class.getName())).thenReturn(personInfo);
+        when(joinMeta.classInfo(NarrowedDomain.Employee.class.getName())).thenReturn(step1Info);
+        when(joinMeta.classInfo(NarrowedDomain.Company.class.getName())).thenReturn(leafInfo);
+        when(joinMeta.persistentEntities()).thenReturn(List.of(relNoStart, relNoEnd, contractorInfo, leafInfo));
+
+        assertThrows(UnsupportedOperationException.class,
+                () -> Neo4jFilters.copyOf(narrowedPath("from", NarrowedDomain.Employee.class, "company"), Adoption.class, joinMeta));
     }
 
     @Test
@@ -1768,6 +1989,18 @@ public class Neo4jFiltersTest {
         verifyNoInteractions(request);
     }
 
+    @Test
+    public void indexedNativeDistanceHandlesQuotedPointPropertyFromNewerOgmVersions() throws Exception {
+        final NativeDistanceComparison quotedTemplate = mock(NativeDistanceComparison.class);
+        when(quotedTemplate.expression(eq("node"), eq("point"), any())).thenReturn("point.distance($ogmPoint,node.`point`) < $distanceValue");
+        final Class<?> indexedClass = Class.forName(Neo4jFilters.class.getName() + "$IndexedDistance");
+        final var ctor = indexedClass.getDeclaredConstructor(FilterFunction.class, String.class);
+        ctor.setAccessible(true);
+        final FilterFunction<?> indexed = (FilterFunction<?>) ctor.newInstance(quotedTemplate, "d1_");
+
+        assertEquals("point.distance($d1_ogmPoint,n.`my``loc`) < $d1_distanceValue", indexed.expression("n", "my`loc", name -> name));
+    }
+
     // =========================================================================
     // Part 5: MappedFilter - paths, aliases, ignoreCase, names & converters
     // =========================================================================
@@ -1853,6 +2086,18 @@ public class Neo4jFiltersTest {
         }
         assertEquals(2, countStatements.size());
         assertEquals(2, loadStatements.size());
+    }
+
+    @Test
+    public void undirectedPathThroughRelationshipEntityIsRejected() {
+        final Neo4jExecutor people = new Neo4jExecutor(
+                new SessionFactory(driver, UndirectedKnowsPerson.class.getName(), KnowsPerson.class.getName(), Knows.class.getName()));
+        final Filter throughUndirected = new Filter("name", ComparisonOperator.EQUALS, "Ann");
+        throughUndirected.setNestedPath(new Filter.NestedPathSegment("connections", Knows.class), new Filter.NestedPathSegment("to", KnowsPerson.class));
+
+        assertThrows(UnsupportedOperationException.class, () -> people.count(UndirectedKnowsPerson.class, List.of(throughUndirected)));
+        assertThrows(UnsupportedOperationException.class, () -> people.loadAll(UndirectedKnowsPerson.class, throughUndirected, 0));
+        verifyNoInteractions(request);
     }
 
     @Test
@@ -2103,6 +2348,18 @@ public class Neo4jFiltersTest {
         }
         assertEquals(Map.of("pets_票\\路径%🦋_0", "rex"), countParameters.getLast());
         assertEquals(countParameters.getLast(), loadParameters.getLast());
+
+        // Trailing backslash has no following escape character and stays literal.
+        final Filter trailing = new Filter("trailing\\", ComparisonOperator.EQUALS, "ok");
+        countCaptured(pets, Pet.class, List.of(trailing));
+        assertTrue(countStatements.getLast().contains("n.`trailing\\` = $`trailing\\_0`"), countStatements::getLast);
+        assertEquals(Map.of("trailing\\_0", "ok"), countParameters.getLast());
+
+        // Custom FilterFunction on a backtick-containing graph property delegates directly to the function.
+        final Filter customOnBacktick = new Filter("nickname", new TrimmedIn<>(List.of("rex")));
+        countCaptured(pets, Pet.class, List.of(customOnBacktick));
+        assertTrue(countStatements.getLast().contains("trim(n.`pet`name`) IN $`pet`name_0`"), countStatements::getLast);
+        assertEquals(Map.of("pet`name_0", List.of("db-rex")), countParameters.getLast());
     }
 
     @Test
@@ -2279,7 +2536,39 @@ public class Neo4jFiltersTest {
             assertThrows(IllegalArgumentException.class, () -> pets.count(Pet.class, List.of(filter)));
             assertThrows(IllegalArgumentException.class, () -> pets.loadAll(Pet.class, filter, 0));
         }
+
+        // Converter returning null is rejected just like a scalar graph value.
+        final Filter nullReturningConverter = new Filter("states", new ContainsAnyComparison(List.of(PetState.AVAILABLE)));
+        nullReturningConverter.setPropertyConverter(new AttributeConverter<List<PetState>, Object>() {
+            @Override
+            public Object toGraphProperty(final List<PetState> value) {
+                return null;
+            }
+
+            @Override
+            public List<PetState> toEntityAttribute(final Object value) {
+                return null;
+            }
+        });
+        assertThrows(IllegalArgumentException.class, () -> pets.count(Pet.class, List.of(nullReturningConverter)));
         verifyNoInteractions(request);
+
+        // Converter returning an Iterable<?> is accepted for ContainsAny.
+        captureCountQueries();
+        final Filter iterableReturningConverter = new Filter("states", new ContainsAnyComparison(List.of(PetState.AVAILABLE)));
+        iterableReturningConverter.setPropertyConverter(new AttributeConverter<List<PetState>, List<String>>() {
+            @Override
+            public List<String> toGraphProperty(final List<PetState> value) {
+                return value.stream().map(s -> "ENUM-" + s.name()).toList();
+            }
+
+            @Override
+            public List<PetState> toEntityAttribute(final List<String> value) {
+                return List.of();
+            }
+        });
+        countCaptured(pets, Pet.class, List.of(iterableReturningConverter));
+        assertEquals(Map.of("states_0", List.of("ENUM-AVAILABLE")), countParameters.getLast());
     }
 
     @Test
@@ -2362,6 +2651,11 @@ public class Neo4jFiltersTest {
         final Map<String, List<String>> expected = Map.of("tags_0", List.of("red+blue", "green"), "photo_1", List.of("AQI=", "Aw=="));
         assertEquals(expected, countParameters.getLast());
         assertEquals(expected, loadParameters.getLast());
+
+        // Non-collection arguments passed to the transformer fall back to OGM's default transformer.
+        final Filter mixedArgs = new Filter("photo", new TrimmedIn<>(Arrays.asList(new byte[] { 1, 2 }, null)));
+        countCaptured(pets, Pet.class, List.of(mixedArgs));
+        assertEquals(Map.of("photo_0", List.of("AQI=", List.of())), countParameters.getLast());
     }
 
     // =========================================================================
@@ -2595,6 +2889,16 @@ public class Neo4jFiltersTest {
         List<Knows> following;
         @Relationship(type = "KNOWS", direction = Relationship.Direction.INCOMING)
         List<Knows> followedBy;
+    }
+
+    @NodeEntity
+    public static class UndirectedKnowsPerson {
+        @Id
+        @GeneratedValue
+        Long id;
+        String name;
+        @Relationship(type = "KNOWS", direction = Relationship.Direction.UNDIRECTED)
+        List<Knows> connections;
     }
 
     /**
@@ -2836,6 +3140,23 @@ public class Neo4jFiltersTest {
             Person from;
             @EndNode
             Person to;
+        }
+
+        @NodeEntity(label = "Worker")
+        public static class Worker extends Person {
+            @Relationship(type = "WORKS_FOR")
+            Job job;
+        }
+
+        @RelationshipEntity(type = "WORKS_FOR")
+        public static class ToolJob {
+            @Id
+            @GeneratedValue
+            Long id;
+            @StartNode
+            Tool worker;
+            @EndNode
+            Tool employer;
         }
     }
 }

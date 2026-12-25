@@ -12,6 +12,8 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
@@ -192,10 +194,18 @@ public class DynamoDBSdkValueMappingTest {
 
     @Test
     public void malformedSdkMembersAreRejectedBeforeWriting() {
+        final Map<String, AttributeValue> duplicateMap = new IdentityHashMap<>();
+        duplicateMap.put(new String("a"), AttributeValue.fromS("1"));
+        duplicateMap.put(new String("a"), AttributeValue.fromS("2"));
+        final AttributeValue duplicateKeysAttr = mock(AttributeValue.class);
+        when(duplicateKeysAttr.type()).thenReturn(AttributeValue.Type.M);
+        when(duplicateKeysAttr.m()).thenReturn(duplicateMap);
+
         for (final AttributeValue invalid : List.of(AttributeValue.fromN("NaN"), AttributeValue.fromNs(List.of("1", "x")),
                 AttributeValue.fromNs(Arrays.asList("2", null)), AttributeValue.fromSs(Arrays.asList("a", null)),
                 AttributeValue.fromBs(Arrays.asList(BYTES, null)), AttributeValue.fromL(Arrays.asList((AttributeValue) null)),
-                AttributeValue.fromM(Collections.singletonMap(null, AttributeValue.fromS("a"))))) {
+                AttributeValue.fromM(Collections.singletonMap(null, AttributeValue.fromS("a"))), AttributeValue.fromM(Collections.singletonMap("a", null)),
+                duplicateKeysAttr)) {
             assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toItem(Map.of("data", List.of(Optional.of(invalid)))));
         }
     }

@@ -553,6 +553,50 @@ public class AnyScanTest extends TestBase {
     }
 
     @Test
+    public void testSetReversed_clearsPrefixTrackingWhenWrappedScanRangeOrInclusivityMutated() {
+        final AnyScan mutatedForwardStopInclusive = AnyScan.create().setStartStopRowForPrefixScan("user_");
+        final byte[] fwdStart = mutatedForwardStopInclusive.getStartRow();
+        final byte[] fwdStop = mutatedForwardStopInclusive.getStopRow();
+        mutatedForwardStopInclusive.val().withStopRow(fwdStop, true);
+        mutatedForwardStopInclusive.setReversed(true);
+        assertArrayEquals(fwdStart, mutatedForwardStopInclusive.getStartRow());
+        assertArrayEquals(fwdStop, mutatedForwardStopInclusive.getStopRow());
+        assertTrue(mutatedForwardStopInclusive.includeStopRow());
+
+        final AnyScan mutatedReverseStopRow = AnyScan.create().setStartStopRowForPrefixScan("user_").setReversed(true);
+        final byte[] revStart = mutatedReverseStopRow.getStartRow();
+        mutatedReverseStopRow.val().withStopRow(Bytes.toBytes("other"), true);
+        mutatedReverseStopRow.setReversed(false);
+        assertArrayEquals(revStart, mutatedReverseStopRow.getStartRow());
+        assertArrayEquals(Bytes.toBytes("other"), mutatedReverseStopRow.getStopRow());
+
+        final AnyScan mutatedReverseStartInclusive = AnyScan.create().setStartStopRowForPrefixScan("user_").setReversed(true);
+        final byte[] revStart2 = mutatedReverseStartInclusive.getStartRow();
+        final byte[] revStop2 = mutatedReverseStartInclusive.getStopRow();
+        mutatedReverseStartInclusive.val().withStartRow(revStart2, true);
+        mutatedReverseStartInclusive.setReversed(false);
+        assertArrayEquals(revStart2, mutatedReverseStartInclusive.getStartRow());
+        assertArrayEquals(revStop2, mutatedReverseStartInclusive.getStopRow());
+
+        final AnyScan mutatedReverseStopExclusive = AnyScan.create().setStartStopRowForPrefixScan("user_").setReversed(true);
+        final byte[] revStart3 = mutatedReverseStopExclusive.getStartRow();
+        final byte[] revStop3 = mutatedReverseStopExclusive.getStopRow();
+        mutatedReverseStopExclusive.val().withStopRow(revStop3, false);
+        mutatedReverseStopExclusive.setReversed(false);
+        assertArrayEquals(revStart3, mutatedReverseStopExclusive.getStartRow());
+        assertArrayEquals(revStop3, mutatedReverseStopExclusive.getStopRow());
+
+        final AnyScan reversedFf = AnyScan.create().setStartStopRowForPrefixScan(new byte[] { (byte) 0xFF }).setReversed(true);
+        assertSame(HConstants.EMPTY_END_ROW, reversedFf.getStartRow());
+        assertTrue(reversedFf.includeStartRow());
+        reversedFf.setReversed(false);
+        assertArrayEquals(new byte[] { (byte) 0xFF }, reversedFf.getStartRow());
+        assertEquals(0, reversedFf.getStopRow().length);
+        assertTrue(reversedFf.includeStartRow());
+        assertFalse(reversedFf.includeStopRow());
+    }
+
+    @Test
     public void testReversedPrefixScans_preserveRangeInEitherCallOrder() throws IOException {
         final byte[] lower = Bytes.toBytes("user_");
         final byte[] upper = Bytes.toBytes("user`");

@@ -22,6 +22,8 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -428,6 +430,19 @@ public class AnyDeleteTest extends TestBase {
         final MutationProto request = ProtobufUtil.toMutation(MutationType.DELETE, delete.val());
         assertEquals(1, request.getColumnValueCount());
         assertArrayEquals(Bytes.toBytes("cf"), request.getColumnValue(0).getFamily().toByteArray());
+    }
+
+    @Test
+    public void testAddMarker_rejectsUnsupportedMarkerType() throws Exception {
+        final AnyDelete delete = AnyDelete.of("row");
+        final Method addMarker = AnyDelete.class.getDeclaredMethod("addMarker", byte[].class, byte[].class, long.class, KeyValue.Type.class);
+        addMarker.setAccessible(true);
+
+        final InvocationTargetException thrown = assertThrows(InvocationTargetException.class,
+                () -> addMarker.invoke(delete, Bytes.toBytes("cf"), Bytes.toBytes("q"), 1L, KeyValue.Type.Put));
+        assertTrue(thrown.getCause() instanceof IllegalArgumentException);
+        assertTrue(thrown.getCause().getMessage().contains("Unsupported delete marker"));
+        assertTrue(delete.isEmpty());
     }
 
     @Test

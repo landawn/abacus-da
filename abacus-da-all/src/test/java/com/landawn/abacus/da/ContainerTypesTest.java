@@ -20,10 +20,15 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Proxy;
 import java.lang.reflect.TypeVariable;
+import java.lang.reflect.WildcardType;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.time.Duration;
+import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.Date;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -35,6 +40,7 @@ import java.util.function.BiFunction;
 
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import com.landawn.abacus.da.BoundedBeanFixtures.Address;
 import com.landawn.abacus.da.BoundedBeanFixtures.Box;
@@ -42,6 +48,7 @@ import com.landawn.abacus.da.BoundedBeanFixtures.Holder;
 import com.landawn.abacus.da.BoundedBeanFixtures.Root;
 import com.landawn.abacus.da.mongodb.MongoDBBase;
 import com.landawn.abacus.parser.ParserUtil;
+import com.landawn.abacus.type.AbstractType;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.type.TypeFactory;
 import com.landawn.abacus.util.N;
@@ -86,6 +93,15 @@ class ContainerTypesTest {
             assertEquals(Type.class.getName(), missing.typeName());
             assertEquals(List.of(), ContainerTypes.boundArguments(rows));
             assertFalse(ContainerTypes.usesDeclaredArguments(rows));
+            assertFalse(ContainerTypes.hasRawBoundedParent(rows));
+
+            final Class<?> missingBound = loader.loadClass(MissingBoundBean.class.getName());
+            final Type<?> missingBoundType = (Type<?>) Proxy.newProxyInstance(Type.class.getClassLoader(), new Class<?>[] { Type.class },
+                    (proxy, method, args) -> switch (method.getName()) {
+                        case "javaType", "reflectType" -> missingBound;
+                        default -> null;
+                    });
+            assertSame(missingBound, ContainerTypes.boundedBeanType(missingBoundType));
         }
     }
 
@@ -179,6 +195,7 @@ class ContainerTypesTest {
         final String flip = Flip.class.getCanonicalName();
         final Type<?> encoded = N.typeOf("Base64Encoded");
         assertEquals(List.of(N.typeOf(String.class), encoded), ContainerTypes.arguments(N.typeOf(flip + "<Base64Encoded, String>")));
+        assertEquals(List.of(encoded, encoded), ContainerTypes.arguments(N.typeOf(flip + "<Base64Encoded, Base64Encoded>")));
         assertEquals(List.of(N.typeOf(String.class), N.typeOf("JSON<List<Long>>")), ContainerTypes.arguments(N.typeOf(flip + "<JSON<List<Long>>, String>")));
         for (final String codec : List.of("JSON<Object>", "XML<Object>")) {
             final Type<?> reversed = N.typeOf(flip + "<" + codec + ", Object>");
@@ -521,6 +538,198 @@ class ContainerTypesTest {
         assertFalse(ContainerTypes.hasRawBoundedParent(void.class));
     }
 
+    @Test
+    void storedNullKeyTypesAndUnexpressibleBoundsAndFallbackResolutionsCoverEdgePaths() throws Exception {
+        assertTrue(ContainerTypes.isStoredNullKeyType(N.typeOf(Date.class)));
+        assertTrue(ContainerTypes.isStoredNullKeyType(N.typeOf(Calendar.class)));
+        assertTrue(ContainerTypes.isStoredNullKeyType(N.typeOf(LocalDate.class)));
+        assertTrue(ContainerTypes.isStoredNullKeyType(N.typeOf(Duration.class)));
+        assertFalse(ContainerTypes.isStoredNullKeyType(N.typeOf(String.class)));
+
+        // Unexpressible generic array component (Object[]) and nested unexpressible map (Object).
+        assertEquals(Object[].class, ContainerTypes.element(N.typeOf(DirectUnexpressibleArray.class)).javaType());
+        assertEquals(Object.class, ContainerTypes.element(N.typeOf(NestedUnexpressibleMap.class)).javaType());
+
+        // beanArgument falls back to raw expressible class (ByName.class) for unexpressible parameterized bound.
+        final var byNameBound = assertInstanceOf(ParameterizedType.class, ContainerTypes.boundedBeanType(N.typeOf(BeanWithByNameBound.class)));
+        assertEquals(ByName.class, byNameBound.getActualTypeArguments()[0]);
+
+        // Non-self lower-bounded wildcard in mentionsVariable.
+        final var nonSelfLower = ContainerTypes.substituteTypeVariables(NonSelfLower.class.getTypeParameters()[0], Map.of(), true);
+        assertEquals(Comparable.class, assertInstanceOf(ParameterizedType.class, nonSelfLower).getRawType());
+
+        // ownerType & boundOwnerType guards (null, Class, WildcardType, non-member, static nested).
+        assertNull(ContainerTypes.ownerType(null, String.class));
+        assertNull(ContainerTypes.ownerType(String.class, String.class));
+        final var wildcardOwner = ((ParameterizedType) Declarations.class.getDeclaredField("wildcardOwnerRows").getGenericType()).getActualTypeArguments()[0];
+        assertNull(ContainerTypes.ownerType(wildcardOwner, Object.class));
+
+        final var template = GenericFields.class.getDeclaredField("rows").getGenericType();
+        final var use = Declarations.class.getDeclaredField("longFields").getGenericType();
+        assertNull(ContainerTypes.boundOwnerType(template, GenericFields.Rows.class, use, Account.class));
+        assertNull(ContainerTypes.boundOwnerType(template, GenericFields.Rows.class, use, ConcreteFields.class));
+
+        // Zero-parameter owner-binding collection (variables.length == 0).
+        final var fixedOwner = ContainerTypes.ownerArguments(N.typeOf(FixedOwnerList.class), null);
+        assertEquals(ConcreteFields.class.getDeclaredField("rows").getGenericType(), fixedOwner.declarations().getFirst());
+
+        // Parameterized inner class with its own type parameter preserves owner in toReflectType.
+        final Type<?> innerGeneric = field("innerGeneric");
+        final Type<?> innerGenericList = ContainerTypes.listOf(innerGeneric);
+        assertEquals(List.class, innerGenericList.javaType());
+
+        // Custom Type with empty/mismatched parameterTypes covers hasAdjustedArguments, containerTypeArguments, specialize, resolveBoundedBeanType.
+        final Type<?> emptyMapParams = Mockito.mock(Type.class, Mockito.withSettings().defaultAnswer(Mockito.CALLS_REAL_METHODS));
+        final Type<?> fixedMapDelegate = N.typeOf(FixedMap.class);
+        final Type<?> emptyFixedMap = (Type<?>) Proxy.newProxyInstance(Type.class.getClassLoader(), new Class<?>[] { Type.class }, (proxy, method, args) -> {
+            if ("parameterTypes".equals(method.getName())) {
+                return List.of();
+            }
+            return method.invoke(fixedMapDelegate, args);
+        });
+        assertTrue(ContainerTypes.hasAdjustedArguments(emptyFixedMap));
+
+        final Type<?> hashMapDelegate = N.typeOf(HashMap.class);
+        final Type<?> emptyHashMap = (Type<?>) Proxy.newProxyInstance(Type.class.getClassLoader(), new Class<?>[] { Type.class }, (proxy, method, args) -> {
+            if ("parameterTypes".equals(method.getName())) {
+                return List.of();
+            }
+            return method.invoke(hashMapDelegate, args);
+        });
+        assertEquals(List.of(N.typeOf(Object.class), N.typeOf(Object.class)), ContainerTypes.arguments(emptyHashMap));
+
+        final Type<?> flipDelegate = N.typeOf(Flip.class);
+        final Type<?> oneArgFlip = (Type<?>) Proxy.newProxyInstance(Type.class.getClassLoader(), new Class<?>[] { Type.class }, (proxy, method, args) -> {
+            if ("parameterTypes".equals(method.getName())) {
+                return List.of(N.typeOf(String.class));
+            }
+            return method.invoke(flipDelegate, args);
+        });
+        assertEquals(List.of(N.typeOf(Object.class), N.typeOf(Object.class)), ContainerTypes.arguments(oneArgFlip));
+
+        final Type<?> boxDelegate = N.typeOf(Box.class);
+        final Type<?> openBoxProxy = (Type<?>) Proxy.newProxyInstance(Type.class.getClassLoader(), new Class<?>[] { Type.class }, (proxy, method, args) -> {
+            return switch (method.getName()) {
+                case "reflectType" -> Box.class;
+                case "parameterTypes" -> List.of(N.typeOf(Object.class), N.typeOf(Object.class));
+                case "equals" -> proxy == args[0];
+                case "hashCode" -> System.identityHashCode(proxy);
+                default -> method.invoke(boxDelegate, args);
+            };
+        });
+        assertInstanceOf(ParameterizedType.class, ContainerTypes.boundedBeanType(openBoxProxy));
+        assertNull(emptyMapParams.javaType());
+    }
+
+    @Test
+    void boundedPropertySkipsImmutableUnchangedAndOverriddenInheritedProperties() {
+        final var setterOnlyInfo = ParserUtil.getBeanInfo(RawBoundedSetterOverrideChild.class);
+        // Plain inherited property has identical jsonXmlType -> returns original.
+        final var plain = setterOnlyInfo.getPropInfo("plain");
+        assertSame(plain, ContainerTypes.boundedProperty(setterOnlyInfo, plain));
+        // Overridden setter only (same field & getter, different setter) -> returns original.
+        final var setterOnly = setterOnlyInfo.getPropInfo("value");
+        assertSame(setterOnly, ContainerTypes.boundedProperty(setterOnlyInfo, setterOnly));
+
+        // Child adds getter to parent's public field (same field, different getter) -> returns original.
+        final var getterAddedInfo = ParserUtil.getBeanInfo(RawBoundedGetterAddedChild.class);
+        final var getterAdded = getterAddedInfo.getPropInfo("value");
+        assertSame(getterAdded, ContainerTypes.boundedProperty(getterAddedInfo, getterAdded));
+
+        // Method-only property on raw bounded parent recovers the bounded type when accessors match.
+        final var fieldAddedInfo = ParserUtil.getBeanInfo(RawBoundedFieldAddedChild.class);
+        final var fieldAdded = fieldAddedInfo.getPropInfo("value");
+        assertEquals(N.typeOf("List<Long>"), ContainerTypes.boundedProperty(fieldAddedInfo, fieldAdded).jsonXmlType);
+
+        // Immutable raw bounded parent -> returns original.
+        assertTrue(ParserUtil.getBeanInfo(ImmutableBoundedBase.class).isImmutable);
+        final var immutableChildInfo = ParserUtil.getBeanInfo(MutableChildOfImmutableBase.class);
+        assertFalse(immutableChildInfo.isImmutable);
+        final var inherited = immutableChildInfo.getPropInfo("value");
+        assertSame(inherited, ContainerTypes.boundedProperty(immutableChildInfo, inherited));
+    }
+
+    @Test
+    void listOfAndIterableAsListFallbackAndNestedOwnerAndWildcardPaths() throws Exception {
+        // Fallback catch in listOf (L1246-1247) and iterableAsList (L1266-1268).
+        final Type<?> stringType = N.typeOf(String.class);
+        final Type<?> failingReflectString = (Type<?>) Proxy.newProxyInstance(Type.class.getClassLoader(), new Class<?>[] { Type.class },
+                (proxy, method, args) -> {
+                    if ("reflectType".equals(method.getName())) {
+                        throw new IllegalStateException("reflect unavailable");
+                    }
+                    return method.invoke(stringType, args);
+                });
+        assertEquals(N.typeOf("List<String>"), ContainerTypes.listOf(failingReflectString));
+
+        final Type<?> iterableString = N.typeOf("Iterable<String>");
+        final Type<?> failingReflectIterable = (Type<?>) Proxy.newProxyInstance(Type.class.getClassLoader(), new Class<?>[] { Type.class },
+                (proxy, method, args) -> {
+                    if ("reflectType".equals(method.getName())) {
+                        throw new IllegalStateException("reflect unavailable");
+                    }
+                    return method.invoke(iterableString, args);
+                });
+        assertSame(failingReflectIterable, ContainerTypes.iterableAsList(failingReflectIterable));
+
+        // listType name mismatch (L1285 false) and name resolution exception (L1288-1290).
+        assertEquals(N.typeOf("List<String>"), ContainerTypes.listOf(new MismatchedNameType("Integer")));
+        assertEquals(N.typeOf("List<String>"), ContainerTypes.listOf(new MismatchedNameType("Invalid<Name")));
+
+        // listName with empty arguments: raw Iterable (L1307 true) and non-parameterized inner class with Iterable owner (L1307 false).
+        assertEquals(N.typeOf("Map<Base64Encoded, List>"), ContainerTypes.iterableAsList(N.typeOf("Map<Base64Encoded, Iterable>")));
+        final Type<?> iterableOwner = field("iterableOwner");
+        final Type<?> mapDelegate = N.typeOf("Map<Base64Encoded, Object>");
+        final Type<?> codecWithIterableOwner = (Type<?>) Proxy.newProxyInstance(Type.class.getClassLoader(), new Class<?>[] { Type.class },
+                (proxy, method, args) -> {
+                    if ("parameterTypes".equals(method.getName())) {
+                        return List.of(N.typeOf("Base64Encoded"), iterableOwner);
+                    }
+                    return method.invoke(mapDelegate, args);
+                });
+        assertEquals(Map.class, ContainerTypes.iterableAsList(codecWithIterableOwner).javaType());
+
+        // Doubly nested parameterized owner (L1349) and lower-bounded non-Iterable wildcard (L1366).
+        final Type<?> deepIterableOwner = field("deepIterableOwner");
+        assertFalse(ContainerTypes.iterableAsList(deepIterableOwner).reflectType().getTypeName().contains("java.lang.Iterable"));
+        final Type<?> deepPlainOwner = field("deepPlainOwner");
+        assertSame(deepPlainOwner, ContainerTypes.iterableAsList(deepPlainOwner));
+        final Type<?> nonIterableLowerOwner = field("nonIterableLowerOwner");
+        assertSame(nonIterableLowerOwner, ContainerTypes.iterableAsList(nonIterableLowerOwner));
+
+        // ResolvedWildcardType.toString() returning "?" (L1122-1123) and equals with mismatched lowerBounds (L1109).
+        final WildcardType multiUpper = new WildcardType() {
+            @Override
+            public java.lang.reflect.Type[] getUpperBounds() {
+                return new java.lang.reflect.Type[] { Object.class, Iterable.class };
+            }
+
+            @Override
+            public java.lang.reflect.Type[] getLowerBounds() {
+                return new java.lang.reflect.Type[0];
+            }
+        };
+        final WildcardType resolvedWildcard = assertInstanceOf(WildcardType.class, ContainerTypes.iterableAsList(multiUpper));
+        assertEquals("?", resolvedWildcard.toString());
+        assertEquals(Object.class, ContainerTypes.substituteTypeVariables(multiUpper, Map.of(), true));
+
+        final var lowerDecl = (ParameterizedType) Declarations.class.getDeclaredField("lowerIterableArrays").getGenericType();
+        final var resolvedLower = assertInstanceOf(WildcardType.class,
+                ((ParameterizedType) ContainerTypes.iterableAsList(lowerDecl)).getActualTypeArguments()[0]);
+        final WildcardType differentLower = new WildcardType() {
+            @Override
+            public java.lang.reflect.Type[] getUpperBounds() {
+                return resolvedLower.getUpperBounds();
+            }
+
+            @Override
+            public java.lang.reflect.Type[] getLowerBounds() {
+                return new java.lang.reflect.Type[] { String.class };
+            }
+        };
+        assertFalse(resolvedLower.equals(differentLower));
+    }
+
     // ---- listOf / iterableAsList ------------------------------------------------------------------------------------
 
     @Test
@@ -689,6 +898,135 @@ class ContainerTypesTest {
             public void setValues(final List<T> values) {
                 this.values = values;
             }
+        }
+
+        public class InPair<U> {
+            public T first;
+            public U second;
+        }
+    }
+
+    public static class DeepOuter<A> {
+        public class Middle<B> {
+            public class Leaf {
+                public A a;
+                public B b;
+            }
+        }
+    }
+
+    static class MissingBoundBean<T extends Type<?>> {
+    }
+
+    static class DirectUnexpressibleArray extends ArrayList<ByName<Long>[]> {
+    }
+
+    static class NestedUnexpressibleMap extends ArrayList<ByName<ByName<Long>>> {
+    }
+
+    static class BeanWithByNameBound<T extends ByName<Long>> {
+        public T data;
+    }
+
+    static class NonSelfLower<T extends Comparable<? super String>> {
+    }
+
+    static class FixedOwnerList extends ArrayList<GenericFields<Long>.Rows> {
+    }
+
+    public static class BoundedMutableBase<T extends List<Long>> {
+        private T value;
+        public String plain;
+
+        public T getValue() {
+            return value;
+        }
+
+        public void setValue(final T value) {
+            this.value = value;
+        }
+    }
+
+    public static class BoundedFieldBase<T extends List<Long>> {
+        public T value;
+
+        public void setValue(final T value) {
+            this.value = value;
+        }
+    }
+
+    @SuppressWarnings("rawtypes")
+    public static class RawBoundedGetterAddedChild extends BoundedFieldBase {
+        public List getValue() {
+            return (List) value;
+        }
+    }
+
+    @SuppressWarnings("rawtypes")
+    public static class RawBoundedSetterOverrideChild extends BoundedMutableBase {
+        @Override
+        @SuppressWarnings("unchecked")
+        public void setValue(final List value) {
+            super.setValue(value);
+        }
+    }
+
+    public static class BoundedMethodOnlyBase<T extends List<Long>> {
+        private T backing;
+
+        public T getValue() {
+            return backing;
+        }
+
+        public void setValue(final T value) {
+            backing = value;
+        }
+    }
+
+    @SuppressWarnings("rawtypes")
+    public static class RawBoundedFieldAddedChild extends BoundedMethodOnlyBase {
+        public List value;
+    }
+
+    public static class ImmutableBoundedBase<T extends List<Long>> {
+        private final T value;
+
+        public ImmutableBoundedBase(final T value) {
+            this.value = value;
+        }
+
+        public T getValue() {
+            return value;
+        }
+    }
+
+    @SuppressWarnings("rawtypes")
+    public static class MutableChildOfImmutableBase extends ImmutableBoundedBase {
+        public String extra;
+
+        public MutableChildOfImmutableBase() {
+            super(null);
+        }
+    }
+
+    static final class MismatchedNameType extends AbstractType<String> {
+        MismatchedNameType(final String name) {
+            super(name);
+        }
+
+        @Override
+        public Class<String> javaType() {
+            return String.class;
+        }
+
+        @Override
+        public String stringOf(final String value) {
+            return value;
+        }
+
+        @Override
+        public String valueOf(final String text) {
+            return text;
         }
     }
 
@@ -876,5 +1214,10 @@ class ContainerTypesTest {
         Envelope<? super Iterable<Long>[]>.Body lowerOwner;
         Envelope<? extends Iterable<String>>.Body upperOwner;
         Envelope<Iterable[]>.Body arrayOwner;
+        Envelope<? super String>.Body nonIterableLowerOwner;
+        List<? extends GenericFields<Long>.Rows> wildcardOwnerRows;
+        OuterBean<Long>.InPair<String> innerGeneric;
+        DeepOuter<Iterable<Long>>.Middle<String>.Leaf deepIterableOwner;
+        DeepOuter<Long>.Middle<String>.Leaf deepPlainOwner;
     }
 }

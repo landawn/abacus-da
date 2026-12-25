@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -22,6 +23,8 @@ import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.OffsetTime;
+import java.time.Year;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
@@ -43,6 +46,8 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.DoubleAccumulator;
+import java.util.concurrent.atomic.DoubleAdder;
 import java.util.concurrent.atomic.LongAccumulator;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.regex.Pattern;
@@ -62,6 +67,7 @@ import org.bson.BsonJavaScriptWithScope;
 import org.bson.BsonObjectId;
 import org.bson.BsonRegularExpression;
 import org.bson.BsonString;
+import org.bson.BsonSymbol;
 import org.bson.BsonTimestamp;
 import org.bson.BsonValue;
 import org.bson.Document;
@@ -921,6 +927,157 @@ class MongoDBBaseScalarConversionTest {
         assertEquals(List.of("", "a", "", "b", ""), MongoDBBase.splitPath(".a..b."));
     }
 
+    @Test
+    void convertBsonValueCoversDateTimeArrayTextBlankBoundArraysDecimalSourcesEpochsAndCyclicGuards() {
+        // Bound date-time collection receiving JSON array text hits dateTimeCollectionOfText array branch (L4161-4168)
+        final LocalDates parsedDates = MongoDBBase.convertBsonValue("[\"2020-01-01\", \"2020-01-02\"]", LocalDates.class);
+        assertEquals(List.of(LocalDate.of(2020, 1, 1), LocalDate.of(2020, 1, 2)), parsedDates);
+        assertEquals(List.of(), MongoDBBase.convertBsonValue("[]", LocalDates.class));
+
+        // Blank string into array of bound collection returns null via N.convert(null, targetType) (L5529, L5536)
+        assertNull(MongoDBBase.convertBsonValue("", BoundLongList[].class));
+        assertEquals(List.of("   "), MongoDBBase.convertBsonValue("   ", BoundStringList.class));
+        assertNull(MongoDBBase.convertBsonValue("   ", BoundLongList.class));
+
+        // plainNumbers bulk path across decimal/integral/date/non-numeric and invalid 'n' token (L3476-3487)
+        assertArrayEquals(new Double[] { 1.0, 2.5, -300.0, 40.0, null }, MongoDBBase.convertBsonValue("[1, +2.5, -3e2, 4E1, null]", Double[].class));
+        assertArrayEquals(new Float[] { 1.5f }, MongoDBBase.convertBsonValue("[1.5]", Float[].class));
+        assertArrayEquals(new BigDecimal[] { new BigDecimal("1.5") }, MongoDBBase.convertBsonValue("[1.5]", BigDecimal[].class));
+        assertArrayEquals(new Short[] { (short) 2 }, MongoDBBase.convertBsonValue("[2]", Short[].class));
+        assertArrayEquals(new Byte[] { (byte) 3 }, MongoDBBase.convertBsonValue("[3]", Byte[].class));
+        assertArrayEquals(new BigInteger[] { BigInteger.TEN }, MongoDBBase.convertBsonValue("[10]", BigInteger[].class));
+        assertArrayEquals(new LocalDate[] { LocalDate.of(1970, 1, 1) }, MongoDBBase.convertBsonValue("[0]", LocalDate[].class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue("[1, nope]", Integer[].class));
+
+        // BsonDouble -> Decimal128 (L5583) and exactDecimalSource short-circuit branches (L5632-5636)
+        assertEquals(new Decimal128(new BigDecimal("1.5")), MongoDBBase.convertBsonValue(new BsonDouble(1.5), Decimal128.class));
+        final Decimal128 dec = new Decimal128(new BigDecimal("42"));
+        assertEquals("42", MongoDBBase.convertBsonValue(dec, CharSequence.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(dec, Boolean.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(dec, boolean.class));
+        assertEquals(42.0d, MongoDBBase.convertBsonValue(dec, double.class));
+        assertEquals(42.0f, MongoDBBase.convertBsonValue(dec, Float.class));
+        assertEquals(42.0f, MongoDBBase.convertBsonValue(dec, float.class));
+        assertArrayEquals(new Object[] { dec }, MongoDBBase.convertBsonValue(dec, Object[].class));
+        assertEquals(List.of(dec), MongoDBBase.convertBsonValue(dec, List.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(dec, Map.class));
+        assertThrows(RuntimeException.class, () -> MongoDBBase.convertBsonValue(Decimal128.NaN, Long.class));
+        assertThrows(RuntimeException.class, () -> MongoDBBase.convertBsonValue(Decimal128.POSITIVE_INFINITY, Long.class));
+        assertEquals(Double.NaN, MongoDBBase.convertBsonValue(Decimal128.NaN, Double.class));
+        assertEquals(Double.POSITIVE_INFINITY, MongoDBBase.convertBsonValue(Decimal128.POSITIVE_INFINITY, Double.class));
+
+        // Additional convertBsonValue branch targets (L5378, L5404, L5476, L5481, L5485, L5516-5517)
+        assertEquals(Year.of(2020), MongoDBBase.convertBsonValue(Year.of(2020), Year.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(new BsonArray(), BsonInt32.class));
+        assertArrayEquals(new int[] { 1, 2 }, MongoDBBase.convertBsonValue(List.of(1, 2), int[].class));
+        final String[] alreadyStrings = new String[] { "a" };
+        assertSame(alreadyStrings, MongoDBBase.convertBsonValue(alreadyStrings, Object[].class));
+        assertArrayEquals(new Number[] { 1 }, MongoDBBase.convertBsonValue(new int[] { 1 }, Number[].class));
+        assertArrayEquals(new Number[] { 123 }, MongoDBBase.convertBsonValue(123, Number[].class));
+        assertArrayEquals(new Number[] { 123 }, MongoDBBase.convertBsonValue("123", Number[].class));
+        assertArrayEquals(new String[] { "1" }, MongoDBBase.convertBsonValue(new int[] { 1 }, String[].class));
+
+        // fitsEpochMillis across all integral/floating Number types and boundary doubles (L4342, L4376, L4380)
+        final LongAdder longAdder = new LongAdder();
+        longAdder.add(1000L);
+        final LongAccumulator longAcc = new LongAccumulator(Long::sum, 1000L);
+        final DoubleAdder doubleAdder = new DoubleAdder();
+        doubleAdder.add(1000.0);
+        final DoubleAccumulator doubleAcc = new DoubleAccumulator(Double::sum, 1000.0);
+        final Number customAt2Pow63 = new Number() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public int intValue() {
+                return 0;
+            }
+
+            @Override
+            public long longValue() {
+                return Long.MAX_VALUE;
+            }
+
+            @Override
+            public float floatValue() {
+                return 9.223372036854775807E18f;
+            }
+
+            @Override
+            public double doubleValue() {
+                return 9.223372036854775807E18;
+            }
+        };
+        for (final Number n : List.of((short) 1000, (byte) 10, 1000.0f, new AtomicInteger(1000), new AtomicLong(1000L), longAdder, longAcc,
+                com.landawn.abacus.util.MutableLong.of(1000L), com.landawn.abacus.util.MutableInt.of(1000),
+                com.landawn.abacus.util.MutableShort.of((short) 1000), com.landawn.abacus.util.MutableByte.of((byte) 10), doubleAdder, doubleAcc,
+                com.landawn.abacus.util.MutableDouble.of(1000.0), com.landawn.abacus.util.MutableFloat.of(1000.0f), customAt2Pow63)) {
+            assertNotNull(MongoDBBase.convertBsonValue(n, Instant.class));
+        }
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(9.223372036854775807E18, Instant.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(Double.NEGATIVE_INFINITY, Instant.class));
+
+        // writtenTextClassOf / nonTextValue (L5824, L5849)
+        assertEquals(Year.of(2020), MongoDBBase.convertBsonValue((short) 2020, Year.class));
+        assertEquals(Year.of(10), MongoDBBase.convertBsonValue((byte) 10, Year.class));
+        assertEquals(Year.of(2021), MongoDBBase.convertBsonValue(BigInteger.valueOf(2021), Year.class));
+        assertEquals(Year.of(2022), MongoDBBase.convertBsonValue(new AtomicInteger(2022), Year.class));
+        assertEquals(Year.of(2023), MongoDBBase.convertBsonValue(new AtomicLong(2023), Year.class));
+        assertEquals(ZoneOffset.ofTotalSeconds(3600), MongoDBBase.convertBsonValue((short) 3600, ZoneOffset.class));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(Boolean.TRUE, Year.class)).getMessage()
+                .contains("an integral number or text"));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(Boolean.TRUE, ZoneOffset.class)).getMessage()
+                .contains("an integral number or text"));
+
+        // legacyTimeZone rejections (L5804)
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(new Document("ID", "UTC"), TimeZone.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(new Document("rawOffset", 0).append("_id", 123), TimeZone.class));
+
+        // checkAcyclicBsonValue / isCyclicOrTooDeep (L5652, L5671, L5693, L5700, L5718)
+        final BsonDocument cyclicBson = new BsonDocument();
+        cyclicBson.put("self", cyclicBson);
+        final BsonJavaScriptWithScope cyclicJs = new BsonJavaScriptWithScope("fn()", cyclicBson);
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(cyclicJs, BsonDocument.class));
+
+        final Map<Object, Object> cyclicKeyMap = new java.util.IdentityHashMap<>();
+        cyclicKeyMap.put(cyclicKeyMap, "v");
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(cyclicKeyMap, BsonDocument.class));
+
+        List<Object> deep = new ArrayList<>();
+        for (int i = 0; i < 270; i++) {
+            final List<Object> next = new ArrayList<>();
+            next.add(deep);
+            deep = next;
+        }
+        final List<Object> tooDeep = deep;
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(tooDeep, BsonArray.class));
+
+        // Mixed Document/BsonDocument rows in toList (L6275, L6282, L6529, L6533, L6856-6865)
+        assertThrows(IllegalArgumentException.class,
+                () -> read(SimpleTimeZone.class, new Document("_id", 1), new Document("_id", 2), new Document("tz", "UTC")));
+
+        assertEquals(List.of(Map.of("a", 1L), Map.of("a", 2L), Map.of("a", 3L)),
+                read(BoundStringLongMap.class, new Document("a", 1), new BsonDocument("a", new BsonInt32(2)), new Document("a", 3)));
+
+        // decodedRows mixed Document/BsonDocument/Document through extractData (L6529, L6533)
+        final var mixedNativeDs = MongoDBBase.extractData(null, List.of(new Document("a", 1), new BsonDocument("a", new BsonInt32(2)), new Document("a", 3)),
+                BoundStringLongMap.class);
+        assertEquals(List.of(1L, 2L, 3L), mixedNativeDs.getColumn("a"));
+
+        // isScalarRow Binary/Code/Symbol subclasses (L6856, L6859-6860)
+        assertEquals(List.of(new BinarySub((byte) 0, new byte[] { 1 })), read(BinarySub.class, new Binary(new byte[] { 1 })));
+        assertEquals(List.of(new CodeSub("x")), read(CodeSub.class, new Code("x")));
+        assertEquals(List.of(new SymbolSub("s")), read(SymbolSub.class, new Symbol("s")));
+
+        assertEquals(List.of(new BsonBinary(new byte[] { 1 })), read(BsonBinary.class, new Binary(new byte[] { 1 })));
+        assertEquals(List.of(new BsonJavaScript("x")), read(BsonJavaScript.class, new Code("x")));
+        assertEquals(List.of(new BsonSymbol("s")), read(BsonSymbol.class, new Symbol("s")));
+        assertEquals(List.of(new BsonString("UTC")), read(BsonString.class, TimeZone.getTimeZone("UTC")));
+        assertEquals(List.of(1), read(Integer.class, new BsonDocument("a", new BsonInt32(1))));
+        assertThrows(IllegalArgumentException.class, () -> read(Integer.class, new BsonArray(List.of(new BsonInt32(1)))));
+        assertEquals("abc", read(Pattern.class, new BsonRegularExpression("abc")).get(0).pattern());
+        assertEquals(new BSONTimestamp(10, 2), read(BSONTimestamp.class, new BsonTimestamp(10, 2)).get(0));
+    }
+
     // ---- Helpers ----
 
     private static <T> List<T> read(final Class<T> target, final Object... rows) {
@@ -1413,6 +1570,44 @@ class MongoDBBaseScalarConversionTest {
         public CheckedCode(final String code) throws IOException {
             super(code);
             throw new IOException("checked");
+        }
+    }
+
+    public static class LocalDates extends ArrayList<LocalDate> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public static class BoundLongList extends ArrayList<Long> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public static class BoundStringList extends ArrayList<String> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public static class BoundStringLongMap extends LinkedHashMap<String, Long> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public static class BinarySub extends Binary {
+        private static final long serialVersionUID = 1L;
+
+        public BinarySub(final byte type, final byte[] data) {
+            super(type, data);
+        }
+    }
+
+    public static class CodeSub extends Code {
+        private static final long serialVersionUID = 1L;
+
+        public CodeSub(final String code) {
+            super(code);
+        }
+    }
+
+    public static class SymbolSub extends Symbol {
+        public SymbolSub(final String symbol) {
+            super(symbol);
         }
     }
 }

@@ -21,6 +21,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.sql.Time;
 import java.sql.Timestamp;
@@ -39,13 +41,25 @@ import java.util.Calendar;
 import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Optional;
 import java.util.SequencedCollection;
 import java.util.SequencedSet;
 import java.util.TimeZone;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAccumulator;
+import java.util.concurrent.atomic.LongAdder;
 
 import org.junit.jupiter.api.Test;
 
+import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.ImmutableList;
+import com.landawn.abacus.util.MutableByte;
+import com.landawn.abacus.util.MutableInt;
+import com.landawn.abacus.util.MutableLong;
+import com.landawn.abacus.util.MutableShort;
+import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.u.Nullable;
 
 class CassandraValuesTest {
 
@@ -191,5 +205,62 @@ class CassandraValuesTest {
         assertTrue(CassandraValues.isOutOfDateRange(last.plusDays(1)));
         assertEquals("without changing it: its day +5881580-07-12 is outside the range of a CQL date (-5877641-06-23 to +5881580-07-11)",
                 CassandraValues.dateOutOfRangeReason(last.plusDays(1)));
+    }
+
+    // ---- unwrappedType, isBuiltinClass, isLossyEpochMillis ----
+
+    @Test
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    void unwrappedTypeStopsAtRawWrappersAndUnwrapsNestedWrappers() {
+        assertEquals(Object.class, CassandraValues.unwrappedType(N.typeOf(Optional.class)).javaType());
+        assertEquals(Object.class, CassandraValues.unwrappedType(N.typeOf(Nullable.class)).javaType());
+        assertEquals(String.class, CassandraValues.unwrappedType(Type.of("Optional<Nullable<String>>")).javaType());
+        assertEquals(String.class, CassandraValues.unwrappedType(N.typeOf(String.class)).javaType());
+
+        final Type nullElementWrapper = org.mockito.Mockito.mock(Type.class);
+        org.mockito.Mockito.when(nullElementWrapper.javaType()).thenReturn(Optional.class);
+        org.mockito.Mockito.when(nullElementWrapper.elementType()).thenReturn(null);
+        assertEquals(Optional.class, CassandraValues.unwrappedType(nullElementWrapper).javaType());
+
+        final Type selfElementWrapper = org.mockito.Mockito.mock(Type.class);
+        org.mockito.Mockito.when(selfElementWrapper.javaType()).thenReturn(Optional.class);
+        org.mockito.Mockito.when(selfElementWrapper.elementType()).thenReturn(selfElementWrapper);
+        assertEquals(Optional.class, CassandraValues.unwrappedType(selfElementWrapper).javaType());
+    }
+
+    @Test
+    void isBuiltinClassCoversPrimitivesJdkModulesAndPackages() {
+        assertAll(() -> assertTrue(CassandraValues.isBuiltinClass(int.class)), () -> assertTrue(CassandraValues.isBuiltinClass(int[][].class)),
+                () -> assertTrue(CassandraValues.isBuiltinClass(String.class)), () -> assertTrue(CassandraValues.isBuiltinClass(String[].class)),
+                () -> assertTrue(CassandraValues.isBuiltinClass(com.sun.management.OperatingSystemMXBean.class)),
+                () -> assertTrue(CassandraValues.isBuiltinClass(CassandraValues.class)),
+                () -> assertFalse(CassandraValues.isBuiltinClass(org.junit.jupiter.api.Test.class)));
+    }
+
+    @Test
+    void isLossyEpochMillisCoversAllExactLongTypesBigNumbersAndDoubles() {
+        final LongAdder adder = new LongAdder();
+        adder.add(42L);
+        final LongAccumulator accumulator = new LongAccumulator(Long::sum, 42L);
+
+        final List<Number> exact42 = List.of(42L, 42, (short) 42, (byte) 42, new AtomicLong(42L), new AtomicInteger(42), adder, accumulator,
+                MutableLong.of(42L), MutableInt.of(42), MutableShort.of((short) 42), MutableByte.of((byte) 42));
+
+        for (final Number n : exact42) {
+            assertFalse(CassandraValues.isLossyEpochMillis(n, 42L), n.getClass().getSimpleName());
+            assertTrue(CassandraValues.isLossyEpochMillis(n, 43L), n.getClass().getSimpleName());
+        }
+
+        assertAll(() -> assertFalse(CassandraValues.isLossyEpochMillis("not-a-number", 0L)),
+                () -> assertFalse(CassandraValues.isLossyEpochMillis(BigInteger.valueOf(100L), 100L)),
+                () -> assertTrue(CassandraValues.isLossyEpochMillis(BigInteger.valueOf(100L), 200L)),
+                () -> assertTrue(CassandraValues.isLossyEpochMillis(BigInteger.ONE.shiftLeft(64), 0L)),
+                () -> assertFalse(CassandraValues.isLossyEpochMillis(BigDecimal.valueOf(100L), 100L)),
+                () -> assertTrue(CassandraValues.isLossyEpochMillis(BigDecimal.valueOf(100L), 200L)),
+                () -> assertTrue(CassandraValues.isLossyEpochMillis(new BigDecimal("100.5"), 100L)),
+                () -> assertFalse(CassandraValues.isLossyEpochMillis(100.0d, 100L)), () -> assertTrue(CassandraValues.isLossyEpochMillis(100.0d, 200L)),
+                () -> assertTrue(CassandraValues.isLossyEpochMillis(100.5d, 100L)), () -> assertTrue(CassandraValues.isLossyEpochMillis(Double.NaN, 0L)),
+                () -> assertTrue(CassandraValues.isLossyEpochMillis(Double.POSITIVE_INFINITY, Long.MAX_VALUE)),
+                () -> assertTrue(CassandraValues.isLossyEpochMillis(0x1p63, Long.MAX_VALUE)));
     }
 }

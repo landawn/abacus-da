@@ -5,16 +5,24 @@
 package com.landawn.abacus.da.mongodb;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 
+import java.lang.reflect.GenericArrayType;
 import java.lang.reflect.Method;
+import java.lang.reflect.ParameterizedType;
+import java.lang.reflect.Type;
+import java.lang.reflect.TypeVariable;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
@@ -476,6 +484,121 @@ class MongoDBBaseDocumentConversionTest {
             assertThrows(CodecConfigurationException.class, () -> MongoDBBase.toDBObject(bean));
             assertThrows(CodecConfigurationException.class, () -> MongoDBBase.toBSONObject(bean));
         }
+    }
+
+    @Test
+    void toUpdateDocumentNormalizesNonUnderscoreIdAndPreservesMissingOrUnderscoreId() {
+        final SimpleEntity withId = new SimpleEntity();
+        withId.setId("raw-id");
+        withId.setName("alice");
+        final Document withIdDoc = MongoDBBase.toUpdateDocument(withId);
+        assertEquals("raw-id", withIdDoc.get("_id"));
+        assertFalse(withIdDoc.containsKey("id"));
+        assertEquals("alice", withIdDoc.get("name"));
+
+        final SimpleEntity withoutId = new SimpleEntity();
+        withoutId.setName("bob");
+        final Document withoutIdDoc = MongoDBBase.toUpdateDocument(withoutId);
+        assertFalse(withoutIdDoc.containsKey("_id"));
+        assertEquals("bob", withoutIdDoc.get("name"));
+
+        final Document fromMap = MongoDBBase.toUpdateDocument(Map.of("_id", "k1", "name", "carol"));
+        assertEquals("k1", fromMap.get("_id"));
+        assertEquals("carol", fromMap.get("name"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void legacyBuildersCoverGenericRecordTypeSubstitutionAndDriverCodecEntities() {
+        final ObjectId oid = new ObjectId(HEX);
+        final GenericRichRecord<String> rich = new GenericRichRecord<>(HEX, List.of("fixed"), Map.of("k", "v"), Map.of("a", "b"), new List[] { List.of("a") });
+        final GenericRichHolder holder = new GenericRichHolder(rich, new MarkerRecord<>("marked"), new org.bson.json.JsonObject("{\"x\":1}"));
+        final GenericRichOuter outer = new GenericRichOuter(holder);
+
+        final BasicBSONObject bson = MongoDBBase.toBSONObject(outer);
+        final Map<?, ?> holderMap = (Map<?, ?>) bson.get("holder");
+        final Map<?, ?> richMap = (Map<?, ?>) holderMap.get("rich");
+        assertEquals(oid, richMap.get("_id"));
+        assertEquals(List.of("fixed"), richMap.get("fixedList"));
+        assertEquals(Map.of("k", "v"), richMap.get("mixedMap"));
+        assertEquals(Map.of("a", "b"), richMap.get("bothVarsMap"));
+        assertInstanceOf(org.bson.json.JsonObject.class, holderMap.get("jsonObj"));
+        assertEquals(Map.of("value", "marked"), holderMap.get("marker"));
+    }
+
+    @Test
+    void recordTypeWrappersHonorParameterizedAndGenericArrayTypeContracts() throws Exception {
+        final Method substitute = MongoDBBase.class.getDeclaredMethod("substituteRecordTypeVariables", Type.class, Map.class);
+        substitute.setAccessible(true);
+        final Method rawClassOf = MongoDBBase.class.getDeclaredMethod("rawClassOf", Type.class);
+        rawClassOf.setAccessible(true);
+
+        final TypeVariable<?> typeVar = RecordGroup.class.getTypeParameters()[0];
+        final Map<TypeVariable<?>, Type> stringBindings = Map.of(typeVar, String.class);
+        final Map<TypeVariable<?>, Type> longBindings = Map.of(typeVar, Long.class);
+
+        final Type arrayGenericType = RecordGroup.class.getRecordComponents()[1].getGenericType();
+        final Type resolvedArray = (Type) substitute.invoke(null, arrayGenericType, stringBindings);
+        final GenericArrayType genericArray = assertInstanceOf(GenericArrayType.class, resolvedArray);
+        assertEquals(String.class, genericArray.getGenericComponentType());
+        assertNull(rawClassOf.invoke(null, genericArray));
+
+        final Type valuesGenericType = RecordGroup.class.getRecordComponents()[2].getGenericType();
+        final ParameterizedType resolvedString = assertInstanceOf(ParameterizedType.class, substitute.invoke(null, valuesGenericType, stringBindings));
+        final ParameterizedType resolvedStringAgain = assertInstanceOf(ParameterizedType.class, substitute.invoke(null, valuesGenericType, stringBindings));
+        final ParameterizedType resolvedLong = assertInstanceOf(ParameterizedType.class, substitute.invoke(null, valuesGenericType, longBindings));
+
+        assertEquals(RecordLeaf.class, resolvedString.getRawType());
+        assertEquals(MongoDBBaseDocumentConversionTest.class, resolvedString.getOwnerType());
+        assertEquals(resolvedString, resolvedStringAgain);
+        assertEquals(resolvedString.hashCode(), resolvedStringAgain.hashCode());
+        assertNotEquals(resolvedString, "not-a-parameterized-type");
+        assertNotEquals(resolvedString, resolvedLong);
+        assertEquals(RecordLeaf.class, rawClassOf.invoke(null, resolvedString));
+
+        // Compare against ParameterizedType instances with different rawType and different ownerType
+        final ParameterizedType differentRaw = new ParameterizedType() {
+            @Override
+            public Type[] getActualTypeArguments() {
+                return resolvedString.getActualTypeArguments();
+            }
+
+            @Override
+            public Type getRawType() {
+                return List.class;
+            }
+
+            @Override
+            public Type getOwnerType() {
+                return resolvedString.getOwnerType();
+            }
+        };
+        final ParameterizedType differentOwner = new ParameterizedType() {
+            @Override
+            public Type[] getActualTypeArguments() {
+                return resolvedString.getActualTypeArguments();
+            }
+
+            @Override
+            public Type getRawType() {
+                return resolvedString.getRawType();
+            }
+
+            @Override
+            public Type getOwnerType() {
+                return null;
+            }
+        };
+
+        assertNotEquals(resolvedString, differentRaw);
+        assertNotEquals(resolvedString, differentOwner);
+
+        // ParameterizedType with null ownerType
+        final Type listOfT = GenericRichRecord.class.getRecordComponents()[2].getGenericType();
+        final TypeVariable<?> richVar = GenericRichRecord.class.getTypeParameters()[0];
+        final ParameterizedType resolvedMap = assertInstanceOf(ParameterizedType.class, substitute.invoke(null, listOfT, Map.of(richVar, String.class)));
+        assertNull(resolvedMap.getOwnerType());
+        assertArrayEquals(new Type[] { String.class, String.class }, resolvedMap.getActualTypeArguments());
     }
 
     // ---- Helpers & Fixtures ----
@@ -979,5 +1102,22 @@ class MongoDBBaseDocumentConversionTest {
     }
 
     public record InvalidAnnotations(Ignored ignored, BadRepresentation representation, BadType type) {
+    }
+
+    public interface GenericMarker<T> {
+        T value();
+    }
+
+    public record MarkerRecord<T>(T value) implements GenericMarker<T> {
+    }
+
+    public record GenericRichRecord<T>(@BsonId @BsonRepresentation(BsonType.OBJECT_ID) T id, List<String> fixedList, Map<String, T> mixedMap,
+            Map<T, T> bothVarsMap, List<String>[] fixedGenericArray) {
+    }
+
+    public record GenericRichHolder(GenericRichRecord<String> rich, GenericMarker<String> marker, org.bson.json.JsonObject jsonObj) {
+    }
+
+    public record GenericRichOuter(GenericRichHolder holder) {
     }
 }

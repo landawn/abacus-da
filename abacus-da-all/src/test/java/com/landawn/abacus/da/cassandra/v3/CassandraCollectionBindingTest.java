@@ -35,6 +35,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.same;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -2019,6 +2020,344 @@ public class CassandraCollectionBindingTest {
         try (Fixture fixture = Fixture.of(REGISTRY, wrap)) {
             final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> fixture.bind(POSITIONAL, mapOf("keys", keys), 1));
             assertTrue(e.getMessage().contains("UDT field 'keys'") && e.getMessage().contains("parameter 'c'"), e.getMessage());
+        }
+    }
+
+    @Test
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public void memberCheckCoversNonParameterizedAndNonCollectionSampledTypes() {
+        final DataType listInt = DataType.list(DataType.cint());
+        final TypeCodec<Object> rawListCodec = (TypeCodec) new TypeCodec.AbstractCollectionCodec<Integer, List<Integer>>((DataType.CollectionType) listInt,
+                (TypeToken) TypeToken.of(List.class), TypeCodec.cint()) {
+            @Override
+            protected List<Integer> newInstance(final int size) {
+                return new ArrayList<>(size);
+            }
+
+            @Override
+            public boolean accepts(final Object value) {
+                return value instanceof List;
+            }
+        };
+
+        final CodecRegistry rawRegistry = spy(new CodecRegistry());
+        rawRegistry.register(new MappedCodec<>(Street.class, TypeCodec.cint(), s -> s.street().length(), len -> new Street("x")));
+        doReturn(rawListCodec).when(rawRegistry).codecFor(listInt);
+
+        try (Fixture fixture = Fixture.of(rawRegistry, listInt)) {
+            fixture.bind(POSITIONAL, List.of(1, 2), 1);
+            assertEquals(List.of(1, 2), TypeCodec.list(TypeCodec.cint()).deserialize(fixture.encoded[0], ProtocolVersion.V4));
+        }
+
+        // Also register an AbstractCollectionCodec directly to hit inferredContainer L4149 (!registered.contains(codec) == false).
+        final CodecRegistry directCollectionReg = new CodecRegistry();
+        final TypeCodec<List<Integer>> directCollCodec = new TypeCodec.AbstractCollectionCodec<Integer, List<Integer>>((DataType.CollectionType) listInt,
+                new TypeToken<List<Integer>>() {
+                }, TypeCodec.cint()) {
+            @Override
+            protected List<Integer> newInstance(final int size) {
+                return new ArrayList<>(size);
+            }
+        };
+        directCollectionReg.register(directCollCodec);
+        try (Fixture fixture = Fixture.of(directCollectionReg, listInt)) {
+            fixture.bind(POSITIONAL, List.of(1, 2), 1);
+            assertEquals(List.of(1, 2), TypeCodec.list(TypeCodec.cint()).deserialize(fixture.encoded[0], ProtocolVersion.V4));
+        }
+
+        final TypeCodec<Object> mismatchedNestedCodec = (TypeCodec) new TypeCodec.AbstractCollectionCodec<Integer, List<Integer>>(
+                (DataType.CollectionType) listInt, (TypeToken) new TypeToken<List<List<Integer>>>() {
+                }, TypeCodec.cint()) {
+            @Override
+            protected List<Integer> newInstance(final int size) {
+                return new ArrayList<>(size);
+            }
+
+            @Override
+            public boolean accepts(final Object value) {
+                return value instanceof List;
+            }
+        };
+
+        final CodecRegistry nestedRegistry = spy(new CodecRegistry());
+        nestedRegistry.register(new MappedCodec<>(Street.class, TypeCodec.cint(), s -> s.street().length(), len -> new Street("x")));
+        doReturn(mismatchedNestedCodec).when(nestedRegistry).codecFor(listInt);
+
+        try (Fixture fixture = Fixture.of(nestedRegistry, listInt)) {
+            fixture.bind(POSITIONAL, List.of(1, 2), 1);
+            assertEquals(List.of(1, 2), TypeCodec.list(TypeCodec.cint()).deserialize(fixture.encoded[0], ProtocolVersion.V4));
+        }
+
+        // Sampled non-native scalar classes for TIME, UserType, and TupleType cover memberCheck L4250, L4265, L4278.
+        for (final DataType memberType : List.of(DataType.time(), ADDR, INT_TEXT)) {
+            final DataType listOfMember = DataType.list(memberType);
+            final TypeCodec<Object> stringElemListCodec = (TypeCodec) new TypeCodec.AbstractCollectionCodec<String, List<String>>(
+                    (DataType.CollectionType) listOfMember, new TypeToken<List<String>>() {
+                    }, TypeCodec.varchar()) {
+                @Override
+                protected List<String> newInstance(final int size) {
+                    return new ArrayList<>(size);
+                }
+
+                @Override
+                public boolean accepts(final Object value) {
+                    return value instanceof List;
+                }
+            };
+            final CodecRegistry spyReg = spy(new CodecRegistry());
+            spyReg.register(new MappedCodec<>(Street.class, TypeCodec.cint(), s -> s.street().length(), len -> new Street("x")));
+            doReturn(stringElemListCodec).when(spyReg).codecFor(listOfMember);
+            try (CassandraTestFixture fixture = new CassandraTestFixture(spyReg)) {
+                fixture.columns(listOfMember, "xs", "id");
+                fixture.executor.prepareStatement(POSITIONAL, List.of("v"), 1);
+                assertTrue(!fixture.values.isEmpty());
+            }
+        }
+    }
+
+    @Test
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public void containerCodecAndMemberCheckCoverKindMismatchTimeTupleCustomNullsAndEqualTypes() {
+        // Scalar registration + Set supplied for list<int> hits containerCodec L4198 rawType mismatch,
+        // and Map supplied for list<int> hits L4208 matchesContainerKind == false with converted == true.
+        final CodecRegistry scalarReg = new CodecRegistry();
+        scalarReg.register(new MappedCodec<>(Street.class, TypeCodec.cint(), s -> s.street().length(), len -> new Street("s".repeat(len))));
+        try (Fixture fixture = Fixture.of(scalarReg, DataType.list(DataType.cint()))) {
+            fixture.bind(POSITIONAL, new LinkedHashSet<>(List.of(1, 2)), 1);
+            assertEquals(List.of(1, 2), TypeCodec.list(TypeCodec.cint()).deserialize(fixture.encoded[0], ProtocolVersion.V4));
+        }
+        try (CassandraTestFixture fixture = new CassandraTestFixture(scalarReg)) {
+            fixture.columns(DataType.list(DataType.cint()), "xs", "id");
+            final Map<String, Integer> mapForList = Map.of("k", 1);
+            fixture.executor.prepareStatement(POSITIONAL, mapForList, 1);
+            assertSame(mapForList, fixture.values.get(0)[0]);
+        }
+
+        // TIME with custom LocalTime codec hits memberCheck TIME && sampled != Long.class.
+        final CodecRegistry timeReg = new CodecRegistry();
+        timeReg.register(new MappedCodec<>(LocalTime.class, TypeCodec.time(), LocalTime::toNanoOfDay, LocalTime::ofNanoOfDay));
+        try (Fixture fixture = Fixture.of(timeReg, DataType.list(DataType.time()))) {
+            fixture.bind(POSITIONAL, List.of(LocalTime.of(1, 2, 3)), 1);
+            assertEquals(List.of(LocalTime.of(1, 2, 3).toNanoOfDay()), TypeCodec.list(TypeCodec.time()).deserialize(fixture.encoded[0], ProtocolVersion.V4));
+        }
+
+        // Shorter tuple in list (not indexed) vs set (indexed) hits memberCheck L4283 both arms.
+        final CodecRegistry tupleReg = new CodecRegistry();
+        tupleReg.register(new MappedCodec<>(Street.class, TypeCodec.varchar(), Street::street, Street::new));
+        final TupleType twoTuple = TupleType.of(ProtocolVersion.V4, tupleReg, DataType.cint(), DataType.text());
+        final TupleType oneTuple = TupleType.of(ProtocolVersion.V4, tupleReg, DataType.cint());
+        final TupleValue shortVal = oneTuple.newValue(5);
+        try (Fixture fixture = Fixture.of(tupleReg, DataType.list(twoTuple))) {
+            fixture.bind(POSITIONAL, List.of(shortVal), 1);
+            assertEquals(1, ((List<?>) fixture.binds.get(0)[0]).size());
+        }
+        try (Fixture fixture = Fixture.of(tupleReg, DataType.set(twoTuple))) {
+            fixture.bind(POSITIONAL, Set.of(shortVal), 1);
+            assertNotSame(null, fixture.encoded[0]);
+        }
+
+        // Distinct equal TupleType of same length hits checkTupleType L4346 and toDriverStructValue L5621 (!checkTupleType == true).
+        final TupleType equalTwoTuple = TupleType.of(ProtocolVersion.V4, REGISTRY, DataType.cint(), DataType.text());
+        try (Fixture fixture = Fixture.of(REGISTRY, DataType.list(twoTuple))) {
+            final TupleValue equalVal = equalTwoTuple.newValue(9, "ok");
+            fixture.bind(POSITIONAL, Set.of(equalVal), 1);
+            assertEquals(List.of(equalVal), fixture.binds.get(0)[0]);
+        }
+        // Non-TupleValue second element in list<tuple> hits memberCheck L4282 (value instanceof TupleValue == false).
+        try (CassandraTestFixture fixture = new CassandraTestFixture(tupleReg)) {
+            fixture.columns(DataType.list(twoTuple), "ts", "id");
+            fixture.executor.prepareStatement(POSITIONAL, List.of(twoTuple.newValue(1, "a"), "not-a-tuple"), 1);
+            verify(fixture.statements.get(0)).set(eq(0), eq(List.of(twoTuple.newValue(1, "a"), "not-a-tuple")), any(TypeCodec.class));
+        }
+
+        // Distinct equal UserType hits checkUdtType L4330 (type != value.getType() && type.equals(...)).
+        final UserType equalAddr = userType(REGISTRY, "addr", "street", DataType.text(), "zip", DataType.cint());
+        try (Fixture fixture = Fixture.of(REGISTRY, DataType.list(ADDR, true))) {
+            final UDTValue equalUdt = equalAddr.newValue().setString("street", "x").setInt("zip", 1);
+            fixture.bind(POSITIONAL, List.of(equalUdt), 1);
+            assertEquals(List.of(equalUdt), fixture.binds.get(0)[0]);
+        }
+
+        // CustomType with custom codec and non-ByteBuffer second element hits memberCheck L4287 scalar.isInstance false.
+        final DataType.CustomType customType = (DataType.CustomType) DataType.custom("org.example.MixedBin");
+        final CodecRegistry customReg = new CodecRegistry();
+        customReg.register(
+                new MappedCodec<>(Street.class, TypeCodec.custom(customType), s -> ByteBuffer.wrap(s.street().getBytes()), buf -> new Street("decoded")));
+        try (Fixture fixture = Fixture.of(customReg, DataType.list(customType))) {
+            fixture.bind(POSITIONAL, List.of(ByteBuffer.wrap(new byte[] { 1 }), new Street("ab")), 1);
+            assertNotSame(null, fixture.encoded[0]);
+        }
+
+        // Map with null key/value and List with null second element hit memberCheck L4305 and L4319 null checks.
+        final CodecRegistry unrelatedReg = new CodecRegistry();
+        unrelatedReg.register(new MappedCodec<>(Street.class, TypeCodec.cint(), s -> s.street().length(), len -> new Street("x")));
+        final Map<Object, Object> mapWithNulls = new LinkedHashMap<>();
+        mapWithNulls.put(1, "a");
+        mapWithNulls.put(null, "b");
+        mapWithNulls.put(2, null);
+        try (CassandraTestFixture fixture = new CassandraTestFixture(unrelatedReg)) {
+            fixture.columns(DataType.map(DataType.cint(), DataType.text()), "m", "id");
+            fixture.executor.prepareStatement(POSITIONAL, mapWithNulls, 1);
+            assertSame(mapWithNulls, fixture.values.get(fixture.values.size() - 1)[0]);
+
+            fixture.columns(DataType.list(DataType.cint()), "xs", "id");
+            final List<Integer> listWithNull = Arrays.asList(1, null);
+            fixture.executor.prepareStatement(POSITIONAL, listWithNull, 1);
+            assertSame(listWithNull, fixture.values.get(fixture.values.size() - 1)[0]);
+        }
+    }
+
+    @Test
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public void collectionShapeAndCompatibleParameterCoverTimeDateAndGenericFallbackBranches() {
+        // collectionShape for list<time> and list<date> (1-element positional bundles) hits L4867 and L4868.
+        try (CassandraTestFixture fixture = new CassandraTestFixture()) {
+            fixture.columns(DataType.list(DataType.time()), "times");
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, List.of(List.of(LocalTime.NOON)));
+            assertEquals(List.of(LocalTime.NOON.toNanoOfDay()), fixture.values.get(fixture.values.size() - 1)[0]);
+
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, List.of(List.of("not-a-time")));
+            assertEquals(List.of(List.of("not-a-time")), fixture.values.get(fixture.values.size() - 1)[0]);
+
+            fixture.columns(DataType.list(DataType.date()), "dates");
+            final java.time.LocalDate day = java.time.LocalDate.of(2025, 1, 2);
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, List.of(List.of(day)));
+            assertEquals(List.of(com.datastax.driver.core.LocalDate.fromYearMonthDay(2025, 1, 2)), fixture.values.get(fixture.values.size() - 1)[0]);
+
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, List.of(List.of("not-a-date")));
+            assertEquals(List.of(List.of("not-a-date")), fixture.values.get(fixture.values.size() - 1)[0]);
+        }
+
+        final CodecRegistry leafReg = new CodecRegistry();
+        leafReg.register(new MappedCodec<>(Street.class, TypeCodec.cint(), s -> s.street().length(), len -> new Street("x")));
+        try (CassandraTestFixture fixture = new CassandraTestFixture(leafReg)) {
+            fixture.columns(DataType.list(DataType.list(DataType.cint())), "nums");
+            final List<List<Street>> streets = List.of(List.of(new Street("ab")));
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, streets);
+            verify(fixture.statements.get(fixture.statements.size() - 1)).set(eq(0), eq(streets), any(TypeCodec.class));
+
+            final List<List<Object>> invalid = List.of(List.of(new Object()));
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, invalid);
+            verify(fixture.statements.get(fixture.statements.size() - 1)).set(eq(0), eq(invalid), any(TypeCodec.class));
+        }
+
+        // Generic whole-collection codecs whose accepts(Object) matches raw Map/List/Set exercise compatibleParameter L4893-L4903.
+        final CodecRegistry genericReg = new CodecRegistry();
+        genericReg.register(new MappedCodec<>(new TypeToken<Map<String, Street>>() {
+        }, TypeCodec.map(TypeCodec.varchar(), TypeCodec.cint()), m -> Map.of(), m -> Map.of()) {
+            @Override
+            public boolean accepts(final Object value) {
+                return value instanceof Map || value instanceof List;
+            }
+        });
+        genericReg.register(new MappedCodec<>(new TypeToken<List<Street>>() {
+        }, TypeCodec.list(TypeCodec.cint()), l -> List.of(), l -> List.of()));
+        genericReg.register(new MappedCodec<>(new TypeToken<Set<Street>>() {
+        }, TypeCodec.set(TypeCodec.cint()), s -> Set.of(), s -> Set.of()) {
+            @Override
+            public boolean accepts(final Object value) {
+                return value instanceof Collection;
+            }
+        });
+        genericReg.register(new MappedCodec<>(new TypeToken<List<List<Street>>>() {
+        }, TypeCodec.list(TypeCodec.list(TypeCodec.cint())), l -> List.of(), l -> List.of()));
+
+        try (CassandraTestFixture fixture = new CassandraTestFixture(genericReg)) {
+            fixture.columns(DataType.map(DataType.varchar(), DataType.cint()), "m");
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, Map.of());
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, Map.of("k", 1));
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, List.of(1));
+            final Map<Object, Object> nullKey = new LinkedHashMap<>();
+            nullKey.put(null, 1);
+            nullKey.put("k2", "bad");
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, nullKey);
+            final Map<Object, Object> nullVal = new LinkedHashMap<>();
+            nullVal.put("k", null);
+            nullVal.put("k2", "bad");
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, nullVal);
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, Map.of(123, 1));
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, Map.of("k", "bad"));
+
+            fixture.columns(DataType.list(DataType.cint()), "xs");
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, List.of());
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, Set.of(1));
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, Arrays.asList(null, "bad"));
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, List.of("bad"));
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, List.of(1));
+
+            fixture.columns(DataType.set(DataType.cint()), "ys");
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, Set.of(1));
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, List.of(1));
+
+            fixture.columns(DataType.list(DataType.list(DataType.cint())), "nested");
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, List.of(List.of(1)));
+            fixture.executor.prepareStatement(SINGLE_POSITIONAL, List.of(List.of(), List.of("bad")));
+        }
+    }
+
+    @Test
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public void mockedCodecRegistryCoversInferredContainerAcceptsRegistrationAndAcceptsAsIs() {
+        // Mocked CodecRegistry has codecs == null so RegisteredCodecs.of(registry) returns null.
+        final DataType listTime = DataType.list(DataType.time());
+        final CodecRegistry regReturningCodec = mock(CodecRegistry.class);
+        final TypeCodec<LocalTime> localTimeCodec = new MappedCodec<>(LocalTime.class, TypeCodec.time(), LocalTime::toNanoOfDay, LocalTime::ofNanoOfDay);
+        when(regReturningCodec.codecFor(any(DataType.class))).thenThrow(new CodecNotFoundException("none", listTime, null));
+        when(regReturningCodec.codecFor(eq(listTime), any(Object.class))).thenThrow(new CodecNotFoundException("none", listTime, null));
+        when(regReturningCodec.codecFor(eq(DataType.time()), any(Object.class))).thenReturn((TypeCodec) localTimeCodec);
+        try (CassandraTestFixture fixture = new CassandraTestFixture(regReturningCodec)) {
+            fixture.columns(listTime, "ts", "id");
+            fixture.executor.prepareStatement(POSITIONAL, List.of(LocalTime.NOON), 1);
+            verify(fixture.statements.get(0)).set(eq(0), eq(List.of(LocalTime.NOON)), any(TypeCodec.class));
+        }
+
+        final CodecRegistry regReturningNull = mock(CodecRegistry.class);
+        when(regReturningNull.codecFor(any(DataType.class))).thenThrow(new CodecNotFoundException("none", listTime, null));
+        when(regReturningNull.codecFor(eq(listTime), any(Object.class))).thenReturn(null);
+        when(regReturningNull.codecFor(eq(DataType.time()), any(Object.class))).thenReturn(null);
+        try (CassandraTestFixture fixture = new CassandraTestFixture(regReturningNull)) {
+            fixture.columns(listTime, "ts", "id");
+            fixture.executor.prepareStatement(POSITIONAL, List.of(LocalTime.NOON), 1);
+            verify(fixture.statements.get(0)).set(eq(0), eq(List.of(LocalTime.NOON.toNanoOfDay())), any(TypeCodec.class));
+        }
+
+        // Throwing CodecNotFoundException in acceptsAsIs hits L5739-5740.
+        final CodecRegistry regThrowing = mock(CodecRegistry.class);
+        when(regThrowing.codecFor(any(DataType.class))).thenThrow(new CodecNotFoundException("none", listTime, null));
+        when(regThrowing.codecFor(any(DataType.class), any(Object.class))).thenThrow(new CodecNotFoundException("none", DataType.time(), null));
+        try (CassandraTestFixture fixture = new CassandraTestFixture(regThrowing)) {
+            fixture.columns(listTime, "ts", "id");
+            fixture.executor.prepareStatement(POSITIONAL, List.of(LocalTime.NOON), 1);
+            verify(fixture.statements.get(0)).set(eq(0), eq(List.of(LocalTime.NOON.toNanoOfDay())), any(TypeCodec.class));
+        }
+
+        // acceptsRegistration with null RegisteredCodecs: inferred container, non-matching generic codec, and matching generic codec.
+        final DataType listInt = DataType.list(DataType.cint());
+        final TypeCodec<List<Street>> streetListCodec = new MappedCodec<>(new TypeToken<List<Street>>() {
+        }, TypeCodec.list(TypeCodec.cint()), l -> List.of(), l -> List.of());
+
+        final CodecRegistry inferredReg = mock(CodecRegistry.class);
+        when(inferredReg.codecFor(listInt)).thenReturn((TypeCodec) TypeCodec.list(TypeCodec.cint()));
+        when(inferredReg.codecFor(eq(listInt), any(Object.class))).thenReturn((TypeCodec) TypeCodec.list(TypeCodec.cint()));
+        try (CassandraTestFixture fixture = new CassandraTestFixture(inferredReg)) {
+            fixture.columns(listInt, "xs", "id");
+            fixture.executor.prepareStatement(POSITIONAL, Set.of(1), 1);
+            verify(fixture.statements.get(0)).set(eq(0), eq(List.of(1)), any(TypeCodec.class));
+        }
+
+        final CodecRegistry genericMatchReg = mock(CodecRegistry.class);
+        when(genericMatchReg.codecFor(listInt)).thenThrow(new CodecNotFoundException("none", listInt, null));
+        when(genericMatchReg.codecFor(eq(listInt), any(Object.class))).thenReturn((TypeCodec) streetListCodec);
+        try (CassandraTestFixture fixture = new CassandraTestFixture(genericMatchReg)) {
+            fixture.columns(listInt, "xs", "id");
+            // Non-matching members (Integer in List<Street>) -> acceptsRegistration returns false, converts Set to List.
+            fixture.executor.prepareStatement(POSITIONAL, Set.of(1), 1);
+            verify(fixture.statements.get(0)).set(eq(0), eq(List.of(1)), any(TypeCodec.class));
+
+            // Matching members (Street in List<Street>) -> acceptsRegistration returns true, preserves original List.
+            final List<Street> streets = List.of(new Street("a"));
+            fixture.executor.prepareStatement(POSITIONAL, streets, 1);
+            assertSame(streets, fixture.values.get(fixture.values.size() - 1)[0]);
         }
     }
 

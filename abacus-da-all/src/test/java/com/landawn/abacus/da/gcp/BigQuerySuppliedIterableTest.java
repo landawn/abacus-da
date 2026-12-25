@@ -457,4 +457,89 @@ class BigQuerySuppliedIterableTest extends BigQueryExecutorTestSupport {
         assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(JSON, row("[\"a\"]"), Paths.class));
         assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(JSON, row("[1]"), Dates.class));
     }
+
+    @SuppressWarnings("rawtypes")
+    public record RawIterableHolder(Iterable values) {
+    }
+
+    public static class InheritedLongMap extends LinkedHashMap<String, Long> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public static class InheritedLongList extends java.util.ArrayList<Long> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public record InheritedContainers(InheritedLongMap map, InheritedLongList list, Map<String, Optional<String>> optMap, Map<String, String> strMap,
+            Map<String, Object> objMap) {
+    }
+
+    public record RepeatedListAndSet(List<Long> list, Set<Long> set) {
+    }
+
+    @Test
+    void suppliedStructAndBinaryRawIterableCoverCheckStructTargetAndListTypeOf() {
+        // Non-REPEATED STRUCT mapped to Iterable<Long> with supplied payload -> checkStructTarget at L3006
+        final FieldList structFields = FieldList.of(fixBq2Struct("values", FieldList.of(Field.of("n", StandardSQLTypeName.INT64))));
+        assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(structFields, row(Map.of("n", 1L)), Numbers.class));
+        assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(structFields, row(Optional.of(List.of(1L))), Numbers.class));
+
+        // Raw Iterable on BYTES column with byte[] -> acceptsBinaryElement + listTypeOf(raw Iterable) at L2894, L3617, L3188
+        final FieldList bytesFields = FieldList.of(Field.of("values", StandardSQLTypeName.BYTES));
+        final byte[] payload = { 1, 2, 3 };
+        final RawIterableHolder rawResult = BigQueryExecutor.toEntity(bytesFields, row(payload), RawIterableHolder.class);
+        final List<Object> collected = new java.util.ArrayList<>();
+        rawResult.values().forEach(collected::add);
+        assertEquals(1, collected.size());
+        assertArrayEquals(payload, (byte[]) collected.getFirst());
+
+        // Raw Iterable with non-Collection Iterable on JSON column (L4845, L4851) and null/scalar checkIterableValue (L4750)
+        final RawIterableHolder fromOnce = BigQueryExecutor.toEntity(JSON, row(once("a", "b")), RawIterableHolder.class);
+        assertIterableEquals(List.of("a", "b"), fromOnce.values());
+        assertNull(BigQueryExecutor.toEntity(JSON, row(null), RawIterableHolder.class).values());
+        assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(JSON, row(123), RawIterableHolder.class));
+        assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(JSON, row("123"), RawIterableHolder.class));
+
+        // Path (non-Collection bare Iterable with no type params) read from STRING column covers matchesIterableTypes !supplied && empty params (L4845)
+        final FieldList strFields = FieldList.of(Field.of("values", StandardSQLTypeName.STRING));
+        assertEquals(Path.of("a/b"), BigQueryExecutor.toEntity(strFields, row(Path.of("a/b")), PathHolder.class).values());
+    }
+
+    public record PathHolder(Path values) {
+    }
+
+    @Test
+    void matchesIterableTypesRejectsInheritedContainersNullOptionalsAndEmbeddedFieldValues() {
+        final FieldList fields = FieldList.of(Field.of("map", StandardSQLTypeName.JSON), Field.of("list", StandardSQLTypeName.JSON),
+                Field.of("opt_map", StandardSQLTypeName.JSON), Field.of("str_map", StandardSQLTypeName.JSON), Field.of("obj_map", StandardSQLTypeName.JSON));
+
+        final InheritedLongMap inheritedMap = new InheritedLongMap();
+        inheritedMap.put("a", 1L);
+        final InheritedLongList inheritedList = new InheritedLongList();
+        inheritedList.add(2L);
+        final Map<String, Optional<String>> optWithNull = new LinkedHashMap<>();
+        optWithNull.put("k", null);
+        final Map<String, String> strWithNull = new LinkedHashMap<>();
+        strWithNull.put("k", null);
+        final Map<String, Object> objWithCell = new LinkedHashMap<>();
+        objWithCell.put("k", FieldValue.of(FieldValue.Attribute.PRIMITIVE, "v"));
+
+        final FieldValueList input = FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, inheritedMap),
+                FieldValue.of(FieldValue.Attribute.PRIMITIVE, inheritedList), FieldValue.of(FieldValue.Attribute.PRIMITIVE, optWithNull),
+                FieldValue.of(FieldValue.Attribute.PRIMITIVE, strWithNull), FieldValue.of(FieldValue.Attribute.PRIMITIVE, objWithCell)), fields);
+        final InheritedContainers res = BigQueryExecutor.toEntity(fields, input, InheritedContainers.class);
+        assertEquals(Map.of("a", 1L), res.map());
+        assertEquals(List.of(2L), res.list());
+        assertEquals(Map.of("k", Optional.empty()), res.optMap());
+        assertSame(strWithNull, res.strMap());
+        assertEquals(Map.of("k", "v"), res.objMap());
+
+        // REPEATED column with supplied List vs Set vs Object[] (L2994)
+        final FieldList repFields = FieldList.of(fixBqRepeatedField("list", StandardSQLTypeName.INT64), fixBqRepeatedField("set", StandardSQLTypeName.INT64));
+        final FieldValueList repInput = FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, new Object[] { 1L, 2L }),
+                FieldValue.of(FieldValue.Attribute.PRIMITIVE, new LinkedHashSet<>(List.of(3L, 4L)))), repFields);
+        final RepeatedListAndSet repRes = BigQueryExecutor.toEntity(repFields, repInput, RepeatedListAndSet.class);
+        assertEquals(List.of(1L, 2L), repRes.list());
+        assertEquals(Set.of(3L, 4L), repRes.set());
+    }
 }

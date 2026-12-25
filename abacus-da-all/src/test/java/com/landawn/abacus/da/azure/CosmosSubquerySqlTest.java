@@ -23,6 +23,7 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -41,12 +42,14 @@ import com.landawn.abacus.annotation.Table;
 import com.landawn.abacus.da.MockitoTestBase;
 import com.landawn.abacus.da.QueryBuilderLeakAssertions;
 import com.landawn.abacus.da.azure.CosmosTestFixtures.Shipment;
+import com.landawn.abacus.query.AbstractQueryBuilder.SP;
 import com.landawn.abacus.query.Dsl;
 import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.QueryUtil;
 import com.landawn.abacus.query.QueryUtil.ColumnInfo;
 import com.landawn.abacus.query.SqlBuilder;
 import com.landawn.abacus.query.condition.Condition;
+import com.landawn.abacus.util.ImmutableList;
 import com.landawn.abacus.util.ImmutableMap;
 import com.landawn.abacus.util.NamingPolicy;
 
@@ -863,6 +866,62 @@ public class CosmosSubquerySqlTest extends MockitoTestBase {
     }
 
     @Test
+    void objectLiteralPathWalkSkipsSiblingStringsCallsTokensAndStopsAtMissingOrMalformedKeys() throws Exception {
+        // Sibling values of every shape (strings with single/double quotes, calls, arrays, objects, plain numbers/tokens)
+        assertAll(() -> assertEquals(
+                "SELECT * FROM scope_item c WHERE {\"s\": \"a,b\", 'q': 'c,d', f: fn(1, 2), arr: [1, 2], obj: {k: 1}, n: 123, a: {\"b\": c.profile}}.a.b.first_name = 1",
+                where(SNAKE, ScopeItem.class,
+                        Filters.expr("{\"s\": \"a,b\", 'q': 'c,d', f: fn(1, 2), arr: [1, 2], obj: {k: 1}, n: 123, a: {\"b\": profile}}.a.b.firstName = 1"))),
+                // Key not found in object literal stops literal-key tracking so subsequent segment follows naming policy
+                () -> assertEquals("SELECT * FROM scope_item c WHERE {\"x\": 1, \"y\": 2}.missing.first_name = 1",
+                        where(SNAKE, ScopeItem.class, Filters.expr("{\"x\": 1, \"y\": 2}.missing.firstName = 1"))),
+                // Trailing dot before non-name (e.g., numeric or end-of-expression) stops key walk
+                () -> assertEquals("SELECT * FROM scope_item c WHERE {\"a\": 1}.1 = 1", where(SNAKE, ScopeItem.class, Filters.expr("{\"a\": 1}.1 = 1"))),
+                // Object literal path with trailing-dot member spelling inside space-separated chain
+                () -> assertEquals("SELECT * FROM scope_item c WHERE {\"a\": {\"b\": c.profile}} . a. b.first_name = 1",
+                        where(SNAKE, ScopeItem.class, Filters.expr("{\"a\": {\"b\": profile}} . a. b.firstName = 1"))),
+                // Same-length mismatch vs different-length mismatch in sibling keys
+                () -> assertEquals("SELECT * FROM scope_item c WHERE {\"ab\": 1, \"z\": 2, \"a\": {\"b\": c.profile}}.a.b.first_name = 1",
+                        where(SNAKE, ScopeItem.class, Filters.expr("{\"ab\": 1, \"z\": 2, \"a\": {\"b\": profile}}.a.b.firstName = 1"))),
+                // Non-object value at matched key stops literal key walk
+                () -> assertEquals("SELECT * FROM scope_item c WHERE {\"a\": 42}.a.first_name = 1",
+                        where(SNAKE, ScopeItem.class, Filters.expr("{\"a\": 42}.a.firstName = 1"))),
+                // Empty object literal and trailing comma before '}'
+                () -> assertEquals("SELECT * FROM scope_item c WHERE {}.a.first_name = 1", where(SNAKE, ScopeItem.class, Filters.expr("{}.a.firstName = 1"))));
+
+        // Direct boundary checks for cosmosLiteralKeyEnd and nestedCosmosObject on degenerate/malformed inputs
+        final Method keyEnd = method(CosmosContainerExecutor.class, "cosmosLiteralKeyEnd", String.class, int.class, int.class, int.class);
+        final Method nestedObj = method(CosmosContainerExecutor.class, "nestedCosmosObject", String.class, int.class, int.class, int.class, int.class);
+
+        final String trailingDot = "{\"a\": 1}.";
+        assertEquals(trailingDot.indexOf('}') + 1, keyEnd.invoke(null, trailingDot, 0, trailingDot.indexOf('}'), trailingDot.length()));
+        final String nonNameAfterDot = "{\"a\": 1}.1";
+        assertEquals(nonNameAfterDot.indexOf('}') + 1, keyEnd.invoke(null, nonNameAfterDot, 0, nonNameAfterDot.indexOf('}'), nonNameAfterDot.length()));
+        final String singleKeyAtEnd = "{\"a\": 1}.a";
+        assertEquals(singleKeyAtEnd.length(), keyEnd.invoke(null, singleKeyAtEnd, 0, singleKeyAtEnd.indexOf('}'), singleKeyAtEnd.length()));
+
+        // Malformed object literals: missing colon (at closing and before comma), empty value at closing, unclosed delimiters, unterminated string
+        final String missingColonAtClose = "{a}.b.c";
+        assertEquals(-1, nestedObj.invoke(null, missingColonAtClose, 0, missingColonAtClose.indexOf('}'), 4, 5));
+        final String missingColonBeforeComma = "{a, b: {c: 1}}.b.c";
+        assertEquals(-1, nestedObj.invoke(null, missingColonBeforeComma, 0, missingColonBeforeComma.lastIndexOf('}'), 15, 16));
+        final String emptyValueAtClose = "{a: }.a.b";
+        assertEquals(-1, nestedObj.invoke(null, emptyValueAtClose, 0, emptyValueAtClose.indexOf('}'), 6, 7));
+        final String unclosedParen = "{x: (1, a: {b: 1}}.a.b";
+        assertEquals(-1, nestedObj.invoke(null, unclosedParen, 0, unclosedParen.lastIndexOf('}'), 19, 20));
+        final String unclosedBracket = "{x: [1, a: {b: 1}}.a.b";
+        assertEquals(-1, nestedObj.invoke(null, unclosedBracket, 0, unclosedBracket.lastIndexOf('}'), 19, 20));
+        final String unclosedBrace = "{x: {1, a: {b: 1}}.a.b";
+        assertEquals(-1, nestedObj.invoke(null, unclosedBrace, 0, unclosedBrace.length(), 19, 20));
+        final String unterminatedSiblingString = "{x: \"abc}.a.b";
+        assertEquals(-1, nestedObj.invoke(null, unterminatedSiblingString, 0, unterminatedSiblingString.indexOf('}'), 10, 11));
+        final String trailingCommaBeforeClose = "{x: 1, }.a.b";
+        assertEquals(-1, nestedObj.invoke(null, trailingCommaBeforeClose, 0, trailingCommaBeforeClose.indexOf('}') + 1, 9, 10));
+        final String siblingEndsAtClosingBrace = "{x: 1}.a.b";
+        assertEquals(-1, nestedObj.invoke(null, siblingEndsAtClosingBrace, 0, siblingEndsAtClosingBrace.indexOf('}') + 1, 7, 8));
+    }
+
+    @Test
     void upperCaseKeywordAndClauseKeywordColumnsInArrayLiteral() {
         assertAll(
                 () -> assertEquals("SELECT * FROM KEYWORD_ITEM c WHERE [NOT IS_NULL(c.X)] = c.TAGS",
@@ -1152,6 +1211,412 @@ public class CosmosSubquerySqlTest extends MockitoTestBase {
         assertNull(check.invoke(null, written, 0, written.length(), generated, 0, generated.length(), null, SNAKE));
     }
 
+    @Test
+    void fallbackScannerAndLowLevelTokenizersCoverBoundaryConditions() throws Exception {
+        // checkedSelection with non-List Collection
+        final Method checkedSelection = method(CosmosContainerExecutor.class, "checkedSelection", Collection.class);
+        assertEquals(List.of("id"), checkedSelection.invoke(null, Set.of("id")));
+
+        // mapCosmosNamesLeftAsWritten with asWritten == null (blank selection) and with columnNames != null
+        final Class<?> columnNamesType = Class.forName(CosmosContainerExecutor.class.getName() + "$CosmosSqlBuilder$ColumnNames");
+        final var colNamesCtor = columnNamesType.getDeclaredConstructor(List.class, String.class, boolean.class);
+        colNamesCtor.setAccessible(true);
+        final Object colNamesWithNonPath = colNamesCtor.newInstance(List.of("a b"), null, false);
+        final Object colNamesEmpty = colNamesCtor.newInstance(null, null, false);
+        final Method mapLeft = method(CosmosContainerExecutor.class, "mapCosmosNamesLeftAsWritten", SP.class, Class.class, Collection.class, Condition.class,
+                columnNamesType, ImmutableMap.class, NamingPolicy.class);
+        final SP spWithArray = new SP("SELECT * FROM item c WHERE [c.id] = c.tags", ImmutableList.empty());
+        assertEquals(spWithArray, mapLeft.invoke(null, spWithArray, Item.class, List.of(" "), null, colNamesWithNonPath, null, SNAKE));
+        assertEquals(spWithArray, mapLeft.invoke(null, spWithArray, Map.class, List.of(" "), null, colNamesEmpty, null, SNAKE));
+
+        // cosmosNamesMapped edge cases: asWritten without SELECT, fromClause matching/mismatching, WHERE missing after matched fromClause
+        final Class<?> asWrittenType = Class.forName(CosmosContainerExecutor.class.getName() + "$AsWrittenQuery");
+        final var asWrittenCtor = asWrittenType.getDeclaredConstructor(String.class, int[].class);
+        asWrittenCtor.setAccessible(true);
+        final Method cosmosNamesMapped = method(CosmosContainerExecutor.class, "cosmosNamesMapped", String.class, asWrittenType, String.class, int.class,
+                Class.class, ImmutableMap.class, NamingPolicy.class);
+        assertNull(cosmosNamesMapped.invoke(null, "SELECT * FROM t c", asWrittenCtor.newInstance("VALUES (1)", null), null, 0, Item.class, null, SNAKE));
+        final Object asWrittenWhere = asWrittenCtor.newInstance("SELECT * FROM t c WHERE id = 1", new int[] { 24, 30 });
+        assertEquals("SELECT * FROM t c WHERE id = 1",
+                cosmosNamesMapped.invoke(null, "SELECT * FROM t c WHERE id = 1", asWrittenWhere, " FROM t c", 0, Item.class, null, SNAKE));
+        assertEquals("SELECT * FROM t c WHERE id = 1",
+                cosmosNamesMapped.invoke(null, "SELECT * FROM t c WHERE id = 1", asWrittenWhere, " FROM other c", 0, Item.class, null, SNAKE));
+        assertNull(cosmosNamesMapped.invoke(null, "SELECT * FROM t c ORDER BY id", asWrittenWhere, " FROM t c", 0, Item.class, null, SNAKE));
+        // Alias at end of select list / non-matching suffix after AS "..."
+        assertNull(cosmosNamesMapped.invoke(null, "SELECT a AS \"a\"", asWrittenCtor.newInstance("SELECT a FROM t c", null), null, 1, Item.class, null, SNAKE));
+        assertNull(cosmosNamesMapped.invoke(null, "SELECT a AS \"a\" + 1 FROM t c", asWrittenCtor.newInstance("SELECT a FROM t c", null), null, 1, Item.class,
+                null, SNAKE));
+
+        // checkNoCosmosNameLeftAsWritten branches: comments, unbalanced delimiters, colons, glued quotes, ESCAPE, members after '.', unclosed arrays
+        final Method checkNoLeft = method(CosmosContainerExecutor.class, "checkNoCosmosNameLeftAsWritten", String.class, String.class, Class.class,
+                ImmutableMap.class, NamingPolicy.class, List.class);
+        final ImmutableMap<String, ?> snakeMap = QueryUtil.propToColumnInfoMap(Item.class, SNAKE);
+        final ImmutableMap<String, ?> screamingKwMap = QueryUtil.propToColumnInfoMap(KwCol.class, SCREAMING);
+        // Line comment, block comment, non-comment '-' and '/', trailing '-', unmatched/mismatched closers, double colon, glued quotes, ARRAY, object keys vs ternary inside {}, ESCAPE, lowercase reserved (including udf)
+        checkNoLeft.invoke(null,
+                "SELECT * FROM item c WHERE -- line\n /* block */ (1 - 2 / 3) = 0 AND 1a = @p AND [x'a', x\"b\", x`c`, ARRAY, true, null, udf, escape, x LIKE 'a' escape '!', x LIKE 'a' escape \"!\"] = c.tags"
+                        + " AND [{a: flag ? id : 1, b: 2}, id: 1] = c.meta AND ::id = 1 AND [c.tags[0]] = c.tags AND [fn(x).id, fn(x).firstName(), 1.firstName] = c.tags AND (] ) } -",
+                " FROM item c", Item.class, snakeMap, SNAKE, List.of());
+        checkNoLeft.invoke(null, " id", null, Item.class, snakeMap, SNAKE, null);
+        checkNoLeft.invoke(null, ".1", null, Item.class, snakeMap, SNAKE, null);
+        checkNoLeft.invoke(null, ":id:1", null, Item.class, snakeMap, SNAKE, null);
+        assertThrows(InvocationTargetException.class, () -> checkNoLeft.invoke(null, "[x LIKE 'a' ESCAPE '!']", null, Item.class, snakeMap, SNAKE, null));
+        assertThrows(InvocationTargetException.class, () -> checkNoLeft.invoke(null, "[x LIKE 'a' ESCAPE \"!\"]", null, Item.class, snakeMap, SNAKE, null));
+        // Starts at index 0 with '[' or name or ':name'
+        checkNoLeft.invoke(null, "id = 1", null, Item.class, snakeMap, SNAKE, null);
+        checkNoLeft.invoke(null, "[[1]] = 1 AND [2] = 2 AND x[[3]] = 3", null, Item.class, snakeMap, SNAKE, List.of("[[1]] = 1"));
+        assertThrows(InvocationTargetException.class, () -> checkNoLeft.invoke(null, ":firstName", null, Item.class, snakeMap, SNAKE, null));
+        assertThrows(InvocationTargetException.class, () -> checkNoLeft.invoke(null, "[firstName", null, Item.class, snakeMap, SNAKE, null));
+        // Member after '.' inside array literal (closed, unclosed, at end of text) and inside copied tail
+        assertThrows(InvocationTargetException.class, () -> checkNoLeft.invoke(null, "[fn(x).firstName]", null, Item.class, snakeMap, SNAKE, null));
+        assertThrows(InvocationTargetException.class, () -> checkNoLeft.invoke(null, "[fn(x).firstName", null, Item.class, snakeMap, SNAKE, null));
+        assertThrows(InvocationTargetException.class,
+                () -> checkNoLeft.invoke(null, "[[1]] = c.tags AND fn(x).firstName = 1", null, Item.class, snakeMap, SNAKE, null));
+        // Member after '.' outside array literal and copied tail, and after spaced '.' vs non-member '.'
+        checkNoLeft.invoke(null, "fn(x).firstName = 1 AND [1 .firstName, meta .id] = c.tags", null, Item.class, snakeMap, SNAKE, null);
+        // Keyword in different case under SCREAMING_SNAKE_CASE (rendered equalsIgnoreCase word & condition keyword) + copiedTail with upper-case expression keyword
+        checkNoLeft.invoke(null, "[[1]] = c.TAGS AND [and] = c.TAGS", null, KwCol.class, screamingKwMap, SCREAMING, null);
+        // Copied tail where word is an expression keyword (AND) -> passes; non-keyword inside copied tail -> rejected
+        checkNoLeft.invoke(null, "[[1]] = c.TAGS AND 1 = 1", null, KwCol.class, screamingKwMap, SCREAMING, List.of("[[1]] = c.TAGS AND 1 = 1"));
+        // Leading colon followed by object key inside '(' vs '{'
+        assertThrows(InvocationTargetException.class,
+                () -> checkNoLeft.invoke(null, "(firstName: 1) AND [firstName: 1]", null, Item.class, snakeMap, SNAKE, null));
+        // Trailing '.' or name after '.' at end of query
+        checkNoLeft.invoke(null, "c.id.", null, Item.class, snakeMap, SNAKE, null);
+
+        // isKeptBySqlBuilder & isMemberAfterCosmosDelimiter
+        final Method isKept = method(CosmosContainerExecutor.class, "isKeptBySqlBuilder", String.class, char.class, char.class);
+        assertAll(() -> assertEquals(true, isKept.invoke(null, "fn", '(', ' ')), () -> assertEquals(true, isKept.invoke(null, "x", ' ', '\'')),
+                () -> assertEquals(true, isKept.invoke(null, "x", ' ', '"')), () -> assertEquals(true, isKept.invoke(null, "x", ' ', '`')),
+                () -> assertEquals(true, isKept.invoke(null, "array", ' ', '[')), () -> assertEquals(false, isKept.invoke(null, "tags", ' ', '[')));
+
+        final Method isMember = method(CosmosContainerExecutor.class, "isMemberAfterCosmosDelimiter", String.class, int.class, int.class);
+        assertAll(() -> assertEquals(false, isMember.invoke(null, ".a", 1, 0)), () -> assertEquals(true, isMember.invoke(null, "f().a", 4, 0)),
+                () -> assertEquals(true, isMember.invoke(null, "x[0].a", 5, 0)), () -> assertEquals(true, isMember.invoke(null, "{}.a", 3, 0)),
+                () -> assertEquals(true, isMember.invoke(null, "meta .a", 6, 0)), () -> assertEquals(false, isMember.invoke(null, "1 .a", 3, 0)),
+                () -> assertEquals(false, isMember.invoke(null, "x.a", 2, 0)));
+
+        // mayHoldCosmosNamesLeftAsWritten, mayCopySqlSubscriptInterior, sqlSubscriptEnd, sqlBackslashEscapedQuoteEnd, isSubscriptOfConvertedSqlName
+        final Method mayHold = method(CosmosContainerExecutor.class, "mayHoldCosmosNamesLeftAsWritten", String.class);
+        assertAll(() -> assertEquals(true, mayHold.invoke(null, ":a")), () -> assertEquals(false, mayHold.invoke(null, "a:")),
+                () -> assertEquals(false, mayHold.invoke(null, ":1")), () -> assertEquals(false, mayHold.invoke(null, "::a")),
+                () -> assertEquals(true, mayHold.invoke(null, "a[0] a[1] a[2] a[3] a[4] a[5] a[6] a[7]")),
+                () -> assertEquals(true, mayHold.invoke(null, "a[x /* c */]")));
+
+        final Method mayCopySub = method(CosmosContainerExecutor.class, "mayCopySqlSubscriptInterior", String.class, int.class);
+        assertAll(() -> assertEquals(false, mayCopySub.invoke(null, "[x]", 0)), () -> assertEquals(true, mayCopySub.invoke(null, "a[x#y]", 1)),
+                () -> assertEquals(true, mayCopySub.invoke(null, "a[x$y]", 1)), () -> assertEquals(true, mayCopySub.invoke(null, "a[x -- c\n]", 1)),
+                () -> assertEquals(true, mayCopySub.invoke(null, "a[x /* c */]", 1)), () -> assertEquals(false, mayCopySub.invoke(null, "a[x - y / z]", 1)),
+                () -> assertEquals(false, mayCopySub.invoke(null, "a[x-]", 1)), () -> assertEquals(false, mayCopySub.invoke(null, "a[x/]", 1)),
+                () -> assertEquals(true, mayCopySub.invoke(null, "a[0][x[1]]", 4)), () -> assertEquals(true, mayCopySub.invoke(null, "a[0]['k']", 4)),
+                () -> assertEquals(true, mayCopySub.invoke(null, "a[0][\"k\"]", 4)), () -> assertEquals(true, mayCopySub.invoke(null, "a[0][`k`]", 4)),
+                () -> assertEquals(false, mayCopySub.invoke(null, "a[0][1]", 4)), () -> assertEquals(true, mayCopySub.invoke(null, "a[unclosed", 1)));
+
+        final Method subEnd = method(CosmosContainerExecutor.class, "sqlSubscriptEnd", String.class, int.class);
+        assertAll(() -> assertEquals(7, subEnd.invoke(null, "a[x / y]  ", 2)), () -> assertEquals(8, subEnd.invoke(null, "a[x /* c", 2)),
+                () -> assertEquals(7, subEnd.invoke(null, "a[x -- ", 2)), () -> assertEquals(7, subEnd.invoke(null, "a[`x''`]", 2)),
+                () -> assertEquals(5, subEnd.invoke(null, "a['a']", 2)));
+
+        final Method quoteEnd = method(CosmosContainerExecutor.class, "sqlBackslashEscapedQuoteEnd", String.class, int.class, char.class);
+        assertAll(() -> assertEquals(3, quoteEnd.invoke(null, "'ab'", 1, '\'')), () -> assertEquals(5, quoteEnd.invoke(null, "'a''b'", 1, '\'')),
+                () -> assertEquals(4, quoteEnd.invoke(null, "'a\\'", 1, '\'')));
+
+        final Method isSubConv = method(CosmosContainerExecutor.class, "isSubscriptOfConvertedSqlName", String.class, int.class);
+        assertAll(() -> assertEquals(false, isSubConv.invoke(null, "[a]", 0)), () -> assertEquals(true, isSubConv.invoke(null, "a[0][1]", 4)),
+                () -> assertEquals(true, isSubConv.invoke(null, "a[0]", 1)), () -> assertEquals(false, isSubConv.invoke(null, " [0]", 1)),
+                () -> assertEquals(false, isSubConv.invoke(null, "@p[0]", 2)), () -> assertEquals(false, isSubConv.invoke(null, "1a[0]", 2)),
+                () -> assertEquals(false, isSubConv.invoke(null, ".a[0]", 2)));
+
+        // copiedTails with double quotes, -- comments, non-comment - / /, non-SELECT '(', glued '[', non-copied '['
+        final String tailQuery = "SELECT * FROM t c WHERE \"[[x]]\" = 1 -- [[y]]\n AND (1 - 2 / 3) = 0 AND tags[0] = 1 AND [1] = 1 AND [[a]] = 1";
+        final int whereStart = tailQuery.indexOf("WHERE ") + 6;
+        final Object rawTailObj = asWrittenCtor.newInstance(tailQuery, new int[] { whereStart, tailQuery.length() });
+        assertEquals(List.of("[[a]] = 1"), method(asWrittenType, "copiedTails").invoke(rawTailObj));
+        final String startBracketQuery = "SELECT * FROM t c WHERE [[b]] = 1";
+        assertEquals(List.of("[[b]] = 1"),
+                method(asWrittenType, "copiedTails").invoke(asWrittenCtor.newInstance(startBracketQuery, new int[] { 24, startBracketQuery.length() })));
+        // copiedTails starting at index 0 when query has no FROM clause
+        assertEquals(List.of("[[b]] = 1"), method(asWrittenType, "copiedTails").invoke(asWrittenCtor.newInstance("[[b]] = 1", new int[] { 0, 9 })));
+
+        // copiedTailEnd with multiple tails (longer match overrides shorter, non-matching skipped)
+        final Method copiedTailEnd = method(CosmosContainerExecutor.class, "copiedTailEnd", String.class, int.class, List.class);
+        assertEquals(11, copiedTailEnd.invoke(null, "[[1]] AND x", 0, List.of("[[1]]", "other", "[[1]] AND x", "[[1]] A")));
+
+        // mappedCosmosName with null map, non-bean class, ESCAPE with ' and ", property named exactly AND vs not
+        final Method mappedName = method(CosmosContainerExecutor.class, "mappedCosmosName", String.class, char.class, Class.class, ImmutableMap.class,
+                NamingPolicy.class);
+        assertEquals("AND", mappedName.invoke(null, "AND", ' ', Item.class, null, SNAKE));
+        assertEquals("AND", mappedName.invoke(null, "AND", ' ', Map.class, snakeMap, SNAKE));
+        assertEquals("ESCAPE", mappedName.invoke(null, "ESCAPE", '"', KwCol.class, screamingKwMap, SCREAMING));
+        assertEquals("ESCAPE", mappedName.invoke(null, "ESCAPE", '\'', KwCol.class, screamingKwMap, SCREAMING));
+        assertEquals("c.ESCAPE", mappedName.invoke(null, "ESCAPE", ' ', KwCol.class, screamingKwMap, SCREAMING));
+        // Bean with a property literally named "AND" (upper case) matches propInfo.name.equals(word)
+        assertEquals("c.AND",
+                mappedName.invoke(null, "AND", ' ', UpperKeywordPropBean.class, QueryUtil.propToColumnInfoMap(UpperKeywordPropBean.class, CAMEL), CAMEL));
+
+        // isCosmosSubQueryText with TOP and DISTINCT without FROM
+        final Method isSubText = method(CosmosContainerExecutor.class, "isCosmosSubQueryText", String.class, int.class);
+        assertAll(() -> assertEquals(true, isSubText.invoke(null, "(SELECT TOP 1 1)", 0)),
+                () -> assertEquals(true, isSubText.invoke(null, "(SELECT DISTINCT 1)", 0)),
+                () -> assertEquals(true, isSubText.invoke(null, "(SELECT VALUE 1)", 0)), () -> assertEquals(false, isSubText.invoke(null, "(SELECT(1))", 0)),
+                () -> assertEquals(false, isSubText.invoke(null, "(SELECT 1)", 0)));
+
+        // renderedCosmosNameEnd boundaries
+        final Method renderedEnd = method(CosmosContainerExecutor.class, "renderedCosmosNameEnd", String.class, int.class, int.class, String.class);
+        assertAll(() -> assertEquals(4, renderedEnd.invoke(null, "c.id", 0, 4, "c.id")), () -> assertEquals(-1, renderedEnd.invoke(null, "c.id", 0, 3, "c.id")),
+                () -> assertEquals(-1, renderedEnd.invoke(null, "other", 0, 5, "c.id")), () -> assertEquals(-1, renderedEnd.invoke(null, "other", 0, 5, "id")));
+
+        // cosmosStringEnd, cosmosCommentEnd, cosmosSubQueryEnd, cosmosParenthesisEnd, closingDelimiter, isAtCosmosObjectMemberStart, sqlNameEnd, isSqlNameChar/Start/Glue
+        final Method strEnd = method(CosmosContainerExecutor.class, "cosmosStringEnd", String.class, int.class, int.class);
+        assertEquals(4, strEnd.invoke(null, "'ab\\", 0, 4));
+        final Method comEnd = method(CosmosContainerExecutor.class, "cosmosCommentEnd", String.class, int.class, int.class);
+        assertAll(() -> assertEquals(5, comEnd.invoke(null, "/* ab", 0, 5)), () -> assertEquals(6, comEnd.invoke(null, "/* ab */", 0, 6)),
+                () -> assertEquals(8, comEnd.invoke(null, "/* ab */", 0, 8)));
+        final Method subQEnd = method(CosmosContainerExecutor.class, "cosmosSubQueryEnd", String.class, int.class, int.class);
+        assertEquals(5, subQEnd.invoke(null, "(abc ", 0, 5));
+        final Method parenEnd = method(CosmosContainerExecutor.class, "cosmosParenthesisEnd", String.class, int.class, int.class);
+        assertEquals(5, parenEnd.invoke(null, "(abc ", 0, 5));
+        final Method closeDelim = method(CosmosContainerExecutor.class, "closingDelimiter", String.class, int.class, int.class, char.class, char.class,
+                boolean.class);
+        assertAll(() -> assertEquals(16, closeDelim.invoke(null, "(1 - 2 / 3 /*)*/)", 0, 17, '(', ')', true)),
+                () -> assertEquals(10, closeDelim.invoke(null, "(-- )\n - /)", 0, 11, '(', ')', true)),
+                () -> assertEquals(-1, closeDelim.invoke(null, "(-", 0, 2, '(', ')', true)));
+        final Method atObjMember = method(CosmosContainerExecutor.class, "isAtCosmosObjectMemberStart", String.class, int.class, int.class);
+        assertAll(() -> assertEquals(false, atObjMember.invoke(null, "   a", 3, 0)), () -> assertEquals(false, atObjMember.invoke(null, "a", 0, 0)),
+                () -> assertEquals(true, atObjMember.invoke(null, "{ a", 2, 0)), () -> assertEquals(true, atObjMember.invoke(null, ", a", 2, 0)));
+        final Method sqlNameEnd = method(CosmosContainerExecutor.class, "sqlNameEnd", String.class, int.class, int.class);
+        assertAll(() -> assertEquals(2, sqlNameEnd.invoke(null, "a.", 0, 2)), () -> assertEquals(2, sqlNameEnd.invoke(null, "a$", 0, 2)),
+                () -> assertEquals(1, sqlNameEnd.invoke(null, "a.\"x\"", 0, 5)), () -> assertEquals(1, sqlNameEnd.invoke(null, "a.`x`", 0, 5)),
+                () -> assertEquals(1, sqlNameEnd.invoke(null, "a.[x]", 0, 5)), () -> assertEquals(1, sqlNameEnd.invoke(null, "a${x}", 0, 5)),
+                () -> assertEquals(3, sqlNameEnd.invoke(null, "a$b", 0, 3)));
+        final Method isSqlChar = method(CosmosContainerExecutor.class, "isSqlNameChar", char.class);
+        assertAll(() -> assertEquals(true, isSqlChar.invoke(null, 'é')), () -> assertEquals(true, isSqlChar.invoke(null, '\uD840')),
+                () -> assertEquals(false, isSqlChar.invoke(null, '©')));
+        final Method isSqlStart = method(CosmosContainerExecutor.class, "isSqlNameStart", CharSequence.class, int.class);
+        assertAll(() -> assertEquals(true, isSqlStart.invoke(null, "é", 0)), () -> assertEquals(false, isSqlStart.invoke(null, "©", 0)),
+                () -> assertEquals(true, isSqlStart.invoke(null, "_", 0)), () -> assertEquals(true, isSqlStart.invoke(null, "a", 0)),
+                () -> assertEquals(true, isSqlStart.invoke(null, "z", 0)), () -> assertEquals(true, isSqlStart.invoke(null, "A", 0)),
+                () -> assertEquals(true, isSqlStart.invoke(null, "Z", 0)), () -> assertEquals(false, isSqlStart.invoke(null, "@", 0)),
+                () -> assertEquals(false, isSqlStart.invoke(null, "[", 0)), () -> assertEquals(false, isSqlStart.invoke(null, "`", 0)),
+                () -> assertEquals(false, isSqlStart.invoke(null, "{", 0)), () -> assertEquals(false, isSqlStart.invoke(null, "1", 0)));
+        final Method isGlue = method(CosmosContainerExecutor.class, "isSqlSubscriptGlueChar", char.class);
+        assertAll(() -> assertEquals(true, isGlue.invoke(null, '_')), () -> assertEquals(true, isGlue.invoke(null, '$')),
+                () -> assertEquals(true, isGlue.invoke(null, 'a')), () -> assertEquals(false, isGlue.invoke(null, ' ')));
+    }
+
+    @Test
+    void appendCosmosNamesMappedAndSubQueryCheckCoverTruncatedAndDeepNestingEdges() throws Exception {
+        final Class<?> asWrittenType = Class.forName(CosmosContainerExecutor.class.getName() + "$AsWrittenQuery");
+        final var asWrittenCtor = asWrittenType.getDeclaredConstructor(String.class, int[].class);
+        asWrittenCtor.setAccessible(true);
+        final Method appendMapped = method(CosmosContainerExecutor.class, "appendCosmosNamesMapped", StringBuilder.class, String.class, int.class, int.class,
+                asWrittenType, int.class, int.class, int.class, boolean.class, Class.class, ImmutableMap.class, NamingPolicy.class);
+        final ImmutableMap<String, ColumnInfo> snakeMap = QueryUtil.propToColumnInfoMap(Item.class, SNAKE);
+
+        // Truncated 'out' on string literal (throws when quote matches, returns -1 when empty), comment, subquery, name, member after '.', and unmatched char
+        assertAll(
+                () -> assertThrows(InvocationTargetException.class,
+                        () -> appendMapped.invoke(null, new StringBuilder(), "'ab", 0, 3, asWrittenCtor.newInstance("'abcd'", null), 0, 6, 0, false, Item.class,
+                                snakeMap, SNAKE)),
+                () -> assertEquals(-1,
+                        appendMapped.invoke(null, new StringBuilder(), "", 0, 0, asWrittenCtor.newInstance("'abcd'", null), 0, 6, 0, false, Item.class,
+                                snakeMap, SNAKE)),
+                () -> assertEquals(-1,
+                        appendMapped.invoke(null, new StringBuilder(), "x", 0, 1, asWrittenCtor.newInstance("'abcd'", null), 0, 6, 0, false, Item.class,
+                                snakeMap, SNAKE)),
+                // Select-list mid-loop AS "..." ending at outEnd vs followed by non-comma/non-FROM
+                () -> assertEquals(-1,
+                        appendMapped.invoke(null, new StringBuilder(), "c.id AS \"id\"", 0, 12, asWrittenCtor.newInstance("id, x", null), 0, 5, 0, true,
+                                Item.class, snakeMap, SNAKE)),
+                () -> assertEquals(-1,
+                        appendMapped.invoke(null, new StringBuilder(), "c.id AS \"id\" + 1", 0, 16, asWrittenCtor.newInstance("id + 1", null), 0, 6, 0, true,
+                                Item.class, snakeMap, SNAKE)),
+                // Parenthesized (SELECT 1) with rawExpressionEnd >= 0 (isCosmosSubQueryText == false) and with rawRanges == null (rawExpressionEnd < 0)
+                () -> {
+                    final String expr = "(SELECT 1)";
+                    assertEquals(expr.length(), appendMapped.invoke(null, new StringBuilder(), expr, 0, expr.length(),
+                            asWrittenCtor.newInstance(expr, new int[] { 0, expr.length() }), 0, expr.length(), 0, false, Item.class, snakeMap, SNAKE));
+                }, () -> {
+                    final String expr = "(SELECT VALUE 1)";
+                    assertEquals(expr.length(), appendMapped.invoke(null, new StringBuilder(), expr, 0, expr.length(), asWrittenCtor.newInstance(expr, null), 0,
+                            expr.length(), 0, false, Item.class, snakeMap, SNAKE));
+                },
+                // Subquery where outSubQueryLast < outEnd and charAt != ')'
+                () -> {
+                    final String inSub = "(SELECT VALUE 1)";
+                    final String outSub = "(SELECT VALUE 1 + 2)";
+                    assertEquals(outSub.length(), appendMapped.invoke(null, new StringBuilder(), outSub, 0, outSub.length(),
+                            asWrittenCtor.newInstance(inSub, new int[] { 0, inSub.length() }), 0, inSub.length(), 0, false, Item.class, snakeMap, SNAKE));
+                },
+                // Name preceded by digit / '@' in appendCosmosNamesMapped, prefix-match longer word (same == false), trailing '{a:', mismatched closer '(]'
+                () -> {
+                    final String expr = "1a = @p AND {a:";
+                    assertEquals(expr.length(), appendMapped.invoke(null, new StringBuilder(), expr, 0, expr.length(), asWrittenCtor.newInstance(expr, null), 0,
+                            expr.length(), 0, false, Item.class, snakeMap, SNAKE));
+                },
+                () -> assertEquals(2,
+                        appendMapped.invoke(null, new StringBuilder(), "idx", 0, 3, asWrittenCtor.newInstance("id", null), 0, 2, 0, false, Item.class, snakeMap,
+                                SNAKE)),
+                () -> assertEquals(6, appendMapped.invoke(null, new StringBuilder(), "f().idx", 0, 7, asWrittenCtor.newInstance("f().id", null), 0, 6, 0, false,
+                        Item.class, snakeMap, SNAKE)),
+                () -> {
+                    final String expr = "(] [) {]";
+                    assertEquals(expr.length(), appendMapped.invoke(null, new StringBuilder(), expr, 0, expr.length(), asWrittenCtor.newInstance(expr, null), 0,
+                            expr.length(), 0, false, Item.class, snakeMap, SNAKE));
+                },
+                // Object literal member changed in same == true path (both after '.' and after spaced '.') and trailing-dot member after '.'
+                () -> {
+                    final String expr = "[{\"a\": p}.a.firstName]";
+                    final StringBuilder sb = new StringBuilder();
+                    assertEquals(expr.length(), appendMapped.invoke(null, sb, expr, 0, expr.length(), asWrittenCtor.newInstance(expr, null), 0, expr.length(),
+                            0, true, Item.class, snakeMap, SNAKE));
+                    assertTrue(sb.toString().contains(".a.first_name"), sb::toString);
+                }, () -> {
+                    final String expr = "[{\"a\": p} . a.firstName]";
+                    final StringBuilder sb = new StringBuilder();
+                    assertEquals(expr.length(), appendMapped.invoke(null, sb, expr, 0, expr.length(), asWrittenCtor.newInstance(expr, null), 0, expr.length(),
+                            0, true, Item.class, snakeMap, SNAKE));
+                    assertTrue(sb.toString().contains(" . a.first_name"), sb::toString);
+                }, () -> {
+                    final String expr = "{\"a\": {\"b\": 1}}.a. b";
+                    final StringBuilder sb = new StringBuilder();
+                    assertEquals(expr.length(), appendMapped.invoke(null, sb, expr, 0, expr.length(), asWrittenCtor.newInstance(expr, null), 0, expr.length(),
+                            0, false, Item.class, snakeMap, SNAKE));
+                },
+                // Member after '.' inside subquery array, object literal, and keptByBuilder
+                () -> {
+                    final String expr = "[f().fn()]";
+                    assertEquals(expr.length(), appendMapped.invoke(null, new StringBuilder(), expr, 0, expr.length(), asWrittenCtor.newInstance(expr, null), 0,
+                            expr.length(), 1, false, Item.class, snakeMap, SNAKE));
+                }, () -> {
+                    final String expr = "[f().fn()]";
+                    assertEquals(expr.length(), appendMapped.invoke(null, new StringBuilder(), expr, 0, expr.length(), asWrittenCtor.newInstance(expr, null), 0,
+                            expr.length(), 0, false, Item.class, snakeMap, SNAKE));
+                },
+                () -> assertEquals(-1,
+                        appendMapped.invoke(null, new StringBuilder(), "/* a", 0, 4, asWrittenCtor.newInstance("/* abc */", null), 0, 9, 0, false, Item.class,
+                                snakeMap, SNAKE)),
+                () -> assertEquals(-1,
+                        appendMapped.invoke(null, new StringBuilder(), "-- a", 0, 4, asWrittenCtor.newInstance("-- abc", null), 0, 6, 0, false, Item.class,
+                                snakeMap, SNAKE)),
+                () -> assertEquals(-1,
+                        appendMapped.invoke(null, new StringBuilder(), "", 0, 0, asWrittenCtor.newInstance("(SELECT VALUE 1)", null), 0, 16, 0, false,
+                                Item.class, snakeMap, SNAKE)),
+                () -> assertEquals(-1,
+                        appendMapped.invoke(null, new StringBuilder(), "1", 0, 1, asWrittenCtor.newInstance("1 + 2", null), 0, 5, 0, false, Item.class,
+                                snakeMap, SNAKE)),
+                // Unclosed subquery in 'in' and missing ')' at outSubQueryLast in 'out'
+                () -> {
+                    final String unclosed = "(SELECT VALUE 1";
+                    final StringBuilder sb = new StringBuilder();
+                    assertEquals(unclosed.length(),
+                            appendMapped.invoke(null, sb, unclosed, 0, unclosed.length(),
+                                    asWrittenCtor.newInstance(unclosed, new int[] { 0, unclosed.length() }), 0, unclosed.length(), 0, false, Item.class,
+                                    snakeMap, SNAKE));
+                }, () -> {
+                    final String inSub = "(SELECT VALUE 1)";
+                    final String outSub = "(SELECT VALUE 1";
+                    final StringBuilder sb = new StringBuilder();
+                    assertEquals(outSub.length(), appendMapped.invoke(null, sb, outSub, 0, outSub.length(),
+                            asWrittenCtor.newInstance(inSub, new int[] { 0, inSub.length() }), 0, inSub.length(), 0, false, Item.class, snakeMap, SNAKE));
+                },
+                // Subquery depth >= MAX_COSMOS_SUB_QUERY_READ_DEPTH (32) falls back to copying generated group
+                () -> {
+                    final String inSub = "(SELECT VALUE 1)";
+                    final StringBuilder sb = new StringBuilder();
+                    assertEquals(inSub.length(), appendMapped.invoke(null, sb, inSub, 0, inSub.length(),
+                            asWrittenCtor.newInstance(inSub, new int[] { 0, inSub.length() }), 0, inSub.length(), 32, false, Item.class, snakeMap, SNAKE));
+                },
+                // Select list subquery changed with same length triggers char-by-char comparison
+                () -> {
+                    final ImmutableMap<String, ColumnInfo> sameLenMap = ImmutableMap.wrap(Map.of("xy", new ColumnInfo("ab", true)));
+                    final String inSub = "(SELECT VALUE xy FROM s)";
+                    final String outSub = "(SELECT VALUE ab FROM s)";
+                    final StringBuilder sb = new StringBuilder();
+                    assertEquals(outSub.length(), appendMapped.invoke(null, sb, outSub, 0, outSub.length(),
+                            asWrittenCtor.newInstance(inSub, new int[] { 0, inSub.length() }), 0, inSub.length(), 0, true, Item.class, sameLenMap, CAMEL));
+                    assertTrue(sb.toString().contains(" AS \""), sb::toString);
+                },
+                // Unquoted name with '::' (not objectKey / not gluedToColon), dotted word before ':', and ':firstName' at inStart
+                () -> {
+                    final String expr = "{a::1, a.b:1} AND ::id = 1";
+                    final StringBuilder sb = new StringBuilder();
+                    assertEquals(expr.length(), appendMapped.invoke(null, sb, expr, 0, expr.length(), asWrittenCtor.newInstance(expr, null), 0, expr.length(),
+                            0, false, Item.class, snakeMap, SNAKE));
+                }, () -> {
+                    final String expr = ":firstName";
+                    final StringBuilder sb = new StringBuilder();
+                    assertEquals(expr.length(), appendMapped.invoke(null, sb, expr, 0, expr.length(), asWrittenCtor.newInstance(expr, null), 0, expr.length(),
+                            0, false, Item.class, snakeMap, SNAKE));
+                    assertEquals(":c.first_name", sb.toString());
+                },
+                // Non-same keptByBuilder in non-subquery, and truncated rendered name in non-subquery
+                () -> assertEquals(-1,
+                        appendMapped.invoke(null, new StringBuilder(), "G(x)", 0, 4, asWrittenCtor.newInstance("F(x)", null), 0, 4, 0, false, Item.class,
+                                snakeMap, SNAKE)),
+                () -> assertEquals(-1,
+                        appendMapped.invoke(null, new StringBuilder(), "c.first", 0, 7, asWrittenCtor.newInstance("firstName", null), 0, 9, 0, false,
+                                Item.class, snakeMap, SNAKE)),
+                // Member after '.' at end of expression (next == inEnd, wordEnd == inEnd), same & non-same truncated
+                () -> {
+                    final String expr = "[f().id]";
+                    final StringBuilder sb = new StringBuilder();
+                    assertEquals(expr.length(), appendMapped.invoke(null, sb, expr, 0, expr.length(), asWrittenCtor.newInstance(expr, null), 0, expr.length(),
+                            0, false, Item.class, snakeMap, SNAKE));
+                }, () -> {
+                    final String expr = "f().firstName";
+                    final StringBuilder sb = new StringBuilder();
+                    assertEquals(expr.length(), appendMapped.invoke(null, sb, expr, 0, expr.length(), asWrittenCtor.newInstance(expr, null), 0, expr.length(),
+                            0, false, Item.class, snakeMap, SNAKE));
+                },
+                () -> assertEquals(-1,
+                        appendMapped.invoke(null, new StringBuilder(), "f().first", 0, 9, asWrittenCtor.newInstance("f().firstName", null), 0, 13, 0, false,
+                                Item.class, snakeMap, SNAKE)),
+                // Trailing AS "..." at end of out (aliasEnd == outEnd) and unmatched closers
+                () -> {
+                    final StringBuilder sb = new StringBuilder();
+                    assertEquals(12, appendMapped.invoke(null, sb, "c.id AS \"id\"", 0, 12, asWrittenCtor.newInstance("id", null), 0, 2, 0, true, Item.class,
+                            snakeMap, SNAKE));
+                }, () -> {
+                    final String expr = ")]}";
+                    final StringBuilder sb = new StringBuilder();
+                    assertEquals(expr.length(), appendMapped.invoke(null, sb, expr, 0, expr.length(), asWrittenCtor.newInstance(expr, null), 0, expr.length(),
+                            0, false, Item.class, snakeMap, SNAKE));
+                },
+                // Non-comment '-' and '/' in appendCosmosNamesMapped
+                () -> {
+                    final String expr = "1 - 2 / 3";
+                    final StringBuilder sb = new StringBuilder();
+                    assertEquals(expr.length(), appendMapped.invoke(null, sb, expr, 0, expr.length(), asWrittenCtor.newInstance(expr, null), 0, expr.length(),
+                            0, false, Item.class, snakeMap, SNAKE));
+                });
+
+        // checkNoCosmosLiteralChangedInSubQuery boundary edges: truncated out, -- comment, @param, .member, double-quoted string, accessor truncation, out ending early
+        final Method checkSubLit = method(CosmosContainerExecutor.class, "checkNoCosmosLiteralChangedInSubQuery", String.class, int.class, int.class,
+                String.class, int.class, int.class, ImmutableMap.class, NamingPolicy.class);
+        final ImmutableMap<String, ColumnInfo> geoMap = ImmutableMap.wrap(Map.of("geo", new ColumnInfo("c[\"geo.city\"]", false)));
+        assertAll(() -> assertNull(checkSubLit.invoke(null, "1 = 1", 0, 5, "1", 0, 1, null, SNAKE)),
+                () -> assertNull(checkSubLit.invoke(null, "\"a\" = 1 -- c\n AND @p = x.y AND 1 - 2 / 3", 0, 39, "\"a\" = 1 -- c\n AND @p = x.y AND 1 - 2 / 3",
+                        0, 39, null, SNAKE)),
+                () -> assertNull(checkSubLit.invoke(null, "-- abc", 0, 6, "-- a", 0, 4, null, SNAKE)),
+                () -> assertNull(checkSubLit.invoke(null, "word", 0, 4, ".word", 0, 5, null, SNAKE)),
+                () -> assertNull(checkSubLit.invoke(null, "geo", 0, 3, "c[\"geo.city\"]", 0, 5, geoMap, SNAKE)),
+                () -> assertNull(checkSubLit.invoke(null, "geo", 0, 3, "other", 0, 5, geoMap, SNAKE)),
+                () -> assertNull(checkSubLit.invoke(null, "(SELECT .a + .5 FROM c)", 0, 23, "(SELECT .a + .5 FROM c)", 0, 23, geoMap, SNAKE)),
+                () -> assertNull(checkSubLit.invoke(null, "word", 0, 4, "w", 0, 1, null, SNAKE)),
+                () -> assertThrows(InvocationTargetException.class, () -> checkSubLit.invoke(null, "'abcdef'", 0, 8, "'ab", 0, 3, null, SNAKE)),
+                () -> assertThrows(InvocationTargetException.class, () -> checkSubLit.invoke(null, "'a'", 0, 3, "'b'", 0, 3, null, SNAKE)));
+
+        // AsWrittenSqlBuilder rawRanges with shift == 1
+        final Class<?> asWrittenBuilderType = Class.forName(CosmosContainerExecutor.class.getName() + "$AsWrittenSqlBuilder");
+        final SqlBuilder builder = (SqlBuilder) method(asWrittenBuilderType, "select", Collection.class).invoke(null, List.of("*"));
+        builder.from("t c").where(Filters.expr("id = 1"));
+        final String builtSql = builder.build().query();
+        final Method rawRanges = method(asWrittenBuilderType, "rawRanges", String.class);
+        // Shift == 1 when leading space is omitted relative to recorded start
+        assertEquals(4, ((int[]) rawRanges.invoke(builder, builtSql.substring(1))).length);
+    }
+
     // ---- Helpers and fixtures ----
 
     private static Class<?> cosmosSqlBuilder() throws ClassNotFoundException {
@@ -1224,6 +1689,10 @@ public class CosmosSubquerySqlTest extends MockitoTestBase {
 
     public static class ScopeItem {
         public String id;
+    }
+
+    public static class UpperKeywordPropBean {
+        public String AND;
     }
 
     public static class SelectedSubqueryItem {

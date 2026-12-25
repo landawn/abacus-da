@@ -37,12 +37,16 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.SequencedSet;
 import java.util.Set;
+import java.util.TimeZone;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
 import org.bson.BasicBSONObject;
+import org.bson.BsonDocument;
+import org.bson.BsonString;
 import org.bson.Document;
 import org.bson.types.Binary;
 import org.bson.types.Decimal128;
@@ -577,6 +581,145 @@ class MongoDBBaseEntityMappingTest extends TestBase {
 
         assertEquals(positions.size() * (kinds.size() - 1) + 5 - 1, cells);
         assertTrue(failures.isEmpty(), failures.size() + " of " + cells + " cells failed:\n" + String.join("\n", failures));
+    }
+
+    @Test
+    void toEntityCoversSpecialBeanMetaWriteOnlyEpochOverflowIterableBsonMapAndRecursiveBounds() throws Exception {
+        // beanReadMetaPool: @Entity Map subclass (L516) and non-bean Beans.isBeanClass type without type params (L523)
+        final Method propConversions = MongoDBBase.class.getDeclaredMethod("propConversions", Type.class);
+        propConversions.setAccessible(true);
+        assertNull(propConversions.invoke(null, createType(AnnotatedEntityMap.class)));
+        assertNull(propConversions.invoke(null, createType(com.landawn.abacus.util.MutableBoolean.class)));
+        final java.lang.reflect.Field beanReadMetaPoolField = MongoDBBase.class.getDeclaredField("beanReadMetaPool");
+        beanReadMetaPoolField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        final ClassValue<Object> beanReadMetaPool = (ClassValue<Object>) beanReadMetaPoolField.get(null);
+        assertNotNull(beanReadMetaPool.get(AnnotatedEntityMap.class));
+
+        // Abstract bean with concrete props (no builder) hits mapDecodedProperties fallback (L3103)
+        assertThrows(UnsupportedOperationException.class, () -> MongoDBBase.toEntity(new Document("name", "Ada"), AbstractConcretePropsBean.class));
+
+        // Getter-only declaration (field == null, getMethod != null) hits propertyDeclaration getMethod branch (L4452)
+        final WriteOnlyBean writeOnly = MongoDBBase.toEntity(new Document("onlySet", List.of(1, 2)).append("tag", "t"), WriteOnlyBean.class);
+        assertEquals("t", writeOnly.getTag());
+        assertEquals(List.of(1L, 2L), writeOnly.getOnlySet());
+
+        // Epoch number overflow on Instant / Date property hits convertProperty epochNumberClass branch (L3342)
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("inst", Double.NaN), EpochBean.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("date", 1e300), EpochBean.class));
+
+        // byte[] property variants (L3328): Binary, ByteBuffer, Collection, Object[], String
+        final byte[] expectedBytes = new byte[] { 1, 2 };
+        assertArrayEquals(expectedBytes, MongoDBBase.toEntity(new Document("data", new Binary(expectedBytes)), BytesBean.class).getData());
+        assertArrayEquals(expectedBytes, MongoDBBase.toEntity(new Document("data", ByteBuffer.wrap(expectedBytes)), BytesBean.class).getData());
+        assertArrayEquals(expectedBytes, MongoDBBase.toEntity(new Document("data", List.of((byte) 1, (byte) 2)), BytesBean.class).getData());
+        assertArrayEquals(expectedBytes, MongoDBBase.toEntity(new Document("data", new Object[] { 1, 2 }), BytesBean.class).getData());
+        assertArrayEquals(expectedBytes, MongoDBBase.toEntity(new Document("data", "[1, 2]"), BytesBean.class).getData());
+        assertArrayEquals(expectedBytes, MongoDBBase.toEntity(new Document("data", expectedBytes), BytesBean.class).getData());
+
+        // SequencedSet<Object> with Optional (L3357), LongList with Optional (L3356), JSON Binary (L3368), Iterable<Long> (L3395)
+        final SpecialPropsBean special = MongoDBBase.toEntity(new Document("rawSet", Optional.of("x")).append("longs", Optional.of(7)).append("items", 5),
+                SpecialPropsBean.class);
+        assertEquals(List.of(Optional.of("x")), new ArrayList<>(special.getRawSet()));
+        assertEquals(List.of(7L), special.getLongs());
+        assertEquals(List.of(5L), special.getItems());
+
+        assertEquals(List.of(1L, 2L), MongoDBBase.toEntity(new Document("items", List.of(1L, 2L)), SpecialPropsBean.class).getItems());
+        assertEquals(List.of(1L, 2L),
+                MongoDBBase.toEntity(new Document("longs", new java.util.LinkedHashSet<>(List.of(1L, 2L))), SpecialPropsBean.class).getLongs());
+        assertEquals(List.of(1L, 2L),
+                MongoDBBase.toEntity(new Document("items", new java.util.LinkedHashSet<>(List.of(1L, 2L))), SpecialPropsBean.class).getItems());
+
+        final SpecialPropsBean specialNull = MongoDBBase.toEntity(new Document("items", null), SpecialPropsBean.class);
+        assertNull(specialNull.getItems());
+
+        final JsonBinaryBean jsonBin = MongoDBBase.toEntity(new Document("bin", new Binary(expectedBytes)), JsonBinaryBean.class);
+        assertArrayEquals(expectedBytes, jsonBin.getBin().getData());
+
+        // Iterable<Long> as record component & nested in List hits toDeclaredType isIterableType (L3761, L3763)
+        final IterableRec iterRec = MongoDBBase.toEntity(new Document("items", List.of(1, 2)).append("matrix", List.of(List.of(3, 4))), IterableRec.class);
+        assertEquals(List.of(1L, 2L), iterRec.items());
+        assertEquals(List.of(List.of(3L, 4L)), iterRec.matrix());
+
+        // BsonDocument in record component/list & BsonDocument Type with empty parameterTypes hitting mapTypes.size() != 2 (L3915, L3916)
+        final BsonDocRec bsonDocRec = MongoDBBase.toEntity(new Document("doc", new Document("a", 1)), BsonDocRec.class);
+        assertEquals(new BsonDocument("a", new org.bson.BsonInt32(1)), bsonDocRec.doc());
+
+        // Direct toDeclaredType with Iterable<Long> (L3761, L3763) and BsonDocument with 0 parameterTypes (L3915, L3916)
+        final Method toDeclaredType = MongoDBBase.class.getDeclaredMethod("toDeclaredType", Object.class, Type.class, java.lang.reflect.Type.class);
+        toDeclaredType.setAccessible(true);
+        assertEquals(List.of(1L, 2L), toDeclaredType.invoke(null, List.of(1, 2), createType("java.lang.Iterable<java.lang.Long>"), null));
+        @SuppressWarnings("unchecked")
+        final Type<Object> zeroParamBsonDocType = org.mockito.Mockito.mock(Type.class);
+        org.mockito.Mockito.doReturn(BsonDocument.class).when(zeroParamBsonDocType).javaType();
+        org.mockito.Mockito.when(zeroParamBsonDocType.isMap()).thenReturn(true);
+        org.mockito.Mockito.when(zeroParamBsonDocType.parameterTypes()).thenReturn(List.of());
+        final BsonDocument rawBsonDoc = new BsonDocument("k", new BsonString("v"));
+        assertSame(rawBsonDoc, toDeclaredType.invoke(null, rawBsonDoc, zeroParamBsonDocType, null));
+        assertNull(MongoDBBase.boundReflectArgument(BsonDocument.class, 0));
+
+        // Map subclass that is ALSO a bean instance hits toDeclaredElement cls.isInstance(element) (L4538, L4539)
+        final MapSubBean mapSub = new MapSubBean();
+        mapSub.setLabel("keep");
+        final LeafListBean leafList = MongoDBBase.toEntity(new Document("leaves", List.of(mapSub)), LeafListBean.class);
+        assertSame(mapSub, leafList.getLeaves().get(0));
+
+        // BsonDocument element for a non-bean-row type.isBean() class (Code) hits beanFields !isBeanRowType (L6408, L6410)
+        final BsonCodeListBean codeList = MongoDBBase.toEntity(new Document("codes", List.of(new BsonDocument("code", new BsonString("fn()")))),
+                BsonCodeListBean.class);
+        assertEquals(new org.bson.types.Code("fn()"), codeList.getCodes().get(0));
+
+        // Colliding keys in a custom Map with empty keySet() hits storedKeyOf break & fallback return (L4079-4081, L4091)
+        final Map<String, String> emptyKeySetCollidingMap = new java.util.AbstractMap<>() {
+            @Override
+            public Set<Entry<String, String>> entrySet() {
+                return new java.util.AbstractSet<>() {
+                    @Override
+                    public java.util.Iterator<Entry<String, String>> iterator() {
+                        return List.of(Map.entry("1", "a"), Map.entry("01", "b")).iterator();
+                    }
+
+                    @Override
+                    public int size() {
+                        return 2;
+                    }
+                };
+            }
+
+            @Override
+            public Set<String> keySet() {
+                return Collections.emptySet();
+            }
+        };
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("counts", emptyKeySetCollidingMap), IntKeyMapBean.class));
+
+        // Rapidly growing generic collection hits TypeFactory >64-level RuntimeException in elementKind (L4799-4802)
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("deep", 1), DeepGrowHolder.class));
+
+        // Unresolvable Iterable Type hits asListType failure (L4701)
+        final Method asListType = MongoDBBase.class.getDeclaredMethod("asListType", Type.class);
+        asListType.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        final Type<Object> unresolvableIterable = org.mockito.Mockito.mock(Type.class);
+        org.mockito.Mockito.doReturn(Iterable.class).when(unresolvableIterable).javaType();
+        org.mockito.Mockito.when(unresolvableIterable.name()).thenReturn("java.lang.Iterable<Bad>");
+        org.mockito.Mockito.when(unresolvableIterable.reflectType()).thenThrow(new IllegalStateException("unresolvable"));
+        org.mockito.Mockito.when(unresolvableIterable.parameterTypes()).thenThrow(new IllegalStateException("unresolvable"));
+        final java.lang.reflect.InvocationTargetException ite = assertThrows(java.lang.reflect.InvocationTargetException.class,
+                () -> asListType.invoke(null, unresolvableIterable));
+        assertInstanceOf(IllegalArgumentException.class, ite.getCause());
+
+        // Getter-only narrowed type variable on builder & all-args immutable bean hits isNarrowedTypeVariable getMethod branch (L5136, L5140-5141)
+        final BuiltGenericGetterSub built = MongoDBBase.toEntity(new Document("val", "hello"), BuiltGenericGetterSub.class);
+        assertEquals("hello", built.getVal());
+        final ImmutableGenericGetterSub immutableSub = MongoDBBase.toEntity(new Document("val", "world"), ImmutableGenericGetterSub.class);
+        assertEquals("world", immutableSub.getVal());
+
+        // Bound map classes with <Object, Object> and <Long, Object> hit involvesBoundContainer L4415
+        final BoundMapVariantsHolder boundMaps = MongoDBBase.toEntity(new Document("objMap", Map.of("k", 1)).append("longKeyMap", Map.of("1", "v")),
+                BoundMapVariantsHolder.class);
+        assertEquals(1, boundMaps.getObjMap().get("k"));
+        assertEquals("v", boundMaps.getLongKeyMap().get(1L));
     }
 
     // ---- Helpers & Fixtures ----
@@ -1576,5 +1719,225 @@ class MongoDBBaseEntityMappingTest extends TestBase {
         private MxPlain plain;
         private MxRecord record;
         private List<MxRecord> records;
+    }
+
+    public abstract static class AbstractConcretePropsBean {
+        private String name;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+    }
+
+    public static class WriteOnlyBean {
+        List<Long> captured;
+        private String tag;
+
+        public List<Long> getOnlySet() {
+            return captured;
+        }
+
+        public void setOnlySet(final List<Long> onlySet) {
+            this.captured = onlySet;
+        }
+
+        public String getTag() {
+            return tag;
+        }
+
+        public void setTag(final String tag) {
+            this.tag = tag;
+        }
+    }
+
+    @Data
+    public static class EpochBean {
+        private Instant inst;
+        private Date date;
+    }
+
+    @Data
+    public static class BytesBean {
+        private byte[] data;
+    }
+
+    public static class LocalLongList extends ArrayList<Long> {
+    }
+
+    @Data
+    public static class SpecialPropsBean {
+        private SequencedSet<Object> rawSet;
+        private LocalLongList longs;
+        private Iterable<Long> items;
+    }
+
+    public static class JsonBinaryBean {
+        @JsonXmlField(type = "JSON<org.bson.types.Binary>")
+        private Binary bin;
+
+        public Binary getBin() {
+            return bin;
+        }
+
+        public void setBin(final Binary bin) {
+            this.bin = bin;
+        }
+    }
+
+    public record IterableRec(Iterable<Long> items, List<Iterable<Long>> matrix) {
+    }
+
+    public record BsonDocRec(BsonDocument doc) {
+    }
+
+    @Data
+    public static class PlainLeaf {
+        private String label;
+    }
+
+    public static class MapSubBean extends PlainLeaf implements Map<String, Object> {
+        private final Map<String, Object> backing = new LinkedHashMap<>();
+
+        @Override
+        public int size() {
+            return backing.size();
+        }
+
+        @Override
+        public boolean isEmpty() {
+            return backing.isEmpty();
+        }
+
+        @Override
+        public boolean containsKey(final Object key) {
+            return backing.containsKey(key);
+        }
+
+        @Override
+        public boolean containsValue(final Object value) {
+            return backing.containsValue(value);
+        }
+
+        @Override
+        public Object get(final Object key) {
+            return backing.get(key);
+        }
+
+        @Override
+        public Object put(final String key, final Object value) {
+            return backing.put(key, value);
+        }
+
+        @Override
+        public Object remove(final Object key) {
+            return backing.remove(key);
+        }
+
+        @Override
+        public void putAll(final Map<? extends String, ?> m) {
+            backing.putAll(m);
+        }
+
+        @Override
+        public void clear() {
+            backing.clear();
+        }
+
+        @Override
+        public Set<String> keySet() {
+            return backing.keySet();
+        }
+
+        @Override
+        public Collection<Object> values() {
+            return backing.values();
+        }
+
+        @Override
+        public Set<Entry<String, Object>> entrySet() {
+            return backing.entrySet();
+        }
+    }
+
+    @Data
+    public static class LeafListBean {
+        private List<PlainLeaf> leaves;
+    }
+
+    @Data
+    public static class BsonCodeListBean {
+        private List<org.bson.types.Code> codes;
+    }
+
+    @Data
+    public static class IntKeyMapBean {
+        private Map<Integer, String> counts;
+    }
+
+    public static class DeepGrow<T> extends ArrayList<DeepGrow<List<T>>> {
+    }
+
+    @Data
+    public static class DeepGrowHolder {
+        private DeepGrow<Long> deep;
+    }
+
+    public static class GenericGetterBase<T> {
+        private final T internal;
+
+        protected GenericGetterBase(final T internal) {
+            this.internal = internal;
+        }
+
+        public T getVal() {
+            return internal;
+        }
+    }
+
+    @Entity
+    public static final class BuiltGenericGetterSub extends GenericGetterBase<String> {
+        private BuiltGenericGetterSub(final String val) {
+            super(val);
+        }
+
+        public static Builder builder() {
+            return new Builder();
+        }
+
+        public static final class Builder {
+            private String val;
+
+            public Builder val(final String val) {
+                this.val = val;
+                return this;
+            }
+
+            public BuiltGenericGetterSub build() {
+                return new BuiltGenericGetterSub(val);
+            }
+        }
+    }
+
+    @Entity
+    public static final class ImmutableGenericGetterSub extends GenericGetterBase<String> {
+        public ImmutableGenericGetterSub(final String val) {
+            super(val);
+        }
+    }
+
+    public static class ObjectObjectMap extends LinkedHashMap<Object, Object> {
+    }
+
+    public static class LongObjectMap extends LinkedHashMap<Long, Object> {
+    }
+
+    @Data
+    public static class BoundMapVariantsHolder {
+        private ObjectObjectMap objMap;
+        private LongObjectMap longKeyMap;
     }
 }

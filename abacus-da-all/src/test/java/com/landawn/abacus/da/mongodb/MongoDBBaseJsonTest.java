@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
@@ -16,6 +17,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.util.AbstractCollection;
@@ -59,6 +63,8 @@ import org.bson.codecs.Codec;
 import org.bson.codecs.DecoderContext;
 import org.bson.codecs.DocumentCodec;
 import org.bson.codecs.EncoderContext;
+import org.bson.codecs.RepresentationConfigurable;
+import org.bson.codecs.configuration.CodecProvider;
 import org.bson.codecs.configuration.CodecRegistry;
 import org.bson.codecs.pojo.annotations.BsonId;
 import org.bson.codecs.pojo.annotations.BsonRepresentation;
@@ -671,6 +677,144 @@ class MongoDBBaseJsonTest {
         assertEquals("{\"k\": " + expected + ", \"s\": [" + expected + "]}", MongoDBBase.toJson(new Document("k", lazy).append("s", List.of(lazy))));
 
         assertThrows(ParsingException.class, () -> MongoDBBase.toJson(new SelfReference()));
+    }
+
+    @Test
+    void jsonCodecRegistryProviderTwoArgLookupDelegatesToThreeArgLookup() throws Exception {
+        final Field registryField = MongoDBBase.class.getDeclaredField("JSON_CODEC_REGISTRY");
+        registryField.setAccessible(true);
+        final CodecRegistry jsonRegistry = (CodecRegistry) registryField.get(null);
+
+        final Field providersField = jsonRegistry.getClass().getDeclaredField("codecProviders");
+        providersField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        final List<CodecProvider> providers = (List<CodecProvider>) providersField.get(jsonRegistry);
+        assertEquals(1, providers.size());
+
+        final CodecProvider provider = providers.get(0);
+        final Codec<String> stringCodec = provider.get(String.class, jsonRegistry);
+        assertNotNull(stringCodec);
+        assertInstanceOf(RepresentationConfigurable.class, stringCodec);
+
+        final Codec<Integer> intCodec = provider.get(Integer.class, jsonRegistry);
+        assertNotNull(intCodec);
+        assertFalse(intCodec instanceof RepresentationConfigurable);
+    }
+
+    @Test
+    void filterInputsAndSnapshotFilterCoverFallbackAndCodecValuePaths() throws Exception {
+        // Public toJson paths for builderValues (non-snapshotted Bson + multiple snapshotted Bson children),
+        // diamond-shared filters, BSONObject values inside driver filters, and non-collection Iterable encoder classes.
+        final Bson shared = Filters.eq("a", 1);
+        final Bson multiIn = Filters.in("x", List.of(new Document("k", 1), Filters.not(Filters.eq("p", 2)), Filters.not(Filters.eq("q", 3))));
+        assertEquals(
+                "{\"f\": {\"$and\": [{\"a\": 1}, {\"a\": 1}]}, \"m\": {\"x\": {\"$in\": [{\"k\": 1}, {\"p\": {\"$not\": {\"$eq\": 2}}}, {\"q\": {\"$not\": {\"$eq\": 3}}}]}}, \"b\": {\"db\": {\"y\": 4}}}",
+                MongoDBBase
+                        .toJson(new Document("f", Filters.and(shared, shared)).append("m", multiIn).append("b", Filters.eq("db", new BasicDBObject("y", 4)))));
+        assertEquals("{\"r\": {\"values\": [1, 2]}}", MongoDBBase.toJson(new Document("r", new IterableValue(List.of(1, 2)))));
+
+        // Exceeding MAX_JSON_DEPTH (256) on nested snapshotted filters hits snapshotFilter depth guard (L1381)
+        Bson deepNot = Filters.eq("a", 1);
+        for (int i = 0; i < 265; i++) {
+            deepNot = Filters.not(deepNot);
+        }
+        final Bson tooDeepFilter = deepNot;
+        assertThrows(ParsingException.class, () -> MongoDBBase.toJson(new Document("f", tooDeepFilter)));
+
+        // FilterInputs reflective fallback helpers
+        final Class<?> filterInputsClass = Class.forName(MongoDBBase.class.getName() + "$FilterInputs");
+        final Method fieldMethod = filterInputsClass.getDeclaredMethod("field", Class.class, String.class);
+        fieldMethod.setAccessible(true);
+        final Method hierarchyMethod = filterInputsClass.getDeclaredMethod("fieldFromHierarchy", Class.class, String.class);
+        hierarchyMethod.setAccessible(true);
+        final Method readMethod = filterInputsClass.getDeclaredMethod("read", Field.class, Bson.class);
+        readMethod.setAccessible(true);
+
+        assertNull(fieldMethod.invoke(null, java.net.URL.class, "protocol"));
+        assertNull(hierarchyMethod.invoke(null, Object.class, "noSuchField"));
+        assertNull(readMethod.invoke(null, null, shared));
+
+        final Field privateField = InaccessibleFieldHolder.class.getDeclaredField("secret");
+        assertNull(readMethod.invoke(null, privateField, shared));
+
+        // JsonTraversal.copyFilter fallback branches on freshly-created local builder instances
+        final Class<?> traversalClass = Class.forName(MongoDBBase.class.getName() + "$JsonTraversal");
+        final Constructor<?> traversalCtor = traversalClass.getDeclaredConstructor();
+        traversalCtor.setAccessible(true);
+        final Method snapshotFilter = traversalClass.getDeclaredMethod("snapshotFilter", Bson.class, int.class);
+        snapshotFilter.setAccessible(true);
+        final Method codecValue = traversalClass.getDeclaredMethod("codecValue", Object.class, Class.class);
+        codecValue.setAccessible(true);
+
+        final Object traversal = traversalCtor.newInstance();
+        final List<Integer> list = List.of(1, 2);
+        assertSame(list, codecValue.invoke(traversal, list, Object.class));
+
+        assertFallbackUnchanged(traversalCtor, snapshotFilter, withFilterInputField(filterInputsClass, "OPERATOR", Filters.in("x", List.of(1)), "$custom"));
+        assertFallbackUnchanged(traversalCtor, snapshotFilter, withFilterInputField(filterInputsClass, "NAME", Filters.in("x", List.of(1)), null));
+        assertFallbackUnchanged(traversalCtor, snapshotFilter, withFilterInputField(filterInputsClass, "OPERATOR", Filters.in("x", List.of(1)), null));
+        assertFallbackUnchanged(traversalCtor, snapshotFilter, withFilterInputField(filterInputsClass, "VALUES", Filters.in("x", List.of(1)), null));
+        assertFallbackUnchanged(traversalCtor, snapshotFilter, withFilterInputField(filterInputsClass, "NEGATED", Filters.not(Filters.eq("a", 1)), null));
+        assertFallbackUnchanged(traversalCtor, snapshotFilter, withFilterInputField(filterInputsClass, "CONNECTIVE", Filters.or(Filters.eq("a", 1)), null));
+        assertFallbackUnchanged(traversalCtor, snapshotFilter, withFilterInputField(filterInputsClass, "CONJUNCTS", Filters.and(Filters.eq("a", 1)), null));
+        assertFallbackUnchanged(traversalCtor, snapshotFilter,
+                withFilterInputField(filterInputsClass, "ELEM_MATCH_NAME", Filters.elemMatch("a", Filters.eq("b", 1)), null));
+        assertFallbackUnchanged(traversalCtor, snapshotFilter,
+                withFilterInputField(filterInputsClass, "ELEM_MATCH_FILTER", Filters.elemMatch("a", Filters.eq("b", 1)), null));
+        assertFallbackUnchanged(traversalCtor, snapshotFilter,
+                withFilterInputField(filterInputsClass, "ENCODING_NAME", Filters.eq("a", Filters.eq("b", 1)), null));
+        assertFallbackUnchanged(traversalCtor, snapshotFilter,
+                withFilterInputField(filterInputsClass, "COMPARISON_NAME", Filters.gt("a", Filters.eq("b", 1)), null));
+        assertFallbackUnchanged(traversalCtor, snapshotFilter,
+                withFilterInputField(filterInputsClass, "COMPARISON_OPERATOR", Filters.gt("a", Filters.eq("b", 1)), null));
+        assertFallbackUnchanged(traversalCtor, snapshotFilter,
+                withFilterInputField(filterInputsClass, "EACH_NAME", Updates.pushEach("a", List.of(1), new com.mongodb.client.model.PushOptions()), null));
+        assertFallbackUnchanged(traversalCtor, snapshotFilter,
+                withFilterInputField(filterInputsClass, "EACH_VALUES", Updates.pushEach("a", List.of(1), new com.mongodb.client.model.PushOptions()), null));
+        assertFallbackUnchanged(traversalCtor, snapshotFilter,
+                withFilterInputField(filterInputsClass, "EACH_OPTIONS", Updates.pushEach("a", List.of(1), new com.mongodb.client.model.PushOptions()), null));
+        assertFallbackUnchanged(traversalCtor, snapshotFilter,
+                withFilterInputField(filterInputsClass, "EACH_NAME", Updates.addEachToSet("a", List.of(1)), null));
+        assertFallbackUnchanged(traversalCtor, snapshotFilter,
+                withFilterInputField(filterInputsClass, "EACH_VALUES", Updates.addEachToSet("a", List.of(1)), null));
+        assertFallbackUnchanged(traversalCtor, snapshotFilter,
+                withFilterInputField(filterInputsClass, "EACH_OPERATOR", Updates.addEachToSet("a", List.of(1)), "$other"));
+        assertFallbackUnchanged(traversalCtor, snapshotFilter,
+                withFilterInputField(filterInputsClass, "PULL_ALL_NAME", Updates.pullAll("a", List.of(1)), null));
+        assertFallbackUnchanged(traversalCtor, snapshotFilter,
+                withFilterInputField(filterInputsClass, "PULL_ALL_VALUES", Updates.pullAll("a", List.of(1)), null));
+        assertFallbackUnchanged(traversalCtor, snapshotFilter,
+                withFilterInputField(filterInputsClass, "COMPOSITE_UPDATES", Updates.combine(Updates.set("a", 1)), null));
+        assertFallbackUnchanged(traversalCtor, snapshotFilter,
+                withFilterInputField(filterInputsClass, "UPDATE_NAME", Updates.set("a", Filters.eq("b", 1)), null));
+        assertFallbackUnchanged(traversalCtor, snapshotFilter,
+                withFilterInputField(filterInputsClass, "UPDATE_OPERATOR", Updates.set("a", Filters.eq("b", 1)), null));
+        assertFallbackUnchanged(traversalCtor, snapshotFilter,
+                withFilterInputField(filterInputsClass, "KEY_VALUE_NAME", Updates.set(Filters.eq("b", 1)), null));
+        assertFallbackUnchanged(traversalCtor, snapshotFilter,
+                withFilterInputField(filterInputsClass, "KEY_VALUE_VALUE", Updates.set(Filters.eq("b", 1)), null));
+        assertFallbackUnchanged(traversalCtor, snapshotFilter,
+                withFilterInputField(filterInputsClass, "STAGE_NAME", Aggregates.match(Filters.eq("a", 1)), null));
+        assertFallbackUnchanged(traversalCtor, snapshotFilter,
+                withFilterInputField(filterInputsClass, "STAGE_VALUE", Aggregates.match(Filters.eq("a", 1)), null));
+    }
+
+    private static void assertFallbackUnchanged(final Constructor<?> traversalCtor, final Method snapshotFilter, final Bson mutated) throws Exception {
+        assertSame(mutated, snapshotFilter.invoke(traversalCtor.newInstance(), mutated, 1));
+    }
+
+    private static Bson withFilterInputField(final Class<?> filterInputsClass, final String constantName, final Bson target, final Object value)
+            throws Exception {
+        final Field constant = filterInputsClass.getDeclaredField(constantName);
+        constant.setAccessible(true);
+        final Field targetField = (Field) constant.get(null);
+        targetField.set(target, value);
+        return target;
+    }
+
+    private static final class InaccessibleFieldHolder {
+        @SuppressWarnings("unused")
+        private String secret = "hidden";
     }
 
     // ---- Helpers & Fixtures ----

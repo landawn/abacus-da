@@ -5,8 +5,10 @@
 package com.landawn.abacus.da.aws.dynamodb;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -16,6 +18,7 @@ import static org.mockito.Mockito.when;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
+import java.util.Base64;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -36,6 +39,7 @@ import com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.Sdk;
 import com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.SharpFoldAlias;
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.util.Holder;
+import com.landawn.abacus.util.Pair;
 import com.landawn.abacus.util.u.Nullable;
 
 import software.amazon.awssdk.core.SdkBytes;
@@ -446,6 +450,115 @@ class DynamoDBExecutorBaseDottedPathAndBeanTest {
             assertThrows(IllegalArgumentException.class,
                     () -> com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toEntity(Map.of(prop, v2Bin), NestedBinaryBean.class), "v2:" + prop);
         }
+    }
+
+    @Test
+    void dottedPathThroughCollectionResolvesChildColumnOverrides() {
+        final Map<String, AttributeValue> v1Item = new LinkedHashMap<>();
+        v1Item.put("items.a", s("for-b"));
+        v1Item.put("items.b", s("for-a"));
+
+        final SwappedCollectionOuter decoded = DynamoDBExecutor.toEntity(v1Item, SwappedCollectionOuter.class);
+        assertEquals(1, decoded.getItems().size());
+        assertEquals("for-a", decoded.getItems().getFirst().getA());
+        assertEquals("for-b", decoded.getItems().getFirst().getB());
+    }
+
+    @Test
+    void jsonContextBooleanHandlesSupertypeAndAllNonScalarSlots() {
+        final AttributeValue boolTrue = new AttributeValue().withBOOL(true);
+        final Map<String, AttributeValue> okFields = new LinkedHashMap<>();
+        okFields.put("plainObject", boolTrue);
+        okFields.put("listSlot", boolTrue);
+        okFields.put("arraySlot", boolTrue);
+        okFields.put("wrapperSlot", boolTrue);
+
+        final JsonBooleanSlotsRoot root = DynamoDBExecutor.toEntity(Map.of("items", new AttributeValue().withL(new AttributeValue().withM(okFields))),
+                JsonBooleanSlotsRoot.class);
+        final JsonBooleanSlotsBean bean = root.getItems().getFirst();
+        assertEquals(Boolean.TRUE, bean.getPlainObject());
+        assertEquals(List.of(Boolean.TRUE), bean.getListSlot());
+        assertArrayEquals(new Boolean[] { Boolean.TRUE }, bean.getArraySlot());
+        assertEquals(Optional.of(Boolean.TRUE), bean.getWrapperSlot());
+
+        for (final String rejectingProp : List.of("mapSlot", "beanSlot")) {
+            final Map<String, AttributeValue> badItem = Map.of("items",
+                    new AttributeValue().withL(new AttributeValue().withM(Map.of(rejectingProp, boolTrue))));
+            assertThrows(RuntimeException.class, () -> DynamoDBExecutor.toEntity(badItem, JsonBooleanSlotsRoot.class), rejectingProp);
+        }
+    }
+
+    @Test
+    void itemContextParameterizedAndShapeMismatchBranchesCoverPrimitiveAndNestedArrays() {
+        final Map<String, AttributeValue> textItem = new LinkedHashMap<>();
+        textItem.put("matrix", s("[[1,2],[3,4]]"));
+        textItem.put("ints", s("[5,6]"));
+        textItem.put("boxedInts", s("[7,8]"));
+        textItem.put("optionalLongs", s("[9,10]"));
+        textItem.put("scalarInt", s("42"));
+        textItem.put("pair", s("[11,12]"));
+
+        final ItemShapeBean decoded = DynamoDBExecutor.toEntity(textItem, ItemShapeBean.class);
+        assertEquals(2, decoded.getMatrix().length);
+        assertArrayEquals(new int[] { 1, 2 }, decoded.getMatrix()[0]);
+        assertArrayEquals(new int[] { 5, 6 }, decoded.getInts());
+        assertArrayEquals(new Integer[] { 7, 8 }, decoded.getBoxedInts());
+        assertEquals(Optional.of(9L), decoded.getOptionalLongs()[0]);
+        assertEquals(42, decoded.getScalarInt());
+        assertEquals(Pair.of(11L, 12L), decoded.getPair());
+
+        final Map<String, AttributeValue> boxItem = Map.of("genericBox", new AttributeValue().withM(Map.of("value", new AttributeValue().withN("99"))));
+        final ItemShapeBean boxDecoded = DynamoDBExecutor.toEntity(boxItem, ItemShapeBean.class);
+        assertEquals(99L, boxDecoded.getGenericBox().getValue());
+
+        assertThrows(RuntimeException.class, () -> DynamoDBExecutor.toEntity(Map.of("ints", new AttributeValue().withBOOL(true)), ItemShapeBean.class));
+        assertThrows(RuntimeException.class, () -> DynamoDBExecutor.toEntity(Map.of("scalarInt", new AttributeValue().withBOOL(true)), ItemShapeBean.class));
+    }
+
+    @Test
+    void jsonContextBinaryShapeMismatchCoversContainersBeansPrimitiveArraysAndComparable() {
+        final ByteBuffer bin = ByteBuffer.wrap(new byte[] { 1, 2 });
+        final AttributeValue v1Bin = new AttributeValue().withB(bin);
+
+        final Map<String, AttributeValue> accepted = new LinkedHashMap<>();
+        accepted.put("listOfBytes", v1Bin);
+        accepted.put("boxedBytes", v1Bin);
+        accepted.put("primitiveBytes", v1Bin);
+        accepted.put("text", v1Bin);
+        accepted.put("comparable", v1Bin);
+
+        final JsonBinarySlotsRoot root = DynamoDBExecutor.toEntity(Map.of("items", new AttributeValue().withL(new AttributeValue().withM(accepted))),
+                JsonBinarySlotsRoot.class);
+        final JsonBinarySlotsBean bean = root.getItems().getFirst();
+        assertEquals(List.of((byte) 1, (byte) 2), bean.getListOfBytes());
+        assertArrayEquals(new Byte[] { 1, 2 }, bean.getBoxedBytes());
+        assertArrayEquals(new byte[] { 1, 2 }, bean.getPrimitiveBytes());
+        assertNotNull(bean.getText());
+        assertInstanceOf(ByteBuffer.class, bean.getComparable());
+
+        for (final String rejected : List.of("mapSlot", "beanSlot", "pairSlot")) {
+            final Map<String, AttributeValue> badItem = Map.of("items", new AttributeValue().withL(new AttributeValue().withM(Map.of(rejected, v1Bin))));
+            assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.toEntity(badItem, JsonBinarySlotsRoot.class), rejected);
+        }
+    }
+
+    @Test
+    void itemContextWrappedBinaryHandlesByteArrayByteBufferAndHolderText() {
+        final String b64 = Base64.getEncoder().encodeToString(new byte[] { 4, 5 });
+        final Map<String, AttributeValue> item = new LinkedHashMap<>();
+        item.put("optBytes", s("[4, 5]"));
+        item.put("optBuffer", s(b64));
+        item.put("optString", s("hello"));
+        item.put("holderLong", s(""));
+
+        final WrappedBinaryItemBean decoded = DynamoDBExecutor.toEntity(item, WrappedBinaryItemBean.class);
+        assertArrayEquals(new byte[] { 4, 5 }, decoded.getOptBytes().orElseThrow());
+        final ByteBuffer decodedBuf = decoded.getOptBuffer().orElseThrow();
+        final byte[] remaining = new byte[decodedBuf.remaining()];
+        decodedBuf.get(remaining);
+        assertArrayEquals(new byte[] { 4, 5 }, remaining);
+        assertEquals(Optional.of("hello"), decoded.getOptString());
+        assertEquals(Holder.of(null), decoded.getHolderLong());
     }
 
     // ---- Helpers & fixtures ----
@@ -1128,6 +1241,291 @@ class DynamoDBExecutorBaseDottedPathAndBeanTest {
 
         public void setLeaf(final String leaf) {
             this.leaf = leaf;
+        }
+    }
+
+    public static class SwappedCollectionOuter {
+        private List<SwappedInner> items;
+
+        public List<SwappedInner> getItems() {
+            return items;
+        }
+
+        public void setItems(final List<SwappedInner> items) {
+            this.items = items;
+        }
+    }
+
+    public static class JsonBooleanSlotsRoot {
+        private List<JsonBooleanSlotsBean> items;
+
+        public List<JsonBooleanSlotsBean> getItems() {
+            return items;
+        }
+
+        public void setItems(final List<JsonBooleanSlotsBean> items) {
+            this.items = items;
+        }
+    }
+
+    public static class JsonBooleanSlotsBean {
+        private Object plainObject;
+        private List<Boolean> listSlot;
+        private Map<String, Object> mapSlot;
+        private Boolean[] arraySlot;
+        private SwappedInner beanSlot;
+        private Optional<Boolean> wrapperSlot;
+
+        public Object getPlainObject() {
+            return plainObject;
+        }
+
+        public void setPlainObject(final Object plainObject) {
+            this.plainObject = plainObject;
+        }
+
+        public List<Boolean> getListSlot() {
+            return listSlot;
+        }
+
+        public void setListSlot(final List<Boolean> listSlot) {
+            this.listSlot = listSlot;
+        }
+
+        public Map<String, Object> getMapSlot() {
+            return mapSlot;
+        }
+
+        public void setMapSlot(final Map<String, Object> mapSlot) {
+            this.mapSlot = mapSlot;
+        }
+
+        public Boolean[] getArraySlot() {
+            return arraySlot;
+        }
+
+        public void setArraySlot(final Boolean[] arraySlot) {
+            this.arraySlot = arraySlot;
+        }
+
+        public SwappedInner getBeanSlot() {
+            return beanSlot;
+        }
+
+        public void setBeanSlot(final SwappedInner beanSlot) {
+            this.beanSlot = beanSlot;
+        }
+
+        public Optional<Boolean> getWrapperSlot() {
+            return wrapperSlot;
+        }
+
+        public void setWrapperSlot(final Optional<Boolean> wrapperSlot) {
+            this.wrapperSlot = wrapperSlot;
+        }
+    }
+
+    public static class GenericBox<T> {
+        private T value;
+
+        public T getValue() {
+            return value;
+        }
+
+        public void setValue(final T value) {
+            this.value = value;
+        }
+    }
+
+    public static class ItemShapeBean {
+        private int[][] matrix;
+        private int[] ints;
+        private Integer[] boxedInts;
+        private Optional<Long>[] optionalLongs;
+        private Integer scalarInt;
+        private Pair<Long, Long> pair;
+        private GenericBox<Long> genericBox;
+
+        public int[][] getMatrix() {
+            return matrix;
+        }
+
+        public void setMatrix(final int[][] matrix) {
+            this.matrix = matrix;
+        }
+
+        public int[] getInts() {
+            return ints;
+        }
+
+        public void setInts(final int[] ints) {
+            this.ints = ints;
+        }
+
+        public Integer[] getBoxedInts() {
+            return boxedInts;
+        }
+
+        public void setBoxedInts(final Integer[] boxedInts) {
+            this.boxedInts = boxedInts;
+        }
+
+        public Optional<Long>[] getOptionalLongs() {
+            return optionalLongs;
+        }
+
+        public void setOptionalLongs(final Optional<Long>[] optionalLongs) {
+            this.optionalLongs = optionalLongs;
+        }
+
+        public Integer getScalarInt() {
+            return scalarInt;
+        }
+
+        public void setScalarInt(final Integer scalarInt) {
+            this.scalarInt = scalarInt;
+        }
+
+        public Pair<Long, Long> getPair() {
+            return pair;
+        }
+
+        public void setPair(final Pair<Long, Long> pair) {
+            this.pair = pair;
+        }
+
+        public GenericBox<Long> getGenericBox() {
+            return genericBox;
+        }
+
+        public void setGenericBox(final GenericBox<Long> genericBox) {
+            this.genericBox = genericBox;
+        }
+    }
+
+    public static class JsonBinarySlotsRoot {
+        private List<JsonBinarySlotsBean> items;
+
+        public List<JsonBinarySlotsBean> getItems() {
+            return items;
+        }
+
+        public void setItems(final List<JsonBinarySlotsBean> items) {
+            this.items = items;
+        }
+    }
+
+    public static class JsonBinarySlotsBean {
+        private List<Byte> listOfBytes;
+        private Map<String, Object> mapSlot;
+        private Byte[] boxedBytes;
+        private SwappedInner beanSlot;
+        private byte[] primitiveBytes;
+        private String text;
+        private Pair<Long, Long> pairSlot;
+        private Comparable<?> comparable;
+
+        public List<Byte> getListOfBytes() {
+            return listOfBytes;
+        }
+
+        public void setListOfBytes(final List<Byte> listOfBytes) {
+            this.listOfBytes = listOfBytes;
+        }
+
+        public Map<String, Object> getMapSlot() {
+            return mapSlot;
+        }
+
+        public void setMapSlot(final Map<String, Object> mapSlot) {
+            this.mapSlot = mapSlot;
+        }
+
+        public Byte[] getBoxedBytes() {
+            return boxedBytes;
+        }
+
+        public void setBoxedBytes(final Byte[] boxedBytes) {
+            this.boxedBytes = boxedBytes;
+        }
+
+        public SwappedInner getBeanSlot() {
+            return beanSlot;
+        }
+
+        public void setBeanSlot(final SwappedInner beanSlot) {
+            this.beanSlot = beanSlot;
+        }
+
+        public byte[] getPrimitiveBytes() {
+            return primitiveBytes;
+        }
+
+        public void setPrimitiveBytes(final byte[] primitiveBytes) {
+            this.primitiveBytes = primitiveBytes;
+        }
+
+        public String getText() {
+            return text;
+        }
+
+        public void setText(final String text) {
+            this.text = text;
+        }
+
+        public Pair<Long, Long> getPairSlot() {
+            return pairSlot;
+        }
+
+        public void setPairSlot(final Pair<Long, Long> pairSlot) {
+            this.pairSlot = pairSlot;
+        }
+
+        public Comparable<?> getComparable() {
+            return comparable;
+        }
+
+        public void setComparable(final Comparable<?> comparable) {
+            this.comparable = comparable;
+        }
+    }
+
+    public static class WrappedBinaryItemBean {
+        private Optional<byte[]> optBytes;
+        private Optional<ByteBuffer> optBuffer;
+        private Optional<String> optString;
+        private Holder<Long> holderLong;
+
+        public Optional<byte[]> getOptBytes() {
+            return optBytes;
+        }
+
+        public void setOptBytes(final Optional<byte[]> optBytes) {
+            this.optBytes = optBytes;
+        }
+
+        public Optional<ByteBuffer> getOptBuffer() {
+            return optBuffer;
+        }
+
+        public void setOptBuffer(final Optional<ByteBuffer> optBuffer) {
+            this.optBuffer = optBuffer;
+        }
+
+        public Optional<String> getOptString() {
+            return optString;
+        }
+
+        public void setOptString(final Optional<String> optString) {
+            this.optString = optString;
+        }
+
+        public Holder<Long> getHolderLong() {
+            return holderLong;
+        }
+
+        public void setHolderLong(final Holder<Long> holderLong) {
+            this.holderLong = holderLong;
         }
     }
 }

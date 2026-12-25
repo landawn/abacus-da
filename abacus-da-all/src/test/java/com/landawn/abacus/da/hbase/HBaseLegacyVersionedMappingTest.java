@@ -446,6 +446,36 @@ public class HBaseLegacyVersionedMappingTest extends TestBase {
         }
     }
 
+    @Test
+    void legacyVersionedScannerRejectsMalformedSpellingsNullJsonAndAcceptsZeroVersionAndConcreteGenericSubclass() {
+        final ConcreteLongVersionSub concrete = HBaseExecutor.toEntity(result(textCell("value", "", 5L, "42")), ConcreteLongVersionSub.class);
+        assertEquals(List.of(HBaseColumn.valueOf(42L, 5L)), concrete.getValue());
+
+        assertThrows(NumberFormatException.class, () -> HBaseExecutor.toEntity(result(textCell("l", QUALIFIER, 5L, "null")), LongListBoxEntity.class));
+
+        final OptionalBytesBoxes zeroVersion = HBaseExecutor.toEntity(result(cell("s", 100L, Bytes.toBytes("0:[1]"))), OptionalBytesBoxes.class);
+        assertVersions(expectedVersions(0, new byte[] { 1 }), versions(zeroVersion.getSingle().getValue(), HBaseLegacyVersionedMappingTest::bytesOf),
+                "zero version");
+
+        final List<byte[]> malformed = List.of(Bytes.toBytes("{\"abc}"), Bytes.toBytes("{\"a\":}"), Bytes.toBytes("{\"a\"x \"5:[1]\"}"),
+                Bytes.toBytes("{\"a\":\"5:[1]\"}"), Bytes.toBytes("[\"5:[1]]"), Bytes.toBytes("[\"5:[1]x\"]"), Bytes.toBytes("[\"5:[1]\"x]"),
+                Bytes.toBytes("[\"5:[1]\",]"), Bytes.toBytes("[\"5:[1]\",\"3:[2]\"]"), Bytes.toBytes("5:[1, 2"), Bytes.toBytes("5:[+1]"),
+                Bytes.toBytes("5:[a]"), Bytes.toBytes("5:\\~abacus-hbase-column:v1~"), Bytes.toBytes("5:\\~abacus-hbase-column:v1~X"), Bytes.toBytes(":[1]"),
+                Bytes.toBytes("01:[1]"), Bytes.toBytes("-0:[1]"));
+
+        for (final byte[] payload : malformed) {
+            final String label = Bytes.toStringBinary(payload);
+            final OptionalBytesBoxes entity = HBaseExecutor.toEntity(result(cell("s", 100L, payload), cell("l", 100L, payload), cell("m", 100L, payload)),
+                    OptionalBytesBoxes.class);
+            assertVersions(expectedVersions(100, payload), versions(entity.getSingle().getValue(), HBaseLegacyVersionedMappingTest::bytesOf),
+                    "malformed single " + label);
+            assertVersions(expectedVersions(100, payload), versions(entity.getList().getValue(), HBaseLegacyVersionedMappingTest::bytesOf),
+                    "malformed list " + label);
+            assertVersions(expectedVersions(100, payload), versions(entity.getMap().getValue(), HBaseLegacyVersionedMappingTest::bytesOf),
+                    "malformed map " + label);
+        }
+    }
+
     // --- Nested empty wrapper write/read skip rules ---
 
     @Test
@@ -1102,5 +1132,17 @@ public class HBaseLegacyVersionedMappingTest extends TestBase {
         private Box<HBaseColumn<Optional<Optional<byte[]>>>> genericBytes;
         @ColumnFamily("z")
         private Box<Optional<Optional<String>>> genericDirect;
+    }
+
+    public static class ConcreteLongVersionSub extends Box<List<HBaseColumn<Long>>> {
+    }
+
+    @Data
+    @NoArgsConstructor
+    public static class LongListBoxEntity {
+        @Id
+        private String id;
+        @ColumnFamily("l")
+        private Box<List<HBaseColumn<Long>>> l;
     }
 }

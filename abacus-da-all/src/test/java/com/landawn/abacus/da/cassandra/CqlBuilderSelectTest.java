@@ -169,6 +169,53 @@ public class CqlBuilderSelectTest extends TestBase {
         assertEquals("Column names must be set by select() before calling from()", allExcluded.getMessage());
     }
 
+    @Test
+    public void reservedKeywordAliasesAndGroupByDirectionScannerCoverEdgeTokens() {
+        // isSingleAliasSuffix (L4488, L4495, L4501-4502): unquoted alias with space/comma/paren & rejected quote aliases
+        assertAll(() -> assertThrows(IllegalArgumentException.class, () -> PSC.select("desc AS \"a\" extra").from("t")),
+                () -> assertEquals("SELECT desc AS a b FROM t", PSC.select("desc AS a b").from("t").build().query()),
+                () -> assertEquals("SELECT desc AS a,b FROM t", PSC.select("desc AS a,b").from("t").build().query()),
+                () -> assertEquals("SELECT desc AS a(b) FROM t", PSC.select("desc AS a(b)").from("t").build().query()),
+                () -> assertEquals("SELECT desc AS a)b FROM t", PSC.select("desc AS a)b").from("t").build().query()),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.select("desc AS a\"b").from("t")),
+                () -> assertEquals("SELECT \"desc\" AS alias1 FROM t", PSC.select("desc AS alias1").from("t").build().query()),
+                // hasSortDirection (L4146-4200): comments, quotes, dollar strings, nested parens, non-ASC/DESC 3/4-char tokens
+                () -> assertEquals("SELECT id FROM t GROUP BY a, b, 'x', \"y\", $$z$$, fn('x', \"y\", $$z$$, (1)), a.desc, foo, bars",
+                        PSC.select("id")
+                                .from("t")
+                                .append(new GroupBy(Filters.expr("a -- c1\n, b // c2\n, 'x', \"y\", $$z$$, fn('x', \"y\", $$z$$, (1)), a.desc, foo, bars")))
+                                .build()
+                                .query()
+                                .replaceAll("\\s+", " ")
+                                .replace(" ,", ",")),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.select("id").from("t").append(new GroupBy(Filters.expr("a ASC")))),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.select("id").from("t").append(new GroupBy(Filters.expr("a DESC")))),
+                // Unresolved Limit with OFFSET / comma / FETCH (L4089)
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.select("id").from("t").append(new Limit("2147483648 OFFSET 1"))),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.select("id").from("t").append(new Limit("1, 2147483648"))),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.select("id").from("t").append(new Limit("FETCH FIRST 2147483648 ROWS ONLY"))),
+                // L4200: lone ASC / DESC as first item token (hasItemToken == false)
+                () -> assertTrue(PSC.select("id").from("t").append(new GroupBy(Filters.expr("asc, desc"))).build().query().contains("GROUP BY")),
+                // L507: non-bean empty record in setEntityClass
+                () -> assertEquals("SELECT id FROM empty_record", PSC.select("id").from("empty_record", EmptyRecord.class).build().query()),
+                // L2956, L2959, L2972, L2984, L2988: non-identifier / hyphenated / invalid-comment mapped columns
+                () -> assertTrue(PSC.selectFrom(WeirdMappedColumns.class).build().query().contains("FROM")),
+                // L3047: shadowed column with explicit propAlias and rejected table alias
+                () -> assertTrue(PSC.select(Map.of("upc", "u")).from(ShadowedSelectBean.class).build().query().contains("AS \"u\"")),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.selectFrom(ShadowedSelectBean.class, "s")),
+                // L4533/4559/4584: deleteFrom with no columns
+                () -> assertEquals("DELETE FROM t WHERE id = ?", PSC.deleteFrom("t").where(Filters.eq("id", 1)).build().query()));
+    }
+
+    public record EmptyRecord() {
+    }
+
+    public record WeirdMappedColumns(@Column("123col") String numStart, @Column("a-b") String hyphen, @Column("a") String oneChar) {
+    }
+
+    public record ShadowedSelectBean(@Column("\"upc\"") String a, String upc) {
+    }
+
     // ---- selectModifier(...) & distinct() ----
 
     @Test

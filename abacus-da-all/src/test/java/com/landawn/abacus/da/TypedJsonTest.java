@@ -2,6 +2,7 @@ package com.landawn.abacus.da;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -10,12 +11,20 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.nio.ByteBuffer;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
+import java.util.Calendar;
 import java.util.Collections;
 import java.util.Date;
 import java.util.EnumSet;
@@ -32,6 +41,7 @@ import java.util.SequencedCollection;
 import java.util.SequencedMap;
 import java.util.SequencedSet;
 import java.util.Set;
+import java.util.TimeZone;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -157,6 +167,14 @@ class TypedJsonTest {
         final var growing = Type.of(Expanding.class.getName() + "<Long>");
         assertNull(TypedJson.singletonTarget(growing));
         assertThrows(IllegalArgumentException.class, () -> TypedJson.checkSingletonTarget(growing));
+        assertDoesNotThrow(() -> TypedJson.checkSingletonTarget(null));
+
+        assertTrue(TypedJson.containsArgument(Type.of(String[].class), Type.of(String.class)));
+        assertFalse(TypedJson.containsArgument(Type.of(String[].class), Type.of(Integer.class)));
+        assertTrue(TypedJson.containsArgument(Type.of("List<String>[]"), Type.of(String.class)));
+        assertTrue(TypedJson.containsArgument(Type.of("List<String>"), Type.of(String.class)));
+        assertTrue(TypedJson.containsArgument(Type.of("List<List<String>>"), Type.of(String.class)));
+        assertFalse(TypedJson.containsArgument(Type.of("List<String>"), Type.of(Integer.class)));
     }
 
     @Test
@@ -705,8 +723,21 @@ class TypedJsonTest {
     void nullLiteralDoesNotWrapIntoSingletonCollectionOrPresentOptional() {
         assertNull(TypedJson.read("null", Type.of("TreeSet<Number>")));
         assertNull(TypedJson.read("null", Type.of("List<Number>")));
+        assertNull(TypedJson.read("null", Type.of(Number[].class)));
+        assertThrows(ParsingException.class, () -> TypedJson.read("null", Type.of(Metric.class)));
         assertEquals(Optional.empty(), TypedJson.read("null", Type.of("java.util.Optional<List<Number>>")));
+        assertEquals(Optional.empty(), TypedJson.read("null", Type.of("java.util.Optional<Number[]>")));
+        assertEquals(Optional.empty(), TypedJson.read("null", Type.of("java.util.Optional<Iterable<Number>>")));
+        assertEquals(Optional.of("null"), TypedJson.read("null", Type.of("java.util.Optional<String>")));
         assertNull(TypedJson.readStored("null", Type.of("TreeSet<String>")));
+        assertNull(TypedJson.read("", Type.of("List<Number>")));
+        assertEquals(List.of(1, 2), TypedJson.read("[1,2]", Type.of(Iterable.class)));
+        assertEquals(List.of(Double.NaN),
+                List.copyOf((SequencedCollection<?>) TypedJson.readStored("[NaN]", Type.of("java.util.SequencedCollection<Object>"))));
+        assertThrows(RuntimeException.class, () -> TypedJson.readStored("invalid", Type.of(Metric.class)));
+        assertThrows(RuntimeException.class, () -> TypedJson.readStored("invalid", Type.of("Map<String, Number>")));
+        final var adapterReader = TypedJson.withAdapter(JsonBuffers.READABLE);
+        assertEquals(Collections.singletonList(null), adapterReader.decode("null", Type.of("List<ByteBuffer>")));
     }
 
     @Test
@@ -1284,6 +1315,107 @@ class TypedJsonTest {
         assertFalse(TypedJson.requiresTypedRead(Type.of(ComputedGetterBean.class)));
     }
 
+    @Test
+    void elementDateFormatSupportsFieldAndClassTimeZonesAndAllTemporalTypes() throws Exception {
+        final var withConfig = ParserUtil.getBeanInfo(AllDateFormatsWithConfig.class);
+        for (final String fieldName : List.of("utilDate", "calendar", "sqlDate", "sqlTime", "sqlTimestamp", "localDate", "localTime", "localDateTime",
+                "zonedDateTime", "jodaDateTime", "jodaMutableDateTime")) {
+            assertTrue(TypedJson.hasFormat(withConfig, withConfig.getPropInfo(fieldName)), fieldName);
+        }
+        assertFalse(TypedJson.hasFormat(withConfig, withConfig.getPropInfo("plainText")));
+        assertFalse(TypedJson.hasFormat(withConfig, withConfig.getPropInfo("virtualText")));
+
+        final var classZoned = TypedJson.elementDateFormat(withConfig, withConfig.getPropInfo("dates"));
+        assertEquals("yyyy-MM-dd", classZoned.pattern());
+        assertEquals(TimeZone.getTimeZone("UTC"), classZoned.timeZone());
+
+        final var withoutConfig = ParserUtil.getBeanInfo(DateFormatsWithoutConfig.class);
+        final var defaultZoned = TypedJson.elementDateFormat(withoutConfig, withoutConfig.getPropInfo("dates"));
+        assertEquals("yyyy-MM-dd", defaultZoned.pattern());
+        assertEquals(TimeZone.getDefault(), defaultZoned.timeZone());
+
+        final var fieldZoned = TypedJson.elementDateFormat(withoutConfig, withoutConfig.getPropInfo("gmtDates"));
+        assertEquals(TimeZone.getTimeZone("GMT"), fieldZoned.timeZone());
+
+        final Method optionalAttr = TypedJson.class.getDeclaredMethod("optionalAttribute", ParserUtil.PropInfo.class, String.class, String.class);
+        optionalAttr.setAccessible(true);
+        final var targetProp = withoutConfig.getPropInfo("dates");
+        final var invocation = assertThrows(InvocationTargetException.class,
+                () -> optionalAttr.invoke(null, targetProp, JsonXmlField.class.getName(), "missingAttribute"));
+        assertInstanceOf(IllegalStateException.class, invocation.getCause());
+    }
+
+    @Test
+    void formattedNumbersHandleAllIntegerWrappersNonFiniteAndOverflowPrecisionChecks() {
+        final var info = ParserUtil.getBeanInfo(FormattedWrappers.class);
+        assertEquals(Optional.of(new BigDecimal("1234")), TypedJson.readProperty(info, info.getPropInfo("decimal"), "1,234"));
+        assertEquals(Optional.of(BigInteger.valueOf(1234)), TypedJson.readProperty(info, info.getPropInfo("bigInt"), "1,234"));
+        assertEquals(Optional.of(1234), TypedJson.readProperty(info, info.getPropInfo("integer"), "1,234"));
+        assertEquals(Optional.of(1234L), TypedJson.readProperty(info, info.getPropInfo("longVal"), "1,234"));
+        assertEquals(Optional.of((short) 12), TypedJson.readProperty(info, info.getPropInfo("shortVal"), "12"));
+        assertEquals(Optional.of((byte) 7), TypedJson.readProperty(info, info.getPropInfo("byteVal"), "7"));
+        assertEquals(Optional.of(12.5d), TypedJson.readProperty(info, info.getPropInfo("doubleVal"), "12.5"));
+
+        // Non-finite formatted value stays Double even with parseBigDecimal=true; huge value overflows double to Infinity.
+        assertEquals(Double.POSITIVE_INFINITY, ((Rates) TypedJson.read("{\"rate\":\"∞%\"}", Type.of(Rates.class))).rate());
+        final String huge = "1" + "0".repeat(320) + "%";
+        assertEquals(new BigDecimal("1" + "0".repeat(318)), ((Rates) TypedJson.read("{\"rate\":\"" + huge + "\"}", Type.of(Rates.class))).rate());
+    }
+
+    @Test
+    void schemaReachabilityOwnerFallbacksAndRawTypesCoverEdgePaths() throws Exception {
+        assertFalse(TypedJson.isGenericWrapper(new RawOptionalType()));
+        assertFalse(TypedJson.requiresTypedRead(new RawColumnType()));
+        assertFalse(TypedJson.requiresTypedRead(Type.of(List.class)));
+        assertEquals(HBaseColumn.valueOf("abc", 1), TypedJson.readExact("1:abc", new RawColumnType()));
+        assertTrue(TypedJson.requiresTypedRead(Type.of("Set<HBaseColumn>")));
+        assertTrue(TypedJson.requiresTypedRead(Type.of("TreeMap<String, String>")));
+        assertTrue(TypedJson.requiresTypedRead(Type.of("java.util.SequencedMap<String, String>")));
+        assertFalse(TypedJson.requiresTypedRead(Type.of("HashMap<String, String>")));
+
+        assertTrue(TypedJson.hasReachableJsonNumberFormat(Type.of("Map<Long, String>"), new HashSet<>()));
+        assertFalse(TypedJson.hasReachableJsonNumberFormat(Type.of(SkippedNumberFormatBean.class), new HashSet<>()));
+        assertTrue(TypedJson.hasReachableJsonNumberFormat(Type.of(AnnotatedNumberFormatBean.class), new HashSet<>()));
+
+        final java.lang.reflect.Type badOwnerReflect = UnexpressibleOwnerHolder.class.getDeclaredField("child").getGenericType();
+        final Type<?> badOwnerChild = (Type<?>) java.lang.reflect.Proxy.newProxyInstance(Type.class.getClassLoader(), new Class<?>[] { Type.class },
+                (proxy, method, args) -> "reflectType".equals(method.getName()) ? badOwnerReflect : null);
+        assertTrue(TypedJson.anyOwnerArgument(badOwnerChild, t -> false));
+    }
+
+    @Test
+    void mapKeyStructureTokenShapesAndCopyOnWriteWithoutDuplicatesCoverRemainingBranches() {
+        assertEquals(Map.of("a", 1), TypedJson.read("{a:1}", Type.of("Map<Object, Number>")));
+        assertEquals(Map.of(List.of(1), "a"), TypedJson.read("{[1]:\"a\"}", Type.of("Map<Object, String>"), i -> "f" + i));
+        assertEquals(Map.of("[1]", "a"), TypedJson.readStored("{[1]:\"a\"}", Type.of("Map<String, String>")));
+        assertEquals(Map.of("a", 1), TypedJson.readExact("{\"a\":1}", Type.of("TreeMap<String, Integer>")));
+        assertEquals(Map.of(1L, "a"), TypedJson.convertContainer(Map.of(1L, "a"), Type.of("Map<Number, String>"), false, (v, t) -> v));
+        assertEquals(Map.of(Optional.empty(), "a"),
+                TypedJson.convertContainer(Collections.singletonMap(null, "a"), Type.of("Map<java.util.Optional<Long>, String>"), true, (v, t) -> v));
+        assertEquals(Collections.singletonMap(null, "a"),
+                TypedJson.convertContainer(Collections.singletonMap(null, "a"), Type.of("Map<java.util.Optional<Long>, String>"), false, (v, t) -> v));
+
+        assertEquals(Optional.of(Fraction.of(3, 4)), TypedJson.read("3/4", Type.of("java.util.Optional<Number>")));
+        assertThrows(NumberFormatException.class, () -> TypedJson.read("NaN", Type.of("java.util.Optional<Number>")));
+
+        final var shapeBean = (TokenShapeBean) TypedJson
+                .readStored("{\"n\":1,\"computed\":9,\"iter\":[\"a\"],\"arr\":[\"b\"],\"list\":123,\"strings\":\"hello\"}", Type.of(TokenShapeBean.class));
+        assertEquals(1, shapeBean.n);
+        assertEquals(List.of("a"), shapeBean.iter);
+        assertArrayEquals(new String[] { "b" }, shapeBean.arr);
+        assertEquals(List.of(123), shapeBean.list);
+        assertEquals(List.of("hello"), shapeBean.strings);
+
+        final var cellReader = TypedJson.forCells(JsonBuffers.READABLE);
+        assertEquals("[]", cellReader.readToken(StoredJson.parse("[]"), Type.of(String.class)));
+        assertEquals("{}", cellReader.readToken(StoredJson.parse("{}"), Type.of(String.class)));
+        assertEquals(HBaseColumn.valueOf(0, 0), cellReader.readToken(StoredJson.parse("[]"), new FallbackColumnType()));
+
+        final var writtenReader = TypedJson.withAdapter(JsonBuffers.WRITTEN);
+        final var single = (Set<?>) writtenReader.decode("[\"AQI=\"]", Type.of("java.util.concurrent.CopyOnWriteArraySet<ByteBuffer>"));
+        assertEquals(1, single.size());
+    }
+
     // ---- Helpers & fixtures -----------------------------------------------------------------------------------------
 
     private static Object read(final String text, final String property) {
@@ -1628,6 +1760,170 @@ class TypedJsonTest {
 
         public Number getComputed() {
             return 0;
+        }
+    }
+
+    @JsonXmlConfig(dateFormat = "yyyy-MM-dd", timeZone = "UTC")
+    public static class AllDateFormatsWithConfig {
+        public java.util.Date utilDate;
+        public Calendar calendar;
+        public java.sql.Date sqlDate;
+        public java.sql.Time sqlTime;
+        public java.sql.Timestamp sqlTimestamp;
+        public LocalDate localDate;
+        public LocalTime localTime;
+        public LocalDateTime localDateTime;
+        public ZonedDateTime zonedDateTime;
+        public org.joda.time.DateTime jodaDateTime;
+        public org.joda.time.MutableDateTime jodaMutableDateTime;
+        public String plainText;
+        @JsonXmlField(dateFormat = "yyyy-MM-dd")
+        public List<java.util.Date> dates;
+
+        public String getVirtualText() {
+            return plainText;
+        }
+
+        public void setVirtualText(final String value) {
+            plainText = value;
+        }
+    }
+
+    public static class DateFormatsWithoutConfig {
+        @JsonXmlField(dateFormat = "yyyy-MM-dd")
+        public List<java.util.Date> dates;
+        @JsonXmlField(dateFormat = "yyyy-MM-dd", timeZone = "GMT")
+        public List<java.util.Date> gmtDates;
+    }
+
+    public static class FormattedWrappers {
+        @JsonXmlField(numberFormat = "#,##0")
+        public Optional<BigDecimal> decimal;
+        @JsonXmlField(numberFormat = "#,##0")
+        public Optional<BigInteger> bigInt;
+        @JsonXmlField(numberFormat = "#,##0")
+        public Optional<Integer> integer;
+        @JsonXmlField(numberFormat = "#,##0")
+        public Optional<Long> longVal;
+        @JsonXmlField(numberFormat = "#,##0")
+        public Optional<Short> shortVal;
+        @JsonXmlField(numberFormat = "#,##0")
+        public Optional<Byte> byteVal;
+        @JsonXmlField(numberFormat = "#,##0.0")
+        public Optional<Double> doubleVal;
+    }
+
+    public static class SkippedNumberFormatBean {
+        @JsonXmlField(direction = JsonXmlField.Direction.SERIALIZE_ONLY, numberFormat = "0%")
+        public Number exportOnly;
+        @JsonXmlField(dateFormat = "yyyy-MM-dd")
+        public java.util.Date dated;
+
+        public Number getComputed() {
+            return 0;
+        }
+    }
+
+    public static class AnnotatedNumberFormatBean {
+        @JsonXmlField(numberFormat = "0%")
+        public Long percentage;
+    }
+
+    public static class SingleParamMap<V> extends HashMap<String, V> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public static class EnclosingOwner<T> {
+        public class Child {
+            public String name;
+        }
+    }
+
+    @SuppressWarnings("unused")
+    private static class UnexpressibleOwnerHolder {
+        EnclosingOwner<SingleParamMap<Long>>.Child child;
+    }
+
+    public static class TokenShapeBean {
+        public Number n;
+        public Iterable<String> iter;
+        public String[] arr;
+        public List<Object> list;
+        public List<String> strings;
+
+        public Number getComputed() {
+            return 0;
+        }
+    }
+
+    static final class FallbackColumnType extends AbstractType<HBaseColumn<Number>> {
+        FallbackColumnType() {
+            super("FallbackColumnType");
+        }
+
+        @Override
+        @SuppressWarnings({ "unchecked", "rawtypes" })
+        public Class<HBaseColumn<Number>> javaType() {
+            return (Class) HBaseColumn.class;
+        }
+
+        @Override
+        public List<Type<?>> parameterTypes() {
+            return List.of(Type.of(Number.class));
+        }
+
+        @Override
+        public String stringOf(final HBaseColumn<Number> value) {
+            return String.valueOf(value);
+        }
+
+        @Override
+        public HBaseColumn<Number> valueOf(final String text) {
+            return HBaseColumn.valueOf(0, 0);
+        }
+    }
+
+    static final class RawOptionalType extends AbstractType<Optional<?>> {
+        RawOptionalType() {
+            super("RawOptionalType");
+        }
+
+        @Override
+        @SuppressWarnings({ "unchecked", "rawtypes" })
+        public Class<Optional<?>> javaType() {
+            return (Class) Optional.class;
+        }
+
+        @Override
+        public String stringOf(final Optional<?> value) {
+            return String.valueOf(value);
+        }
+
+        @Override
+        public Optional<?> valueOf(final String text) {
+            return Optional.ofNullable(text);
+        }
+    }
+
+    static final class RawColumnType extends AbstractType<HBaseColumn<?>> {
+        RawColumnType() {
+            super("RawColumnType");
+        }
+
+        @Override
+        @SuppressWarnings({ "unchecked", "rawtypes" })
+        public Class<HBaseColumn<?>> javaType() {
+            return (Class) HBaseColumn.class;
+        }
+
+        @Override
+        public String stringOf(final HBaseColumn<?> value) {
+            return String.valueOf(value);
+        }
+
+        @Override
+        public HBaseColumn<?> valueOf(final String text) {
+            return Type.<HBaseColumn<String>> of("HBaseColumn<String>").valueOf(text);
         }
     }
 }

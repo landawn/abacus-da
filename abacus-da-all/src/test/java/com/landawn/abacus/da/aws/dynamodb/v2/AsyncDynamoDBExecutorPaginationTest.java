@@ -22,6 +22,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -38,7 +39,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -296,6 +299,12 @@ public class AsyncDynamoDBExecutorPaginationTest extends MockitoTestBase {
         final Dataset queryResult = asyncExecutor.query(BASE_QUERY, Map.class).get(5, TimeUnit.SECONDS);
         assertEquals(1, queryResult.size());
         assertEquals("1", queryResult.get(0, queryResult.getColumnIndex("id")));
+
+        // Single-page query (explicit exclusiveStartKey) completing with null returns an empty list / dataset.
+        final QueryRequest singlePage = QueryRequest.builder().tableName(TABLE).exclusiveStartKey(Map.of("id", AttributeValue.fromS("0"))).build();
+        when(mockDynamoDbAsyncClient.query(any(QueryRequest.class))).thenReturn(CompletableFuture.completedFuture(null));
+        assertTrue(asyncExecutor.list(singlePage, TestEntity.class).get(5, TimeUnit.SECONDS).isEmpty());
+        assertTrue(asyncExecutor.query(singlePage, Map.class).get(5, TimeUnit.SECONDS).isEmpty());
     }
 
     // ---- Custom pageExecutor & stack/reentrancy safety ----
@@ -498,6 +507,72 @@ public class AsyncDynamoDBExecutorPaginationTest extends MockitoTestBase {
             assertTrue(second.isCancelled());
             verify(mockDynamoDbAsyncClient, times(2)).query(any(QueryRequest.class));
         }
+    }
+
+    @Test
+    public void testCancellationDuringNextPageDispatchHandlesNullAndAlreadyClaimedPageFuture() throws Exception {
+        final Map<String, AttributeValue> next = Map.of("id", AttributeValue.fromS("cursor"));
+        final CompletableFuture<QueryResponse> first = new CompletableFuture<>();
+        when(mockDynamoDbAsyncClient.query(BASE_QUERY)).thenReturn(first);
+
+        try (AsyncDynamoDBExecutor executor = new AsyncDynamoDBExecutor(mockDynamoDbAsyncClient, Runnable::run)) {
+            final CompletableFuture<List<Map<String, Object>>> rows = executor.list(BASE_QUERY);
+            when(mockDynamoDbAsyncClient.query(BASE_QUERY.copy(builder -> builder.exclusiveStartKey(next)))).thenAnswer(call -> {
+                rows.cancel(true);
+                return null;
+            });
+            first.complete(QueryResponse.builder().lastEvaluatedKey(next).build());
+            assertTrue(rows.isCancelled());
+            verify(mockDynamoDbAsyncClient, times(2)).query(any(QueryRequest.class));
+        }
+
+        // Simulate a concurrent cancel claiming activePage between activePage.set(pageFuture) and result.isDone().
+        final DynamoDbAsyncClient raceClient = mock(DynamoDbAsyncClient.class);
+        final CompletableFuture<QueryResponse> inFlight = new CompletableFuture<>();
+        when(raceClient.query(BASE_QUERY)).thenReturn(inFlight);
+        final AtomicReference<CompletableFuture<QueryResponse>> activePage = new AtomicReference<>();
+        final AtomicInteger doneChecks = new AtomicInteger();
+        final CompletableFuture<List<Object>> result = new CompletableFuture<>() {
+            @Override
+            public boolean isDone() {
+                if (doneChecks.incrementAndGet() == 2) {
+                    activePage.getAndSet(null);
+                    super.cancel(true);
+                    return true;
+                }
+                return super.isDone();
+            }
+        };
+
+        final Method queryPage = AsyncDynamoDBExecutor.class.getDeclaredMethod("queryPage", QueryRequest.class, Consumer.class, Supplier.class,
+                CompletableFuture.class, AtomicReference.class, Executor.class);
+        queryPage.setAccessible(true);
+        try (AsyncDynamoDBExecutor raceExecutor = new AsyncDynamoDBExecutor(raceClient, Runnable::run)) {
+            queryPage.invoke(raceExecutor, BASE_QUERY, (Consumer<List<Map<String, AttributeValue>>>) items -> {
+            }, (Supplier<List<Object>>) List::of, result, activePage, (Executor) Runnable::run);
+        }
+
+        assertTrue(result.isCancelled());
+        assertFalse(inFlight.isCancelled());
+    }
+
+    @Test
+    public void testCancellationWhileReadingFinalPageLastEvaluatedKeySkipsFinishing() throws Exception {
+        final ObservedPageFuture<QueryResponse> finalPageFuture = new ObservedPageFuture<>();
+        when(mockDynamoDbAsyncClient.query(any(QueryRequest.class))).thenReturn(finalPageFuture);
+
+        final CompletableFuture<List<Map<String, Object>>> result = asyncExecutor.list(BASE_QUERY);
+        final QueryResponse finalPage = mock(QueryResponse.class);
+        when(finalPage.items()).thenReturn(List.of(Map.of("id", AttributeValue.fromS("1"))));
+        when(finalPage.lastEvaluatedKey()).thenAnswer(call -> {
+            result.cancel(false);
+            return Map.of();
+        });
+
+        finalPageFuture.complete(finalPage);
+        finalPageFuture.awaitPageChain();
+        assertTrue(result.isCancelled());
+        verify(mockDynamoDbAsyncClient, times(1)).query(any(QueryRequest.class));
     }
 
     @Test

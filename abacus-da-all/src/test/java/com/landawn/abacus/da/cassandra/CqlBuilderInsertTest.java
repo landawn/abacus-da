@@ -283,6 +283,85 @@ public class CqlBuilderInsertTest extends TestBase {
     }
 
     @Test
+    public void inlineLiteralsFormatAllNumericTypesAndBatchInsertValidatesSubEntities() {
+        final Map<String, Object> nums = new LinkedHashMap<>();
+        nums.put("i", 1);
+        nums.put("l", 2L);
+        nums.put("s", (short) 3);
+        nums.put("b", (byte) 4);
+        nums.put("bi", java.math.BigInteger.valueOf(5));
+        nums.put("bd", new java.math.BigDecimal("6.5"));
+        nums.put("f", 7.5f);
+        nums.put("d", 8.5d);
+        nums.put("ai", new java.util.concurrent.atomic.AtomicInteger(9));
+        final String cql = SCCB.insert(nums).into("nums").build().query();
+        assertTrue(cql.contains("VALUES (1, 2, 3, 4, 5, 6.5, 7.5, 8.5, 9)"), cql);
+
+        // Batch insert with sub-entity property and dotted sub-entity path on BatchSubParent (home is a sub-entity)
+        assertAll(() -> assertThrows(IllegalArgumentException.class, () -> PSC.batchInsert(List.of(Map.of("home", "x"))).into(BatchSubParent.class)),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.batchInsert(List.of(Map.of("home.street", "x"))).into(BatchSubParent.class)),
+                () -> assertThrows(IllegalArgumentException.class,
+                        () -> PSC.batchInsert(List.of(Map.of("firstName", "a"), Map.of("lastName", "b"))).into(Account.class)),
+                () -> assertEquals(
+                        "BEGIN BATCH INSERT INTO batch_sub_parent (name, work_col, unknown_col, name.sub, .home) VALUES (?, ?, ?, ?, ?); APPLY BATCH",
+                        PSC.batchInsert(List.of(orderedBatchRow("name", "a", "work", "w", "unknownCol", "u", "name.sub", "s", ".home", "h")))
+                                .into(BatchSubParent.class)
+                                .build()
+                                .query()));
+    }
+
+    private static Map<String, Object> orderedBatchRow(final Object... kv) {
+        final Map<String, Object> m = new LinkedHashMap<>();
+        for (int i = 0; i < kv.length; i += 2) {
+            m.put((String) kv[i], kv[i + 1]);
+        }
+        return m;
+    }
+
+    public static class BatchSubChild {
+        private String street;
+
+        public String getStreet() {
+            return street;
+        }
+
+        public void setStreet(final String street) {
+            this.street = street;
+        }
+    }
+
+    public static class BatchSubParent {
+        private String name;
+        private BatchSubChild home;
+        @Column("work_col")
+        private BatchSubChild work;
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
+
+        public BatchSubChild getHome() {
+            return home;
+        }
+
+        public void setHome(final BatchSubChild home) {
+            this.home = home;
+        }
+
+        public BatchSubChild getWork() {
+            return work;
+        }
+
+        public void setWork(final BatchSubChild work) {
+            this.work = work;
+        }
+    }
+
+    @Test
     public void batchInsertRendersColumnListAndEntityMappingAcrossRowsAndDialects() {
         final List<Map<String, Object>> rows = List.of(keywordRow(1, "a", 10), keywordRow(2, "b'c", 20), keywordRow(3, "d", 30));
 

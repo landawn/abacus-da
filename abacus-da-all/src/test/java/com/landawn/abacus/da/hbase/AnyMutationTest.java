@@ -107,6 +107,26 @@ public class AnyMutationTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> AnyAppend.of("row1").add(cell));
     }
 
+    @Test
+    public void testCleanupAddedEmptyFamily_leavesNullOrNonEmptyEntriesUntouched() {
+        final NavigableMap<byte[], List<Cell>> withNull = emptyFamilyMap();
+        withNull.put(CF, null);
+        AnyMutation.cleanupAddedEmptyFamily(withNull, 0, CF);
+        assertTrue(withNull.containsKey(CF));
+        assertNull(withNull.get(CF));
+
+        final NavigableMap<byte[], List<Cell>> withCell = emptyFamilyMap();
+        withCell.put(CF, List.of(new KeyValue(ROW, CF, Q, 1L, Bytes.toBytes("v"))));
+        AnyMutation.cleanupAddedEmptyFamily(withCell, 0, CF);
+        assertTrue(withCell.containsKey(CF));
+        assertEquals(1, withCell.get(CF).size());
+    }
+
+    @Test
+    public void testCheckRowLength_allowsNullRow() {
+        assertNull(AnyMutation.checkRowLength(null));
+    }
+
     // cellScanner
 
     @Test
@@ -463,6 +483,19 @@ public class AnyMutationTest extends TestBase {
         assertThrows(NullPointerException.class, () -> nullMap.has((byte[]) null, q, 10L));
         assertThrows(NullPointerException.class, () -> nullMap.has((byte[]) null, q, v));
         assertThrows(NullPointerException.class, () -> nullMap.has((byte[]) null, q, 10L, v));
+    }
+
+    @Test
+    public void testHas_ignoresCellStoredUnderDifferentFamilyBucket() {
+        final AnyPut put = AnyPut.of("row");
+        final byte[] otherFamily = Bytes.toBytes("cf2");
+        final Cell mismatchedFamilyCell = new KeyValue(ROW, otherFamily, Q, 10L, Bytes.toBytes("v"));
+        put.val().getFamilyCellMap().put(CF, List.of(mismatchedFamilyCell));
+
+        assertFalse(put.has(CF, Q));
+        assertFalse(put.has(CF, Q, 10L));
+        assertFalse(put.has(CF, Q, Bytes.toBytes("v")));
+        assertFalse(put.has(CF, Q, 10L, Bytes.toBytes("v")));
     }
 
     // getRow / isEmpty / size / numFamilies / heapSize / compareTo

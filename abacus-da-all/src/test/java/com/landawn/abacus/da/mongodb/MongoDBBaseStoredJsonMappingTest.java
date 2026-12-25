@@ -664,6 +664,46 @@ class MongoDBBaseStoredJsonMappingTest {
                 () -> assertEquals("[a]", MongoDBBase.toEntity(new Document("label", "[a]"), TextArrayEntity.class).getLabel()));
     }
 
+    @Test
+    void storedJsonCoversNumericSuffixesExponentsIterableBeanSkipAndComplexKeys() {
+        // Decimal suffixes f/d/L and non-decimal token with suffix (L3563), exponent E/e on Long & Double (L3572, L3574),
+        // Iterable<Long> in stored JSON (L3598), read-only property skipped (L3643), unquoted ObjectId id (L3659)
+        final StoredJsonEdgeBean parsed = MongoDBBase.toEntity(
+                new Document("child",
+                        "{\"bd\": 1.5f, \"dbl\": 2.5e1, \"flt\": 1.25f, \"lng\": 1E2, \"iter\": [1, 2], \"rawIter\": [3], \"rawOpt\": 4, \"readOnly\": 99}"),
+                StoredJsonEdgeRoot.class).getChild();
+        assertEquals(new java.math.BigDecimal("1.5"), parsed.getBd());
+        assertEquals(25.0d, parsed.getDbl());
+        assertEquals(1.25f, parsed.getFlt());
+        assertEquals(100L, parsed.getLng());
+        assertEquals(List.of(1L, 2L), parsed.getIter());
+
+        // Unquoted ObjectId id in stored JSON hits L3659
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("oidChild", "{\"id\": 123}"), StoredJsonEdgeRoot.class));
+
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("child", "{\"bd\": abcf}"), StoredJsonEdgeRoot.class));
+
+        // Object literal edge shapes: length < 2 and unclosed '{' (L3411)
+        assertThrows(com.landawn.abacus.exception.ParsingException.class, () -> MongoDBBase.toEntity(new Document("child", "{"), StoredJsonEdgeRoot.class));
+        assertThrows(com.landawn.abacus.exception.ParsingException.class, () -> MongoDBBase.toEntity(new Document("child", "{a"), StoredJsonEdgeRoot.class));
+
+        // readsJsonStructure with Optional<Iterable<Long>>, Optional<BsonDocument>, Map<Object, Object> (L3417, L3426, L3432, L3439)
+        final WrappedJsonTargets wrapped = MongoDBBase.toEntity(new Document("optIter", "[1, 2]").append("optMap", "{\"k\": 1}").append("rawMap", "{\"a\": 1}"),
+                WrappedJsonTargets.class);
+        assertEquals(java.util.Optional.of(List.of(1L, 2L)), wrapped.getOptIter());
+        assertEquals(java.util.Optional.of(Map.of("k", 1)), wrapped.getOptMap());
+        assertEquals(Map.of("a", 1), wrapped.getRawMap());
+
+        // Stored JSON map keys of List, int[], Map, Bean (L3945)
+        final ComplexKeyMapHolder keyHolder = MongoDBBase.toEntity(new Document("byList", "{\"[1, 2]\": \"a\"}").append("byArr", "{\"[3, 4]\": \"b\"}")
+                .append("byMap", "{\"{\\\"k\\\": 1}\": \"c\"}")
+                .append("byBean", "{\"{\\\"code\\\": \\\"x\\\"}\": \"d\"}"), ComplexKeyMapHolder.class);
+        assertEquals("a", keyHolder.getByList().get(List.of(1L, 2L)));
+        assertEquals(1, keyHolder.getByArr().size());
+        assertEquals("c", keyHolder.getByMap().get(Map.of("k", 1)));
+        assertEquals("d", keyHolder.getByBean().get(new Codes("x", null)));
+    }
+
     // ---- Helpers & Fixtures ----
 
     @SuppressWarnings("unchecked")
@@ -996,5 +1036,192 @@ class MongoDBBaseStoredJsonMappingTest {
     }
 
     public record TextArrayRecord(String name, String[] tags) {
+    }
+
+    public static class StoredJsonEdgeBean {
+        private java.math.BigDecimal bd;
+        private Double dbl;
+        private Float flt;
+        private Long lng;
+        private Iterable<Long> iter;
+        @SuppressWarnings("rawtypes")
+        private Iterable rawIter;
+        @SuppressWarnings("rawtypes")
+        private java.util.Optional rawOpt;
+
+        public java.math.BigDecimal getBd() {
+            return bd;
+        }
+
+        public void setBd(final java.math.BigDecimal bd) {
+            this.bd = bd;
+        }
+
+        public Double getDbl() {
+            return dbl;
+        }
+
+        public void setDbl(final Double dbl) {
+            this.dbl = dbl;
+        }
+
+        public Float getFlt() {
+            return flt;
+        }
+
+        public void setFlt(final Float flt) {
+            this.flt = flt;
+        }
+
+        public Long getLng() {
+            return lng;
+        }
+
+        public void setLng(final Long lng) {
+            this.lng = lng;
+        }
+
+        public Iterable<Long> getIter() {
+            return iter;
+        }
+
+        public void setIter(final Iterable<Long> iter) {
+            this.iter = iter;
+        }
+
+        @SuppressWarnings("rawtypes")
+        public Iterable getRawIter() {
+            return rawIter;
+        }
+
+        @SuppressWarnings("rawtypes")
+        public void setRawIter(final Iterable rawIter) {
+            this.rawIter = rawIter;
+        }
+
+        @SuppressWarnings("rawtypes")
+        public java.util.Optional getRawOpt() {
+            return rawOpt;
+        }
+
+        @SuppressWarnings("rawtypes")
+        public void setRawOpt(final java.util.Optional rawOpt) {
+            this.rawOpt = rawOpt;
+        }
+
+        public int getReadOnly() {
+            return 1;
+        }
+    }
+
+    public static class OidStoredBean {
+        private org.bson.types.ObjectId id;
+
+        public org.bson.types.ObjectId getId() {
+            return id;
+        }
+
+        public void setId(final org.bson.types.ObjectId id) {
+            this.id = id;
+        }
+    }
+
+    public static class StoredJsonEdgeRoot {
+        private StoredJsonEdgeBean child;
+        private OidStoredBean oidChild;
+
+        public StoredJsonEdgeBean getChild() {
+            return child;
+        }
+
+        public void setChild(final StoredJsonEdgeBean child) {
+            this.child = child;
+        }
+
+        public OidStoredBean getOidChild() {
+            return oidChild;
+        }
+
+        public void setOidChild(final OidStoredBean oidChild) {
+            this.oidChild = oidChild;
+        }
+    }
+
+    public static class WrappedJsonTargets {
+        private java.util.Optional<Iterable<Long>> optIter;
+        private java.util.Optional<Map<String, Object>> optMap;
+        private java.util.Optional<org.bson.BsonDocument> optBsonDoc;
+        private Map<Object, Object> rawMap;
+
+        public java.util.Optional<Iterable<Long>> getOptIter() {
+            return optIter;
+        }
+
+        public void setOptIter(final java.util.Optional<Iterable<Long>> optIter) {
+            this.optIter = optIter;
+        }
+
+        public java.util.Optional<Map<String, Object>> getOptMap() {
+            return optMap;
+        }
+
+        public void setOptMap(final java.util.Optional<Map<String, Object>> optMap) {
+            this.optMap = optMap;
+        }
+
+        public java.util.Optional<org.bson.BsonDocument> getOptBsonDoc() {
+            return optBsonDoc;
+        }
+
+        public void setOptBsonDoc(final java.util.Optional<org.bson.BsonDocument> optBsonDoc) {
+            this.optBsonDoc = optBsonDoc;
+        }
+
+        public Map<Object, Object> getRawMap() {
+            return rawMap;
+        }
+
+        public void setRawMap(final Map<Object, Object> rawMap) {
+            this.rawMap = rawMap;
+        }
+    }
+
+    public static class ComplexKeyMapHolder {
+        private Map<List<Long>, String> byList;
+        private Map<int[], String> byArr;
+        private Map<Map<String, Integer>, String> byMap;
+        private Map<Codes, String> byBean;
+
+        public Map<List<Long>, String> getByList() {
+            return byList;
+        }
+
+        public void setByList(final Map<List<Long>, String> byList) {
+            this.byList = byList;
+        }
+
+        public Map<int[], String> getByArr() {
+            return byArr;
+        }
+
+        public void setByArr(final Map<int[], String> byArr) {
+            this.byArr = byArr;
+        }
+
+        public Map<Map<String, Integer>, String> getByMap() {
+            return byMap;
+        }
+
+        public void setByMap(final Map<Map<String, Integer>, String> byMap) {
+            this.byMap = byMap;
+        }
+
+        public Map<Codes, String> getByBean() {
+            return byBean;
+        }
+
+        public void setByBean(final Map<Codes, String> byBean) {
+            this.byBean = byBean;
+        }
     }
 }

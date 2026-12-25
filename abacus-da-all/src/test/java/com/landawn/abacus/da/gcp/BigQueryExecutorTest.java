@@ -290,6 +290,83 @@ public class BigQueryExecutorTest extends BigQueryExecutorTestSupport {
         assertThrows(IllegalArgumentException.class, () -> executor.stream(Long.class, "SELECT id FROM items").toList());
     }
 
+    @Test
+    public void toListAndStreamSupportNullTargetClassWithAndWithoutResultSchema() throws Exception {
+        final FieldList fields = abFields();
+        final FieldValueList row = FieldValueList.of(List.of(verifyCell("7"), verifyCell("Ada")), fields);
+        when(mockTableResult.getTotalRows()).thenReturn(1L);
+        when(mockTableResult.getNumDmlAffectedRows()).thenReturn(null);
+        when(mockTableResult.iterateAll()).thenReturn(List.of(row));
+        when(mockBigQuery.query(any(QueryJobConfiguration.class))).thenReturn(mockTableResult);
+
+        // With explicit schema
+        when(mockTableResult.getSchema()).thenReturn(Schema.of(fields));
+        final List<Object[]> withSchema = BigQueryExecutor.toList(mockTableResult, null);
+        assertEquals(1, withSchema.size());
+        assertEquals("7", withSchema.get(0)[0]);
+        assertEquals("Ada", withSchema.get(0)[1]);
+
+        // Without result schema via stream (falls back to row-attached schema across all rowClass shapes)
+        when(mockTableResult.getSchema()).thenReturn(null);
+        assertEquals(1, executor.stream((Class<Object[]>) null, "SELECT a, b FROM t").toList().size());
+        assertEquals(1, executor.stream(Object[].class, "SELECT a, b FROM t").toList().size());
+        assertEquals(1, executor.stream(List.class, "SELECT a, b FROM t").toList().size());
+        assertEquals(1, executor.stream(java.util.Map.class, "SELECT a, b FROM t").toList().size());
+
+        final FieldList entityFields = FieldList.of(Field.of("id", StandardSQLTypeName.INT64), Field.of("name", StandardSQLTypeName.STRING));
+        final FieldValueList entityRow = FieldValueList.of(List.of(verifyCell("9"), verifyCell("Grace")), entityFields);
+        when(mockTableResult.iterateAll()).thenReturn(List.of(entityRow));
+        final List<TestEntity> entities = executor.stream(TestEntity.class, "SELECT id, name FROM t").toList();
+        assertEquals(1, entities.size());
+        assertEquals(9, entities.get(0).getId());
+        assertEquals("Grace", entities.get(0).getName());
+    }
+
+    @Test
+    public void singleValueHandlesEmptyPageWhoseNextPageIsNull() throws Exception {
+        when(mockTableResult.getTotalRows()).thenReturn(1L);
+        when(mockTableResult.getValues()).thenReturn(List.of());
+        when(mockTableResult.hasNextPage()).thenReturn(true);
+        when(mockTableResult.getNextPage()).thenReturn(null);
+        when(mockBigQuery.query(any(QueryJobConfiguration.class))).thenReturn(mockTableResult);
+
+        assertFalse(executor.queryForSingleValue(Long.class, "SELECT id FROM items").isPresent());
+    }
+
+    @Test
+    public void schemaAccessHandlesNullRowDisabledAccessorAndInaccessibleField() throws Exception {
+        final Method tryGetSchema = BigQueryExecutor.class.getDeclaredMethod("tryGetSchema", FieldValueList.class);
+        tryGetSchema.setAccessible(true);
+        assertNull(tryGetSchema.invoke(null, new Object[] { null }));
+
+        final java.lang.reflect.Field holderField = BigQueryExecutor.class.getDeclaredField("schemaFieldOfFieldList");
+        holderField.setAccessible(true);
+        final java.lang.reflect.Field originalAccessor = (java.lang.reflect.Field) holderField.get(null);
+        final FieldList fields = FieldList.of(Field.of("id", StandardSQLTypeName.INT64));
+        final FieldValueList row = FieldValueList.of(List.of(verifyCell("42")), fields);
+
+        try {
+            // Disabled accessor: tryGetSchema returns null, getSchema throws IllegalArgumentException
+            holderField.set(null, null);
+            assertNull(tryGetSchema.invoke(null, row));
+            assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.getSchema(row));
+
+            // Inaccessible Field object: tryGetSchema logs warning, disables accessor, and returns null
+            final java.lang.reflect.Field inaccessibleForTry = FieldValueList.class.getDeclaredField("schema");
+            holderField.set(null, inaccessibleForTry);
+            assertNull(tryGetSchema.invoke(null, row));
+            assertNull(holderField.get(null));
+
+            // Inaccessible Field object: getSchema logs warning, disables accessor, and rethrows RuntimeException
+            final java.lang.reflect.Field inaccessibleForGet = FieldValueList.class.getDeclaredField("schema");
+            holderField.set(null, inaccessibleForGet);
+            assertThrows(RuntimeException.class, () -> BigQueryExecutor.getSchema(row));
+            assertNull(holderField.get(null));
+        } finally {
+            holderField.set(null, originalAccessor);
+        }
+    }
+
     // ---------------------------------------------------------------------------------------------------------------------
     // Job execution errors & debug logging
     // ---------------------------------------------------------------------------------------------------------------------

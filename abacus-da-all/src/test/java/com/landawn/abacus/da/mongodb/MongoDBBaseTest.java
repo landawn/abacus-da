@@ -113,6 +113,37 @@ class MongoDBBaseTest {
                 () -> assertThrows(IllegalArgumentException.class, () -> MongoDBBase.appendGroupField(groupFields, "n")),
                 () -> assertThrows(IllegalArgumentException.class, () -> MongoDBBase.appendGroupField(groupFields, "a.b")),
                 () -> assertThrows(IllegalArgumentException.class, () -> MongoDBBase.appendGroupField(groupFields, "n.m.x")));
+
+        final Document withScalarPrefix = new Document("a", "scalar");
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.appendGroupField(withScalarPrefix, "a.b"));
+
+        final Document withNonListIfNull = new Document("a", new Document("$ifNull", "not-a-list"));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.appendGroupField(withNonListIfNull, "a"));
+
+        final Document withMultiKeyDoc = new Document("a", new Document("x", 1).append("y", 2));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.appendGroupField(withMultiKeyDoc, "a"));
+    }
+
+    @Test
+    void rebuildEmbeddedIdProjectionRejectsExplicitNullPrefixConflict() {
+        final Document project = new Document("_id.a", null).append("_id.a.b", "$y");
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.rebuildEmbeddedIdProjection(project));
+    }
+
+    @Test
+    void checkGroupFieldNotCountColumnAllowsNullAndDocumentAndRejectsCountForNonDocument() {
+        assertDoesNotThrow(() -> MongoDBBase.checkGroupFieldNotCountColumn(null, Map.class));
+        assertDoesNotThrow(() -> MongoDBBase.checkGroupFieldNotCountColumn("count", Document.class));
+        assertDoesNotThrow(() -> MongoDBBase.checkGroupFieldNotCountColumn("count.sub", Document.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.checkGroupFieldNotCountColumn("count", Map.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.checkGroupFieldNotCountColumn("count.sub", Map.class));
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    void registerIdPropertyRejectsGetterOnlyAndSetterOnlyProperties() {
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.registerIdProperty(GetterOnlyIdBean.class, "id"));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.registerIdProperty(SetterOnlyIdBean.class, "id"));
     }
 
     @Test
@@ -306,5 +337,29 @@ class MongoDBBaseTest {
 
     public static class LongMap extends LinkedHashMap<String, Long> {
         private static final long serialVersionUID = 1L;
+    }
+
+    public static class GetterOnlyIdBean {
+        public String getId() {
+            return "id";
+        }
+    }
+
+    public static class SetterOnlyIdBean {
+        @SuppressWarnings("unused")
+        private String id;
+        private String name;
+
+        public void setId(final String id) {
+            this.id = id;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public void setName(final String name) {
+            this.name = name;
+        }
     }
 }
