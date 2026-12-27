@@ -356,7 +356,7 @@ public final class MongoCollectionMapper<T> {
     /**
      * Returns the total number of entities in the collection (blocking operation).
      *
-     * <p>This method counts all entities of the mapped type in the collection.
+     * <p>This method counts every document in the collection, whatever type it was written from.
      * For large collections, consider using {@link #estimatedDocumentCount()} for better performance
      * when exact counts are not required.</p>
      *
@@ -384,7 +384,7 @@ public final class MongoCollectionMapper<T> {
     /**
      * Returns the number of entities matching the specified filter.
      *
-     * <p>This method counts entities of the mapped type that match the given filter criteria.
+     * <p>This method counts the documents that match the given filter criteria, whatever type they were written from.
      * The count operation respects any read preference settings configured on the collection.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -417,7 +417,7 @@ public final class MongoCollectionMapper<T> {
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * MongoCollectionMapper<User> mapper = mongoDB.collectionMapper(User.class);
-     * // Cap the count so a huge match set never costs more than scanning 1000 docs:
+     * // Stop counting after 1000 matches (documents that do not match may still be scanned):
      * CountOptions options = new CountOptions().limit(1000);
      * long limitedCount = mapper.count(Filters.exists("email"), options); // returns at most 1000
      * // skip() shifts the window: skip the first 10 matches before counting the rest:
@@ -567,7 +567,8 @@ public final class MongoCollectionMapper<T> {
      * Only the specified fields are retrieved from the database, reducing network bandwidth and
      * improving performance for entities with many fields. The result is automatically converted
      * to the mapped entity type. A single-value {@code T} with one selected field (which may be repeated) receives that field's
-     * value, returning {@code Optional.empty()} when the field is missing or {@code null} (see
+     * value, returning {@code Optional.empty()} when the field is missing or {@code null} (or an {@code Optional} of the
+     * default, such as {@code 0}, for a primitive or holder {@code T}; see
      * {@link MongoCollectionExecutor#findFirst(Collection, Bson, Bson, Class)}).</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -612,7 +613,8 @@ public final class MongoCollectionMapper<T> {
      * when working with entities containing many fields or large embedded objects. The result is
      * automatically converted to the mapped entity type. A single-value {@code T} with one selected field (which may be
      * repeated) receives that field's value, returning {@code Optional.empty()} when the field is missing or {@code null}
-     * (see {@link MongoCollectionExecutor#findFirst(Collection, Bson, Bson, Class)}).</p>
+     * (or an {@code Optional} of the default, such as {@code 0}, for a primitive or holder {@code T}; see
+     * {@link MongoCollectionExecutor#findFirst(Collection, Bson, Bson, Class)}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -731,7 +733,8 @@ public final class MongoCollectionMapper<T> {
      * of an empty Optional when no matching entity exists. Only the specified fields are retrieved
      * from the database, reducing network bandwidth and improving performance. A single-value {@code T} with one selected
      * field (which may be repeated) receives that field's value, returning {@code null} when the field is missing or {@code null}
-     * (see {@link MongoCollectionExecutor#findFirst(Collection, Bson, Bson, Class)}).</p>
+     * (or the default, such as {@code 0}, for a primitive or holder {@code T}; see
+     * {@link MongoCollectionExecutor#findFirst(Collection, Bson, Bson, Class)}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -775,7 +778,8 @@ public final class MongoCollectionMapper<T> {
      * projection reduces the amount of data transferred and can significantly improve performance
      * when working with entities containing many fields or large embedded objects. A single-value {@code T} with one selected
      * field (which may be repeated) receives that field's value, returning {@code null} when the field is missing or {@code null}
-     * (see {@link MongoCollectionExecutor#findFirst(Collection, Bson, Bson, Class)}).</p>
+     * (or the default, such as {@code 0}, for a primitive or holder {@code T}; see
+     * {@link MongoCollectionExecutor#findFirst(Collection, Bson, Bson, Class)}).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -863,7 +867,8 @@ public final class MongoCollectionMapper<T> {
      * fields from the entity, reducing network bandwidth and memory usage. The result is automatically
      * converted to the entity type with only the projected fields populated. A single-value {@code T} with one selected
      * field (which may be repeated) receives that field's value, returning {@code Optional.empty()} when the field is missing
-     * or {@code null} (see {@link MongoCollectionExecutor#findFirst(Collection, Bson, Bson, Class)}).</p>
+     * or {@code null} (or an {@code Optional} of the default, such as {@code 0}, for a primitive or holder {@code T}; see
+     * {@link MongoCollectionExecutor#findFirst(Collection, Bson, Bson, Class)}).</p>
      *
      * <p>An object-array or {@link Collection} {@code T} (such as {@code Object[]}) receives each document's field values
      * positionally ({@code {_id: 7, a: 1}} as {@code [7, 1]}), whereas {@code list} reads the sole non-{@code _id} field; see
@@ -909,7 +914,8 @@ public final class MongoCollectionMapper<T> {
      * that matches the criteria. The sorting determines which entity is considered "first" when
      * multiple documents match the filter. Only the specified fields are retrieved and populated
      * in the returned entity. A single-value {@code T} with one selected field (which may be repeated) receives that field's
-     * value, returning {@code Optional.empty()} when the field is missing or {@code null} (see
+     * value, returning {@code Optional.empty()} when the field is missing or {@code null} (or an {@code Optional} of the
+     * default, such as {@code 0}, for a primitive or holder {@code T}; see
      * {@link MongoCollectionExecutor#findFirst(Collection, Bson, Bson, Class)}).</p>
      *
      * <p>An object-array or {@link Collection} {@code T} (such as {@code Object[]}) receives each document's field values
@@ -1273,7 +1279,8 @@ public final class MongoCollectionMapper<T> {
      * converted. A document that has only its {@code _id} (for example because it lacks the projected field)
      * yields {@code null} (the primitive default, such as {@code 0}, for a primitive class token such as
      * {@code int.class}) when another returned document has the projected field, but its converted {@code _id}
-     * when none does. Use {@link #list(Collection, Bson, Bson)} to always get {@code null} for a missing field.</p>
+     * when none does. Use {@link #list(Collection, Bson, Bson)} to always get that {@code null} or default for a missing
+     * field.</p>
      *
      * <p>An object-array or {@link Collection} {@code T} (such as {@code Object[]}) is read from each document's sole non-{@code _id}
      * field, whereas {@code findFirst} and {@code stream} return each document's field values positionally; see
@@ -1325,8 +1332,8 @@ public final class MongoCollectionMapper<T> {
      * converted. A document that has only its {@code _id} (for example because it lacks the projected field)
      * yields {@code null} (the primitive default, such as {@code 0}, for a primitive class token such as
      * {@code int.class}) when another returned document has the projected field, but its converted {@code _id}
-     * when none does. Use {@link #list(Collection, Bson, Bson, int, int)} to always get {@code null} for a missing
-     * field.</p>
+     * when none does. Use {@link #list(Collection, Bson, Bson, int, int)} to always get that {@code null} or default for a
+     * missing field.</p>
      *
      * <p>An object-array or {@link Collection} {@code T} (such as {@code Object[]}) is read from each document's sole non-{@code _id}
      * field, whereas {@code findFirst} and {@code stream} return each document's field values positionally; see
@@ -2205,8 +2212,10 @@ public final class MongoCollectionMapper<T> {
      *         {@link #query(Collection, Bson, Bson)} to keep the selected columns)
      * @throws IllegalArgumentException if {@code filter} is null, or if the mapped type is not a supported Dataset row type (such as
      *         {@code String}, {@code MutableInt} or {@code Pair}), or if a returned document cannot be converted to the mapped type, or if the
+     *         mapped type is a Map or {@link Document} class and documents are returned but none of them holds a field (a projection that
+     *         excludes {@code _id} leaves an empty document for a match that has none of the projected fields), or if the
      *         mapped type is a single-value class (such as {@code Binary} or {@code Holder}) and a returned document holds two or more
-     *         fields besides {@code _id} or a field other than the one column's, or documents are returned and none of them holds a field
+     *         fields (including {@code _id}) or a field other than the one column's, or documents are returned and none of them holds a field
      *         (see {@linkplain MongoCollectionMapper##single-value-rows Single-Value Dataset Row Types})
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
      * @throws IllegalStateException if the {@code MongoClient} that owns the underlying collection has been closed
@@ -2250,8 +2259,10 @@ public final class MongoCollectionMapper<T> {
      *         {@link #query(Collection, Bson, Bson, int, int)} to keep the selected columns)
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if the
      *         mapped type is not a supported Dataset row type (such as {@code String}, {@code MutableInt} or {@code Pair}), or if a returned
-     *         document cannot be converted to the mapped type, or if the mapped type is a single-value class (such as {@code Binary} or
-     *         {@code Holder}) and a returned document holds two or more fields besides {@code _id} or a field other than the one column's,
+     *         document cannot be converted to the mapped type, or if the mapped type is a Map or {@link Document} class and documents are
+     *         returned but none of them holds a field (a projection that excludes {@code _id} leaves an empty document for a match that
+     *         has none of the projected fields), or if the mapped type is a single-value class (such as {@code Binary} or
+     *         {@code Holder}) and a returned document holds two or more fields (including {@code _id}) or a field other than the one column's,
      *         or documents are returned and none of them holds a field (see
      *         {@linkplain MongoCollectionMapper##single-value-rows Single-Value Dataset Row Types})
      * @throws CodecConfigurationException if a request value or requested result type has no usable BSON codec
@@ -2589,8 +2600,8 @@ public final class MongoCollectionMapper<T> {
      *
      * <p>For a single-value {@code T} (such as {@code String}), each document's sole non-{@code _id} field is
      * converted; a document that has only its {@code _id} (for example because it lacks the projected field) has
-     * its {@code _id} converted instead. Use {@link #stream(Collection, Bson, Bson)} to get {@code null} for a
-     * missing field.</p>
+     * its {@code _id} converted instead. Use {@link #stream(Collection, Bson, Bson)} to get {@code null} (or the
+     * default, such as {@code 0}, for a primitive or holder {@code T}) for a missing field.</p>
      *
      * <p>An object-array or {@link Collection} {@code T} (such as {@code Object[]}) receives each document's field values
      * positionally ({@code {_id: 7, a: 1}} as {@code [7, 1]}), whereas {@code list} reads the sole non-{@code _id} field; see
@@ -2645,7 +2656,7 @@ public final class MongoCollectionMapper<T> {
      * <p>For a single-value {@code T} (such as {@code String}), each document's sole non-{@code _id} field is
      * converted; a document that has only its {@code _id} (for example because it lacks the projected field) has
      * its {@code _id} converted instead. Use {@link #stream(Collection, Bson, Bson, int, int)} to get {@code null}
-     * for a missing field.</p>
+     * (or the default, such as {@code 0}, for a primitive or holder {@code T}) for a missing field.</p>
      *
      * <p>An object-array or {@link Collection} {@code T} (such as {@code Object[]}) receives each document's field values
      * positionally ({@code {_id: 7, a: 1}} as {@code [7, 1]}), whereas {@code list} reads the sole non-{@code _id} field; see

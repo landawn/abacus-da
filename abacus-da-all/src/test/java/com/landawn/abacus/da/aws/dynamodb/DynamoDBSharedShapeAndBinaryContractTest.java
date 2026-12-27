@@ -24,6 +24,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collection;
 import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -31,6 +32,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.PriorityQueue;
 import java.util.Set;
+import java.util.SortedSet;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
@@ -528,7 +530,213 @@ public class DynamoDBSharedShapeAndBinaryContractTest {
                 () -> assertNull(v1Parent("unknown.text", text).getDirect()), () -> assertEquals("v", v1Parent("direct.text", text).getDirect().getText()));
     }
 
+    @Test
+    void binaryElementsReadAsTextOrPrimitivesKeepTheirBytes() {
+        final BinarySet set = new BinarySet(List.of(buffer(1), buffer(2, 3)));
+
+        forEachSdk(sdk -> {
+            for (final String context : List.of("top", "direct", "children")) {
+                assertAll(context, () -> assertEquals("[[1], [2, 3]]", readElements(sdk, context, Map.of("text", set)).getText()),
+                        () -> assertEquals("[\"1\", [1, 2, 3]]", readElements(sdk, context, Map.of("text", List.of(1, buffer(1, 2, 3)))).getText()),
+                        () -> assertEquals("{\"k\": [1, 2, 3]}", readElements(sdk, context, Map.of("text", Map.of("k", buffer(1, 2, 3)))).getText()),
+                        () -> assertEquals("{\"k\": [[1], [2, 3]]}", readElements(sdk, context, Map.of("text", Map.of("k", set))).getText()),
+                        () -> assertEquals(List.of("{\"k\": [1, 2, 3]}"),
+                                readElements(sdk, context, Map.of("strings", Map.of("k", buffer(1, 2, 3)))).getStrings()),
+                        () -> assertEquals(Map.of("k", "[[1], [2, 3]]"), readElements(sdk, context, Map.of("textMap", Map.of("k", set))).getTextMap()),
+                        () -> assertThrows(NumberFormatException.class, () -> readElements(sdk, context, Map.of("bytes", set))),
+                        () -> assertArrayEquals(new byte[] { 4, 5 }, readElements(sdk, context, Map.of("bytes", List.of(4, 5))).getBytes()));
+            }
+
+            assertThrows(NumberFormatException.class, () -> sdk.read(Map.of("pair", set), TypedRoot.class));
+        });
+    }
+
+    @Test
+    void readingBinaryElementsAsTextLeavesTheSourceBuffersUntouched() {
+        final ByteBuffer source = sourceBuffer(false);
+        final AttributeValue set = new AttributeValue().withBS(source);
+        final AttributeValue map = new AttributeValue().withM(Map.of("k", new AttributeValue().withL(new AttributeValue().withB(source))));
+
+        assertEquals("[[1, 2, -3]]", v1Elements("text", set).getText());
+        assertEquals("{\"k\": [[1, 2, -3]]}", v1Elements("text", map).getText());
+        assertEquals("[[1, 2, -3]]", DynamoDBExecutor.toList(new QueryResult().withItems(List.of(Map.of("v", set))), String.class).get(0));
+        assertEquals(1, source.position());
+        assertEquals(4, source.limit());
+
+        // A target that can hold the list receives the SDK's own buffers, not copies.
+        final Object raw = DynamoDBExecutor.toList(new QueryResult().withItems(List.of(Map.of("v", set))), Optional.class).get(0).orElseThrow();
+        assertSame(source, assertInstanceOf(List.class, raw).get(0));
+    }
+
+    @Test
+    void binaryValueIsTheSingleElementOfAnUntypedCollectionOrArray() {
+        forEachSdk(sdk -> {
+            for (final String context : List.of("top", "direct", "leaves")) {
+                for (final int[] content : new int[][] { { 1, 2, 3 }, {} }) {
+                    final byte[] expected = bytes(buffer(content));
+                    final CollectionLeaf leaf = readCollections(sdk, context,
+                            Map.of("objects", buffer(content), "raw", buffer(content), "objectSet", buffer(content), "longs", buffer(content)));
+                    assertAll(context, () -> assertEquals(1, leaf.getObjects().size()), () -> assertArrayEquals(expected, bytes(leaf.getObjects().get(0))),
+                            () -> assertEquals(1, leaf.getRaw().size()), () -> assertArrayEquals(expected, bytes(leaf.getRaw().get(0))),
+                            () -> assertEquals(1, leaf.getObjectSet().size()), () -> assertArrayEquals(expected, bytes(leaf.getObjectSet().iterator().next())),
+                            () -> assertEquals(content.length, leaf.getLongs().size()));
+                }
+            }
+        });
+
+        forEachSdk(sdk -> {
+            final Object member = readCollections(sdk, "top", Map.of("iterable", buffer(1, 2))).iterable.iterator().next();
+            assertArrayEquals(new byte[] { 1, 2 }, bytes(member));
+        });
+        // The byte[] of SDK v2 is not Comparable, unlike the ByteBuffer of SDK v1.
+        assertEquals(1, readCollections(Sdk.V1, "top", Map.of("sortedObjects", buffer(1, 2))).sortedObjects.size());
+        assertThrows(IllegalArgumentException.class, () -> readCollections(Sdk.V2, "top", Map.of("sortedObjects", buffer(1, 2))));
+
+        // The untyped or binary component of an array row follows the same rule.
+        for (final Object[][] row : List.of(v1Single(Object[][].class), v2Single(Object[][].class), v1Single(ByteBuffer[][].class),
+                v2Single(ByteBuffer[][].class))) {
+            assertEquals(1, row[0].length);
+            assertArrayEquals(BINARY_BYTES, bytes(row[0][0]));
+        }
+        for (final List<?>[] row : List.of(v1Single(List[].class), v2Single(List[].class))) {
+            assertEquals(1, row[0].size());
+            assertArrayEquals(BINARY_BYTES, bytes(row[0].get(0)));
+        }
+        assertArrayEquals(new Long[][] { { 1L, 2L, 3L } }, v2Single(Long[][].class));
+    }
+
+    @Test
+    void elementsOfAnArrayOfTypedCollectionsConvertToTheDeclaredElementType() {
+        forEachSdk(sdk -> {
+            for (final String context : List.of("top", "direct", "leaves")) {
+                assertAll(context, () -> assertThrows(NumberFormatException.class, () -> readCollections(sdk, context, Map.of("longLists", List.of(true)))),
+                        () -> assertThrows(NumberFormatException.class, () -> readCollections(sdk, context, Map.of("longLists", List.of(Map.of("k", 1))))),
+                        () -> assertArrayEquals(new List<?>[] { List.of(1L), List.of(2L, 3L) },
+                                readCollections(sdk, context, Map.of("longLists", new BinarySet(List.of(buffer(1), buffer(2, 3))))).getLongLists()),
+                        () -> assertArrayEquals(new List<?>[] { List.of(1L, 2L), List.of() },
+                                readCollections(sdk, context, Map.of("longLists", List.of(List.of(1, 2), List.of()))).getLongLists()),
+                        () -> assertThrows(NumberFormatException.class,
+                                () -> readCollections(sdk, context, Map.of("longPairs", List.of(List.of(buffer(1), buffer(2)))))),
+                        () -> assertArrayEquals(new Pair<?, ?>[] { Pair.of(1L, 2L) },
+                                readCollections(sdk, context, Map.of("longPairs", List.of(List.of(1, 2)))).longPairs),
+                        () -> assertThrows(IllegalArgumentException.class,
+                                () -> readCollections(sdk, context, Map.of("longMaps", new BinarySet(List.of(buffer(1)))))),
+                        () -> assertArrayEquals(new Map<?, ?>[] { Map.of("a", 1L) },
+                                readCollections(sdk, context, Map.of("longMaps", List.of(Map.of("a", 1)))).longMaps));
+            }
+        });
+    }
+
+    @Test
+    void collectionClassWithFixedElementTypeRejectsValuesOfAnotherShape() {
+        forEachSdk(sdk -> {
+            for (final String context : List.of("top", "direct", "leaves")) {
+                assertAll(context, () -> assertThrows(NumberFormatException.class, () -> readCollections(sdk, context, Map.of("fixedLongs", true))),
+                        () -> assertThrows(NumberFormatException.class, () -> readCollections(sdk, context, Map.of("fixedLongs", Map.of("k", 1)))),
+                        () -> assertThrows(NumberFormatException.class, () -> readCollections(sdk, context, Map.of("fixedLongLists", List.of(true)))),
+                        () -> assertEquals(List.of(1L, 2L), readCollections(sdk, context, Map.of("fixedLongs", List.of(1, 2))).getFixedLongs()),
+                        () -> assertEquals(List.of(List.of(1L), List.of(2L)),
+                                readCollections(sdk, context, Map.of("fixedLongLists", List.of(List.of(1), List.of(2)))).getFixedLongLists()),
+                        () -> assertEquals(List.of(1L, 2L), readCollections(sdk, context, Map.of("fixedLongs", buffer(1, 2))).getFixedLongs()));
+            }
+        });
+    }
+
+    @Test
+    void numberTargetRejectsValuesOfAnotherShapeAsNotANumber() {
+        forEachSdk(sdk -> {
+            for (final String context : List.of("top", "direct", "leaves")) {
+                assertAll(context, () -> assertThrows(NumberFormatException.class, () -> readCollections(sdk, context, Map.of("number", true))),
+                        () -> assertThrows(NumberFormatException.class, () -> readCollections(sdk, context, Map.of("number", Map.of("k", 1)))),
+                        () -> assertThrows(NumberFormatException.class, () -> readCollections(sdk, context, Map.of("numbers", Map.of("k", 1)))),
+                        () -> assertThrows(NumberFormatException.class, () -> readCollections(sdk, context, Map.of("numbers", List.of(true)))),
+                        () -> assertThrows(IllegalArgumentException.class, () -> readCollections(sdk, context, Map.of("number", buffer(1)))),
+                        () -> assertThrows(IllegalArgumentException.class,
+                                () -> readCollections(sdk, context, Map.of("numbers", new BinarySet(List.of(buffer(1)))))),
+                        () -> assertEquals(1.5, readCollections(sdk, context, Map.of("number", 1.5)).getNumber()),
+                        () -> assertEquals(List.of(1, 1.5), readCollections(sdk, context, Map.of("numbers", List.of(1, 1.5))).getNumbers()));
+            }
+        });
+    }
+
+    @Test
+    void emptyTextInACollectionOfBooleansDependsOnTheMappingContext() {
+        forEachSdk(sdk -> {
+            final CollectionLeaf item = readCollections(sdk, "top", Map.of("flags", List.of(""), "flagArray", List.of("")));
+            assertEquals(Arrays.asList((Boolean) null), item.flags);
+            assertArrayEquals(new Boolean[] { false }, item.flagArray);
+
+            final CollectionLeaf direct = readCollections(sdk, "direct", Map.of("flags", List.of(""), "flagArray", List.of("")));
+            assertEquals(List.of(false), direct.flags);
+            assertArrayEquals(new Boolean[] { false }, direct.flagArray);
+        });
+    }
+
+    @Test
+    void emptyMapIsTheSingleElementOfAnArrayOrCollectionOfContainers() {
+        final Map<String, Object> empty = Map.of();
+
+        forEachSdk(sdk -> {
+            for (final String context : List.of("top", "direct", "leaves")) {
+                final CollectionLeaf leaf = readCollections(sdk, context,
+                        Map.of("objectRows", empty, "textRows", empty, "listArray", empty, "mapLists", empty, "objects", empty, "object", empty, "map", empty));
+                assertAll(context, () -> assertArrayEquals(new Object[][] { { empty } }, leaf.getObjectRows()),
+                        () -> assertArrayEquals(new String[][] { { "{}" } }, leaf.getTextRows()),
+                        () -> assertArrayEquals(new List<?>[] { List.of(empty) }, leaf.getListArray()),
+                        () -> assertEquals(List.of(List.of(empty)), leaf.getMapLists()),
+                        // An element at any depth follows the same rule.
+                        () -> assertArrayEquals(new Object[][] { { empty }, {} },
+                                readCollections(sdk, context, Map.of("objectRows", List.of(empty, List.of()))).getObjectRows()),
+                        // Where a map fits, or the elements are untyped, the empty map is read as before.
+                        () -> assertEquals(List.of(empty), leaf.getObjects()), () -> assertEquals(empty, leaf.getObject()),
+                        () -> assertEquals(empty, leaf.getMap()));
+            }
+        });
+
+        // The component of an array row is converted without a declared generic type.
+        for (final Object component : List.of(emptyMapRow(Object[][][].class)[0][0], emptyMapRow(List[][].class)[0][0],
+                emptyMapRow(Collection[][].class)[0][0])) {
+            assertEquals(List.of(empty), component instanceof final Object[] array ? Arrays.asList(array) : component);
+        }
+        assertArrayEquals(new String[][] { { "{}" } }, emptyMapRow(String[][][].class)[0]);
+        assertEquals(empty, emptyMapRow(Map[].class)[0]);
+    }
+
+    @Test
+    void emptyMapKeepsItsKindInNestedSdkV1Attributes() {
+        for (final AttributeValue map : List.of(new AttributeValue().withM(Map.of()), new AttributeValue().withM(Map.of("k", new AttributeValue("x"))))) {
+            final AttributeRows rows = DynamoDBExecutor.toEntity(Map.of("rows", map, "lists", map), AttributeRows.class);
+            assertArrayEquals(new AttributeValue[][] { { map } }, rows.getRows());
+            assertEquals(List.of(List.of(map)), rows.getLists());
+        }
+    }
+
     // ---- Helpers & fixtures ----
+
+    /** Reads a row whose only attribute is an empty map with SDK v1, after checking that SDK v2 reads the same row. */
+    private static <T> T[] emptyMapRow(final Class<T[]> targetClass) {
+        final T[] result = DynamoDBExecutor.toList(new QueryResult().withItems(List.of(Sdk.legacyItem(Map.of("v", Map.of())))), targetClass).get(0);
+        assertArrayEquals(com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor
+                .toList(QueryResponse.builder().items(List.of(Sdk.v2Item(Map.of("v", Map.of())))).build(), targetClass)
+                .get(0), result);
+        return result;
+    }
+
+    private static Elements readElements(final Sdk sdk, final String context, final Map<String, Object> item) {
+        return switch (context) {
+            case "top" -> sdk.read(item, Elements.class);
+            case "direct" -> sdk.read(Map.of("direct", item), Parent.class).getDirect();
+            default -> sdk.read(Map.of("children", List.of(item)), Parent.class).getChildren().get(0);
+        };
+    }
+
+    private static CollectionLeaf readCollections(final Sdk sdk, final String context, final Map<String, Object> item) {
+        return switch (context) {
+            case "top" -> sdk.read(item, CollectionLeaf.class);
+            case "direct" -> sdk.read(Map.of("direct", item), CollectionRoot.class).getDirect();
+            default -> sdk.read(Map.of("leaves", List.of(item)), CollectionRoot.class).getLeaves().get(0);
+        };
+    }
 
     private static ShapeLeaf readLeaf(final Sdk sdk, final String context, final Map<String, Object> leaf) {
         final ShapeRoot root = sdk.read(Map.of("list".equals(context) ? "leaves" : context, "direct".equals(context) ? leaf : List.of(leaf)), ShapeRoot.class);
@@ -1655,6 +1863,199 @@ public class DynamoDBSharedShapeAndBinaryContractTest {
 
         public void setChildren(final List<Elements> children) {
             this.children = children;
+        }
+    }
+
+    public static class FixedLongs extends ArrayList<Long> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public static class CollectionLeaf {
+        public Pair<Long, Long>[] longPairs;
+        public Map<String, Long>[] longMaps;
+        public Iterable<Object> iterable;
+        public SortedSet<Object> sortedObjects;
+        public List<Boolean> flags;
+        public Boolean[] flagArray;
+        private List<Object> objects;
+        @SuppressWarnings("rawtypes")
+        private List raw;
+        private Set<Object> objectSet;
+        private List<Long> longs;
+        private List<Long>[] longLists;
+        private FixedLongs fixedLongs;
+        private List<FixedLongs> fixedLongLists;
+        private Number number;
+        private List<Number> numbers;
+        private Object[][] objectRows;
+        private String[][] textRows;
+        private List<Object>[] listArray;
+        private List<List<Map<String, Long>>> mapLists;
+        private Object object;
+        private Map<String, Long> map;
+
+        public List<Object> getObjects() {
+            return objects;
+        }
+
+        public void setObjects(final List<Object> objects) {
+            this.objects = objects;
+        }
+
+        @SuppressWarnings("rawtypes")
+        public List getRaw() {
+            return raw;
+        }
+
+        @SuppressWarnings("rawtypes")
+        public void setRaw(final List raw) {
+            this.raw = raw;
+        }
+
+        public Set<Object> getObjectSet() {
+            return objectSet;
+        }
+
+        public void setObjectSet(final Set<Object> objectSet) {
+            this.objectSet = objectSet;
+        }
+
+        public List<Long> getLongs() {
+            return longs;
+        }
+
+        public void setLongs(final List<Long> longs) {
+            this.longs = longs;
+        }
+
+        public List<Long>[] getLongLists() {
+            return longLists;
+        }
+
+        public void setLongLists(final List<Long>[] longLists) {
+            this.longLists = longLists;
+        }
+
+        public FixedLongs getFixedLongs() {
+            return fixedLongs;
+        }
+
+        public void setFixedLongs(final FixedLongs fixedLongs) {
+            this.fixedLongs = fixedLongs;
+        }
+
+        public List<FixedLongs> getFixedLongLists() {
+            return fixedLongLists;
+        }
+
+        public void setFixedLongLists(final List<FixedLongs> fixedLongLists) {
+            this.fixedLongLists = fixedLongLists;
+        }
+
+        public Number getNumber() {
+            return number;
+        }
+
+        public void setNumber(final Number number) {
+            this.number = number;
+        }
+
+        public List<Number> getNumbers() {
+            return numbers;
+        }
+
+        public void setNumbers(final List<Number> numbers) {
+            this.numbers = numbers;
+        }
+
+        public Object[][] getObjectRows() {
+            return objectRows;
+        }
+
+        public void setObjectRows(final Object[][] objectRows) {
+            this.objectRows = objectRows;
+        }
+
+        public String[][] getTextRows() {
+            return textRows;
+        }
+
+        public void setTextRows(final String[][] textRows) {
+            this.textRows = textRows;
+        }
+
+        public List<Object>[] getListArray() {
+            return listArray;
+        }
+
+        public void setListArray(final List<Object>[] listArray) {
+            this.listArray = listArray;
+        }
+
+        public List<List<Map<String, Long>>> getMapLists() {
+            return mapLists;
+        }
+
+        public void setMapLists(final List<List<Map<String, Long>>> mapLists) {
+            this.mapLists = mapLists;
+        }
+
+        public Object getObject() {
+            return object;
+        }
+
+        public void setObject(final Object object) {
+            this.object = object;
+        }
+
+        public Map<String, Long> getMap() {
+            return map;
+        }
+
+        public void setMap(final Map<String, Long> map) {
+            this.map = map;
+        }
+    }
+
+    public static class AttributeRows {
+        private AttributeValue[][] rows;
+        private List<List<AttributeValue>> lists;
+
+        public AttributeValue[][] getRows() {
+            return rows;
+        }
+
+        public void setRows(final AttributeValue[][] rows) {
+            this.rows = rows;
+        }
+
+        public List<List<AttributeValue>> getLists() {
+            return lists;
+        }
+
+        public void setLists(final List<List<AttributeValue>> lists) {
+            this.lists = lists;
+        }
+    }
+
+    public static class CollectionRoot {
+        private CollectionLeaf direct;
+        private List<CollectionLeaf> leaves;
+
+        public CollectionLeaf getDirect() {
+            return direct;
+        }
+
+        public void setDirect(final CollectionLeaf direct) {
+            this.direct = direct;
+        }
+
+        public List<CollectionLeaf> getLeaves() {
+            return leaves;
+        }
+
+        public void setLeaves(final List<CollectionLeaf> leaves) {
+            this.leaves = leaves;
         }
     }
 

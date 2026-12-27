@@ -50,7 +50,8 @@ import com.landawn.abacus.util.stream.Stream;
  * apply the change twice. A failure in the task is reported by {@code get()} as an
  * {@link java.util.concurrent.ExecutionException}. Required-argument null checks, empty
  * family checks and task rejection happen on the submitting thread. The worker validates the
- * table name and encoded lengths, including the 127-byte family limit, before accessing the table.</p>
+ * table name and encoded lengths, including the 127-byte family limit, before accessing the table.
+ * A {@code null} element inside a collection argument is also reported through the future.</p>
  *
  * <p>{@link ContinuableFuture#thenRunAsync} and {@link ContinuableFuture#thenCallAsync}
  * dispatch continuations to the same executor.
@@ -222,8 +223,8 @@ public final class AsyncHBaseExecutor {
      *
      * @param tableName the name of the HBase table to check
      * @param anyGet the AnyGet operation builder specifying the row to check
-     * @return a {@link ContinuableFuture} that completes with {@code true} if the row exists,
-     *         {@code false} otherwise. Wraps {@link HBaseExecutor#exists(String, AnyGet)}.
+     * @return a {@link ContinuableFuture} that completes with {@code true} if the AnyGet matches one or
+     *         more cells, {@code false} otherwise. Wraps {@link HBaseExecutor#exists(String, AnyGet)}.
      * @throws IllegalArgumentException if {@code tableName} or {@code anyGet} is {@code null}
      * @throws IllegalStateException if the configured asynchronous executor has already been shut down
      * @throws RejectedExecutionException if the executor refuses the task, for example because its queue is full or shutdown races with submission

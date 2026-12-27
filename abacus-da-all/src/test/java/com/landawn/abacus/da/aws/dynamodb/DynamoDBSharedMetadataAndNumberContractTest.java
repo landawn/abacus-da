@@ -24,6 +24,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalDouble;
 import java.util.SequencedMap;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
@@ -49,6 +50,7 @@ import com.landawn.abacus.util.EnumType;
 import com.landawn.abacus.util.Fraction;
 import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.u.OptionalBoolean;
 
 import software.amazon.awssdk.services.dynamodb.model.QueryResponse;
 
@@ -66,6 +68,21 @@ public class DynamoDBSharedMetadataAndNumberContractTest {
         final ClassValue<?> formats = formatCache();
         for (final Class<?> owner : List.of(DateBox.class, NumberBox.class, FormattedDateBox.class, UnformattedDateBox.class, MixedBox.class)) {
             formats.remove(owner);
+        }
+    }
+
+    @Test
+    void keyValidationLooksThroughWrappersWithoutChangingStringKeyEncoding() {
+        for (final Object key : List.of(OptionalBoolean.of(false), Optional.of(Holder.of(OptionalBoolean.of(true))), Optional.of(Double.NaN),
+                Holder.of(Float.NEGATIVE_INFINITY), OptionalDouble.of(Double.POSITIVE_INFINITY), Optional.of(OptionalDouble.of(Double.NaN)))) {
+            assertThrows(IllegalArgumentException.class, () -> DynamoDBExecutor.asKey("pk", key));
+            assertThrows(IllegalArgumentException.class, () -> com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.asKey("pk", "a", "sk", key));
+        }
+
+        for (final Object key : List.of(Optional.of("NaN"), "Infinity", OptionalDouble.of(1.5), Holder.of(42))) {
+            final String text = DynamoDBExecutor.toAttributeValue(key).getS();
+            assertEquals(text, DynamoDBExecutor.asKey("pk", key).get("pk").getS());
+            assertEquals(text, com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.asKey("pk", key).get("pk").s());
         }
     }
 

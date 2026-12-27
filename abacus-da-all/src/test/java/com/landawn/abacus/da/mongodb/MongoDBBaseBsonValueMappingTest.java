@@ -1094,6 +1094,133 @@ class MongoDBBaseBsonValueMappingTest {
     }
 
     @Test
+    void aSingleLegacyBsonValueOrTimeZoneDocumentIsTheElementOfACollectionOrArray() {
+        final Binary three = new Binary(new byte[] { 3 });
+        final Document zone = new Document("rawOffset", 32400000).append("_id", "Asia/Tokyo");
+        final TimeZone tokyo = TimeZone.getTimeZone("Asia/Tokyo");
+        final Document source = new Document("lb", legacyBinaryDocument(0)).append("ab", legacyBinaryDocument(0))
+                .append("lc", new Document("code", "x"))
+                .append("ls", new Document("symbol", "s"))
+                .append("zones", zone)
+                .append("zoneArray", zone);
+        final LegacyBean bean = MongoDBBase.toEntity(source, LegacyBean.class);
+        final SingleValueBean singles = MongoDBBase.toEntity(source, SingleValueBean.class);
+        final SingleValueRecord record = MongoDBBase.toEntity(source, SingleValueRecord.class);
+
+        assertAll(() -> assertEquals(List.of(three), bean.getLb()), () -> assertArrayEquals(new Binary[] { three }, bean.getAb()),
+                () -> assertEquals(List.of(new Code("x")), bean.getLc()), () -> assertEquals(List.of(new Symbol("s")), bean.getLs()),
+                () -> assertEquals(List.of(tokyo), singles.zones), () -> assertArrayEquals(new TimeZone[] { tokyo }, singles.zoneArray),
+                () -> assertEquals(List.of(three), record.lb()), () -> assertEquals(List.of(tokyo), record.zones()),
+                () -> assertArrayEquals(new Binary[] { three }, MongoDBBase.convertBsonValue(legacyBinaryDocument(0), Binary[].class)),
+                () -> assertArrayEquals(new TimeZone[] { tokyo }, MongoDBBase.convertBsonValue(zone, TimeZone[].class)));
+    }
+
+    @Test
+    void aSingleUnrelatedDocumentIsRejectedAsTheElementOfABsonValueCollectionOrArray() {
+        for (final Document stored : List.of(new Document("x", 1), new Document("x", null))) {
+            for (final String property : List.of("lb", "ab", "lc", "lw", "ls")) {
+                assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document(property, stored), LegacyBean.class), property);
+            }
+
+            for (final String property : List.of("codeArray", "maybeCodes", "codesByName", "ints", "zones", "zoneArray")) {
+                final Object value = "codesByName".equals(property) ? new Document("a", stored) : stored;
+                assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document(property, value), SingleValueBean.class), property);
+            }
+
+            for (final Class<?> target : List.of(Code[].class, Binary[].class, Symbol[].class, BsonInt32[].class)) {
+                assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(stored, target), target.getSimpleName());
+            }
+        }
+    }
+
+    @Test
+    void aSingleDocumentForAListOfTypedMapsIsReadLikeTheElementOfAnArray() {
+        final TimeZone original = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("America/Los_Angeles"));
+            final Map<String, LocalDate> days = Map.of("a", LocalDate.of(1970, 1, 1));
+            final Map<String, Code> codes = Map.of("a", new Code("x()"));
+
+            for (final Document stored : List.of(new Document("a", new Date(0)), new Document("a", new BsonDateTime(0)))) {
+                for (final Object value : List.of(stored, List.of(stored))) {
+                    final TypedMapsBean bean = MongoDBBase.toEntity(new Document("days", value).append("dayArray", value), TypedMapsBean.class);
+                    final TypedMapsRecord record = MongoDBBase.toEntity(new Document("days", value), TypedMapsRecord.class);
+
+                    assertAll(value.toString(), () -> assertEquals(List.of(days), bean.days), () -> assertArrayEquals(new Map[] { days }, bean.dayArray),
+                            () -> assertEquals(List.of(days), record.days()));
+                }
+            }
+
+            final Document code = new Document("a", new Document("code", "x()"));
+            assertAll(() -> assertEquals(List.of(codes), MongoDBBase.toEntity(new Document("codes", code), TypedMapsBean.class).codes),
+                    () -> assertEquals(List.of(codes), MongoDBBase.toEntity(new Document("codes", List.of(code)), TypedMapsBean.class).codes));
+        } finally {
+            TimeZone.setDefault(original);
+        }
+    }
+
+    @Test
+    void aSingleNativeDocumentForAnArrayOfARecordIsReadLikeThatOfABean() {
+        final Document source = new Document("documents", BsonDocument.parse("{x: 7}")).append("maybes", BsonDocument.parse("{x: 7}"));
+        final DocumentArraysBean bean = MongoDBBase.toEntity(source, DocumentArraysBean.class);
+        final DocumentArraysRecord record = MongoDBBase.toEntity(source, DocumentArraysRecord.class);
+        final Document document = new Document("x", new BsonInt32(7)); // as a Document property of the same value
+
+        assertAll(() -> assertArrayEquals(new Document[] { document }, bean.documents),
+                () -> assertArrayEquals(new Document[] { document }, record.documents()),
+                () -> assertArrayEquals(new Optional[] { Optional.of(document) }, bean.maybes),
+                () -> assertArrayEquals(new Optional[] { Optional.of(document) }, record.maybes()));
+    }
+
+    @Test
+    void aSingleDocumentForAListOfComparablesIsItsTextInEitherForm() {
+        final Document decoded = new Document("x", 7);
+        final List<Comparable<?>> expected = MongoDBBase.toEntity(new Document("values", decoded), ComparablesBean.class).values;
+        final List<Comparable<?>> read = MongoDBBase.toEntity(new Document("values", BsonDocument.parse("{x: 7}")), ComparablesBean.class).values;
+
+        assertAll(() -> assertEquals(decoded, Document.parse((String) expected.getFirst())), () -> assertEquals(expected, read));
+    }
+
+    @Test
+    void aSingleNativeDocumentIsTheElementOfACollectionPropertyLikeItsDecodedDocument() {
+        for (final BsonDocument stored : List.of(new BsonDocument("value", new BsonInt32(5)), new BsonDocument("a", BsonNull.VALUE),
+                new BsonDocument("a", new BsonInt32(1)).append("c", new BsonInt32(4)))) {
+            final Document decoded = Document.parse(stored.toJson());
+            final CollectionBean expected = MongoDBBase.toEntity(new Document("counts", decoded), CollectionBean.class);
+            final CollectionBean bean = MongoDBBase.toEntity(new Document("counts", stored).append("texts", stored).append("array", stored),
+                    CollectionBean.class);
+            final CollectionRecord record = MongoDBBase.toEntity(new Document("counts", stored).append("texts", stored), CollectionRecord.class);
+
+            assertAll(stored.toJson(), () -> assertEquals(expected.counts, bean.counts), () -> assertEquals(expected.counts, record.counts()),
+                    () -> assertEquals(record.texts(), bean.texts), () -> assertEquals(1, bean.texts.size()),
+                    () -> assertArrayEquals(bean.texts.toArray(), bean.array), () -> assertEquals(decoded, Document.parse(bean.texts.getFirst())));
+        }
+    }
+
+    @Test
+    void nativeJsonArrayTextOrBlankTextSuppliesTheWholeTypedCollection() {
+        final Document stored = new Document("longs", new BsonString("[1, 2]")).append("decimals", new BsonString(" [1.50]"))
+                .append("maybe", new BsonString("[3]"));
+        final CollectionBean bean = MongoDBBase.toEntity(stored, CollectionBean.class);
+        final CollectionRecord record = MongoDBBase.toEntity(stored, CollectionRecord.class);
+
+        assertAll(() -> assertEquals(List.of(1L, 2L), bean.longs), () -> assertEquals(List.of(1L, 2L), record.longs()),
+                () -> assertEquals(List.of(new BigDecimal("1.50")), bean.decimals), () -> assertEquals(Optional.of(List.of(3L)), bean.maybe),
+                () -> assertNull(MongoDBBase.toEntity(new Document("longs", new BsonString("")), CollectionBean.class).longs),
+                () -> assertNull(MongoDBBase.toEntity(new Document("longs", new BsonString("")), CollectionRecord.class).longs()));
+    }
+
+    @Test
+    void nativeTextOfOneElementKeepsItsExactValue() {
+        final CollectionBean bean = MongoDBBase.toEntity(new Document("longs", new BsonString("007")).append("decimals", new BsonString("1.50"))
+                .append("texts", new BsonString("a"))
+                .append("natives", new BsonString("[1, 2]")), CollectionBean.class);
+
+        assertAll(() -> assertEquals(List.of(7L), bean.longs), () -> assertEquals(List.of(new BigDecimal("1.50")), bean.decimals),
+                () -> assertEquals(List.of("a"), bean.texts), () -> assertEquals(List.of(new BsonString("[1, 2]")), bean.natives));
+    }
+
+    @Test
     void bsonValueDocumentsWithOwnKeysReadInEveryPosition() {
         final Document empty = MongoDBBase.toDocument(new Code(null));
 
@@ -1718,6 +1845,52 @@ class MongoDBBaseBsonValueMappingTest {
     }
 
     public record LegacyRecord(Binary b, List<Binary> lb, Code c, Symbol s) {
+    }
+
+    public static class SingleValueBean {
+        public Code[] codeArray;
+        public Optional<Code[]> maybeCodes;
+        public Map<String, Code[]> codesByName;
+        public List<BsonInt32> ints;
+        public List<TimeZone> zones;
+        public TimeZone[] zoneArray;
+    }
+
+    public record SingleValueRecord(List<Binary> lb, List<TimeZone> zones) {
+    }
+
+    public static class CollectionBean {
+        public List<Map<String, Integer>> counts;
+        public List<String> texts;
+        public String[] array;
+        public List<Long> longs;
+        public List<BigDecimal> decimals;
+        public Optional<List<Long>> maybe;
+        public List<BsonValue> natives;
+    }
+
+    public record CollectionRecord(List<Map<String, Integer>> counts, List<String> texts, List<Long> longs) {
+    }
+
+    public static class TypedMapsBean {
+        public List<Map<String, LocalDate>> days;
+        public Map<String, LocalDate>[] dayArray;
+        public List<Map<String, Code>> codes;
+    }
+
+    public record TypedMapsRecord(List<Map<String, LocalDate>> days) {
+    }
+
+    public static class DocumentArraysBean {
+        public Document[] documents;
+        public Optional<Document>[] maybes;
+    }
+
+    public record DocumentArraysRecord(Document[] documents, Optional<Document>[] maybes) {
+    }
+
+    public static class ComparablesBean {
+        public List<Comparable<?>> values;
     }
 
     public static class LegacyBean {

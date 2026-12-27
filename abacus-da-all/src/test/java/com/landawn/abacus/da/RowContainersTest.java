@@ -55,6 +55,16 @@ class RowContainersTest {
     // ---- checkHashable ----------------------------------------------------------------------------------------------
 
     @Test
+    void leafInspectionVisitsSharedContainersOnceAndKeepsPrimitiveArraysWhole() {
+        final byte[] bytes = { 7 };
+        final Object[] shared = { bytes, java.util.Optional.empty() };
+        final List<Object> leaves = new ArrayList<>();
+        RowContainers.forEachLeaf(Map.of("key", List.of(shared, shared)), leaves::add);
+        assertEquals(Arrays.asList("key", bytes, null), leaves);
+        assertThrows(IllegalArgumentException.class, () -> RowContainers.forEachLeaf(shared, null));
+    }
+
+    @Test
     void hashChecksDistinguishCyclesFromSharedValues() {
         final Object[] branch = new Object[1];
         final Map<String, Object> row = new LinkedHashMap<>();
@@ -78,6 +88,31 @@ class RowContainersTest {
         RowContainers.checkHashable(key);
         final Object tooDeep = List.of(key);
         assertThrows(IllegalArgumentException.class, () -> RowContainers.checkHashable(tooDeep));
+    }
+
+    @Test
+    void hashChecksCountTheEntireSharedBranchAtEveryDepth() {
+        Object branch = "leaf";
+        for (int i = 0; i < 254; i++) {
+            branch = List.of(branch);
+        }
+        final Object shared = branch;
+        RowContainers.checkHashable(List.of(shared, List.of(shared)));
+        final Object longer = List.of(List.of(shared));
+        assertThrows(IllegalArgumentException.class, () -> RowContainers.checkHashable(List.of(shared, longer)));
+        assertThrows(IllegalArgumentException.class, () -> RowContainers.checkHashable(List.of(longer, shared)));
+    }
+
+    @Test
+    void hashChecksIncludeWrappersThatDelegateHashCodeToTheirContents() {
+        Object wrapped = "leaf";
+        for (int i = 0; i < 256; i++) {
+            wrapped = java.util.Optional.of(wrapped);
+        }
+        final Object key = wrapped;
+        RowContainers.checkHashable(key);
+        assertThrows(IllegalArgumentException.class, () -> RowContainers.checkHashable(java.util.Optional.of(key)));
+        assertThrows(IllegalArgumentException.class, () -> RowContainers.checkHashable(List.of(key)));
     }
 
     // ---- describeRejected -------------------------------------------------------------------------------------------

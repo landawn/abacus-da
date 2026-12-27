@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -40,6 +41,7 @@ import com.landawn.abacus.type.Type;
 import com.landawn.abacus.type.TypeFactory;
 import com.landawn.abacus.type.XMLType;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.TypeAttrParser;
 
 /**
  * Resolves the actual arguments a class supplies to {@link Collection} or {@link Map} through its generic hierarchy.
@@ -121,6 +123,53 @@ public final class ContainerTypes {
     }
 
     /**
+     * Looks up a class without requiring the factory to expand an entire inherited container hierarchy.
+     * For a fixed container whose inferred layout cannot be materialized, the adapter resolves its slots
+     * one level at a time through {@link #arguments(Type)}.
+     *
+     * @param <T> the requested Java type
+     * @param cls the destination class
+     * @return the factory descriptor or an open descriptor for the same container class
+     */
+    public static <T> Type<T> typeOf(final Class<T> cls) {
+        try {
+            return N.typeOf(cls);
+        } catch (final IllegalArgumentException e) {
+            if (cls == null || cls.getTypeParameters().length != 0 || !Collection.class.isAssignableFrom(cls) && !Map.class.isAssignableFrom(cls)) {
+                throw e;
+            }
+            // The factory limits a single descent through uncached slots. Resolve a long, finite
+            // chain from its leaf so each lookup has its immediate child, even in an isolated loader.
+            // Stop at the first repeated class rather than following a recursive declaration forever.
+            if (Collection.class.isAssignableFrom(cls)) {
+                final LinkedHashSet<Class<?>> chain = new LinkedHashSet<>();
+                Class<?> current = cls;
+                while (chain.add(current)) {
+                    final java.lang.reflect.Type[] slots = resolveTypeArguments(current, Collection.class);
+                    if (slots == null || !(slots[0] instanceof final Class<?> next) || !Collection.class.isAssignableFrom(next)
+                            || next.getTypeParameters().length != 0) {
+                        break;
+                    }
+                    current = next;
+                }
+                if (chain.size() > 1) {
+                    try {
+                        for (final Class<?> level : chain.reversed()) {
+                            N.typeOf(level);
+                        }
+                        return N.typeOf(cls);
+                    } catch (final IllegalArgumentException ignored) {
+                        // An unsupported leaf, such as Enum, still needs open slots.
+                    }
+                }
+            }
+            // Pass the actual Class to preserve identity for containers loaded outside the application loader.
+            final List<java.lang.reflect.Type> open = Map.class.isAssignableFrom(cls) ? List.of(Object.class, Object.class) : List.of(Object.class);
+            return TypeFactory.getType(new ResolvedParameterizedType(cls, open));
+        }
+    }
+
+    /**
      * Resolves the element type of a collection or the key and value types of a map. A class may fix, reorder or
      * nest its type arguments in its supertypes. For example, {@code Flip<A, B> extends HashMap<B, A>} with
      * {@code Flip<Long, String>} has string keys and long values. Open positions use their upper bound or {@code Object}.
@@ -142,17 +191,22 @@ public final class ContainerTypes {
     }
 
     /**
-     * Tests whether a container's effective key, value or element type differs from the arguments
-     * seen by the standard type codec. Unbound variables and wildcards erased to Object are equivalent.
+     * Tests whether a container inherits its layout or requires a more specific key, value or element
+     * binding. An inherited layout still needs the adapter's shape and singleton checks even when the
+     * standard codec already exposes the resolved slots.
      *
      * @param type declared container type
-     * @return whether using the declared arguments directly would convert an entry to the wrong type
+     * @return whether the adapter should process the resolved arguments
      */
     public static boolean hasAdjustedArguments(final Type<?> type) {
         return hasAdjustedArguments(type, arguments(type));
     }
 
     static boolean hasAdjustedArguments(final Type<?> type, final List<Type<?>> resolved) {
+        final ContainerArguments layout = containerArgumentsPool.get(type.javaType());
+        if (!resolved.isEmpty() && layout.layout() == Layout.INHERITED && layout.template() != null) {
+            return true;
+        }
         final List<Type<?>> declared = type.parameterTypes();
         if (resolved == declared) {
             return false;
@@ -413,7 +467,7 @@ public final class ContainerTypes {
         }
 
         final TypeVariable<?>[] variables = cls.getTypeParameters();
-        final List<Type<?>> actual = type.parameterTypes();
+        final List<Type<?>> actual = declarationArguments(type, arguments, variables);
         if (variables.length == 0 || actual.size() != variables.length) {
             final java.lang.reflect.Type[] erased = arguments.erased();
             final List<Type<?>> boundTypes = normalizeContainerArguments(arguments.bound(), erased.length);
@@ -422,15 +476,7 @@ public final class ContainerTypes {
             return bound;
         }
 
-        final Map<TypeVariable<?>, java.lang.reflect.Type> bindings = HashMap.newHashMap(variables.length);
-        for (int i = 0; i < variables.length; i++) {
-            // An open position such as a wildcard uses the type variable's bound.
-            if (isExplicitBinding(actual.get(i))) {
-                bindings.put(variables[i], toReflectType(actual.get(i)));
-            }
-        }
-
-        return cacheOwnerArguments(type, arguments.template().clone(), bindings);
+        return cacheOwnerArguments(type, arguments.template().clone(), explicitBindings(variables, actual));
     }
 
     private static List<Type<?>> normalizeContainerArguments(final List<Type<?>> types, final int expectedSize) {
@@ -519,13 +565,27 @@ public final class ContainerTypes {
      */
     public static java.lang.reflect.Type boundOwnerType(final java.lang.reflect.Type declared, final Class<?> expected, final java.lang.reflect.Type beanType,
             final Class<?> declaringClass) {
+        return ownerType(boundPropertyType(declared, beanType, declaringClass), expected);
+    }
+
+    /**
+     * Resolves a property declared by a generic superclass or enclosing class in the context of a concrete bean.
+     * This retains the actual subclass when a property descriptor only reports the variable's erased bound.
+     *
+     * @param declared field, getter or setter declaration
+     * @param beanType actual bean declaration
+     * @param declaringClass class declaring the property
+     * @return the substituted declaration, or {@code null} when there is no binding to apply
+     */
+    public static java.lang.reflect.Type boundPropertyType(final java.lang.reflect.Type declared, final java.lang.reflect.Type beanType,
+            final Class<?> declaringClass) {
         if (declared == null || declared instanceof Class || beanType == declaringClass
                 || declaringClass.getTypeParameters().length == 0 && (!declaringClass.isMemberClass() || Modifier.isStatic(declaringClass.getModifiers()))) {
             return null;
         }
 
         final Map<TypeVariable<?>, java.lang.reflect.Type> bindings = resolveBindings(beanType, declaringClass, Map.of());
-        return bindings == null ? null : ownerType(substituteTypeVariables(declared, bindings, true), expected);
+        return bindings == null ? null : substituteTypeVariables(declared, bindings, true);
     }
 
     /**
@@ -552,14 +612,14 @@ public final class ContainerTypes {
 
         final List<Type<?>> actual = type.parameterTypes();
         boolean hasBinding = false;
-        boolean needsSubstitution = arguments.layout() == Layout.INHERITED;
+        // For Map<K, V extends K>, the V of Map<Long, ?> is Long, even though the raw class alone gives Object.
+        // Only specialize can tell if a bounded slot is open, as it has all the supplied bindings in scope (see isOpen).
+        boolean needsSubstitution = arguments.layout() != Layout.DECLARED;
 
         for (final Type<?> argument : actual) {
             if (isExplicitBinding(argument)) {
                 hasBinding = true;
-            } else if (arguments.layout() == Layout.BOUNDED || argument != OBJECT_TYPE) {
-                // For Map<K, V extends K>, the V of Map<Long, ?> is Long, even though the raw class
-                // alone gives Object. Resolve the open slot with all the other supplied bindings in scope.
+            } else if (argument != OBJECT_TYPE) {
                 // Unbounded wildcards also need normalization to the ordinary Object type.
                 needsSubstitution = true;
             }
@@ -581,18 +641,15 @@ public final class ContainerTypes {
         final Class<?> cls = type.javaType();
         final ContainerArguments arguments = containerArgumentsPool.get(cls);
         final TypeVariable<?>[] variables = cls.getTypeParameters();
-        final List<Type<?>> actual = type.parameterTypes();
+        final List<Type<?>> actual = declarationArguments(type, arguments, variables);
         if (variables.length == 0 || actual.size() != variables.length) {
             return arguments.bound();
         }
 
-        final Map<TypeVariable<?>, java.lang.reflect.Type> bindings = HashMap.newHashMap(variables.length);
-        for (int i = 0; i < variables.length; i++) {
-            // Leave open arguments unbound so Pair<String, ?> still honors B extends Number.
-            final Type<?> argument = actual.get(i);
-            if (isExplicitBinding(argument)) {
-                bindings.put(variables[i], toReflectType(argument));
-            }
+        final Map<TypeVariable<?>, java.lang.reflect.Type> bindings = explicitBindings(variables, actual);
+        if (arguments.layout() == Layout.BOUNDED && bindings.size() == variables.length) {
+            // No bound applies. Keep the declared arguments, including their codecs.
+            return actual;
         }
 
         // Reflection sees only Object for JSON<Object> and XML<Object>. Keep the slots even if they all
@@ -612,6 +669,70 @@ public final class ContainerTypes {
         return exact == null ? resolved : List.copyOf(exact);
     }
 
+    // abacus-common 8.3.7 projects reflected declarations onto Collection/Map slots. Match those slots
+    // against the class template before applying bounds, or Flip<V,K> gets reversed twice and
+    // Nested<T> extends ArrayList<List<T>> acquires an extra list. Explicit named codecs are supplied
+    // in declaration order and cannot originate from a Java generic signature.
+    private static List<Type<?>> declarationArguments(final Type<?> type, final ContainerArguments layout, final TypeVariable<?>[] variables) {
+        final List<Type<?>> slots = type.parameterTypes();
+        if (layout.layout() != Layout.INHERITED || variables.length == 0 || layout.template() == null || slots.size() != layout.template().length
+                || slots.stream().anyMatch(ContainerTypes::hasNamedCodec)) {
+            return slots;
+        }
+        final Map<TypeVariable<?>, Type<?>> found = new HashMap<>();
+        for (int i = 0; i < slots.size(); i++) {
+            if (!matchSlot(layout.template()[i], slots.get(i), found)) {
+                // A raw handler can supply Object placeholders instead of the inherited structure.
+                return slots;
+            }
+        }
+        final List<Type<?>> declared = new ArrayList<>(variables.length);
+        for (final TypeVariable<?> variable : variables) {
+            declared.add(found.getOrDefault(variable, OBJECT_TYPE));
+        }
+        return declared;
+    }
+
+    private static boolean matchSlot(final java.lang.reflect.Type template, final Type<?> slot, final Map<TypeVariable<?>, Type<?>> found) {
+        if (template instanceof final TypeVariable<?> variable) {
+            found.putIfAbsent(variable, slot);
+        } else if (template instanceof final GenericArrayType array) {
+            return slot.isObjectArray() && matchSlot(array.getGenericComponentType(), slot.elementType(), found);
+        } else if (template instanceof final ParameterizedType parameterized && parameterized.getRawType() instanceof final Class<?> raw) {
+            if (slot.javaType() != raw) {
+                return false;
+            }
+            // An inner collection may take its only variable from its owner, e.g. Group<K>.Items.
+            final java.lang.reflect.Type[] nested = Map.class.isAssignableFrom(raw) ? resolveTypeArguments(parameterized, Map.class)
+                    : Collection.class.isAssignableFrom(raw) ? resolveTypeArguments(parameterized, Collection.class) : parameterized.getActualTypeArguments();
+            if (nested == null || nested.length != slot.parameterTypes().size()) {
+                return false;
+            }
+            for (int i = 0; i < nested.length; i++) {
+                if (!matchSlot(nested[i], slot.parameterTypes().get(i), found)) {
+                    return false;
+                }
+            }
+            if (parameterized.getOwnerType() instanceof final ParameterizedType owner) {
+                if (slot.reflectType() instanceof final ParameterizedType actual && actual.getOwnerType() instanceof final ParameterizedType actualOwner) {
+                    return matchSlot(owner, TypeFactory.getType(actualOwner), found);
+                }
+                // ObjectType retains an enclosing declaration only in its name (Group<Long>.Rows).
+                final int end = slot.name().lastIndexOf(">.");
+                if (end >= 0) {
+                    final String[] names = TypeAttrParser.parse(slot.name().substring(0, end + 1)).getTypeParameters();
+                    final java.lang.reflect.Type[] args = owner.getActualTypeArguments();
+                    for (int i = 0; i < args.length && i < names.length; i++) {
+                        if (!matchSlot(args[i], TypeFactory.getType(names[i]), found)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
     /**
      * Tells whether {@code type} is or contains, as a type argument or array component, a codec selected by name, such as
      * {@code Base64Encoded}, {@code JSON<List<Long>>} or an enum stored by ordinal. Its reflection type denotes only the
@@ -628,7 +749,8 @@ public final class ContainerTypes {
         if (arguments.isEmpty()) {
             // An open position is an Object type with the name of its variable, a bean Type can keep its enclosing type, and the
             // Type of a wildcard such as "? extends Number" reads like its bound.
-            return type.javaType() != Object.class && !type.isBean() && !type.name().startsWith("? ") && !N.typeOf(type.javaType()).equals(type);
+            return type.javaType() != Object.class && !type.isBean() && !type.name().startsWith("? ") && !type.name().contains(">.")
+                    && !N.typeOf(type.javaType()).equals(type);
         }
 
         for (final Type<?> argument : arguments) {
@@ -643,6 +765,100 @@ public final class ContainerTypes {
         return type.javaType() != Object.class || isTextCodec(type);
     }
 
+    /** Leaves open arguments unbound, so that {@code Pair<String, ?>} still honors the bound of {@code B extends Number}. */
+    private static Map<TypeVariable<?>, java.lang.reflect.Type> explicitBindings(final TypeVariable<?>[] variables, final List<Type<?>> actual) {
+        final Map<TypeVariable<?>, java.lang.reflect.Type> bindings = HashMap.newHashMap(variables.length);
+        for (int i = 0; i < variables.length; i++) {
+            if (isExplicitBinding(actual.get(i))) {
+                bindings.put(variables[i], toReflectType(actual.get(i)));
+            }
+        }
+        // Compare only when all are present: the bound of V extends K is the argument supplied for K.
+        for (int i = 0; i < variables.length; i++) {
+            if (!isTextCodec(actual.get(i)) && isOpen(variables[i], bindings)) {
+                bindings.remove(variables[i]);
+            }
+        }
+        return bindings;
+    }
+
+    /**
+     * Tells whether the argument bound to {@code variable} says less than the variable's own bound, which then applies:
+     * {@code Object}, or the upper bound of a wider wildcard. A {@code Cell<? extends Number>} of {@code Cell<T extends BigDecimal>}
+     * can only hold a {@code BigDecimal}, and a {@code Box<? extends List<?>>} of {@code Box<T extends List<Long>>} a {@code List<Long>}.
+     * Any other argument has to satisfy the bound, so it is never wider.
+     */
+    private static boolean isOpen(final TypeVariable<?> variable, final Map<TypeVariable<?>, java.lang.reflect.Type> bindings) {
+        final java.lang.reflect.Type argument = bindings.get(variable);
+        if (argument == Object.class) {
+            return variable.getBounds()[0] != Object.class;
+        }
+
+        final Class<?> supplied = rawClass(argument);
+        final java.lang.reflect.Type bound = supplied == null ? null : effectiveBound(variable, bindings);
+        final Class<?> boundClass = rawClass(bound);
+        if (boundClass == null || !supplied.isAssignableFrom(boundClass) || supplied == boundClass && !statesArgument(bound, variable)) {
+            return false;
+        }
+
+        // List<? extends Number> is wider than List<Long>, but Collection<Long> supplies information
+        // absent from a List<?> bound. Compare the nested declarations before discarding either side.
+        return boundClass.getTypeParameters().length == 0 || !(argument instanceof ParameterizedType)
+                || widerArguments(argument, substituteTypeVariables(bound, bindings, false));
+    }
+
+    private static boolean widerArguments(final java.lang.reflect.Type argument, final java.lang.reflect.Type bound) {
+        if (!(argument instanceof final ParameterizedType supplied) || !(bound instanceof final ParameterizedType required)) {
+            return false;
+        }
+        final java.lang.reflect.Type[] actual = supplied.getActualTypeArguments();
+        final java.lang.reflect.Type[] expected = required.getActualTypeArguments();
+        if (actual.length != expected.length) {
+            return false;
+        }
+        boolean wider = supplied.getRawType() != required.getRawType();
+        for (int i = 0; i < actual.length; i++) {
+            if (actual[i].equals(expected[i])) {
+                continue;
+            }
+            final Class<?> a = rawClass(actual[i]);
+            final Class<?> b = rawClass(expected[i]);
+            if (a == null || b == null || !a.isAssignableFrom(b) || actual[i] instanceof ParameterizedType && !widerArguments(actual[i], expected[i])) {
+                return false;
+            }
+            wider = true;
+        }
+        return wider;
+    }
+
+    /** Returns the bound of {@code variable}, including a more specific parameterization supplied for {@code K} in {@code V extends K}. */
+    private static java.lang.reflect.Type effectiveBound(final TypeVariable<?> variable, final Map<TypeVariable<?>, java.lang.reflect.Type> bindings) {
+        final java.lang.reflect.Type bound = variable.getBounds()[0];
+        if (!(bound instanceof final TypeVariable<?> other)) {
+            return bound;
+        }
+
+        final java.lang.reflect.Type inherited = effectiveBound(other, bindings);
+        final Class<?> inheritedClass = rawClass(inherited);
+        final Class<?> supplied = rawClass(bindings.get(other));
+        if (supplied == inheritedClass && bindings.get(other) instanceof ParameterizedType && !isOpen(other, bindings)) {
+            return bindings.get(other);
+        }
+        return supplied == null || inheritedClass == null || supplied.isAssignableFrom(inheritedClass) ? inherited : bindings.get(other);
+    }
+
+    /** Tells whether the bound names an argument, as in {@code List<Long>} but not in {@code List<?>} or a recursive {@code T extends List<T>}. */
+    private static boolean statesArgument(final java.lang.reflect.Type bound, final TypeVariable<?> variable) {
+        return bound instanceof final ParameterizedType parameterized && Arrays.stream(parameterized.getActualTypeArguments())
+                .anyMatch(stated -> !stated.equals(variable) && !(stated instanceof final WildcardType open && open.getUpperBounds()[0] == Object.class));
+    }
+
+    /** Returns the class of a declaration, or {@code null} for a type variable or generic array. */
+    private static Class<?> rawClass(final java.lang.reflect.Type type) {
+        return type instanceof final Class<?> cls ? cls
+                : type instanceof final ParameterizedType parameterized && parameterized.getRawType() instanceof final Class<?> raw ? raw : null;
+    }
+
     /** {@code JSON<List<Long>>} and {@code XML<List<Long>>} report {@code List} as their class but {@code List<Long>} as their argument. */
     static boolean isTextCodec(final Type<?> type) {
         return type instanceof JSONType || type instanceof XMLType;
@@ -655,9 +871,8 @@ public final class ContainerTypes {
      * unresolved, its values are kept as decoded, inside the containers declared around it.
      *
      * <p><b>WHY never an exception:</b> this runs once per class for every bean that has a property of the class, whether a
-     * document holds the property or not. The type factory rejects a map class with one type parameter ({@code Attrs<Long>} of
-     * {@code Attrs<V> extends HashMap<String, V>}, as a map Type takes two type arguments or none). A failure would make every
-     * bean with an {@code AttrRows extends ArrayList<Attrs<Long>>} property unreadable.</p>
+     * document holds the property or not. An unresolved enum or a recursive declaration must not make unrelated
+     * properties unreadable.</p>
      */
     private static List<Type<?>> toContainerTypes(final java.lang.reflect.Type[] template, final Map<TypeVariable<?>, java.lang.reflect.Type> bindings) {
         final List<Type<?>> types = new ArrayList<>(template.length);
@@ -668,14 +883,16 @@ public final class ContainerTypes {
             Type<?> type;
 
             try {
-                type = TypeFactory.getType(substituted);
+                type = substituted instanceof Class<?> cls ? typeOf(cls) : TypeFactory.getType(substituted);
             } catch (final RuntimeException e) {
                 // Only the part no Type expresses is unresolved, and the shape declared around it still holds. The values of a
                 // raw Enums<E extends Enum<E>> extends HashMap<String, List<E>> are a List<Object> (no Type is made of the
                 // class Enum itself), so a single value stored in place of the list is still wrapped.
-                final java.lang.reflect.Type expressible = toExpressibleType(substituted);
-
-                type = expressible == Object.class ? OBJECT_TYPE : TypeFactory.getType(expressible);
+                type = recursiveDescriptor(substituted);
+                if (type == null) {
+                    final java.lang.reflect.Type expressible = toExpressibleType(substituted);
+                    type = expressible == Object.class ? OBJECT_TYPE : TypeFactory.getType(expressible);
+                }
             }
 
             stated |= type.javaType() != Object.class;
@@ -685,11 +902,26 @@ public final class ContainerTypes {
         return stated ? List.copyOf(types) : List.of();
     }
 
+    // A reflected recursive declaration has no finite expanded name. A descriptor with just its
+    // current arguments is finite and preserves changing slots such as Shift<K,V> -> Shift<V,ByteBuffer>.
+    private static Type<?> recursiveDescriptor(final java.lang.reflect.Type declaration) {
+        if (declaration instanceof final ParameterizedType p && p.getRawType() instanceof final Class<?> raw
+                && (Map.class.isAssignableFrom(raw) || Collection.class.isAssignableFrom(raw))) {
+            try {
+                final Type<?> descriptor = TypeFactory.getType(p.getTypeName());
+                return descriptor.javaType() == raw ? descriptor : null;
+            } catch (final IllegalArgumentException ignored) {
+                // Other arities and unresolved leaves still need the shape fallback below.
+            }
+        }
+        return null;
+    }
+
     /**
      * Returns {@code type} with each innermost part that no Type expresses replaced by {@code Object}, so that the result is
      * a type {@link TypeFactory#getType(java.lang.reflect.Type)} accepts: {@code List<Object>} for {@code List<Enum>} (the
-     * class {@code Enum} itself is no enum type) and for {@code List<Attrs<Long>>} with a map class {@code Attrs<V>} of one
-     * type parameter, {@code Object} for {@code Attrs<Long>} itself. What a container declares around such a part is kept.
+     * class {@code Enum} itself is no enum type). An expanding recursive container keeps its raw class so that finite
+     * input still determines the number of levels.
      */
     private static java.lang.reflect.Type toExpressibleType(final java.lang.reflect.Type type) {
         if (isExpressibleType(type)) {
@@ -711,6 +943,12 @@ public final class ContainerTypes {
 
             if (changed) {
                 candidate = new ResolvedParameterizedType(raw, List.of(arguments), parameterized.getOwnerType());
+            }
+            // A descriptor for Growing<T> extends List<Growing<List<T>>> would expand forever.
+            // Retain the class at the recursive edge so a scalar cannot silently escape as Object.
+            if ((Collection.class.isAssignableFrom(raw) || Map.class.isAssignableFrom(raw)) && (candidate == Object.class || !isExpressibleType(candidate))
+                    && isExpressibleType(raw)) {
+                return raw;
             }
         } else if (type instanceof final GenericArrayType array) {
             final java.lang.reflect.Type component = toExpressibleType(array.getGenericComponentType());
@@ -754,10 +992,12 @@ public final class ContainerTypes {
         final java.lang.reflect.Type declared = type.reflectType();
         final java.lang.reflect.Type owner = declared instanceof final ParameterizedType parameterized && parameterized.getRawType() == cls
                 && parameterized.getOwnerType() instanceof ParameterizedType ? substituteTypeVariables(parameterized.getOwnerType(), Map.of(), true) : null;
-        final List<Type<?>> actual = type.parameterTypes();
+        final TypeVariable<?>[] variables = cls.getTypeParameters();
+        final List<Type<?>> actual = type.isCollection() || type.isMap() ? declarationArguments(type, containerArgumentsPool.get(cls), variables)
+                : type.parameterTypes();
 
-        if (actual.isEmpty() || actual.size() != cls.getTypeParameters().length) {
-            return owner == null || cls.getTypeParameters().length > 0 ? cls : new ResolvedParameterizedType(cls, List.of(), owner);
+        if (actual.isEmpty() || actual.size() != variables.length) {
+            return owner == null || variables.length > 0 ? cls : new ResolvedParameterizedType(cls, List.of(), owner);
         }
 
         final List<java.lang.reflect.Type> arguments = new ArrayList<>(actual.size());
@@ -886,6 +1126,8 @@ public final class ContainerTypes {
      * a {@code Box<?>} property. Concrete arguments, including those of an enclosing type, remain available to dependent
      * bounds: the {@code B} of {@code Box<A, B extends A>} is a {@code List<Long>} through a {@code Box<List<Long>, ?>}, and
      * the {@code B} of {@code Outer<T>.In<B extends T>} an {@code Address} through an {@code Outer<Address>.In<?>}.
+     * A wildcard with a wider bound than the variable's own ({@code Cell<? extends Number>} of {@code Cell<T extends BigDecimal>})
+     * counts as open.
      * A raw inner class retains the bounds declared by its enclosing classes, even if it has no type parameters of its own.
      * An unsupported bound retains its expressible parts. For example, an unknown enum in a list leaves the element
      * untyped until a concrete enum is supplied. Use {@link #boundedProperty(BeanInfo, PropInfo)} for raw superclasses.
@@ -948,8 +1190,8 @@ public final class ContainerTypes {
     }
 
     private static java.lang.reflect.Type beanArgument(final TypeVariable<?> variable, final Map<TypeVariable<?>, java.lang.reflect.Type> bindings) {
-        // An unresolved Enum<E> or a one-parameter map subclass must not prevent reading even unrelated fields.
-        // Keep the erased map class when its parameter list cannot be expressed, so the setter still gets its declared type.
+        // An unresolved Enum<E> must not prevent reading unrelated fields. Keep an expressible
+        // raw class when the setter still requires an instance of that class.
         final java.lang.reflect.Type resolved = substituteTypeVariables(substituteTypeVariables(variable, bindings, true), Map.of(), true);
         final java.lang.reflect.Type supported = toExpressibleType(resolved);
         return supported == Object.class && resolved instanceof final ParameterizedType p && isExpressibleType(p.getRawType()) ? p.getRawType() : supported;
@@ -1184,16 +1426,14 @@ public final class ContainerTypes {
             // Reflection gives ? the upper bound Object even in Numeric<K extends Number, V extends K>.
             // Resolve open slots only after collecting all the arguments, including the enclosing ones.
             // Numeric<Long, ?> binds V to Long while Numeric<?, ?> binds both to Number.
-            if (own.containsValue(Object.class)) {
-                Map<TypeVariable<?>, java.lang.reflect.Type> supplied = null;
-                for (final Map.Entry<TypeVariable<?>, java.lang.reflect.Type> entry : own.entrySet()) {
-                    if (entry.getValue() == Object.class && entry.getKey().getBounds()[0] != Object.class) {
-                        if (supplied == null) {
-                            supplied = new HashMap<>(own);
-                            supplied.values().removeIf(value -> value == Object.class);
-                        }
-                        entry.setValue(substituteTypeVariables(entry.getKey(), supplied, true));
+            Map<TypeVariable<?>, java.lang.reflect.Type> supplied = null;
+            for (final Map.Entry<TypeVariable<?>, java.lang.reflect.Type> entry : own.entrySet()) {
+                if (isOpen(entry.getKey(), own)) {
+                    if (supplied == null) {
+                        supplied = new HashMap<>(own);
+                        supplied.keySet().removeIf(variable -> own.get(variable) == Object.class || isOpen(variable, own));
                     }
+                    entry.setValue(substituteTypeVariables(entry.getKey(), supplied, true));
                 }
             }
         } else {
@@ -1224,8 +1464,7 @@ public final class ContainerTypes {
 
     private static Map<TypeVariable<?>, java.lang.reflect.Type> resolveSupertypeBindings(final java.lang.reflect.Type supertype, final Class<?> target,
             final Map<TypeVariable<?>, java.lang.reflect.Type> own) {
-        final Class<?> supertypeClass = supertype instanceof final Class<?> c ? c
-                : supertype instanceof final ParameterizedType p && p.getRawType() instanceof final Class<?> c ? c : null;
+        final Class<?> supertypeClass = rawClass(supertype);
 
         return supertypeClass != null && target.isAssignableFrom(supertypeClass) ? resolveBindings(supertype, target, own) : null;
     }

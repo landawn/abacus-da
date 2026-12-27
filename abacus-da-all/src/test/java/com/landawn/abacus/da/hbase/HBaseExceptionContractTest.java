@@ -614,7 +614,7 @@ public class HBaseExceptionContractTest extends TestBase {
                     case DELETE_ROW -> executor.delete("items", ROW);
                     case DELETE -> executor.delete("items", new Delete(ROW));
                     case DELETE_BATCH -> executor.delete("items", List.of(new Delete(ROW)));
-                    case MUTATE -> executor.mutateRow("items", new RowMutations(ROW));
+                    case MUTATE -> executor.mutateRow("items", RowMutations.of(List.of(new Put(ROW).addColumn(FAMILY, QUALIFIER, ROW))));
                     case APPEND -> executor.append("items", new Append(ROW));
                     case INCREMENT -> executor.increment("items", new Increment(ROW));
                     case INCREMENT_COLUMN -> executor.incrementColumnValue("items", ROW, FAMILY, QUALIFIER, 1L);

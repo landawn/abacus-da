@@ -551,6 +551,10 @@ public class MongoCollectionQueryTest extends MongoCollectionExecutorTestSupport
         stubFindRows(Collections.emptyList());
         assertEquals(0, executor.query(Arrays.asList("name", "address.city"), new Document(), Map.class).size());
 
+        // Documents without any field name no column of the Dataset.
+        stubFindRows(Arrays.asList(new Document(), new Document()));
+        assertThrows(IllegalArgumentException.class, () -> executor.query(Projections.excludeId(), new Document(), null, Map.class));
+
         stubFindRows(Arrays.asList(new Document("_id", 1).append("items", Arrays.asList(new Document("sku", "a")))));
         assertThrows(ClassCastException.class, () -> executor.query(Arrays.asList("items.sku"), new Document(), Map.class));
     }
@@ -682,6 +686,20 @@ public class MongoCollectionQueryTest extends MongoCollectionExecutorTestSupport
 
         assertEquals(renderDataset(() -> proxyExecutor(rows, new AtomicReference<>()).query(List.of("b", "a"), FILTER, Map.class)),
                 renderDataset(() -> proxyExecutor(rows, new AtomicReference<>()).query(List.of("b", "a"), FILTER, LinkedHashMap.class)));
+    }
+
+    @Test
+    public void testNullColumnRejectedBeforeCallingFind() {
+        for (final Class<?> rowType : List.of(Document.class, Map.class, Binary.class)) {
+            final QueryFixture fixture = new QueryFixture(List.of(new Document(), MongoIterableStubs.CURSOR_FAILURE));
+            final List<String> names = Arrays.asList("address.city", null);
+            final IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> fixture.executor.query(names, EMPTY_FILTER, rowType));
+            final ExecutionException async = assertThrows(ExecutionException.class, () -> fixture.executor.async().query(names, EMPTY_FILTER, rowType).get());
+
+            assertEquals("Null column name found in: " + names, error.getMessage());
+            assertEquals(error.getMessage(), async.getCause().getMessage());
+            verify(fixture.collection, never()).find(any(Bson.class));
+        }
     }
 
     @Test

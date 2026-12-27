@@ -119,11 +119,8 @@ import com.landawn.abacus.util.XmlUtil;
  * <p>Mixing different parameter styles ({@code ?}, {@code :name}, {@code #{name}}) within a single
  * statement is not supported and is rejected at parse time.</p>
  *
- * <p><b>Runtime requirement:</b> the {@code loadFrom} and {@code saveTo} methods use abacus-common's
- * {@code XmlUtil}, which links against the Jakarta XML Binding API. abacus-common declares
- * {@code jakarta.xml.bind:jakarta.xml.bind-api} with {@code provided} scope, so it must be added to the
- * application's runtime classpath; otherwise those methods fail with {@link NoClassDefFoundError}. The
- * in-memory API ({@code add}, {@code get}, {@code remove}, ...) has no such requirement.</p>
+ * <p>With abacus-common 8.3.7, {@code loadFrom} and {@code saveTo} use the JDK's DOM and transformation
+ * facilities through {@code XmlUtil}. CQL mapper files can be read and written without Jakarta XML Binding.</p>
  *
  * <p><b>Usage Examples:</b></p>
  * <pre>{@code

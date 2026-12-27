@@ -191,6 +191,22 @@ import com.landawn.abacus.util.NamingPolicy;
  *     properties, the bean's own property names become qualifiers under the enclosing property's family;
  *     a nested bean property that carries {@code @Column} is instead stored as a single cell holding the
  *     bean's JSON text.</li>
+ * <li><strong>Property codecs</strong>: a property whose type names its own codec ({@code @Type(clazz = HexLong.class)},
+ *     {@code @Type(name = "XML<List<String>>")}) is stored in the text of that codec, which also reads it back. Enums without a
+ *     codec class of their own are still stored by name, whatever their {@code EnumType}, except inside a container that also
+ *     holds a codec, and binary values as raw bytes. A codec of the class {@code Number}, {@code XML<Object>} and
+ *     {@code XML<...>} around another codec are not used to write: their values keep the default text. So does a value
+ *     of another class than the codec's, which may read back wrong. In a pair, tuple or nested wrapper, a null
+ *     {@code BooleanInt} or {@code BooleanChar} stays null and the other parts still use their own codecs.
+ *     The codecs of a map's keys and values, and of the contents of an {@code Iterable}, multimap, multiset or map entry,
+ *     are used as well. A {@code Map<String, HexLong>} holding 16 is stored as <code>{"a": "10"}</code>.
+ *     A put fails with {@link IllegalArgumentException} if distinct keys become equal after codec conversion.
+ *     These rules do not cover a map inside a bean that is stored as JSON text in a single cell.
+ *     The JSON writer ignores the codecs of its keys and values, but they are used to read, so it can read back wrong. Give such a
+ *     map a codec of its own. XML records no types, so a list in an
+ *     {@code XML<Map<String, Object>>} reads back as text. {@code has(family, qualifier, value)} and
+ *     filters compare the plain text of {@code value}, so they do not match a cell that holds a codec's text. The row key ignores
+ *     such a codec: it is stored in the default text of its class, so that {@code AnyGet.of(entity.getId())} finds the row.</li>
  * <li><strong>Versioning</strong>: {@link HBaseColumn} property values are stored at their
  *     embedded {@code version()} timestamp.</li>
  * <li><strong>Collections / Maps</strong>: {@code Collection<HBaseColumn>} and
@@ -203,7 +219,8 @@ import com.landawn.abacus.util.NamingPolicy;
  *     {@code Integer}, {@code Short}, {@code Byte} or {@code Float} key) is rejected with {@link IllegalArgumentException}
  *     before anything is written. Version expansion requires a declared {@code HBaseColumn} argument
  *     that is also the actual element or map value type. A field declared with a fixed subclass such as
- *     {@code History extends ArrayList<HBaseColumn<Integer>>} keeps its single JSON cell.</li>
+ *     {@code History extends ArrayList<HBaseColumn<Integer>>} keeps its single JSON cell, as does a map subclass
+ *     that inherits its fixed value type.</li>
  * <li><strong>Partial updates</strong> can select properties by Java name or column name. An exact Java property name
  *     takes precedence, followed by an exact {@code @Column} name. For example, {@code "UPC"} and {@code "upc"}
  *     select distinct columns when both are declared. Selecting the same property twice writes it once.</li>
@@ -889,7 +906,8 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @throws IllegalArgumentException if {@code entity} is {@code null} or an HBase operation ({@code Operation}/{@code Row}) or {@code Any*}
      *         wrapper, an entity to convert is not a bean (a {@code Map} never is) or has missing, multiple or unsupported row-key properties,
      *         its row-key value is null, empty or exceeds 32,767 bytes, a version is negative or incompatible with the map's key type, an encoded family
-     *         exceeds 127 bytes, or two generated cells have the same family, qualifier and timestamp
+     *         exceeds 127 bytes, distinct map keys become equal after codec conversion, or two generated cells
+     *         have the same family, qualifier and timestamp
      * @throws NullPointerException if a versioned column collection or map contains a null {@code HBaseColumn}
      * @throws RuntimeException if reading an entity property or converting a row key or column value to bytes fails
      * @see #create(Object, NamingPolicy)
@@ -933,7 +951,8 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @throws IllegalArgumentException if {@code entity} or {@code namingPolicy} is {@code null}, {@code entity} is an HBase operation or
      *         {@code Any*} wrapper, an entity to convert is not a bean or has missing, multiple or unsupported row-key properties, its row-key
      *         value is null, empty or exceeds 32,767 bytes, a version is negative or incompatible with the map's key type, an encoded family
-     *         exceeds 127 bytes, or two generated cells have the same family, qualifier and timestamp
+     *         exceeds 127 bytes, distinct map keys become equal after codec conversion, or two generated cells
+     *         have the same family, qualifier and timestamp
      * @throws NullPointerException if a versioned column collection or map contains a null {@code HBaseColumn}
      * @throws RuntimeException if reading an entity property or converting a row key or column value to bytes fails
      * @see #create(Object)
@@ -978,7 +997,8 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      *         ({@code Operation}/{@code Row}) or {@code Any*} wrapper other than a {@code Put} or {@code AnyPut}, an entity to convert is not a
      *         bean or has missing, multiple or unsupported row-key properties, its row-key value is null, empty or exceeds 32,767 bytes, a
      *         version is negative or incompatible with the map's key type, an encoded family
-     *         exceeds 127 bytes, or two generated cells have the same family, qualifier and timestamp
+     *         exceeds 127 bytes, distinct map keys become equal after codec conversion, or two generated cells
+     *         have the same family, qualifier and timestamp
      * @throws NullPointerException if a versioned column collection or map contains a null {@code HBaseColumn}
      * @throws RuntimeException if reading an entity property or converting a row key or column value to bytes fails
      * @see #create(Collection, NamingPolicy)
@@ -1017,7 +1037,8 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      *         HBase operation ({@code Operation}/{@code Row}) or {@code Any*} wrapper other than a {@code Put} or {@code AnyPut}, an entity to
      *         convert is not a bean or has missing, multiple or unsupported row-key properties, its row-key value is null, empty or exceeds
      *         32,767 bytes, a version is negative or incompatible with the map's key type, an encoded family
-     *         exceeds 127 bytes, or two generated cells have the same family, qualifier and timestamp
+     *         exceeds 127 bytes, distinct map keys become equal after codec conversion, or two generated cells
+     *         have the same family, qualifier and timestamp
      * @throws NullPointerException if a versioned column collection or map contains a null {@code HBaseColumn}
      * @throws RuntimeException if reading an entity property or converting a row key or column value to bytes fails
      * @see #create(Collection)
@@ -1063,7 +1084,8 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @throws IllegalArgumentException if {@code entity} is {@code null} or an HBase operation or {@code Any*} wrapper, an entity to convert is
      *         not a bean or has missing, multiple or unsupported row-key properties, its row-key value is null, empty or exceeds 32,767 bytes, a
      *         selected property does not exist, a version is negative or incompatible with the map's key type, an encoded family
-     *         exceeds 127 bytes, or two generated cells have the same family, qualifier and timestamp
+     *         exceeds 127 bytes, distinct map keys become equal after codec conversion, or two generated cells
+     *         have the same family, qualifier and timestamp
      * @throws NullPointerException if a versioned column collection or map contains a null {@code HBaseColumn}
      * @throws RuntimeException if reading an entity property or converting a row key or column value to bytes fails
      * @see #create(Object, Collection, NamingPolicy)
@@ -1102,7 +1124,8 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @throws IllegalArgumentException if {@code entity} or {@code namingPolicy} is {@code null}, {@code entity} is an HBase operation or
      *         {@code Any*} wrapper, an entity to convert is not a bean or has missing, multiple or unsupported row-key properties, its row-key
      *         value is null, empty or exceeds 32,767 bytes, a selected property does not exist, a version is negative or incompatible with the map's key type, an encoded family
-     *         exceeds 127 bytes, or two generated cells have the same family, qualifier and timestamp
+     *         exceeds 127 bytes, distinct map keys become equal after codec conversion, or two generated cells
+     *         have the same family, qualifier and timestamp
      * @throws NullPointerException if a versioned column collection or map contains a null {@code HBaseColumn}
      * @throws RuntimeException if reading an entity property or converting a row key or column value to bytes fails
      * @see #create(Object, Collection)
@@ -1150,7 +1173,8 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      *         ({@code Operation}/{@code Row}) or {@code Any*} wrapper other than a {@code Put} or {@code AnyPut}, an entity to convert is not a
      *         bean or has missing, multiple or unsupported row-key properties, its row-key value is null, empty or exceeds 32,767 bytes, a
      *         selected property does not exist, a version is negative or incompatible with the map's key type, an encoded family
-     *         exceeds 127 bytes, or two generated cells have the same family, qualifier and timestamp
+     *         exceeds 127 bytes, distinct map keys become equal after codec conversion, or two generated cells
+     *         have the same family, qualifier and timestamp
      * @throws NullPointerException if a versioned column collection or map contains a null {@code HBaseColumn}
      * @throws RuntimeException if reading an entity property or converting a row key or column value to bytes fails
      * @see #create(Collection, Collection, NamingPolicy)
@@ -1190,7 +1214,8 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      *         HBase operation ({@code Operation}/{@code Row}) or {@code Any*} wrapper other than a {@code Put} or {@code AnyPut}, an entity to
      *         convert is not a bean or has missing, multiple or unsupported row-key properties, its row-key value is null, empty or exceeds
      *         32,767 bytes, a selected property does not exist, a version is negative or incompatible with the map's key type, an encoded family
-     *         exceeds 127 bytes, or two generated cells have the same family, qualifier and timestamp
+     *         exceeds 127 bytes, distinct map keys become equal after codec conversion, or two generated cells
+     *         have the same family, qualifier and timestamp
      * @throws NullPointerException if a versioned column collection or map contains a null {@code HBaseColumn}
      * @throws RuntimeException if reading an entity property or converting a row key or column value to bytes fails
      * @see #create(Collection, Collection)
@@ -1308,7 +1333,8 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      * @return the populated native {@link Put}
      * @throws IllegalArgumentException if the entity's row key is null, empty or too long,
      *         a column timestamp is negative, an encoded column family or cell exceeds HBase's size limit,
-     *         or two generated cells have the same family, qualifier and timestamp
+     *         distinct map keys become equal after codec conversion, or two generated cells have the same family,
+     *         qualifier and timestamp
      * @throws NullPointerException if a versioned column collection or map contains a null {@code HBaseColumn}
      * @throws RuntimeException if reading an entity property or converting a row key or column value fails
      */
@@ -2036,7 +2062,8 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      *         ({@code Operation}/{@code Row}) or {@code Any*} wrapper other than a {@code Put} or {@code AnyPut}, an entity to convert is not a
      *         bean or has missing, multiple or unsupported row-key properties, its row-key value is null, empty or exceeds 32,767 bytes, a
      *         version is negative or incompatible with the map's key type, an encoded family
-     *         exceeds 127 bytes, or two generated cells have the same family, qualifier and timestamp
+     *         exceeds 127 bytes, distinct map keys become equal after codec conversion, or two generated cells
+     *         have the same family, qualifier and timestamp
      * @throws NullPointerException if a versioned column collection or map contains a null {@code HBaseColumn}
      * @throws RuntimeException if reading an entity property or converting a row key or column value to bytes fails
      * @see #toPut(Collection, NamingPolicy)
@@ -2078,7 +2105,8 @@ public final class AnyPut extends AnyMutation<AnyPut> {
      *         HBase operation ({@code Operation}/{@code Row}) or {@code Any*} wrapper other than a {@code Put} or {@code AnyPut}, an entity to
      *         convert is not a bean or has missing, multiple or unsupported row-key properties, its row-key value is null, empty or exceeds
      *         32,767 bytes, a version is negative or incompatible with the map's key type, an encoded family
-     *         exceeds 127 bytes, or two generated cells have the same family, qualifier and timestamp
+     *         exceeds 127 bytes, distinct map keys become equal after codec conversion, or two generated cells
+     *         have the same family, qualifier and timestamp
      * @throws NullPointerException if a versioned column collection or map contains a null {@code HBaseColumn}
      * @throws RuntimeException if reading an entity property or converting a row key or column value to bytes fails
      * @see #toPut(Collection)

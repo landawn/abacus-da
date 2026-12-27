@@ -31,6 +31,7 @@ import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -219,6 +220,8 @@ import com.landawn.abacus.util.stream.Stream;
  * or Jackson's {@code JsonFormat} applies too, as it does to a single date property. A number format does not
  * apply to these elements. If parsing a formatted timestamp in a {@code REPEATED} cell fails, the exception
  * identifies the field and zero-based element index and retains the original cause.
+ * For a scalar cell of any other column type, a date format is supported only on a single date property. On a collection,
+ * array or wrapper it causes an {@link UnsupportedOperationException}.
  * <p>
  * Base64 text from a BYTES, STRING or JSON column read into a {@link ByteBuffer}, including in a nested JSON value or key, produces
  * a readable buffer positioned at zero. The same source types are required when one scalar supplies
@@ -237,17 +240,19 @@ import com.landawn.abacus.util.stream.Stream;
  * A local or zoned {@code java.time} target ({@code LocalDateTime}, {@code LocalDate}, {@code LocalTime}, {@code ZonedDateTime},
  * {@code OffsetDateTime}) receives the instant in the JVM default time zone, not in UTC, in which BigQuery displays it.
  * {@code TIME} cells ({@code HH:MM:SS[.ffffff]}) are decoded for {@code java.sql.Time} targets, retaining milliseconds, and
- * {@code DATE} cells ({@code YYYY-MM-DD}) for {@code com.google.cloud.Date} targets, the type a {@code DATE} parameter binds from.
+ * {@code DATE} cells ({@code YYYY-MM-DD}) for {@code java.sql.Date} and {@code com.google.cloud.Date} targets, the types a
+ * {@code DATE} parameter binds from. A {@code java.sql.Date} is the start of the same calendar day in the JVM default time zone,
+ * if it can represent that day there.
  * A {@code RANGE} cell is the exception to the text rule: the client returns it as a {@link Range}, which a {@code Range} or
  * {@code Object} target (also as the content of a value wrapper with an {@code Object} element, such as
  * {@code Optional<Object>}, {@code Nullable<Object>}, {@code Holder<Object>} or a raw {@code Optional} row class) and the
- * {@code Map}, {@code Collection} and {@code Object[]} rows receive as is, and which a {@code String}
+ * untyped {@code Map}, {@code Collection} and {@code Object[]} rows receive as is, and which a {@code String}
  * or other {@code CharSequence} target receives as its {@code RANGE} literal, e.g. {@code [2020-01-01, 2020-12-31)}
  * ({@code UNBOUNDED} for an open bound). This holds for a {@code RANGE} column and for a {@code RANGE} field of a (non-{@code REPEATED}) {@code STRUCT}
  * column: the elements of a
  * {@code REPEATED RANGE} column, and a {@code RANGE} field of a {@code STRUCT} element of a {@code REPEATED} column, arrive from
  * the client as their literal text (e.g. {@code [2021-01-01, NULL)}, with {@code NULL} for an open bound), which the
- * {@code Map}, {@code Collection} and {@code Object[]} rows keep as that {@code String}; a {@code Range} or {@code CharSequence}
+ * untyped {@code Map}, {@code Collection} and {@code Object[]} rows keep as that {@code String}. A {@code Range} or {@code CharSequence}
  * element type of a bean property or of a single-value read (e.g. {@code List<Range>}, or
  * {@code queryForSingleValue(Range[].class, ...)}), and a {@code Range} or {@code CharSequence} property of a bean element,
  * parses it, so it receives a {@code Range}, or the literal in the form above.</p>
@@ -283,7 +288,8 @@ import com.landawn.abacus.util.stream.Stream;
  * case-insensitive name match cannot override a different property's mapping.
  * When a typed map needs schema-based conversion, each name in the encoded object must be a schema field.
  * For example, an unknown key in a {@code STRUCT} containing a {@code TIMESTAMP} read as
- * {@code Map<String, Instant>} or {@code Map<String, List<Instant>>} causes an {@link IllegalArgumentException}.
+ * {@code Map<String, Instant>} or {@code Map<String, List<Instant>>}, or a {@code DATE} read as
+ * {@code Map<String, java.sql.Date>}, causes an {@link IllegalArgumentException}.
  * A map with a typed key may use the converted
  * key in place of a field name. To decode cell text, a client cell, nested fields or numbers needing
  * integral conversion under that key, exactly one distinct schema name must convert to it.
@@ -304,7 +310,14 @@ import com.landawn.abacus.util.stream.Stream;
  * positional records use integer text. Omitted elements and empty strings cannot
  * stand in for an integer. Use a bare {@code null} for a missing value. A nested object
  * must use a named target, since its fields can occur in any order. JSON fields retain
- * their own conversion rules.</p>
+ * their own conversion rules.
+ * <p>
+ * With no number format, a scalar cell of a type other than {@code INT64} and {@code JSON} read into a collection of
+ * integers must also hold whole numbers, as must each element of a {@code REPEATED} column. Decimal and exponent
+ * notation work in singletons and encoded sequences, including nested sequences. For example, {@code [2.0,1e3]}
+ * yields {@code [2,1000]}, while {@code 15e-1} causes a {@link NumberFormatException}. To bound the allocation
+ * for a single expanded number, a nonzero value requiring more than 400 additional trailing zeros raises
+ * {@link ArithmeticException} even for a {@code BigInteger} target.</p>
  *
  * <h3>Arrays and binary values</h3>
  * <p>A repeated field can supply a primitive array
@@ -385,15 +398,17 @@ import com.landawn.abacus.util.stream.Stream;
  *
  * <h3>Formats, numbers and rows</h3>
  * <p>Scalar text that still needs property conversion uses the property's configured JSON/XML reader, including date/number
- * formats and time zones. Native {@code BYTES}, {@code TIMESTAMP}, {@code TIME} and {@code DATE} decoding takes precedence over text formats.
+ * formats and time zones. Native {@code BYTES}, {@code TIMESTAMP}, {@code TIME} and {@code DATE} decoding takes precedence over text formats,
+ * except that a {@code java.sql.Date} property with a date format reads a {@code DATE} cell with that format.
  * A target declared as {@link Number}, including a wrapped value or a typed container element, receives a {@link BigDecimal}
  * for decimal text that would lose significant digits as a {@code double}. A native {@code FLOAT64} cell containing
  * {@code NaN}, {@code Infinity} or {@code -Infinity} reads as the corresponding {@link Double}. Declare a concrete numeric
  * type to request a specific representation. When a typed map is read from JSON or a {@code STRUCT}, distinct names that convert to the
  * same key (such as {@code "1"} and {@code "01"} for a {@code Long} key) cause an {@link IllegalArgumentException}.
- * Other cells go through the standard abacus type conversion. {@code Map}, {@code Collection}, and
- * {@code Object[]} rows keep the raw cell values; a typed array row (e.g. {@code Long[]} or {@code byte[][]}) decodes
- * and converts each cell to the array's component type.</p>
+ * Other cells go through the standard abacus type conversion. Raw {@code Map}, {@code Collection} and
+ * {@code Object[]} rows keep the raw cell values. A collection or map subclass that binds its element, key or value
+ * type converts the corresponding cells or column names. A typed array row (e.g. {@code Long[]} or {@code byte[][]})
+ * decodes and converts each cell to the array's component type.</p>
  *
  * <h3>Value wrappers</h3>
  * <p>A <i>value wrapper</i> with a declared content type &mdash; abacus-common's {@code Optional<T>}, {@code Nullable<T>} and
@@ -452,8 +467,8 @@ import com.landawn.abacus.util.stream.Stream;
  * <h3>REPEATED cells and raw client values</h3>
  * <p>A {@code REPEATED} cell is told apart from a {@code STRUCT} cell by its {@link FieldValue.Attribute#REPEATED} attribute
  * (the BigQuery client returns both as a {@link FieldValueList}). Its element values are unwrapped into a {@code List} for
- * {@code Map}, {@code Collection} and {@code Object[]} rows (a {@code STRUCT} element becomes a {@code Map}), and are converted
- * as described above for typed bean properties, typed array rows and single-value reads (e.g.
+ * untyped {@code Map}, {@code Collection} and {@code Object[]} rows (a {@code STRUCT} element becomes a {@code Map}), and are converted
+ * as described above for typed bean properties, typed array, map or collection rows and single-value reads (e.g.
  * {@code queryForSingleValue(List.class, ...)} or {@code String[].class}); a {@link FieldValueList} target (a bean property,
  * {@code queryForSingleValue}/{@code queryForSingleNonNull(FieldValueList.class, ...)}, or the element of a
  * {@code FieldValueList[]} array row) receives the raw {@code REPEATED} value as the client decoded it.
@@ -764,7 +779,7 @@ public class BigQueryExecutor {
      * container, such as a {@code NULL} in a {@code ConcurrentHashMap<String, ConcurrentHashMap<String, Long>>} property's inner
      * map, or a value that cannot be decoded to the element type) the codec's exception propagates as is.
      * {@code BYTES}, {@code TIMESTAMP}, {@code TIME} and {@code DATE} cells are decoded for binary,
-     * date/time, {@code java.sql.Time} and {@code com.google.cloud.Date} properties as described under <i>Result Value Conversion</i> in
+     * date/time, {@code java.sql.Time}, {@code java.sql.Date} and {@code com.google.cloud.Date} properties as described under <i>Result Value Conversion</i> in
      * the class documentation.
      * A property declared with a type variable that {@code targetClass} binds (e.g. {@code T value} inherited by
      * {@code class LongBox extends Box<Long>}) is converted to the bound type.
@@ -773,8 +788,8 @@ public class BigQueryExecutor {
      * builder does not accept. This also applies to the last property of a dotted path and to the first property of
      * a dotted path into an immutable root.
      * A {@code targetClass} that is a {@code Map} (an {@code @Entity}-annotated {@code Map} subclass, which counts as a bean
-     * class) receives one entry per column, as from {@link #toMap(FieldList, FieldValueList, IntFunction)}, like the
-     * {@code Map} rows of {@link #toList(TableResult, Class)}; its bean properties are not assigned.
+     * class) receives one entry per column, using the key and value types bound by the class as in
+     * {@link #toList(TableResult, Class)}. Its bean properties are not assigned.
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -812,13 +827,13 @@ public class BigQueryExecutor {
         N.checkArgNotNull(fields, cs.fields);
         N.checkArgNotNull(fieldValueList, cs.fieldValueList);
         checkFieldCount(fields, fieldValueList);
-        N.checkArgument(Beans.isBeanClass(targetClass), "{} is not a valid entity class with getter/setter method", targetClass);
+        N.checkArgument(Beans.isBeanClass(targetClass) && !isValueClass(targetClass), "{} is not a valid entity class with getter/setter method", targetClass);
 
         // Beans.isBeanClass accepts an @Entity-annotated Map subclass, which every other read (toList, stream, extractData,
         // N.convert, STRUCT properties) fills from the row's columns as a Map. Mapping it as a bean left its entries empty
         // and wrote only the columns that happen to match its bean properties.
         if (Map.class.isAssignableFrom(targetClass)) {
-            return targetClass.cast(readRowMap(fields, fieldValueList, RowContainers.mapFactory(targetClass), targetClass));
+            return readRow(fields, fieldValueList, targetClass);
         }
 
         // A class-only target may still have a bound such as T extends List<Long> on a repeated column.
@@ -1351,7 +1366,7 @@ public class BigQueryExecutor {
             final Type<?> effectiveElementType = structElementType != null ? structElementType
                     : propClass.isAssignableFrom(LinkedHashMap.class) && isDirectMember(memberType)
                             || isEntityMapType(propType) && memberType.javaType() != Object.class ? memberType : null;
-            final Object container = readTypedStructContainer(subFields, struct, propType, effectiveElementType);
+            final Object container = readTypedStructContainer(subFields, struct, propType, effectiveElementType, "property");
             if (container != null) {
                 return container;
             }
@@ -1440,9 +1455,11 @@ public class BigQueryExecutor {
                                 && LegacySQLTypeName.INTEGER.equals(field.getType()) && (isIntegralTarget(cls) || isIntegralSequence(content))) {
                     return valueType;
                 }
-                // A JSON round trip would read the epoch seconds of a List<Instant> member as milliseconds.
+                // A JSON round trip would read the epoch seconds of a List<Instant> member as milliseconds, or drop
+                // the fraction of a NUMERIC in a List<Long>.
                 // A list or date supplied by hand is no such cell and keeps the ordinary codec.
-                if (raw instanceof final String cell && !cell.isBlank() && isTimestampSequence(field, content)) {
+                if (raw instanceof final String cell && !cell.isBlank()
+                        && (isTemporalSequence(field, content) || holdsWholeNumbers(field, content) && !isJsonNull(cell))) {
                     return valueType;
                 }
             }
@@ -1453,6 +1470,12 @@ public class BigQueryExecutor {
 
     private static boolean isTimestampSequence(final Field field, final Type<?> content) {
         return LegacySQLTypeName.TIMESTAMP.equals(field.getType()) && isDateTimeSequence(content);
+    }
+
+    // The cells whose text has to be decoded for the innermost element of a container, because the element codec
+    // knows neither epoch seconds nor the DATE rules of readDateText.
+    private static boolean isTemporalSequence(final Field field, final Type<?> content) {
+        return isTimestampSequence(field, content) || LegacySQLTypeName.DATE.equals(field.getType()) && isDateSequence(content);
     }
 
     private static boolean isLongCell(final Field field, final Type<?> type) {
@@ -1482,6 +1505,14 @@ public class BigQueryExecutor {
         }
         final Type<?> target = TypedJson.singletonTarget(type);
         return target != null && isDateTimeClass(target.javaType());
+    }
+
+    private static boolean isDateSequence(final Type<?> type) {
+        if (!isSequenceTarget(type)) {
+            return false;
+        }
+        final Type<?> target = TypedJson.singletonTarget(type);
+        return target != null && isDateClass(target.javaType());
     }
 
     private static boolean isBufferSequence(final Type<?> type) {
@@ -1599,9 +1630,11 @@ public class BigQueryExecutor {
      * Reads each STRUCT field using its schema and declared type, including wrappers. Converting all fields
      * to a single JSON document first would lose the original DATE, BYTES and JSON column types.
      * Map keys still need conversion and collision checks after decoding.
-     * Returns {@code null} when the ordinary codec must handle the input.
+     * Returns {@code null} when the ordinary codec must handle the input. The {@code role} names the container in the
+     * error for a rejected element.
      */
-    private static Object readTypedStructContainer(final FieldList subFields, final FieldValueList struct, final Type<?> type, final Type<?> valueType) {
+    private static Object readTypedStructContainer(final FieldList subFields, final FieldValueList struct, final Type<?> type, final Type<?> valueType,
+            final String role) {
         final FieldList fields = subFields != null ? subFields : tryGetSchema(struct);
         if (valueType == null || fields == null || fields.size() != struct.size()) {
             return null;
@@ -1615,7 +1648,7 @@ public class BigQueryExecutor {
             final Collection<Object> elements = RowContainers.newCollection(type.javaType(), struct.size());
             for (int i = 0, size = fields.size(); i < size; i++) {
                 final Field field = fields.get(i);
-                addRowValue(elements, field.getName(), readContainerElement(field, struct.get(i), valueType, false), "property");
+                addRowValue(elements, field.getName(), readContainerElement(field, struct.get(i), valueType, false), role);
             }
             return finishCollection(elements, type.javaType());
         }
@@ -2142,6 +2175,8 @@ public class BigQueryExecutor {
         final boolean integral = int64 && isIntegralTarget(elementClass);
         final boolean singleton = int64 && (elementClass.isArray() || elementType.isCollection());
         final boolean integralSequence = singleton && isIntegralSequence(elementType);
+        final boolean wholeNumbers = typed && field != null && isWholeNumberSource(field)
+                && (isIntegralTarget(elementClass) || isIntegralSequence(elementType));
 
         for (final Object element : values) {
             // Resolve a wrapper around a client cell before checking the numeric payload.
@@ -2171,6 +2206,10 @@ public class BigQueryExecutor {
                 // BigInteger's reader alone cannot enforce the narrower source range.
                 // Leave empty text to the nullable/optional element codecs, matching scalar BigInteger and List<Long>.
                 list.add(new BigDecimal(literal).longValueExact());
+            } else if (wholeNumbers && value instanceof final String literal && hasDecimalNotation(literal)) {
+                // Decode before the JSON round trip. A validated exponent such as 1e3 is still not integer text.
+                list.add(isIntegralTarget(elementClass) ? wholeNumber(literal.strip(), elementType)
+                        : readEncodedContainer(field, storedSequence(literal), elementType, null));
             } else if (text) {
                 list.add(structuredJsonScalar(field, value));
             } else {
@@ -2294,11 +2333,11 @@ public class BigQueryExecutor {
         // Decode nested TIMESTAMP containers in this same pass. A sequential or mixed list
         // can hold both SDK cells with explicit units and already converted Java values.
         final boolean structuredElements = dateFormat != null || decodedClass == Iterable.class
-                || field != null && elementType != null && isTimestampSequence(field, elementType)
+                || field != null && elementType != null && isTemporalSequence(field, elementType)
                 || typedJson && (elementType.isBean() || elementType.isMap() || isSequenceTarget(elementType));
         if (rawRecords || structuredElements || elementType != null && isDecodedElementClass(field, elementType)) {
             final Object[] array = targetType.isObjectArray() ? N.newArray(elementClass, values.size()) : null;
-            final Collection<Object> collection = array == null ? RowContainers.newCollection(targetType.javaType(), values.size()) : null;
+            final Collection<Object> collection = array == null ? newElementCollection(targetType.javaType(), values.size()) : null;
 
             // The column-to-property plan of the STRUCT elements (all mapped to the same bean type with the same sub-schema),
             // built on the first STRUCT element and reused. With the enclosing nested plans, it is also reused for the column's
@@ -2398,7 +2437,8 @@ public class BigQueryExecutor {
         final Type<?> member;
         if (elementType != null) {
             member = elementType;
-        } else if (targetType.javaType().isArray() && field != null && LegacySQLTypeName.INTEGER.equals(field.getType())) {
+        } else if (targetType.javaType().isArray() && field != null && (LegacySQLTypeName.INTEGER.equals(field.getType())
+                || isWholeNumberSource(field) && isIntegralTarget(targetType.javaType().componentType()))) {
             member = Type.of(targetType.javaType().componentType());
         } else {
             member = isTextType(targetType) ? targetType : null;
@@ -2513,10 +2553,10 @@ public class BigQueryExecutor {
         // Named and encoded records do not have the cells typedStructElementType inspects in a client record.
         final Type<?> wrappedMember = wrappedValueTypeOf(memberType);
         final Type<?> memberContent = wrappedMember == null ? memberType : wrappedMember;
-        final boolean suppliedByField = nativeType != null || fields.stream().anyMatch(member -> isTimestampSequence(member, memberContent));
+        final boolean suppliedByField = nativeType != null || fields.stream().anyMatch(member -> isTemporalSequence(member, memberContent));
 
         final Object[] array = targetType.isObjectArray() ? N.newArray(elementClass, values.size()) : null;
-        final Collection<Object> collection = array == null ? RowContainers.newCollection(targetType.javaType(), values.size()) : null;
+        final Collection<Object> collection = array == null ? newElementCollection(targetType.javaType(), values.size()) : null;
         int index = 0;
 
         for (final Object element : values) {
@@ -2538,7 +2578,7 @@ public class BigQueryExecutor {
                 checkFieldCount(fields, record);
                 final Object container;
                 if (direct) {
-                    container = readTypedStructContainer(fields, record, elementType, memberType);
+                    container = readTypedStructContainer(fields, record, elementType, memberType, "property");
                 } else {
                     container = readStructValue(field, record, elementType.javaType(), elementType, null, -1);
                 }
@@ -2700,18 +2740,25 @@ public class BigQueryExecutor {
         }
         final boolean integral = isIntegralTarget(content.javaType());
         final boolean temporal = isDateTimeClass(content.javaType()) || isDateTimeSequence(content);
+        final boolean date = isDateClass(content.javaType()) || isDateSequence(content);
         final boolean nested = content.isBean() || isMapType(content) || isSequenceTarget(content) || content.javaType().isArray();
-        if (!integral && !nested && !temporal) {
+        if (!integral && !nested && !temporal && !date) {
             return false;
         }
         for (final Field field : fields) {
             final boolean structured = field.getMode() == Field.Mode.REPEATED || field.getSubFields() != null;
             if (structured && nested || integral && field.getSubFields() != null || temporal && LegacySQLTypeName.TIMESTAMP.equals(field.getType())
+                    || date && LegacySQLTypeName.DATE.equals(field.getType())
                     || LegacySQLTypeName.INTEGER.equals(field.getType()) && (integral || isIntegralSequence(content))) {
                 return true;
             }
         }
         return false;
+    }
+
+    // A plain Set keeps the order of the array, as it does when the JSON codec builds it.
+    private static Collection<Object> newElementCollection(final Class<?> cls, final int size) {
+        return cls == Set.class || cls == HashSet.class ? LinkedHashSet.newLinkedHashSet(size) : RowContainers.newCollection(cls, size);
     }
 
     // A positional STRUCT uses the schema field at each index. A REPEATED
@@ -2722,7 +2769,7 @@ public class BigQueryExecutor {
         final boolean singleton = !row.isArray();
         final int size = singleton ? 1 : row.size();
         final Object result = array ? Array.newInstance(element.javaType(), size) : null;
-        final Collection<Object> elements = array ? null : RowContainers.newCollection(type.javaType(), size);
+        final Collection<Object> elements = array ? null : newElementCollection(type.javaType(), size);
         for (int i = 0; i < size; i++) {
             final Field member = repeated == null ? fields.get(i) : repeated;
             final Object decoded = readEncodedMember(member, singleton ? row : row.get(i), element, content, repeated != null, format);
@@ -2742,10 +2789,10 @@ public class BigQueryExecutor {
 
     private static Object readEncodedMember(final Field member, final StoredJson input, final Type<?> type, final Type<?> content,
             final boolean repeatedElement, final TimestampFormat format) {
-        // A blank timestamp member is absent. A fallback to the generic token reader can
-        // still construct a singleton containing null, which a sorted set may reject.
-        if (input.isNull()
-                || LegacySQLTypeName.TIMESTAMP.equals(member.getType()) && input.isQuoted() && input.text().isBlank() && isDateTimeSequence(content)) {
+        // A blank timestamp or date member is absent. A fallback to the generic token reader can still construct
+        // a singleton containing null, which a sorted set may reject, or keep the text of a client type.
+        final boolean clientTime = isClientTime(member, content.javaType());
+        if (input.isNull() || input.isQuoted() && input.text().isBlank() && (clientTime || isTemporalSequence(member, content))) {
             return type.isOptionalOrNullable() || type.javaType().isPrimitive() ? type.defaultValue() : null;
         }
         if (member.getSubFields() == null) {
@@ -2754,8 +2801,8 @@ public class BigQueryExecutor {
 
         final Object value;
         if (!repeatedElement && member.getMode() == Field.Mode.REPEATED && (isSequenceTarget(content) || content.javaType().isArray())
-                || LegacySQLTypeName.INTEGER.equals(member.getType()) && isIntegralSequence(content)
-                || LegacySQLTypeName.TIMESTAMP.equals(member.getType()) && isDateTimeSequence(content)) {
+                || (LegacySQLTypeName.INTEGER.equals(member.getType()) || repeatedElement && isWholeNumberSource(member)) && isIntegralSequence(content)
+                || isTemporalSequence(member, content)) {
             // An encoded sequence can also occupy a quoted cell or be a singleton.
             // Inspect its original token before a collection reader narrows the number.
             final String text = input.isQuoted() ? input.text() : null;
@@ -2775,6 +2822,10 @@ public class BigQueryExecutor {
             }
             value = readEncodedRecord(member.getSubFields(), input, content);
         } else if (isIntegralTarget(content.javaType()) && !LegacySQLTypeName.JSON.equals(member.getType())) {
+            if (repeatedElement && isWholeNumberSource(member) && hasDecimalNotation(input.text())) {
+                final Object exact = wholeNumber(input.text(), content);
+                return type == content ? exact : wrapValue(type, exact);
+            }
             return readEncodedInteger(member, input, type, content);
         } else if (LegacySQLTypeName.TIMESTAMP.equals(member.getType()) && isDateTimeClass(content.javaType()) && input.isQuoted()) {
             // Quoted numbers use the source cell's units, including an explicit microsecond
@@ -2783,9 +2834,16 @@ public class BigQueryExecutor {
             if (NumberText.isDecimalLiteral(text)) {
                 final FieldValue cell = FieldValue.of(FieldValue.Attribute.PRIMITIVE, text, format != null && format.micros);
                 value = decodeTypedValue(member, cell, content.javaType(), content);
+            } else if (format != null) {
+                value = format.parse(text, content);
             } else {
-                value = format == null ? null : format.parse(text, content);
+                value = clientTime ? readIsoTimestamp(text, content) : null;
             }
+        } else if (clientTime && LegacySQLTypeName.TIMESTAMP.equals(member.getType())) {
+            // The JSON reader has no conversion to the client type. It would leave a Long in the List<Timestamp>.
+            value = com.google.cloud.Timestamp.ofTimeMicroseconds(Math.multiplyExact(input.longValueExact(), 1000L));
+        } else if (LegacySQLTypeName.DATE.equals(member.getType()) && isDateClass(content.javaType())) {
+            value = readDateText(input.text(), content.javaType());
         } else {
             value = null;
         }
@@ -3079,7 +3137,7 @@ public class BigQueryExecutor {
             if (ancestors != null && field == null && !(raw instanceof FieldValueList) && isSuppliedRecord(raw)) {
                 return readSuppliedValue(null, raw, type, position, ancestors, elementPlan);
             }
-            if (fields != null && !isRecordCell(cell)) {
+            if (fields != null && !isRecordCell(cell) || repeatedElement && isSuppliedDate(field, raw)) {
                 return readSuppliedValue(field, raw, type, position, ancestors, elementPlan);
             }
             return readTypedElement(field, cell, type);
@@ -3098,7 +3156,19 @@ public class BigQueryExecutor {
                     return singletonOf(type, BigQueryExecutor::isDateTimeClass, target -> N.convert(value, target));
                 }
             } else if (value instanceof final String text && isDateTimeClass(cls) && !NumberText.isDecimalLiteral(text)) {
-                return JSON_READER.decode(text, type);
+                return readIsoTimestamp(text, type);
+            }
+        }
+        // As above, a supplied date in a REPEATED DATE can stand for a nested list that holds only it.
+        if (repeatedElement && isSuppliedDate(field, value)) {
+            if (isDateClass(cls)) {
+                return cls.cast(convertSuppliedDate(value, type));
+            }
+            if (isDateSequence(type)) {
+                if (cls == Iterable.class) {
+                    checkIterableValue(value);
+                }
+                return singletonOf(type, BigQueryExecutor::isDateClass, target -> target.javaType().cast(convertSuppliedDate(value, target)));
             }
         }
         if (value instanceof final String text && field != null) {
@@ -3240,12 +3310,41 @@ public class BigQueryExecutor {
     // the SDK cell. Check before the codec runs, while references still have their identity.
     private static Object convertSupplied(final Object value, final Type<?> type) {
         checkConversionSource(value, type.javaType(), type);
-        return N.convert(value, type);
+        final java.sql.Date day = type.javaType() == java.sql.Date.class ? sqlDateOf(value) : null;
+        return day == null ? N.convert(value, type) : day;
     }
 
     private static <T> T convertSupplied(final Object value, final Class<T> cls) {
         checkConversionSource(value, cls, null);
-        return N.convert(value, cls);
+        final java.sql.Date day = cls == java.sql.Date.class ? sqlDateOf(value) : null;
+        return day == null ? N.convert(value, cls) : cls.cast(day);
+    }
+
+    private static Object convertSuppliedDate(final Object value, final Type<?> type) {
+        return type.javaType().isInstance(value) ? value : convertSupplied(value, type);
+    }
+
+    // A hand-built DATE can also hold a Java date or its epoch milliseconds.
+    private static boolean isSuppliedDate(final Field field, final Object value) {
+        return field != null && LegacySQLTypeName.DATE.equals(field.getType()) && value != null
+                && (isDateTimeClass(value.getClass()) || value instanceof com.google.cloud.Date || value instanceof Long);
+    }
+
+    // The same calendar day, or null for any other value. The library applies a zone's local mean time to an old date,
+    // so 1880-05-05 becomes 1880-05-04 in New York.
+    private static java.sql.Date sqlDateOf(final Object value) {
+        final java.time.LocalDate date = value instanceof final java.time.LocalDate local ? local
+                : value instanceof final com.google.cloud.Date day ? java.time.LocalDate.of(day.getYear(), day.getMonth(), day.getDayOfMonth()) : null;
+        // java.sql.Date has no year 0 and would silently hold the day of 1 BC.
+        if (date == null || date.getYear() <= 0) {
+            return null;
+        }
+        final java.sql.Date day = java.sql.Date.valueOf(date);
+        // valueOf moves on to a later day if the zone (Pacific/Apia, 2011-12-30) or the Gregorian cutover (1582-10-10) skipped this one.
+        if (!day.toLocalDate().equals(date)) {
+            throw new IllegalArgumentException("java.sql.Date cannot hold " + date + " in the time zone " + java.util.TimeZone.getDefault().getID());
+        }
+        return day;
     }
 
     private static void checkConversionSource(final Object value, final Class<?> cls, final Type<?> type) {
@@ -3705,8 +3804,8 @@ public class BigQueryExecutor {
     }
 
     // Whether the elements of a REPEATED field must be decoded one by one for elementClass instead of going through the
-    // JSON codec, which would hand the raw cell text (base64, epoch seconds, fractional TIME) to the element type (or,
-    // for a com.google.cloud.Date element, which it cannot convert to, keep the DATE text as the element).
+    // JSON codec, which would hand the raw cell text (base64, epoch seconds, fractional TIME, a DATE: see readDateText) to
+    // the element type.
     // RECORD elements use the same bean test as readRow's STRUCT dispatch: Beans.isBeanClass alone also accepts value
     // types with bean accessors (GregorianCalendar, ByteBuffer), which toEntity would populate from same-named
     // sub-fields instead of failing. A generic element bean (e.g. G<Long>) is decoded too: it is mapped with its type
@@ -3728,7 +3827,7 @@ public class BigQueryExecutor {
         }
         return field != null && (elementClass == Number.class || (LegacySQLTypeName.TIMESTAMP.equals(fieldType) && isDateTimeClass(elementClass))
                 || (LegacySQLTypeName.TIME.equals(fieldType) && elementClass == java.sql.Time.class)
-                || (LegacySQLTypeName.DATE.equals(fieldType) && elementClass == com.google.cloud.Date.class)
+                || (LegacySQLTypeName.DATE.equals(fieldType) && isDateClass(elementClass))
                 || (LegacySQLTypeName.RANGE.equals(fieldType) && (elementClass == Range.class || CharSequence.class.isAssignableFrom(elementClass))));
     }
 
@@ -3853,11 +3952,14 @@ public class BigQueryExecutor {
                 return readEncodedMember(field, StoredJson.parse((String) value), type, type, false);
             }
         }
-        if (LegacySQLTypeName.TIMESTAMP.equals(fieldType)
-                && (targetClass.isArray() || targetClass == Iterable.class || Collection.class.isAssignableFrom(targetClass))) {
+        if (fieldType != null && (targetClass.isArray() || targetClass == Iterable.class || Collection.class.isAssignableFrom(targetClass))) {
             final Type<?> type = declaredType == null ? Type.of(targetClass) : declaredType;
-            if (isDateTimeSequence(type)) {
+            if (isTimestampSequence(field, type)) {
                 return readTimestampText(field, fieldValue, type, null);
+            }
+            final Object sequence = readScalarSequence(field, (String) value, type);
+            if (sequence != null) {
+                return sequence;
             }
         }
         if (targetClass == Number.class && LegacySQLTypeName.FLOAT.equals(fieldType) && NumberText.isNonFiniteLiteral((String) value)) {
@@ -3904,9 +4006,9 @@ public class BigQueryExecutor {
             time.setTime(time.getTime() + localTime.getNano() / 1_000_000);
 
             return time;
-        } else if (LegacySQLTypeName.DATE.equals(fieldType) && targetClass == com.google.cloud.Date.class) {
-            // abacus-common has no conversion from text to this client type.
-            return com.google.cloud.Date.parseDate((String) value);
+        } else if (LegacySQLTypeName.DATE.equals(fieldType) && isDateClass(targetClass)) {
+            final Object date = readDateText((String) value, targetClass);
+            return date == null ? value : date;
         } else if (LegacySQLTypeName.RANGE.equals(fieldType)) {
             // Inside REPEATED values the client has no schema and keeps a RANGE as its literal text. Parse it for a Range
             // target, and normalize NULL bounds to UNBOUNDED for a text target, to match top-level RANGE cells. The range
@@ -3919,6 +4021,95 @@ public class BigQueryExecutor {
         }
 
         return value;
+    }
+
+    /**
+     * Reads the text of one scalar cell into a container of dates or integers. The JSON codec would shift or keep the
+     * text of a date (see readDateText), and store only the whole part of a decimal in a collection of integers.
+     *
+     * @return the container, or {@code null} if the codec can read the text
+     */
+    private static Object readScalarSequence(final Field field, final String text, final Type<?> type) {
+        if (LegacySQLTypeName.DATE.equals(field.getType()) && isDateSequence(type)) {
+            return text.isBlank() || isJsonNull(text) ? null : readEncodedMember(field, storedSequence(text), type, type, false);
+        }
+        if (!holdsWholeNumbers(field, type) || type.javaType() == byte[].class) {
+            return null;
+        }
+        if (NumberText.isDecimalLiteral(text)) {
+            final Type<?> sequence = type.javaType() == Iterable.class ? listTypeOf(type) : type;
+            return singletonOf(sequence, BigQueryExecutor::isIntegralTarget, content -> wholeNumber(text, content));
+        }
+        // Preserve the original tokens until they have been converted at their declared depth.
+        return hasDecimalNotation(text) ? readEncodedContainer(field, storedSequence(text), type, null) : null;
+    }
+
+    // The JSON codec reads 1.5,2 like [1.5,2].
+    private static StoredJson storedSequence(final String text) {
+        return StoredJson.parse(text.stripLeading().startsWith("[") ? text : "[" + text + "]");
+    }
+
+    // An INT64 has its own checks. JSON values and encoded STRUCTs keep the rules of the JSON reader.
+    private static boolean holdsWholeNumbers(final Field field, final Type<?> type) {
+        return isWholeNumberSource(field) && isIntegralSequence(type);
+    }
+
+    private static boolean isWholeNumberSource(final Field field) {
+        return field.getSubFields() == null && !LegacySQLTypeName.INTEGER.equals(field.getType()) && !LegacySQLTypeName.JSON.equals(field.getType());
+    }
+
+    private static boolean hasDecimalNotation(final String text) {
+        return text.indexOf('.') >= 0 || text.indexOf('e') >= 0 || text.indexOf('E') >= 0;
+    }
+
+    private static Object wholeNumber(final String literal, final Type<?> target) {
+        final BigDecimal number = new BigDecimal(literal);
+        if (number.stripTrailingZeros().scale() > 0) {
+            throw new NumberFormatException("Not a whole number: " + literal);
+        }
+        // FLOAT64 needs at most 309 digits. Reject huge exponents before allocating an expanded BigInteger.
+        if (number.signum() != 0 && number.scale() < -400) {
+            throw new ArithmeticException("Integer out of range: " + literal);
+        }
+        return target.javaType() == BigInteger.class ? number.toBigIntegerExact() : N.convert(number.longValueExact(), target);
+    }
+
+    // The client's own type for a TIMESTAMP or DATE field.
+    private static boolean isClientTime(final Field field, final Class<?> cls) {
+        return cls == com.google.cloud.Timestamp.class && LegacySQLTypeName.TIMESTAMP.equals(field.getType())
+                || cls == com.google.cloud.Date.class && LegacySQLTypeName.DATE.equals(field.getType());
+    }
+
+    private static boolean isDateClass(final Class<?> cls) {
+        return cls == java.sql.Date.class || cls == com.google.cloud.Date.class;
+    }
+
+    // Returns null for text the ordinary codec must read. That codec has no conversion to the client type and would keep the
+    // String. For java.sql.Date see sqlDateOf.
+    private static Object readDateText(final String text, final Class<?> cls) {
+        if (cls == com.google.cloud.Date.class) {
+            return com.google.cloud.Date.parseDate(text);
+        }
+        if (text.length() == 10) {
+            try {
+                return sqlDateOf(java.time.LocalDate.parse(text));
+            } catch (final java.time.format.DateTimeParseException e) {
+                // Not yyyy-MM-dd, or no such day. Let the codec accept or reject it.
+            }
+        }
+        return null;
+    }
+
+    // Timestamp text that is not a number of seconds. The JSON reader has no conversion to the client type and would return the text.
+    private static Object readIsoTimestamp(final String text, final Type<?> type) {
+        if (type.javaType() != com.google.cloud.Timestamp.class) {
+            return JSON_READER.decode(text, type);
+        }
+        try {
+            return text.isBlank() ? null : com.google.cloud.Timestamp.parseTimestamp(text);
+        } catch (final RuntimeException e) {
+            throw new IllegalArgumentException("Invalid timestamp: " + text, e);
+        }
     }
 
     // Text, Object and untyped wrappers ask for the original JSON text.
@@ -3965,7 +4156,9 @@ public class BigQueryExecutor {
         if (option != null && option.dateFormat != null && cell.getValue() instanceof String) {
             decoded = readTimestampText(field, cell, content, option.dateFormat);
         } else {
-            decoded = decodeTypedValue(field, cell, wrappedType == null ? propInfo.clazz : wrappedType.javaType(), content);
+            // A cell without its field stays text, to which the property's own format applies below.
+            final Field source = hasFormat && isFormattedText(field, content) ? null : field;
+            decoded = decodeTypedValue(source, cell, wrappedType == null ? propInfo.clazz : wrappedType.javaType(), content);
         }
         final Object value = wrappedType == null ? decoded : wrapDecodedValue(cell, decoded, propInfo.jsonXmlType, wrappedType);
 
@@ -3974,6 +4167,12 @@ public class BigQueryExecutor {
         return value instanceof String && !isInstanceOf(propInfo.clazz, value) && !isTextType(propInfo.jsonXmlType)
                 ? readPropertyText(field, owner, propInfo, wrappedType, (String) value, hasFormat, plainPropertyRead)
                 : value;
+    }
+
+    // The dates and integers which only an unformatted property decodes natively.
+    private static boolean isFormattedText(final Field field, final Type<?> content) {
+        return LegacySQLTypeName.DATE.equals(field.getType()) && (content.javaType() == java.sql.Date.class || isDateSequence(content))
+                || holdsWholeNumbers(field, content);
     }
 
     // Share the decision between a property and a member of a typed container. A
@@ -4062,7 +4261,7 @@ public class BigQueryExecutor {
         // A REPEATED property already supplies the outer container. A scalar cell
         // mapped to nested containers needs one singleton at each remaining level.
         final Function<Type<?>, Object> decode = NumberText.isDecimalLiteral(literal) ? content -> decodeTypedValue(field, cell, content.javaType(), content)
-                : content -> format == null ? JSON_READER.decode(literal, content) : format.parse(literal, content);
+                : content -> format == null ? readIsoTimestamp(literal, content) : format.parse(literal, content);
         return scalar ? decode.apply(type) : singletonOf(type, BigQueryExecutor::isDateTimeClass, decode);
     }
 
@@ -4080,7 +4279,7 @@ public class BigQueryExecutor {
 
         Object parse(final String text, final Type<?> type) {
             if (pattern == null) {
-                return JSON_READER.decode(text, type);
+                return readIsoTimestamp(text, type);
             }
             if ("long".equalsIgnoreCase(pattern)) {
                 throw new IllegalArgumentException("Expected a numeric TIMESTAMP for date format long and " + type.name());
@@ -4121,6 +4320,12 @@ public class BigQueryExecutor {
             throw new ArithmeticException("TIMESTAMP outside signed 64-bit microsecond range");
         }
         return seconds.scaleByPowerOfTen(6).setScale(0, RoundingMode.HALF_UP).longValueExact();
+    }
+
+    // Beans.isBeanClass accepts GregorianCalendar, ByteBuffer and Holder, because they have getters and setters.
+    // Type.isBean() cannot tell them from entities: it is also false for an entity class with a registered Type.
+    private static boolean isValueClass(final Class<?> cls) {
+        return java.util.Calendar.class.isAssignableFrom(cls) || ByteBuffer.class.isAssignableFrom(cls) || ValueWrappers.isObjectWrapperClass(cls);
     }
 
     private static boolean isDateTimeClass(final Class<?> cls) {
@@ -4545,6 +4750,8 @@ public class BigQueryExecutor {
         if (rowType == null || rowType.isObjectArray()) {
             final Class<T> arrayClass = arrayRowClass(rowClass);
             return arrayClass.cast(readArrayRow(fields, row, arrayClass.getComponentType()));
+        } else if (isTypedContainer(rowType)) {
+            return readTypedContainerRow(fields, row, rowClass, rowType);
         } else if (rowType.isCollection()) {
             return readCollectionRow(fields, row, rowClass);
         } else if (isMapType(rowType)) {
@@ -4620,6 +4827,18 @@ public class BigQueryExecutor {
     // column, while queryForSingleValue(FieldValueList.class) reads the first cell and returns the STRUCT itself.
     private static boolean isRawRowClass(final Class<?> rowClass, final FieldValueList row) {
         return rowClass != null && FieldValueList.class.isAssignableFrom(rowClass) && rowClass.isInstance(row);
+    }
+
+    private static <T> T readTypedContainerRow(final FieldList fields, final FieldValueList row, final Class<T> rowClass, final Type<?> type) {
+        checkFieldCount(fields, row);
+        // A class such as Amounts extends ArrayList<BigDecimal> still carries its element type.
+        // Use the STRUCT decoders here too, before raw SDK text can enter a typed collection.
+        final Type<?> member = ContainerTypes.element(type);
+        if (member.javaType() == Object.class) {
+            // Only the map key is bound. Keep nested values in their ordinary row-map representation.
+            return rowClass.cast(convertFieldMap(toMap(fields, row, IntFunctions.ofLinkedHashMap()), type));
+        }
+        return rowClass.cast(readTypedStructContainer(fields, row, type, member, "row"));
     }
 
     private static <T> T readCollectionRow(final FieldList fields, final FieldValueList row, final Class<T> rowClass) {
@@ -4704,7 +4923,7 @@ public class BigQueryExecutor {
         checkStructTarget(field, targetClass);
 
         // A single STRUCT value or typed array component may bind its element or key type in the class.
-        // The ordinary collection/map row readers intentionally expose untyped cells and String column names.
+        // Keep the enclosing field for STRUCT-specific checks and codec fallback.
         if ((Map.class.isAssignableFrom(targetClass) || Collection.class.isAssignableFrom(targetClass))
                 && !ContainerTypes.boundArguments(targetClass).isEmpty()) {
             return targetClass.cast(readStructValue(field, struct, targetClass, N.typeOf(targetClass), null, -1));
@@ -4905,6 +5124,8 @@ public class BigQueryExecutor {
             final Class<T> arrayClass = arrayRowClass(rowClass);
             final Class<?> component = arrayClass.getComponentType();
             return row -> arrayClass.cast(readArrayRow(fields, row, component));
+        } else if (isTypedContainer(type)) {
+            return row -> readTypedContainerRow(fields, row, rowClass, type);
         } else if (type.isCollection()) {
             return row -> readCollectionRow(fields, row, rowClass);
         } else if (Map.class.isAssignableFrom(rowClass)) {
@@ -4954,8 +5175,9 @@ public class BigQueryExecutor {
      * <ul>
      *   <li>An entity bean class &rarr; each row is mapped via
      *       {@link #toEntity(FieldList, FieldValueList, Class)}.</li>
-     *   <li>{@link Map} or a {@link Map} subclass &rarr; each row becomes a map of column-to-value. Nested STRUCT values
-     *       use the same map type, including immutable and sequenced maps. A bidirectional map requires distinct,
+     *   <li>{@link Map} or a {@link Map} subclass &rarr; each row becomes a map of column-to-value. A subclass that fixes
+     *       a key or value type converts column names or cells to that type. Distinct names must yield distinct keys.
+     *       For untyped maps nested STRUCT values use the same map type, including immutable and sequenced maps. A bidirectional map requires distinct,
      *       non-null values. A map that rejects a
      *       value, such as a {@code ConcurrentHashMap} or {@code Hashtable} for a {@code NULL} cell, fails the row with
      *       {@link IllegalArgumentException} naming the column.</li>
@@ -4965,7 +5187,8 @@ public class BigQueryExecutor {
      *   <li>{@link FieldValueList} &rarr; each row is returned as the client returned it, without decoding (for a row of one
      *       {@code STRUCT} column, the row itself, not the {@code STRUCT}).</li>
      *   <li>A {@link Collection} subclass &rarr; each row becomes a collection of values in column
-     *       order, subject to that collection's ordering, duplicate and null rules; a value it rejects, such as a {@code NULL}
+     *       order, decoded to the element type if the class binds one. The collection's ordering, duplicate and null rules apply.
+     *       A value it rejects, such as a {@code NULL}
      *       cell for an {@link ArrayBlockingQueue}, {@code ArrayDeque} or {@code TreeSet}, fails the row with
      *       {@link IllegalArgumentException} naming the column. An {@link ArrayBlockingQueue}
      *       has capacity for the row (at least one for an empty row). Copy-on-write lists and sets are populated in bulk.</li>
@@ -5003,7 +5226,8 @@ public class BigQueryExecutor {
      *         the client can report the affected-row count there, so the rows the result holds (none) are read instead
      * @throws IllegalArgumentException if {@code tableResult} is {@code null}, if {@code targetClass} is incompatible with the row width
      *         (see scalar case above), if a row's value count differs from the result schema's field count (except for
-     *         {@code FieldValueList} rows), if a {@code Map} or {@code Collection} row of {@code targetClass} rejects a cell value (see
+     *         {@code FieldValueList} rows), if distinct column names convert to the same map key,
+     *         if a {@code Map} or {@code Collection} row of {@code targetClass} rejects a cell value (see
      *         above), or if the container of a collection or map property of an entity bean {@code targetClass} rejects a decoded
      *         element (see {@link #toEntity(FieldList, FieldValueList, Class)})
      * @throws ArithmeticException if the result has a schema and no DML affected-row count, and its reported row count exceeds
@@ -5702,7 +5926,8 @@ public class BigQueryExecutor {
      *
      * @param targetClass the target class representing the table (used for table name resolution)
      * @param whereClause the condition specifying which records to delete; must not be {@code null}
-     *                    (a {@code null} condition is rejected with {@link IllegalArgumentException})
+     *                    (a {@code null} condition is rejected with {@link IllegalArgumentException}).
+     *                    An {@code and} without conditions matches every row, so it deletes all records
      * @return the TableResult containing execution statistics including number of rows affected
      * @throws IllegalArgumentException if {@code targetClass} is null, if {@code whereClause} is {@code null}, or if {@code whereClause} has a
      *         null operator or is or contains a {@code Criteria}, SQL clause, JOIN, or other non-predicate condition rejected by the SQL builder

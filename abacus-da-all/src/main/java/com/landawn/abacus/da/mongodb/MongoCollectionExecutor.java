@@ -142,6 +142,9 @@ import com.mongodb.client.result.UpdateResult;
  * A record's non-null {@code id} component has no setter and keeps its own field name. MongoDB can then
  * have a separate {@code _id} for that document. See {@link MongoDBBase#toDocument(Object)}.</p>
  *
+ * <p>Dataset queries reject null or duplicate column names before calling the driver, even when
+ * {@code count} is zero. A null or empty selection requests all fields.</p>
+ *
  * <p>For named Dataset projections of bean rows, ordinary columns use the converted Java properties.
  * An exact Java property name takes priority over a declared {@code @Column} name, and an exact
  * column name takes priority over a case variant. The {@code _id} column uses the mapped identifier
@@ -2407,7 +2410,7 @@ public final class MongoCollectionExecutor {
         N.checkArgNotNegative(count, cs.count);
         MongoDBBase.checkResultClass(rowType);
 
-        // A duplicated column is invalid even for an empty result. Reject it before opening a cursor.
+        // Null and duplicate names are invalid even for an empty result.
         final List<String> names = MongoDBBase.validatedColumns(selectPropNames);
 
         return readDataset(query(names, filter, sort, offset, count), names, rowType);
@@ -2472,6 +2475,8 @@ public final class MongoCollectionExecutor {
      *         {@link #query(Collection, Bson, Bson, Class)} to keep the selected columns)
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null or is not a supported row type (such as
      *         {@code String}, {@code MutableInt} or {@code Pair}), or if a returned document cannot be converted to a bean {@code rowType}, or if
+     *         {@code rowType} is a Map or {@link Document} class and documents are returned but none of them holds a field (a projection that
+     *         excludes {@code _id} leaves an empty document for a match that has none of the projected fields), or if
      *         {@code rowType} is a single-value class and a returned document holds more than one field (including {@code _id} alongside another field) or a field other
      *         than the one column's, or documents are returned and none of them holds a field, or a value cannot be converted to it (thrown
      *         once the documents are fetched; see {@linkplain MongoCollectionExecutor##single-value-rows Single-Value Dataset Row Types})
@@ -2522,7 +2527,9 @@ public final class MongoCollectionExecutor {
      *         {@link #query(Collection, Bson, Bson, int, int, Class)} to keep the selected columns)
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if {@code
      *         rowType} is null or is not a supported row type (such as {@code String}, {@code MutableInt} or {@code Pair}), or if a returned
-     *         document cannot be converted to a bean {@code rowType}, or if {@code rowType} is a single-value class and a returned document
+     *         document cannot be converted to a bean {@code rowType}, or if {@code rowType} is a Map or {@link Document} class and documents
+     *         are returned but none of them holds a field (a projection that excludes {@code _id} leaves an empty document for a match that
+     *         has none of the projected fields), or if {@code rowType} is a single-value class and a returned document
      *         holds more than one field (including {@code _id} alongside another field) or a field other than the one column's, or documents are returned and none of
      *         them holds a field, or a value cannot be converted to it (thrown once the documents are fetched; see
      *         {@linkplain MongoCollectionExecutor##single-value-rows Single-Value Dataset Row Types})
@@ -2945,7 +2952,8 @@ public final class MongoCollectionExecutor {
      *
      * <p>For a single-value {@code rowType}, each document's sole non-{@code _id} field is converted; a document
      * that has only its {@code _id} (for example because it lacks the projected field) has its {@code _id}
-     * converted instead. Use {@link #stream(Collection, Bson, Bson, Class)} to get {@code null} for a missing field.</p>
+     * converted instead. Use {@link #stream(Collection, Bson, Bson, Class)} to get {@code null} (or the default, such as
+     * {@code 0}, for a primitive or holder type) for a missing field.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2985,8 +2993,8 @@ public final class MongoCollectionExecutor {
      *
      * <p>For a single-value {@code rowType}, each document's sole non-{@code _id} field is converted; a document
      * that has only its {@code _id} (for example because it lacks the projected field) has its {@code _id}
-     * converted instead. Use {@link #stream(Collection, Bson, Bson, int, int, Class)} to get {@code null} for a
-     * missing field.</p>
+     * converted instead. Use {@link #stream(Collection, Bson, Bson, int, int, Class)} to get {@code null} (or the
+     * default, such as {@code 0}, for a primitive or holder type) for a missing field.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

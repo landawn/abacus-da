@@ -536,6 +536,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      * @param keyName the non-null, non-empty name of the key attribute (usually the partition key)
      * @param value the non-null, non-empty scalar key value; DynamoDB keys support String, Number,
      *              and binary values only (binary as a {@link ByteBuffer}: an array, a {@code byte[]} included, is rejected).
+     *              {@code Boolean} values and non-finite numbers are rejected even inside nested wrappers or primitive optionals.
      *              A supplied {@link AttributeValue}, including one inside an {@code Optional}, {@code Nullable} or {@code Holder},
      *              is used directly and must set exactly one of {@code S}, {@code N} or {@code B} and no other member.
      * @return a Map containing the single key-value pair as AttributeValue, never null
@@ -1152,7 +1153,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
 
         // Unwrap value wrappers (Optional, Nullable, Holder) so wrapped collections, maps, arrays, and booleans
         // are rejected just like bare non-key values instead of being stringified into S keys.
-        final Object unwrapped = ValueWrappers.unwrap(value);
+        final Object unwrapped = unwrapKey(value);
         if (unwrapped != null) {
             N.checkArgument(!(unwrapped instanceof Collection) && !(unwrapped instanceof Map) && !unwrapped.getClass().isArray(),
                     "DynamoDB key attribute '%s' must be scalar, not %s", keyName, ClassUtil.getCanonicalClassName(unwrapped.getClass()));
@@ -1170,7 +1171,9 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
                                 && attrVal.getBS() == null && attrVal.getL() == null && attrVal.getM() == null,
                         "DynamoDB key attribute '%s' must contain exactly one S, N or B member", keyName);
             }
-            if (Strings.isNotEmpty(attrVal.getS()) || isDecimalNumberText(attrVal.getN()) || attrVal.getB() != null && attrVal.getB().hasRemaining()) {
+            // A wrapped number is encoded as S. Reject non-finite numbers without rejecting the literal string "NaN".
+            if (Strings.isNotEmpty(attrVal.getS()) && !(unwrapped instanceof Number && isNonFiniteNumberText(attrVal.getS()))
+                    || isDecimalNumberText(attrVal.getN()) || attrVal.getB() != null && attrVal.getB().hasRemaining()) {
                 return attrVal;
             }
         }
@@ -1584,9 +1587,10 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      * not match a typed container, an object array, or another parameterized type (for example an {@code M} or {@code BOOL} attribute
      * for a {@code List<Long>} property) is converted or rejected instead of being stored unconverted: a collection or array receives it
      * as its single element, read as the element type the way the JSON reader reads a value that is not an array, and other types read
-     * its JSON form through their codec. A binary value for a typed collection or object array becomes its single element when the
-     * elements are binary or untyped and supplies its byte values when they are other scalars, also in directly mapped beans; a binary
-     * value for a typed map, a pair or other parameterized type, or a collection of containers or beans is rejected.</p>
+     * its JSON form through their codec. A binary value for a collection, also a raw one, or an object array becomes its
+     * single element when the elements are binary or untyped and supplies its byte values when they are other scalars, also in
+     * directly mapped beans; a binary value for a typed map, a pair or other parameterized type, or a collection of containers or
+     * beans is rejected.</p>
      *
      * <p>Typed Optional, Nullable, and Holder properties retain their declared contents for native values and serialized text. A
      * {@code NULL} attribute for a Holder of another wrapper yields a Holder of the empty inner wrapper.
@@ -1826,7 +1830,9 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
             // Only reached when every set/list member is null or empty: a fresh empty list, not the SDK's own (see above).
             return new ArrayList<>(0);
         } else if (x.getM() != null) {
-            return new LinkedHashMap<>(0);
+            // An empty map is also the single element of a collection or array of containers, as a non-empty one is above.
+            return elementType != null && isSingletonMapTarget(elementType) ? singletonList(decodeAttribute(x, typed, parent, elementType))
+                    : new LinkedHashMap<>(0);
         } else if (x.getNULL() != null) {
             return x.getNULL();
         } else {
@@ -1915,8 +1921,9 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      * @param <T> the target entity type
      * @param queryResult the QueryResult from a DynamoDB query operation; may be {@code null}. Its items must be non-null
      *                    maps, as the service returns them: a hand-built result holding a {@code null} item is not supported
-     *                    (the SDK v1 result keeps such a null; bean and {@code Map} rows map it to a {@code null} row, every other
-     *                    row type fails with {@code NullPointerException})
+     *                    (the SDK v1 result keeps such a null; bean and {@code Map} rows, and collection classes with a fixed
+     *                    element type other than {@code Object}, map it to a {@code null} row; every other row type fails with
+     *                    {@code NullPointerException})
      * @param targetClass entity class (built as described on {@link #toEntity(Map, Class)}), a {@code Map} class, an object array
      *                    class, a {@code Collection} class, or a single-value type for single-column rows
      * @return list of converted entities from this response page only; empty when the response is
@@ -1946,8 +1953,9 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      * @param <T> the target entity type
      * @param queryResult the QueryResult from a DynamoDB query operation; may be {@code null}. Its items must be non-null
      *                    maps, as the service returns them: a hand-built result holding a {@code null} item is not supported
-     *                    (the SDK v1 result keeps such a null; bean and {@code Map} rows map it to a {@code null} row, every other
-     *                    row type fails with {@code NullPointerException})
+     *                    (the SDK v1 result keeps such a null; bean and {@code Map} rows, and collection classes with a fixed
+     *                    element type other than {@code Object}, map it to a {@code null} row; every other row type fails with
+     *                    {@code NullPointerException})
      * @param offset number of items to skip from the beginning
      * @param count maximum number of items to return
      * @param targetClass entity class (built as described on {@link #toEntity(Map, Class)}), a {@code Map} class, an object array
@@ -1986,8 +1994,9 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      * @param <T> the target entity type
      * @param scanResult the ScanResult from a DynamoDB scan operation; may be {@code null}. Its items must be non-null
      *                   maps, as the service returns them: a hand-built result holding a {@code null} item is not supported
-     *                   (the SDK v1 result keeps such a null; bean and {@code Map} rows map it to a {@code null} row, every other
-     *                   row type fails with {@code NullPointerException})
+     *                   (the SDK v1 result keeps such a null; bean and {@code Map} rows, and collection classes with a fixed
+     *                   element type other than {@code Object}, map it to a {@code null} row; every other row type fails with
+     *                   {@code NullPointerException})
      * @param targetClass entity class (built as described on {@link #toEntity(Map, Class)}), a {@code Map} class, an object array
      *                    class, a {@code Collection} class, or a single-value type for single-column rows
      * @return list of converted entities from this response page only; empty when the response is
@@ -2017,8 +2026,9 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      * @param <T> the target entity type
      * @param scanResult the ScanResult from a DynamoDB scan operation; may be {@code null}. Its items must be non-null
      *                   maps, as the service returns them: a hand-built result holding a {@code null} item is not supported
-     *                   (the SDK v1 result keeps such a null; bean and {@code Map} rows map it to a {@code null} row, every other
-     *                   row type fails with {@code NullPointerException})
+     *                   (the SDK v1 result keeps such a null; bean and {@code Map} rows, and collection classes with a fixed
+     *                   element type other than {@code Object}, map it to a {@code null} row; every other row type fails with
+     *                   {@code NullPointerException})
      * @param offset number of items to skip from the beginning
      * @param count maximum number of items to return
      * @param targetClass entity class (built as described on {@link #toEntity(Map, Class)}), a {@code Map} class, an object array
@@ -3366,7 +3376,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      * of the specified target class. The stream automatically handles DynamoDB pagination and converts
      * each item to the target type using the same mapping rules as other query methods. Unlike
      * {@link #list(QueryRequest, Class)} and {@link #query(QueryRequest, Class)}, which return a single page when the request
-     * sets {@code exclusiveStartKey}, the stream only starts from that key and still continues to the last page; a
+     * sets a non-empty {@code exclusiveStartKey}, the stream only starts from that key and still continues to the last page; a
      * {@code Limit} on the request is the page size, not a cap on the streamed rows (use {@code Stream.limit} for that).</p>
      *
      * <p><strong>Stream Benefits:</strong></p>
@@ -4664,7 +4674,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          * @throws IllegalArgumentException if no item can be read into this mapper's entity class (see {@link Mapper})
          * @see #scan(ScanRequest)
          */
-        public Stream<T> scan(final List<String> attributesToGet) {
+        public Stream<T> scan(final List<String> attributesToGet) throws IllegalArgumentException {
             return dynamoDBExecutor.scan(tableName, attributesToGet, mapping.readTargetClass());
         }
 
@@ -4696,7 +4706,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          * @throws IllegalArgumentException if no item can be read into this mapper's entity class (see {@link Mapper})
          * @see #scan(ScanRequest)
          */
-        public Stream<T> scan(final Map<String, Condition> scanFilter) {
+        public Stream<T> scan(final Map<String, Condition> scanFilter) throws IllegalArgumentException {
             return dynamoDBExecutor.scan(tableName, scanFilter, mapping.readTargetClass());
         }
 
@@ -4733,7 +4743,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          * @throws IllegalArgumentException if no item can be read into this mapper's entity class (see {@link Mapper})
          * @see #scan(ScanRequest)
          */
-        public Stream<T> scan(final List<String> attributesToGet, final Map<String, Condition> scanFilter) {
+        public Stream<T> scan(final List<String> attributesToGet, final Map<String, Condition> scanFilter) throws IllegalArgumentException {
             return dynamoDBExecutor.scan(tableName, attributesToGet, scanFilter, mapping.readTargetClass());
         }
 

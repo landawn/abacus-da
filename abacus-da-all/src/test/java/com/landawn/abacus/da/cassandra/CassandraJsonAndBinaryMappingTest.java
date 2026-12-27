@@ -38,11 +38,13 @@ import java.util.Set;
 import java.util.TreeMap;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 
 import com.datastax.oss.driver.api.core.ProtocolVersion;
 import com.datastax.oss.driver.api.core.cql.ColumnDefinitions;
 import com.datastax.oss.driver.api.core.cql.ResultSet;
 import com.datastax.oss.driver.api.core.cql.Row;
+import com.datastax.oss.driver.api.core.data.CqlDuration;
 import com.datastax.oss.driver.api.core.data.CqlVector;
 import com.datastax.oss.driver.api.core.type.DataTypes;
 import com.datastax.oss.driver.internal.core.type.codec.registry.DefaultCodecRegistry;
@@ -83,6 +85,30 @@ class CassandraJsonAndBinaryMappingTest {
 
         assertEquals("ByteBuffer(pos=0, [])", describe(readTexts("", "bb").get("bb")));
         assertThrows(IllegalArgumentException.class, () -> readTexts("not base64!", "bb"));
+    }
+
+    @Test
+    void valuesWithoutABlobFormAreRejectedForByteBufferTargetsAcrossDrivers() {
+        // The text of each value is valid base64, which must not make it a blob.
+        for (final Object value : List.of(1234, 12345678L, true, new BigDecimal("1234"), CqlDuration.newInstance(0, 0, 3_600_000_000_000L))) {
+            for (final String name : List.of("bb", "obb", "lbb", "sbb", "mbb")) {
+                final Object cell = "lbb".equals(name) ? List.of(value) : "sbb".equals(name) ? Set.of(value) : "mbb".equals(name) ? Map.of(value, "v") : value;
+                final ColumnDefinitions defs = definitions(name);
+                final com.datastax.driver.core.Row v3 = v3Row(new String[] { name }, cell);
+                assertNoBlobForm(() -> CassandraExecutor.toEntity(row(defs, cell), Texts.class));
+                assertNoBlobForm(() -> CassandraExecutor.extractData(resultSet(defs, row(defs, cell)), Texts.class));
+                assertNoBlobForm(() -> com.landawn.abacus.da.cassandra.v3.CassandraExecutor.toEntity(v3, Texts.class));
+                assertNoBlobForm(() -> com.landawn.abacus.da.cassandra.v3.CassandraExecutor.extractData(v3Result(v3), Texts.class));
+            }
+
+            final ColumnDefinitions one = definitions("c");
+            assertNoBlobForm(() -> CassandraExecutor.toList(resultSet(one, row(one, value)), ByteBuffer.class));
+            assertNoBlobForm(() -> com.landawn.abacus.da.cassandra.v3.CassandraExecutor.toList(v3Result(v3Row(new String[] { "c" }, value)), ByteBuffer.class));
+        }
+
+        // A null and a blob a codec decoded as byte[] are read as before.
+        assertEquals("null", describe(readTexts(null, "bb").get("bb")));
+        assertEquals("ByteBuffer(pos=0, [65, 66])", describe(readTexts(new byte[] { 65, 66 }, "bb").get("bb")));
     }
 
     @Test
@@ -605,6 +631,11 @@ class CassandraJsonAndBinaryMappingTest {
             result.put(name, fromEntity);
         }
         return result;
+    }
+
+    private static void assertNoBlobForm(final Executable read) {
+        final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, read);
+        assertTrue(e.getMessage().endsWith(" to java.nio.ByteBuffer: the value has no blob form"), e.getMessage());
     }
 
     private static String describe(final Object value) {

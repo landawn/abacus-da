@@ -1166,6 +1166,28 @@ class CassandraRowMappingTest {
     }
 
     @Test
+    void singleValueOfAnArrayRowComponentIsConvertedLikeAPropertyOfThatArray() throws Exception {
+        final LocalTime time = LocalTime.of(1, 2, 3, 456_789_012);
+        final Date timestamp = Date.from(Instant.parse("2020-01-02T03:04:05.678Z"));
+        final Object[][] cells = { { DataType.time(), time.toNanoOfDay(), new LocalTime[] { time } },
+                { DataType.time(), time.toNanoOfDay(), new String[] { "01:02:03.456789012" } }, { DataType.bigint(), 12L, new Long[] { 12L } },
+                { DataType.date(), com.datastax.driver.core.LocalDate.fromYearMonthDay(2020, 1, 2),
+                        new LocalDateTime[] { LocalDateTime.of(2020, 1, 2, 0, 0) } },
+                { DataType.timestamp(), timestamp, new String[] { "2020-01-02T03:04:05.678Z" } },
+                { DataType.inet(), InetAddress.getByAddress(new byte[] { 127, 0, 0, 1 }), new String[] { "127.0.0.1" } },
+                { DataType.blob(), new byte[] { 65, 66 }, new ByteBuffer[] { ByteBuffer.wrap(new byte[] { 65, 66 }) } },
+                { DataType.blob(), new byte[] { 65, 66 }, new String[] { "QUI=" } }, { DataType.text(), "[1, 2]", new Integer[] { 1, 2 } } };
+
+        for (final Object[] cell : cells) {
+            final Row row = row(new String[] { "c" }, cell[1]);
+            when(row.getColumnDefinitions().getType(0)).thenReturn((DataType) cell[0]);
+            final Object[] expected = (Object[]) cell[2];
+            final Object[] read = (Object[]) CassandraExecutor.toList(result(row), expected.getClass().arrayType()).getFirst();
+            assertArrayEquals(expected, (Object[]) read[0], () -> cell[0] + " as " + expected.getClass().getSimpleName());
+        }
+    }
+
+    @Test
     void aCodecSuppliedBlobKeepsItsArrayDimensionEvenWhenEmpty() {
         for (final byte[] bytes : List.of(new byte[] { 65, 66 }, new byte[0])) {
             final Row row = row(new String[] { "blob" }, (Object) bytes);
@@ -1192,7 +1214,8 @@ class CassandraRowMappingTest {
         when(row.getColumnDefinitions().getType(0)).thenReturn(DataType.list(DataType.blob()));
         final ResultSet rows = result(row);
         assertArrayEquals(new String[] { "QUI=" }, CassandraExecutor.toList(rows, String[][].class).getFirst()[0]);
-        for (final Class<?> type : List.of(Integer[][].class, BigDecimal[][].class, Date[][].class, Instant[][].class)) {
+        for (final Class<?> type : List.of(Integer[][].class, BigDecimal[][].class, Date[][].class, Instant[][].class, int[][].class, long[][].class,
+                byte[][].class)) {
             assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.toList(rows, type), type::getSimpleName);
         }
     }

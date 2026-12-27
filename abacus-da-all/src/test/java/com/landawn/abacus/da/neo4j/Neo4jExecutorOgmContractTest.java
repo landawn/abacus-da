@@ -10,6 +10,7 @@ import static com.landawn.abacus.da.neo4j.Neo4jOgmTestFixtures.scalarRow;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -19,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -36,10 +38,12 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.neo4j.ogm.annotation.EndNode;
 import org.neo4j.ogm.annotation.GeneratedValue;
 import org.neo4j.ogm.annotation.Id;
@@ -48,14 +52,17 @@ import org.neo4j.ogm.annotation.NodeEntity;
 import org.neo4j.ogm.annotation.Property;
 import org.neo4j.ogm.annotation.RelationshipEntity;
 import org.neo4j.ogm.annotation.StartNode;
+import org.neo4j.ogm.annotation.typeconversion.Convert;
 import org.neo4j.ogm.context.MappedRelationship;
 import org.neo4j.ogm.context.MappingContext;
 import org.neo4j.ogm.cypher.BooleanOperator;
 import org.neo4j.ogm.cypher.ComparisonOperator;
 import org.neo4j.ogm.cypher.Filter;
 import org.neo4j.ogm.cypher.Filters;
+import org.neo4j.ogm.cypher.query.Pagination;
 import org.neo4j.ogm.cypher.query.SortOrder;
 import org.neo4j.ogm.driver.Driver;
+import org.neo4j.ogm.exception.core.InvalidDepthException;
 import org.neo4j.ogm.exception.core.MappingException;
 import org.neo4j.ogm.metadata.MetaData;
 import org.neo4j.ogm.model.GraphModel;
@@ -73,6 +80,7 @@ import org.neo4j.ogm.session.SessionFactory;
 import org.neo4j.ogm.session.event.Event;
 import org.neo4j.ogm.session.event.EventListener;
 import org.neo4j.ogm.session.event.EventListenerAdapter;
+import org.neo4j.ogm.typeconversion.UuidStringConverter;
 
 import com.landawn.abacus.da.neo4j.Neo4jOgmTestFixtures.Adoption;
 import com.landawn.abacus.da.neo4j.Neo4jOgmTestFixtures.NativeIdNode;
@@ -101,6 +109,7 @@ public class Neo4jExecutorOgmContractTest {
     private final List<Statement> savedStatements = new ArrayList<>();
     private final List<String> countStatements = new ArrayList<>();
     private final List<String> loadStatements = new ArrayList<>();
+    private final List<Map<String, Object>> loadParameters = new ArrayList<>();
     private Driver driver;
     private Request request;
 
@@ -274,6 +283,260 @@ public class Neo4jExecutorOgmContractTest {
         final List<Long> loadedIds = tagged.loadAll(TaggedNativeNode.class, List.of(9L, 7L), new SortOrder()).stream().map(n -> n.id).toList();
 
         assertEquals(List.of(9L, 7L), loadedIds);
+    }
+
+    @Test
+    public void sortNamesOfLoadsByIdsAndObjectsAreResolvedAndQuoted() {
+        captureLoadStatements();
+        final Neo4jExecutor executor = new Neo4jExecutor(petFactory());
+        final List<Long> ids = List.of(1L, 2L);
+        final List<Owner> owners = List.of(withId(new Owner(), 1L), withId(new Owner(), 2L));
+        final SortOrder byTitle = new SortOrder().add("title");
+        final Pagination page = new Pagination(0, 2);
+
+        for (final Executable sorted : List.<Executable> of(() -> executor.loadAll(Owner.class, ids, byTitle),
+                () -> executor.loadAll(Owner.class, ids, byTitle, 0), () -> executor.loadAll(owners, byTitle), () -> executor.loadAll(owners, byTitle, 0))) {
+            assertEquals("ORDER BY n.`owner_title`", orderByOf(sorted));
+        }
+        for (final Executable paged : List.<Executable> of(() -> executor.loadAll(Owner.class, ids, byTitle, page),
+                () -> executor.loadAll(Owner.class, ids, byTitle, page, 0), () -> executor.loadAll(owners, byTitle, page),
+                () -> executor.loadAll(owners, byTitle, page, 0))) {
+            assertEquals("ORDER BY n.`owner_title` SKIP 0 LIMIT 2", orderByOf(paged));
+        }
+        assertEquals("ORDER BY r0.`adoption_title`", orderByOf(() -> executor.loadAll(Adoption.class, ids, byTitle)));
+        assertEquals("ORDER BY r0.`adoption_title`", orderByOf(() -> executor.loadAll(List.of(withId(new Adoption(), 1L)), byTitle)));
+
+        assertEquals("title", byTitle.sortClauses().getFirst().getProperties()[0], "the caller's sort order must not be modified");
+    }
+
+    @Test
+    public void loadsByIdsAndObjectsSortLikeClassBasedLoads() {
+        captureLoadStatements();
+        final Neo4jExecutor executor = new Neo4jExecutor(petFactory());
+        final List<SortOrder> orders = new ArrayList<>();
+        for (final String name : List.of("age", "title", "TITLE", "NAME", "pet_title", "first name", "`first name`", "nickname", "a`b", "location.x")) {
+            orders.add(new SortOrder().add(name));
+        }
+        orders.add(new SortOrder(SortOrder.Direction.DESC, "title", "age").add("name", true).add(SortOrder.Direction.DESC, true, "nickname"));
+
+        for (final SortOrder order : orders) {
+            final String expected = orderByOf(() -> executor.loadAll(Pet.class, order));
+
+            assertEquals(expected, orderByOf(() -> executor.loadAll(Pet.class, List.of(1L), order)));
+            assertEquals(expected, orderByOf(() -> executor.loadAll(List.of(withId(new Pet(), 1L)), order)));
+        }
+        assertTrue(loadStatements.getLast().contains(" ORDER BY n.`pet_title` DESC,n.`age` DESC,toLower(n.`name`),toLower(n.`pet``name`) DESC "),
+                loadStatements::getLast);
+    }
+
+    @Test
+    public void sortNameCannotLeaveItsQuotes() {
+        captureLoadStatements();
+        final Neo4jExecutor executor = new Neo4jExecutor(petFactory());
+        final Map<String, String> quoted = new LinkedHashMap<>();
+        quoted.put("x` DESC LIMIT 0 //", "`x`` DESC LIMIT 0 //`");
+        quoted.put("\\` x", "`\\`` x`");
+        // Neo4j decodes Unicode escapes before it looks for quotes, so the backslash of an escaped backtick must be encoded itself.
+        quoted.put("x\\u0060 DESC", "`x\\u005Cu0060 DESC`");
+        quoted.put("x\\\\uu0060 DESC", "`x\\u005C\\u005Cuu0060 DESC`");
+
+        quoted.forEach((name, expected) -> {
+            final SortOrder order = new SortOrder().add(name);
+            assertEquals("ORDER BY n." + expected, orderByOf(() -> executor.loadAll(Owner.class, List.of(1L), order)));
+            assertEquals("ORDER BY n." + expected, orderByOf(() -> executor.loadAll(List.of(withId(new Owner(), 1L)), order)));
+        });
+    }
+
+    // ---- loadAll by objects below a superclass that Neo4j-OGM cannot load them by ----
+
+    @Test
+    public void objectsBelowAnUnlabelledSuperclassAreLoadedLikeTheirIds() {
+        captureLoadStatements();
+        final Neo4jExecutor executor = reloadExecutor();
+        final List<Author> authors = List.of(withId(new Author(), 2L), withId(new Author(), 1L));
+        final List<Long> ids = List.of(2L, 1L);
+        final SortOrder byName = new SortOrder().add("name");
+        final Pagination page = new Pagination(1, 2);
+        final Map<Executable, Executable> loads = new LinkedHashMap<>();
+        loads.put(() -> executor.loadAll(authors), () -> executor.loadAll(Author.class, ids));
+        loads.put(() -> executor.loadAll(authors, 0), () -> executor.loadAll(Author.class, ids, 0));
+        loads.put(() -> executor.loadAll(authors, byName), () -> executor.loadAll(Author.class, ids, byName));
+        loads.put(() -> executor.loadAll(authors, byName, 0), () -> executor.loadAll(Author.class, ids, byName, 0));
+        loads.put(() -> executor.loadAll(authors, page), () -> executor.loadAll(Author.class, ids, page));
+        loads.put(() -> executor.loadAll(authors, page, 0), () -> executor.loadAll(Author.class, ids, page, 0));
+        loads.put(() -> executor.loadAll(authors, byName, page), () -> executor.loadAll(Author.class, ids, byName, page));
+        loads.put(() -> executor.loadAll(authors, byName, page, 0), () -> executor.loadAll(Author.class, ids, byName, page, 0));
+
+        loads.forEach((byObjects, byIds) -> assertEquals(queryOf(byIds), queryOf(byObjects)));
+
+        assertTrue(queryOf(() -> executor.loadAll(authors, byName, page, 0)).contains("ORDER BY n.`author_name` SKIP 2 LIMIT 2"), loadStatements::getLast);
+        assertEquals(queryOf(() -> executor.loadAll(KeyedAuthor.class, List.of("a", "b"))),
+                queryOf(() -> executor.loadAll(List.of(new KeyedAuthor("a"), new KeyedAuthor(null), new KeyedAuthor("b")))));
+    }
+
+    @Test
+    public void objectsBelowAnUnlabelledSuperclassAreReturnedInTheirOrder() {
+        when(request.execute(any(GraphModelRequest.class))).thenAnswer(invocation -> responseOf(graphRow(nodeModel(1L, Map.of("author_name", "one"), "Author")),
+                graphRow(nodeModel(2L, Map.of("author_name", "two"), "Author"))));
+        final Author stale = withId(new Author(), 2L);
+
+        final Collection<Author> loaded = reloadExecutor().loadAll(List.of(stale, withId(new Author(), 1L)));
+
+        assertEquals(List.of("two", "one"), loaded.stream().map(it -> it.name).toList());
+        assertNull(stale.name, "the given object must not be modified");
+    }
+
+    @Test
+    public void objectsOfSeveralClassesAreLoadedByTheirNearestLabelledSuperclass() {
+        captureLoadStatements();
+        final Neo4jExecutor executor = reloadExecutor();
+        final List<Identified> publications = List.of(withId(new Book(), 1L), withId(new Article(), 2L));
+
+        assertEquals(queryOf(() -> executor.loadAll(Publication.class, List.of(1L, 2L))), queryOf(() -> executor.loadAll(publications)));
+        assertEquals(queryOf(() -> executor.loadAll(Book.class, List.of(1L, 2L))),
+                queryOf(() -> executor.loadAll(List.of(withId(new Novel(), 1L), withId(new Book(), 2L)))));
+
+        // Without strict querying, Neo4j-OGM looks labels up in another way.
+        final Neo4jExecutor lenientExecutor = new Neo4jExecutor(
+                new SessionFactory(driver, false, Publication.class.getName(), Book.class.getName(), Article.class.getName()));
+        assertEquals(queryOf(() -> lenientExecutor.loadAll(Publication.class, List.of(1L, 2L))), queryOf(() -> lenientExecutor.loadAll(publications)));
+    }
+
+    @Test
+    public void objectsWhoseSuperclassesHaveNoIdAreLoadedByTheClassThatDeclaresIt() {
+        captureLoadStatements();
+        final Neo4jExecutor executor = reloadExecutor();
+        final OwnId ownId = new OwnId();
+        ownId.id = 1L;
+        final LabelledOwnId labelled = new LabelledOwnId();
+        labelled.id = 1L;
+
+        assertEquals(queryOf(() -> executor.loadAll(OwnId.class, List.of(1L))), queryOf(() -> executor.loadAll(List.of(ownId))));
+        assertEquals(queryOf(() -> executor.loadAll(LabelledOwnId.class, List.of(1L))), queryOf(() -> executor.loadAll(List.of(labelled))));
+    }
+
+    @Test
+    public void convertedIdsOfReloadedObjectsAreSentConverted() {
+        captureLoadStatements();
+        final Neo4jExecutor executor = reloadExecutor();
+        final UUID id = new UUID(1, 2);
+        final Token token = new Token();
+        token.id = id;
+
+        final String query = queryOf(() -> executor.loadAll(List.of(token)));
+
+        assertEquals(queryOf(() -> executor.loadAll(Token.class, List.of(id))), query);
+        assertEquals("{ids=[" + id + "]}", loadParameters.getFirst().toString());
+        assertInstanceOf(String.class, ((Collection<?>) loadParameters.getFirst().get("ids")).iterator().next());
+    }
+
+    @Test
+    public void reloadedRelationshipsNeedAPositiveDepth() {
+        final Neo4jExecutor executor = reloadExecutor();
+        final List<Wrote> wrote = List.of(withId(new Wrote(), 1L));
+
+        assertThrows(InvalidDepthException.class, () -> executor.loadAll(wrote, 0));
+        assertThrows(IllegalArgumentException.class, () -> executor.loadAll(wrote, -1));
+        verifyNoInteractions(request);
+    }
+
+    @Test
+    public void anUnannotatedSubclassOfARelationshipEntityIsNotLoadedAsARelationship() {
+        final Neo4jExecutor executor = reloadExecutor();
+        final Related relationship = new Related();
+        relationship.id = 1L;
+        final RelatedNode node = new RelatedNode();
+        node.id = 1L;
+
+        assertThrows(MappingException.class, () -> executor.loadAll(List.of(withId(new Wrote(), 1L), withId(new Rewrote(), 2L))));
+        // Even when the root has both a type and an ID, its relationship query cannot load a node with the same ID.
+        assertThrows(MappingException.class, () -> executor.loadAll(List.of(relationship, node)));
+        assertThrows(MappingException.class, () -> executor.loadAll(List.of(node, relationship)));
+        verifyNoInteractions(request);
+    }
+
+    @Test
+    public void nodeBelowARelationshipRootIsReloadedByItsNodeLabels() {
+        captureLoadStatements();
+        final Neo4jExecutor executor = reloadExecutor();
+        final RelatedNode node = new RelatedNode();
+        node.id = 1L;
+
+        assertEquals(queryOf(() -> executor.loadAll(RelatedNode.class, List.of(1L))), queryOf(() -> executor.loadAll(List.of(node))));
+        // A node can be reloaded at depth zero, which a relationship query would reject.
+        assertEquals(queryOf(() -> executor.loadAll(RelatedNode.class, List.of(1L), 0)), queryOf(() -> executor.loadAll(List.of(node), 0)));
+    }
+
+    @Test
+    public void objectsWithoutACommonLabelAreRejectedInsteadOfNotFound() {
+        final Neo4jExecutor executor = reloadExecutor();
+        final List<Identified> mixed = List.of(withId(new Author(), 1L), withId(new Book(), 2L));
+
+        for (final Executable load : List.<Executable> of(() -> executor.loadAll(mixed), () -> executor.loadAll(mixed, new SortOrder().add("name")))) {
+            assertTrue(assertThrows(MappingException.class, load).getMessage().contains(Author.class.getName() + ", " + Book.class.getName()));
+        }
+        verifyNoInteractions(request);
+    }
+
+    @Test
+    public void relationshipsBelowASuperclassOfAnotherTypeAreLoadedByTheirOwnType() {
+        captureLoadStatements();
+        final Neo4jExecutor executor = reloadExecutor();
+        final List<Long> ids = List.of(1L, 2L);
+
+        // The topmost superclass has no type.
+        assertEquals(queryOf(() -> executor.loadAll(Wrote.class, ids)),
+                queryOf(() -> executor.loadAll(List.of(withId(new Wrote(), 1L), withId(new Wrote(), 2L)))));
+        // The topmost superclass has the type RELATED.
+        assertEquals(queryOf(() -> executor.loadAll(Cites.class, ids)), queryOf(() -> executor.loadAll(List.of(cites(1L), cites(2L)))));
+        assertTrue(loadStatements.getLast().contains(":`CITES`"), loadStatements::getLast);
+        // Neo4j-OGM finds the object of type RELATED, so its own query is kept.
+        final Related related = new Related();
+        related.id = 1L;
+        assertEquals(queryOf(() -> executor.loadAll(Related.class, ids)), queryOf(() -> executor.loadAll(List.of(related, cites(2L)))));
+    }
+
+    @Test
+    public void objectsThatNeo4jOgmRejectsAreStillRejectedByIt() {
+        final Neo4jExecutor executor = reloadExecutor();
+
+        assertTrue(assertThrows(MappingException.class, () -> executor.loadAll(List.<Object> of(withId(new Author(), 1L), new KeyedAuthor("a")))).getMessage()
+                .startsWith("Can't find single supertype"));
+        assertThrows(NullPointerException.class, () -> executor.loadAll(Arrays.asList(withId(new Author(), 1L), null)));
+        verifyNoInteractions(request);
+    }
+
+    @Test
+    public void sortNameOfLoadByObjectsIsLookedUpInClassesOfObjects() {
+        captureLoadStatements();
+        final Neo4jExecutor executor = new Neo4jExecutor(new SessionFactory(driver, Ranked.class.getName(), RankedByTitle.class.getName()));
+        final List<Ranked> ranked = List.of(withId(new Ranked(), 1L), withId(new RankedByTitle(), 2L));
+
+        assertEquals("ORDER BY n.`ranked_title`", orderByOf(() -> executor.loadAll(ranked, new SortOrder().add("title"))));
+        // The class the load is given has no such field, so the name is taken as stored.
+        assertEquals("ORDER BY n.`title`", orderByOf(() -> executor.loadAll(Ranked.class, List.of(1L), new SortOrder().add("title"))));
+    }
+
+    @Test
+    public void sortOrderThatCannotBeResolvedIsPassedOnAsItIs() {
+        final Neo4jExecutor executor = new Neo4jExecutor(petFactory());
+        final SortOrder byTitle = new SortOrder().add("title");
+        final List<Long> ids = List.of(1L);
+        final List<Owner> none = List.of();
+        assertAll(() -> assertThrows(NullPointerException.class, () -> executor.loadAll(Owner.class, ids, (SortOrder) null)),
+                () -> assertThrows(NullPointerException.class, () -> executor.loadAll(List.of(withId(new Owner(), 1L)), (SortOrder) null)),
+                () -> assertTrue(executor.loadAll(Object.class, ids, byTitle).isEmpty()), () -> assertSame(none, executor.loadAll(none, byTitle)),
+                () -> assertNull(executor.loadAll((Collection<Owner>) null, byTitle)), () -> verifyNoInteractions(request));
+
+        final SessionFactory factory = mock(SessionFactory.class);
+        final Session session = mock(Session.class);
+        when(factory.openSession()).thenReturn(session);
+        final List<Owner> owners = List.of(new Owner());
+        final Neo4jExecutor custom = new Neo4jExecutor(factory);
+        custom.loadAll(Owner.class, ids, byTitle);
+        custom.loadAll(owners, byTitle);
+        verify(session).loadAll(eq(Owner.class), same(ids), same(byTitle));
+        verify(session).loadAll(same(owners), same(byTitle));
     }
 
     // ---- save ----
@@ -684,6 +947,41 @@ public class Neo4jExecutorOgmContractTest {
         });
     }
 
+    private void captureLoadStatements() {
+        when(request.execute(any(GraphModelRequest.class))).thenAnswer(invocation -> {
+            loadStatements.add(invocation.<GraphModelRequest> getArgument(0).getStatement());
+            loadParameters.add(invocation.<GraphModelRequest> getArgument(0).getParameters());
+            throw new StopException("captured");
+        });
+        when(request.execute(any(GraphRowListModelRequest.class))).thenAnswer(invocation -> {
+            loadStatements.add(invocation.<GraphRowListModelRequest> getArgument(0).getStatement());
+            loadParameters.add(invocation.<GraphRowListModelRequest> getArgument(0).getParameters());
+            throw new StopException("captured");
+        });
+    }
+
+    private Neo4jExecutor reloadExecutor() {
+        return new Neo4jExecutor(new SessionFactory(driver, Author.class.getName(), KeyedAuthor.class.getName(), Publication.class.getName(),
+                Book.class.getName(), Novel.class.getName(), Article.class.getName(), Wrote.class.getName(), Related.class.getName(), Cites.class.getName(),
+                RelatedNode.class.getName(), Rewrote.class.getName(), OwnId.class.getName(), LabelledOwnId.class.getName(), Token.class.getName()));
+    }
+
+    /** The query that the load sends, with its parameters. */
+    private String queryOf(final Executable load) {
+        final int sent = loadStatements.size();
+        assertThrows(StopException.class, load);
+        assertEquals(sent + 1, loadStatements.size());
+        return loadStatements.getLast() + loadParameters.getLast();
+    }
+
+    /** The ORDER BY clause that the load sends, with the paging behind it. */
+    private String orderByOf(final Executable load) {
+        assertThrows(StopException.class, load);
+        final String statement = loadStatements.getLast();
+        final int start = statement.indexOf("ORDER BY ");
+        return statement.substring(start, statement.indexOf(" RETURN ", start));
+    }
+
     private void answerLoadsWith(final NodeModel node) {
         when(request.execute(any(GraphModelRequest.class))).thenAnswer(invocation -> responseOf(graphRow(node)));
     }
@@ -767,6 +1065,37 @@ public class Neo4jExecutorOgmContractTest {
         return ids;
     }
 
+    private static Owner withId(final Owner owner, final Long id) {
+        owner.id = id;
+        return owner;
+    }
+
+    private static Pet withId(final Pet pet, final Long id) {
+        pet.id = id;
+        return pet;
+    }
+
+    private static Adoption withId(final Adoption adoption, final Long id) {
+        adoption.id = id;
+        return adoption;
+    }
+
+    private static Ranked withId(final Ranked ranked, final Long id) {
+        ranked.id = id;
+        return ranked;
+    }
+
+    private static <T extends Identified> T withId(final T entity, final Long id) {
+        entity.id = id;
+        return entity;
+    }
+
+    private static Cites cites(final Long id) {
+        final Cites cites = new Cites();
+        cites.id = id;
+        return cites;
+    }
+
     private static TaggedKeyedNode taggedKeyed(final String uuid, final String name) {
         final TaggedKeyedNode node = new TaggedKeyedNode();
         node.uuid = uuid;
@@ -838,6 +1167,125 @@ public class Neo4jExecutorOgmContractTest {
 
         public TaggedNativeNode() {
         }
+    }
+
+    @NodeEntity
+    public static class Ranked {
+        @Id
+        @GeneratedValue
+        Long id;
+    }
+
+    @NodeEntity
+    public static class RankedByTitle extends Ranked {
+        @Property(name = "ranked_title")
+        String title;
+    }
+
+    /** A base class that only holds the ID. It has no label or relationship type. */
+    public abstract static class Identified {
+        @Id
+        @GeneratedValue
+        Long id;
+    }
+
+    @NodeEntity(label = "Author")
+    public static class Author extends Identified {
+        @Property(name = "author_name")
+        String name;
+    }
+
+    public abstract static class Keyed {
+        @Id
+        String uuid;
+    }
+
+    @NodeEntity
+    public static class KeyedAuthor extends Keyed {
+        public KeyedAuthor() {
+        }
+
+        KeyedAuthor(final String uuid) {
+            this.uuid = uuid;
+        }
+    }
+
+    @NodeEntity
+    public abstract static class Publication extends Identified {
+    }
+
+    @NodeEntity
+    public static class Book extends Publication {
+    }
+
+    @NodeEntity
+    public static class Novel extends Book {
+    }
+
+    @NodeEntity
+    public static class Article extends Publication {
+    }
+
+    @RelationshipEntity(type = "WROTE")
+    public static class Wrote extends Identified {
+        @StartNode
+        Author author;
+        @EndNode
+        Book book;
+    }
+
+    public static class Rewrote extends Wrote {
+    }
+
+    public abstract static class WithoutId {
+        String note;
+    }
+
+    @NodeEntity
+    public static class OwnId extends WithoutId {
+        @Id
+        @GeneratedValue
+        Long id;
+    }
+
+    @NodeEntity
+    public abstract static class LabelledWithoutId {
+        String note;
+    }
+
+    @NodeEntity
+    public static class LabelledOwnId extends LabelledWithoutId {
+        @Id
+        @GeneratedValue
+        Long id;
+    }
+
+    public abstract static class TokenBase {
+        @Id
+        @Convert(UuidStringConverter.class)
+        UUID id;
+    }
+
+    @NodeEntity
+    public static class Token extends TokenBase {
+    }
+
+    @RelationshipEntity(type = "RELATED")
+    public static class Related {
+        @Id
+        @GeneratedValue
+        Long id;
+        @StartNode
+        Book from;
+        @EndNode
+        Book to;
+    }
+
+    @RelationshipEntity(type = "CITES")
+    public static class Cites extends Related {
+    }
+
+    public static class RelatedNode extends Related {
     }
 
     /** A native graph-ID field (by OGM's {@code Long id} naming rule) paired with a primary index. */

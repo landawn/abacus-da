@@ -41,6 +41,8 @@ import com.google.cloud.bigquery.StandardSQLTypeName;
 import com.google.cloud.bigquery.TableResult;
 import com.landawn.abacus.annotation.JsonXmlConfig;
 import com.landawn.abacus.annotation.JsonXmlField;
+import com.landawn.abacus.type.TypeFactory;
+import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.stream.Stream;
 
@@ -173,6 +175,35 @@ public class BigQueryScalarMappingTest extends BigQueryExecutorTestSupport {
         final TableResult result = scalarResult(StandardSQLTypeName.TIMESTAMP, "1718900000.123456");
 
         assertEquals(1_718_900_000_123L, BigQueryExecutor.toList(result, GregorianCalendar.class).get(0).getTimeInMillis());
+    }
+
+    @Test
+    public void toEntityRejectsValueTypesThatOnlyLookLikeBeans() {
+        final FieldList fields = FieldList.of(Field.of("timeInMillis", StandardSQLTypeName.INT64));
+        final FieldValueList row = FieldValueList.of(List.of(verifyCell("1")), fields);
+
+        for (final Class<?> target : List.of(GregorianCalendar.class, ByteBuffer.class, Holder.class)) {
+            assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(fields, row, target));
+            assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(Schema.of(fields), row, target));
+            assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(row, target));
+        }
+        assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(fields, row, (Class<?>) null));
+
+        // An entity class keeps mapping even if it also has a registered text form.
+        TypeFactory.registerType(RegisteredEntity.class, (entity, parser) -> Long.toString(entity.timeInMillis), (text, parser) -> new RegisteredEntity());
+        assertEquals(1L, BigQueryExecutor.toEntity(fields, row, RegisteredEntity.class).getTimeInMillis());
+    }
+
+    public static class RegisteredEntity {
+        private long timeInMillis;
+
+        public long getTimeInMillis() {
+            return timeInMillis;
+        }
+
+        public void setTimeInMillis(final long timeInMillis) {
+            this.timeInMillis = timeInMillis;
+        }
     }
 
     @Test

@@ -350,7 +350,7 @@ class MongoDBBaseExtractDataTest {
 
     @Test
     @SuppressWarnings("unchecked")
-    void mongoIterableDuplicatedSelectPropNamesRejectedBeforeCursorIsOpened() {
+    void mongoIterableInvalidSelectPropNamesRejectedBeforeCursorIsOpened() {
         final MongoIterable<Object> findIterable = mock(MongoIterable.class);
         final List<MongoIterableStubs.ListCursor<?>> opened = MongoIterableStubs.stubRows(findIterable, List.of(new Document("a", 1)));
 
@@ -359,6 +359,12 @@ class MongoDBBaseExtractDataTest {
                     () -> MongoDBBase.extractData(List.of("a", "a"), findIterable, rowType));
 
             assertEquals("Duplicated column names found in: [a, a]", e.getMessage(), rowType.getName());
+            final List<String> nullName = Collections.singletonList(null);
+            final IllegalArgumentException missing = assertThrows(IllegalArgumentException.class,
+                    () -> MongoDBBase.extractData(nullName, findIterable, rowType));
+            assertEquals("Null column name found in: [null]", missing.getMessage(), rowType.getName());
+            assertEquals(missing.getMessage(),
+                    assertThrows(IllegalArgumentException.class, () -> MongoDBBase.extractData(nullName, List.of(new Document("a", 1)), rowType)).getMessage());
         }
 
         assertEquals(0, opened.size(), "cursors opened");
@@ -515,6 +521,21 @@ class MongoDBBaseExtractDataTest {
         assertEquals(List.of("count"), docFirst.columnNames());
         assertEquals(20L, (Long) docFirst.get(0, 0));
         assertEquals(10L, (Long) docFirst.get(1, 0));
+    }
+
+    @Test
+    void nullBeanPropertiesKeepTheirColumnsWhateverTheOtherRowsAre() {
+        final NumericRowBean empty = new NumericRowBean();
+        final Document other = new Document("name", "Bob");
+
+        for (final List<Object> rows : List.of(List.<Object> of(empty, other), List.<Object> of(other, empty))) {
+            final Dataset dataset = MongoDBBase.extractData(rows, Map.class);
+            assertAll(() -> assertEquals(Set.of("count", "name"), Set.copyOf(dataset.columnNames())), () -> assertEquals(2, dataset.size()),
+                    () -> assertEquals(Arrays.asList(null, null), dataset.getColumn("count")));
+        }
+
+        final Dataset bound = MongoDBBase.extractData(List.of(empty), LongValues.class);
+        assertAll(() -> assertEquals(List.of("count"), bound.columnNames()), () -> assertEquals(Collections.singletonList(null), bound.getColumn("count")));
     }
 
     @Test

@@ -231,6 +231,37 @@ public class CosmosQuerySqlTest extends MockitoTestBase {
     }
 
     @Test
+    void selectionWithSeveralSpacesOrLineBreaksIsKeyedByItsText() {
+        for (final NamingPolicy policy : List.of(CAMEL, SNAKE)) {
+            final String from = " } FROM " + policy.convert("plainItem") + " c";
+
+            assertAll(policy.name(),
+                    () -> assertEquals("SELECT VALUE { \"c.score\\u000a  * 2\": c.score * 2" + from, select(policy, PlainItem.class, "c.score\n  * 2")),
+                    () -> assertEquals("SELECT VALUE { \"c.flag ?  'a  b'\\u0009: 'c'\": c.flag ? 'a  b' : 'c'" + from,
+                            select(policy, PlainItem.class, " c.flag ?  'a  b'\t: 'c' ")),
+                    () -> assertEquals("SELECT VALUE { \"c.score  > 1\": c.score > 1, \"c.score > 1\": c.score > 1, \"1  + 2\": 1 + 2" + from,
+                            select(policy, PlainItem.class, "c.score  > 1", "c.score > 1", "1  + 2")),
+                    // a name inside an array literal is mapped, and the selection still keyed by its own text
+                    () -> assertEquals("SELECT VALUE { \"[score]  = [1]\": [c.score] = [1]" + from, select(policy, PlainItem.class, "[score]  = [1]")),
+                    // the column-name pass writes c.unit-price with the bracket accessor
+                    () -> assertEquals("SELECT VALUE { \"c.unit-price  * 2\": c[\"unit-price\"] * 2 } FROM " + policy.convert("hyphenItem") + " c",
+                            select(policy, HyphenItem.class, "c.unit-price  * 2")));
+        }
+
+        assertEquals("SELECT VALUE { \"{a:  1}\": {a: 1} } FROM PLAIN_ITEM c", select(SCREAMING, PlainItem.class, "{a:  1}"));
+
+        // a no-break space at the ends is dropped by the SQL builder and is not part of the key
+        assertEquals("SELECT VALUE { \"c.score * 2\": c.score * 2, \"score\": c.score, \"[score]  = [1]\": [c.score] = [1] } FROM plainItem c",
+                select(CAMEL, PlainItem.class, "\u00a0c.score * 2 \u00a0", "\u00a0score", "\u00a0[score]  = [1]\u00a0"));
+
+        for (final String rejected : List.of("id,  name", "c.  *", "c.id  AS  label", "xx,\nyy")) {
+            assertAll(List.of(CAMEL, SNAKE, SCREAMING)
+                    .stream()
+                    .map(policy -> () -> assertThrows(IllegalStateException.class, () -> select(policy, PlainItem.class, rejected), rejected)));
+        }
+    }
+
+    @Test
     void projectionAliasIsJsonEscaped() {
         assertEquals("SELECT VALUE { \"{\\\"a\\\": name}\": {\"a\": c.name} } FROM test_item c", select(SNAKE, TestItem.class, "{\"a\": name}"));
         assertEquals("SELECT VALUE { \"{\\\"a\\\\b\\\": name}\": {\"a\\b\": c.name} } FROM test_item c", select(SNAKE, TestItem.class, "{\"a\\b\": name}"));
@@ -504,6 +535,18 @@ public class CosmosQuerySqlTest extends MockitoTestBase {
                 () -> assertEquals("SELECT * FROM test_item c WHERE c.a <= NOT IS_NULL(c.b)", queries.get(5)),
                 () -> assertEquals("SELECT * FROM test_item c WHERE c.a <> IS_NULL(c.b >> 1)", queries.get(6)),
                 () -> assertEquals("SELECT * FROM test_item c WHERE IS_NULL((c.a > c.b))", queries.get(7)));
+    }
+
+    @Test
+    void isNullDistinguishesPredicateNegationFromUnaryNotAndSeparatesBetweenBounds() {
+        assertAll(
+                () -> assertEquals("SELECT * FROM test_item c WHERE IS_NULL(c.name NOT LIKE 'a%')",
+                        where(SNAKE, TestItem.class, Filters.expr("name NOT LIKE 'a%' IS NULL"))),
+                () -> assertSubQuery("t.x nOt in (?, ?) IS NOT NULL", List.of(1, 2), "NOT IS_NULL(t.x nOt in (@p0, @p1))"),
+                () -> assertSubQuery("t.x NOT BETWEEN t.lo IS NULL AND t.hi IS NOT NULL", List.of(), "t.x NOT BETWEEN IS_NULL(t.lo) AND NOT IS_NULL(t.hi)"),
+                () -> assertSubQuery("(t.x BETWEEN 1 AND 2) IS NULL", List.of(), "IS_NULL((t.x BETWEEN 1 AND 2))"),
+                () -> assertSubQuery("NOT inside IS NULL", List.of(), "NOT IS_NULL(inside)"),
+                () -> assertSubQuery("NOT likely IS NULL", List.of(), "NOT IS_NULL(likely)"));
     }
 
     @Test
@@ -826,6 +869,96 @@ public class CosmosQuerySqlTest extends MockitoTestBase {
     }
 
     @Test
+    void propertyNamedLikeKeywordAfterCoalesceOperatorIsMapped() {
+        assertAll(
+                () -> assertEquals("SELECT VALUE { \"name ?? from\": c.NAME ?? c[\"FROM\"], \"id\": c.ID } FROM CLAUSE_WORD_ITEM c WHERE c.ID = @p0",
+                        queryText(SCREAMING, ClauseWordItem.class, List.of("name ?? from", "id"), Filters.eq("id", 1))),
+                () -> assertEquals("SELECT VALUE { \"name ?? date ?? from\": c.name ?? c.created_on ?? c[\"from\"] } FROM clause_word_item c",
+                        select(SNAKE, ClauseWordItem.class, "name ?? date ?? from")),
+                () -> assertEquals("SELECT * FROM clauseWordItem c WHERE (c.name ?? c.created_on) = 1 AND c.name ?? null = null",
+                        where(CAMEL, ClauseWordItem.class, Filters.expr("(name ?? date) = 1 AND name ?? null = null"))),
+                // a name that is no property is only converted
+                () -> assertEquals("SELECT VALUE { \"name ?? from\": c.NAME ?? c[\"FROM\"] } FROM TEST_ITEM c",
+                        select(SCREAMING, TestItem.class, "name ?? from")));
+    }
+
+    @Test
+    void propertyNamedLikeKeywordAfterColonIsMapped() {
+        assertAll(
+                () -> assertEquals("SELECT * FROM clauseWordItem c WHERE (c.name ? c.id: c.created_on) = 1 AND (c.name ? 1: c.created_on) = 1",
+                        where(CAMEL, ClauseWordItem.class, Filters.expr("(name ? id: date) = 1 AND (name ? 1: date) = 1"))),
+                () -> assertEquals("SELECT * FROM clause_word_item c WHERE (c.name ? {a: 1}: c.created_on) = 1",
+                        where(SNAKE, ClauseWordItem.class, Filters.expr("(name ? {a: 1}: date) = 1"))),
+                () -> assertEquals("SELECT VALUE { \"name ? id: from\": c.NAME ? c.ID: c[\"FROM\"] } FROM CLAUSE_WORD_ITEM c",
+                        select(SCREAMING, ClauseWordItem.class, "name ? id: from")),
+                // operators, literals, function names and object keys stay what they are
+                () -> assertEquals("SELECT * FROM clauseWordItem c WHERE (c.name ? c.id: NOT c.name) = 1 AND (c.id ? 1: date(1)) = 1",
+                        where(CAMEL, ClauseWordItem.class, Filters.expr("(name ? id: NOT name) = 1 AND (id ? 1: date(1)) = 1"))),
+                () -> assertEquals("SELECT * FROM clauseWordItem c WHERE (c.name ? c.id: null) = 1",
+                        where(CAMEL, ClauseWordItem.class, Filters.expr("(name ? id: null) = 1"))),
+                () -> assertEquals("SELECT * FROM clauseWordItem c WHERE {date: c.created_on, a: c.created_on} = c.name",
+                        where(CAMEL, ClauseWordItem.class, Filters.expr("{date: date, a: date} = name"))),
+                () -> assertEquals("SELECT * FROM plainItem c WHERE (c.flag ? c.x: c.date) = 1",
+                        where(CAMEL, PlainItem.class, Filters.expr("(flag ? x: date) = 1"))));
+    }
+
+    @Test
+    void mappedNotAndLiteralPropertiesRemainPropertiesAfterCoalesceAndTernaryDelimiters() {
+        final String snake = "SELECT * FROM keyword_item c WHERE ";
+        assertAll(() -> assertEquals(snake + "c.id ?? c.not_value", where(SNAKE, KeywordItem.class, Filters.expr("id ?? not"))),
+                () -> assertEquals(snake + "c.id ? c.id: c.not_value", where(SNAKE, KeywordItem.class, Filters.expr("id ? id: not"))),
+                () -> assertEquals(snake + "c.id ? c.id:c.not_value", where(SNAKE, KeywordItem.class, Filters.expr("id ? id:not"))),
+                () -> assertEquals(snake + "c.id ?? c[\"true\"]", where(SNAKE, KeywordItem.class, Filters.expr("id ?? true"))),
+                () -> assertEquals(snake + "c.id ? c.id: c[\"true\"]", where(SNAKE, KeywordItem.class, Filters.expr("id ? id: true"))),
+                () -> assertEquals("SELECT * FROM KEYWORD_ITEM c WHERE c.ID ?? c.not_value", where(SCREAMING, KeywordItem.class, Filters.expr("id ?? not"))),
+                // NOT can be a physical column alias without being the spelling of a Java property.
+                () -> assertEquals("SELECT * FROM NOT_ITEM c WHERE c.ID ?? NOT c.FLAG", where(SCREAMING, NotItem.class, Filters.expr("id ?? NOT flag"))),
+                () -> assertEquals(snake + "c.id ? c.id: NOT (c.id)", where(SNAKE, KeywordItem.class, Filters.expr("id ? id: NOT (id)"))),
+                () -> assertEquals(snake + "c.id ?? false", where(SNAKE, KeywordItem.class, Filters.expr("id ?? false"))));
+    }
+
+    @Test
+    void ternaryFromOperandDoesNotEndTheProjection() {
+        assertAll(
+                () -> assertEquals("SELECT VALUE { \"name ? id: FROM\": c.NAME ? c.ID: c[\"FROM\"] } FROM CLAUSE_WORD_ITEM c",
+                        select(SCREAMING, ClauseWordItem.class, "name ? id: FROM")),
+                () -> assertEquals("SELECT VALUE { \"name ? id:  FROM\": c.NAME ? c.ID: c[\"FROM\"], \"id\": c.ID } FROM CLAUSE_WORD_ITEM c WHERE c.ID = @p0",
+                        queryText(SCREAMING, ClauseWordItem.class, List.of("name ? id:  FROM", "id"), Filters.eq("id", 1))),
+                () -> assertEquals("SELECT VALUE { \"name ? id : FROM\": c.name ? c.id : c[\"FROM\"] } FROM clause_word_item c",
+                        select(SNAKE, ClauseWordItem.class, "name ? id : FROM")));
+    }
+
+    @Test
+    void notLikeAndNotBetweenStayOperatorsNextToPropertiesNamedSo() {
+        assertAll(
+                () -> assertEquals("SELECT * FROM OPERATOR_ITEM c WHERE c.X NOT LIKE 'a%' AND c.TAGS[0] NOT BETWEEN 1 AND 2",
+                        where(SCREAMING, OperatorItem.class, Filters.expr("x NOT LIKE 'a%' AND tags[0] NOT BETWEEN 1 AND 2"))),
+                () -> assertEquals("SELECT * FROM operator_item c WHERE c.x not like 'a%' and c.x not between 1 and 2",
+                        where(SNAKE, OperatorItem.class, Filters.expr("x not like 'a%' and x not between 1 and 2"))),
+                () -> assertEquals("SELECT * FROM OPERATOR_ITEM c WHERE IS_NULL(c.X NOT LIKE 'a%')",
+                        where(SCREAMING, OperatorItem.class, Filters.expr("x NOT LIKE 'a%' IS NULL"))),
+                () -> assertEquals("SELECT * FROM OPERATOR_ITEM c WHERE [c.X NOT LIKE 'a%', c.ID] = c.TAGS",
+                        where(SCREAMING, OperatorItem.class, Filters.expr("[x not like 'a%', id] = tags"))),
+                () -> assertEquals("SELECT VALUE { \"x NOT LIKE 'a%'\": c.X NOT LIKE 'a%' } FROM OPERATOR_ITEM c",
+                        select(SCREAMING, OperatorItem.class, "x NOT LIKE 'a%'")),
+                () -> assertEquals("SELECT * FROM operator_item c WHERE c.x NOT LiKe'a%' AND [c.x] = c.tags",
+                        where(SNAKE, OperatorItem.class, Filters.expr("x NOT LiKe'a%' AND [x] = tags"))),
+                // Standalone predicates exercise the fast path without an array forcing a second rendering.
+                () -> assertEquals("SELECT * FROM operator_item c WHERE c.x NOT LiKe 'a%'", where(SNAKE, OperatorItem.class, Filters.expr("x NOT LiKe 'a%'"))),
+                () -> assertEquals("SELECT * FROM OPERATOR_ITEM c WHERE c.X NOT LiKe 'a%'",
+                        where(SCREAMING, OperatorItem.class, Filters.expr("x NOT LiKe 'a%'"))),
+                () -> assertEquals("SELECT * FROM operator_item c WHERE c.x NOT BeTwEeN 1 AND 2",
+                        where(SNAKE, OperatorItem.class, Filters.expr("x NOT BeTwEeN 1 AND 2"))),
+                () -> assertEquals("SELECT * FROM OPERATOR_ITEM c WHERE c.SOMEWHERE NOT BETWEEN 1 AND 2",
+                        where(SCREAMING, OperatorItem.class, Filters.expr("somewhere NOT BETWEEN 1 AND 2"))),
+                // everywhere else the words are the properties
+                () -> assertEquals("SELECT * FROM operatorItem c WHERE NOT c.lk = 1 AND NOT c[\"between\"] AND c.lk NOT LIKE 'a'",
+                        where(CAMEL, OperatorItem.class, Filters.expr("NOT like = 1 AND NOT between AND like NOT LIKE 'a'"))),
+                () -> assertEquals("SELECT * FROM operatorItem c WHERE c.x ? NOT c.lk : c[\"between\"]",
+                        where(CAMEL, OperatorItem.class, Filters.expr("x ? NOT like : between"))));
+    }
+
+    @Test
     void likeEscapeKeywordIsNotAliasQualifiedAcrossPoliciesAndShapes() {
         final List<String> snake = captureConditions(snakeExecutor, Filters.expr("name LIKE 'a!%' ESCAPE '!'"), Filters.expr("name LIKE 'a!%' ESCAPE \"!\""),
                 Filters.expr("name LIKE 'a!%' Escape '!'"), Filters.expr("name NOT LIKE 'a!_' escape '!'"),
@@ -1139,6 +1272,34 @@ public class CosmosQuerySqlTest extends MockitoTestBase {
                         where(SNAKE, PlainItem.class, Filters.expr("NOT [1] = tags AND flag AND NOT ([firstName] = tags)"))),
                 () -> assertEquals("SELECT * FROM plain_item c WHERE IS_DEFINED(c[\"not\"] [0]) AND [c.x] = c.tags",
                         where(SNAKE, PlainItem.class, Filters.expr("IS_DEFINED(not [0]) AND [x] = tags"))));
+    }
+
+    @Test
+    void notBeforeEmptyBracketsOrSeveralElementsIsTheKeyword() {
+        assertAll(
+                () -> assertEquals("SELECT * FROM plain_item c WHERE NOT [1, 2] = c.tags AND c.flag AND not[c.first_name, 'a'] = c.tags",
+                        where(SNAKE, PlainItem.class, Filters.expr("NOT [1, 2] = tags AND flag AND not[firstName, 'a'] = tags"))),
+                () -> assertEquals("SELECT * FROM plain_item c WHERE NOT [] = c.tags AND (NOT [ ] = c.tags)",
+                        where(SNAKE, PlainItem.class, Filters.expr("NOT [] = tags AND (NOT [ ] = tags)"))),
+                () -> assertEquals("SELECT VALUE { \"NOT [1, 2] = tags\": NOT [1, 2] = c.TAGS } FROM PLAIN_ITEM c",
+                        select(SCREAMING, PlainItem.class, "NOT [1, 2] = tags")),
+                // a comma inside the only element does not separate elements
+                () -> assertEquals("SELECT * FROM plain_item c WHERE c[\"NOT\"] ['a,b'] = c.tags AND c[\"not\"][f(1, 2)] = 1 AND c[\"NOT\"] [[1, 2]] = c.tags",
+                        where(SNAKE, PlainItem.class, Filters.expr("NOT ['a,b'] = tags AND not[f(1, 2)] = 1 AND NOT [[1, 2]] = tags"))));
+    }
+
+    @Test
+    void likeBeforeArrayLiteralOrSignIsTheOperator() {
+        assertAll(
+                () -> assertEquals("SELECT * FROM plain_item c WHERE c.id LIKE ['a'][0] AND c.id NOT LIKE [c.first_name][0] AND c.id LIKE -1",
+                        where(SNAKE, PlainItem.class, Filters.expr("id LIKE ['a'][0] AND id NOT LIKE [firstName][0] AND id LIKE -1"))),
+                () -> assertEquals("SELECT * FROM OPERATOR_ITEM c WHERE c.X LIKE ['a'][0] AND c.lk[0] = 1",
+                        where(SCREAMING, OperatorItem.class, Filters.expr("x LIKE ['a'][0] AND like[0] = 1"))),
+                // where no operand precedes it, the word is a field
+                () -> assertEquals("SELECT * FROM plainItem c WHERE c[\"like\"][0] = 1 AND NOT c[\"like\"] - 1 > 0 AND c.id LIKE c[\"like\"][0]",
+                        where(CAMEL, PlainItem.class, Filters.expr("like[0] = 1 AND NOT like - 1 > 0 AND id LIKE like[0]"))),
+                () -> assertEquals("SELECT * FROM plainItem c WHERE (c.flag ? c[\"like\"][0] : c[\"like\"] - 1) = 1",
+                        where(CAMEL, PlainItem.class, Filters.expr("(flag ? like[0] : like - 1) = 1"))));
     }
 
     @Test
@@ -1614,6 +1775,44 @@ public class CosmosQuerySqlTest extends MockitoTestBase {
         public int score;
     }
 
+    public static class HyphenItem {
+        public String id;
+        @Column("unit-price")
+        public double cost;
+    }
+
+    public static class ClauseWordItem {
+        public String id;
+        public String name;
+        public String from;
+        @Column("created_on")
+        public String date;
+    }
+
+    public static class OperandItem {
+        public String id;
+        public String x;
+        public String between;
+        public String value;
+        @Column("created_on")
+        public String date;
+    }
+
+    @Test
+    void aKeywordNamedOperandAfterNotBetweenIsMapped() {
+        assertEquals("SELECT * FROM OPERAND_ITEM c WHERE c.X NOT BETWEEN c.created_on AND c[\"VALUE\"]",
+                where(SCREAMING, OperandItem.class, Filters.expr("x NOT BETWEEN date AND value")));
+    }
+
+    public static class OperatorItem {
+        public String id;
+        public String x;
+        @Column("lk")
+        public String like;
+        public String between;
+        public List<String> tags;
+    }
+
     public static class LiteralItem {
         public String id;
         public String name;
@@ -1627,6 +1826,21 @@ public class CosmosQuerySqlTest extends MockitoTestBase {
     public static class UndefinedItem {
         public String id;
         public String undefined;
+    }
+
+    public static class KeywordItem {
+        public String id;
+        @Column("not_value")
+        public String not;
+        private boolean value;
+
+        public boolean getTrue() {
+            return value;
+        }
+
+        public void setTrue(final boolean value) {
+            this.value = value;
+        }
     }
 
     public static class NotItem {

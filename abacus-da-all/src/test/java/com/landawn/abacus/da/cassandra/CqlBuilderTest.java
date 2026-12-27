@@ -103,7 +103,7 @@ import com.landawn.abacus.util.Tuple;
 
 public class CqlBuilderTest extends TestBase {
 
-    private static final List<String> CQL_NAMES_CONTAINING_RELATIONAL_NAMES = List.of("ScyllaDB-mysql", "AstraDB2", "Cassandra on SQL Server",
+    private static final List<String> CQL_NAMES_CONTAINING_RELATIONAL_NAMES = List.of("ScyllaDB-mysql", "AstraDB2", "Astra DB2", "Cassandra on SQL Server",
             "mysql-cassandra-bridge", "cassandra-db2-compat", "keyspaces-mysql-proxy", "Amazon Keyspaces (oracle)", "ScyllaDB5.oracle",
             "Scylla MariaDB gateway", "Cassandra-SQLServer", "cassandra postgres fdw", "Astra sqlite cache", "ScyllaDB-h2c", "AstraDB/H2");
 
@@ -621,6 +621,22 @@ public class CqlBuilderTest extends TestBase {
                                 .where(Filters.and(Filters.eq("\"desc\".x", 1), Filters.eq("\"Order\".value", 2), Filters.eq("\"order\"", 3)))
                                 .build()
                                 .query()));
+
+        // Reserved by the DataStax driver's list only. The quoted name is the lower-case one, which the unquoted name denotes in any case.
+        assertAll(
+                () -> assertEquals("SELECT \"default\", \"mbean\", \"mbeans\", \"replace\", \"unset\" AS \"Unset\" FROM \"replace\".\"default\"",
+                        PSC.select("default", "mbean", "mbeans", "replace", "Unset").from("Replace.default").build().query()),
+                () -> assertEquals("SELECT id AS \"id\", \"default\" AS \"fallback\", \"Default\" AS \"exact\" FROM driver_keyword WHERE \"default\" = ?",
+                        PSC.selectFrom(DriverKeyword.class).where(Filters.eq("fallback", 1)).build().query()),
+                () -> assertEquals("UPDATE DRIVER_KEYWORD SET \"default\" = ?, \"Default\" = ? WHERE ID = ? IF \"unset\" = ?",
+                        PAC.update(DriverKeyword.class)
+                                .set(List.of("fallback", "exact"))
+                                .where(Filters.eq("id", 1))
+                                .onlyIf(Filters.eq("Unset", 2))
+                                .build()
+                                .query()),
+                () -> assertEquals("SELECT replace(first_name, 'default'), defaults, un_set FROM t WHERE default = 1",
+                        PSB.select("replace(first_name, 'default')", "defaults", "un_set").from("t").where("default = 1").build().query()));
 
         final String namedKeyword = NSC.update("t").set("desc").where(Filters.eq("order", 1)).build().query();
         assertEquals("UPDATE t SET \"desc\" = :desc WHERE \"order\" = :order", namedKeyword);
@@ -1370,6 +1386,39 @@ public class CqlBuilderTest extends TestBase {
 
         public void setGroup(final String group) {
             this.group = group;
+        }
+    }
+
+    public static class DriverKeyword {
+        @Id
+        private long id;
+        @Column("Default")
+        private String fallback;
+        @Column("\"Default\"")
+        private String exact;
+
+        public long getId() {
+            return id;
+        }
+
+        public void setId(final long id) {
+            this.id = id;
+        }
+
+        public String getFallback() {
+            return fallback;
+        }
+
+        public void setFallback(final String fallback) {
+            this.fallback = fallback;
+        }
+
+        public String getExact() {
+            return exact;
+        }
+
+        public void setExact(final String exact) {
+            this.exact = exact;
         }
     }
 

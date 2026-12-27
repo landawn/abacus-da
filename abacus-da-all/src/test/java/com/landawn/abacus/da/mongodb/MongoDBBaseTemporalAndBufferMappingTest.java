@@ -32,7 +32,9 @@ import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Calendar;
+import java.util.Collection;
 import java.util.Date;
+import java.util.EnumMap;
 import java.util.GregorianCalendar;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -40,7 +42,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.SimpleTimeZone;
+import java.util.SortedSet;
 import java.util.TimeZone;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
@@ -48,6 +52,7 @@ import java.util.stream.Stream;
 import javax.xml.datatype.XMLGregorianCalendar;
 
 import org.bson.BsonBinary;
+import org.bson.BsonDateTime;
 import org.bson.BsonDocument;
 import org.bson.BsonDocumentReader;
 import org.bson.BsonInt32;
@@ -61,8 +66,11 @@ import org.bson.types.ObjectId;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 
+import com.landawn.abacus.annotation.Type;
+import com.landawn.abacus.type.AbstractType;
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.Holder;
+import com.landawn.abacus.util.Multiset;
 import com.landawn.abacus.util.MutableLong;
 import com.landawn.abacus.util.u;
 import com.mongodb.client.MongoIterable;
@@ -774,6 +782,118 @@ class MongoDBBaseTemporalAndBufferMappingTest {
         assertEquals("1971-01-01T09:00:00.123+09:00", assertInstanceOf(XMLGregorianCalendar.class, actual).toXMLFormat());
     }
 
+    @Test
+    void aCustomDateSubclassIsCreatedForAPropertyRecordComponentAndArray() {
+        final Date date = new Date(MILLIS);
+        final EventDate expected = new EventDate(MILLIS);
+
+        for (final Object stored : List.of(date, MILLIS, new BsonDateTime(MILLIS))) {
+            final Document source = new Document("at", stored).append("array", List.of(stored)).append("setterDate", stored);
+            final EventDates bean = MongoDBBase.toEntity(source, EventDates.class);
+
+            assertAll(stored.toString(), () -> assertEventDate(expected, bean.getAt()), () -> assertEventDate(expected, bean.getArray()[0]),
+                    () -> assertEquals(SetterDate.class, bean.getSetterDate().getClass()), () -> assertEquals(MILLIS, bean.getSetterDate().getTime()),
+                    () -> assertEventDate(expected, MongoDBBase.toEntity(source, EventDateRecord.class).at()));
+        }
+
+        final EventDate held = new EventDate(1);
+        final EventDate[] array = MongoDBBase.convertBsonValue(List.of(date), EventDate[].class);
+        assertAll(() -> assertEventDate(expected, MongoDBBase.toEntity(new Document("array", date), EventDates.class).getArray()[0]),
+                () -> assertEventDate(expected, MongoDBBase.toEntity(new Document("child.at", date), EventDateParent.class).getChild().getAt()),
+                () -> assertEventDate(expected, MongoDBBase.readRow(new Document("at", date), EventDate.class)),
+                () -> assertEventDate(expected, MongoDBBase.convertBsonValue(date, EventDate.class)), () -> assertEventDate(expected, array[0]),
+                () -> assertSame(held, MongoDBBase.toEntity(new Document("at", held), EventDates.class).getAt()),
+                () -> assertNull(MongoDBBase.toEntity(new Document("at", null), EventDates.class).getAt()),
+                () -> assertNull(MongoDBBase.convertBsonValue(null, EventDate.class)));
+    }
+
+    @Test
+    void anInheritedTypeVariableBoundToACustomDateKeepsItsConcreteClass() {
+        final EventDate expected = new EventDate(MILLIS);
+        for (final Object value : List.of(new Date(MILLIS), MILLIS, new BsonDateTime(MILLIS))) {
+            final Document source = new Document("value", value);
+            assertEventDate(expected, MongoDBBase.toEntity(source, EventDateBox.class).getValue());
+            assertEventDate(expected, MongoDBBase.toEntity(new Document("box", source), InheritedDates.class).box().getValue());
+        }
+        assertSame(expected, MongoDBBase.toEntity(new Document("value", expected), EventDateBox.class).getValue());
+        assertNull(MongoDBBase.toEntity(new Document("value", null), EventDateBox.class).getValue());
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("value", new Date()), UnconstructibleDateBox.class));
+    }
+
+    @Test
+    void aContainerOfACustomDateSubclassHoldsPlainDates() {
+        final Date date = new Date(MILLIS);
+
+        for (final Object stored : List.of(date, new BsonDateTime(MILLIS))) {
+            final Document source = new Document("list", List.of(stored)).append("byName", new Document("a", stored))
+                    .append("maybe", stored)
+                    .append("nested", new Document("a", List.of(stored)))
+                    .append("sorted", List.of(stored))
+                    .append("byUnit", new Document("DAYS", stored))
+                    .append("counts", List.of(stored));
+            final EventDates bean = MongoDBBase.toEntity(source, EventDates.class);
+
+            assertAll(stored.toString(), () -> assertPlainDates(date, bean.getList()), () -> assertPlainDates(date, bean.getByName().values()),
+                    () -> assertPlainDates(date, bean.getMaybe().stream().toList()), () -> assertPlainDates(date, bean.getNested().get("a")),
+                    () -> assertPlainDates(date, bean.getSorted()), () -> assertPlainDates(date, bean.getByUnit().values()),
+                    () -> assertEquals(Set.of(TimeUnit.DAYS), bean.getByUnit().keySet()), () -> assertPlainDates(date, bean.getCounts().elementSet()),
+                    () -> assertPlainDates(date, MongoDBBase.toEntity(source, EventDateRecord.class).list()));
+        }
+
+        final EventDates counted = MongoDBBase.toEntity(new Document("counts", new Document(String.valueOf(MILLIS), 2)), EventDates.class);
+        final EventDates keyed = MongoDBBase.toEntity(new Document("labels", new Document("1700000000123", "a").append("1700000000124", "b")),
+                EventDates.class);
+        assertAll(() -> assertPlainDates(date, counted.getCounts().elementSet()), () -> assertEquals(2, counted.getCounts().size()),
+                () -> assertEquals(List.of("a", "b"), List.copyOf(keyed.getLabels().values())));
+    }
+
+    @Test
+    void aCodecOfItsOwnReadsAPropertyOfACustomDateSubclass() {
+        final EventDate expected = new EventDate(1_700_000_000_000L);
+
+        for (final Object seconds : List.of(1_700_000_000, 1_700_000_000L, "1700000000", new BsonInt32(1_700_000_000))) {
+            final Document source = new Document("at", seconds);
+
+            assertAll(seconds.toString(), () -> assertEventDate(expected, MongoDBBase.toEntity(source, SecondsBean.class).getAt()),
+                    () -> assertEventDate(expected, MongoDBBase.toEntity(source, SecondsRecord.class).at()));
+        }
+
+        final Document unreadable = new Document("at", new Date(MILLIS));
+        assertAll(() -> assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(unreadable, SecondsBean.class)),
+                () -> assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(unreadable, SecondsRecord.class)));
+    }
+
+    @Test
+    void aDateSubclassWithoutAUsableConstructorIsRejected() {
+        final Date date = new Date(MILLIS);
+
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> MongoDBBase.convertBsonValue(date, UnconstructibleDate.class));
+        assertTrue(failure.getMessage().contains("UnconstructibleDate"), failure.getMessage());
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("date", date), UnconstructibleDates.class));
+        assertPlainDates(date, MongoDBBase.toEntity(new Document("dates", List.of(date)), UnconstructibleDates.class).dates());
+    }
+
+    @Test
+    void sqlDatesAndPlainDatesKeepTheirClasses() {
+        final Date date = new Date(MILLIS);
+        final PlainDates bean = MongoDBBase
+                .toEntity(new Document("date", date).append("timestamp", date).append("sqlDate", date).append("dates", List.of(date)), PlainDates.class);
+
+        assertAll(() -> assertSame(date, bean.getDates().getFirst()), () -> assertEquals(Date.class, bean.getDate().getClass()),
+                () -> assertEquals(new Timestamp(MILLIS), bean.getTimestamp()), () -> assertEquals(java.sql.Date.class, bean.getSqlDate().getClass()),
+                () -> assertEquals(MILLIS, bean.getSqlDate().getTime()));
+    }
+
+    private static void assertEventDate(final EventDate expected, final Date actual) {
+        assertAll(() -> assertEquals(EventDate.class, actual.getClass()), () -> assertEquals(expected, actual));
+    }
+
+    private static void assertPlainDates(final Date expected, final Collection<?> actual) {
+        final List<?> dates = List.copyOf(actual);
+        assertAll(() -> assertEquals(List.of(expected), dates), () -> assertEquals(Date.class, dates.getFirst().getClass()));
+    }
+
     private static void assertOneUtcCalendar(final Object actual) {
         final List<?> list = actual instanceof final Object[] array ? Arrays.asList(array) : assertInstanceOf(List.class, actual);
         final Calendar calendar = assertInstanceOf(Calendar.class, list.get(0));
@@ -869,6 +989,107 @@ class MongoDBBaseTemporalAndBufferMappingTest {
     }
 
     public record TemporalRecord(ZonedDateTime zoned, OffsetDateTime offset) {
+    }
+
+    @SuppressWarnings("serial")
+    public static class EventDate extends Date {
+        public EventDate(final long millis) {
+            super(millis);
+        }
+    }
+
+    @SuppressWarnings("serial")
+    public static class SetterDate extends Date {
+        public SetterDate() {
+            super(0);
+        }
+    }
+
+    @SuppressWarnings("serial")
+    public static class UnconstructibleDate extends Date {
+        public UnconstructibleDate(final String text) {
+            super(text.length());
+        }
+    }
+
+    @Data
+    public static class EventDateParent {
+        private EventDates child;
+    }
+
+    public static class EventDateBox extends Box<EventDate> {
+    }
+
+    public static class UnconstructibleDateBox extends Box<UnconstructibleDate> {
+    }
+
+    public record InheritedDates(EventDateBox box) {
+    }
+
+    @Data
+    public static class EventDates {
+        private EventDate at;
+        private List<EventDate> list;
+        private EventDate[] array;
+        private Map<String, EventDate> byName;
+        private Optional<EventDate> maybe;
+        private Map<String, List<EventDate>> nested;
+        private SortedSet<EventDate> sorted;
+        private SetterDate setterDate;
+        private EnumMap<TimeUnit, EventDate> byUnit;
+        private Multiset<EventDate> counts;
+        private Map<DayDate, String> labels;
+    }
+
+    @SuppressWarnings("serial")
+    public static class DayDate extends Date {
+        public DayDate(final long millis) {
+            super(millis / 86_400_000 * 86_400_000);
+        }
+    }
+
+    public static class SecondsType extends AbstractType<EventDate> {
+        public SecondsType() {
+            super("EventSeconds");
+        }
+
+        @Override
+        public Class<EventDate> javaType() {
+            return EventDate.class;
+        }
+
+        @Override
+        public String stringOf(final EventDate date) {
+            return date == null ? null : String.valueOf(date.getTime() / 1000);
+        }
+
+        @Override
+        public EventDate valueOf(final String seconds) {
+            return seconds == null ? null : new EventDate(Long.parseLong(seconds) * 1000);
+        }
+    }
+
+    @Data
+    public static class SecondsBean {
+        @Type(clazz = SecondsType.class)
+        private EventDate at;
+    }
+
+    public record SecondsRecord(@Type(clazz = SecondsType.class) EventDate at) {
+    }
+
+    public record UnconstructibleDates(UnconstructibleDate date, List<UnconstructibleDate> dates) {
+    }
+
+    public record EventDateRecord(EventDate at, List<EventDate> list) {
+    }
+
+    @Data
+    public static class PlainDates {
+        private Date date;
+        private Timestamp timestamp;
+        private java.sql.Date sqlDate;
+        private List<Date> dates;
     }
 
     @Data

@@ -22,6 +22,8 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
 import java.sql.Timestamp;
 import java.time.Instant;
@@ -35,6 +37,7 @@ import java.util.Date;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.bson.BsonArray;
@@ -55,8 +58,10 @@ import org.bson.types.Symbol;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
+import org.mockito.Answers;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
+import org.mockito.invocation.InvocationOnMock;
 
 import com.landawn.abacus.da.MockitoTestBase;
 import com.landawn.abacus.util.AsyncExecutor;
@@ -123,6 +128,71 @@ public class MongoCollectionMapperTest extends MockitoTestBase {
     public void testCollExecutor() {
         final MongoCollectionExecutor result = mapper.collectionExecutor();
         assertSame(mockCollExecutor, result);
+    }
+
+    // ---- Delegation contract of the whole mapper ----
+
+    @Test
+    public void testEveryOperationDelegatesItsArgumentsInOrderAndTheMappedType() throws Exception {
+        final List<InvocationOnMock> calls = new ArrayList<>();
+        final MongoCollectionExecutor executor = mock(MongoCollectionExecutor.class, invocation -> {
+            calls.add(invocation);
+            return Answers.RETURNS_DEFAULTS.answer(invocation);
+        });
+        final MongoCollectionMapper<TestEntity> target = new MongoCollectionMapper<>(executor, TestEntity.class);
+        int operations = 0;
+
+        for (final Method method : MongoCollectionMapper.class.getDeclaredMethods()) {
+            // distinct builds an aggregation instead of delegating to its own twin.
+            if (!Modifier.isPublic(method.getModifiers()) || method.isSynthetic() || Set.of("collectionExecutor", "distinct").contains(method.getName())) {
+                continue;
+            }
+
+            final List<Object> expected = new ArrayList<>();
+            for (final Class<?> type : method.getParameterTypes()) {
+                expected.add(delegationArgument(type, expected.size()));
+            }
+
+            calls.clear();
+            method.invoke(target, expected.toArray());
+            operations++;
+
+            if (!method.getName().startsWith("queryFor") && hasTypedOverload(method)) {
+                expected.add(TestEntity.class); // the overload without a type would return plain documents
+            }
+
+            assertEquals(1, calls.size(), method::toGenericString);
+            assertEquals(method.getName(), calls.getFirst().getMethod().getName());
+            assertEquals(expected, Arrays.asList(calls.getFirst().getArguments()), method::toGenericString);
+        }
+
+        assertTrue(operations > 80, "operations: " + operations);
+    }
+
+    private static boolean hasTypedOverload(final Method method) {
+        final Class<?>[] types = Arrays.copyOf(method.getParameterTypes(), method.getParameterCount() + 1);
+        types[types.length - 1] = Class.class;
+        return Arrays.stream(MongoCollectionExecutor.class.getDeclaredMethods())
+                .anyMatch(candidate -> candidate.getName().equals(method.getName()) && Arrays.equals(candidate.getParameterTypes(), types));
+    }
+
+    /** Creates an argument that differs at every position, so that two swapped ones are noticed. */
+    private static Object delegationArgument(final Class<?> type, final int index) throws ReflectiveOperationException {
+        if (type == int.class) {
+            return 10 + index;
+        } else if (type == String.class) {
+            return "text" + index;
+        } else if (type == ObjectId.class) {
+            return new ObjectId();
+        } else if (type == Class.class) {
+            return Date.class;
+        } else if (type == Bson.class || type == Object.class) {
+            return new Document("field" + index, index);
+        } else if (Collection.class.isAssignableFrom(type)) {
+            return List.of("element" + index);
+        }
+
+        return type.getDeclaredConstructor().newInstance(); // the options classes
     }
 
     // ---- exists, count, estimatedDocumentCount ----

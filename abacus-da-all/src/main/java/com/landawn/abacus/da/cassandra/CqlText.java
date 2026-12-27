@@ -23,6 +23,44 @@ final class CqlText {
     private CqlText() {
     }
 
+    /**
+     * Tracks map and UDT fields for both property mapping and bind-marker parsing.
+     * A brace entry starts with a key or a set member. Calls, tuples and subscripts temporarily
+     * suspend the outer entry's rules. Callers skip quoted text, comments and marker bodies.
+     */
+    static final class BraceContext {
+        private final StringBuilder stack = new StringBuilder();
+
+        char container() {
+            return stack.isEmpty() ? 0 : stack.charAt(stack.length() - 1);
+        }
+
+        void update(final char ch) {
+            if (ch == '{') {
+                stack.append(ch);
+            } else if (!stack.isEmpty()) {
+                final char parent = container();
+
+                if (ch == '[' || ch == '(') {
+                    stack.append(ch);
+                } else if ((ch == ')' && parent == '(') || (ch == ']' && parent == '[') || (ch == '}' && (parent == '{' || parent == ':'))) {
+                    stack.setLength(stack.length() - 1);
+                } else if (ch == ',' && parent == ':') {
+                    stack.setCharAt(stack.length() - 1, '{');
+                }
+            }
+        }
+
+        /** Consumes a colon after a key. A subsequent colon in the same entry can introduce a bind marker. */
+        boolean consumeSeparator(final char previous) {
+            if (container() == '{' && previous != '{' && previous != ',' && "+-*/%".indexOf(previous) < 0) {
+                stack.setCharAt(stack.length() - 1, ':');
+                return true;
+            }
+            return false;
+        }
+    }
+
     /** Returns the closing quote in the given range or {@code -1} if the string or identifier is unterminated. */
     static int findClosingCqlQuote(final CharSequence cql, int index, final int toIndex, final char quoteChar) {
         for (index++; index < toIndex; index++) {

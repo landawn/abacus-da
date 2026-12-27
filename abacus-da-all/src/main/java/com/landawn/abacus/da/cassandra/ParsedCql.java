@@ -266,9 +266,7 @@ public final class ParsedCql {
         private StringBuilder output;
         private int copyFrom;
 
-        // Only braces make ':' ambiguous. Within a brace entry, '{' means key or set element, ':' means value.
-        // Nested tuples, calls and subscripts temporarily suspend the enclosing key/value rule.
-        private StringBuilder containers;
+        private CqlText.BraceContext braces;
         private char previous;
         private char style;
         private int count;
@@ -321,7 +319,12 @@ public final class ParsedCql {
                 } else if (ch == ':') {
                     index = colon(index);
                 } else {
-                    updateContainer(ch);
+                    if (ch == '{' && braces == null) {
+                        braces = new CqlText.BraceContext();
+                    }
+                    if (braces != null) {
+                        braces.update(ch);
+                    }
                     previous = ch;
                     index++;
                 }
@@ -363,27 +366,7 @@ public final class ParsedCql {
         }
 
         private char container() {
-            return containers == null || containers.isEmpty() ? 0 : containers.charAt(containers.length() - 1);
-        }
-
-        private void updateContainer(final char ch) {
-            if (ch == '{') {
-                if (containers == null) {
-                    containers = new StringBuilder();
-                }
-
-                containers.append(ch);
-            } else if (containers != null && !containers.isEmpty()) {
-                final char parent = container();
-
-                if (ch == '[' || ch == '(') {
-                    containers.append(ch);
-                } else if ((ch == ')' && parent == '(') || (ch == ']' && parent == '[') || (ch == '}' && (parent == '{' || parent == ':'))) {
-                    containers.setLength(containers.length() - 1);
-                } else if (ch == ',' && parent == ':') {
-                    containers.setCharAt(containers.length() - 1, '{');
-                }
-            }
+            return braces == null ? 0 : braces.container();
         }
 
         /** Recognize markers at word boundaries, after a map separator, and after the CQL slice operator. */
@@ -429,11 +412,8 @@ public final class ParsedCql {
             final boolean entryStart = parent == '{' && (previous == '{' || previous == ',');
             final char next = start + 1 < length ? cql.charAt(start + 1) : 0;
 
-            if (parent == '{' && !entryStart && "+-*/%".indexOf(previous) < 0) {
-                // This colon follows a key. A later colon in the same entry introduces a value marker,
-                // even after a type hint, e.g. {f: (int) :x}. In {(1, 2):3} only the separator is present.
-                containers.setCharAt(containers.length() - 1, ':');
-            } else if (markerBoundary(start) && next != '=') {
+            final boolean separator = braces != null && braces.consumeSeparator(previous);
+            if (!separator && markerBoundary(start) && next != '=') {
                 // At the start of a set/map entry, only an identifier can introduce a key marker. Keep malformed
                 // literal text such as {1: 2, :3} or a bare double colon before whitespace or '}' unchanged.
                 if ((entryStart && !(Character.isLetter(next) || next == '_' || next == '"'))
@@ -543,6 +523,10 @@ public final class ParsedCql {
                     if (nameEnd < 0) {
                         segmentStart = i + 1;
                     }
+                } else if (ch == '#' && cql.startsWith("#{", i)) {
+                    // A missing brace before the next marker can swallow a predicate into the first marker's
+                    // ignored metadata and turn a single-row DELETE into a partition DELETE.
+                    throw new IllegalArgumentException("Malformed MyBatis parameter: nested marker at index " + i + " before closing marker at index " + start);
                 } else if (ch == ',' && nameEnd < 0) {
                     nameEnd = i;
                 } else if (ch == '}') {
@@ -621,7 +605,7 @@ public final class ParsedCql {
      *         unquoted, into a string literal, dollar-quoted string literal, or quoted identifier
      *         ({@code :x'a'}, {@code :x"a"}, {@code :x$$a$$}, {@code :$$a$$}), mixed parameter styles (markers between
      *         backticks count, since a backtick is ordinary text in CQL), an unclosed quoted parameter name or block
-     *         comment, or a MyBatis placeholder missing its closing brace
+     *         comment, or a MyBatis placeholder that is unclosed or contains a nested placeholder
      */
     public static ParsedCql parse(final String cql) throws IllegalArgumentException {
         N.checkArgNotNull(cql, cs.cql);
@@ -771,10 +755,15 @@ public final class ParsedCql {
      *
      * <p>MyBatis markers inside braces are recognized after the opening brace, a field separator, whitespace, or
      * {@code ,}, including {@code {street:#{street}}} and {@code {#{k,jdbcType=VARCHAR}:#{v}}}. Markers in quoted text
-     * remain unchanged, and mixing MyBatis and native parameter styles is rejected even without separating whitespace.</p>
+     * remain unchanged, and mixing MyBatis and native parameter styles is rejected even without separating whitespace, as in
+     * {@code :a#{b}}. The one exception is a colon glued to the closing brace of a MyBatis marker outside braces
+     * ({@code #{a}:b}): it does not start a marker and stays in the text, which Cassandra rejects when the statement is
+     * prepared.</p>
      * <p>MyBatis property names are trimmed. An unquoted comma starts optional metadata, so
      * {@code #{ userId, jdbcType=BIGINT }} contributes the name {@code userId}, while
-     * {@code #{props['a,b']}} contributes {@code props['a,b']} to {@link #namedParameters()}.</p>
+     * {@code #{props['a,b']}} contributes {@code props['a,b']} to {@link #namedParameters()}.
+     * A second MyBatis marker cannot start inside a placeholder, including its metadata. Marker text
+     * inside quoted keys or comments does not start another marker.</p>
      *
      * <p>Inside braces, a native named marker ({@code :name}) is recognized when it follows a map/UDT field
      * separator ({@code {street: :street}}, {@code {street::street}}), follows an arithmetic operator

@@ -25,7 +25,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
-import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
@@ -681,7 +680,7 @@ public class CqlMapperTest extends TestBase {
     }
 
     @Test
-    public void saveToFilePreservesExistingFileWhenXmlBindingRuntimeIsMissing() throws Exception {
+    public void mapperFilesRoundTripWithoutJakartaXmlBinding() throws Exception {
         final File file = tempDir.resolve("missing-jaxb.xml").toFile();
         final byte[] original = "<cqlMapper><cql id=\"good\">SELECT 1 FROM t</cql></cqlMapper>".getBytes(StandardCharsets.UTF_8);
         Files.write(file.toPath(), original);
@@ -725,10 +724,13 @@ public class CqlMapperTest extends TestBase {
         final Object mapper = mapperClass.getConstructor().newInstance();
         mapperClass.getMethod("add", String.class, String.class).invoke(mapper, "q", "SELECT * FROM t");
 
-        final InvocationTargetException ex = assertThrows(InvocationTargetException.class,
-                () -> mapperClass.getMethod("saveTo", File.class).invoke(mapper, file));
-        assertTrue(ex.getCause() instanceof NoClassDefFoundError, String.valueOf(ex.getCause()));
-        assertEquals(new String(original, StandardCharsets.UTF_8), Files.readString(file.toPath()));
+        // 8.3.7 loads the optional binding API lazily. Exercise both DOM operations in the isolated loader.
+        assertThrows(ClassNotFoundException.class, () -> isolated.loadClass("jakarta.xml.bind.JAXBContext"));
+        mapperClass.getMethod("saveTo", File.class).invoke(mapper, file);
+        final Object loaded = mapperClass.getMethod("loadFrom", File[].class).invoke(null, (Object) new File[] { file });
+        final Object query = mapperClass.getMethod("get", String.class).invoke(loaded, "q");
+        assertEquals("SELECT * FROM t", query.getClass().getMethod("originalCql").invoke(query));
+        assertNull(mapperClass.getMethod("get", String.class).invoke(loaded, "good"));
     }
 
     @Test

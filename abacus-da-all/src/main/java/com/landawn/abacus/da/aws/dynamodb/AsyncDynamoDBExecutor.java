@@ -1151,7 +1151,8 @@ public final class AsyncDynamoDBExecutor {
      *
      * <p>This method performs partial updates on an existing item, modifying only the specified
      * attributes while leaving other attributes unchanged. If the item doesn't exist, a new item
-     * is created with the specified attributes (unless a conditional expression prevents it).</p>
+     * is created with the specified attributes; no condition is sent (use {@link #updateItem(UpdateItemRequest)} with a
+     * condition expression to update existing items only).</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1538,7 +1539,7 @@ public final class AsyncDynamoDBExecutor {
      * }</pre>
      *
      * <p><b>Automatic pagination:</b> all pages are fetched and concatenated only when the caller
-     * has not set {@code exclusiveStartKey} on the request; if it was set, exactly one page is
+     * has not set a non-empty {@code exclusiveStartKey} on the request; if a non-empty one was set, exactly one page is
      * returned. A {@code Limit} on the request acts as a page size only, not a total-result cap.</p>
      *
      * <p>The returned future completes exceptionally if the SDK cannot send the query request, DynamoDB rejects its table, key, conditions, or
@@ -1603,7 +1604,7 @@ public final class AsyncDynamoDBExecutor {
      * }</pre>
      *
      * <p><b>Automatic pagination:</b> all pages are fetched and concatenated only when the caller
-     * has not set {@code exclusiveStartKey} on the request; if it was set, exactly one page is
+     * has not set a non-empty {@code exclusiveStartKey} on the request; if a non-empty one was set, exactly one page is
      * returned. A {@code Limit} on the request acts as a page size only, not a total-result cap.</p>
      *
      * <p>The returned future completes exceptionally if the SDK cannot send the query request, DynamoDB rejects its table, key, conditions, or
@@ -1668,7 +1669,7 @@ public final class AsyncDynamoDBExecutor {
      * }</pre>
      *
      * <p><b>Automatic pagination:</b> all pages are fetched and concatenated only when the caller
-     * has not set {@code exclusiveStartKey} on the request; if it was set, exactly one page is
+     * has not set a non-empty {@code exclusiveStartKey} on the request; if a non-empty one was set, exactly one page is
      * returned. A {@code Limit} on the request acts as a page size only, not a total-result cap.</p>
      *
      * <p>The returned future completes exceptionally if the SDK cannot send the query request, DynamoDB rejects its table, key, conditions, or
@@ -1742,7 +1743,7 @@ public final class AsyncDynamoDBExecutor {
      * }</pre>
      *
      * <p><b>Automatic pagination:</b> all pages are fetched and concatenated only when the caller
-     * has not set {@code exclusiveStartKey} on the request; if it was set, exactly one page is
+     * has not set a non-empty {@code exclusiveStartKey} on the request; if a non-empty one was set, exactly one page is
      * returned. A {@code Limit} on the request acts as a page size only, not a total-result cap.</p>
      *
      * <p>The returned future completes exceptionally if the SDK cannot send the query request, DynamoDB rejects its table, key, conditions, or
@@ -1782,7 +1783,7 @@ public final class AsyncDynamoDBExecutor {
      * {@link Stream} that lazily fetches items as needed. This is ideal for processing
      * large result sets without loading all items into memory at once. The stream handles
      * pagination automatically. Unlike {@link #list(QueryRequest)} and {@link #query(QueryRequest)}, which return a single
-     * page when the request sets {@code exclusiveStartKey}, the stream only starts from that key and still continues to the
+     * page when the request sets a non-empty {@code exclusiveStartKey}, the stream only starts from that key and still continues to the
      * last page; a {@code Limit} is the page size, not a cap on the streamed rows.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -1844,7 +1845,7 @@ public final class AsyncDynamoDBExecutor {
      * type conversion, combining the benefits of memory-efficient streaming, lazy evaluation, and
      * compile-time type safety. The stream automatically handles pagination, making it ideal for
      * processing large query results without loading everything into memory. Unlike {@link #list(QueryRequest, Class)} and
-     * {@link #query(QueryRequest, Class)}, which return a single page when the request sets {@code exclusiveStartKey}, the
+     * {@link #query(QueryRequest, Class)}, which return a single page when the request sets a non-empty {@code exclusiveStartKey}, the
      * stream only starts from that key and still continues to the last page; a {@code Limit} is the page size, not a cap on
      * the streamed rows.</p>
      *

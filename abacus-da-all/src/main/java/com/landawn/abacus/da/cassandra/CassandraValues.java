@@ -49,6 +49,16 @@ public final class CassandraValues {
     }
 
     /**
+     * Checks for a wrapper type without a declared content type.
+     *
+     * @param wrapperType an {@code Optional}, {@code Nullable} or {@code Holder} type
+     * @return whether a wrapper of any content fits, as for {@code Optional} and {@code Optional<Object>}
+     */
+    public static boolean acceptsAnyContent(final Type<?> wrapperType) {
+        return wrapperType.elementType() == null || wrapperType.elementType().javaType() == Object.class;
+    }
+
+    /**
      * Follows optional, nullable and holder arguments until their declared content type is known.
      *
      * @param type declared type, possibly wrapped more than once
@@ -194,6 +204,116 @@ public final class CassandraValues {
     }
 
     /**
+     * Converts a value that is neither a blob nor text to a buffer, which only a converter registered for its class can do.
+     *
+     * @param value decoded driver value, not {@code null}
+     * @return the converter's buffer
+     * @throws IllegalArgumentException if the value, such as a number, a {@code boolean} or a duration, has no blob form
+     */
+    public static ByteBuffer toBlob(final Object value) {
+        final ByteBuffer converted;
+
+        try {
+            converted = N.convert(value, ByteBuffer.class);
+        } catch (final IllegalArgumentException e) {
+            // "Illegal base64 character 5b" does not tell that a list has no blob form.
+            throw noBlobForm(value, e);
+        }
+
+        // Without a registered converter N.convert base64-decodes the value's text and leaves the buffer at its limit. The text of
+        // 1234 or true is valid base64, so such a value would silently become an empty blob.
+        if (converted != null && converted.position() > 0 && !converted.hasRemaining()) {
+            throw noBlobForm(value, null);
+        }
+
+        return converted;
+    }
+
+    private static IllegalArgumentException noBlobForm(final Object value, final Exception cause) {
+        return new IllegalArgumentException(
+                "Cannot convert a " + ClassUtil.getCanonicalClassName(value.getClass()) + " to java.nio.ByteBuffer: the value has no blob form", cause);
+    }
+
+    /**
+     * Returns what a codec wrapped in an {@code Optional}, {@code Nullable} or {@code Holder}, if that is a blob or a collection, map
+     * or array with a blob in it. {@code N.convert} reads a wrapper through its JSON text, which has only the bytes before a buffer's
+     * position: an {@code Optional<ByteBuffer>} element of a {@code list<blob>} would silently become an empty blob. A codec can also
+     * decode a blob to a {@code byte[]}, whose JSON text is a list of numbers.
+     *
+     * @param value decoded driver value, possibly {@code null}
+     * @return the content of the wrapper, or {@code value} itself if it is no wrapper or there is no blob in it
+     * @throws IllegalArgumentException if the inspected graph is cyclic or a path within the unwrapped content
+     *         exceeds 256 nested containers and wrappers
+     */
+    public static Object unwrapBlob(final Object value) {
+        if (!ValueWrappers.isObjectWrapper(value)) {
+            return value;
+        }
+
+        final Object content = ValueWrappers.unwrap(value);
+        return holdsBlob(content) ? content : value;
+    }
+
+    /**
+     * Unwraps as {@link #unwrapBlob(Object)}, but keeps a wrapper that the target can hold.
+     *
+     * @param value decoded driver value, possibly {@code null}
+     * @param targetClass requested Java class
+     * @return {@code value} itself also if {@code targetClass} accepts it ({@code Object}) or is a collection class, for which the
+     *         wrapper is the one element
+     * @throws IllegalArgumentException if inspection fails as described in {@link #unwrapBlob(Object)}
+     */
+    public static Object unwrapBlob(final Object value, final Class<?> targetClass) {
+        return targetClass.isInstance(value) || Collection.class.isAssignableFrom(targetClass) ? value : unwrapBlob(value);
+    }
+
+    private static boolean holdsBlob(final Object value) {
+        if (!(value instanceof Collection || value instanceof Map || value instanceof Object[])) {
+            return value instanceof ByteBuffer || value instanceof byte[];
+        }
+
+        // Validate every branch, even after a blob. A cycle later in a codec's result would otherwise
+        // reach the recursive conversion that follows this inspection.
+        final boolean[] found = { false };
+        RowContainers.forEachLeaf(value, leaf -> found[0] |= leaf instanceof ByteBuffer || leaf instanceof byte[]);
+        return found[0];
+    }
+
+    /**
+     * Checks for a value from which {@code N.convert} reads the elements of an object array, although the value is no container
+     * itself. Any other single value is the one element of such an array.
+     *
+     * @param value decoded driver value, neither {@code null} nor a collection
+     * @param componentType component type of the requested object array
+     * @return whether the value supplies all elements of the array
+     */
+    public static boolean isConvertedWhole(final Object value, final Class<?> componentType) {
+        if (value instanceof byte[]) {
+            // ExtraTypeCodecs.BYTE_LIST_TO_ARRAY decodes a list<tinyint> to a byte[]. An Integer[] holds its numbers; a type that
+            // can hold a blob or its text takes any byte[] as one blob.
+            Class<?> elementClass = componentType;
+            while (elementClass.isArray()) {
+                elementClass = elementClass.getComponentType();
+            }
+            return elementClass.isPrimitive() || Number.class.isAssignableFrom(elementClass) || elementClass == Character.class
+                    || elementClass == Boolean.class;
+        }
+
+        // ExtraTypeCodecs.optionalOf(listOf(INT)) decodes a list<int> to an Optional<List<Integer>>. An Integer[] holds the numbers of
+        // that list, and an empty Optional, a null column, is no array. An Object[] or Optional[] holds the wrapper itself.
+        if (!ValueWrappers.isObjectWrapper(value) || componentType.isInstance(value)) {
+            return false;
+        }
+
+        // A wrapped blob is one element, as a bare one is. So is a wrapped scalar for a ByteBuffer[], which N.convert would turn into
+        // an empty buffer.
+        final Object content = ValueWrappers.unwrap(value);
+        return content instanceof byte[] ? isConvertedWhole(content, componentType)
+                : !(content instanceof ByteBuffer)
+                        && (componentType != ByteBuffer.class || content == null || content instanceof Collection || content instanceof Object[]);
+    }
+
+    /**
      * Checks for a value that can be passed to {@code PropInfo.setPropValue} as it is; for a primitive property that method then
      * converts the number. Most cells of a row are such values, and the container checks cost several calls through the
      * {@code Type} interface per cell, so this is checked first.
@@ -207,6 +327,26 @@ public final class CassandraValues {
     public static boolean isPropertyScalar(final Class<?> propClass, final Object value) {
         return value != null && (propClass == value.getClass() ? value instanceof Comparable && !(value instanceof Collection || value instanceof Map)
                 : propClass.isPrimitive() && value instanceof Number);
+    }
+
+    /**
+     * Converts a CQL date to a JDBC date or timestamp at the start of the proleptic Gregorian day
+     * in the JVM default zone. Other date targets retain the ordinary date conversion.
+     *
+     * @param <T> requested date type
+     * @param day date obtained from the driver's epoch-day count
+     * @param targetClass requested date type
+     * @return the converted date
+     */
+    public static <T> T fromDate(final LocalDate day, final Class<T> targetClass) {
+        if (targetClass == java.sql.Date.class || targetClass == java.sql.Timestamp.class) {
+            // JDBC's valueOf methods use the historical Gregorian cutover and can shift an early
+            // date by several days. Construct both targets from the same instant as a java.util.Date.
+            final long millis = day.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli();
+            return targetClass.cast(targetClass == java.sql.Date.class ? new java.sql.Date(millis) : new java.sql.Timestamp(millis));
+        }
+
+        return targetClass == LocalDate.class ? targetClass.cast(day) : N.convert(day, targetClass);
     }
 
     /**
@@ -312,7 +452,8 @@ public final class CassandraValues {
      *
      * @param source original timestamp
      * @param epochMilli converted millisecond value
-     * @return whether the conversion truncated, wrapped or saturated a numeric source
+     * @return whether the numeric source was fractional, non-finite, outside the {@code long} range
+     *         or different from the converted millisecond value
      */
     public static boolean isLossyEpochMillis(final Object source, final long epochMilli) {
         if (!(source instanceof final Number number)) {
@@ -333,9 +474,9 @@ public final class CassandraValues {
         // A Float, Double or another possibly fractional number (Fraction, MutableDouble, DoubleAdder, an unknown Number type).
         final double d = number.doubleValue();
 
-        // 0x1p63 (2^63) is one past Long.MAX_VALUE but equals (double) Long.MAX_VALUE, so the saturated result would pass the
-        // final comparison; reject it (and anything at or above it) explicitly.
-        return !Double.isFinite(d) || d != Math.rint(d) || d >= 0x1p63 || epochMilli != d;
+        // Check the range before narrowing (a cast saturates at either end). Compare as longs because promoting
+        // epochMilli to double would hide a one-millisecond difference above 2^53.
+        return !Double.isFinite(d) || d != Math.rint(d) || d < -0x1p63 || d >= 0x1p63 || epochMilli != (long) d;
     }
 
     /**

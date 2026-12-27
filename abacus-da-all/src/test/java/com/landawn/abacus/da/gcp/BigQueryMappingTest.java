@@ -19,11 +19,13 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Hashtable;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TimeZone;
 import java.util.TreeSet;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Callable;
@@ -1681,6 +1683,240 @@ public class BigQueryMappingTest extends BigQueryExecutorTestSupport {
                         },
                         // The cell text is exactly what the same value binds as: the write and read sides agree.
                         () -> assertEquals("2024-01-02", BigQueryExecutor.buildQueryParameterValue(SLICEL_JAN_2).get(0).getValue(), "DATE parameter text"));
+    }
+
+    public record SqlDays(java.sql.Date day, java.util.Optional<java.sql.Date> wrapped, List<java.sql.Date> only, List<java.sql.Date> repeated,
+            java.sql.Date[] array, Map<String, java.sql.Date> named, Map<String, List<java.sql.Date>> grouped, Map<String, java.sql.Date> encoded,
+            SqlDay member, SqlDay encodedMember) {
+    }
+
+    public record SqlDay(java.sql.Date day) {
+    }
+
+    public record FormattedSqlDays(@JsonXmlField(dateFormat = "yyyy-MM-dd", timeZone = "UTC") java.sql.Date day, java.util.Date utilDate,
+            java.sql.Timestamp timestamp) {
+    }
+
+    @Test
+    public void aDateCellKeepsItsDayInEverySqlDatePosition() throws Exception {
+        final Field day = Field.of("day", StandardSQLTypeName.DATE);
+        final FieldList members = FieldList.of(day);
+        final FieldList fields = FieldList.of(day, Field.of("wrapped", StandardSQLTypeName.DATE), Field.of("only", StandardSQLTypeName.DATE),
+                fixBqRepeatedField("repeated", StandardSQLTypeName.DATE), fixBqRepeatedField("array", StandardSQLTypeName.DATE), fixBq2Struct("named", members),
+                fixBq2Struct("grouped", members), fixBq2Struct("encoded", members), fixBq2Struct("member", members), fixBq2Struct("encodedMember", members));
+        // Before standard time, in the Julian calendar, on a day that starts at 01:00, and an ordinary day.
+        final Map<String, String> samples = Map.of("1880-05-05", "America/New_York", "1890-05-05", "Asia/Shanghai", "1500-03-01", "UTC", "2024-04-26",
+                "Africa/Cairo", "2024-07-04", "America/New_York");
+        final TimeZone zone = TimeZone.getDefault();
+
+        try {
+            for (final Map.Entry<String, String> sample : samples.entrySet()) {
+                TimeZone.setDefault(TimeZone.getTimeZone(sample.getValue()));
+                final String text = sample.getKey();
+                final java.sql.Date expected = java.sql.Date.valueOf(text);
+                final FieldValue cell = verifyCell(text);
+                final FieldValue struct = fixBqRecord(cell);
+                final FieldValue json = verifyCell("{\"day\":\"" + text + "\"}");
+                final FieldValueList row = FieldValueList
+                        .of(List.of(cell, cell, cell, fixBqRepeated(cell), fixBqRepeated(cell), struct, struct, json, struct, json), fields);
+                final SqlDays result = BigQueryExecutor.toEntity(fields, row, SqlDays.class);
+
+                assertEquals(expected, result.day(), text);
+                assertEquals(java.util.Optional.of(expected), result.wrapped(), text);
+                assertEquals(List.of(expected), result.only(), text);
+                assertEquals(List.of(expected), result.repeated(), text);
+                assertArrayEquals(new java.sql.Date[] { expected }, result.array(), text);
+                assertEquals(Map.of("day", expected), result.named(), text);
+                assertEquals(Map.of("day", List.of(expected)), result.grouped(), text);
+                assertEquals(Map.of("day", expected), result.encoded(), text);
+                assertEquals(new SqlDay(expected), result.member(), text);
+                assertEquals(new SqlDay(expected), result.encodedMember(), text);
+                // Writing the value back binds the day that was read.
+                assertEquals(text, BigQueryExecutor.buildQueryParameterValue(result.day()).get(0).getValue());
+
+                stubSingleBqCell(StandardSQLTypeName.DATE, text);
+                assertEquals(List.of(expected), BigQueryExecutor.toList(mockTableResult, java.sql.Date.class), text);
+                assertArrayEquals(new java.sql.Date[] { expected }, BigQueryExecutor.toList(mockTableResult, java.sql.Date[].class).get(0), text);
+            }
+        } finally {
+            TimeZone.setDefault(zone);
+        }
+    }
+
+    public record FormattedSqlDayList(@JsonXmlField(dateFormat = "yyyy-MM-dd") List<java.sql.Date> days) {
+    }
+
+    @Test
+    public void aDateFormatOnACollectionOfDatesIsRejectedForADateCell() {
+        final FieldList fields = FieldList.of(Field.of("days", StandardSQLTypeName.DATE));
+        final FieldValueList row = FieldValueList.of(List.of(verifyCell("2024-01-02")), fields);
+        assertThrows(UnsupportedOperationException.class, () -> BigQueryExecutor.toEntity(fields, row, FormattedSqlDayList.class));
+    }
+
+    @Test
+    public void aDayThatSqlDateCannotHoldIsRejectedInsteadOfReadAsAnotherDay() {
+        final FieldList fields = FieldList.of(Field.of("day", StandardSQLTypeName.DATE));
+        final TimeZone zone = TimeZone.getDefault();
+
+        try {
+            // Samoa skipped 2011-12-30, and the Gregorian calendar skipped 1582-10-05 to 1582-10-14.
+            for (final Map.Entry<String, String> sample : Map.of("2011-12-30", "Pacific/Apia", "1582-10-10", "America/New_York").entrySet()) {
+                TimeZone.setDefault(TimeZone.getTimeZone(sample.getValue()));
+                final FieldValueList row = FieldValueList.of(List.of(verifyCell(sample.getKey())), fields);
+                assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toEntity(fields, row, SqlDay.class), sample.getKey());
+            }
+        } finally {
+            TimeZone.setDefault(zone);
+        }
+    }
+
+    @Test
+    public void aDateFormatAndOtherDateClassesKeepTheirReaderForADateCell() {
+        final FieldList fields = FieldList.of(Field.of("day", StandardSQLTypeName.DATE), Field.of("utilDate", StandardSQLTypeName.DATE),
+                Field.of("timestamp", StandardSQLTypeName.DATE));
+        final TimeZone zone = TimeZone.getDefault();
+
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("America/New_York"));
+            final FieldValue cell = verifyCell("1880-05-05");
+            final FormattedSqlDays result = BigQueryExecutor.toEntity(fields, FieldValueList.of(List.of(cell, cell, cell), fields), FormattedSqlDays.class);
+            final Instant midnight = java.time.LocalDate.of(1880, 5, 5).atStartOfDay(java.time.ZoneId.of("America/New_York")).toInstant();
+
+            assertEquals(Instant.parse("1880-05-05T00:00:00Z").toEpochMilli(), result.day().getTime());
+            assertEquals(midnight.toEpochMilli(), result.utilDate().getTime());
+            assertEquals(midnight.toEpochMilli(), result.timestamp().getTime());
+        } finally {
+            TimeZone.setDefault(zone);
+        }
+
+        final FieldList day = FieldList.of(Field.of("day", StandardSQLTypeName.DATE));
+        for (final String invalid : List.of("2024-02-30", "noon")) {
+            assertThrows(RuntimeException.class, () -> BigQueryExecutor.toEntity(day, FieldValueList.of(List.of(verifyCell(invalid)), day), SqlDay.class));
+        }
+    }
+
+    public record ClientDays(List<com.google.cloud.Date> only, com.google.cloud.Date[] array, java.util.Optional<List<com.google.cloud.Date>> wrapped,
+            Map<String, List<com.google.cloud.Date>> grouped, Map<String, com.google.cloud.Date> encoded, List<com.google.cloud.Date> positional) {
+    }
+
+    @Test
+    public void aDateCellSuppliesClientDatesAndNeverItsTextToAContainer() {
+        final FieldList members = FieldList.of(Field.of("day", StandardSQLTypeName.DATE));
+        final FieldList fields = FieldList.of(Field.of("only", StandardSQLTypeName.DATE), Field.of("array", StandardSQLTypeName.DATE),
+                Field.of("wrapped", StandardSQLTypeName.DATE), fixBq2Struct("grouped", members), fixBq2Struct("encoded", members),
+                fixBq2Struct("positional", members));
+        final FieldValue cell = verifyCell("2024-01-02");
+        final FieldValueList row = FieldValueList
+                .of(List.of(cell, cell, cell, fixBqRecord(cell), verifyCell("{\"day\":\"2024-01-02\"}"), verifyCell("[\"2024-01-02\"]")), fields);
+        final ClientDays result = BigQueryExecutor.toEntity(fields, row, ClientDays.class);
+
+        assertEquals(List.of(SLICEL_JAN_2), result.only());
+        assertArrayEquals(new com.google.cloud.Date[] { SLICEL_JAN_2 }, result.array());
+        assertEquals(java.util.Optional.of(List.of(SLICEL_JAN_2)), result.wrapped());
+        assertEquals(Map.of("day", List.of(SLICEL_JAN_2)), result.grouped());
+        assertEquals(Map.of("day", SLICEL_JAN_2), result.encoded());
+        assertEquals(List.of(SLICEL_JAN_2), result.positional());
+
+        final FieldList only = FieldList.of(Field.of("only", StandardSQLTypeName.DATE));
+        assertThrows(IllegalArgumentException.class,
+                () -> BigQueryExecutor.toEntity(only, FieldValueList.of(List.of(verifyCell("noon")), only), ClientDays.class));
+        assertNull(BigQueryExecutor.toEntity(only, FieldValueList.of(List.of(verifyCell(" ")), only), ClientDays.class).only());
+    }
+
+    @Test
+    public void aSuppliedDateInARepeatedDateFieldStillFillsANestedList() {
+        final FieldList fields = FieldList.of(Field.newBuilder("sqlDays", StandardSQLTypeName.DATE).setMode(Field.Mode.REPEATED).build(),
+                Field.newBuilder("clientDays", StandardSQLTypeName.DATE).setMode(Field.Mode.REPEATED).build());
+        final java.sql.Date day = java.sql.Date.valueOf("2024-01-02");
+        final FieldValue sqlDays = FieldValue.of(FieldValue.Attribute.REPEATED, List.of(day, java.time.LocalDate.of(2024, 1, 2), "2024-01-02"));
+        final FieldValue clientDays = FieldValue.of(FieldValue.Attribute.REPEATED, List.of(SLICEL_JAN_2, "2024-01-02"));
+        final NestedDays result = BigQueryExecutor.toEntity(fields, FieldValueList.of(List.of(sqlDays, clientDays), fields), NestedDays.class);
+
+        assertEquals(List.of(List.of(day), List.of(day), List.of(day)), result.sqlDays());
+        assertArrayEquals(new com.google.cloud.Date[][] { { SLICEL_JAN_2 }, { SLICEL_JAN_2 } }, result.clientDays());
+    }
+
+    public record NestedDays(List<List<java.sql.Date>> sqlDays, com.google.cloud.Date[][] clientDays) {
+    }
+
+    public record SuppliedSqlDays(java.sql.Date day, List<java.sql.Date> days, List<List<java.sql.Date>> nested, List<Iterable<java.sql.Date>> iterables) {
+    }
+
+    private static SuppliedSqlDays readRepeatedDays(final String property, final Object... elements) {
+        final FieldList fields = FieldList.of(fixBqRepeatedField(property, StandardSQLTypeName.DATE));
+        final FieldValue cell = FieldValue.of(FieldValue.Attribute.REPEATED, List.of(elements));
+        return BigQueryExecutor.toEntity(fields, FieldValueList.of(List.of(cell), fields), SuppliedSqlDays.class);
+    }
+
+    @Test
+    public void aSuppliedDateIsNotLostWhereAnIterableIsExpected() {
+        for (final Object date : List.of(java.time.LocalDate.of(2024, 1, 2), java.sql.Date.valueOf("2024-01-02"), SLICEL_JAN_2)) {
+            assertThrows(IllegalArgumentException.class, () -> readRepeatedDays("iterables", date), date.getClass().getName());
+        }
+    }
+
+    @Test
+    public void wrappedAndNestedSuppliedDatesFillARepeatedDateField() {
+        final java.time.LocalDate local = java.time.LocalDate.of(2024, 1, 2);
+        final java.sql.Date day = java.sql.Date.valueOf(local);
+
+        assertEquals(List.of(day, day), readRepeatedDays("days", java.util.Optional.of(local), java.util.Optional.of(day.getTime())).days());
+        assertEquals(List.of(List.of(day, day)), readRepeatedDays("nested", List.of(local, day.getTime())).nested());
+        assertEquals(List.of(List.of(day)),
+                readRepeatedDays("nested", FieldValue.of(FieldValue.Attribute.PRIMITIVE, new java.sql.Timestamp(day.getTime()))).nested());
+    }
+
+    @Test
+    public void aSuppliedOldDateKeepsItsDayInASqlDate() {
+        final TimeZone zone = TimeZone.getDefault();
+
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("America/New_York"));
+            final java.sql.Date expected = java.sql.Date.valueOf("1880-05-05");
+            final FieldList single = FieldList.of(Field.of("day", StandardSQLTypeName.DATE));
+
+            for (final Object date : List.of(java.time.LocalDate.of(1880, 5, 5), com.google.cloud.Date.fromYearMonthDay(1880, 5, 5))) {
+                final FieldValueList row = FieldValueList.of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, date)), single);
+                assertEquals(expected, BigQueryExecutor.toEntity(single, row, SuppliedSqlDays.class).day());
+                assertEquals(List.of(expected), readRepeatedDays("days", date).days());
+                assertEquals(List.of(List.of(expected)), readRepeatedDays("nested", date).nested());
+            }
+        } finally {
+            TimeZone.setDefault(zone);
+        }
+    }
+
+    public record SqlDaySets(Set<java.sql.Date> repeated, HashSet<java.sql.Date> hashSet, Set<java.sql.Date> text) {
+    }
+
+    @Test
+    public void aSetOfDatesKeepsTheOrderOfTheArray() {
+        final List<String> days = List.of("2024-01-02", "2023-05-06", "1999-12-31", "2030-07-08", "2001-02-03", "2015-10-11", "1984-06-07");
+        final FieldList fields = FieldList.of(fixBqRepeatedField("repeated", StandardSQLTypeName.DATE), fixBqRepeatedField("hashSet", StandardSQLTypeName.DATE),
+                Field.of("text", StandardSQLTypeName.DATE));
+        final FieldValue repeated = FieldValue.of(FieldValue.Attribute.REPEATED, days.stream().map(day -> verifyCell(day)).toList());
+        final SqlDaySets result = BigQueryExecutor.toEntity(fields,
+                FieldValueList.of(List.of(repeated, repeated, verifyCell("[\"" + String.join("\",\"", days) + "\"]")), fields), SqlDaySets.class);
+
+        for (final Set<java.sql.Date> set : List.of(result.repeated(), result.hashSet(), result.text())) {
+            assertEquals(days, set.stream().map(java.sql.Date::toString).toList());
+        }
+    }
+
+    @Test
+    public void commaSeparatedDateTextFillsACollection() {
+        final FieldList days = FieldList.of(Field.of("days", StandardSQLTypeName.DATE));
+        final FieldValueList row = FieldValueList.of(List.of(verifyCell("2024-01-02,2024-03-04")), days);
+        assertEquals(List.of(java.sql.Date.valueOf("2024-01-02"), java.sql.Date.valueOf("2024-03-04")),
+                BigQueryExecutor.toEntity(days, row, SuppliedSqlDays.class).days());
+    }
+
+    @Test
+    public void aDateOfYearZeroIsRejectedForASqlDate() {
+        // java.sql.Date would hold it as a day of 1 BC and bind it as 0001-01-01.
+        final FieldList day = FieldList.of(Field.of("day", StandardSQLTypeName.DATE));
+        assertThrows(IllegalArgumentException.class,
+                () -> BigQueryExecutor.toEntity(day, FieldValueList.of(List.of(verifyCell("0000-01-01")), day), SuppliedSqlDays.class));
     }
 
     @Test

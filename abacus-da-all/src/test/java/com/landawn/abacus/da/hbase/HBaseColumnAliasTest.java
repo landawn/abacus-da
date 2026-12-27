@@ -59,6 +59,27 @@ class HBaseColumnAliasTest {
         public String text;
     }
 
+    @Data
+    @ColumnFamily("f")
+    public static class ConflictingCount {
+        @Id
+        private String id;
+        @Column("count")
+        private Long total;
+        private String count;
+    }
+
+    @Test
+    void aColumnNameThatTwoPropertiesShareIsReadIntoTheOneThatDeclaresIt() {
+        final ConflictingCount entity = new ConflictingCount();
+        entity.setId("row");
+        entity.setCount("many");
+
+        final List<Cell> cells = AnyPut.create(entity).val().getFamilyCellMap().firstEntry().getValue();
+        // The cell belongs to total by its @Column, so text that is no number is not silently dropped.
+        assertThrows(NumberFormatException.class, () -> HBaseExecutor.toEntity(Result.create(cells), ConflictingCount.class));
+    }
+
     @Test
     void aNestedQualifierInTheDefaultFamilyBeatsANamingVariantFromAnotherFamily() {
         final Result data = sorted(
@@ -820,6 +841,91 @@ class HBaseColumnAliasTest {
     @ColumnFamily("cf")
     public static class Stats {
         public Stat stat = new Stat("unreadable", 7);
+    }
+
+    @Test
+    void explicitColumnNameTakesPrecedenceOverAPropertyOfThatName() {
+        for (final NamingPolicy policy : List.of(NamingPolicy.UPPER_CAMEL_CASE, NamingPolicy.SCREAMING_SNAKE_CASE)) {
+            final AliasFirst first = roundTrip(new AliasFirst("F", "N"), AliasFirst.class, policy);
+            assertEquals("F", first.alias, policy.name());
+            assertEquals("N", first.name, policy.name());
+
+            final AliasLast last = roundTrip(new AliasLast("N", "F"), AliasLast.class, policy);
+            assertEquals("F", last.alias, policy.name());
+            assertEquals("N", last.name, policy.name());
+
+            final AliasHolder holder = new AliasHolder();
+            holder.first = new AliasFirst("F", "N");
+            holder.last = new AliasLast("N", "F");
+            final AliasHolder read = roundTrip(holder, AliasHolder.class, policy);
+            assertEquals("F", read.first.alias, policy.name());
+            assertEquals("N", read.first.name, policy.name());
+            assertEquals("F", read.last.alias, policy.name());
+            assertEquals("N", read.last.name, policy.name());
+        }
+    }
+
+    @Test
+    void explicitColumnNameReadsItsOwnCellWhenOnlyItWasWritten() {
+        final AliasFirst first = roundTrip(new AliasFirst("F", null), AliasFirst.class, NamingPolicy.CAMEL_CASE);
+        assertEquals("F", first.alias);
+        assertNull(first.name);
+
+        final AliasHolder holder = new AliasHolder();
+        holder.first = new AliasFirst("F", null);
+        final AliasHolder read = roundTrip(holder, AliasHolder.class, NamingPolicy.CAMEL_CASE);
+        assertEquals("F", read.first.alias);
+        assertNull(read.first.name);
+    }
+
+    @Test
+    void cellWrittenByOnlyOnePropertyStillGoesToThatProperty() {
+        for (final String spelling : List.of("Name", "NAME")) {
+            final AliasFirst first = HBaseExecutor.toEntity(sorted(List.of(cell("cf", spelling, 1L, "N"))), AliasFirst.class);
+            assertNull(first.alias, spelling);
+            assertEquals("N", first.name, spelling);
+
+            final AliasHolder holder = HBaseExecutor.toEntity(sorted(List.of(cell("last", spelling, 1L, "N"))), AliasHolder.class);
+            assertNull(holder.last.alias, spelling);
+            assertEquals("N", holder.last.name, spelling);
+        }
+    }
+
+    @ColumnFamily("cf")
+    public static class AliasFirst extends Keyed {
+        @Column(name = "name")
+        public String alias;
+        public String name;
+
+        public AliasFirst() {
+        }
+
+        AliasFirst(final String alias, final String name) {
+            this.alias = alias;
+            this.name = name;
+        }
+    }
+
+    @ColumnFamily("cf")
+    public static class AliasLast extends Keyed {
+        public String name;
+        @Column(name = "name")
+        public String alias;
+
+        public AliasLast() {
+        }
+
+        AliasLast(final String name, final String alias) {
+            this.name = name;
+            this.alias = alias;
+        }
+    }
+
+    public static class AliasHolder extends Keyed {
+        @ColumnFamily("first")
+        public AliasFirst first;
+        @ColumnFamily("last")
+        public AliasLast last;
     }
 
     private static <T> T roundTrip(final T row, final Class<T> type, final NamingPolicy policy) {

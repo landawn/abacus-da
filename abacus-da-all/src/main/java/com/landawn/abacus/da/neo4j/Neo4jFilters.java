@@ -122,7 +122,7 @@ final class Neo4jFilters {
         return copy == null ? filter : copy;
     }
 
-    private static ClassInfo targetInfo(final MetaData metadata, final Class<?> targetClass) {
+    static ClassInfo targetInfo(final MetaData metadata, final Class<?> targetClass) {
         try {
             return metadata == null ? null : metadata.classInfo(targetClass.getName());
         } catch (final RuntimeException e) {
@@ -175,7 +175,7 @@ final class Neo4jFilters {
         }
 
         if (target.isRelationshipEntity()) {
-            return normalizeRelationshipFilters(copies);
+            return normalizeRelationshipFilters(copies, metadata);
         }
 
         normalizeNodeFilters(copies, nestedCount);
@@ -229,7 +229,7 @@ final class Neo4jFilters {
      * OGM groups the two endpoints separately, but decides the direction of the entire MATCH
      * from the first nested filter. Keep the start node bound to n when both ends are present.
      */
-    private static Filters normalizeRelationshipFilters(final Filters copies) {
+    private static Filters normalizeRelationshipFilters(final Filters copies, final MetaData metadata) {
         boolean hasStartPath = false;
         boolean hasEndPath = false;
         int deepCount = 0;
@@ -237,7 +237,7 @@ final class Neo4jFilters {
         for (final Filter copy : copies) {
             if (copy.getBooleanOperator() == BooleanOperator.OR) {
                 checkEndpointLabels(copies, true, true);
-                return orderEndpointAlternatives(copies);
+                return orderEndpointAlternatives(copies, metadata);
             }
 
             if (copy.isDeepNested()) {
@@ -364,9 +364,7 @@ final class Neo4jFilters {
             }
         }
 
-        // No other filter can supply the label of an unannotated abstract class, which has none.
-        final MappedFilter dropped = start != null && (!startLabelled || start.endpointLabel() == null) ? start
-                : end != null && (!endLabelled || end.endpointLabel() == null) ? end : null;
+        final MappedFilter dropped = start != null && !startLabelled ? start : end != null && !endLabelled ? end : null;
         if (dropped != null) {
             final String label = dropped.endpointLabel();
             final String endpoint = dropped.getNestedPath().getFirst().getPropertyName();
@@ -412,7 +410,7 @@ final class Neo4jFilters {
      * into (A AND C) OR B. Reorder complete conjunctions. OGM writes all start
      * predicates before all end predicates, so at most one conjunction can span that boundary.
      */
-    private static Filters orderEndpointAlternatives(final Filters copies) {
+    private static Filters orderEndpointAlternatives(final Filters copies, final MetaData metadata) {
         final Filters ordered = new Filters();
         final List<EndpointTerm> terms = new ArrayList<>();
         // Each endpoint has two groups in OGM: direct filters and explicit paths. Only
@@ -452,6 +450,8 @@ final class Neo4jFilters {
             (start ? term.start : term.end).add(copy);
         }
 
+        checkAlternativesMeetLabels(terms, metadata);
+
         EndpointTerm mixed = null;
         boolean first = true;
         for (final EndpointTerm term : terms) {
@@ -481,6 +481,31 @@ final class Neo4jFilters {
         }
 
         return ordered;
+    }
+
+    /**
+     * OGM puts the labels of both endpoints on the one MATCH that all alternatives share. {@code from<Employee>.name = 'a' OR
+     * to<Employee>.name = 'b'} would require an Employee at both ends, so it would match less than either alternative alone
+     * where an endpoint can also be another Person. All filters on one endpoint have the same label here.
+     */
+    private static void checkAlternativesMeetLabels(final List<EndpointTerm> terms, final MetaData metadata) {
+        for (final boolean atStart : new boolean[] { true, false }) {
+            Filter tested = null;
+            boolean untested = false;
+            for (final EndpointTerm term : terms) {
+                final List<Filter> filters = atStart ? term.start : term.end;
+                if (filters.isEmpty()) {
+                    untested = true;
+                } else {
+                    tested = filters.getFirst();
+                }
+            }
+
+            if (untested && tested != null && ((MappedFilter) tested).excludesOtherEndpointTypes(metadata)) {
+                throw new UnsupportedOperationException("Use explicit Cypher for OR between a filter that restricts '" + tested.getNestedPropertyName()
+                        + "' to '" + ((MappedFilter) tested).endpointLabel() + "' and an alternative without a filter on it");
+            }
+        }
     }
 
     private static final class EndpointTerm {

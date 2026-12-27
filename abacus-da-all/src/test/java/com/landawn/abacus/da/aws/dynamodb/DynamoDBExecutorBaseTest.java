@@ -112,7 +112,7 @@ class DynamoDBExecutorBaseTest extends MockitoTestBase {
         final UnsupportedOperationException ex = assertThrows(UnsupportedOperationException.class,
                 () -> DynamoDBExecutorBase.readNestedPropValue(beanInfo, when, "1"));
 
-        assertTrue(ex.getMessage().contains("DateFormat"));
+        assertTrue(ex.getMessage().contains("date format") && ex.getMessage().contains(".when"), ex.getMessage());
     }
 
     @Test

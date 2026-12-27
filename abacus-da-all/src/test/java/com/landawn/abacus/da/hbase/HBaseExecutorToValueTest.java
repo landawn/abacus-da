@@ -24,6 +24,7 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
+import java.time.Year;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -107,6 +108,19 @@ public class HBaseExecutorToValueTest extends TestBase {
         final Result binaryResult = Result.create(List.of(new KeyValue(Bytes.toBytes("rk"), Bytes.toBytes("cf"), Bytes.toBytes("q"), binary)));
         assertArrayEquals(binary, HBaseExecutor.toEntity(binaryResult, byte[].class));
         assertArrayEquals(binary, Bytes.toBytes(HBaseExecutor.toEntity(binaryResult, ByteBuffer.class)));
+    }
+
+    @Test
+    public void testScalarTargetWithoutATextCodecFailsInsteadOfReturningAString() {
+        final Result result = oneCell("key", "cf", "value", "2020");
+
+        assertEquals("Conversion returned java.lang.String for java.time.Year",
+                assertThrows(IllegalArgumentException.class, () -> HBaseExecutor.toEntity(result, Year.class)).getMessage());
+        assertEquals("Conversion returned java.lang.String for java.time.Year",
+                assertThrows(IllegalArgumentException.class, () -> HBaseExecutor.toValue(result, Year.class)).getMessage());
+        assertEquals("2020", HBaseExecutor.toValue(result, Object.class));
+        assertEquals(2020, HBaseExecutor.toValue(result, Integer.class));
+        assertEquals(2020, HBaseExecutor.toValue(result, int.class));
     }
 
     @Test

@@ -946,8 +946,8 @@ public class CassandraCodecAndBindingTest {
 
     @Test
     void lossyNumbersForDateOrTimeColumnsAreRejected() throws Throwable {
-        final Object[] lossy = { 1.5, -1.5, 1.5f, new BigDecimal("1.5"), Double.NaN, Double.POSITIVE_INFINITY, 1e300, 0x1p63,
-                new BigInteger("18446744073709551617"), new BigDecimal("1e30") };
+        final Object[] lossy = { 1.5, -1.5, 1.5f, new BigDecimal("1.5"), Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, 1e300, 0x1p63,
+                new BigInteger("18446744073709551617"), new BigDecimal("1e30"), BigInteger.valueOf(Long.MIN_VALUE).subtract(BigInteger.ONE) };
 
         for (final Object number : lossy) {
             final IllegalArgumentException dateFailure = assertThrows(IllegalArgumentException.class,
@@ -975,6 +975,9 @@ public class CassandraCodecAndBindingTest {
                     () -> fixture.bind("UPDATE t SET d = ?, t = ? WHERE id = 1", 1.5, 5L));
             assertTrue(failure.getMessage().contains("CQL type date"), failure.getMessage());
             assertThrows(IllegalArgumentException.class, () -> fixture.bind("UPDATE t SET d = ?, t = ? WHERE id = 1", LocalDate.EPOCH, 0.25));
+            assertThrows(IllegalArgumentException.class,
+                    () -> fixture.bind("UPDATE t SET d = ?, t = ? WHERE id = 1", LocalDate.EPOCH, Optional.of(Double.NaN)));
+            assertTrue(fixture.binds.isEmpty());
 
             final Object[] bound = fixture.bind("UPDATE t SET d = ?, t = ? WHERE id = 1", LocalDate.EPOCH, LocalTime.NOON);
             assertEquals(LocalDate.EPOCH, bound[0]);

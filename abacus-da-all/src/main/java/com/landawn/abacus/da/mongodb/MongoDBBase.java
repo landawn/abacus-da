@@ -42,6 +42,7 @@ import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.ResolverStyle;
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
@@ -121,6 +122,7 @@ import org.bson.codecs.EncoderContext;
 import org.bson.codecs.OverridableUuidRepresentationCodec;
 import org.bson.codecs.PatternCodec;
 import org.bson.codecs.configuration.CodecConfigurationException;
+import org.bson.codecs.configuration.CodecProvider;
 import org.bson.codecs.configuration.CodecRegistries;
 import org.bson.codecs.configuration.CodecRegistry;
 import org.bson.conversions.Bson;
@@ -162,9 +164,18 @@ import com.landawn.abacus.util.Dates;
 import com.landawn.abacus.util.Fn;
 import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.IOUtil;
+import com.landawn.abacus.util.ImmutableEntry;
 import com.landawn.abacus.util.IntFunctions;
+import com.landawn.abacus.util.ListMultimap;
+import com.landawn.abacus.util.Multimap;
+import com.landawn.abacus.util.Multiset;
 import com.landawn.abacus.util.N;
+import com.landawn.abacus.util.Pair;
+import com.landawn.abacus.util.Range;
 import com.landawn.abacus.util.RowDataset;
+import com.landawn.abacus.util.SetMultimap;
+import com.landawn.abacus.util.Triple;
+import com.landawn.abacus.util.Tuple;
 import com.landawn.abacus.util.u.Optional;
 import com.landawn.abacus.util.stream.Stream;
 import com.mongodb.BasicDBObject;
@@ -364,7 +375,11 @@ import com.mongodb.client.model.Updates;
  *       element type is, recursively and without end, a collection type again ({@code Children extends ArrayList<Children>},
  *       also through an {@code Optional} element type, {@code Rec extends ArrayList<Optional<Rec>>}) rejects a single value
  *       with {@link IllegalArgumentException}. A finite array such as {@code [[]]} needs no implicit wrapping and is
- *       accepted in either BSON or stored JSON. (A single value stored for an ordinary property, a
+ *       accepted in either BSON or stored JSON. The bean parser must first be able to describe the property. For
+ *       a recursive parameterized declaration such as {@code Grows<T> extends ArrayList<Grows<List<T>>>}, or
+ *       a chain beyond the parser's nesting limit, supply an explicit shallow descriptor such as
+ *       {@code @Type("example.Grows<Object>")} so the adapter can resolve the elements one level at a time.
+ *       (A single value stored for an ordinary property, a
  *       {@code List<String>}, {@code List<Long>} or {@code String[]}, which involves no such class, is wrapped by the bean
  *       mapping, except that a single BSON date, timestamp or regular expression is converted as the one element of any
  *       collection or array, and so is a number stored for a collection or array of a date-time class, see
@@ -374,11 +389,10 @@ import com.mongodb.client.model.Updates;
  *       inherited collection types. An unwrapped {@code List<String>}, {@code List<CharSequence>} or
  *       {@code List<Object>} accepts the entire string, including brackets, as one element. A wrapped collection such as
  *       {@code Optional<List<String>>} reads the JSON array produced by the codec, even for an empty list.</li>
- *   <li><b>Limit:</b> a type that the type system used here cannot express is not bound: a map class with one type
- *       parameter or a collection class with two, named as the element or value type of a container class
- *       ({@code AttrRows extends ArrayList<Attrs<Long>>} with {@code Attrs<V> extends HashMap<String, V>}), leaves that
- *       position unresolved, and its values are kept as decoded (the {@code Attrs} elements are the decoded documents); so
- *       does the class {@code Enum} itself, which a type parameter {@code E extends Enum<E>} is read as. Only that part is
+ *   <li>The number of declared parameters need not match the number of element or key/value types. For example,
+ *       {@code AttrRows extends ArrayList<Attrs<Long>>} with {@code Attrs<V> extends HashMap<String, V>} receives
+ *       {@code Attrs} elements with {@code Long} values. A type the type system cannot express, such as the class
+ *       {@code Enum} itself in the bound {@code E extends Enum<E>}, retains its decoded values. Only that part is
  *       unresolved: a collection or map declared around it is still enforced (the {@code List<E>} values of a raw
  *       {@code Enums<E extends Enum<E>> extends HashMap<String, List<E>>} are lists, a single value is wrapped). The
  *       class and every bean with a property of it are read normally otherwise. A very long chain of collection classes
@@ -431,10 +445,11 @@ public abstract class MongoDBBase {
     /**
      * Shared {@link CodecRegistry} combining the MongoDB default codecs with the bean-aware
      * {@code GeneralCodecRegistry}. Subclasses use this registry when configuring collections so
-     * arbitrary POJOs can be transparently (de)serialized to/from BSON.
+     * arbitrary POJOs can be transparently (de)serialized to/from BSON. A BSON date requested as a subclass of
+     * {@link Date}, such as {@link java.sql.Timestamp}, is decoded as that class.
      */
-    protected static final CodecRegistry codecRegistry = CodecRegistries.fromRegistries(MongoClientSettings.getDefaultCodecRegistry(),
-            new GeneralCodecRegistry());
+    protected static final CodecRegistry codecRegistry = CodecRegistries.fromRegistries(CodecRegistries.fromProviders(new DateSubclassCodecProvider()),
+            MongoClientSettings.getDefaultCodecRegistry(), new GeneralCodecRegistry());
     /** Decodes a {@link BsonDocument} into a plain {@link Document} for {@link #toJson(Bson)}. */
     private static final DocumentCodec jsonDocumentCodec = new DocumentCodec(codecRegistry);
     /** The driver's codec for a {@link Pattern}, which {@link #convertBsonValue(Object, Class)} reads a stored one back with. */
@@ -475,7 +490,7 @@ public abstract class MongoDBBase {
     private static final ClassValue<AtomicReference<ObjectIdSetter>> classIdSetterPool = new ClassValue<>() {
         @Override
         protected AtomicReference<ObjectIdSetter> computeValue(final Class<?> rowType) {
-            for (final String fieldName : ParserUtil.getBeanInfo(rowType).idPropNameList) {
+            for (final String fieldName : readBeanInfo(rowType).idPropNameList) {
                 final ObjectIdSetter setter = findObjectIdSetter(rowType, fieldName);
 
                 if (setter != null) {
@@ -496,10 +511,11 @@ public abstract class MongoDBBase {
      * Per-property conversion rules for a raw bean. Most properties need no special handling.
      * A rule records when to inspect a scalar, when to wrap a single value as an element and
      * which list type to use for an {@code Iterable}. The reflection type preserves bindings
-     * such as {@code Outer<Long>.Rows} that a plain {@link Type} can lose.
+     * such as {@code Outer<Long>.Rows} that a plain {@link Type} can lose. The date subclass is the
+     * declared class of a property like {@code EventDate at}, whose {@link Type} is the one of {@link Date}.
      */
-    private record PropertyRead(Type<?> iterableListType, java.lang.reflect.Type ownerBoundType, boolean everyValue, boolean parseText, boolean inspectNumber,
-            boolean typedWrap, boolean dateTimeWrap) {
+    private record PropertyRead(Type<?> iterableListType, java.lang.reflect.Type ownerBoundType, Class<?> dateSubclass, boolean everyValue, boolean parseText,
+            boolean inspectNumber, boolean typedWrap, boolean dateTimeWrap) {
         boolean inspects(final Object value) {
             return everyValue || parseText && value instanceof String || inspectNumber && value instanceof Number;
         }
@@ -523,13 +539,18 @@ public abstract class MongoDBBase {
             final PropConversions conversions = classType.isBean() ? resolvePropConversions(cls, ContainerTypes.boundedBeanType(classType))
                     : NO_PROP_CONVERSIONS;
             final Map<String, PropertyRead> properties = new HashMap<>();
-            for (final PropInfo property : ParserUtil.getBeanInfo(cls).propInfoList) {
+            for (final PropInfo property : readBeanInfo(cls).propInfoList) {
                 if (property.isSkippedOnWrite()) {
                     continue;
                 }
 
-                final java.lang.reflect.Type ownerBound = ContainerTypes
-                        .iterableAsList(ContainerTypes.ownerType(propertyDeclaration(property), property.clazz));
+                final java.lang.reflect.Type declaration = propertyDeclaration(property);
+                final java.lang.reflect.Type ownerBound = ContainerTypes.iterableAsList(ContainerTypes.ownerType(declaration, property.clazz));
+                final Class<?> declaredClass = rawClassOf(declaration);
+                // A codec of the property's own (@Type) has another Type. It alone knows what a stored number means, so its setter reads it.
+                final Class<?> dateSubclass = declaredClass != null && isDateSubclass(declaredClass) && N.typeOf(declaredClass).equals(property.jsonXmlType)
+                        ? declaredClass
+                        : null;
                 final Type<?> type = ContainerTypes.iterableAsList(property.jsonXmlType);
                 final Type<?> iterableList = type == property.jsonXmlType ? null : type;
                 final Class<?> raw = property.clazz;
@@ -540,12 +561,13 @@ public abstract class MongoDBBase {
                 final boolean typedWrap = needsTypedWrap(type, ownerBound);
                 final boolean everyValue = raw == Decimal128.class || isDeclaredWrapper(type) || BsonValue.class.isAssignableFrom(raw) || isBsonValueClass(raw)
                         || isWrittenTextClass(raw) || raw == Number.class || raw == ByteBuffer.class || iterableList != null || typedWrap || dateTimeWrap
-                        || isByteBufferCollectionType(type) || isBroadInterface(type.javaType()) || isStringElementArrayType(raw);
+                        || dateSubclass != null || isByteBufferCollectionType(type) || isBroadInterface(type.javaType()) || isStringElementArrayType(raw);
                 final boolean inspectNumber = !everyValue && (readsNumberInUtc(type) || epochNumberClass(type) != null);
                 final boolean parseText = !everyValue && (raw == ByteBuffer[].class || readsJsonStructure(type, ownerBound));
 
                 if (everyValue || parseText || inspectNumber || ownerBound != null) {
-                    properties.put(property.name, new PropertyRead(iterableList, ownerBound, everyValue, parseText, inspectNumber, typedWrap, dateTimeWrap));
+                    properties.put(property.name,
+                            new PropertyRead(iterableList, ownerBound, dateSubclass, everyValue, parseText, inspectNumber, typedWrap, dateTimeWrap));
                 }
             }
 
@@ -2662,7 +2684,7 @@ public abstract class MongoDBBase {
      * <p>If the class has no String or ObjectId id property, a property of any type named {@code _id} or mapped by
      * {@code @Column("_id")} receives {@code _id}. A field stored under the property's Java name is read instead, since
      * {@link #toDocument(Object)} writes that name. A native {@link BsonObjectId} in a supplied document follows the
-     * same rules as its decoded {@link ObjectId}. An {@link ObjectId} is read into a type that can hold it, including
+     * same rules as its decoded {@link ObjectId}. An {@link ObjectId} is read into a type that can hold it: {@code ObjectId}
      * or a supertype, {@code String} or {@link CharSequence} (its hexadecimal text), {@code BsonObjectId} or {@code BsonValue},
      * or a wrapper of one ({@code Optional<String>}). It leaves a property of any other type unset (a number, a
      * {@link java.util.UUID}, a collection, ...), because the server generates one for a document written without {@code _id}.
@@ -2713,7 +2735,7 @@ public abstract class MongoDBBase {
      * A BSON string containing a JSON object for a typed map or a concrete bean follows the conversions
      * of an embedded document. This includes writable bean properties, wrapped values, nested beans and
      * {@code Iterable} elements. A repeated field uses its last value. Distinct names that convert to
-     * the same map key are rejected, even when the first value is null.</p>
+     * the same map or multimap key are rejected, even when the first value is null.</p>
      *
      * <p>Stored JSON retains the original digits for {@code Number}, {@code BigDecimal} and {@code Decimal128}
      * values. A numeric epoch or an integral element of a typed collection or reference array drops a
@@ -2751,8 +2773,8 @@ public abstract class MongoDBBase {
      * rejected by it, while a single value stored for an ordinary collection or array property ({@code List<String>},
      * {@code Long[]}) is wrapped by the bean mapping. Three kinds of single value are converted as the one element instead: a
      * BSON date, timestamp or regular expression for any collection or array, a number for a collection or array of a
-     * date-time class such as {@code List<LocalDate>} (see below), and an embedded document for a collection or array of a
-     * bean class such as {@code List<Address>}. Any other single BSON value ({@link Binary}, {@link Code}, ...) stored for a
+     * date-time class such as {@code List<LocalDate>} (see below), and an embedded document for any collection or array (its
+     * text for a mutable bean's {@code List<Comparable<?>>}; a record component or a {@code Comparable[]} rejects it). Any other single BSON value ({@link Binary}, {@link Code}, ...) stored for a
      * map, a bean, or a collection or array of maps or beans is rejected. An {@code Iterable<T>} property, element or record
      * component (also inside a collection or an {@code Optional}) is read exactly as the same position declared {@code List<T>}.
      * A {@code Serializable} or {@code Comparable} property keeps a compatible BSON value and rejects
@@ -2762,9 +2784,9 @@ public abstract class MongoDBBase {
      * with {@link IllegalArgumentException}, as {@link #convertBsonValue(Object, Class)} does. An inner collection or map
      * can inherit its element types from an enclosing generic class, including through a generic bean such as
      * {@code Box<Outer<Long>.Rows>} or a subclass binding {@code T} in an {@code Outer<T>.Rows} field.
-     * A container class whose element type is a map class with one type parameter or a collection class with two keeps those
-     * elements as decoded. A
-     * {@link LocalDate}, {@link LocalDateTime}, {@link LocalTime}, {@link ZonedDateTime}, {@link OffsetDateTime},
+     * A container class can also bind a single map parameter, as in {@code Attrs<Long>} for
+     * {@code Attrs<V> extends HashMap<String, V>}. A {@link LocalDate}, {@link LocalDateTime}, {@link LocalTime},
+     * {@link ZonedDateTime}, {@link OffsetDateTime},
      * {@link OffsetTime}, {@link Calendar} or {@link XMLGregorianCalendar} property (an element, map value, record component
      * or {@code Optional} of one too) is read by the three rules of the <a href="#date-time">class description</a>, by the
      * form its value is stored in: a BSON date in UTC, matching how the driver's codecs write the local types (a zoned class
@@ -2806,7 +2828,14 @@ public abstract class MongoDBBase {
      * for ordinary bean-property mapping, including numeric and UUID identifiers. The special field name
      * {@code _id} is matched exactly, including in maps with custom key comparison. Source maps are not modified.</p>
      *
-     * <p>Declared element types also apply to collections, map keys and values, and wrapper contents.
+     * <p>Declared element types also apply to collections, map keys and values, and wrapper contents, and to the parts of a
+     * {@code Pair<String, Long>}, {@code Range<Integer>} or {@link Multiset}. The array the driver writes for a
+     * {@code Multiset} is read back, as is its {@code {element: count}} form. For a {@link ListMultimap} or {@link SetMultimap},
+     * each field supplies a collection or array of values, or one scalar value. A null field or an empty array supplies no
+     * entries. Null elements inside an array keep their positions. Set multimap members and multiset elements follow the
+     * numeric scale rules for set members. A user subclass of {@link Date} is created for a property (including a type
+     * variable bound by a subclass), record component or array of that class only. A collection, map, wrapper or part
+     * declared with it holds plain {@code Date}s.
      * A matching scalar instance is retained. Other values go through the same conversion as a scalar
      * property, even for an interface such as {@link CharSequence}. An incompatible value fails during
      * decoding. Mapping an embedded document to an abstract bean requires a builder or a concrete
@@ -2914,7 +2943,7 @@ public abstract class MongoDBBase {
      */
     private static <T> T toEntity(final Map<?, ?> fields, final Class<T> rowType, final PropConversions propConversions, final boolean embedded,
             final ReadPath path) throws IllegalArgumentException, RuntimeException {
-        final ParserUtil.BeanInfo beanInfo = ParserUtil.getBeanInfo(rowType);
+        final ParserUtil.BeanInfo beanInfo = readBeanInfo(rowType);
         final Map<String, Object> doc = beanFields(fields, rowType);
         final Object storedId = doc.get(_ID);
         // A specialized String or ObjectId identifier takes precedence over a formatted _id alias.
@@ -3173,7 +3202,7 @@ public abstract class MongoDBBase {
             // result cannot receive a dotted update, even if an earlier field supplied it.
             final Class<?> intermediateClass = intermediateType.isCollection() ? ContainerTypes.element(intermediateType).javaType() : intermediate.clazz;
             if (intermediateClass != Object.class && N.typeOf(intermediateClass).isBean() && isConcreteOrHasBuilder(intermediateClass)
-                    && ParserUtil.getBeanInfo(intermediateClass).isImmutable) {
+                    && readBeanInfo(intermediateClass).isImmutable) {
                 throw new IllegalArgumentException("Cannot write the dotted key " + dottedName(chain) + ": its intermediate property " + chain.get(i).name
                         + (intermediateType.isCollection() ? " holds elements of" : " is of") + " the immutable class "
                         + ClassUtil.getCanonicalClassName(intermediateClass)
@@ -3291,7 +3320,11 @@ public abstract class MongoDBBase {
         Object converted;
         Class<?> epochClass;
 
-        if (binding != null) {
+        final Class<?> dateSubclass = binding != null && binding.dateSubclass() != null ? binding.dateSubclass() : rule == null ? null : rule.dateSubclass();
+        if (dateSubclass != null) {
+            // The setter would convert every form of a date to a plain Date, which the property cannot hold.
+            converted = dateSubclass.isInstance(value) ? value : convertBsonValue(value, dateSubclass);
+        } else if (binding != null) {
             // The setter accepts whatever the erased field does: a decoded Integer would stay in the T of a Box<Long>.
             converted = toDeclaredElement(value, binding.type(), declaredType, path);
         } else if (constructorArgument || isBroadInterface(propInfo.jsonXmlType.javaType())) {
@@ -3377,13 +3410,29 @@ public abstract class MongoDBBase {
 
             // (an Iterable<T> property: converted below as the bean mapping converts it for a List<T> property)
             converted = exact;
-        } else if (value instanceof Map && holdsBeanElements(propType)) {
-            // A single embedded document stored for a List<Inner>, Set<Inner> or Inner[] property is its one element. The
-            // setter would map it without the rules of toEntity (_id, UTC dates).
+        } else if (value instanceof final Map<?, ?> document && propType.isCollection() && ContainerTypes.element(propType).javaType() == Comparable.class) {
+            // No document is Comparable. The setter supplies its text.
+            converted = document instanceof final BsonDocument nativeDocument ? decodedRow(nativeDocument, propInfo.clazz) : document;
+        } else if (value instanceof Map && (propType.isCollection() || propType.isObjectArray())) {
+            // A single embedded document stored for a List<Inner>, Set<Map<String, LocalDate>> or Inner[] property is its one
+            // element. The setter would map it without the rules of toEntity (_id, UTC dates), or read the values of a native
+            // document through their getters ({a: 1} for a List<String> as the text {"a": {"value": 1}}).
             final List<Object> single = new ArrayList<>(1);
             single.add(value);
 
-            converted = toDeclaredType(single, propType, declaredType, path);
+            final Object read = toDeclaredType(single, propType, declaredType, path);
+            final Object element = read instanceof final Collection<?> c ? N.firstElement(c).orElse(null) : read instanceof final Object[] a ? a[0] : null;
+            // Pass an unconverted Document itself, so that the setter copies it into a LinkedHashMap. A Document would equal no other
+            // class of Map. Copy a native document for a Map element too: it accepts no Java value, so put("x", 1) would fail.
+            if (element != value) {
+                converted = read;
+            } else if (value instanceof final BsonDocument nativeDocument) {
+                final Class<?> elementClass = (propType.isCollection() ? ContainerTypes.element(propType) : propType.elementType()).javaType();
+                converted = Map.class.isAssignableFrom(elementClass) && !BsonValue.class.isAssignableFrom(elementClass) ? new LinkedHashMap<>(nativeDocument)
+                        : read;
+            } else {
+                converted = value;
+            }
         } else if (value instanceof Map && propType.isBean()) {
             // Testing Type.isBean() rather than Beans.isBeanClass sends an @Entity Map subclass to the Map branch of
             // toDeclaredType below, which converts its values only to the value type it binds (see boundTypeArguments).
@@ -3451,7 +3500,7 @@ public abstract class MongoDBBase {
 
     private static boolean isTypedJsonLiteral(final Class<?> cls, final String text) {
         return (cls.isArray() || Map.class.isAssignableFrom(cls) || Collection.class.isAssignableFrom(cls) || !cls.isInstance(text) && isObjectLiteral(text))
-                && isTypedJsonLiteral(N.typeOf(cls), null, text);
+                && isTypedJsonLiteral(ContainerTypes.typeOf(cls), null, text);
     }
 
     private static boolean needsNumericText(final Class<?> target) {
@@ -3903,8 +3952,18 @@ public abstract class MongoDBBase {
                 index++;
             }
 
+            if (!changed && value instanceof BsonArray && cls.isInstance(value) && !BsonValue.class.isAssignableFrom(cls)
+                    && !acceptsNativeValue(elementClass)) {
+                // BsonArray.add accepts a BsonValue only: kept as the List<Long>, an empty array would fail on the caller's first add.
+                return finishConvertedCollection(new ArrayList<>(values), type);
+            }
+
             return elements == null || !changed && cls.isInstance(value) ? finishUnchangedCollection(value, values, type)
                     : finishConvertedCollection(elements, type);
+        } else if (type.isMap() && (value instanceof Collection || value instanceof Object[]) && involvesBoundContainer(type)) {
+            // The raw and concrete forms of a map must both reject arrays, before a codec tries to
+            // interpret the array delimiters as part of a numeric key.
+            throw new IllegalArgumentException("Expected a document for " + type.name() + ", received an array");
         } else if (type.isMap() && value instanceof final Map<?, ?> values) {
             // The key and value types the map's class gives Map: the type arguments of a Map<String, Long>, the bound ones of a
             // LongMap extends LinkedHashMap<String, Long> (an @Entity Map subclass too) or of a Swapped<Long, String> whose class
@@ -3973,14 +4032,136 @@ public abstract class MongoDBBase {
                 index++;
             }
 
+            if (!changed && cls.isAssignableFrom(LinkedHashMap.class)
+                    && (values instanceof BsonDocument ? keyClass != String.class || !acceptsNativeValue(valueClass)
+                            : keyClass != String.class && (values instanceof Document || values instanceof BSONObject))) {
+                // A driver document accepts String keys only, and a BsonDocument BsonValue values only: kept as the Map<Integer, String>,
+                // the document of an empty map would fail on the caller's first put.
+                return new LinkedHashMap<>(values);
+            }
+
             if (entries == null || !changed && cls.isInstance(values)) {
                 return finishUnchangedMap(values, type);
             }
 
             return cls.isAssignableFrom(LinkedHashMap.class) ? entries : readsOwnTypeArguments(cls) ? N.convert(entries, type) : N.convert(entries, cls);
+        } else if (cls == Multiset.class && (value instanceof Iterable || value instanceof Object[]) && !(value instanceof Multiset)) {
+            // The driver writes a Multiset as the array of its elements ([1, 1, 2]). Its Type reads only the {element: count} form.
+            final Type<?> elementType = type.parameterTypes().getFirst();
+            final ReadPath elementPath = ReadPath.forKey(path);
+            final Multiset<Object> result = N.newMultiset();
+            for (final Object element : value instanceof final Iterable<?> source ? source : Arrays.asList((Object[]) value)) {
+                final Object member = toDeclaredElement(element, elementType, null, elementPath);
+                // An Object element can retain a cyclic list, whose hashCode would recurse on insertion.
+                RowContainers.checkHashable(member);
+                result.add(member);
+            }
+            return result;
         }
 
-        return value;
+        return toDeclaredParts(value, type, path);
+    }
+
+    /**
+     * Converts the parts of an array or document stored for a {@link Pair}, {@link Triple}, {@link Tuple}, {@link Range},
+     * {@link java.util.Map.Entry Map.Entry} or {@link Multimap} by their declared types, as the elements of a list are. Any other
+     * {@code value} is returned as it is, for the regular conversion.
+     *
+     * <p><b>WHY:</b> that conversion reads the JSON text of the whole value. It puts a BSON date into a {@code LocalDate} part in
+     * the JVM's default time zone, so {@code 1970-01-01T00:00Z} becomes {@code 1969-12-31} west of UTC. This still applies to the types not named above, such
+     * as {@code Timed<LocalDate>}, and to a value stored as JSON text.</p>
+     */
+    @SuppressWarnings({ "unchecked", "deprecation" })
+    private static Object toDeclaredParts(final Object value, final Type<?> type, final ReadPath path) {
+        final Class<?> cls = type.javaType();
+        final List<Type<?>> types = type.parameterTypes();
+
+        if (cls.isInstance(value) || types.isEmpty()) {
+            return value;
+        } else if (value instanceof final Map<?, ?> fields) {
+            if (fields.size() == 1 && (cls == Map.Entry.class || cls == AbstractMap.SimpleImmutableEntry.class)) {
+                final Map.Entry<?, ?> field = fields.entrySet().iterator().next();
+                final Object key = toDeclaredElement(field.getKey(), types.getFirst(), null, ReadPath.forKey(path));
+                final Object element = toDeclaredElement(field.getValue(), types.getLast(), null, path);
+
+                return cls == Map.Entry.class ? new AbstractMap.SimpleEntry<>(key, element) : ImmutableEntry.of(key, element);
+            } else if (cls == ListMultimap.class || cls == SetMultimap.class) {
+                final Multimap<Object, Object, ?> result = cls == ListMultimap.class ? N.newLinkedListMultimap() : N.newLinkedSetMultimap();
+                final ReadPath keyPath = ReadPath.forKey(path);
+                final ReadPath elementPath = cls == SetMultimap.class ? keyPath : path;
+                // The multimap itself cannot tell us about a preceding field with no values.
+                final Set<Object> keys = fields.size() > 1 ? new HashSet<>(fields.size()) : null;
+
+                for (final Map.Entry<?, ?> field : fields.entrySet()) {
+                    final Object key = toDeclaredElement(field.getKey(), types.getFirst(), null, keyPath);
+                    RowContainers.checkHashable(key);
+                    if (keys != null && !keys.add(key)) {
+                        throw new IllegalArgumentException("Cannot read distinct fields of " + type.name() + " as the same key " + describeStoredKey(key));
+                    }
+
+                    // A null field contributes no values. Sending the entire map through the text codec instead
+                    // would change the time zone used for BSON dates in its siblings.
+                    final Object stored = field.getValue();
+                    if (stored == null || stored instanceof BsonNull) {
+                        continue;
+                    }
+                    final Iterable<?> values = stored instanceof final Iterable<?> source ? source
+                            : stored instanceof final Object[] array ? Arrays.asList(array)
+                                    : stored.getClass().isArray() && !(stored instanceof byte[]) ? N.convert(stored, List.class) : List.of(stored);
+                    for (final Object element : values) {
+                        final Object member = toDeclaredElement(element, types.getLast(), null, elementPath);
+                        if (cls == SetMultimap.class) {
+                            RowContainers.checkHashable(member);
+                        }
+                        result.put(key, member);
+                    }
+                }
+
+                return result;
+            }
+
+            return value;
+        }
+
+        final boolean range = cls == Range.class && types.getFirst().javaType() != Object.class;
+        final Object[] parts = !(range || cls == Pair.class || cls == Triple.class || Tuple.class.isAssignableFrom(cls)) ? null
+                : value instanceof final Collection<?> c ? c.toArray() : value instanceof final Object[] a ? a.clone() : null;
+
+        if (parts == null || parts.length != (range ? 2 : types.size())) {
+            return value;
+        }
+
+        final Object[] p = new Object[parts.length];
+
+        for (int i = 0; i < parts.length; i++) {
+            p[i] = toDeclaredElement(parts[i], types.get(range ? 0 : i), null, path);
+        }
+
+        if (range) {
+            return Range.closed((Comparable<Object>) p[0], (Comparable<Object>) p[1]);
+        } else if (cls == Pair.class) {
+            return Pair.of(p[0], p[1]);
+        } else if (cls == Triple.class) {
+            return Triple.of(p[0], p[1], p[2]);
+        }
+
+        return switch (p.length) {
+            case 1 -> Tuple.of(p[0]);
+            case 2 -> Tuple.of(p[0], p[1]);
+            case 3 -> Tuple.of(p[0], p[1], p[2]);
+            case 4 -> Tuple.of(p[0], p[1], p[2], p[3]);
+            case 5 -> Tuple.of(p[0], p[1], p[2], p[3], p[4]);
+            case 6 -> Tuple.of(p[0], p[1], p[2], p[3], p[4], p[5]);
+            case 7 -> Tuple.of(p[0], p[1], p[2], p[3], p[4], p[5], p[6]);
+            case 8 -> Tuple.of(p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
+            case 9 -> Tuple.of(p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8]);
+            default -> value;
+        };
+    }
+
+    /** Tells whether a container of {@code cls} elements or values can hold a native {@link BsonValue}. */
+    private static boolean acceptsNativeValue(final Class<?> cls) {
+        return cls.isAssignableFrom(BsonValue.class) || BsonValue.class.isAssignableFrom(cls);
     }
 
     private static boolean isBroadInterface(final Class<?> cls) {
@@ -4019,7 +4200,12 @@ public abstract class MongoDBBase {
     private static Object finishConvertedCollection(final List<Object> elements, final Type<?> type) {
         final Class<?> cls = type.javaType();
         if (type.isObjectArray()) {
-            final Object[] array = N.newArray(cls.getComponentType(), elements.size());
+            final Class<?> componentType = cls.getComponentType();
+            if (isDateSubclass(componentType)) {
+                // The Type of an EventDate[] names Date as its element type.
+                elements.replaceAll(it -> it == null || componentType.isInstance(it) ? it : convertBsonValue(it, componentType));
+            }
+            final Object[] array = N.newArray(componentType, elements.size());
             return elements.toArray(array);
         } else if (cls.isAssignableFrom(ArrayList.class)) {
             return elements;
@@ -4028,13 +4214,25 @@ public abstract class MongoDBBase {
         }
 
         // Other declared containers (EnumSet, SortedSet, Queue, ...) are created by the regular conversion.
-        return readsOwnTypeArguments(cls) ? N.convert(elements, type) : N.convert(elements, cls);
+        return convertContainer(elements, type);
+    }
+
+    private static Object convertContainer(final Collection<?> elements, final Type<?> type) {
+        final Class<?> cls = type.javaType();
+        try {
+            return readsOwnTypeArguments(cls) ? N.convert(elements, type) : N.convert(elements, cls);
+        } catch (final ClassCastException | NullPointerException e) {
+            throw conversionFailure(elements, cls, e); // a SortedSet or PriorityQueue of documents, which are not Comparable, or of null
+        }
     }
 
     /** A SequencedSet needs an explicit factory even when every decoded element already has the declared type. */
     private static Object finishUnchangedCollection(final Object original, final Collection<?> values, final Type<?> type) {
         final Class<?> cls = type.javaType();
-        if (cls.isArray() || cls.isInstance(original) || BsonValue.class.isAssignableFrom(cls)) {
+        if (cls.isArray() && isDateSubclass(cls.getComponentType()) && !cls.isInstance(original)) {
+            // Unchanged as plain dates only.
+            return finishConvertedCollection(new ArrayList<>(values), type);
+        } else if (cls.isArray() || cls.isInstance(original) || BsonValue.class.isAssignableFrom(cls)) {
             return original;
         } else if (RowContainers.needsCollectionFactory(cls)) {
             return projectedCollection(values, cls, cs.value);
@@ -4042,7 +4240,7 @@ public abstract class MongoDBBase {
 
         // Give the setter the declared kind even if every member already has the right type.
         // For Nested<T> extending ArrayList<List<T>>, conversion through T would reinterpret each List.
-        return readsOwnTypeArguments(cls) ? N.convert(values, type) : N.convert(values, cls);
+        return convertContainer(values, type);
     }
 
     /** A projected array is a single value. Preserve its element order and the field name in any rejection. */
@@ -4371,13 +4569,9 @@ public abstract class MongoDBBase {
 
         final double value = number.doubleValue();
 
-        // 2^63 is the first double above Long.MAX_VALUE. A Number of an unknown class can be floating (1e300, NaN), so it is
-        // checked too, but its 2^63 is kept, since an integral Long.MAX_VALUE is that double.
-        final boolean knownFloating = number instanceof Double || number instanceof Float || number instanceof java.util.concurrent.atomic.DoubleAdder
-                || number instanceof java.util.concurrent.atomic.DoubleAccumulator || number instanceof com.landawn.abacus.util.MutableDouble
-                || number instanceof com.landawn.abacus.util.MutableFloat;
-
-        return !Double.isNaN(value) && value >= Long.MIN_VALUE && (value < 9.223372036854775807E18 || !knownFloating && value == 9.223372036854775807E18);
+        // Long.MAX_VALUE rounds to 2^63 as a double. The upper bound is exclusive even for a custom
+        // Number, whose longValue() may have saturated before the UTC conversion sees it.
+        return value >= Long.MIN_VALUE && value < 0x1.0p63;
     }
 
     /**
@@ -4463,7 +4657,9 @@ public abstract class MongoDBBase {
 
     /** Resolves inherited arguments except for BSON containers, whose entries the driver encodes. */
     private static List<Type<?>> containerTypeArguments(final Type<?> type) {
-        return BsonValue.class.isAssignableFrom(type.javaType()) ? type.parameterTypes() : ContainerTypes.arguments(type);
+        // The type factory also exposes the inherited BsonValue arguments of raw driver targets.
+        // Only the whole-value codec can encode Java nulls and construct immutable raw containers.
+        return BsonValue.class.isAssignableFrom(type.javaType()) ? List.of() : ContainerTypes.arguments(type);
     }
 
     /** Whether regular conversion can use the declared parameters in order. */
@@ -4596,16 +4792,24 @@ public abstract class MongoDBBase {
             // Wrapping by the class alone would leave a Document in a List<Long>.
             checkSingleValue(element, type, reflectType);
 
-            final boolean declared = reflectType != null || !type.equals(N.typeOf(cls));
+            final boolean declared = reflectType != null || !type.equals(ContainerTypes.typeOf(cls));
             final Object wrapped;
-            if (declared && element instanceof String) {
+            if (declared
+                    && (element instanceof String || element instanceof Map && type.isObjectArray() || type.isCollection() && !element.getClass().isArray())) {
                 // The raw class may parse text as Number before the declared element type sees it.
                 // That loses the scale of "1.00" and accepts "1.1" as an Integer by truncation.
+                // A raw Multiset[] would leave Strings in the Multiset<Long> it makes of a document.
+                // A raw SortedSet cannot hold a document, Binary or native BsonDecimal128, none of which is Comparable, even for a
+                // SortedSet<String>. (A primitive array supplies all its elements.)
                 final List<Object> single = new ArrayList<>(1);
                 single.add(element);
                 wrapped = single;
             } else {
-                wrapped = convertBsonValue(element, cls, parent);
+                try {
+                    wrapped = convertBsonValue(element, cls, parent);
+                } catch (final ClassCastException e) {
+                    throw conversionFailure(element, cls, e); // a Binary for a raw SortedSet
+                }
             }
 
             // convertBsonValue converts by the class alone, which is enough for a type without arguments (a LongList, a raw
@@ -4617,6 +4821,12 @@ public abstract class MongoDBBase {
             }
 
             return wrapped;
+        } else if (isDateSubclass(cls)) {
+            // Only a codec of its own (@Type) reports a Date subclass here. A number is no epoch millisecond count for it.
+            return convertPlain(element, type);
+        } else if (!type.parameterTypes().isEmpty() && !(cls.isArray() || type.isBean() || type.isCollection() || type.isMap() || isValueWrapper(type))) {
+            // By the class alone, the parts of a Pair<String, Long> or Range<Integer> would stay as decoded (an Integer, a text).
+            return convertPlain(element, type);
         }
 
         return convertBsonValue(element, cls, parent);
@@ -4634,20 +4844,6 @@ public abstract class MongoDBBase {
     /** {@code JSON<List<Long>>} and {@code XML<List<Long>>} report {@code List} as their class but {@code List<Long>} as their argument. */
     private static boolean isTextCodec(final Type<?> type) {
         return type instanceof JSONType || type instanceof XMLType;
-    }
-
-    /**
-     * Whether to treat a single embedded document as one bean element of this array or collection, also one of wrapped bean
-     * elements ({@code List<Optional<Inner>>}).
-     *
-     * <p><b>WHY wrapped elements too:</b> a single document stored for a {@code List<Optional<Inner>>} property was wrapped by
-     * plain bean mapping, which skips the rules of {@code toEntity} (a {@code LocalDate} inside came back in the JVM's default
-     * time zone), where the same document stored as a one-element array is read in UTC.</p>
-     */
-    private static boolean holdsBeanElements(final Type<?> type) {
-        final Type<?> elementType = type.isObjectArray() || type.isCollection() ? unwrapValueWrappers(ContainerTypes.element(type)) : null;
-
-        return elementType != null && isBeanRowType(elementType.javaType(), elementType);
     }
 
     private static boolean isConcreteOrHasBuilder(final Class<?> cls) {
@@ -4996,8 +5192,8 @@ public abstract class MongoDBBase {
         return type.isOptionalOrNullable() || type.javaType() == Holder.class;
     }
 
-    /** Resolved bean property type and any enclosing arguments lost in the type factory's representation. */
-    private record PropertyBinding(Type<?> type, java.lang.reflect.Type declaration) {
+    /** Resolved property type, preserving enclosing arguments and date subclasses lost in the type factory's representation. */
+    private record PropertyBinding(Type<?> type, java.lang.reflect.Type declaration, Class<?> dateSubclass) {
     }
 
     /**
@@ -5055,19 +5251,26 @@ public abstract class MongoDBBase {
         return conversions == NO_PROP_CONVERSIONS ? null : conversions;
     }
 
+    /** Resolve open bounds before building metadata. A raw E extends Enum<E> is not itself a concrete enum. */
+    private static ParserUtil.BeanInfo readBeanInfo(final Class<?> cls) {
+        final Type<?> type = N.typeOf(cls);
+        return type.isBean() && type.javaType() == cls ? ContainerTypes.beanInfo(type) : ParserUtil.getBeanInfo(cls);
+    }
+
     /** Uses the same declaration for reading stored JSON tokens and converting the resulting property values. */
     private static ParserUtil.BeanInfo storedBeanInfo(final Type<?> type) {
         // Resolving bounds only while reading left numeric tokens as text and recursive bean elements as BSON objects
         // when the conversion pass treated the same raw property as untyped.
         final PropConversions conversions = propConversions(type);
-        return ParserUtil.getBeanInfo(conversions != null && conversions.parameterizedType() != null ? conversions.parameterizedType() : type.reflectType());
+        return conversions != null && conversions.parameterizedType() != null ? ParserUtil.getBeanInfo(conversions.parameterizedType())
+                : ContainerTypes.beanInfo(type);
     }
 
     /**
      * Computes {@link #propConversions(Type)} for a bean class and its (possibly parameterized) declared type.
      */
     private static PropConversions resolvePropConversions(final Class<?> beanClass, final java.lang.reflect.Type beanType) {
-        final ParserUtil.BeanInfo rawBeanInfo = ParserUtil.getBeanInfo(beanClass);
+        final ParserUtil.BeanInfo rawBeanInfo = readBeanInfo(beanClass);
         final java.lang.reflect.Type parameterizedType = beanType instanceof ParameterizedType ? beanType : null;
         final ParserUtil.BeanInfo resolvedBeanInfo = parameterizedType != null ? ParserUtil.getBeanInfo(beanType) : rawBeanInfo;
         // Keyed by the property's name in the raw BeanInfo, never by its PropInfo instance (see PropConversions). The name is
@@ -5083,10 +5286,15 @@ public abstract class MongoDBBase {
                 continue;
             }
             final Type<?> type = resolvedPropInfo.jsonXmlType;
-            final java.lang.reflect.Type owner = beanType == rawPropInfo.declaringClass ? null
-                    : ContainerTypes.boundOwnerType(propertyDeclaration(rawPropInfo), type.javaType(), beanType, rawPropInfo.declaringClass);
-            if (owner != null || !type.equals(rawPropInfo.jsonXmlType) || isNarrowedTypeVariable(rawPropInfo)) {
-                resolved.put(rawPropInfo.name, new PropertyBinding(type, ContainerTypes.iterableAsList(owner)));
+            final java.lang.reflect.Type declared = beanType == rawPropInfo.declaringClass ? null : propertyDeclaration(rawPropInfo);
+            final java.lang.reflect.Type resolvedType = ContainerTypes.boundPropertyType(declared, beanType, rawPropInfo.declaringClass);
+            final java.lang.reflect.Type owner = ContainerTypes.ownerType(resolvedType, type.javaType());
+            // For T in Base<T>, the codec reports Date even when a subclass binds T to EventDate.
+            // A codec explicitly selected by @Type must retain its own interpretation of the value.
+            final Class<?> bound = declared instanceof TypeVariable && type.javaType() == Date.class ? rawClassOf(resolvedType) : null;
+            final Class<?> dateSubclass = bound != null && isDateSubclass(bound) && N.typeOf(bound).equals(type) ? bound : null;
+            if (dateSubclass != null || owner != null || !type.equals(rawPropInfo.jsonXmlType) || isNarrowedTypeVariable(rawPropInfo)) {
+                resolved.put(rawPropInfo.name, new PropertyBinding(type, ContainerTypes.iterableAsList(owner), dateSubclass));
             }
         }
 
@@ -5174,8 +5382,8 @@ public abstract class MongoDBBase {
      *       {@code AtomicInteger}, {@code AtomicLong}) is also read as a {@code Year}, or as the total seconds of a
      *       {@code ZoneOffset}. Any other value is rejected, except a date requested as an {@code OffsetTime}.</li>
      *   <li><b>{@link TimeZone}</b> is read from its id ({@code "Europe/Paris"}, {@code "GMT+05:30"}) or from the document earlier
-     *       versions wrote ({@code {rawOffset, _id}} or {@code {rawOffset, ID}}). Text that names no zone is rejected rather
-     *       than read as GMT. Only the id is stored, so a subclass that {@code TimeZone.getTimeZone} does not return, such as
+     *       versions wrote ({@code {rawOffset, _id}} or {@code {rawOffset, ID}}), including a native {@link BsonDocument}.
+     *       Unknown zone names are rejected. Only the id is stored, so a subclass that {@code TimeZone.getTimeZone} does not return, such as
      *       {@code SimpleTimeZone}, is rejected as a target.</li>
      *   <li><b>{@link Number}</b> itself accepts a number or its text. Text gives the type its digits require, since this class
      *       stores a {@code Number}-typed value without a driver codec (such as a {@code BigInteger}) as text. A decimal without
@@ -5198,18 +5406,22 @@ public abstract class MongoDBBase {
      *       bytes.</li>
      *   <li><b>{@link Binary}, {@link Code} and {@link Symbol}</b> accept what a {@code Document} field stores as that class (a
      *       {@code byte[]}, {@code ByteBuffer} or {@link BsonBinary} as {@code Binary}, a {@link BsonJavaScript} as {@code Code},
-     *       a {@link BsonSymbol} as {@code Symbol}). An embedded document is accepted when it holds only non-null values of the
-     *       class's own properties, such as {@code {code: "x"}} or {@code {type: 0, data: <binary>}} (the subtype signed or
-     *       unsigned, {@code -128..255}). A property, element or record component of such a class is more lenient, see
-     *       {@code toBsonValueClassFromDocument}. Any other value is rejected, including a {@code Code} requested as
-     *       {@code CodeWithScope}, whose {@code null} scope could not be written back. A user subclass
+     *       a {@link BsonSymbol} as {@code Symbol}). A legacy document, including a native {@link BsonDocument}, may supply
+     *       the value's properties. An empty document, or one with a null or foreign field instead, is rejected, as is any other
+     *       value. The exceptions are the null binary subtype and the mapped documents below. A {@link CodeWithScope} needs both the script and its scope document.
+     *       For binary data, {@code {type: 0, data: <binary>}} accepts a signed or unsigned subtype ({@code -128..255}).
+     *       A missing or null subtype denotes generic binary data. When mapping a bean property, container element or
+     *       record component, a legacy document can also represent incomplete state such as {@code Code(null)}.
+     *       Requesting a plain {@code Code} as {@code CodeWithScope} fails because the driver requires a scope document.
+     *       A user subclass
      *       ({@code MyBinary extends Binary}) is built by its public constructor taking that value's state, and is rejected if it
      *       has none.</li>
      *   <li><b>Beans and records</b> are read from an embedded document, or from its JSON text, as {@link #toEntity(Document, Class)}
      *       reads the document of a bean property (typed container elements, UTC dates, binary data, identifier mapping).</li>
      *   <li><b>Object arrays.</b> Each element of a collection or array is converted to the component type by these rules, and a
-     *       single embedded document is the one element of a bean array. When the component type accepts text ({@code String[]},
-     *       {@code CharSequence[]}), any other single value is the one element, converted to text, while text in
+     *       single embedded document is the one element, read or rejected by the rules of the component type. When that type
+     *       accepts text ({@code String[]}, {@code CharSequence[]}), any other single value is the one element, converted to
+     *       text, while text in
      *       {@code [...]} is parsed as the JSON earlier versions of {@code GeneralCodec} wrote for an array (leniently:
      *       {@code [a, b]} is read too) and is the one element if that fails. JSON text for a declared numeric or bean component
      *       type keeps its numeric tokens until that type is known. In arrays of {@link BsonDocument}, {@link BsonArray} or
@@ -5243,6 +5455,10 @@ public abstract class MongoDBBase {
     // Wrapping an embedded document as the sole element of an array or collection can re-enter
     // bean conversion. Retain the active path so a cycle through that element is still detected.
     private static <T> T convertBsonValue(final Object value, final Class<T> targetType, final ReadPath path) {
+        if (value == null && targetType != null && (Collection.class.isAssignableFrom(targetType) || Map.class.isAssignableFrom(targetType))) {
+            // N.convert(null, cls) still expands the complete inherited declaration to find its default.
+            return ContainerTypes.typeOf(targetType).defaultValue();
+        }
         if (value != null && targetType != null && !targetType.isInstance(value)) {
             if (value instanceof final Iterable<?> source && !(source instanceof Collection)
                     && (targetType.isArray() || Collection.class.isAssignableFrom(targetType))) {
@@ -5374,7 +5590,7 @@ public abstract class MongoDBBase {
             return targetType.cast(writtenTextClassOf(number, targetType));
         } else if (value instanceof final Map<?, ?> map && targetType != null && TimeZone.class.isAssignableFrom(targetType)) {
             // Earlier versions wrote a TimeZone as the document of its accessor pairs. Read the zone its id names.
-            return targetType.cast(legacyTimeZone(documentFields(map), targetType));
+            return targetType.cast(legacyTimeZone(beanFields(map, targetType), targetType));
         } else if (value != null && targetType != null && isWrittenTextClass(targetType) && !targetType.isInstance(value)
                 && !(value instanceof Date && targetType == OffsetTime.class)) {
             // Any other value of such a class. N.convert would fail with an exception that depends on the value's class.
@@ -5413,7 +5629,8 @@ public abstract class MongoDBBase {
             throw new IllegalArgumentException("Cannot convert " + ClassUtil.getCanonicalClassName(value.getClass()) + " value " + safeDescribe(value) + " to "
                     + ClassUtil.getCanonicalClassName(targetType) + ": it is stored as a BSON " + bsonValue.getBsonType());
         } else if (value instanceof final Map<?, ?> fields && targetType != null && !targetType.isInstance(value) && isBsonValueClass(targetType)) {
-            final Map<String, Object> map = documentFields(fields);
+            // Legacy readers expect decoded fields. A plain copy would leave BsonString and BsonBinary wrappers in place.
+            final Map<String, Object> map = beanFields(fields, targetType);
             // N.convert would map the document onto the bean-like accessors of these classes and build an empty value
             // (Code{code=null} for {x: 1}). Accept only non-null values of the class's own properties ({code: "x"} as a Code).
             final CodeWithScope codeWithScope = legacyCodeWithScope(map, targetType);
@@ -5446,12 +5663,19 @@ public abstract class MongoDBBase {
 
             // Read as the embedded document of a bean property is read (as a Binary, Code or Symbol element, property or record
             // component holding it is), not by N.convert, which skips the binary-data normalization of a bean document.
+            final T result;
             try {
-                return toEntity(map, targetType, propConversions(N.typeOf(targetType)), true, new ReadPath(value, path));
+                result = toEntity(map, targetType, propConversions(N.typeOf(targetType)), true, new ReadPath(value, path));
             } catch (final RuntimeException e) {
                 throw new IllegalArgumentException(
                         "Cannot convert an embedded document to " + ClassUtil.getCanonicalClassName(targetType) + ": " + safeDescribe(value), e);
             }
+
+            // Bean mapping permits missing properties, but the driver cannot encode an incomplete scoped script.
+            if (result instanceof final CodeWithScope script && (script.getCode() == null || script.getScope() == null)) {
+                throw new IllegalArgumentException("A CodeWithScope value requires both code and scope: " + safeDescribe(value));
+            }
+            return result;
         } else if (value != null && targetType != null && !targetType.isInstance(value) && isBsonValueClass(targetType)) {
             // Guard against cyclic containers before encoding through DocumentCodec.
             checkAcyclicBsonValue(value, targetType);
@@ -5472,7 +5696,7 @@ public abstract class MongoDBBase {
 
             throw new IllegalArgumentException("Cannot convert " + ClassUtil.getCanonicalClassName(value.getClass()) + " value " + safeDescribe(value) + " to "
                     + ClassUtil.getCanonicalClassName(targetType) + ": it is stored as a BSON " + holder.get(_ID).getBsonType());
-        } else if (value instanceof final Map<?, ?> map && targetType != null && !targetType.isInstance(value) && N.typeOf(targetType).isBean()
+        } else if (value instanceof final Map<?, ?> map && targetType != null && !targetType.isInstance(value) && ContainerTypes.typeOf(targetType).isBean()
                 && isConcreteOrHasBuilder(targetType)) {
             // Read it as the embedded document of a bean property is read. N.convert skips those rules (typed elements, UTC
             // dates, binary data). The BSON value classes also report a bean Type, but the branches above catch them first.
@@ -5498,10 +5722,14 @@ public abstract class MongoDBBase {
 
             return targetType.isInstance(converted) ? targetType.cast(converted) : N.convert(converted, targetType);
         } else if ((value instanceof Binary || value instanceof byte[] || value instanceof ByteBuffer) && targetType != null
-                && (targetType.isArray() || Collection.class.isAssignableFrom(targetType)) && holdsBinaryElements(N.typeOf(targetType), null)) {
-            return targetType.cast(toDeclaredType(value, N.typeOf(targetType), null, path));
+                && (targetType.isArray() || Collection.class.isAssignableFrom(targetType)) && holdsBinaryElements(ContainerTypes.typeOf(targetType), null)) {
+            return targetType.cast(toDeclaredType(value, ContainerTypes.typeOf(targetType), null, path));
         } else if (value instanceof final String text && targetType != null && isTypedJsonLiteral(targetType, text)) {
-            return targetType.cast(toDeclaredType(text, N.typeOf(targetType), null, path));
+            try {
+                return targetType.cast(toDeclaredType(text, ContainerTypes.typeOf(targetType), null, path));
+            } catch (final ParsingException e) {
+                throw conversionFailure(value, targetType, e); // malformed text such as [1 2]
+            }
         } else if (value instanceof final String text && targetType != null && targetType.isArray() && !targetType.getComponentType().isPrimitive()
                 && wrapsDateTimeValue(N.typeOf(targetType)) && !needsTypedWrap(N.typeOf(targetType), null)) {
             // Read by the same rule as text in any other position of such a type. N.convert accepts only JSON here.
@@ -5512,7 +5740,7 @@ public abstract class MongoDBBase {
             }
         } else if (value != null && targetType != null && targetType.isArray() && !targetType.getComponentType().isPrimitive() && !targetType.isInstance(value)
                 && (needsTypedWrap(N.typeOf(targetType), null) || (value instanceof Date || value instanceof Number) && wrapsDateTimeValue(N.typeOf(targetType))
-                        || isBsonValueType(value) || value instanceof Map && isBeanRowType(targetType.getComponentType())
+                        || isBsonValueType(value) || value instanceof Map
                         || targetType.getComponentType() == Number.class && !(value instanceof String || value instanceof Number || value.getClass().isArray())
                         || isStringElementArrayType(targetType) && !(value instanceof String || value.getClass().isArray()))) {
             // N.convert wraps a single value by the component class alone, or parses its text as the JSON of the whole array.
@@ -5524,7 +5752,11 @@ public abstract class MongoDBBase {
 
             checkSingleValue(value, arrayType, null);
 
-            final Object element = toDeclaredElement(value, arrayType.elementType(), null, path);
+            Object element = toDeclaredElement(value, arrayType.elementType(), null, path);
+
+            if (element != null && isDateSubclass(targetType.getComponentType())) {
+                element = convertBsonValue(element, targetType.getComponentType()); // its Type names Date as the element type
+            }
 
             if (targetType.getComponentType().isInstance(element)) {
                 final Object[] array = N.newArray(targetType.getComponentType(), 1);
@@ -5534,11 +5766,11 @@ public abstract class MongoDBBase {
             }
 
             return N.convert(element, targetType);
-        } else if (value instanceof final String text && targetType != null && bindsDateTimeElements(N.typeOf(targetType))) {
+        } else if (value instanceof final String text && targetType != null && bindsDateTimeElements(ContainerTypes.typeOf(targetType))) {
             // The same rule for a collection class that binds a date-time element type (LocalDates extends
             // ArrayList<LocalDate>).
             try {
-                return targetType.cast(dateTimeCollectionOfText(text, N.typeOf(targetType), null));
+                return targetType.cast(dateTimeCollectionOfText(text, ContainerTypes.typeOf(targetType), null));
             } catch (final DateTimeException e) {
                 throw conversionFailure(value, targetType, e);
             }
@@ -5552,14 +5784,16 @@ public abstract class MongoDBBase {
             return targetType.isInstance(value) ? targetType.cast(value)
                     : fillMapRow(RowContainers.mapFactory(targetType).apply(fields.size()), fields, targetType);
         } else if (value != null && targetType != null && !boundTypeArguments(targetType).isEmpty()) {
-            // A container class binding its element or value type (LongList extends ArrayList<Long>). Its Type reports Object
-            // arguments, so N.convert would keep the decoded Integers. A single value is wrapped before element conversion.
+            // Wrap a scalar or document before conversion. The general codec may parse the document as the
+            // outer collection, or convert by the raw class before its inherited element type is applied.
             final List<Type<?>> bound = boundTypeArguments(targetType);
             final boolean isMap = Map.class.isAssignableFrom(targetType);
             final boolean ofTargetKind = isMap ? value instanceof Map : value instanceof Collection || value instanceof Object[];
             final Object container;
             if (ofTargetKind) {
                 container = value;
+            } else if (isMap && (value instanceof Collection || value instanceof Object[])) {
+                throw new IllegalArgumentException("Expected a document for " + targetType.getTypeName() + ", received an array");
             } else if (!isMap && value instanceof final String text) {
                 // Bound collection classes (BigDecList, IntList, StrList) bind their element type via inheritance; passing
                 // text through N.convert(text, targetType) first would only see the raw collection and parse numbers
@@ -5568,10 +5802,12 @@ public abstract class MongoDBBase {
                     return null;
                 }
                 container = Collections.singletonList(text);
+            } else if (!isMap && !(value instanceof Iterable) && !value.getClass().isArray()) {
+                container = Collections.singletonList(value);
             } else {
                 container = convertPlain(value, targetType);
             }
-            final Object converted = toDeclaredType(container, N.typeOf(targetType), null, path);
+            final Object converted = toDeclaredType(container, ContainerTypes.typeOf(targetType), null, path);
 
             return targetType.isInstance(converted) ? targetType.cast(converted) : N.convert(converted, targetType);
         } else if (value != null && targetType == Decimal128.class && !(value instanceof Decimal128)) {
@@ -5595,12 +5831,59 @@ public abstract class MongoDBBase {
     }
 
     private static <T> T convertPlain(final Object value, final Class<T> targetType) throws IllegalArgumentException {
+        final T result;
         try {
-            return N.convert(value, targetType);
+            result = N.convert(value, targetType);
         } catch (final DateTimeException | ParsingException e) {
             // Neither names the value or the target. A ParsingException ("Can't parse: 5") comes from reading the text of a
             // value of another kind as the JSON of a map, bean or array target.
             throw conversionFailure(value, targetType, e);
+        }
+
+        // N.convert reads every Date subclass it does not know (class MyDate extends Date) as a plain Date.
+        return result instanceof final Date date && !targetType.isInstance(date) ? targetType.cast(toDateSubclass(date, targetType)) : result;
+    }
+
+    /** Converts by the declared type, for one whose arguments the class alone would lose, such as {@code Pair<String, Long>}. */
+    private static Object convertPlain(final Object value, final Type<?> type) throws IllegalArgumentException {
+        try {
+            return N.convert(value, type);
+        } catch (final DateTimeException | ParsingException e) {
+            throw conversionFailure(value, type.javaType(), e);
+        }
+    }
+
+    /** The public {@code (long)} constructor of a {@code Date} subclass, else its public no-argument one, or {@code null}. */
+    private static final ClassValue<Constructor<?>> DATE_CONSTRUCTORS = new ClassValue<>() {
+        @Override
+        protected Constructor<?> computeValue(final Class<?> cls) {
+            final Constructor<?> constructor = GeneralCodec.publicConstructor(cls, long.class);
+            return constructor == null ? GeneralCodec.publicConstructor(cls) : constructor;
+        }
+    };
+
+    /** Creates the {@code cls} of the same instant, by its public {@code (long)} constructor, or its no-argument one and {@code setTime}. */
+    private static Object toDateSubclass(final Date date, final Class<?> cls) {
+        final Constructor<?> constructor = DATE_CONSTRUCTORS.get(cls);
+        try {
+            if (constructor == null) {
+                throw new NoSuchMethodException(cls.getName());
+            } else if (constructor.getParameterCount() == 1) {
+                return constructor.newInstance(date.getTime());
+            }
+
+            final Date result = (Date) constructor.newInstance();
+            result.setTime(date.getTime());
+            return result;
+        } catch (final InvocationTargetException e) {
+            if (e.getCause() instanceof final Error error) {
+                throw error; // no conversion failure (OutOfMemoryError, StackOverflowError, ...)
+            }
+
+            throw e.getCause() instanceof final RuntimeException re ? re : new IllegalArgumentException(e.getCause());
+        } catch (final ReflectiveOperationException e) {
+            throw new IllegalArgumentException("Cannot convert a date to " + ClassUtil.getCanonicalClassName(cls)
+                    + ": it has no accessible public constructor that takes the epoch milliseconds or no argument", e);
         }
     }
 
@@ -5862,6 +6145,12 @@ public abstract class MongoDBBase {
                 || cls == OffsetTime.class || cls == Calendar.class || cls == GregorianCalendar.class || cls == XMLGregorianCalendar.class;
     }
 
+    /** Tells whether {@code cls} is a subclass of {@link Date} other than the {@code java.sql} ones, which {@code N.convert} reads. */
+    private static boolean isDateSubclass(final Class<?> cls) {
+        return Date.class.isAssignableFrom(cls) && cls != Date.class && cls != java.sql.Timestamp.class && cls != java.sql.Date.class
+                && cls != java.sql.Time.class;
+    }
+
     /**
      * Tells whether a number stored for {@code type} is read as the instant of its epoch milliseconds in UTC, as a BSON
      * {@link Date} is (see {@link #convertBsonValue(Object, Class)}): the type of a {@link #isUtcDateTimeClass(Class) UTC
@@ -6117,7 +6406,7 @@ public abstract class MongoDBBase {
 
         RowListCollector(final Class<?> rowType) {
             this.rowType = rowType;
-            this.targetType = N.typeOf(this.rowType);
+            this.targetType = ContainerTypes.typeOf(this.rowType);
         }
 
         @Override
@@ -6480,6 +6769,13 @@ public abstract class MongoDBBase {
             final Type<?> target = TypedJson.singletonTarget(type);
             if (target != null && (Map.class.isAssignableFrom(target.javaType()) || isBeanRowType(target.javaType()))) {
                 return value;
+            } else if (target != null && nativeValue.isString() && (type.isCollection() || type.isObjectArray())
+                    && !(target.javaType().isInstance(value) || holdsNativeValues(target.javaType()))) {
+                // The text of a whole List<Long> ("[1, 2]", or "" for null) must be read before it is wrapped as one element.
+                final String text = nativeValue.asString().getValue();
+                if (text.isBlank() || text.stripLeading().startsWith("[")) {
+                    return text;
+                }
             }
         }
         return structure && (type.isMap() || type.isCollection() || type.isObjectArray() || type.isBean()) ? value : decodedField(nativeValue, type.javaType());
@@ -6508,7 +6804,10 @@ public abstract class MongoDBBase {
 
     /** The value class of a map, element class of a collection or object array, {@code Object} if unbound, else {@code rowType}. */
     private static Class<?> heldValueClass(final Class<?> rowType) {
-        if (Map.class.isAssignableFrom(rowType) || Collection.class.isAssignableFrom(rowType)) {
+        if (rowType == Multiset.class) {
+            // A Collection whose Type is none: a native value for it is decoded as a whole.
+            return rowType;
+        } else if (Map.class.isAssignableFrom(rowType) || Collection.class.isAssignableFrom(rowType)) {
             final List<Type<?>> bound = boundTypeArguments(rowType);
             return bound.isEmpty() ? Object.class : bound.getLast().javaType();
         }
@@ -6556,9 +6855,9 @@ public abstract class MongoDBBase {
      *       {@code Object[]} row every value, a {@code Comparable[]} row a date, number, {@code String} or {@code ObjectId});
      *       a value that is not (for {@code Comparable[]} an embedded document or array) is converted, which for a component
      *       type accepting text is the value's JSON text. A value that cannot be converted is rejected with {@link IllegalArgumentException}
-     *       naming its field (an overflow keeps its {@link ArithmeticException}, and a conversion the target class does not
-     *       support at all, such as an embedded document of a {@code Number[]} row, the {@link UnsupportedOperationException}
-     *       of that conversion). To read the elements of a single array field as the row, use {@link #toList(MongoIterable, Class)}.</li>
+     *       naming its field (an overflow keeps its {@link ArithmeticException}, and an embedded document of a row whose
+     *       component type is an abstract bean class without a builder keeps the {@link UnsupportedOperationException} of that
+     *       conversion). To read the elements of a single array field as the row, use {@link #toList(MongoIterable, Class)}.</li>
      *   <li>{@link BsonArray} or {@link RawBsonArray} &rarr; the row's values encoded through this class's codec registry (as when
      *       they are written); another {@code BsonArray} subclass is rejected with {@link IllegalArgumentException}.</li>
      *   <li>Another {@link Collection} type &rarr; a new collection of the row's values. A {@code SequencedCollection}
@@ -6624,7 +6923,7 @@ public abstract class MongoDBBase {
             return rowType == null ? null : N.defaultValueOf(rowType);
         }
 
-        final Type<?> targetType = rowType == null ? null : N.typeOf(rowType);
+        final Type<?> targetType = rowType == null ? null : ContainerTypes.typeOf(rowType);
         final int columnCount = row.size();
 
         if (targetType == null || targetType.isObjectArray()) {
@@ -6884,7 +7183,7 @@ public abstract class MongoDBBase {
      * "Can't create instance for abstract class", as a {@code SimpleTimeZone} one with "No all arguments constructor found").
      */
     private static boolean isBeanRowType(final Class<?> rowType) {
-        return isBeanRowType(rowType, N.typeOf(rowType));
+        return isBeanRowType(rowType, ContainerTypes.typeOf(rowType));
     }
 
     static boolean isBeanRowType(final Class<?> rowType, final Type<?> type) {
@@ -7596,14 +7895,10 @@ public abstract class MongoDBBase {
     }
 
     /**
-     * Rejects {@code selectPropNames} naming a column twice, with the Dataset's own message, before any row is converted (and,
-     * from the {@code MongoIterable} overloads, before the cursor is opened).
-     *
-     * <p><b>WHY up front:</b> the Dataset rejects a duplicated name only after the query has run and the rows are converted,
-     * whose failure would hide it.</p>
+     * Validates the Dataset column names before opening a cursor or converting any rows.
      *
      * @return the column names in one fixed order, or null for an unspecified projection
-     * @throws IllegalArgumentException if a name occurs more than once
+     * @throws IllegalArgumentException if a name is null or occurs more than once
      */
     static List<String> validatedColumns(final Collection<String> selectPropNames) throws IllegalArgumentException {
         if (selectPropNames == null) {
@@ -7615,6 +7910,13 @@ public abstract class MongoDBBase {
         final List<String> names = selectPropNames instanceof final List<String> list ? list : new ArrayList<>(selectPropNames);
         if (names.size() > 1 && N.containsDuplicates(names)) {
             throw new IllegalArgumentException("Duplicated column names found in: " + names);
+        }
+
+        // Immutable lists such as List.of(...) can throw on contains(null).
+        for (final String name : names) {
+            if (name == null) {
+                throw new IllegalArgumentException("Null column name found in: " + names);
+            }
         }
 
         return names;
@@ -7645,7 +7947,7 @@ public abstract class MongoDBBase {
         for (final Object row : rows) {
             final Object result;
             if (row instanceof Map || row != null && isBeanRow(row)) {
-                final Map<?, ?> fields = row instanceof final Map<?, ?> map ? map : infer ? Beans.beanToMap(row) : projection.toMap(row);
+                final Map<?, ?> fields = row instanceof final Map<?, ?> map ? map : infer ? Beans.beanToMap(row, false) : projection.toMap(row);
                 final Map<?, ?> values = valueType != null ? toBoundValueRow(fields, valueType, declaration, selected) : documentFields(fields);
                 if (infer) {
                     for (final Object key : values.keySet()) {
@@ -7828,9 +8130,8 @@ public abstract class MongoDBBase {
      * Dataset all = MongoDB.extractData(null, userDocs, User.class);
      * }</pre>
      *
-     * @param selectPropNames collection of property names to include in the Dataset; null to include all. A name given twice is
-     *        rejected ("Duplicated column names found in: [a, a]") before the cursor of {@code findIterable} is opened, once
-     *        {@code findIterable} and {@code rowType} are validated
+     * @param selectPropNames collection of property names to include in the Dataset, or null to include all.
+     *        Null and duplicate names are rejected before the cursor of {@code findIterable} is opened
      * @param findIterable the MongoDB query result to extract data from; must not be {@code null}
      * @param rowType the target type for each row in the Dataset; must be non-null and be an entity class with getter/setter methods or assignable to Map
      *        (a single-value class that {@code Beans.isBeanClass} accepts, such as a BSON value class ({@code Binary},
@@ -7839,7 +8140,7 @@ public abstract class MongoDBBase {
      * @return a Dataset containing the selected properties with typed rows; when {@code findIterable} yields no document it is empty,
      *         with {@code selectPropNames} as its columns when that is not empty and no columns otherwise
      * @throws IllegalArgumentException if findIterable is null, or rowType is null or unsupported (not a bean class and not assignable
-     *         to Map), or selectPropNames names a column twice (without running the query), or if the selected columns or fetched
+     *         to Map), or {@code selectPropNames} contains a null or duplicate name, or if the selected columns or fetched
      *         rows cannot be converted into a consistent Dataset (also a value that cannot be read as a {@code java.time} class,
      *         with the {@link DateTimeException} as its cause), or if a null row, or a
      *         row that is neither a Map nor a bean, is present while column names are inferred from Map rows
@@ -7861,7 +8162,6 @@ public abstract class MongoDBBase {
             throws IllegalArgumentException, IllegalStateException, MongoException, ClassCastException, CodecConfigurationException, RuntimeException {
         N.checkArgNotNull(findIterable, cs.findIterable);
         checkResultClass(rowType);
-        // before the cursor is opened: a duplicated name fails the Dataset anyway, so the query need not run
         final List<String> names = validatedColumns(selectPropNames);
 
         // Not findIterable.into(...): the driver closes that cursor itself, skipping killCursors on an interrupted thread.
@@ -8058,10 +8358,12 @@ public abstract class MongoDBBase {
      * exact Java property names, then exact {@code @Column} names, then the usual aliases. Selecting
      * {@code _id} reads the bean's mapped identifier when one is defined, including its type conversion.</p>
      *
-     * <p>Rows may mix these shapes. With a Map target and a Map first row, bean rows are converted to maps and positional
+     * <p>Rows may mix these shapes. With a Map target, when any row is a Map or the map class binds its value type
+     * ({@code class LongMap extends LinkedHashMap<String, Long>}), bean rows are converted to maps and positional
      * rows and scalars are left as-is; but when {@code selectPropNames} is null or empty the column names are collected from
-     * the keys of every row, so each row must then be a Map or a bean (a null row or any other row is rejected). With a
-     * Document first row, each row is converted individually, other maps like documents (so a row type no Document row can
+     * the keys of every row, a null property of a bean included, so each row must then be a Map or a bean (a null row or any
+     * other row is rejected). With a Document first row, each row is converted individually, other maps like documents (so a
+     * row type no Document row can
      * be read into is rejected for both alike); with a bean target and any other first row, Map rows are converted to the
      * bean, bean rows of another class are copied to it, and the remaining rows (instances of the target, positional rows,
      * scalars) are left as-is. Without {@code selectPropNames} the columns are named by the first non-null row, a
@@ -8070,7 +8372,7 @@ public abstract class MongoDBBase {
      * {@code BsonBinary}) as a row is a scalar here, although {@code Beans.isBeanClass} is true for it: like any other scalar
      * row it fills the single column rather than being read as a bean of its own properties, and is rejected with
      * {@link IllegalArgumentException} unless the Dataset has exactly one column (so also when it is the first row and
-     * {@code selectPropNames} is null or empty). With a Map target, a Map first row and no {@code selectPropNames} it is
+     * {@code selectPropNames} is null or empty). With a Map target, any Map row and no {@code selectPropNames} it is
      * always rejected, even when every map has a single key, since the column names are then collected from every row.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -8096,8 +8398,8 @@ public abstract class MongoDBBase {
      * MongoDB.extractData(Arrays.asList("name", "city"), Collections.emptyList(), Map.class).columnNames(); // returns [name, city]
      * }</pre>
      *
-     * @param selectPropNames collection of property names to include in the Dataset (null to include all); a name given twice is
-     *        rejected before any row is converted, whatever {@code rowType} is ("Duplicated column names found in: [a, a]")
+     * @param selectPropNames collection of property names to include in the Dataset, or null to include all.
+     *        Null and duplicate names are rejected before any row is converted
      * @param rowList the list of objects to extract data from; may be {@code null} or empty, in which
      *                case an empty Dataset is returned: its columns are {@code selectPropNames} when that is not empty (named,
      *                and rejected when duplicated or null, as with rows), and it has no columns otherwise. A list holding only
@@ -8105,7 +8407,7 @@ public abstract class MongoDBBase {
      *                row of {@code null} values per element otherwise, as {@code null} rows do among other rows
      * @param rowType the target type for each row in the resulting Dataset; must not be {@code null}
      * @return a Dataset containing the extracted properties as typed rows
-     * @throws IllegalArgumentException if {@code rowType} is null, {@code selectPropNames} names a column twice, a set or priority
+     * @throws IllegalArgumentException if {@code rowType} is null, {@code selectPropNames} contains a null or duplicate name, a set or priority
      *         queue is requested for more than one selected column of Document rows, or the selected columns or row values cannot be
      *         converted into a consistent Dataset (for example a positional row whose length differs from the column count, or a
      *         scalar row read against more than one column; also a value that cannot be read as a {@code java.time} class, with
@@ -8467,7 +8769,7 @@ public abstract class MongoDBBase {
 
     /** Describes {@code setMethod}, the setter of the id property {@code propName} of {@code beanClass}, as an {@link ObjectIdSetter}. */
     private static ObjectIdSetter buildObjectIdSetter(final Class<?> beanClass, final String propName, final Method setMethod) {
-        final ParserUtil.BeanInfo beanInfo = ParserUtil.getBeanInfo(beanClass);
+        final ParserUtil.BeanInfo beanInfo = readBeanInfo(beanClass);
         PropInfo propInfo = beanInfo.getPropInfo(propName);
 
         if (propInfo == null) {
@@ -8787,6 +9089,38 @@ public abstract class MongoDBBase {
     }
 
     /**
+     * Supplies the codec of each subclass of {@link Date} ({@link java.sql.Timestamp}, {@link java.sql.Date}, a user class).
+     *
+     * <p><b>WHY ahead of the driver's registry:</b> its {@code DateCodec} accepts these classes too, but decodes a plain
+     * {@code Date}. {@code distinct("at", Timestamp.class)} then returned objects that are no {@code Timestamp}, and a record
+     * with a {@code Timestamp} component could not be constructed.</p>
+     */
+    private static final class DateSubclassCodecProvider implements CodecProvider {
+        @Override
+        public <T> Codec<T> get(final Class<T> clazz, final CodecRegistry registry) {
+            return clazz != Date.class && Date.class.isAssignableFrom(clazz) ? new DateSubclassCodec<>(clazz) : null;
+        }
+    }
+
+    /** Stores a {@link Date} subclass as the driver does (a BSON date) and reads it back as {@code cls}. */
+    private record DateSubclassCodec<T>(Class<T> cls) implements Codec<T> {
+        @Override
+        public void encode(final BsonWriter writer, final T value, final EncoderContext encoderContext) {
+            writer.writeDateTime(((Date) value).getTime());
+        }
+
+        @Override
+        public T decode(final BsonReader reader, final DecoderContext decoderContext) {
+            return convertBsonValue(new Date(reader.readDateTime()), cls);
+        }
+
+        @Override
+        public Class<T> getEncoderClass() {
+            return cls;
+        }
+    }
+
+    /**
      * Generic {@link Codec} that encodes bean-style entities as BSON documents (via
      * {@link MongoDBBase#toDocument(Object)}), a value of a BSON value class that has a driver codec ({@link Binary},
      * {@link Code}, {@code BsonInt64}, ...) through that codec, a {@link ByteBuffer} or {@code byte[]} as BSON binary, other arrays as BSON
@@ -8897,8 +9231,9 @@ public abstract class MongoDBBase {
          *
          * <p>The codec serializes bean-style entity classes as BSON documents, a {@link ByteBuffer} or {@code byte[]} as BSON
          * binary, a BSON value class that has a driver default codec ({@link Binary}, {@link Code}, {@code BsonInt64}, ...)
-         * through that codec, other arrays as BSON arrays (each element encoded through {@link MongoDBBase#codecRegistry}), and other values
-         * as strings using {@code N.stringOf(Object)}, except a value of another class and an empty value wrapper (see
+         * through that codec, other arrays as BSON arrays (each element encoded through {@link MongoDBBase#codecRegistry}), a
+         * {@link TimeZone} as a string holding its id, and other values as strings using {@code N.stringOf(Object)}, except a
+         * value of another class and an empty value wrapper (see
          * {@link #encode(BsonWriter, Object, EncoderContext)}).</p>
          *
          * <p><b>Usage Examples:</b></p>
@@ -9430,9 +9765,9 @@ public abstract class MongoDBBase {
 
         /**
          * Parses the {@code N.stringOf(Object)} text earlier versions wrote for a {@link BsonDocument}, {@link RawBsonDocument},
-         * {@link BsonArray}, {@link RawBsonArray} or {@link BsonJavaScriptWithScope}. This is the JSON in which every value is the bean form of a BSON
-         * value ({@code {"a": {"value": 1}, "b": [{"value": "x"}]}}), or returns {@code null} for any other text. Only text that
-         * {@code N.stringOf} renders again exactly from the parsed container is accepted. The bean forms read are those that text
+         * {@link BsonArray}, {@link RawBsonArray} or {@link BsonJavaScriptWithScope}: the JSON in which every value is the bean
+         * form of a BSON value ({@code {"a": {"value": 1}, "b": [{"value": "x"}]}}). Returns {@code null} for any other text.
+         * Only text that {@code N.stringOf} renders again exactly from the parsed container is accepted. The bean forms read are those that text
          * held: {@code {"value": <number, string or boolean>}} (an int32, int64 or double as the JSON number is written, so the
          * text is lossy: an int64, an integral Decimal128 or a date-time that fits an int32 comes back as an int32, a larger one
          * as an int64, and a non-integral Decimal128 as a double), {@code {"code": s}}, {@code {"code": s, "scope": {...}}},

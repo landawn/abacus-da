@@ -2307,7 +2307,8 @@ public final class MongoCollectionMapper<T> {
      *         {@code String}, {@code MutableInt} or {@code Pair}). A single-value mapped type (such as {@code Binary} or {@code Holder})
      *         reads the documents as the executor's Dataset {@code query} with that row type does, so a document it cannot read, or
      *         returned documents none of which holds a field, make the publisher signal an {@link IllegalArgumentException} (see
-     *         {@linkplain MongoCollectionMapper##single-value-rows Single-Value Dataset Row Types})
+     *         {@linkplain MongoCollectionMapper##single-value-rows Single-Value Dataset Row Types}). A Map or {@link Document} mapped type
+     *         also rejects returned documents none of which holds a field this way
      */
     public Mono<Dataset> query(final Bson projection, final Bson filter, final Bson sort) throws IllegalArgumentException {
         return collectionExecutor.query(projection, filter, sort, rowType);
@@ -2354,7 +2355,8 @@ public final class MongoCollectionMapper<T> {
      *         mapped type is not a supported Dataset row type (such as {@code String}, {@code MutableInt} or {@code Pair}). A single-value
      *         mapped type (such as {@code Binary} or {@code Holder}) reads the documents as the executor's Dataset {@code query} with that
      *         row type does, so a document it cannot read, or returned documents none of which holds a field, make the publisher signal an
-     *         {@link IllegalArgumentException} (see {@linkplain MongoCollectionMapper##single-value-rows Single-Value Dataset Row Types})
+     *         {@link IllegalArgumentException} (see {@linkplain MongoCollectionMapper##single-value-rows Single-Value Dataset Row Types}). A Map
+     *         or {@link Document} mapped type also rejects returned documents none of which holds a field this way
      */
     public Mono<Dataset> query(final Bson projection, final Bson filter, final Bson sort, final int offset, final int count) throws IllegalArgumentException {
         return collectionExecutor.query(projection, filter, sort, offset, count, rowType);

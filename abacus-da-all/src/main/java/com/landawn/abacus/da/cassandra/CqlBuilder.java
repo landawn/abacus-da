@@ -44,6 +44,7 @@ import java.util.Calendar;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -203,11 +204,12 @@ import com.landawn.abacus.util.u.Optional;
  *
  * <p>On a SELECT, {@code groupBy(String...)}/{@code groupBy(Collection)},
  * {@code limit(count)} and {@code orderBy(...)} (with or without a direction) render as usual; a raw
- * {@code selectModifier(String)} that passes the checks above is inserted as written when it is set after
- * {@code from(...)}, while one set before {@code from(...)} is rendered later like a {@code where(String)} expression, its
- * comments dropped and its identifier tokens normalized by the naming policy ({@code "JSON"} renders {@code json} under
- * {@code PSC}; see {@link #selectModifier(String)}); and in particular the {@code join(...)}/{@code leftJoin(...)}/...
- * methods still render a JOIN clause exactly as written, which Cassandra rejects only when the statement is executed.</p>
+ * {@code selectModifier(String)} that passes the checks above is inserted as written, without its leading and trailing
+ * whitespace, when it is set after {@code from(...)}, while one set before {@code from(...)} is rendered later like a
+ * {@code where(String)} expression, its comments dropped and its identifier tokens normalized by the naming policy
+ * ({@code "JSON"} renders {@code json} under {@code PSC}; see {@link #selectModifier(String)}); and in particular
+ * the {@code join(...)}/{@code leftJoin(...)}/... methods still render a JOIN clause exactly as written, which Cassandra
+ * rejects only when the statement is executed.</p>
  *
  * <h2>Thread Safety</h2>
  * <p>This builder is <b>NOT thread-safe</b>. Each thread should use its own builder instance.
@@ -243,9 +245,14 @@ import com.landawn.abacus.util.u.Optional;
  * Callbacks that supply SET columns or values must not modify or build the same statement.
  * A nested SET, USING or WHERE clause or a call to {@code build()} throws {@link IllegalStateException}.</p>
  *
+ * <p>In map and UDT literals, a property after a key separator is mapped with or without intervening whitespace.
+ * For example, if {@code array} maps to {@code arr}, both {@code {'k':array[0]}} and {@code {'k': array[0]}}
+ * reference {@code arr[0]}. A bind marker such as {@code :array} keeps its name.</p>
+ *
  * <p>Column and table names are rendered unquoted, except a name that is a <i>reserved</i> CQL keyword (Cassandra's
  * {@code reserved_keywords.txt}, for example {@code desc}, {@code order}, {@code select}, {@code from}, {@code limit} or
- * {@code token}), which Cassandra rejects unquoted: it is rendered quoted in lower case, whatever the naming policy
+ * {@code token}, and the DataStax driver's additional {@code default}, {@code mbean}, {@code mbeans}, {@code replace} and
+ * {@code unset}), which Cassandra rejects unquoted: it is rendered quoted in lower case, whatever the naming policy
  * ({@code desc}, {@code DESC} and {@code Desc} all become {@code "desc"}, the column an unquoted name denotes, since CQL
  * reads an unquoted name in lower case). This applies to every column and table name the builder renders, whether it
  * comes from an entity mapping ({@code @Column}/{@code @Table} or the entity's property and class names) or from the
@@ -299,6 +306,12 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
 
     private static final String TIMESTAMP = "TIMESTAMP";
 
+    private static final String ARRAY = "array";
+
+    // The four digits alone are the first word of the date form, P0001-02-03T04:05:06. Its other words start with a digit.
+    private static final Pattern ISO_DURATION = Pattern
+            .compile("P(?=T?\\d)(?:\\d{4}|\\d+W|(?:\\d+Y)?(?:\\d+M)?(?:\\d+D)?(?:T(?=\\d)(?:\\d+H)?(?:\\d+M)?(?:\\d+S)?)?)");
+
     private static final String MSG_OFFSET_NOT_SUPPORTED = "Cassandra CQL does not support OFFSET; use limit(count) and page with the driver's paging state instead";
 
     private static final String MSG_HAVING_NOT_SUPPORTED = "Cassandra CQL does not support HAVING";
@@ -331,16 +344,19 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
     private static final String MSG_SET_OPERATION_NOT_SUPPORTED_SUFFIX = " (set operations combining SELECT results); run each SELECT separately and combine the results in the application";
 
     /**
-     * Cassandra 5.0's reserved CQL keywords ({@code org/apache/cassandra/cql3/reserved_keywords.txt}), in lower case, except
-     * {@code null}, {@code nan} and {@code infinity}, which are also literal values ({@code SELECT NULL FROM t} parses), so
-     * a bare one may be meant as a literal. Unquoted, a column or table name spelling one of these (in any case) is a
-     * syntax error; non-reserved keywords such as {@code group}, {@code value}, {@code key} or {@code ttl} are valid names.
-     * (Earlier Cassandra versions reserve a subset of these; quoting a lower-case name never changes what it denotes.)
+     * The reserved CQL keywords in lower case: Cassandra 5.0's ({@code org/apache/cassandra/cql3/reserved_keywords.txt}) and
+     * {@code default}, {@code mbean}, {@code mbeans}, {@code replace} and {@code unset}, which only the DataStax driver's own
+     * list adds. Left out are {@code null}, {@code nan} and {@code infinity}, which are also literal values
+     * ({@code SELECT NULL FROM t} parses), so a bare one may be meant as a literal. Where a keyword is reserved, an unquoted
+     * column or table name spelling it (in any case) is a syntax error. Where it is not, quoting it is harmless: the quoted
+     * lower-case name denotes the same column or table as the unquoted one. Non-reserved keywords such as {@code group},
+     * {@code value}, {@code key} or {@code ttl} are valid names.
      */
     private static final String[][] RESERVED_CQL_KEYWORDS = indexKeywords("add", "allow", "alter", "and", "apply", "asc", "authorize", "batch", "begin", "by",
-            "columnfamily", "create", "delete", "desc", "describe", "drop", "entries", "execute", "from", "full", "grant", "if", "in", "index", "insert",
-            "into", "is", "keyspace", "limit", "materialized", "modify", "norecursive", "not", "of", "on", "or", "order", "primary", "rename", "revoke",
-            "schema", "select", "set", "table", "to", "token", "truncate", "unlogged", "update", "use", "using", "view", "where", "with");
+            "columnfamily", "create", "default", "delete", "desc", "describe", "drop", "entries", "execute", "from", "full", "grant", "if", "in", "index",
+            "insert", "into", "is", "keyspace", "limit", "materialized", "mbean", "mbeans", "modify", "norecursive", "not", "of", "on", "or", "order",
+            "primary", "rename", "replace", "revoke", "schema", "select", "set", "table", "to", "token", "truncate", "unlogged", "unset", "update", "use",
+            "using", "view", "where", "with");
 
     private static String[][] indexKeywords(final String... keywords) {
         final String[][] byInitial = new String[26][];
@@ -407,6 +423,9 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
     private Set<String> _assignedColumns = Set.of();
     private Set<String> _additionalKeyColumns = Set.of();
     private boolean _renderingSet;
+    private boolean _renderingExpression;
+    private boolean _renderingSelectItem;
+    private int _inlineAliasEnd = -1; // where the select item ends whose inline alias the parent did not find, or -1
 
     /**
      * Constructs a new CqlBuilder with the specified dialect (naming policy + parameter style).
@@ -418,7 +437,7 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
      *         products such as ScyllaDB or Amazon Keyspaces are accepted, and a product name with a word (delimited by
      *         non-alphanumerics) "cassandra", "scylla", "keyspaces" or "astra", optionally followed by "db" and digits
      *         (ignoring case), is accepted even if it also contains a relational product's name (such as
-     *         {@code "ScyllaDB-h2c"} or {@code "ScyllaDB-mysql"}; {@code "Pastrami-H2"} is still rejected). Such a name
+     *         {@code "ScyllaDB/H2"} or {@code "ScyllaDB-mysql"}; {@code "Pastrami-H2"} is still rejected). Such a name
      *         selects no relational rendering: the statements are the plain CQL built for a dialect naming no product, and
      *         {@link #sqlDialect()} of this builder then returns {@code sqlDialect} without its product info
      */
@@ -462,16 +481,17 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
 
             if (productInfo != null && (productInfo.isMySQL() || productInfo.isMariaDB() || productInfo.isPostgreSQL() || productInfo.isSQLServer()
                     || productInfo.isOracle() || productInfo.isDB2() || productInfo.isH2() || productInfo.isSQLite())) {
-                // WHY: the ProductInfo.isXxx() checks are case-insensitive substring matches ("h2", "db2", "oracle"), so a CQL
-                // product name that merely contains one ("ScyllaDB-h2c") was rejected. A name naming a CQL product is accepted.
+                // WHY: the ProductInfo.isXxx() checks only look for a product's name inside the text (a whole word for "h2" and
+                // "db2", any substring for the others), so a CQL product name that merely contains one ("ScyllaDB-mysql") matches
+                // too. A name naming a CQL product is accepted.
                 if (!isCqlProductName(productInfo.name())) {
                     throw new IllegalArgumentException("Cassandra CQL does not support non-CQL SQL product dialect: " + productInfo.name());
                 }
 
-                // WHY: the parent builder chooses its SQL flavour by the same substring matches, so an accepted name was still
+                // WHY: the parent builder chooses its SQL flavour by the same matches, so an accepted name was still
                 // rendered as the relational product it contains: "ScyllaDB-mysql" quoted SELECT aliases with backticks,
-                // "AstraDB2" rendered limit(n) as FETCH FIRST n ROWS ONLY, "Cassandra on SQL Server" inlined booleans as 1/0 and
-                // rejected limit(n) without ORDER BY, "ScyllaDB-h2c" read raw text by H2's lexical rules. None of that is CQL.
+                // "Astra DB2" rendered limit(n) as FETCH FIRST n ROWS ONLY, "Cassandra on SQL Server" inlined booleans as 1/0 and
+                // rejected limit(n) without ORDER BY, "ScyllaDB/H2" read raw text by H2's lexical rules. None of that is CQL.
                 // The parent reads the product info for nothing else, so it gets the dialect without it and renders exactly
                 // what it renders for a dialect naming no product.
                 return sqlDialect.toBuilder().productInfo(null).build();
@@ -899,6 +919,10 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
      *                 .build().query();
      * }</pre>
      *
+     * <p>The value of a bind marker given here is not part of the {@code parameters()} of the built query. Supply it
+     * yourself at the marker's position: before the {@code SET} values of an UPDATE, after the {@code VALUES} of an
+     * INSERT, and once after each row's values in a batch INSERT.</p>
+     *
      * <p>The string is appended as-is into the generated CQL (typically an integer number of seconds, a bind marker
      * {@code ?}, or a named parameter such as {@code :ttl}). If it ends inside an unterminated {@code --} or {@code //}
      * line comment, a line break is emitted right after it so the comment does not swallow the clauses that follow
@@ -1051,6 +1075,11 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
      * <code>/*</code> block comment, {@code '...'} string literal, {@code "..."} quoted identifier or {@code $$...$$}
      * string cannot be repaired that way and is rejected. Comment tokens inside quotes, closed comments and quotes, and
      * newline-terminated line comments are rendered as given.</p>
+     *
+     * <p>A bind marker ({@code ?} or a named one such as {@code :ts}) is also accepted. Its value is not part of the
+     * {@code parameters()} of the built query. Supply it yourself at the marker's position: before the {@code SET} values
+     * of an UPDATE, before the {@code WHERE} values of a DELETE, after the {@code VALUES} of an INSERT, and once after each
+     * row's values in a batch INSERT.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -1890,7 +1919,7 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
      * @throws IllegalArgumentException if {@code expr} contains a {@code ;} statement separator outside quotes and comments (a
      *         trailing one included), ends inside an unclosed CQL string literal, quoted identifier, {@code $$} string or
      *         block comment, or, for a raw expression, contains nothing but comments, or, for a column, contains a comment
-     *         token; nothing is written then
+     *         token or is a SELECT item that ends with {@code AS}; nothing is written then
      */
     @Override
     protected void appendStringExpr(final String expr, final boolean isColumn) {
@@ -1908,7 +1937,23 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
                 throw new IllegalArgumentException(rejection);
             }
 
-            super.appendStringExpr(expr, true);
+            // The parent renders an item's inline alias itself, unless it lost the alias behind a ']' in a literal, as in
+            // "['a]', firstName] AS fooBar". The alias must not be converted, nor get the parent's own label after it.
+            final int asIndex = _renderingSelectItem ? indexOfInlineAs(expr) : -1;
+
+            if (asIndex < 0) {
+                appendRawExpressionProtectingLiterals(expr, true);
+            } else {
+                final String alias = expr.substring(asIndex + 2).strip();
+
+                if (alias.isEmpty()) {
+                    throw new IllegalArgumentException("Column alias must not be blank: " + expr);
+                }
+
+                appendRawExpressionProtectingLiterals(expr.substring(0, asIndex).stripTrailing(), true);
+                _sb.append(_SPACE_AS_SPACE).append(alias);
+                _inlineAliasEnd = _sb.length();
+            }
         } else {
             // Checked here, against the caller's text: the parent's own comment-only check only sees the '//'-stripped
             // string, so its message would quote a blank (or, before this check, a "--" stand-in) instead of what
@@ -1936,7 +1981,7 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
 
             final int renderStart = _sb.length();
 
-            appendRawExpressionProtectingLiterals(stripped);
+            appendRawExpressionProtectingLiterals(stripped, false);
 
             // If any line comment survives rendering, keep the following LIMIT, IF or AND outside it.
             if (_sb.length() > renderStart && _sb.charAt(_sb.length() - 1) != '\n' && endsInLineComment(_sb, renderStart)) {
@@ -1951,59 +1996,98 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
      * literal as the end of a bracketed identifier. It can also rewrite the contents of a {@code $$...$$}
      * string and stop recognizing later identifiers. For example, the {@code lastName} after
      * {@code firstName = 'C:\' AND} must still become {@code last_name} under {@code PSC}.
-     * Replace only the ambiguous tokens with ordinary strings, then restore the original text.
+     * Column text needs this as well: in {@code set("tags = ['a]'], root = 'C:\'")} the scanner ends the list at the
+     * {@code ]} inside {@code 'a]'}, then reads {@code C} as a name, so {@code 'c:\'} would be stored without any error.
+     * Replace only the ambiguous tokens with ordinary strings, then restore the original text. Each token is replaced on its
+     * own, not the list around it, so that {@code firstName} in {@code [m['a]'], firstName]} is still converted.
+     * A MyBatis marker with a quote or bracket in it, such as <code>#{p[q[0]]}</code>, is replaced as a whole: the parent would take
+     * a stand-in inside the marker for a quote in its body and reject the expression.
+     *
+     * @param expr the checked expression or column text
+     * @param isColumn {@code true} for column text, in which a bare {@code #} is not kept but rejected
+     * @throws IllegalArgumentException if the parent rejects {@code expr}, or {@code isColumn} is {@code true} and a list with
+     *         a replaced token contains a bare {@code #}
      */
-    private void appendRawExpressionProtectingLiterals(final String expr) {
-        if (expr.indexOf("$$") < 0 && expr.indexOf('\\') < 0 && expr.indexOf(']') < 0 && expr.indexOf('#') < 0) {
-            super.appendStringExpr(expr, false);
+    private void appendRawExpressionProtectingLiterals(final String expr, final boolean isColumn) {
+        final boolean hasBracedValues = expr.indexOf('{') >= 0 && expr.indexOf(':') >= 0;
+        if (!hasBracedValues && expr.indexOf("$$") < 0 && expr.indexOf('\\') < 0 && expr.indexOf(']') < 0 && expr.indexOf('#') < 0) {
+            appendExpressionMappingArrayElement(expr, isColumn);
             return;
         }
 
         final int len = expr.length();
+        final CqlText.BraceContext braces = hasBracedValues ? new CqlText.BraceContext() : null;
+        char previous = 0;
         StringBuilder masked = null;
         String standIn = null;
         IntList ranges = null;
         int copiedThrough = 0;
         int listDepth = 0;
-        int listStart = 0;
+        boolean maskedInList = false;
+        boolean hashInList = false;
+        // No later marker can be closed either, so do not scan to the end again.
+        boolean markerLeftOpen = false;
 
         for (int i = 0; i < len; i++) {
             final char ch = expr.charAt(i);
             int start = i;
+            final int markerEnd = !markerLeftOpen && expr.startsWith("#{", i) ? myBatisMarkerEnd(expr, i) : -1;
+            final boolean comment = expr.startsWith("--", i) || expr.startsWith("//", i) || expr.startsWith("/*", i);
+            final boolean separator = ch == ':' && braces != null && braces.consumeSeparator(previous);
+            if (braces != null && !comment && !Character.isWhitespace(ch)) {
+                braces.update(ch);
+                previous = ch;
+            }
 
-            if (ch == '\'' || ch == '"') {
+            if (separator && i + 1 < len && isCqlUnquotedNameStart(expr.charAt(i + 1))) {
+                // Separate the colon and the name for the SQL tokenizer, which otherwise treats :array
+                // as a marker even in {'k':array[0]}. Restore this zero-width span after rendering.
+                start = i + 1;
+            } else if (markerEnd > 0) {
+                i = markerEnd;
+
+                if (!isAmbiguousMarkerBody(expr, start + 2, markerEnd)) {
+                    continue;
+                }
+            } else if (ch == '\'' || ch == '"') {
                 i = skipQuoted(expr, i, ch);
-                if (listDepth != 0 || expr.indexOf('\\', start + 1, i) < 0) {
+
+                if (expr.indexOf('\\', start + 1, i) < 0 && (listDepth == 0 || !containsBracket(expr, start + 1, i))) {
                     continue;
                 }
             } else if (expr.startsWith("$$", i)) {
                 i = skipDollarQuoted(expr, i);
-                if (listDepth != 0) {
+            } else if (comment) {
+                i = expr.charAt(i + 1) == '*' ? skipBlockComment(expr, i, len) : skipLineComment(expr, i, len);
+
+                if (listDepth == 0 || !containsBracket(expr, start, i)) {
                     continue;
                 }
-            } else if (ch == '[') {
-                if (listDepth++ == 0) {
-                    listStart = i + 1;
-                }
-                continue;
-            } else if (ch == ']' && listDepth > 0) {
-                // The SQL scanner also interprets quotes and comments inside a CQL dollar string.
-                // Mask the whole subscript once so nested literals cannot overlap a masked range.
-                if (--listDepth != 0 || expr.indexOf(']', listStart, i) < 0 && expr.indexOf('\\', listStart, i) < 0 && expr.indexOf("$$", listStart, i) < 0) {
+            } else if (ch == '#' && !expr.startsWith("#{", i)) {
+                // A SQL-only # comment would silently discard later CQL predicates. Shield just the #.
+                // In column text it stays visible, so that the parent rejects it.
+                if (isColumn) {
+                    hashInList |= listDepth > 0;
                     continue;
                 }
-                start = listStart;
             } else {
-                if (expr.startsWith("--", i) || expr.startsWith("//", i)) {
-                    i = skipLineComment(expr, i, len);
-                } else if (expr.startsWith("/*", i)) {
-                    i = skipBlockComment(expr, i, len);
+                markerLeftOpen |= ch == '#';
+
+                if (ch == '[' && listDepth++ == 0) {
+                    maskedInList = false;
+                    hashInList = false;
+                } else if (ch == ']' && listDepth > 0 && --listDepth == 0 && maskedInList && hashInList) {
+                    // With its literals replaced the parent takes this list for one quoted name and accepts the '#' in it.
+                    throw new IllegalArgumentException("Column expression must not contain a bare '#': " + expr);
                 }
 
-                // A SQL-only # comment would silently discard later CQL predicates. Shield just the #.
-                if (ch != '#' || listDepth != 0 || expr.startsWith("#{", i)) {
+                if (listDepth == 0 || !expr.startsWith("]]", i)) {
                     continue;
                 }
+
+                // SQL reads "]]" as an escaped ']' in a quoted name: "[[1, 2]], lastName" would be one name up to its end.
+                // Put a stand-in for no text between the brackets.
+                start = i + 1;
             }
 
             if (masked == null) {
@@ -2012,19 +2096,20 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
                 ranges = new IntList(4);
             }
 
+            maskedInList |= listDepth > 0;
             masked.append(expr, copiedThrough, start).append(standIn);
+            copiedThrough = i + 1;
             ranges.add(start);
-            copiedThrough = ch == ']' ? i : i + 1;
             ranges.add(copiedThrough);
         }
 
         if (masked == null) {
-            super.appendStringExpr(expr, false);
+            appendExpressionMappingArrayElement(expr, isColumn);
             return;
         }
 
         final int renderStart = _sb.length();
-        super.appendStringExpr(masked.append(expr, copiedThrough, len).toString(), false);
+        appendExpressionMappingArrayElement(masked.append(expr, copiedThrough, len).toString(), isColumn);
 
         // A single pass over the rendered text avoids shifting the tail of the live buffer once per replacement.
         // Store offsets into the original expression so that even a large literal is never copied into a substring.
@@ -2047,6 +2132,196 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
         }
 
         _sb.append(rendered, copiedThrough, rendered.length());
+    }
+
+    /** The index of the <code>}</code> that closes the MyBatis marker at {@code start}, outside quoted text, or {@code -1}. */
+    private static int myBatisMarkerEnd(final String expr, final int start) {
+        for (int i = start + 2, len = expr.length(); i < len; i++) {
+            final char ch = expr.charAt(i);
+
+            if (ch == '}') {
+                return i;
+            } else if (ch == '\'' || ch == '"') {
+                i = skipQuoted(expr, i, ch);
+            } else if (expr.startsWith("$$", i)) {
+                i = skipDollarQuoted(expr, i);
+            }
+        }
+
+        return -1;
+    }
+
+    private static boolean isAmbiguousMarkerBody(final String expr, final int start, final int end) {
+        for (int i = start; i < end; i++) {
+            if ("'\"\\[]$".indexOf(expr.charAt(i)) >= 0) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Passes {@code expr} to the parent builder, which takes the word in {@code array[0]} or {@code array [0]} for SQL's
+     * {@code ARRAY} constructor and leaves it unmapped. CQL has no such constructor: with a property {@code array} mapped by
+     * {@code @Column("arr")} the statement would name a column that does not exist, while {@code tags[0]} is mapped. The parent
+     * therefore sees another name with the same mapping. Where the parent maps no name at all, such as in backquotes,
+     * {@code array} is put back.
+     */
+    private void appendExpressionMappingArrayElement(final String expr, final boolean isColumn) {
+        final ImmutableMap<String, ColumnInfo> mapping = _propColumnNameMap;
+        final ColumnInfo arrayColumn = mapping == null || expr.indexOf('[') < 0 ? null : mapping.get(ARRAY);
+
+        if (arrayColumn != null && !ARRAY.equalsIgnoreCase(arrayColumn.columnName())) {
+            // All lower case: every naming policy changes such a word at most in its letter case, also where the parent
+            // applies the policy without the mapping. The names it must differ from are compared without case and '_',
+            // because CAMEL_CASE turns array_property into arrayProperty.
+            String standIn = "arrayproperty";
+
+            while (containsIgnoringCaseAndUnderscores(expr, standIn) || containsColumnNameWith(mapping, standIn)) {
+                standIn += standIn;
+            }
+
+            final String renamed = renameArrayElements(expr, standIn);
+
+            if (renamed != null) {
+                final Map<String, ColumnInfo> extended = new HashMap<>(mapping);
+                extended.put(standIn, arrayColumn);
+                final int renderStart = _sb.length();
+                _propColumnNameMap = ImmutableMap.wrap(extended);
+
+                try {
+                    appendExpressionByParent(renamed, isColumn);
+                } finally {
+                    _propColumnNameMap = mapping;
+                }
+
+                final String rendered = _sb.substring(renderStart);
+                _sb.setLength(renderStart);
+                _sb.append(Pattern.compile(standIn, Pattern.CASE_INSENSITIVE).matcher(rendered).replaceAll(ARRAY));
+
+                return;
+            }
+        }
+
+        appendExpressionByParent(expr, isColumn);
+    }
+
+    private void appendExpressionByParent(final String expr, final boolean isColumn) {
+        _renderingExpression = true;
+
+        try {
+            super.appendStringExpr(expr, isColumn);
+        } finally {
+            _renderingExpression = false;
+        }
+    }
+
+    private static boolean containsColumnNameWith(final Map<String, ColumnInfo> mapping, final String name) {
+        for (final ColumnInfo column : mapping.values()) {
+            if (containsIgnoringCaseAndUnderscores(column.columnName(), name)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static boolean containsIgnoringCaseAndUnderscores(final String text, final String lowerCaseName) {
+        return text.replace("_", "").toLowerCase(Locale.ROOT).contains(lowerCaseName);
+    }
+
+    private static boolean containsBracket(final String text, final int fromIndex, final int toIndex) {
+        return text.indexOf('[', fromIndex, toIndex) >= 0 || text.indexOf(']', fromIndex, toIndex) >= 0;
+    }
+
+    /**
+     * Returns the index of the first {@code AS} outside quotes and brackets that follows an expression, or {@code -1}.
+     * Without a list or a backslash there is nothing to look for: the parent finds every other inline alias.
+     */
+    private static int indexOfInlineAs(final String expr) {
+        if (expr.indexOf('[') < 0 && expr.indexOf('\\') < 0) {
+            return -1;
+        }
+
+        final int len = expr.length();
+        int depth = 0;
+        char previous = ','; // the last character that is not whitespace
+
+        for (int i = 0; i < len; i++) {
+            final char ch = expr.charAt(i);
+            final int skippedTo = skipQuotedOrComment(expr, i, len);
+
+            if (skippedTo >= 0) {
+                i = skippedTo;
+            } else if (isCqlUnquotedNameChar(ch)) {
+                // After an operator, a '.' or a ':' the word is a column or bind marker named "as".
+                if (depth == 0 && (isCqlUnquotedNameChar(previous) || "'\"$)]}?".indexOf(previous) >= 0) && isKeywordAt(expr, "AS", i, len)) {
+                    return i;
+                }
+
+                while (i + 1 < len && isCqlUnquotedNameChar(expr.charAt(i + 1))) {
+                    i++;
+                }
+            } else if (ch == '(' || ch == '[' || ch == '{') {
+                depth++;
+            } else if (ch == ')' || ch == ']' || ch == '}') {
+                depth--;
+            }
+
+            if (!Character.isWhitespace(ch)) {
+                previous = ch;
+            }
+        }
+
+        return -1;
+    }
+
+    /**
+     * Replaces each unqualified word {@code array} before a {@code [} with {@code name}, outside quotes, comments and
+     * <code>#{...}</code> markers.
+     *
+     * @return the changed expression, or {@code null} if it has no such word
+     */
+    private static String renameArrayElements(final String expr, final String name) {
+        final int len = expr.length();
+        StringBuilder renamed = null;
+        int copiedThrough = 0;
+        char previous = ' '; // the last character that is not whitespace
+
+        for (int i = 0; i < len; i++) {
+            final char ch = expr.charAt(i);
+            final int skippedTo = expr.startsWith("#{", i) ? expr.indexOf('}', i) : skipQuotedOrComment(expr, i, len);
+
+            if (skippedTo >= 0) {
+                i = skippedTo;
+            } else if (isCqlUnquotedNameChar(ch)) {
+                final int start = i;
+
+                while (i + 1 < len && isCqlUnquotedNameChar(expr.charAt(i + 1))) {
+                    i++;
+                }
+
+                final int next = skipWhitespace(expr, i + 1);
+                final boolean bindMarker = start > 0 && expr.charAt(start - 1) == ':'; // Compact map separators have already been protected.
+
+                if (i + 1 - start == ARRAY.length() && expr.startsWith(ARRAY, start) && previous != '.' && !bindMarker && next < len
+                        && expr.charAt(next) == '[') {
+                    if (renamed == null) {
+                        renamed = new StringBuilder(len + name.length());
+                    }
+
+                    renamed.append(expr, copiedThrough, start).append(name);
+                    copiedThrough = i + 1;
+                }
+            }
+
+            if (!Character.isWhitespace(ch)) {
+                previous = ch;
+            }
+        }
+
+        return renamed == null ? null : renamed.append(expr, copiedThrough, len).toString();
     }
 
     private static String literalStandIn(final String expr) {
@@ -2996,11 +3271,24 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
 
     @Override
     protected String normalizeColumnName(final ImmutableMap<String, ColumnInfo> propColumnNameMap, final String propName) {
+        // The parent passes every word of an expression here. NaN, Infinity, 1h30m and P1Y2M are CQL constants, which SQL does
+        // not have: converted, the NaN in "a = NaN" would become a column na_n.
+        if (_renderingExpression && isCqlConstantWord(propName) && (propColumnNameMap == null || !propColumnNameMap.containsKey(propName))) {
+            return propName;
+        }
+
         try {
             return super.normalizeColumnName(propColumnNameMap, propName);
         } catch (final IllegalArgumentException e) {
             throw mappedColumnFailure(propColumnNameMap, propName, e);
         }
+    }
+
+    private static boolean isCqlConstantWord(final String word) {
+        final char first = word.isEmpty() ? ' ' : word.charAt(0);
+
+        return first >= '0' && first <= '9' || first == 'P' && ISO_DURATION.matcher(word).matches() || "NaN".equalsIgnoreCase(word)
+                || "Infinity".equalsIgnoreCase(word);
     }
 
     /**
@@ -3046,12 +3334,29 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
         // The driver's result label must still identify the selected property when a column owns its Java name.
         final boolean omitAlias = isForSelect && !withClassAlias && Strings.isEmpty(propAlias) && entityInfo != null && propName != null
                 && CqlColumns.of(entityInfo.clazz).isShadowed(CqlColumns.stripPadding(propName));
+        final boolean outerSelectItem = _renderingSelectItem;
+        _renderingSelectItem = isForSelect && !withClassAlias;
+        _inlineAliasEnd = -1;
+
         try {
             super.appendColumnName(entityClass, entityInfo, propColumnNameMap, tableAlias, propName, propAlias, withClassAlias, classAlias,
                     isForSelect && !omitAlias, quotePropAlias);
         } catch (final IllegalArgumentException e) {
             _sb.setLength(start);
             throw mappedColumnFailure(propColumnNameMap, propName, e);
+        } finally {
+            _renderingSelectItem = outerSelectItem;
+        }
+
+        if (_inlineAliasEnd >= 0) {
+            if (Strings.isEmpty(propAlias)) {
+                _sb.setLength(_inlineAliasEnd); // without the label the parent adds to an item it takes for one without an alias
+            } else if (quotePropAlias) {
+                _sb.setLength(start);
+                throw new IllegalArgumentException("SELECT cannot combine an inline alias with a map alias: " + propName);
+            }
+
+            _inlineAliasEnd = -1;
         }
 
         // WHY: checked on the rendered reference, not on the caller's name, so a name mapped by @Column ("it's") is covered as
@@ -3832,11 +4137,11 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
      * <p>The modifier is checked like a raw expression ({@code where(String)}), whether it is set before or after
      * {@code from(...)}. A modifier that contains nothing but comments, ends inside an unclosed block comment, string literal,
      * quoted identifier or {@code $$} string, or contains a {@code ;} outside quotes and comments is rejected. Set after
-     * {@code from(...)}, the modifier is inserted into the rendered statement as written, so one ending in an unterminated
-     * {@code --} or {@code //} line comment is followed by a line break there (otherwise the comment would swallow the select
-     * list); set before, it is rendered later with the raw-expression rules of {@code where(String)}: its comments are dropped
-     * and its identifier tokens are normalized by the naming policy ({@code "JSON"} renders {@code json} under {@code PSC}, the
-     * same keyword to CQL).</p>
+     * {@code from(...)}, the modifier is inserted into the rendered statement as written, without its leading and trailing
+     * whitespace, so one ending in an unterminated {@code --} or {@code //} line comment is followed by a line break there
+     * (otherwise the comment would swallow the select list); set before, it is rendered later with the raw-expression rules
+     * of {@code where(String)}: its comments are dropped and its identifier tokens are normalized by the naming policy
+     * ({@code "JSON"} renders {@code json} under {@code PSC}, the same keyword to CQL).</p>
      *
      * @param selectModifier the modifier; {@code null} or empty sets nothing
      * @return this CqlBuilder instance for method chaining
@@ -3922,10 +4227,10 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
      * {@code minus(...)}), a {@code GroupBy} clause whose sort list carries a direction ({@code Filters.groupByDesc(...)},
      * {@code Filters.groupBy(name, direction)}, ...), a {@link Limit} that skips rows, such as {@code Filters.limit(10, 20)}
      * or {@code Filters.limit("LIMIT 10 OFFSET 20")}, or a {@link Criteria} carrying any of them or a {@code DISTINCT ON (...)}
-     * or {@code DISTINCTROW} select modifier ({@code Criteria.builder().distinctOn(...)}/{@code distinctRow()}). A <i>resolved</i>
+     * or {@code DISTINCTROW} select modifier ({@code Criteria.builder().distinctOn(...)}/{@code distinctRow()}). A numeric
      * {@code Limit} whose offset is zero ({@code Filters.limit(10, 0)}) renders a plain {@code LIMIT count} and is accepted,
-     * whereas an unresolved expression naming OFFSET, such as {@code Filters.limit("LIMIT 99999999999 OFFSET 0")}, is
-     * rejected because the parent would render it verbatim. The check runs before anything is rendered, so a rejected
+     * whereas an expression naming an offset, even a zero one, such as {@code Filters.limit("LIMIT 10 OFFSET 0")} or
+     * {@code Filters.limit("0, 10")}, is rejected. The check runs before anything is rendered, so a rejected
      * condition leaves this builder unchanged. {@code appendIf(...)} and {@code appendIfOrElse(...)} append through this
      * method.
      *
@@ -4081,16 +4386,14 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
                 throw new IllegalArgumentException(MSG_GROUP_BY_DIRECTION_NOT_SUPPORTED);
             }
         } else if (condition instanceof final Limit limit) {
-            // An unresolved (out-of-int-range) Limit reports offset() == 0 even when its expression has an OFFSET
-            // portion ("LIMIT n OFFSET m", "LIMIT m, n" or "OFFSET m ROWS FETCH ..."), so inspect the expression. A
-            // resolved FETCH expression renders a plain LIMIT; an unresolved one is rendered verbatim.
-            final String expr = limit.isResolved() ? null : limit.expression();
-            final boolean hasOffset = limit.isResolved() ? limit.offset() > 0
-                    : expr != null && (expr.indexOf(',') >= 0 || Strings.containsIgnoreCase(expr, SK.OFFSET));
-
-            if (hasOffset) {
+            // offset() cannot tell: it is 0 for an unresolved (out-of-int-range) Limit whatever its expression skips, and for
+            // "LIMIT 10 OFFSET 0", whose explicit offset the parent renders through limit(count, offset).
+            if (limit.offsetLiteral() != null) {
                 throw new IllegalArgumentException(MSG_OFFSET_NOT_SUPPORTED);
             }
+
+            // A resolved FETCH expression renders a plain LIMIT; an unresolved one is rendered verbatim.
+            final String expr = limit.isResolved() ? null : limit.expression();
 
             if (expr != null && Strings.containsIgnoreCase(expr, "FETCH")) {
                 throw new IllegalArgumentException(MSG_FETCH_NOT_SUPPORTED);
@@ -5027,7 +5330,7 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * <p>The dialect's product info only decides whether the dialect is accepted; it never changes the CQL that is
          * built. A product name with a word "cassandra", "scylla", "keyspaces" or "astra" (optionally followed by "db" and
          * digits, ignoring case) is accepted even when it also contains a relational product's name
-         * ({@code "ScyllaDB-mysql"}, {@code "AstraDB2"}, {@code "Cassandra on SQL Server"}), and the builders of such a
+         * ({@code "ScyllaDB-mysql"}, {@code "AstraDB/H2"}, {@code "Cassandra on SQL Server"}), and the builders of such a
          * {@code Dsl} render the same plain CQL as those of a dialect naming no product (double-quoted aliases,
          * {@code LIMIT n}, {@code true}/{@code false} literals); their {@code sqlDialect()} returns the dialect without its
          * product info.</p>
@@ -5291,7 +5594,7 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
                     // @ReadOnly/@Transient properties, or every insertable value null.
                     if (instance._props.isEmpty()) {
                         throw new IllegalArgumentException(
-                                noInsertablePropsMessage("No insertable property with a non-null value", entity.getClass(), excludedPropNames));
+                                noPropsMessage("No insertable property with a non-null value", entity.getClass(), excludedPropNames));
                     }
                 }
             });
@@ -5301,7 +5604,7 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * Returns {@code "<prefix> for: <class name>"}, with {@code " remains after exclusions"} after the prefix only when
          * exclusions were given (an entity class with only {@code @ReadOnly}/{@code @Transient} properties has none to exclude).
          */
-        private static String noInsertablePropsMessage(final String prefix, final Class<?> entityClass, final Set<String> excludedPropNames) {
+        private static String noPropsMessage(final String prefix, final Class<?> entityClass, final Set<String> excludedPropNames) {
             return prefix + (N.isEmpty(excludedPropNames) ? "" : " remains after exclusions") + " for: " + entityClass.getName();
         }
 
@@ -5514,7 +5817,7 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
                 // Rejected here, as insertInto(...) does, rather than by the later into(...), whose IllegalStateException
                 // ("Column names must be set by insert() ...") blames a call the caller made correctly.
                 if (N.isEmpty(instance._propOrColumnNames)) {
-                    throw new IllegalArgumentException(noInsertablePropsMessage("No insertable property", entityClass, excludedPropNames));
+                    throw new IllegalArgumentException(noPropsMessage("No insertable property", entityClass, excludedPropNames));
                 }
             });
         }
@@ -6152,7 +6455,8 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * @param propOrColumnNameAliases map of property/column names to their aliases
          * @return a new CqlBuilder instance for method chaining
          * @throws IllegalArgumentException if propOrColumnNameAliases is null or empty, a key is null, a non-String,
-         *         or repeated, or an alias is blank, quoted, or contains CQL comment tokens
+         *         or repeated, or an alias is null or blank, or contains a double quote, a backtick, a line break or a CQL
+         *         comment token
          */
         public CqlBuilder select(final Map<String, String> propOrColumnNameAliases) throws IllegalArgumentException {
             N.checkArgNotNull(propOrColumnNameAliases, SELECTION_PART_MSG);
@@ -6188,7 +6492,7 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          *
          * @param entityClass the entity class
          * @return a new CqlBuilder instance for method chaining
-         * @throws IllegalArgumentException if entityClass is null or is not an entity bean class
+         * @throws IllegalArgumentException if entityClass is null, is not an entity bean class, or has no selectable property
          */
         public CqlBuilder select(final Class<?> entityClass) throws IllegalArgumentException {
             return select(entityClass, false);
@@ -6217,9 +6521,10 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * }</pre>
          *
          * @param entityClass the entity class
-         * @param includeSubEntityProperties Whether to include properties of nested entity objects
+         * @param includeSubEntityProperties Whether to include properties of nested entity objects (a nested entity of {@code entityClass}
+         *        itself, such as the parent of a tree node, or without columns has none and is left out)
          * @return a new CqlBuilder instance for method chaining
-         * @throws IllegalArgumentException if entityClass is null or is not an entity bean class
+         * @throws IllegalArgumentException if entityClass is null, is not an entity bean class, or has no selectable property
          */
         public CqlBuilder select(final Class<?> entityClass, final boolean includeSubEntityProperties) throws IllegalArgumentException {
             return select(entityClass, includeSubEntityProperties, null);
@@ -6243,7 +6548,8 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * @param entityClass the entity class
          * @param excludedPropNames properties to exclude from selection
          * @return a new CqlBuilder instance for method chaining
-         * @throws IllegalArgumentException if entityClass is null or is not an entity bean class, or entityClass is a {@code Map} entity class (which selects {@code *}) and excludedPropNames is not empty
+         * @throws IllegalArgumentException if entityClass is null or is not an entity bean class, or entityClass is a {@code Map} entity class (which selects {@code *}) and excludedPropNames is not empty,
+         *         or no property remains after the exclusions
          */
         public CqlBuilder select(final Class<?> entityClass, final Set<String> excludedPropNames) throws IllegalArgumentException {
             return select(entityClass, false, excludedPropNames);
@@ -6269,10 +6575,12 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * }</pre>
          *
          * @param entityClass the entity class
-         * @param includeSubEntityProperties Whether to include properties of nested entity objects
+         * @param includeSubEntityProperties Whether to include properties of nested entity objects (a nested entity of {@code entityClass}
+         *        itself, such as the parent of a tree node, or without columns has none and is left out)
          * @param excludedPropNames properties to exclude from selection
          * @return a new CqlBuilder instance for method chaining
-         * @throws IllegalArgumentException if entityClass is null or is not an entity bean class, or entityClass is a {@code Map} entity class (which selects {@code *}) and excludedPropNames is not empty
+         * @throws IllegalArgumentException if entityClass is null or is not an entity bean class, or entityClass is a {@code Map} entity class (which selects {@code *}) and excludedPropNames is not empty,
+         *         or no property remains after the exclusions
          */
         public CqlBuilder select(final Class<?> entityClass, final boolean includeSubEntityProperties, final Set<String> excludedPropNames)
                 throws IllegalArgumentException {
@@ -6300,6 +6608,12 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
                 } else {
                     instance._propOrColumnNames = includeSubEntityProperties ? selectPropNamesWithSubEntities(entityClass, excludedPropNames)
                             : withoutExcluded(QueryUtil.selectPropNames(entityClass, false, null), excludedPropNames);
+                }
+
+                // Rejected here, as insert(Class, Set) does, rather than by the later from(...), whose IllegalStateException
+                // ("Column names must be set by select() ...") blames a call the caller made correctly.
+                if (N.isEmpty(instance._propOrColumnNames)) {
+                    throw new IllegalArgumentException(noPropsMessage("No selectable property", entityClass, excludedPropNames));
                 }
             });
         }
@@ -6357,8 +6671,8 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          *
          * @param entityClass the entity class
          * @return a new CqlBuilder instance for method chaining
-         * @throws IllegalArgumentException if entityClass is null or is not an entity bean class, or if its table name
-         *         is not exactly one CQL table reference
+         * @throws IllegalArgumentException if entityClass is null, is not an entity bean class or has no selectable property,
+         *         or if its table name is not exactly one CQL table reference
          */
         public CqlBuilder selectFrom(final Class<?> entityClass) throws IllegalArgumentException {
             return selectFrom(entityClass, false);
@@ -6379,7 +6693,7 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * @param alias unsupported table alias; must be {@code null} or empty
          * @return a new CqlBuilder instance for method chaining
          * @throws IllegalArgumentException if entityClass is null, alias is non-empty, or entityClass is not an entity
-         *         bean class, or if its table name is not exactly one CQL table reference
+         *         bean class or has no selectable property, or if its table name is not exactly one CQL table reference
          */
         public CqlBuilder selectFrom(final Class<?> entityClass, final String alias) throws IllegalArgumentException {
             return selectFrom(entityClass, alias, false);
@@ -6400,10 +6714,11 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * }</pre>
          *
          * @param entityClass the entity class
-         * @param includeSubEntityProperties Whether to include properties of nested entity objects
+         * @param includeSubEntityProperties Whether to include properties of nested entity objects (a nested entity of {@code entityClass}
+         *        itself, such as the parent of a tree node, or without columns has none and is left out)
          * @return a new CqlBuilder instance for method chaining
-         * @throws IllegalArgumentException if entityClass is null or is not an entity bean class, or nested entity
-         *         tables would be required, or if its table name is not exactly one CQL table reference
+         * @throws IllegalArgumentException if entityClass is null, is not an entity bean class or has no selectable property,
+         *         or nested entity tables would be required, or if its table name is not exactly one CQL table reference
          */
         public CqlBuilder selectFrom(final Class<?> entityClass, final boolean includeSubEntityProperties) throws IllegalArgumentException {
             return selectFrom(entityClass, includeSubEntityProperties, null);
@@ -6422,11 +6737,12 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          *
          * @param entityClass the entity class
          * @param alias unsupported table alias; must be {@code null} or empty
-         * @param includeSubEntityProperties Whether to include properties of nested entity objects
+         * @param includeSubEntityProperties Whether to include properties of nested entity objects (a nested entity of {@code entityClass}
+         *        itself, such as the parent of a tree node, or without columns has none and is left out)
          * @return a new CqlBuilder instance for method chaining
          * @throws IllegalArgumentException if entityClass is null, alias is non-empty, entityClass is not an entity
-         *         bean class, or nested entity tables would be required, or if its table name is not exactly one CQL
-         *         table reference
+         *         bean class or has no selectable property, or nested entity tables would be required, or if its table name
+         *         is not exactly one CQL table reference
          */
         public CqlBuilder selectFrom(final Class<?> entityClass, final String alias, final boolean includeSubEntityProperties) throws IllegalArgumentException {
             return selectFrom(entityClass, alias, includeSubEntityProperties, null);
@@ -6451,7 +6767,8 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * @param excludedPropNames properties to exclude from selection
          * @return a new CqlBuilder instance for method chaining
          * @throws IllegalArgumentException if entityClass is null or is not an entity bean class, or if its table name
-         *         is not exactly one CQL table reference, or entityClass is a {@code Map} entity class (which selects {@code *}) and excludedPropNames is not empty
+         *         is not exactly one CQL table reference, or entityClass is a {@code Map} entity class (which selects {@code *}) and excludedPropNames is not empty,
+         *         or no property remains after the exclusions
          */
         public CqlBuilder selectFrom(final Class<?> entityClass, final Set<String> excludedPropNames) throws IllegalArgumentException {
             return selectFrom(entityClass, false, excludedPropNames);
@@ -6473,7 +6790,8 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * @param excludedPropNames properties to exclude from selection
          * @return a new CqlBuilder instance for method chaining
          * @throws IllegalArgumentException if entityClass is null, alias is non-empty, or entityClass is not an entity
-         *         bean class, or if its table name is not exactly one CQL table reference, or entityClass is a {@code Map} entity class (which selects {@code *}) and excludedPropNames is not empty
+         *         bean class, or if its table name is not exactly one CQL table reference, or entityClass is a {@code Map} entity class (which selects {@code *}) and excludedPropNames is not empty,
+         *         or no property remains after the exclusions
          */
         public CqlBuilder selectFrom(final Class<?> entityClass, final String alias, final Set<String> excludedPropNames) throws IllegalArgumentException {
             return selectFrom(entityClass, alias, false, excludedPropNames);
@@ -6495,11 +6813,13 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * }</pre>
          *
          * @param entityClass the entity class
-         * @param includeSubEntityProperties Whether to include properties of nested entity objects
+         * @param includeSubEntityProperties Whether to include properties of nested entity objects (a nested entity of {@code entityClass}
+         *        itself, such as the parent of a tree node, or without columns has none and is left out)
          * @param excludedPropNames properties to exclude from selection
          * @return a new CqlBuilder instance for method chaining
          * @throws IllegalArgumentException if entityClass is null or is not an entity bean class, or nested entity
-         *         tables would be required, or if its table name is not exactly one CQL table reference, or entityClass is a {@code Map} entity class (which selects {@code *}) and excludedPropNames is not empty
+         *         tables would be required, or if its table name is not exactly one CQL table reference, or entityClass is a {@code Map} entity class (which selects {@code *}) and excludedPropNames is not empty,
+         *         or no property remains after the exclusions
          */
         public CqlBuilder selectFrom(final Class<?> entityClass, final boolean includeSubEntityProperties, final Set<String> excludedPropNames)
                 throws IllegalArgumentException {
@@ -6521,12 +6841,14 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          *
          * @param entityClass the entity class
          * @param alias unsupported table alias; must be {@code null} or empty
-         * @param includeSubEntityProperties Whether to include properties of nested entity objects
+         * @param includeSubEntityProperties Whether to include properties of nested entity objects (a nested entity of {@code entityClass}
+         *        itself, such as the parent of a tree node, or without columns has none and is left out)
          * @param excludedPropNames properties to exclude from selection
          * @return a new CqlBuilder instance for method chaining
          * @throws IllegalArgumentException if entityClass is null, alias is non-empty, entityClass is not an entity
          *         bean class, or nested entity tables would be required, or if its table name is not exactly one CQL
-         *         table reference, or entityClass is a {@code Map} entity class (which selects {@code *}) and excludedPropNames is not empty
+         *         table reference, or entityClass is a {@code Map} entity class (which selects {@code *}) and excludedPropNames is not empty,
+         *         or no property remains after the exclusions
          */
         public CqlBuilder selectFrom(final Class<?> entityClass, final String alias, final boolean includeSubEntityProperties,
                 final Set<String> excludedPropNames) throws IllegalArgumentException {
@@ -6536,13 +6858,23 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
                 throw new IllegalArgumentException("Cassandra CQL does not support table aliases: " + alias);
             }
 
-            if (hasSubEntityToInclude(entityClass, includeSubEntityProperties)) {
-                throw new IllegalArgumentException("Cassandra CQL does not support the multi-table FROM clause required by nested entity properties");
-            }
-
             final CqlBuilder instance = select(entityClass, includeSubEntityProperties, excludedPropNames);
 
-            return setUpOrRelease(instance, () -> instance.from(entityClass));
+            return setUpOrRelease(instance, () -> {
+                // Ask the selected names, not the class: the exclusions may have removed every nested property, and select(..)
+                // adds none for a sub-entity of the class itself (Node parent). Only the name of a nested property
+                // ("home.street") has a dot.
+                if (includeSubEntityProperties) {
+                    for (final String propName : instance._propOrColumnNames) {
+                        if (propName.indexOf('.') >= 0) {
+                            throw new IllegalArgumentException(
+                                    "Cassandra CQL does not support the multi-table FROM clause required by nested entity properties");
+                        }
+                    }
+                }
+
+                instance.from(entityClass);
+            });
         }
 
         /**
@@ -6605,9 +6937,11 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * the CQL counterpart of the parent {@code SqlBuilder}'s {@code renderCondition(Condition, Class)}.
          *
          * <p>This method is useful for generating just the WHERE clause portion of a query
-         * with proper property-to-column name mapping. The resulting builder is condition-only:
-         * no {@code SELECT}, {@code FROM}, or other clause keyword is emitted, only the rendered
-         * condition; call {@code .build().query()} on the returned builder to obtain the CQL text.</p>
+         * with proper property-to-column name mapping. The resulting builder is condition-only: it emits
+         * no {@code SELECT}/{@code FROM} and adds no clause keyword of its own. A plain predicate renders bare
+         * ({@code first_name = ?}), while a clause or {@code Criteria} argument renders with its own keywords
+         * ({@code WHERE first_name = ? LIMIT 3}). Call {@code .build().query()} on the returned builder to obtain
+         * the CQL text.</p>
          *
          * <p><b>Usage Examples:</b></p>
          * <pre>{@code
@@ -6627,9 +6961,12 @@ public class CqlBuilder extends AbstractQueryBuilder<CqlBuilder> { // NOSONAR
          * @throws IllegalArgumentException if {@code cond} is {@code null}, uses a condition unsupported by CQL (such as OR, BETWEEN,
          *         NOT IN, or a subquery), contains a null comparison or IN value, or has an empty junction/IN list; or if it
          *         is a HAVING clause, a set-operation clause (UNION, UNION ALL, INTERSECT, EXCEPT or MINUS), a {@code GroupBy}
-         *         clause whose sort list carries a direction, a {@code Limit} that skips rows or renders
-         *         {@code FETCH ... ROWS ONLY}, or a {@code Criteria} carrying any of them or a {@code DISTINCT ON (...)} or
-         *         {@code DISTINCTROW} select modifier (CQL has none of these clauses; see {@link CqlBuilder#append(Condition)})
+         *         clause whose sort list carries a direction, a {@code Limit} that skips rows, names an offset in its
+         *         expression ({@code Filters.limit("LIMIT 10 OFFSET 0")}) or renders {@code FETCH ... ROWS ONLY}, or a
+         *         {@code Criteria} carrying any of them or a {@code DISTINCT ON (...)} or {@code DISTINCTROW} select modifier
+         *         (CQL has none of these clauses; see {@link CqlBuilder#append(Condition)})
+         * @throws IllegalStateException if {@code cond} is a {@code Criteria} carrying joins or a select modifier such as
+         *         {@code DISTINCT}: a condition-only builder has no SELECT segment for them to attach to
          */
         public CqlBuilder renderCondition(final Condition cond, final Class<?> entityClass) throws IllegalArgumentException {
             N.checkArgNotNull(cond, cs.cond);

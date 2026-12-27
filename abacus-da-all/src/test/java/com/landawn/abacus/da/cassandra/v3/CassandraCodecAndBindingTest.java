@@ -696,7 +696,8 @@ class CassandraCodecAndBindingTest {
     void aNumberForADateOrTimeColumnIsNeverBoundChanged() throws Throwable {
         final Class<?> dateClass = com.datastax.driver.core.LocalDate.class;
 
-        for (final Object number : new Object[] { 1.5, Double.NaN, Double.POSITIVE_INFINITY }) {
+        for (final Object number : new Object[] { 1.5, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY,
+                BigInteger.valueOf(Long.MIN_VALUE).subtract(BigInteger.ONE), BigInteger.ONE.shiftLeft(63) }) {
             assertThrows(IllegalArgumentException.class, () -> toBindValue(number, dateClass, DataType.date()), String.valueOf(number));
         }
 

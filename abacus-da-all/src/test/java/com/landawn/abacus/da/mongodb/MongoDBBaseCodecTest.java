@@ -197,6 +197,36 @@ class MongoDBBaseCodecTest {
     }
 
     @Test
+    void dateSubclassesDecodeAsTheirOwnClassWithEveryRegistry() {
+        final Date date = new Date(1_700_000_000_123L);
+        final DateRecord record = new DateRecord(new java.sql.Timestamp(date.getTime()), new java.sql.Date(date.getTime()), date);
+
+        for (final CodecRegistry registry : List.of(MongoDBBase.codecRegistry,
+                CodecRegistries.withUuidRepresentation(MongoDBBase.codecRegistry, UuidRepresentation.STANDARD))) {
+            for (final Class<? extends Date> type : List.of(java.sql.Timestamp.class, java.sql.Date.class, java.sql.Time.class, Date.class)) {
+                final Date decoded = decodeDate(registry.get(type), date);
+                assertAll(type.getName(), () -> assertEquals(type, decoded.getClass()), () -> assertEquals(date.getTime(), decoded.getTime()));
+            }
+
+            final BsonDocument stored = new BsonDocument();
+            registry.get(DateRecord.class).encode(new BsonDocumentWriter(stored), record, EncoderContext.builder().build());
+            assertEquals(record, registry.get(DateRecord.class).decode(new BsonDocumentReader(stored), DecoderContext.builder().build()));
+        }
+    }
+
+    @Test
+    void dateSubclassesAreStoredAsBsonDatesAndDecodeInDocumentsAsPlainDates() {
+        final Document source = new Document("at", new java.sql.Timestamp(5)).append("day", new java.sql.Date(6)).append("date", new Date(7));
+        final BsonDocument stored = source.toBsonDocument(Document.class, MongoDBBase.codecRegistry);
+        final Document decoded = MongoDBBase.codecRegistry.get(Document.class).decode(new BsonDocumentReader(stored), DecoderContext.builder().build());
+
+        assertAll(
+                () -> assertEquals(new BsonDocument("at", new BsonDateTime(5)).append("day", new BsonDateTime(6)).append("date", new BsonDateTime(7)), stored),
+                () -> assertEquals(new Document("at", new Date(5)).append("day", new Date(6)).append("date", new Date(7)), decoded),
+                () -> assertEquals(Date.class, decoded.get("at").getClass()));
+    }
+
+    @Test
     void generalCodecDecodesNonStringScalarValues() {
         final BsonArray values = new BsonArray(Arrays.asList(new BsonInt32(1), new BsonString("a"), new BsonInt64(2L), new BsonDocument("x", new BsonInt32(3)),
                 BsonNull.VALUE, new BsonArray(Arrays.asList(new BsonInt32(4), new BsonInt32(5)))));
@@ -1704,6 +1734,16 @@ class MongoDBBaseCodecTest {
     }
 
     // ---- Fixture types ----
+
+    public record DateRecord(java.sql.Timestamp at, java.sql.Date day, Date date) {
+    }
+
+    private static <T extends Date> T decodeDate(final Codec<T> codec, final Date stored) {
+        final BsonDocumentReader reader = new BsonDocumentReader(new BsonDocument("v", new BsonDateTime(stored.getTime())));
+        reader.readStartDocument();
+        reader.readName();
+        return codec.decode(reader, DecoderContext.builder().build());
+    }
 
     static class InitTrap {
         static {

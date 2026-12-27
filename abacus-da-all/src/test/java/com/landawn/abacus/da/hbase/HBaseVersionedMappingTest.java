@@ -25,6 +25,7 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
+import java.time.Year;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
@@ -40,6 +41,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
+import java.util.Optional;
 import java.util.SequencedCollection;
 import java.util.SequencedMap;
 import java.util.SequencedSet;
@@ -721,6 +723,20 @@ public class HBaseVersionedMappingTest extends TestBase {
         assertEquals("FLOAT", keyKindOf.invoke(null, float.class).toString());
     }
 
+    // --- Value classes without a text codec ---
+
+    @Test
+    void valueClassWithoutATextCodecFailsInsteadOfHoldingAString() {
+        for (final String column : List.of("wrapped", "latest", "history", "byVersion")) {
+            final Result result = Result.create(List.of(rowCell("r1", "f", column, 5L, "2020")));
+            final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> HBaseExecutor.toEntity(result, YearRow.class), column);
+            assertEquals("Conversion returned java.lang.String for java.time.Year", failure.getMessage(), column);
+        }
+
+        final YearRow row = HBaseExecutor.toEntity(Result.create(List.of(rowCell("r1", "f", "untyped", 5L, "2020"))), YearRow.class);
+        assertEquals(HBaseColumn.valueOf("2020", 5L), row.untyped);
+    }
+
     // --- Helpers ---
 
     private static Versions roundTrip(final Versions row) {
@@ -841,6 +857,15 @@ public class HBaseVersionedMappingTest extends TestBase {
     }
 
     // --- Fixtures ---
+
+    @ColumnFamily("f")
+    public static class YearRow {
+        public Optional<Year> wrapped;
+        public HBaseColumn<Year> latest;
+        public List<HBaseColumn<Year>> history;
+        public Map<Long, HBaseColumn<Year>> byVersion;
+        public HBaseColumn<Object> untyped;
+    }
 
     @ColumnFamily("f")
     public static class Versions {

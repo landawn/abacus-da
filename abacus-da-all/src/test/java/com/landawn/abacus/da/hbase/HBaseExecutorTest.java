@@ -12,6 +12,7 @@ import static com.landawn.abacus.da.hbase.HBaseTestFixtures.resultWhoseScannerFa
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -42,6 +43,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -702,7 +704,7 @@ public class HBaseExecutorTest extends TestBase {
         final Table table = mock(Table.class);
         final byte[] row = Bytes.toBytes("row");
         final Result counters = Result.create(List.of(new KeyValue(row, Bytes.toBytes("stats"), Bytes.toBytes("visits"), Bytes.toBytes(8L))));
-        final RowMutations mutations = new RowMutations(row);
+        final RowMutations mutations = RowMutations.of(List.of(new Put(row).addColumn(Bytes.toBytes("info"), Bytes.toBytes("name"), Bytes.toBytes("Ann"))));
         final AnyRowMutations anyMutations = AnyRowMutations.of(mutations);
         when(table.mutateRow(mutations)).thenReturn(counters);
 
@@ -713,6 +715,26 @@ public class HBaseExecutorTest extends TestBase {
             assertSame(counters, executor.async().mutateRow("people", mutations).get());
             assertSame(counters, executor.async().mutateRow("people", anyMutations).get());
             verify(table, times(5)).close();
+        }
+    }
+
+    @Test
+    public void testMutateRow_emptyBatchIsRejectedBeforeTheTableIsUsed() throws Exception {
+        final Table table = mock(Table.class);
+        final RowMutations mutations = new RowMutations(Bytes.toBytes("row"));
+        final AnyRowMutations anyMutations = AnyRowMutations.of("row");
+
+        try (HBaseExecutor executor = executorFor("people", table)) {
+            final HBaseMapper<HBaseTestFixtures.Profile, ?> mapper = executor.mapper(HBaseTestFixtures.Profile.class, "people", NamingPolicy.CAMEL_CASE);
+            assertThrows(IllegalArgumentException.class, () -> executor.mutateRow("people", mutations));
+            assertThrows(IllegalArgumentException.class, () -> executor.mutateRow("people", anyMutations));
+            assertThrows(IllegalArgumentException.class, () -> mapper.mutateRow(anyMutations));
+            assertInstanceOf(IllegalArgumentException.class,
+                    assertThrows(ExecutionException.class, () -> executor.async().mutateRow("people", mutations).get()).getCause());
+            assertInstanceOf(IllegalArgumentException.class,
+                    assertThrows(ExecutionException.class, () -> executor.async().mutateRow("people", anyMutations).get()).getCause());
+
+            verify(table, never()).mutateRow(any(RowMutations.class));
         }
     }
 

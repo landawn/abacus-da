@@ -682,6 +682,22 @@ class CassandraScalarMappingTest {
         }
     }
 
+    @Test
+    void jdbcDatesKeepTheDriversEpochDayAcrossTheGregorianCutover() {
+        for (final LocalDate day : List.of(LocalDate.of(1, 1, 1), LocalDate.of(1582, 10, 10), LocalDate.of(1582, 10, 15), DATE)) {
+            final long expected = day.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli();
+            assertEquals(expected, CassandraExecutor.toList(rows(DataTypes.DATE, day), java.sql.Date.class).getFirst().getTime());
+            assertEquals(expected, CassandraExecutor.toList(rows(DataTypes.DATE, day), java.sql.Timestamp.class).getFirst().getTime());
+            final JdbcDates row = CassandraExecutor.toEntity(rows(new String[] { "day", "stamp" }, DataTypes.DATE, new Object[][] { { day, day } }).one(),
+                    JdbcDates.class);
+            assertEquals(expected, row.day().getTime());
+            assertEquals(expected, row.stamp().getTime());
+        }
+    }
+
+    public record JdbcDates(java.sql.Date day, java.sql.Timestamp stamp) {
+    }
+
     // ---- Inet conversions, UDT temporal/inet rules, and nested-path property conversions ----
 
     @Test

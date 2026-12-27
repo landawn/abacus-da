@@ -360,6 +360,10 @@ abstract class AnyQuery<AQ extends AnyQuery<AQ>> extends AnyOperationWithAttribu
      * spreading read load across replicas or reading from a geographically closer replica;
      * normally combined with {@link #setConsistency(Consistency)} of {@link Consistency#TIMELINE}.
      *
+     * <p>A scan reads the pinned replica under either consistency. A single get does so only with
+     * {@code TIMELINE}; a {@code STRONG} get reads the primary. A batch of two or more gets ignores the
+     * pinned replica: it reads the primary first and, with {@code TIMELINE}, may then try all other replicas.</p>
+     *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
      * AnyGet query = AnyGet.of("user123");

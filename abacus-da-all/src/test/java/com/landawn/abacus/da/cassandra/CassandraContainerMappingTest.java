@@ -71,6 +71,7 @@ import com.datastax.oss.driver.api.core.type.DataType;
 import com.datastax.oss.driver.api.core.type.DataTypes;
 import com.datastax.oss.driver.api.core.type.UserDefinedType;
 import com.datastax.oss.driver.api.core.type.codec.ExtraTypeCodecs;
+import com.datastax.oss.driver.api.core.type.codec.TypeCodec;
 import com.datastax.oss.driver.api.core.type.codec.TypeCodecs;
 import com.datastax.oss.driver.api.core.type.codec.registry.CodecRegistry;
 import com.datastax.oss.driver.internal.core.cql.DefaultColumnDefinition;
@@ -84,6 +85,7 @@ import com.datastax.oss.protocol.internal.response.result.ColumnSpec;
 import com.datastax.oss.protocol.internal.response.result.RawType;
 import com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.Fixture;
 import com.landawn.abacus.parser.ParserUtil;
+import com.landawn.abacus.da.ValueWrappers;
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.N;
@@ -300,6 +302,214 @@ class CassandraContainerMappingTest {
         assertArrayEquals(new String[] { "QUI=" }, CassandraExecutor.toList(result(r), String[][].class).getFirst()[0]);
         assertEquals(1, slice.position());
         assertEquals(3, slice.limit());
+    }
+
+    @Test
+    void blobElementsAreRejectedForPrimitiveArraysInsteadOfBecomingZeros() {
+        final ByteBuffer one = ByteBuffer.wrap(new byte[] { 65 });
+        final ByteBuffer two = ByteBuffer.wrap(new byte[] { 66, 67 });
+
+        for (final Object blobs : List.of(List.of(one, two), new LinkedHashSet<>(List.of(one, two)), new ByteBuffer[] { one, two })) {
+            for (final String name : List.of("ints", "longs", "bytes", "wrapped")) {
+                final Row v4 = row(new String[] { name }, blobs);
+                final com.datastax.driver.core.Row v3 = v3Row(new String[] { name }, blobs);
+                assertBlobRejected(() -> CassandraExecutor.toEntity(v4, PrimitiveArrays.class));
+                assertBlobRejected(() -> CassandraExecutor.extractData(result(v4), PrimitiveArrays.class));
+                assertBlobRejected(() -> com.landawn.abacus.da.cassandra.v3.CassandraExecutor.toEntity(v3, PrimitiveArrays.class));
+                assertBlobRejected(() -> com.landawn.abacus.da.cassandra.v3.CassandraExecutor.extractData(v3Result(v3), PrimitiveArrays.class));
+                assertBlobRejected(() -> CassandraExecutor.toList(result(v4), int[][].class));
+                assertBlobRejected(() -> com.landawn.abacus.da.cassandra.v3.CassandraExecutor.toList(v3Result(v3), byte[][].class));
+            }
+        }
+
+        final Row vector = row(new String[] { "ints" }, CqlVector.newInstance(one, two));
+        assertBlobRejected(() -> CassandraExecutor.toEntity(vector, PrimitiveArrays.class));
+        assertBlobRejected(() -> CassandraExecutor.extractData(result(vector), PrimitiveArrays.class));
+        assertBlobRejected(() -> CassandraExecutor.toList(result(vector), int[][].class));
+
+        // Numbers still fill a primitive array, and a single blob is still the content of a byte[].
+        for (final PrimitiveArrays arrays : mapBothDrivers(PrimitiveArrays.class, new String[] { "ints", "longs", "bytes" }, List.of(1, 2), Set.of(3), two)) {
+            assertArrayEquals(new int[] { 1, 2 }, arrays.ints());
+            assertArrayEquals(new long[] { 3 }, arrays.longs());
+            assertArrayEquals(new byte[] { 66, 67 }, arrays.bytes());
+        }
+    }
+
+    @Test
+    void singleValueOfAnArrayRowComponentIsConvertedLikeAPropertyOfThatArray() throws UnknownHostException {
+        final LocalDate day = LocalDate.of(2020, 1, 2);
+        final InetAddress host = InetAddress.getByAddress(new byte[] { 127, 0, 0, 1 });
+        final LocalDateTime[] dateTimes = { LocalDateTime.ofInstant(INSTANT, ZoneId.systemDefault()) };
+
+        assertArrayEquals(new String[] { "127.0.0.1" }, CassandraExecutor.toList(result(row(new String[] { "c" }, host)), String[][].class).getFirst()[0]);
+        assertArrayEquals(dateTimes, CassandraExecutor.toList(result(row(new String[] { "c" }, INSTANT)), LocalDateTime[][].class).getFirst()[0]);
+        assertArrayEquals(new LocalDateTime[] { day.atStartOfDay() },
+                CassandraExecutor.toList(result(row(new String[] { "c" }, day)), LocalDateTime[][].class).getFirst()[0]);
+        assertArrayEquals(new UUID[][] { { new UUID(1, 2) } },
+                CassandraExecutor.toList(result(row(new String[] { "c" }, new UUID(1, 2))), UUID[][][].class).getFirst()[0]);
+
+        // A codec's byte[] is one blob, not one element per byte.
+        final Row blob = row(new String[] { "c" }, (Object) AB);
+        assertArrayEquals(new ByteBuffer[] { ByteBuffer.wrap(AB) }, CassandraExecutor.toList(result(blob), ByteBuffer[][].class).getFirst()[0]);
+        assertArrayEquals(new String[] { "QUI=" }, CassandraExecutor.toList(result(blob), String[][].class).getFirst()[0]);
+
+        try (Fixture fixture = new Fixture(CodecRegistry.DEFAULT, false, new String[0])) {
+            assertArrayEquals(dateTimes, fixture.executor.readFirstColumn(row(new String[] { "c" }, INSTANT), LocalDateTime[].class));
+        }
+
+        // Text and null keep their own rules.
+        assertArrayEquals(new Integer[] { 1, 2 }, CassandraExecutor.toList(result(row(new String[] { "c" }, "[1, 2]")), Integer[][].class).getFirst()[0]);
+        assertNull(CassandraExecutor.toList(result(row(new String[] { "c" }, (Object) null)), LocalDateTime[][].class).getFirst()[0]);
+    }
+
+    @Test
+    void codecValueHoldingAllElementsFillsTheArrayOfAnArrayRow() {
+        // list<tinyint> decoded to a byte[]: its bytes are the numbers.
+        final Object tinyints = decoded(ExtraTypeCodecs.BYTE_LIST_TO_ARRAY, new byte[] { 1, 0 });
+        assertArrayRow(new Integer[] { 1, 0 }, tinyints);
+        assertArrayRow(new Long[] { 1L, 0L }, tinyints);
+        assertArrayRow(new Character[] { 1, 0 }, tinyints);
+        assertArrayRow(new Boolean[] { true, false }, tinyints);
+        assertArrayRow(new Integer[][] { { 1 }, { 0 } }, tinyints);
+        assertArrayRow(new Integer[] { 1, 0 }, java.util.Optional.of(tinyints));
+
+        // list<int> decoded to an Optional<List<Integer>>.
+        final TypeCodec<java.util.Optional<List<Integer>>> optionalList = ExtraTypeCodecs.optionalOf(TypeCodecs.listOf(TypeCodecs.INT));
+        final Object ints = decoded(optionalList, java.util.Optional.of(List.of(1, 2)));
+        assertArrayRow(new Integer[] { 1, 2 }, ints);
+        assertArrayRow(new String[] { "1", "2" }, ints);
+        assertArrayRow(new Integer[] { 1, 2 }, Nullable.of(List.of(1, 2)));
+        assertArrayRow(new Integer[] { 1, 2 }, Holder.of(java.util.Optional.of(new int[] { 1, 2 })));
+
+        // The null column of such a codec is no array, and a component that can hold the wrapper keeps it.
+        final Object none = decoded(optionalList, java.util.Optional.empty());
+        assertNull(CassandraExecutor.toList(result(row(new String[] { "c" }, none)), Integer[][].class).getFirst()[0]);
+        assertNull(com.landawn.abacus.da.cassandra.v3.CassandraExecutor.toList(v3Result(v3Row(new String[] { "c" }, none)), String[][].class).getFirst()[0]);
+        assertArrayRow(new Object[] { ints }, ints);
+
+        // The blobs of a wrapped list keep their bytes.
+        final Object blobs = java.util.Optional.of(List.of(ByteBuffer.wrap(AB)));
+        assertArrayRow(new ByteBuffer[] { ByteBuffer.wrap(AB) }, blobs);
+        assertArrayRow(new String[] { "QUI=" }, blobs);
+
+        // A wrapped scalar is the one element.
+        assertArrayRow(new Boolean[] { true }, java.util.Optional.of(true));
+        assertArrayRow(new String[] { "7" }, java.util.Optional.of(7));
+    }
+
+    @Test
+    void wrappedBlobsAreReadLikeBareBlobs() {
+        final String[] names = { "buffers", "bytes", "texts", "array", "text", "optionals", "nullables", "labels", "map" };
+
+        for (final Object wrapped : List.of(java.util.Optional.of(ByteBuffer.wrap(AB)), Optional.of(ByteBuffer.wrap(AB)), Nullable.of(ByteBuffer.wrap(AB)),
+                Holder.of(ByteBuffer.wrap(AB)), java.util.Optional.of(Holder.of(ByteBuffer.wrap(AB))), java.util.Optional.of(AB),
+                decoded(ExtraTypeCodecs.optionalOf(ExtraTypeCodecs.BLOB_TO_ARRAY), java.util.Optional.of(AB)))) {
+            final List<Object> blobs = List.of(wrapped);
+
+            for (final WrappedBlobs row : mapBothDrivers(WrappedBlobs.class, names, blobs, blobs, blobs, blobs, blobs, blobs, blobs, blobs,
+                    Map.of("k", wrapped))) {
+                assertEquals(List.of(ByteBuffer.wrap(AB)), row.buffers());
+                assertEquals(1, row.bytes().size());
+                assertArrayEquals(AB, row.bytes().getFirst());
+                assertEquals(Set.of("QUI="), row.texts());
+                assertArrayEquals(new String[] { "QUI=" }, row.array());
+                assertEquals("[\"QUI=\"]", row.text());
+                assertEquals(List.of(java.util.Optional.of(ByteBuffer.wrap(AB))), row.optionals());
+                assertEquals(List.of(Nullable.of("QUI=")), row.nullables());
+                assertEquals(List.of(java.util.Optional.of("QUI=")), row.labels());
+                assertEquals(Map.of("k", ByteBuffer.wrap(AB)), row.map());
+            }
+
+            // The whole column wrapped, alone and as a map of blobs.
+            for (final PrimitiveArrays row : mapBothDrivers(PrimitiveArrays.class, new String[] { "bytes" }, wrapped)) {
+                assertArrayEquals(AB, row.bytes());
+            }
+            for (final WrappedBlobs row : mapBothDrivers(WrappedBlobs.class, new String[] { "text", "optional", "map" }, wrapped, wrapped,
+                    java.util.Optional.of(Map.of("k", wrapped)))) {
+                assertEquals("QUI=", row.text());
+                assertEquals(java.util.Optional.of("QUI="), row.optional());
+                assertEquals(Map.of("k", ByteBuffer.wrap(AB)), row.map());
+            }
+
+            assertArrayRow(new ByteBuffer[] { ByteBuffer.wrap(AB) }, blobs);
+            assertArrayRow(new String[] { "QUI=" }, blobs);
+            // A wrapped blob is the one element of an array, as a bare blob is.
+            assertArrayRow(new ByteBuffer[] { ByteBuffer.wrap(AB) }, wrapped);
+            assertArrayRow(new String[] { "QUI=" }, wrapped);
+            assertArrayRow(new byte[][] { AB }, wrapped);
+            for (final WrappedBlobs row : mapBothDrivers(WrappedBlobs.class, new String[] { "buffers", "array" }, wrapped, wrapped)) {
+                assertEquals(List.of(ByteBuffer.wrap(AB)), row.buffers());
+                assertArrayEquals(new String[] { "QUI=" }, row.array());
+            }
+
+            // A number has no blob form.
+            if (ValueWrappers.unwrap(wrapped) instanceof byte[]) {
+                assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.toEntity(row(new String[] { "ints" }, blobs), PrimitiveArrays.class));
+                continue;
+            }
+            for (final String name : List.of("ints", "longs", "bytes", "wrapped")) {
+                final Row v4 = row(new String[] { name }, blobs);
+                final com.datastax.driver.core.Row v3 = v3Row(new String[] { name }, blobs);
+                assertBlobRejected(() -> CassandraExecutor.toEntity(v4, PrimitiveArrays.class));
+                assertBlobRejected(() -> CassandraExecutor.extractData(result(v4), PrimitiveArrays.class));
+                assertBlobRejected(() -> com.landawn.abacus.da.cassandra.v3.CassandraExecutor.toEntity(v3, PrimitiveArrays.class));
+                assertBlobRejected(() -> com.landawn.abacus.da.cassandra.v3.CassandraExecutor.extractData(v3Result(v3), PrimitiveArrays.class));
+            }
+            assertBlobRejected(() -> CassandraExecutor.toEntity(row(new String[] { "ids" }, blobs), Converted.class));
+            assertBlobRejected(() -> CassandraExecutor.toList(result(row(new String[] { "c" }, blobs)), Integer[][].class));
+            assertBlobRejected(() -> com.landawn.abacus.da.cassandra.v3.CassandraExecutor.toEntity(v3Row(new String[] { "ids" }, blobs), Converted.class));
+            assertBlobRejected(
+                    () -> com.landawn.abacus.da.cassandra.v3.CassandraExecutor.toList(v3Result(v3Row(new String[] { "c" }, blobs)), Integer[][].class));
+
+            // An undeclared element type keeps the codec's wrapper.
+            for (final RawContainers row : mapBothDrivers(RawContainers.class, new String[] { "numbers" }, blobs)) {
+                assertEquals(blobs, row.numbers());
+            }
+            assertArrayRow(new Object[] { wrapped }, blobs);
+        }
+    }
+
+    @Test
+    void aValueWithoutABlobFormIsNamedInTheErrorAndNeverBecomesAnEmptyBuffer() {
+        final String[] names = { "c" };
+        for (final Object value : List.of(Map.of("a", 1), 'a', 1234, true)) {
+            final var failure = assertThrows(IllegalArgumentException.class, () -> CassandraValues.toBlob(value));
+            assertTrue(failure.getMessage().endsWith("the value has no blob form"), failure.getMessage());
+        }
+        final Object text = java.util.Optional.of("QUI=");
+        assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.toList(result(row(names, text)), ByteBuffer[][].class));
+        assertThrows(IllegalArgumentException.class,
+                () -> com.landawn.abacus.da.cassandra.v3.CassandraExecutor.toList(v3Result(v3Row(names, text)), ByteBuffer[][].class));
+    }
+
+    @Test
+    void emptyWrapperInAListOfBlobsIsANullElement() {
+        for (final Object empty : List.of(java.util.Optional.empty(), Optional.empty(), Nullable.empty(), Holder.of(null))) {
+            for (final WrappedBlobs row : mapBothDrivers(WrappedBlobs.class, new String[] { "buffers", "bytes", "array" }, List.of(empty), List.of(empty),
+                    List.of(empty))) {
+                assertEquals(Arrays.asList((Object) null), row.buffers());
+                assertEquals(Arrays.asList((Object) null), row.bytes());
+                assertArrayEquals(new String[] { null }, row.array());
+            }
+        }
+    }
+
+    @Test
+    void textReadIntoARawIterableIsTheSameListOnEveryPath() {
+        final Map<String, List<?>> expected = Map.of("abc", List.of("abc"), "12", List.of("12"), "a,b", List.of("a,b"), "http://x/y", List.of("http://x/y"), "",
+                List.of(""), "[1, 2]", List.of(1, 2));
+
+        expected.forEach((text, values) -> {
+            final Row v4 = row(new String[] { "raw" }, text);
+            final com.datastax.driver.core.Row v3 = v3Row(new String[] { "raw" }, text);
+            assertEquals(values, CassandraExecutor.toEntity(v4, RawIterable.class).raw(), text);
+            assertEquals(values, CassandraExecutor.extractData(result(v4), RawIterable.class).getColumn("raw").getFirst(), text);
+            assertEquals(values, CassandraExecutor.toList(result(v4), Iterable.class).getFirst(), text);
+            assertEquals(values, com.landawn.abacus.da.cassandra.v3.CassandraExecutor.toEntity(v3, RawIterable.class).raw(), text);
+            assertEquals(values, com.landawn.abacus.da.cassandra.v3.CassandraExecutor.extractData(v3Result(v3), RawIterable.class).getColumn("raw").getFirst(),
+                    text);
+            assertEquals(values, com.landawn.abacus.da.cassandra.v3.CassandraExecutor.toList(v3Result(v3), Iterable.class).getFirst(), text);
+        });
     }
 
     @Test
@@ -1179,6 +1389,24 @@ class CassandraContainerMappingTest {
                 com.landawn.abacus.da.cassandra.v3.CassandraExecutor.toList(v3Result(v3), type).getFirst());
     }
 
+    private static <T> T decoded(final TypeCodec<T> codec, final T value) {
+        return codec.decode(codec.encode(value, ProtocolVersion.DEFAULT), ProtocolVersion.DEFAULT);
+    }
+
+    // Reads value as the one column of a row of class X[][], where expected is an X[].
+    @SuppressWarnings("unchecked")
+    private static void assertArrayRow(final Object[] expected, final Object value) {
+        final Class<Object[][]> rowClass = (Class<Object[][]>) Array.newInstance(expected.getClass(), 0).getClass();
+        final String[] names = { "c" };
+        assertArrayEquals(expected, CassandraExecutor.toList(result(row(names, value)), rowClass).getFirst()[0]);
+        assertArrayEquals(expected, com.landawn.abacus.da.cassandra.v3.CassandraExecutor.toList(v3Result(v3Row(names, value)), rowClass).getFirst()[0]);
+    }
+
+    private static void assertBlobRejected(final Executable read) {
+        final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, read);
+        assertTrue(e.getMessage().startsWith("Cannot convert a blob"), e.getMessage());
+    }
+
     private static Row row(final String[] names, final Object... values) {
         final DataType[] types = new DataType[names.length];
         Arrays.fill(types, DataTypes.TEXT);
@@ -1269,6 +1497,17 @@ class CassandraContainerMappingTest {
 
     @SuppressWarnings("rawtypes")
     public record RawContainers(List numbers, Map attributes) {
+    }
+
+    public record RawIterable(Iterable raw) {
+    }
+
+    public record WrappedBlobs(List<ByteBuffer> buffers, List<byte[]> bytes, Set<String> texts, String[] array, String text,
+            List<java.util.Optional<ByteBuffer>> optionals, List<Nullable<String>> nullables, List<java.util.Optional<String>> labels,
+            Map<String, ByteBuffer> map, java.util.Optional<String> optional) {
+    }
+
+    public record PrimitiveArrays(int[] ints, long[] longs, byte[] bytes, java.util.Optional<int[]> wrapped) {
     }
 
     @SuppressWarnings("rawtypes")

@@ -308,7 +308,7 @@ public class DynamoDBSharedContainerContractTest {
             for (final Object value : List.of(20, "20")) {
                 final UnsupportedOperationException failure = assertThrows(UnsupportedOperationException.class,
                         () -> sdk.read(Map.of("formatted", List.of(Map.of("value", value))), ContainerRoot.class));
-                assertTrue(failure.getMessage().toLowerCase(java.util.Locale.ROOT).contains("dateformat"), failure.getMessage());
+                assertTrue(failure.getMessage().contains("date format") && failure.getMessage().contains(".value"), failure.getMessage());
             }
         });
     }

@@ -20,6 +20,7 @@ import java.nio.ByteBuffer;
 import java.util.AbstractCollection;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -30,6 +31,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.KeyValue;
@@ -62,7 +64,11 @@ import com.landawn.abacus.annotation.AccessFieldByMethod;
 import com.landawn.abacus.annotation.Column;
 import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.annotation.JsonXmlField;
+import com.landawn.abacus.annotation.Type;
+import com.landawn.abacus.da.hbase.HBaseTestFixtures.HexLongType;
 import com.landawn.abacus.da.hbase.annotation.ColumnFamily;
+import com.landawn.abacus.type.AbstractType;
+import com.landawn.abacus.type.TypeFactory;
 import com.landawn.abacus.util.BiMap;
 import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.ImmutableBiMap;
@@ -565,6 +571,55 @@ class HBaseRowKeyIdentityTest {
         assertThrows(IllegalArgumentException.class, () -> HBaseExecutor.toRowKeyBytes(invalid));
     }
 
+    @Test
+    void rowKeyOfAPropertyWithItsOwnCodecIsThePlainValue() {
+        final CodecKeyRow row = new CodecKeyRow();
+        row.setId(255L);
+        assertArrayEquals(AnyGet.of(255L).val().getRow(), AnyPut.create(row).getRow());
+        assertEquals(255L, roundTrip(row, CodecKeyRow.class).getId());
+
+        final CodecListKeyRow listRow = new CodecListKeyRow();
+        listRow.setId(List.of(255L, 16L));
+        assertArrayEquals(AnyGet.of(List.of(255L, 16L)).val().getRow(), AnyPut.create(listRow).getRow());
+        assertEquals(List.of(255L, 16L), roundTrip(listRow, CodecListKeyRow.class).getId());
+    }
+
+    @Test
+    void rowKeyOfAContainerWithACodecKeepsTheDeclaredElementTypes() {
+        TypeFactory.registerType(new HexListType(NESTED_CODEC));
+
+        final WrappedCodecKeyRow wrapped = new WrappedCodecKeyRow();
+        wrapped.setId(Optional.of(List.of(255L, 16L)));
+        assertArrayEquals(Bytes.toBytes("[255, 16]"), AnyPut.create(wrapped).getRow());
+        assertEquals(wrapped.getId(), roundTrip(wrapped, WrappedCodecKeyRow.class).getId());
+
+        final MappedCodecKeyRow mapped = new MappedCodecKeyRow();
+        mapped.setId(Map.of("a", List.of(255L)));
+        assertArrayEquals(Bytes.toBytes("{\"a\": [255]}"), AnyPut.create(mapped).getRow());
+        assertEquals(mapped.getId(), roundTrip(mapped, MappedCodecKeyRow.class).getId());
+
+        final CodecCollectionKeyRow collection = new CodecCollectionKeyRow();
+        collection.setId(List.of(255L));
+        assertArrayEquals(Bytes.toBytes("[255]"), AnyPut.create(collection).getRow());
+        assertEquals(collection.getId(), roundTrip(collection, CodecCollectionKeyRow.class).getId());
+    }
+
+    @Test
+    void rowKeyOfAnUntypedJsonValueIsReadAsAMap() {
+        final JsonKeyRow row = new JsonKeyRow();
+        row.setId(Map.of("a", 1));
+        assertArrayEquals(Bytes.toBytes("{\"a\": 1}"), AnyPut.create(row).getRow());
+        assertEquals(row.getId(), roundTrip(row, JsonKeyRow.class).getId());
+    }
+
+    @Test
+    void rowKeyOfAClassThatOnlyItsCodecCanCreateIsReadWithThatCodec() {
+        final CodecOnlyKeyRow row = new CodecOnlyKeyRow();
+        row.setId(new Token(new StringBuilder("abc")));
+        assertArrayEquals(Bytes.toBytes("abc"), AnyPut.create(row).getRow());
+        assertEquals("abc", roundTrip(row, CodecOnlyKeyRow.class).getId().toString());
+    }
+
     private static <T> T roundTrip(final T input, final Class<T> type) {
         final AnyPut put = AnyPut.create(input);
         final T read = HBaseExecutor.toEntity(result(put), type);
@@ -652,6 +707,167 @@ class HBaseRowKeyIdentityTest {
     public static class Marked {
         @ColumnFamily("f")
         public String marker = "present";
+    }
+
+    private static final String NESTED_CODEC = "HBaseRowKeyIdentityTestHexList";
+
+    public static class CodecKeyRow extends Marked {
+        @Id
+        @Type(clazz = HexLongType.class)
+        private Long id;
+
+        public Long getId() {
+            return id;
+        }
+
+        public void setId(final Long id) {
+            this.id = id;
+        }
+    }
+
+    public static class CodecListKeyRow extends Marked {
+        @Id
+        @Type(clazz = HexListType.class)
+        private List<Long> id;
+
+        public List<Long> getId() {
+            return id;
+        }
+
+        public void setId(final List<Long> id) {
+            this.id = id;
+        }
+    }
+
+    public static class CodecCollectionKeyRow extends Marked {
+        @Id
+        @Type(clazz = HexListType.class)
+        private Collection<Long> id;
+
+        public Collection<Long> getId() {
+            return id;
+        }
+
+        public void setId(final Collection<Long> id) {
+            this.id = id;
+        }
+    }
+
+    public static class WrappedCodecKeyRow extends Marked {
+        @Id
+        @Type(name = "java.util.Optional<" + NESTED_CODEC + ">")
+        private Optional<List<Long>> id;
+
+        public Optional<List<Long>> getId() {
+            return id;
+        }
+
+        public void setId(final Optional<List<Long>> id) {
+            this.id = id;
+        }
+    }
+
+    public static class MappedCodecKeyRow extends Marked {
+        @Id
+        @Type(name = "Map<String, " + NESTED_CODEC + ">")
+        private Map<String, List<Long>> id;
+
+        public Map<String, List<Long>> getId() {
+            return id;
+        }
+
+        public void setId(final Map<String, List<Long>> id) {
+            this.id = id;
+        }
+    }
+
+    public static class JsonKeyRow extends Marked {
+        @Id
+        @Type(name = "JSON<Object>")
+        private Object id;
+
+        public Object getId() {
+            return id;
+        }
+
+        public void setId(final Object id) {
+            this.id = id;
+        }
+    }
+
+    public static class CodecOnlyKeyRow extends Marked {
+        @Id
+        @Type(clazz = TokenType.class)
+        private Token id;
+
+        public Token getId() {
+            return id;
+        }
+
+        public void setId(final Token id) {
+            this.id = id;
+        }
+    }
+
+    /** Has no constructor or factory that a default codec could use. */
+    public static class Token {
+        private final String text;
+
+        public Token(final StringBuilder text) {
+            this.text = text.toString();
+        }
+
+        @Override
+        public String toString() {
+            return text;
+        }
+    }
+
+    public static class TokenType extends AbstractType<Token> {
+        public TokenType() {
+            super("HBaseTestToken");
+        }
+
+        @Override
+        public Class<Token> javaType() {
+            return Token.class;
+        }
+
+        @Override
+        public String stringOf(final Token value) {
+            return value == null ? null : value.toString();
+        }
+
+        @Override
+        public Token valueOf(final String text) {
+            return text == null ? null : new Token(new StringBuilder(text));
+        }
+    }
+
+    public static class HexListType extends AbstractType<List<Long>> {
+        public HexListType() {
+            this("HBaseTestHexList");
+        }
+
+        HexListType(final String name) {
+            super(name);
+        }
+
+        @Override
+        @SuppressWarnings({ "unchecked", "rawtypes" })
+        public Class<List<Long>> javaType() {
+            return (Class) List.class;
+        }
+
+        @Override
+        public String stringOf(final List<Long> value) {
+            return value == null ? null : value.stream().map(Long::toHexString).collect(Collectors.joining(","));
+        }
+
+        @Override
+        public List<Long> valueOf(final String text) {
+            return text == null ? null : Arrays.stream(text.split(",")).map(hex -> Long.valueOf(hex, 16)).toList();
+        }
     }
 
     public static class NumberListRow extends Marked {

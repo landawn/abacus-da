@@ -28,6 +28,7 @@ import org.apache.hadoop.hbase.util.Bytes;
 
 import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.da.hbase.annotation.ColumnFamily;
+import com.landawn.abacus.type.AbstractType;
 import com.landawn.abacus.util.HBaseColumn;
 
 import lombok.AllArgsConstructor;
@@ -40,6 +41,32 @@ import lombok.NoArgsConstructor;
 final class HBaseTestFixtures {
 
     private HBaseTestFixtures() {
+    }
+
+    /** A property codec whose text differs from the plain text of the value: {@code 255} is {@code "ff"}. */
+    public static class HexLongType extends AbstractType<Long> {
+        public HexLongType() {
+            this("HBaseTestHexLong");
+        }
+
+        HexLongType(final String name) {
+            super(name);
+        }
+
+        @Override
+        public Class<Long> javaType() {
+            return Long.class;
+        }
+
+        @Override
+        public String stringOf(final Long value) {
+            return value == null ? null : Long.toHexString(value);
+        }
+
+        @Override
+        public Long valueOf(final String text) {
+            return text == null || text.isEmpty() ? null : Long.valueOf(text, 16);
+        }
     }
 
     static HBaseExecutor executorFor(final Table table) throws IOException {

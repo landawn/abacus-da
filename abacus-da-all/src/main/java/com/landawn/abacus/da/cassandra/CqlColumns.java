@@ -210,7 +210,9 @@ final class CqlColumns {
         for (final RecordComponent component : bean.clazz.getRecordComponents()) {
             final String name = component.getName();
             final PropInfo prop = bean.getPropInfo(name);
-            if (prop != null && (!name.equals(prop.name) || prop.field != null && !name.equals(prop.field.getName()))) {
+            // A matching accessor alone is insufficient. With FirstName followed by firstName the
+            // second property can lose its backing field and therefore its @Column mapping.
+            if (prop != null && (!name.equals(prop.name) || prop.field == null || !name.equals(prop.field.getName()))) {
                 throw new IllegalArgumentException("Record component '" + name + "' does not have a distinct property in " + bean.clazz.getName());
             }
         }

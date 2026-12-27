@@ -2396,7 +2396,8 @@ public final class MongoCollectionExecutor {
      *        {@code Projections.fields(Projections.include("v"), Projections.excludeId())} gives the column {@code v}); a returned document
      *        that holds two or more fields (including {@code _id}) or a field other than the one column's, returned documents none of which
      *        holds a field, or a value that cannot be converted to it, make the publisher signal an {@link IllegalArgumentException} once
-     *        the documents are fetched
+     *        the documents are fetched. So do, for a Map or {@link Document} class, returned documents none of which holds a field (a
+     *        projection that excludes {@code _id} leaves an empty document for a match that has none of the projected fields)
      * @return a Mono that emits a Dataset with projected and sorted typed rows; when no document matches the Dataset is empty and
      *         has no columns, since the field names inside a {@code Bson} projection are not known (use
      *         {@link #query(Collection, Bson, Bson, Class)} to keep the selected columns)
@@ -2415,7 +2416,7 @@ public final class MongoCollectionExecutor {
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * Bson projection = Projections.fields(Projections.include("name"), Projections.computed("total", "$sum"));
+     * Bson projection = Projections.fields(Projections.include("name"), Projections.computed("total", new Document("$sum", "$items.price")));
      * Mono<Dataset> analysis = executor.query(projection, filter, sort, 0, 100, Report.class);
      * }</pre>
      *
@@ -2434,7 +2435,9 @@ public final class MongoCollectionExecutor {
      *        that holds two or more fields (including {@code _id}) or a field other than the one column's, returned documents none of which
      *        holds a field, or a value that cannot be converted to it, make the publisher signal an {@link IllegalArgumentException} once
      *        the documents are fetched, unlike the single-selected-field case of {@link #query(Collection, Bson, Bson, int, int, Class)},
-     *        which reads only the selected field
+     *        which reads only the selected field. For a Map or {@link Document} class, returned documents none of which holds a field (a
+     *        projection that excludes {@code _id} leaves an empty document for a match that has none of the projected fields) make the
+     *        publisher signal an {@link IllegalArgumentException} too
      * @return a Mono that emits a Dataset with all specified constraints applied; when no document matches the Dataset is empty
      *         and has no columns, since the field names inside a {@code Bson} projection are not known (use
      *         {@link #query(Collection, Bson, Bson, int, int, Class)} to keep the selected columns)

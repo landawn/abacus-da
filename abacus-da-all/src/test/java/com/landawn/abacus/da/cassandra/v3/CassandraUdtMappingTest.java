@@ -1136,6 +1136,38 @@ public class CassandraUdtMappingTest extends TestBase {
     }
 
     @Test
+    void aWrongFirstMemberOfACollectionFieldNamesTheFieldAndTheParameter() {
+        final CodecRegistry registry = new CodecRegistry();
+        final UserType holder = userType(registry, "holder", "lst", DataType.list(DataType.cint(), true), "mp",
+                DataType.map(DataType.text(), DataType.cint(), true), "st", DataType.set(DataType.text(), true), "maps",
+                DataType.list(DataType.map(DataType.text(), DataType.cint(), true), true));
+
+        try (Fixture fixture = Fixture.of(registry, holder)) {
+            for (final Map<String, ?> value : List.of(Map.of("lst", List.of(1L)), Map.of("mp", Map.of("a", 1L)), Map.of("st", Set.of(1)),
+                    Map.of("maps", List.of(Map.of("a", 1L))))) {
+                assertFieldPathNamed(assertThrows(CodecNotFoundException.class, () -> fixture.bind(POSITIONAL, value, 1)), value.keySet().iterator().next());
+            }
+
+            // Members that fit are written, and a null member keeps the driver's own error.
+            fixture.bind(POSITIONAL, mapOf("lst", List.of(1, 2), "mp", Map.of("a", 1), "st", Set.of("x")), 1);
+            final UDTValue written = (UDTValue) registry.codecFor(holder).deserialize(fixture.encoded[0], ProtocolVersion.V4);
+            assertEquals(List.of(1, 2), written.getList("lst", Integer.class));
+            assertEquals(Map.of("a", 1), written.getMap("mp", String.class, Integer.class));
+            assertEquals(Set.of("x"), written.getSet("st", String.class));
+            assertEquals("Collection elements cannot be null",
+                    assertThrows(NullPointerException.class, () -> fixture.bind(POSITIONAL, mapOf("lst", Arrays.asList((Object) null)), 1)).getMessage());
+            assertEquals("Map keys cannot be null",
+                    assertThrows(NullPointerException.class, () -> fixture.bind(POSITIONAL, mapOf("mp", java.util.Collections.singletonMap(null, 1)), 1))
+                            .getMessage());
+            assertEquals("Map values cannot be null",
+                    assertThrows(NullPointerException.class, () -> fixture.bind(POSITIONAL, mapOf("mp", java.util.Collections.singletonMap("a", null)), 1))
+                            .getMessage());
+            assertEquals("Map keys cannot be null", assertThrows(NullPointerException.class,
+                    () -> fixture.bind(POSITIONAL, mapOf("maps", List.of(java.util.Collections.singletonMap(null, 1))), 1)).getMessage());
+        }
+    }
+
+    @Test
     void nestedUdtFieldsRejectCyclesAndAcceptWrappedValues() {
         final Holder<Object> cycle = new Holder<>();
         cycle.setValue(cycle);

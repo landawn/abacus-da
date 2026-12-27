@@ -1694,12 +1694,15 @@ public class Neo4jFiltersTest {
         assertThrows(UnsupportedOperationException.class, () -> withUnion.count(NarrowedDomain.Invites.class,
                 new Filters(narrowedPath("from", NarrowedDomain.Society.class, "founder")).and(narrowedDirect("from", NarrowedDomain.Party.class))));
 
-        // Even a direct filter of the same unlabelled abstract type cannot supply a label for either endpoint.
+        // Another path cannot supply a label for either endpoint if its type has none, even if only that type has the relationship.
+        final Neo4jExecutor withOrder = narrowedExecutor(NarrowedDomain.Company.class, NarrowedDomain.Party.class, NarrowedDomain.Society.class,
+                NarrowedDomain.Guild.class, NarrowedDomain.Union.class, NarrowedDomain.Order.class, NarrowedDomain.Lodge.class, NarrowedDomain.Invites.class);
         for (final String endpoint : List.of("from", "to")) {
-            final UnsupportedOperationException sameUnlabelled = assertThrows(UnsupportedOperationException.class, () -> withUnion.count(
-                    NarrowedDomain.Invites.class,
-                    new Filters(narrowedPath(endpoint, NarrowedDomain.Society.class, "founder")).and(narrowedDirect(endpoint, NarrowedDomain.Society.class))));
-            assertTrue(sameUnlabelled.getMessage().contains("an unlabelled type"), sameUnlabelled::getMessage);
+            countCaptured(withOrder, NarrowedDomain.Invites.class, List.of(narrowedPath(endpoint, NarrowedDomain.Order.class, "patron")));
+            final UnsupportedOperationException bothUnlabelled = assertThrows(UnsupportedOperationException.class,
+                    () -> withOrder.count(NarrowedDomain.Invites.class, new Filters(narrowedPath(endpoint, NarrowedDomain.Society.class, "founder"))
+                            .and(narrowedPath(endpoint, NarrowedDomain.Order.class, "patron"))));
+            assertTrue(bothUnlabelled.getMessage().contains("an unlabelled type"), bothUnlabelled::getMessage);
         }
     }
 
@@ -1821,14 +1824,129 @@ public class Neo4jFiltersTest {
                 NarrowedDomain.Guild.class, NarrowedDomain.Union.class, NarrowedDomain.Invites.class);
         for (final String endpoint : List.of("from", "to")) {
             for (final boolean unlabelledFirst : List.of(true, false)) {
-                final Filter first = narrowedDirect(endpoint, unlabelledFirst ? NarrowedDomain.Society.class : NarrowedDomain.Union.class);
-                final Filter second = narrowedDirect(endpoint, unlabelledFirst ? NarrowedDomain.Union.class : NarrowedDomain.Society.class);
-                final Filters alternatives = new Filters(first).or(second);
-                assertThrows(UnsupportedOperationException.class, () -> executor.count(NarrowedDomain.Invites.class, alternatives));
-                assertThrows(UnsupportedOperationException.class, () -> executor.loadAll(NarrowedDomain.Invites.class, alternatives));
+                for (final BooleanOperator operator : List.of(BooleanOperator.AND, BooleanOperator.OR)) {
+                    final Filter unlabelled = narrowedPath(endpoint, NarrowedDomain.Society.class, "founder");
+                    final Filter labelled = narrowedDirect(endpoint, NarrowedDomain.Union.class);
+                    final Filter second = unlabelledFirst ? labelled : unlabelled;
+                    second.setBooleanOperator(operator);
+                    final Filters filters = new Filters(unlabelledFirst ? unlabelled : labelled).add(second);
+                    for (final Executable call : List.<Executable> of(() -> executor.count(NarrowedDomain.Invites.class, filters),
+                            () -> executor.loadAll(NarrowedDomain.Invites.class, filters))) {
+                        final String message = assertThrows(UnsupportedOperationException.class, call).getMessage();
+                        assertTrue(message.contains("multiple labels on the same relationship endpoint"), message);
+                    }
+                }
             }
         }
         assertTrue(countStatements.isEmpty() && loadStatements.isEmpty());
+    }
+
+    @Test
+    public void filterOnUnlabelledTypeIsRejectedBeforeDispatch() {
+        captureLoadQueries();
+        final Neo4jExecutor executor = registryExecutor();
+        final Class<?> society = NarrowedDomain.Society.class;
+
+        assertUnlabelledTypeRejected(executor, NarrowedDomain.Entry.class, narrowedDirect("to", society), society);
+        assertUnlabelledTypeRejected(executor, NarrowedDomain.Entry.class, narrowedPath(step("to", society)), society);
+        assertUnlabelledTypeRejected(executor, NarrowedDomain.Registry.class, narrowedDirect("societies", society), society);
+        assertUnlabelledTypeRejected(executor, NarrowedDomain.Registry.class, narrowedPath(step("societies", society)), society);
+        assertUnlabelledTypeRejected(executor, NarrowedDomain.Audit.class, narrowedDirect("from", NarrowedDomain.Listed.class), NarrowedDomain.Listed.class);
+        assertTrue(countStatements.isEmpty() && loadStatements.isEmpty());
+
+        countCaptured(executor, NarrowedDomain.Registry.class, List.of(narrowedDirect("societies", NarrowedDomain.Guild.class)));
+    }
+
+    @Test
+    public void pathThroughUnlabelledTypeIsRejectedBeforeDispatch() {
+        captureLoadQueries();
+        final Neo4jExecutor executor = registryExecutor();
+        for (final Class<?> target : List.of(NarrowedDomain.Registry.class, NarrowedDomain.Audit.class)) {
+            for (final Filter filter : pathsThrough(NarrowedDomain.Society.class, target)) {
+                assertUnlabelledTypeRejected(executor, target, filter, NarrowedDomain.Society.class);
+            }
+        }
+        assertTrue(countStatements.isEmpty() && loadStatements.isEmpty());
+
+        for (final Class<?> target : List.of(NarrowedDomain.Registry.class, NarrowedDomain.Audit.class)) {
+            for (final Filter filter : pathsThrough(NarrowedDomain.Guild.class, target)) {
+                final String statement = countQuery(executor, target, List.of(filter));
+                assertTrue(statement.contains("->(:`Guild`)-[:`FOUNDED_IN`]->(m0)"), statement);
+            }
+        }
+        // OGM drops the first step of a path on a relationship entity, so it needs no label.
+        assertTrue(countQuery(executor, NarrowedDomain.Entry.class, List.of(narrowedPath("to", NarrowedDomain.Society.class, "founder")))
+                .contains("MATCH (n)-[:`FOUNDED_IN`]->(m0)"));
+    }
+
+    /** Paths with {@code type} as an inner step, directly and through a relationship entity. */
+    private static List<Filter> pathsThrough(final Class<?> type, final Class<?> target) {
+        final List<Filter.NestedPathSegment> first = target == NarrowedDomain.Audit.class ? List.of(step("to", NarrowedDomain.Registry.class)) : List.of();
+        final List<Filter.NestedPathSegment> last = List.of(step("founder", NarrowedDomain.Company.class));
+
+        return Stream.of(List.of(step("societies", type)), List.of(step("entries", NarrowedDomain.Entry.class), step("to", type)))
+                .map(inner -> narrowedPath(Stream.of(first, inner, last).flatMap(List::stream).toArray(Filter.NestedPathSegment[]::new)))
+                .toList();
+    }
+
+    private Neo4jExecutor registryExecutor() {
+        return narrowedExecutor(NarrowedDomain.Company.class, NarrowedDomain.Party.class, NarrowedDomain.Society.class, NarrowedDomain.Guild.class,
+                NarrowedDomain.Listed.class, NarrowedDomain.Registry.class, NarrowedDomain.Entry.class, NarrowedDomain.Audit.class);
+    }
+
+    private static void assertUnlabelledTypeRejected(final Neo4jExecutor executor, final Class<?> target, final Filter filter, final Class<?> unlabelled) {
+        for (final Executable call : List.<Executable> of(() -> executor.count(target, List.of(filter)), () -> executor.loadAll(target, filter),
+                () -> executor.loadAll(target, new Filters(filter)))) {
+            final String message = assertThrows(UnsupportedOperationException.class, call).getMessage();
+            assertTrue(message.endsWith("an unlabelled type: " + unlabelled.getName()), message);
+        }
+    }
+
+    @Test
+    public void disjunctionAcrossEndpointsRejectsNarrowerTypeThatAnAlternativeDoesNotFilter() {
+        final Neo4jExecutor executor = narrowedExecutor(NarrowedDomain.Company.class, NarrowedDomain.Person.class, NarrowedDomain.Employee.class,
+                NarrowedDomain.Contractor.class, NarrowedDomain.Knows.class, NarrowedDomain.Mentors.class);
+        final Class<?> employee = NarrowedDomain.Employee.class;
+
+        for (final Filters filters : List.of(new Filters(narrowedDirect("from", employee)).or(narrowedDirect("to", employee)),
+                new Filters(narrowedDirect("from", employee)).or(narrowedPath(step("to", employee))),
+                new Filters(narrowedDirect("to", employee)).or(narrowedDirect("from", employee)),
+                new Filters(narrowedDirect("from", employee)).and(narrowedDirect("to", employee)).or(narrowedDirect("from", employee)),
+                new Filters(narrowedDirect("to", employee)).or(narrowedDirect("from", employee)).and(narrowedDirect("to", employee)))) {
+            assertThrows(UnsupportedOperationException.class, () -> executor.count(NarrowedDomain.Knows.class, filters));
+            assertThrows(UnsupportedOperationException.class, () -> executor.loadAll(NarrowedDomain.Knows.class, filters));
+        }
+        // The type is narrower at the start only, which the second alternative does not filter.
+        assertThrows(UnsupportedOperationException.class,
+                () -> executor.count(NarrowedDomain.Mentors.class, new Filters(narrowedDirect("from", employee)).or(narrowedDirect("to", employee))));
+        assertTrue(countStatements.isEmpty() && loadStatements.isEmpty());
+    }
+
+    @Test
+    public void disjunctionAcrossEndpointsIsSentWhenLabelsExcludeNoAlternative() {
+        final Class<?> person = NarrowedDomain.Person.class;
+        final Class<?> employee = NarrowedDomain.Employee.class;
+        final Neo4jExecutor executor = narrowedExecutor(NarrowedDomain.Company.class, person, employee, NarrowedDomain.Contractor.class,
+                NarrowedDomain.Knows.class, NarrowedDomain.Mentors.class);
+
+        // The declared types.
+        assertTrue(countQuery(executor, NarrowedDomain.Knows.class, new Filters(narrowedDirect("from", person)).or(narrowedDirect("to", person)))
+                .startsWith("MATCH (n:`Person`)-[r0:`KNOWS`]->(m:`Person`) WHERE ( n.`name` = $`from_name_0` OR m.`name` = $`to_name_1` )"));
+        // One endpoint only.
+        assertTrue(countQuery(executor, NarrowedDomain.Knows.class, new Filters(narrowedDirect("from", employee)).or(narrowedDirect("from", employee)))
+                .startsWith("MATCH (n:`Employee`)-[r0:`KNOWS`]->(m) WHERE ( n.`name` = $`from_name_0` OR n.`name` = $`from_name_1` )"));
+        // Every alternative filters the endpoint with the narrower type.
+        assertTrue(countQuery(executor, NarrowedDomain.Mentors.class,
+                new Filters(narrowedDirect("from", employee)).and(narrowedDirect("to", employee)).or(narrowedDirect("from", employee)))
+                        .startsWith("MATCH (n:`Employee`)-[r0:`MENTORS`]->(m:`Employee`) WHERE ( n.`name` = $`from_name_0` OR n.`name` ="));
+
+        // A subclass that has just the label of its superclass, and the only class that implements the declared interface.
+        final Class<?> vip = NarrowedDomain.Vip.class;
+        final Neo4jExecutor sharedLabel = narrowedExecutor(NarrowedDomain.Company.class, person, employee, vip, NarrowedDomain.Knows.class);
+        countCaptured(sharedLabel, NarrowedDomain.Knows.class, new Filters(narrowedDirect("from", vip)).or(narrowedDirect("to", vip)));
+        final Class<?> club = NarrowedDomain.Club.class;
+        final Neo4jExecutor soleClub = narrowedExecutor(NarrowedDomain.Company.class, NarrowedDomain.Party.class, club, NarrowedDomain.Invites.class);
+        countCaptured(soleClub, NarrowedDomain.Invites.class, new Filters(narrowedDirect("from", club)).or(narrowedDirect("to", club)));
     }
 
     @Test
@@ -2813,9 +2931,17 @@ public class Neo4jFiltersTest {
     }
 
     private static Filter narrowedPath(final String endpoint, final Class<?> type, final String field, final Class<?> target) {
+        return narrowedPath(step(endpoint, type), step(field, target));
+    }
+
+    private static Filter narrowedPath(final Filter.NestedPathSegment... steps) {
         final Filter filter = new Filter("name", ComparisonOperator.EQUALS, "x");
-        filter.setNestedPath(new Filter.NestedPathSegment(endpoint, type), new Filter.NestedPathSegment(field, target));
+        filter.setNestedPath(steps);
         return filter;
+    }
+
+    private static Filter.NestedPathSegment step(final String field, final Class<?> type) {
+        return new Filter.NestedPathSegment(field, type);
     }
 
     private static Filter narrowedDirect(final String endpoint, final Class<?> type) {
@@ -3140,6 +3266,66 @@ public class Neo4jFiltersTest {
             Person from;
             @EndNode
             Person to;
+        }
+
+        @RelationshipEntity(type = "MENTORS")
+        public static class Mentors {
+            @Id
+            @GeneratedValue
+            Long id;
+            @StartNode
+            Person from;
+            @EndNode
+            Employee to;
+        }
+
+        public abstract static class Order implements Party {
+            @Id
+            @GeneratedValue
+            Long id;
+            @Relationship(type = "FUNDED_BY")
+            Company patron;
+        }
+
+        @NodeEntity(label = "Lodge")
+        public static class Lodge extends Order {
+        }
+
+        public interface Listed {
+        }
+
+        @NodeEntity(label = "Registry")
+        public static class Registry implements Listed {
+            @Id
+            @GeneratedValue
+            Long id;
+            String name;
+            @Relationship(type = "LISTS")
+            List<Society> societies;
+            @Relationship(type = "ENTERED")
+            List<Entry> entries;
+        }
+
+        @RelationshipEntity(type = "ENTERED")
+        public static class Entry {
+            @Id
+            @GeneratedValue
+            Long id;
+            @StartNode
+            Registry from;
+            @EndNode
+            Society to;
+        }
+
+        @RelationshipEntity(type = "AUDITED")
+        public static class Audit {
+            @Id
+            @GeneratedValue
+            Long id;
+            @StartNode
+            Listed from;
+            @EndNode
+            Registry to;
         }
 
         @NodeEntity(label = "Worker")

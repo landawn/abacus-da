@@ -27,6 +27,7 @@ import org.bson.codecs.DecoderContext;
 import org.junit.jupiter.api.Test;
 
 import com.landawn.abacus.annotation.JsonXmlField;
+import com.landawn.abacus.annotation.Type;
 import com.mongodb.client.MongoIterable;
 
 /**
@@ -37,6 +38,9 @@ import com.mongodb.client.MongoIterable;
  */
 @SuppressWarnings({ "serial", "rawtypes", "unchecked" })
 public class MongoDBBaseBoundContainerTypeTest {
+    // The bean parser expands an unannotated property eagerly. A shallow descriptor lets MongoDBBase
+    // resolve one collection layer at a time, including graphs deeper than the metadata depth limit.
+    private static final String TYPES = "com.landawn.abacus.da.mongodb.MongoDBBaseBoundContainerTypeTest$";
 
     // ---------------------------------------------------------------- fixtures: generic classes fixing their types themselves
 
@@ -700,6 +704,7 @@ public class MongoDBBaseBoundContainerTypeTest {
         private Map<String, List<Long>> byName;
         private Nested<Long> nested;
         private Outer<Long>.Rows rows;
+        @Type(TYPES + "Node$Children<Object>")
         private Node<Long>.Children kids;
 
         public Fixed getRawFixed() {
@@ -1425,10 +1430,13 @@ public class MongoDBBaseBoundContainerTypeTest {
     }
 
     public static class ChainBean {
+        @Type(TYPES + "C01<Object>")
         private C01 chain;
+        @Type(TYPES + "C06<Object>")
         private C06 chain65;
         private Rec rec;
         private Grows grows;
+        @Type(TYPES + "Grows<Object>")
         private Grows<Long> longGrows;
 
         public C01 getChain() {
@@ -1603,9 +1611,9 @@ public class MongoDBBaseBoundContainerTypeTest {
         }
     }
 
-    // ---------------------------------------------------------------- types a Type cannot express, bounded type parameters
+    // ---------------------------------------------------------------- inherited container layouts and bounded type parameters
 
-    /** A map class with one type parameter: a map Type takes two type arguments or none, so Attrs&lt;Long&gt; is no Type. */
+    /** A one-parameter map with a fixed key type. */
     public static class Attrs<V> extends HashMap<String, V> {
     }
 
@@ -1615,7 +1623,7 @@ public class MongoDBBaseBoundContainerTypeTest {
     public static class GenRows<T> extends ArrayList<Attrs<T>> {
     }
 
-    /** A collection class with two type parameters: no Type either. */
+    /** A two-parameter collection that uses only the first argument as its element type. */
     public static class Tagged<A, B> extends ArrayList<A> {
     }
 
@@ -1638,14 +1646,11 @@ public class MongoDBBaseBoundContainerTypeTest {
     }
 
     /**
-     * A container class whose template names a type no Type expresses (a map class with one type parameter as its element
-     * type, a collection class with two) binds nothing for that position: a bean or record with a property of such a class is
-     * read, whether the document holds the property or not, its elements kept as decoded; so are the class as a row or target
-     * class and its generic form (failed before this change: computing what the class binds threw "Incorrect type parameters
-     * ... Map Type can only have zero or two type parameters", for every bean with such a property and on every document).
+     * A one-parameter map and a two-parameter collection expose their inherited arguments in abacus-common 8.3.7.
+     * A bound value is converted in every position, while an open parameter keeps the decoded value.
      */
     @Test
-    public void containerClass_whoseTemplateNoTypeExpresses_bindsNothingAndNeverFailsARead() {
+    public void containerClassesWithDifferentParameterCounts_useTheirInheritedArguments() {
         final Document attrs = new Document("k", 1);
         final AttrBean absent = MongoDBBase.toEntity(new Document("name", "n"), AttrBean.class);
         final AttrBean present = MongoDBBase.toEntity(new Document("name", "n").append("rows", List.of(attrs))
@@ -1656,15 +1661,15 @@ public class MongoDBBaseBoundContainerTypeTest {
         final AttrRecord fullRecord = MongoDBBase.toEntity(new Document("name", "n").append("rows", List.of(attrs)), AttrRecord.class);
 
         assertAll(() -> assertEquals("n", absent.getName()), () -> assertEquals(null, absent.getRows()), () -> assertEquals("n", present.getName()),
-                () -> assertInstanceOf(AttrRows.class, present.getRows()), () -> assertEquals("L[M{String:k=Integer:1}]", shapeOf(present.getRows())),
+                () -> assertInstanceOf(AttrRows.class, present.getRows()), () -> assertEquals("L[M{String:k=Long:1}]", shapeOf(present.getRows())),
                 () -> assertEquals("L[L[String:a]]", shapeOf(present.getTagged())), () -> assertEquals("L[M{String:k=Integer:1}]", shapeOf(present.getGen())),
-                () -> assertEquals("L[M{String:k=Integer:1}]", shapeOf(present.getLongGen())), () -> assertEquals("n", record.name()),
-                () -> assertEquals("L[M{String:k=Integer:1}]", shapeOf(fullRecord.rows())),
+                () -> assertEquals("L[M{String:k=Long:1}]", shapeOf(present.getLongGen())), () -> assertEquals("n", record.name()),
+                () -> assertEquals("L[M{String:k=Long:1}]", shapeOf(fullRecord.rows())),
                 () -> assertEquals("L[]", shapeOf(() -> MongoDBBase.convertBsonValue(List.of(), GenRows.class))),
                 () -> assertEquals("L[M{String:k=Integer:1}]", shapeOf(() -> MongoDBBase.convertBsonValue(List.of(attrs), GenRows.class))),
                 () -> assertEquals("L[M{String:k=Integer:1}]", shapeOf(() -> MongoDBBase.readRow(new Document("a", attrs), GenRows.class))),
-                () -> assertEquals("L[M{String:k=Integer:1}]", shapeOf(() -> MongoDBBase.readRow(new Document("a", attrs), AttrRows.class))),
-                () -> assertEquals("L[L[M{String:k=Integer:1}]]",
+                () -> assertEquals("L[M{String:k=Long:1}]", shapeOf(() -> MongoDBBase.readRow(new Document("a", attrs), AttrRows.class))),
+                () -> assertEquals("L[L[M{String:k=Long:1}]]",
                         shapeOf(() -> MongoDBBase.toList(iterable(List.of(new Document("a", List.of(attrs)))), AttrRows.class))),
                 () -> assertEquals("L[]", shapeOf(() -> MongoDBBase.convertBsonValue(List.of(), Grows2.class))),
                 () -> assertEquals("L[L[]]", shapeOf(() -> MongoDBBase.convertBsonValue(List.of(List.of()), Grows2.class))));
@@ -1726,7 +1731,7 @@ public class MongoDBBaseBoundContainerTypeTest {
     public static class EnumMaps<E extends Enum<E>> extends ArrayList<Map<String, E>> {
     }
 
-    /** A list of a type no Type expresses (a map class with one type parameter). */
+    /** A nested collection of a one-parameter map. */
     public static class AttrLists extends ArrayList<List<Attrs<Long>>> {
     }
 
@@ -1736,6 +1741,7 @@ public class MongoDBBaseBoundContainerTypeTest {
     @lombok.Data
     public static class LeafBean {
         private Enums enums;
+        @Type(TYPES + "EnumLists<String, List<Object>>")
         private EnumLists enumLists;
         private EnumMaps enumMaps;
         private Cmp cmp;
@@ -1744,13 +1750,24 @@ public class MongoDBBaseBoundContainerTypeTest {
         private ObjLists objLists;
     }
 
+    public record RecursiveDeclaration(Grows<Long> values) {
+    }
+
+    @Test
+    public void recursiveParameterizedBeanMetadataRequiresAShallowDescriptor() {
+        // A nonempty scalar is rejected by the adapter even with a descriptor. This exception comes
+        // earlier, while resolving the declaration, and applies even to an empty input array.
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> MongoDBBase.toEntity(new Document("values", List.of()), RecursiveDeclaration.class));
+        assertTrue(failure.getMessage().contains("Recursive container declaration"), failure::getMessage);
+        assertTrue(((Grows<?>) chain("longGrows", List.of())).isEmpty());
+    }
+
     /**
      * A collection or map declared around a leaf type that is not resolved is still enforced: a single value where the list
      * is declared is wrapped, its leaf kept as decoded, and a value that is no document where a map is declared is rejected.
-     * For the List&lt;E&gt; values of a raw Enums&lt;E extends Enum&lt;E&gt;&gt; (read as its reference EnumLists does), a list of a type
-     * no Type expresses, a wildcard list and a list of Object (failed before this change for the first two: no Type is made
-     * of the class Enum itself, nor of a map class with one type parameter, and the whole position, list and all, was taken
-     * as unresolved, so {k: "RED"} kept the bare text where a list is declared).
+     * This applies to the List&lt;E&gt; values of a raw Enums&lt;E extends Enum&lt;E&gt;&gt;, a wildcard list and a list of Object.
+     * An explicit {@code Attrs<Long>} leaf enforces both its map shape and its value type.
      */
     @Test
     public void containerDeclaredAroundAnUnresolvedLeaf_stillWrapsASingleValueAndRejectsAnotherKind() {
@@ -1774,9 +1791,9 @@ public class MongoDBBaseBoundContainerTypeTest {
                 () -> assertTrue(shapeOf(() -> MongoDBBase.convertBsonValue(List.of(List.of(1)), EnumMaps.class)).startsWith("throws "),
                         "a list where a map is declared"),
                 () -> assertEquals("L[L[String:a], L[Integer:1]]", shapeOf(() -> property(LeafBean.class, "cmp", List.of("a", 1)))),
-                () -> assertEquals("L[L[M{String:k=Integer:1}], L[Integer:5]]", shapeOf(() -> property(LeafBean.class, "attrLists", List.of(attrs, 5)))),
-                () -> assertEquals("L[L[M{String:k=Integer:1}]]", shapeOf(() -> MongoDBBase.convertBsonValue(List.of(List.of(attrs)), AttrLists.class))),
-                () -> assertEquals("L[L[Integer:5]]", shapeOf(() -> MongoDBBase.readRow(new Document("a", 5), AttrLists.class))),
+                () -> assertTrue(shapeOf(() -> property(LeafBean.class, "attrLists", List.of(attrs, 5))).startsWith("throws ")),
+                () -> assertEquals("L[L[M{String:k=Long:1}]]", shapeOf(() -> MongoDBBase.convertBsonValue(List.of(List.of(attrs)), AttrLists.class))),
+                () -> assertTrue(shapeOf(() -> MongoDBBase.readRow(new Document("a", 5), AttrLists.class)).startsWith("throws ")),
                 () -> assertEquals("L[L[Integer:5], L[String:x]]", shapeOf(() -> property(LeafBean.class, "wildLists", List.of(5, List.of("x"))))),
                 () -> assertEquals("L[L[Integer:5]]", shapeOf(() -> property(LeafBean.class, "objLists", List.of(5)))),
                 () -> assertEquals("L[L[Integer:5]]", shapeOf(() -> property(LeafBean.class, "objLists", 5))));

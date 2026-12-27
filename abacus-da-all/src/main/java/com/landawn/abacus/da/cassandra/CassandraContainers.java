@@ -21,6 +21,7 @@ import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.WildcardType;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
@@ -41,7 +42,15 @@ import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.N;
 
-/** Shared conversions of collections and maps decoded by the Cassandra drivers. */
+/**
+ * Shared conversions of collections and maps decoded by the Cassandra drivers.
+ *
+ * <p>A recursive map class can be read directly even when its value uses different type arguments
+ * at each level. For example, a {@code Shift<K,V> extends LinkedHashMap<K,Shift<V,ByteBuffer>>}
+ * has binary keys at the third level. For a bean property declared as {@code Shift<String,String>},
+ * supply its type name explicitly with {@code @Type(name = "my.package.Shift<String, String>")}.
+ * Otherwise abacus-common 8.3.7 rejects the recursive declaration when resolving property metadata.</p>
+ */
 @Internal
 public final class CassandraContainers {
     // Native blob conversions consume the remaining bytes. The registered string codec
@@ -138,6 +147,30 @@ public final class CassandraContainers {
     }
 
     /**
+     * Rejects a blob among the elements of a collection or array that is about to be converted to a primitive array.
+     * Any other target or value is ignored.
+     *
+     * @param targetClass requested Java class
+     * @param value decoded collection or array, or any other value
+     * @throws IllegalArgumentException if {@code targetClass} is a primitive array and an element is a blob
+     */
+    public static void checkPrimitiveArrayElements(final Class<?> targetClass, final Object value) {
+        if (!targetClass.isArray() || !targetClass.getComponentType().isPrimitive()) {
+            return;
+        }
+
+        // N.convert reads the bytes before a buffer's position, usually none, so each blob would silently become 0.
+        final Collection<?> elements = value instanceof final Collection<?> collection ? collection
+                : value instanceof final Object[] array ? Arrays.asList(array) : List.of();
+
+        for (final Object element : elements) {
+            if (CassandraValues.unwrapBlob(element) instanceof final ByteBuffer buffer) {
+                CassandraValues.convertBlob(buffer, targetClass.getComponentType()); // throws: no primitive has a blob form
+            }
+        }
+    }
+
+    /**
      * Reads structured text using the full column or element type. Each decoded buffer receives its
      * final position before it becomes a map key or set member. A typed map or bean also accepts
      * field lists without surrounding braces, for example {@code data:QQ==,label:first}.
@@ -194,7 +227,7 @@ public final class CassandraContainers {
 
     /**
      * Reads JSON from a column requested by class, including an array in a single column.
-     * Beans, arrays and concrete collection and map subclasses follow the same rules as bean properties.
+     * Beans, arrays, {@code Iterable} and concrete collection and map subclasses follow the same rules as bean properties.
      *
      * @param targetClass requested column class
      * @param value driver value
@@ -206,7 +239,10 @@ public final class CassandraContainers {
         if (!(value instanceof final CharSequence text) || targetClass.isInstance(value)) {
             return NOT_A_WRAPPER;
         }
-        return isJsonContainer(text) ? readDeclaredText(N.typeOf(targetClass), text) : readShorthand(targetClass, text, READABLE_JSON);
+
+        // An Iterable has no type of its own that builds one: N.convert fails for it. Read plain text by its type too, as for a property.
+        return targetClass == Iterable.class || isJsonContainer(text) ? readDeclaredText(N.typeOf(targetClass), text)
+                : readShorthand(targetClass, text, READABLE_JSON);
     }
 
     /**

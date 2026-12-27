@@ -422,6 +422,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      * @param keyName the non-empty name of the key attribute (usually the partition key)
      * @param value the non-null, non-empty scalar key value; DynamoDB keys support String, Number,
      *              and binary values only.
+     *              {@code Boolean} values and non-finite numbers are rejected even inside nested wrappers or primitive optionals.
      *              A supplied {@link AttributeValue}, including one inside an {@code Optional}, {@code Nullable} or {@code Holder},
      *              is used directly and must set exactly one of {@code S}, {@code N} or {@code B} and no other member.
      * @return a Map containing the single key-value pair as AttributeValue, never null
@@ -1040,7 +1041,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
 
         // Unwrap value wrappers (Optional, Nullable, Holder) so wrapped collections, maps, non-byte arrays,
         // and booleans are rejected just like bare non-key values instead of being stringified into S keys.
-        final Object unwrapped = ValueWrappers.unwrap(value);
+        final Object unwrapped = unwrapKey(value);
         if (unwrapped != null) {
             N.checkArgument(
                     !(unwrapped instanceof Collection) && !(unwrapped instanceof Map) && (!unwrapped.getClass().isArray() || unwrapped instanceof byte[]),
@@ -1057,7 +1058,9 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
                 N.checkArgument(scalars == 1 && attrVal.bool() == null && attrVal.nul() == null && !attrVal.hasSs() && !attrVal.hasNs() && !attrVal.hasBs()
                         && !attrVal.hasL() && !attrVal.hasM(), "DynamoDB key attribute '%s' must contain exactly one S, N or B member", keyName);
             }
-            if (Strings.isNotEmpty(attrVal.s()) || isDecimalNumberText(attrVal.n()) || (attrVal.b() != null && attrVal.b().asByteArrayUnsafe().length > 0)) {
+            // A wrapped number is encoded as S. Reject non-finite numbers without rejecting the literal string "NaN".
+            if (Strings.isNotEmpty(attrVal.s()) && !(unwrapped instanceof Number && isNonFiniteNumberText(attrVal.s())) || isDecimalNumberText(attrVal.n())
+                    || (attrVal.b() != null && attrVal.b().asByteArrayUnsafe().length > 0)) {
                 return attrVal;
             }
         }
@@ -1561,9 +1564,10 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      * not match a typed container, an object array, or another parameterized type (for example an {@code M} or {@code BOOL} attribute
      * for a {@code List<Long>} property) is converted or rejected instead of being stored unconverted: a collection or array receives it
      * as its single element, read as the element type the way the JSON reader reads a value that is not an array, and other types read
-     * its JSON form through their codec. A binary value for a typed collection or object array becomes its single element when the
-     * elements are binary or untyped and supplies its byte values when they are other scalars, also in directly mapped beans; a binary
-     * value for a typed map, a pair or other parameterized type, or a collection of containers or beans is rejected.</p>
+     * its JSON form through their codec. A binary value for a collection, also a raw one, or an object array becomes its
+     * single element when the elements are binary or untyped and supplies its byte values when they are other scalars, also in
+     * directly mapped beans; a binary value for a typed map, a pair or other parameterized type, or a collection of containers or
+     * beans is rejected.</p>
      *
      * <p>Typed Optional, Nullable, and Holder properties retain their declared contents for native values and serialized text. A
      * {@code NULL} attribute for a Holder of another wrapper yields a Holder of the empty inner wrapper.
@@ -3340,8 +3344,8 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      * Lists items from the specified DynamoDB table using a QueryRequest.
      *
      * <p>This method performs a query operation using AWS SDK v2 and returns the results as a list
-     * of attribute maps. When the caller has not set {@code exclusiveStartKey} on the request, all
-     * pages are fetched and concatenated; if the caller did set {@code exclusiveStartKey}, only the
+     * of attribute maps. When the caller has not set a non-empty {@code exclusiveStartKey} on the request, all
+     * pages are fetched and concatenated; if the caller did set a non-empty {@code exclusiveStartKey}, only the
      * single page returned by DynamoDB is materialized.</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -3370,9 +3374,9 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      * Lists items from the specified DynamoDB table using a QueryRequest and converts the results to entities of the specified type.
      *
      * <p>This method performs a query operation using AWS SDK v2 and returns the results as a list of entities
-     * of the specified target class. If the query result is paginated and no exclusive start key was set on the
+     * of the specified target class. If the query result is paginated and no non-empty exclusive start key was set on the
      * request, this method automatically fetches and aggregates all remaining pages. When the caller has
-     * already set {@code exclusiveStartKey}, only the single returned page is materialized. Note that a
+     * already set a non-empty {@code exclusiveStartKey}, only the single returned page is materialized. Note that a
      * {@code limit} set on the request acts as a page size only - auto-pagination still fetches ALL
      * matching rows.</p>
      *
@@ -3441,9 +3445,9 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      *
      * <p>This method performs a query operation using AWS SDK v2 and returns the results as a Dataset.</p>
      *
-     * <p><b>Automatic pagination:</b> When the caller has not set {@code exclusiveStartKey} on the
+     * <p><b>Automatic pagination:</b> When the caller has not set a non-empty {@code exclusiveStartKey} on the
      * request, all pages are fetched and concatenated into the returned Dataset. If the caller did
-     * set {@code exclusiveStartKey}, only the single page returned by DynamoDB is materialized.</p>
+     * set a non-empty {@code exclusiveStartKey}, only the single page returned by DynamoDB is materialized.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -3554,7 +3558,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
      * {@code lastEvaluatedKey}, issuing additional Query calls on demand until DynamoDB stops
      * returning a continuation key, so it is suitable for arbitrarily large result sets. Unlike
      * {@link #list(QueryRequest, Class)} and {@link #query(QueryRequest, Class)}, which return a single page when the request
-     * sets {@code exclusiveStartKey}, the stream only starts from that key and still continues to the last page; a
+     * sets a non-empty {@code exclusiveStartKey}, the stream only starts from that key and still continues to the last page; a
      * {@code limit} on the request is the page size, not a cap on the streamed rows (use {@code Stream.limit} for that).</p>
      *
      * <p><b>Usage Examples:</b></p>
@@ -4510,7 +4514,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          *
          * <p>This method performs a query operation on the table using the provided query request
          * and converts the results to entity objects. Queries are efficient for retrieving multiple
-         * items with the same partition key. When the request has no {@code exclusiveStartKey}, all pages are
+         * items with the same partition key. When the request's {@code exclusiveStartKey} is missing or empty, all pages are
          * loaded into memory; a request that sets one materializes only the single page DynamoDB returns (see
          * {@link DynamoDBExecutor#list(QueryRequest, Class)}). If the request names no table, this mapper's table is used.</p>
          *
@@ -4541,7 +4545,7 @@ public final class DynamoDBExecutor extends DynamoDBExecutorBase implements Auto
          *
          * <p>This method provides query results in a Dataset format, which offers additional
          * functionality for data manipulation and analysis beyond a simple list. Pages are materialized as by
-         * {@link #list(QueryRequest)}: all of them when the request has no {@code exclusiveStartKey}, otherwise only the
+         * {@link #list(QueryRequest)}: all of them when the request's {@code exclusiveStartKey} is missing or empty, otherwise only the
          * single returned page. If the request names no table, this mapper's table is used.</p>
          *
          * <p><b>Usage Examples:</b></p>

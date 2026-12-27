@@ -15,6 +15,9 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.KeyValue;
@@ -55,7 +58,7 @@ import com.landawn.abacus.util.N;
 
 /**
  * Cross-adapter contract tests verifying that bounded generic bean declarations preserve their
- * declared upper bounds across JSON readers, MongoDB, BigQuery, Cassandra (drivers v4 and v3),
+ * declared upper bounds across JSON readers, DynamoDB, MongoDB, BigQuery, Cassandra (drivers v4 and v3),
  * and HBase.
  */
 public class BoundedBeanAdaptersContractTest {
@@ -75,6 +78,20 @@ public class BoundedBeanAdaptersContractTest {
                 MongoDBBase.toEntity(Document.parse(json), MapRow.class))) {
             assertEquals("ok", ((MapRow<?>) result).name);
         }
+    }
+
+    @Test
+    void rawEnumMetadataLookupDoesNotHideOtherBindingsOrEraseConcreteEnumTypes() throws Exception {
+        final var raw = N.typeOf(EnumRow.class);
+        final var rawInfo = ContainerTypes.beanInfo(raw);
+        assertEquals("numbers", DottedPaths.property(rawInfo, "numbers").name);
+        final EnumRow<?, ?> row = (EnumRow<?, ?>) TypedJson.readStored("{\"flags\":null,\"numbers\":[\"42\"]}", raw);
+        assertEquals(List.of(42L), row.numbers);
+
+        final var typed = com.landawn.abacus.type.Type.of(ConcreteEnumRow.class.getDeclaredField("value").getGenericType());
+        final EnumRow<?, ?> concrete = (EnumRow<?, ?>) TypedJson.readStored("{\"flags\":[\"READY\"],\"numbers\":[\"7\"]}", typed);
+        assertEquals(List.of(Flag.READY), concrete.flags);
+        assertEquals(List.of(7L), concrete.numbers);
     }
 
     @Test
@@ -186,6 +203,54 @@ public class BoundedBeanAdaptersContractTest {
     }
 
     @Test
+    @SuppressWarnings({ "deprecation", "rawtypes" })
+    void dottedColumnsFillTheSameMemberOfASetBoundedByARawSuperclass() {
+        final Map<String, software.amazon.awssdk.services.dynamodb.model.AttributeValue> item = new LinkedHashMap<>();
+        item.put("value.text", software.amazon.awssdk.services.dynamodb.model.AttributeValue.fromS("a"));
+        item.put("value.name", software.amazon.awssdk.services.dynamodb.model.AttributeValue.fromS("b"));
+        final Map<String, com.amazonaws.services.dynamodbv2.model.AttributeValue> v1Item = new LinkedHashMap<>();
+        v1Item.put("value.text", new com.amazonaws.services.dynamodbv2.model.AttributeValue("a"));
+        v1Item.put("value.name", new com.amazonaws.services.dynamodbv2.model.AttributeValue("b"));
+
+        final Document document = new Document("value.text", "a").append("value.name", "b");
+        final FieldList fields = FieldList.of(Field.of("value.text", StandardSQLTypeName.STRING), Field.of("value.name", StandardSQLTypeName.STRING));
+        final FieldValueList record = FieldValueList
+                .of(List.of(FieldValue.of(FieldValue.Attribute.PRIMITIVE, "a"), FieldValue.of(FieldValue.Attribute.PRIMITIVE, "b")), fields);
+
+        final Row row = mock(Row.class);
+        final ColumnDefinitions columns = mock(ColumnDefinitions.class);
+        final com.datastax.driver.core.Row v3Row = mock(com.datastax.driver.core.Row.class);
+        final com.datastax.driver.core.ColumnDefinitions v3Columns = mock(com.datastax.driver.core.ColumnDefinitions.class);
+        when(row.getColumnDefinitions()).thenReturn(columns);
+        when(columns.size()).thenReturn(2);
+        when(v3Row.getColumnDefinitions()).thenReturn(v3Columns);
+        when(v3Columns.size()).thenReturn(2);
+        for (int i = 0; i < 2; i++) {
+            final String name = i == 0 ? "value.text" : "value.name";
+            final String value = i == 0 ? "a" : "b";
+            final ColumnDefinition column = mock(ColumnDefinition.class);
+            when(column.getName()).thenReturn(CqlIdentifier.fromInternal(name));
+            when(column.getType()).thenReturn(DataTypes.TEXT);
+            when(columns.get(i)).thenReturn(column);
+            when(row.getObject(i)).thenReturn(value);
+            when(v3Columns.getName(i)).thenReturn(name);
+            when(v3Columns.getType(i)).thenReturn(DataType.text());
+            when(v3Row.getObject(i)).thenReturn(value);
+        }
+
+        final Set<Tag> expected = Set.of(new Tag("a", "b"));
+        for (final Class<? extends Tags> cls : List.<Class<? extends Tags>> of(RawTags.class, TypedTags.class)) {
+            assertAll(cls.getSimpleName(),
+                    () -> assertEquals(expected, com.landawn.abacus.da.aws.dynamodb.v2.DynamoDBExecutor.toEntity(item, cls).value, "DynamoDB v2"),
+                    () -> assertEquals(expected, com.landawn.abacus.da.aws.dynamodb.DynamoDBExecutor.toEntity(v1Item, cls).value, "DynamoDB v1"),
+                    () -> assertEquals(expected, MongoDBBase.toEntity(document, cls).value, "MongoDB"),
+                    () -> assertEquals(expected, BigQueryExecutor.toEntity(fields, record, cls).value, "BigQuery"),
+                    () -> assertEquals(expected, CassandraExecutor.toEntity(row, cls).value, "Cassandra v4"),
+                    () -> assertEquals(expected, com.landawn.abacus.da.cassandra.v3.CassandraExecutor.toEntity(v3Row, cls).value, "Cassandra v3"));
+        }
+    }
+
+    @Test
     void hbaseRestoresLongElementsFromTheCellsWrittenByAnyPut() {
         final BoundedRoot<List<Long>> original = new BoundedRoot<>();
         original.setId("r1");
@@ -274,6 +339,53 @@ public class BoundedBeanAdaptersContractTest {
     }
 
     public static class Grandchild extends Child {
+    }
+
+    public static class Tag {
+        public String text;
+        public String name;
+
+        public Tag() {
+        }
+
+        Tag(final String text, final String name) {
+            this.text = text;
+            this.name = name;
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(text, name);
+        }
+
+        @Override
+        public boolean equals(final Object obj) {
+            return obj instanceof final Tag other && Objects.equals(text, other.text) && Objects.equals(name, other.name);
+        }
+
+        @Override
+        public String toString() {
+            return "Tag(" + text + ", " + name + ")";
+        }
+    }
+
+    public static class Tags<T extends Set<Tag>> {
+        public T value;
+    }
+
+    @SuppressWarnings("rawtypes")
+    public static class RawTags extends Tags {
+    }
+
+    public static class TypedTags extends Tags<Set<Tag>> {
+    }
+
+    public enum Flag {
+        READY
+    }
+
+    private static class ConcreteEnumRow {
+        EnumRow<Flag, List<Long>> value;
     }
 
     public static class EnumRow<E extends Enum<E>, T extends List<Long>> {

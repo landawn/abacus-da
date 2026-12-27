@@ -21,9 +21,11 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -37,6 +39,7 @@ import java.util.GregorianCalendar;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -489,20 +492,25 @@ public class MongoDBTest extends MockitoTestBase {
         final AsyncMongoCollectionExecutor asyncExec = new MongoCollectionExecutor(mockCollection, inlineAsync).async();
 
         MongoIterableStubs.stubRows(mockFindIterable, List.of(new Document("_id", 1).append("name", "Ada")));
-        final ContinuableFuture<Stream<Document>> future = asyncExec.stream(new Document());
-        try (Stream<Document> stream = future.get(5, TimeUnit.SECONDS)) {
-            assertEquals(1, stream.count());
+        // Capture our cancellation guard at the public wrapping boundary. The continuation returned
+        // by thenUse can change its internal representation independently of Mongo's stream ownership.
+        final ContinuableFuture<Stream<Document>> future;
+        final ArgumentCaptor<Future<Stream<Document>>> guard = ArgumentCaptor.forClass(Future.class);
+        try (var wrappers = mockStatic(ContinuableFuture.class, CALLS_REAL_METHODS)) {
+            future = asyncExec.stream(new Document());
+            wrappers.verify(() -> ContinuableFuture.wrap(guard.capture()));
         }
 
-        final Field enclosingField = future.getClass().getDeclaredField("this$0");
-        enclosingField.setAccessible(true);
-        final Object wrappedFuture = enclosingField.get(future);
-        final Field backingField = ContinuableFuture.class.getDeclaredField("future");
-        backingField.setAccessible(true);
-        final Object closeOnCancel = backingField.get(wrappedFuture);
+        final Object closeOnCancel = guard.getValue();
         final Field streamField = closeOnCancel.getClass().getDeclaredField("stream");
         streamField.setAccessible(true);
-        assertNull(streamField.get(closeOnCancel), "CloseOnCancelFuture must release stream reference once get() hands ownership to caller");
+        final Object retained = streamField.get(closeOnCancel);
+        assertNotNull(retained);
+        try (Stream<Document> stream = future.get(5, TimeUnit.SECONDS)) {
+            assertSame(retained, stream);
+            assertNull(streamField.get(closeOnCancel), "CloseOnCancelFuture must release stream reference once get() hands ownership to caller");
+            assertEquals(1, stream.count());
+        }
 
         final AtomicBoolean closeCalled = new AtomicBoolean();
         final Stream<String> failingStream = Stream.of("x").onClose(() -> {

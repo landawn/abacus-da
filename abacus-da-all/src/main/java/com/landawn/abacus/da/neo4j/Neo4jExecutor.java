@@ -17,18 +17,30 @@ package com.landawn.abacus.da.neo4j;
 import java.io.Serializable;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
+import org.neo4j.ogm.annotation.Property;
 import org.neo4j.ogm.context.MappingContext;
 import org.neo4j.ogm.cypher.Filter;
 import org.neo4j.ogm.cypher.Filters;
 import org.neo4j.ogm.cypher.query.Pagination;
+import org.neo4j.ogm.cypher.query.SortClause;
 import org.neo4j.ogm.cypher.query.SortOrder;
+import org.neo4j.ogm.exception.core.MappingException;
 import org.neo4j.ogm.exception.core.MissingOperatorException;
+import org.neo4j.ogm.metadata.AnnotationInfo;
+import org.neo4j.ogm.metadata.ClassInfo;
+import org.neo4j.ogm.metadata.FieldInfo;
 import org.neo4j.ogm.metadata.MetaData;
 import org.neo4j.ogm.model.Result;
 import org.neo4j.ogm.session.Neo4jSession;
@@ -135,6 +147,30 @@ import com.landawn.abacus.util.stream.Stream;
  * {@code loadAll(Collection, ...)} overloads return a {@code null} or empty {@code objects} collection as it is, before either
  * check).
  * {@link #save(Object, int)} accepts any {@code depth} for both kinds of class.</p>
+ * <p>An {@code ids} or {@code objects} overload keeps every loaded entity whose ID was requested, even one that Neo4j-OGM
+ * loaded only as a relation of another entity. The result can then exceed the page size or depart from the
+ * {@link SortOrder}. This can happen for a node-entity class with a negative {@code depth}, or with any {@code depth} but
+ * {@code 0} if the session uses {@link org.neo4j.ogm.session.LoadStrategy#PATH_LOAD_STRATEGY}, and for a relationship-entity
+ * class with any positive {@code depth}. The class-based overloads return only the entities of the page, in order.</p>
+ *
+ * <h2>Reloading Objects</h2>
+ * <p>A {@code loadAll(Collection, ...)} overload loads all its objects with one query, by the label or relationship type of
+ * their topmost superclass. A node and a relationship cannot be reloaded together, even when one class extends the other.
+ * In particular, Neo4j-OGM treats an unannotated subclass of a relationship entity as a node and reloads it by its node labels.
+ * If none of the objects can have the root label or type, or if that class has no ID, their nearest common class
+ * with an ID and a label or type of all of them is used instead. This is the case below an abstract class without
+ * {@code @NodeEntity} or {@code @RelationshipEntity}, such as a common base class that only holds the ID, and for
+ * relationship entities whose topmost superclass has another type. If there
+ * is no such common class, as for a {@code Person} and a {@code Company} below that base class, a {@link MappingException} is
+ * thrown: reload the objects of each class separately. Do so too for relationship entities if only some of them have the type
+ * of their topmost superclass, since the others are not found.</p>
+ *
+ * <h2>Sort Order</h2>
+ * <p>Each name in a {@link SortOrder} is one property. A Java field name, ignoring case, takes precedence over a stored name
+ * and stands for the {@code @Property} name of the field. A name without such a field, or of a field without
+ * {@code @Property}, is sent as given, so its case must match the graph. The name is quoted in the Cypher text, so give it
+ * without backticks, and use explicit Cypher to sort by an expression such as {@code location.x}. An {@code objects} overload
+ * looks a name up in the classes of the objects, in their order, and uses the first field it finds.</p>
  *
  * <h2 id="filter-arguments">Filter arguments</h2>
  * <p>{@code loadAll} and {@link #count(Class, Iterable)} normally send independent copies of
@@ -224,6 +260,13 @@ import com.landawn.abacus.util.stream.Stream;
  *       a relationship property and an endpoint.</li>
  *   <li>A disjunction across labels that Neo4j-OGM rejects, such as a start-node criterion
  *       joined by {@code OR} to an end-node criterion of a different type.</li>
+ *   <li>A disjunction across both endpoints with an alternative that has no filter on an endpoint, if another alternative
+ *       filters that endpoint by a type narrower than the endpoint field's own type (such as {@code Employee} for a
+ *       {@code Person} field) and another mapped type of that field lacks the label. OGM requires the label in every
+ *       alternative, which would leave out matches.</li>
+ *   <li>A nested filter on, or a path through, an abstract class or interface without {@code @NodeEntity}, which has no
+ *       label. Only the first step of a longer path from a relationship entity can name such a type, unless the last item
+ *       of this list applies.</li>
  *   <li>Different labels for the same endpoint when OGM needs to bind a path or the
  *       executor needs to reorder alternatives. This includes mixing a type with a label and an
  *       abstract type without one, in either order. With direct conjunctions OGM uses the
@@ -320,6 +363,9 @@ import com.landawn.abacus.util.stream.Stream;
 public final class Neo4jExecutor {
 
     private static final Logger logger = LoggerFactory.getLogger(Neo4jExecutor.class);
+
+    /** The depth of the Neo4j-OGM overloads that take none. */
+    private static final int DEFAULT_LOAD_DEPTH = 1;
 
     /**
      * How many rollback/close unwinds the session return attempts on a leftover transaction that stays attached, counting
@@ -763,7 +809,7 @@ public final class Neo4jExecutor {
      *            Java type: an ID of another type (such as an {@code Integer} for a {@code Long} ID) never matches, so its
      *            entity is silently missing from the result ({@link #load(Class, Serializable)} rejects such an ID instead)
      * @param sortOrder the sort order specification for results; must not be {@code null} when {@code targetClass} is mapped
-     *                  (see "Null Arguments" in the class documentation)
+     *                  (see "Sort Order" and "Null Arguments" in the class documentation)
      * @return collection of loaded entities sorted as specified, may be empty if no entities are found
      * @throws IllegalArgumentException if {@code targetClass} is {@code null}
      * @throws NullPointerException thrown by Neo4j-OGM if {@code sortOrder} (or {@code ids}) is {@code null} and {@code targetClass} is a mapped entity class
@@ -776,7 +822,7 @@ public final class Neo4jExecutor {
             throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        return withSession(session -> session.loadAll(targetClass, ids, sortOrder));
+        return withSession(session -> session.loadAll(targetClass, ids, resolveSortOrder(session, targetClass, sortOrder)));
     }
 
     /**
@@ -805,7 +851,7 @@ public final class Neo4jExecutor {
      *            Java type: an ID of another type (such as an {@code Integer} for a {@code Long} ID) never matches, so its
      *            entity is silently missing from the result ({@link #load(Class, Serializable)} rejects such an ID instead)
      * @param sortOrder the sort order specification for results; must not be {@code null} when {@code targetClass} is mapped
-     *                  (see "Null Arguments" in the class documentation)
+     *                  (see "Sort Order" and "Null Arguments" in the class documentation)
      * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
      *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
      *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
@@ -824,7 +870,7 @@ public final class Neo4jExecutor {
             throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        return withSession(session -> session.loadAll(targetClass, ids, sortOrder, depth));
+        return withSession(session -> session.loadAll(targetClass, ids, resolveSortOrder(session, targetClass, sortOrder), depth));
     }
 
     /**
@@ -942,7 +988,7 @@ public final class Neo4jExecutor {
      *            Java type: an ID of another type (such as an {@code Integer} for a {@code Long} ID) never matches, so its
      *            entity is silently missing from the result ({@link #load(Class, Serializable)} rejects such an ID instead)
      * @param sortOrder the sort order specification for results; must not be {@code null} when {@code targetClass} is mapped
-     *                  (see "Null Arguments" in the class documentation)
+     *                  (see "Sort Order" and "Null Arguments" in the class documentation)
      * @param pagination pagination settings (page number and size, or an explicit offset); may be
      *                   {@code null} for no pagination
      * @return collection of loaded, sorted entities for the specified page
@@ -958,7 +1004,7 @@ public final class Neo4jExecutor {
             final Pagination pagination) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        return withSession(session -> session.loadAll(targetClass, ids, sortOrder, pagination));
+        return withSession(session -> session.loadAll(targetClass, ids, resolveSortOrder(session, targetClass, sortOrder), pagination));
     }
 
     /**
@@ -990,7 +1036,7 @@ public final class Neo4jExecutor {
      *            Java type: an ID of another type (such as an {@code Integer} for a {@code Long} ID) never matches, so its
      *            entity is silently missing from the result ({@link #load(Class, Serializable)} rejects such an ID instead)
      * @param sortOrder the sort order specification for results; must not be {@code null} when {@code targetClass} is mapped
-     *                  (see "Null Arguments" in the class documentation)
+     *                  (see "Sort Order" and "Null Arguments" in the class documentation)
      * @param pagination pagination settings (page number and size, or an explicit offset); may be
      *                   {@code null} for no pagination
      * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
@@ -1012,7 +1058,7 @@ public final class Neo4jExecutor {
             final Pagination pagination, final int depth) throws IllegalArgumentException, RuntimeException {
         N.checkArgNotNull(targetClass, cs.targetClass);
 
-        return withSession(session -> session.loadAll(targetClass, ids, sortOrder, pagination, depth));
+        return withSession(session -> session.loadAll(targetClass, ids, resolveSortOrder(session, targetClass, sortOrder), pagination, depth));
     }
 
     /**
@@ -1039,13 +1085,16 @@ public final class Neo4jExecutor {
      * @param <T> the mapped entity type
      * @param objects collection of mapped entities to reload; may be {@code null} or empty, in which
      *                case it is returned unchanged without a database round-trip
-     * @return collection of reloaded entities with current database state
+     * @return collection of reloaded entities with current database state (see "Reloading Objects" in
+     *         the class documentation)
+     * @throws MappingException if the objects have no common class that all of them can be loaded by (see "Reloading Objects" in
+     *         the class documentation)
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
      * @see #loadAll(Collection, int)
      */
     public <T> Collection<T> loadAll(final Collection<T> objects) throws RuntimeException {
-        return withSession(session -> session.loadAll(objects));
+        return withSession(session -> reload(session, objects, new SortOrder(), null, DEFAULT_LOAD_DEPTH, () -> session.loadAll(objects)));
     }
 
     /**
@@ -1074,17 +1123,20 @@ public final class Neo4jExecutor {
      * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
      *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
      *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
-     * @return collection of reloaded entities with relationships and current database state
+     * @return collection of reloaded entities with relationships and current database state (see "Reloading Objects" in
+     *         the class documentation)
      * @throws IllegalArgumentException thrown by Neo4j-OGM if {@code depth} is negative and {@code objects} is a non-empty collection of
      *         relationship entities
      * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} and
      *         {@code objects} is a non-empty collection of relationship entities
+     * @throws MappingException if the objects have no common class that all of them can be loaded by (see "Reloading Objects" in
+     *         the class documentation)
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
      * @see #loadAll(Collection)
      */
     public <T> Collection<T> loadAll(final Collection<T> objects, final int depth) throws IllegalArgumentException, RuntimeException {
-        return withSession(session -> session.loadAll(objects, depth));
+        return withSession(session -> reload(session, objects, new SortOrder(), null, depth, () -> session.loadAll(objects, depth)));
     }
 
     /**
@@ -1114,17 +1166,25 @@ public final class Neo4jExecutor {
      * @param objects collection of mapped entities to reload; may be {@code null} or empty, in which
      *                case it is returned unchanged without a database round-trip
      * @param sortOrder the sort order specification for results; must not be {@code null} when {@code objects} is non-empty
-     *                  (ignored when {@code objects} is {@code null} or empty; see "Null Arguments" in the class documentation)
-     * @return collection of reloaded, sorted entities with current database state
+     *                  (ignored when {@code objects} is {@code null} or empty; see "Sort Order" and "Null Arguments" in the class
+     *                  documentation)
+     * @return collection of reloaded, sorted entities with current database state (see "Reloading Objects" in
+     *         the class documentation)
      * @throws NullPointerException thrown by Neo4j-OGM if {@code sortOrder} is {@code null} and {@code objects} is a non-empty collection of
      *         mapped entities
+     * @throws MappingException if the objects have no common class that all of them can be loaded by (see "Reloading Objects" in
+     *         the class documentation)
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
      * @see #loadAll(Collection, SortOrder, int)
      * @see org.neo4j.ogm.cypher.query.SortOrder
      */
     public <T> Collection<T> loadAll(final Collection<T> objects, final SortOrder sortOrder) throws RuntimeException {
-        return withSession(session -> session.loadAll(objects, sortOrder));
+        return withSession(session -> {
+            final SortOrder resolved = resolveSortOrder(session, objects, sortOrder);
+
+            return reload(session, objects, resolved, null, DEFAULT_LOAD_DEPTH, () -> session.loadAll(objects, resolved));
+        });
     }
 
     /**
@@ -1152,17 +1212,21 @@ public final class Neo4jExecutor {
      * @param objects collection of mapped entities to reload; may be {@code null} or empty, in which
      *                case it is returned unchanged without a database round-trip
      * @param sortOrder the sort order specification for results; must not be {@code null} when {@code objects} is non-empty
-     *                  (ignored when {@code objects} is {@code null} or empty; see "Null Arguments" in the class documentation)
+     *                  (ignored when {@code objects} is {@code null} or empty; see "Sort Order" and "Null Arguments" in the class
+     *                  documentation)
      * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
      *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
      *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
-     * @return collection of reloaded, sorted entities with relationships
+     * @return collection of reloaded, sorted entities with relationships (see "Reloading Objects" in
+     *         the class documentation)
      * @throws IllegalArgumentException thrown by Neo4j-OGM if {@code depth} is negative and {@code objects} is a non-empty collection of
      *         relationship entities
      * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} and
      *         {@code objects} is a non-empty collection of relationship entities
      * @throws NullPointerException thrown by Neo4j-OGM if {@code sortOrder} is {@code null} and {@code objects} is a non-empty collection of
      *         mapped entities
+     * @throws MappingException if the objects have no common class that all of them can be loaded by (see "Reloading Objects" in
+     *         the class documentation)
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
      * @see #loadAll(Collection, SortOrder)
@@ -1170,7 +1234,11 @@ public final class Neo4jExecutor {
      */
     public <T> Collection<T> loadAll(final Collection<T> objects, final SortOrder sortOrder, final int depth)
             throws IllegalArgumentException, RuntimeException {
-        return withSession(session -> session.loadAll(objects, sortOrder, depth));
+        return withSession(session -> {
+            final SortOrder resolved = resolveSortOrder(session, objects, sortOrder);
+
+            return reload(session, objects, resolved, null, depth, () -> session.loadAll(objects, resolved, depth));
+        });
     }
 
     /**
@@ -1199,14 +1267,17 @@ public final class Neo4jExecutor {
      *                case it is returned unchanged without a database round-trip
      * @param pagination pagination settings (page number and size, or an explicit offset); may be
      *                   {@code null} for no pagination
-     * @return paginated collection of reloaded entities with current database state
+     * @return paginated collection of reloaded entities with current database state (see "Reloading Objects" in
+     *         the class documentation)
+     * @throws MappingException if the objects have no common class that all of them can be loaded by (see "Reloading Objects" in
+     *         the class documentation)
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
      * @see #loadAll(Collection, Pagination, int)
      * @see org.neo4j.ogm.cypher.query.Pagination
      */
     public <T> Collection<T> loadAll(final Collection<T> objects, final Pagination pagination) throws RuntimeException {
-        return withSession(session -> session.loadAll(objects, pagination));
+        return withSession(session -> reload(session, objects, new SortOrder(), pagination, DEFAULT_LOAD_DEPTH, () -> session.loadAll(objects, pagination)));
     }
 
     /**
@@ -1238,11 +1309,14 @@ public final class Neo4jExecutor {
      * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
      *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
      *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
-     * @return paginated collection of reloaded entities with relationships
+     * @return paginated collection of reloaded entities with relationships (see "Reloading Objects" in
+     *         the class documentation)
      * @throws IllegalArgumentException thrown by Neo4j-OGM if {@code depth} is negative and {@code objects} is a non-empty collection of
      *         relationship entities
      * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} and
      *         {@code objects} is a non-empty collection of relationship entities
+     * @throws MappingException if the objects have no common class that all of them can be loaded by (see "Reloading Objects" in
+     *         the class documentation)
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
      * @see #loadAll(Collection, Pagination)
@@ -1250,7 +1324,7 @@ public final class Neo4jExecutor {
      */
     public <T> Collection<T> loadAll(final Collection<T> objects, final Pagination pagination, final int depth)
             throws IllegalArgumentException, RuntimeException {
-        return withSession(session -> session.loadAll(objects, pagination, depth));
+        return withSession(session -> reload(session, objects, new SortOrder(), pagination, depth, () -> session.loadAll(objects, pagination, depth)));
     }
 
     /**
@@ -1280,12 +1354,16 @@ public final class Neo4jExecutor {
      * @param objects collection of mapped entities to reload; may be {@code null} or empty, in which
      *                case it is returned unchanged without a database round-trip
      * @param sortOrder the sort order specification for results; must not be {@code null} when {@code objects} is non-empty
-     *                  (ignored when {@code objects} is {@code null} or empty; see "Null Arguments" in the class documentation)
+     *                  (ignored when {@code objects} is {@code null} or empty; see "Sort Order" and "Null Arguments" in the class
+     *                  documentation)
      * @param pagination pagination settings (page number and size, or an explicit offset); may be
      *                   {@code null} for no pagination
-     * @return paginated collection of reloaded, sorted entities
+     * @return paginated collection of reloaded, sorted entities (see "Reloading Objects" in
+     *         the class documentation)
      * @throws NullPointerException thrown by Neo4j-OGM if {@code sortOrder} is {@code null} and {@code objects} is a non-empty collection of
      *         mapped entities
+     * @throws MappingException if the objects have no common class that all of them can be loaded by (see "Reloading Objects" in
+     *         the class documentation)
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
      * @see #loadAll(Collection, SortOrder, Pagination, int)
@@ -1293,7 +1371,11 @@ public final class Neo4jExecutor {
      * @see org.neo4j.ogm.cypher.query.Pagination
      */
     public <T> Collection<T> loadAll(final Collection<T> objects, final SortOrder sortOrder, final Pagination pagination) throws RuntimeException {
-        return withSession(session -> session.loadAll(objects, sortOrder, pagination));
+        return withSession(session -> {
+            final SortOrder resolved = resolveSortOrder(session, objects, sortOrder);
+
+            return reload(session, objects, resolved, pagination, DEFAULT_LOAD_DEPTH, () -> session.loadAll(objects, resolved, pagination));
+        });
     }
 
     /**
@@ -1323,19 +1405,23 @@ public final class Neo4jExecutor {
      * @param objects collection of mapped entities to reload; may be {@code null} or empty, in which
      *                case it is returned unchanged without a database round-trip
      * @param sortOrder the sort order specification for results; must not be {@code null} when {@code objects} is non-empty
-     *                  (ignored when {@code objects} is {@code null} or empty; see "Null Arguments" in the class documentation)
+     *                  (ignored when {@code objects} is {@code null} or empty; see "Sort Order" and "Null Arguments" in the class
+     *                  documentation)
      * @param pagination pagination settings (page number and size, or an explicit offset); may be
      *                   {@code null} for no pagination
      * @param depth the depth of relationships to load: for a node-entity class {@code 0} = the node only, a positive value = that many
      *              hops, any negative value (e.g. {@code -1}) = unlimited; a relationship-entity class, which is always loaded with its
      *              start and end nodes, needs a positive value (see "Load Depth" in the class documentation)
-     * @return paginated collection of reloaded, sorted entities with relationships
+     * @return paginated collection of reloaded, sorted entities with relationships (see "Reloading Objects" in
+     *         the class documentation)
      * @throws IllegalArgumentException thrown by Neo4j-OGM if {@code depth} is negative and {@code objects} is a non-empty collection of
      *         relationship entities
      * @throws org.neo4j.ogm.exception.core.InvalidDepthException thrown by Neo4j-OGM, before querying, if {@code depth} is {@code 0} and
      *         {@code objects} is a non-empty collection of relationship entities
      * @throws NullPointerException thrown by Neo4j-OGM if {@code sortOrder} is {@code null} and {@code objects} is a non-empty collection of
      *         mapped entities
+     * @throws MappingException if the objects have no common class that all of them can be loaded by (see "Reloading Objects" in
+     *         the class documentation)
      * @throws RuntimeException if OGM cannot map the requested entities or identifiers, the database cannot be reached, or Neo4j rejects the
      *         load query
      * @see #loadAll(Collection, SortOrder, Pagination)
@@ -1344,7 +1430,11 @@ public final class Neo4jExecutor {
      */
     public <T> Collection<T> loadAll(final Collection<T> objects, final SortOrder sortOrder, final Pagination pagination, final int depth)
             throws IllegalArgumentException, RuntimeException {
-        return withSession(session -> session.loadAll(objects, sortOrder, pagination, depth));
+        return withSession(session -> {
+            final SortOrder resolved = resolveSortOrder(session, objects, sortOrder);
+
+            return reload(session, objects, resolved, pagination, depth, () -> session.loadAll(objects, resolved, pagination, depth));
+        });
     }
 
     /**
@@ -2851,6 +2941,157 @@ public final class Neo4jExecutor {
 
     private Filters copyFilters(final Session session, final Class<?> targetClass, final Filters filters) {
         return filters == null || filters.isEmpty() ? filters : Neo4jFilters.copiesOf(filters, targetClass, filterMetadata(session));
+    }
+
+    /**
+     * Resolves and quotes the names of the sort order of a load by IDs. Neo4j-OGM does so for its other loads, but copies the
+     * names of this one to the Cypher text as they are.
+     */
+    private SortOrder resolveSortOrder(final Session session, final Class<?> targetClass, final SortOrder sortOrder) {
+        if (sortOrder == null || !sortOrder.hasSortClauses()) {
+            return sortOrder;
+        }
+
+        final ClassInfo target = Neo4jFilters.targetInfo(filterMetadata(session), targetClass);
+
+        return target == null ? sortOrder : resolveSortOrder(List.of(target), sortOrder);
+    }
+
+    /**
+     * Like {@link #resolveSortOrder(Session, Class, SortOrder)}, for the classes of the objects: the class Neo4j-OGM loads them
+     * by is the root of their hierarchy, which lacks the fields of its subclasses.
+     */
+    private SortOrder resolveSortOrder(final Session session, final Collection<?> objects, final SortOrder sortOrder) {
+        if (sortOrder == null || !sortOrder.hasSortClauses() || objects == null) {
+            return sortOrder;
+        }
+
+        final MetaData metadata = filterMetadata(session);
+        final List<ClassInfo> types = objects.stream()
+                .filter(Objects::nonNull)
+                .map(Object::getClass)
+                .distinct()
+                .map(cls -> Neo4jFilters.targetInfo(metadata, cls))
+                .filter(Objects::nonNull)
+                .toList();
+
+        return types.isEmpty() ? sortOrder : resolveSortOrder(types, sortOrder);
+    }
+
+    /**
+     * Loads {@code objects} by {@code ogmLoad}, or by their IDs and a common class if Neo4j-OGM would find none of them.
+     *
+     * <p><b>WHY:</b> Neo4j-OGM loads objects by the label or relationship type of their topmost superclass. An abstract base class
+     * that only holds the ID has none, so the result was empty and no query was sent.</p>
+     */
+    @SuppressWarnings("unchecked")
+    private static <T> Collection<T> reload(final Session session, final Collection<T> objects, final SortOrder sortOrder, final Pagination pagination,
+            final int depth, final Supplier<Collection<T>> ogmLoad) {
+        final ClassInfo type = session instanceof final Neo4jSession neo4j && N.notEmpty(objects) ? typeToReloadBy(neo4j, objects) : null;
+
+        if (type == null) {
+            return ogmLoad.get();
+        }
+
+        // An unsorted result follows the order of the IDs, as in LoadByInstancesDelegate, whose steps these are.
+        final Function<Object, java.util.Optional<Object>> idReader = type.getPrimaryIndexOrIdReader();
+        final Set<Serializable> ids = new LinkedHashSet<>();
+
+        for (final T object : objects) {
+            idReader.apply(object).ifPresent(id -> ids.add((Serializable) id));
+        }
+
+        return session.loadAll((Class<T>) type.getUnderlyingClass(), ids, sortOrder, pagination, depth);
+    }
+
+    /** Returns the class to load {@code objects} by, or {@code null} if Neo4j-OGM finds some of them itself or rejects them. */
+    private static ClassInfo typeToReloadBy(final Neo4jSession session, final Collection<?> objects) {
+        final MetaData metadata = session.metaData();
+        final List<ClassInfo> types = objects.stream()
+                .map(it -> it == null ? null : it.getClass().getName())
+                .distinct()
+                .map(name -> name == null ? null : metadata.classInfo(name))
+                .toList();
+        final List<ClassInfo> roots = types.stream().map(Neo4jExecutor::topmostSuperclass).distinct().toList();
+        final ClassInfo root = roots.getFirst();
+
+        // Even a partial match is unsafe across entity kinds. A node ID can identify an unrelated relationship and vice versa.
+        if (roots.size() > 1 || root == null || types.stream().allMatch(type -> type.isRelationshipEntity() == root.isRelationshipEntity())
+                && types.stream().anyMatch(type -> isFoundBy(session, root, type))) {
+            return null;
+        }
+
+        for (ClassInfo type = types.getFirst(); type != null; type = type.directSuperclass()) {
+            final ClassInfo common = type;
+
+            if (types.stream().allMatch(it -> common.getUnderlyingClass().isAssignableFrom(it.getUnderlyingClass()) && isFoundBy(session, common, it))) {
+                return common;
+            }
+        }
+
+        throw new MappingException("Cannot reload objects of " + types.stream().map(it -> it.getUnderlyingClass().getName()).toList()
+                + " together, because they have no common class with an ID and a label or relationship type of all of them. Reload the objects of each class separately");
+    }
+
+    private static ClassInfo topmostSuperclass(final ClassInfo type) {
+        ClassInfo result = type;
+
+        while (result != null && result.directSuperclass() != null) {
+            result = result.directSuperclass();
+        }
+
+        return result;
+    }
+
+    /**
+     * Tells whether a load by {@code superclass} finds the entities of {@code type}. Both classes must map to the same kind of
+     * graph entity. A node has the labels of all its superclasses,
+     * but a relationship has only the type of its own class. Neo4j-OGM reads the IDs with {@code superclass}, so that class must
+     * have an ID field.
+     */
+    private static boolean isFoundBy(final Neo4jSession session, final ClassInfo superclass, final ClassInfo type) {
+        if (superclass.isRelationshipEntity() != type.isRelationshipEntity()) {
+            return false;
+        }
+
+        final java.util.Optional<String> labelsOrType = session.determineLabelsOrTypeForLoading(superclass.getUnderlyingClass());
+
+        return labelsOrType.isPresent() && (superclass.hasPrimaryIndexField() || superclass.hasIdentityField())
+                && (!type.isRelationshipEntity() || labelsOrType.equals(session.determineLabelsOrTypeForLoading(type.getUnderlyingClass())));
+    }
+
+    private static SortOrder resolveSortOrder(final List<ClassInfo> types, final SortOrder sortOrder) {
+        final List<SortClause> clauses = new ArrayList<>(sortOrder.sortClauses().size());
+
+        for (final SortClause clause : sortOrder.sortClauses()) {
+            final String[] names = clause.getProperties().clone();
+            for (int i = 0; i < names.length; i++) {
+                names[i] = quote(storedName(types, names[i]));
+            }
+            clauses.add(clause.fromResolvedProperties(names));
+        }
+
+        return SortOrder.fromSortClauses(clauses);
+    }
+
+    private static String storedName(final List<ClassInfo> types, final String name) {
+        for (final ClassInfo type : types) {
+            final FieldInfo field = type.propertyFieldByName(name);
+            if (field != null) {
+                final AnnotationInfo property = field.getAnnotations().get(Property.class);
+                return property == null ? name : property.get(Property.NAME, field.getName());
+            }
+        }
+
+        return name;
+    }
+
+    private static String quote(final String name) {
+        // Neo4j decodes Unicode escapes before it looks for quotes: a backslash and "u0060" would end the quoted name like a
+        // backtick and turn the rest of the name into Cypher. Encoding the backslash itself keeps such a name literal.
+        final String literal = name.contains("\\u") ? name.replace("\\", "\\u005C") : name;
+
+        return "`" + literal.replace("`", "``") + "`";
     }
 
     /**

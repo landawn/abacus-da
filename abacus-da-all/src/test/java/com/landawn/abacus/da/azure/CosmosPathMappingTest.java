@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -18,6 +19,7 @@ import static org.mockito.Mockito.when;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -401,6 +403,62 @@ public class CosmosPathMappingTest extends MockitoTestBase {
     }
 
     @Test
+    void dollarNamesInExpressionsAreMappedLikeStructuredConditions() {
+        final String snakeFrom = "SELECT * FROM dollar_name_item c WHERE ";
+
+        assertAll(
+                () -> assertEquals("SELECT * FROM dollarNameItem c WHERE c.dd.fooBar = 1 AND [c.dd] = c.tags AND UPPER(c.dd.k) = 'X'",
+                        where(CAMEL, DollarNameItem.class, Filters.expr("$d.fooBar = 1 AND [$d] = tags AND UPPER($d.k) = 'X'"))),
+                () -> assertEquals(snakeFrom + "c[\"$ref_id\"] = 1 AND c.dd.foo_bar = 2 AND NOT IS_NULL(c[\"$ref_id\"])",
+                        where(SNAKE, DollarNameItem.class, Filters.expr("$refId = 1 AND $d.fooBar = 2 AND $refId IS NOT NULL"))),
+                () -> assertEquals("SELECT * FROM DOLLAR_NAME_ITEM c WHERE (c.FLAG ? c.ID:c[\"$REF_ID\"]) = 1 AND c.TAGS[c[\"$REF_ID\"]] = c.dd",
+                        where(SCREAMING, DollarNameItem.class, Filters.expr("(flag ? id:$refId) = 1 AND tags[$refId] = $d"))),
+                () -> assertEquals(
+                        "SELECT VALUE { \"UPPER($refId)\": UPPER(c[\"$ref_id\"]), \"$refId\": c[\"$ref_id\"], \"[id]\": [c.id] } FROM dollar_name_item c",
+                        select(SNAKE, DollarNameItem.class, "UPPER($refId)", "$refId", "[id]")),
+                () -> assertTrue(rejection(SNAKE, DollarNameItem.class, Filters.expr("$homes.city = 'x'"))
+                        .startsWith("Cannot use '$homes.city' in a condition: property '$homes' of DollarNameItem is a collection or array of beans")),
+                // no property: a stored name is sent as spelled, and so is a member, an object key or text in a literal
+                () -> assertEquals(snakeFrom + "c[\"$type\"] = 1 AND c[\"$unKnown\"].fooBar = 2 AND c[\"$dd\"] = '$refId'",
+                        where(SNAKE, DollarNameItem.class, Filters.expr("$type = 1 AND $unKnown.fooBar = 2 AND $dd = '$refId'"))),
+                () -> assertEquals(snakeFrom + "{$refId: c[\"$ref_id\"]} = c.tags AND c.tags[\"$refId\"] = 1",
+                        where(SNAKE, DollarNameItem.class, Filters.expr("{$refId: $refId} = tags AND tags . $refId = 1"))),
+                // in a subquery a bare name is never qualified with c., and one with a $ stays as spelled
+                () -> assertEquals(snakeFrom + "EXISTS(SELECT value t FROM t IN c.tags WHERE t[\"$ref_id\"] = $refId)",
+                        where(SNAKE, DollarNameItem.class, Filters.expr("EXISTS(SELECT VALUE t FROM t IN c.tags WHERE t.$refId = $refId)"))));
+    }
+
+    @Test
+    void nestedDollarNamesAreMappedWithoutRescanningEverySubscript() {
+        final int depth = 50_000;
+        final String brackets = "]".repeat(depth);
+        final Condition condition = Filters.expr("$d[".repeat(depth) + "$refId" + brackets + ".fooBar = $d[$refId]");
+
+        // Verify both the inner name and the separate chain after the matched outer bracket.
+        final String sql = assertTimeoutPreemptively(Duration.ofSeconds(10), () -> where(SNAKE, DollarNameItem.class, condition));
+        assertEquals("SELECT * FROM dollar_name_item c WHERE " + "c.dd[".repeat(depth) + "c[\"$ref_id\"]" + brackets + ".foo_bar = c.dd[c[\"$ref_id\"]]", sql);
+    }
+
+    @Test
+    void subscriptedPropertyNamedArrayIsMapped() {
+        assertAll(
+                () -> assertEquals("SELECT * FROM arrayNameItem c WHERE c.arr[0] = 'x' AND c.arr [1].fooBar = 'y' AND [c.arr[c.id]] = c.tags",
+                        where(CAMEL, ArrayNameItem.class, Filters.expr("array[0] = 'x' AND array [1].fooBar = 'y' AND [array[id]] = tags"))),
+                () -> assertEquals("SELECT * FROM ARRAY_NAME_ITEM c WHERE c.arr [0] = 'x' AND [c.FIRST_NAME] = c.TAGS",
+                        where(SCREAMING, ArrayNameItem.class, Filters.expr("array [0] = 'x' AND [firstName] = tags"))),
+                () -> assertEquals("SELECT * FROM array_name_item c WHERE c.arr[0] = @p0", where(SNAKE, ArrayNameItem.class, Filters.eq("array[0]", 1))),
+                () -> assertEquals("SELECT VALUE { \"array[0]\": c.arr[0], \"UPPER(array [1])\": UPPER(c.arr [1]) } FROM array_name_item c",
+                        select(SNAKE, ArrayNameItem.class, "array[0]", "UPPER(array [1])")),
+                // a member named array, the ARRAY function and a name that is no property
+                () -> assertEquals("SELECT * FROM arrayNameItem c WHERE c.tags[0][\"array\"][1] = 1 AND c.tags[\"array\"][0] = 2",
+                        where(CAMEL, ArrayNameItem.class, Filters.expr("tags[0].array[1] = 1 AND tags . array[0] = 2"))),
+                () -> assertEquals("SELECT * FROM arrayNameItem c WHERE ARRAY(SELECT value t FROM t IN c.arr) = c.arr",
+                        where(CAMEL, ArrayNameItem.class, Filters.expr("ARRAY(SELECT VALUE t FROM t IN c.array) = array"))),
+                () -> assertEquals("SELECT * FROM dollarNameItem c WHERE c[\"array\"][0] = 1",
+                        where(CAMEL, DollarNameItem.class, Filters.expr("array[0] = 1"))));
+    }
+
+    @Test
     void spacedMemberAccessAndSpacedDotNamingPolicy() {
         assertAll(
                 () -> assertQuery(CAMEL, SpacedItem.class, null, Filters.expr("c. value = 1"), "SELECT * FROM spacedItem c WHERE c[\"value\"] = 1", List.of()),
@@ -578,8 +636,9 @@ public class CosmosPathMappingTest extends MockitoTestBase {
     void conditionOnWholeSubEntityPropertyIsRejectedIncludingWhereWrapper() throws Exception {
         assertAll(() -> assertWholeSubEntityRejected(CAMEL, Filters.isNull("homeAddress"), "homeAddress", "homeAddress"),
                 () -> assertWholeSubEntityRejected(CAMEL, Filters.eq("homes", "x"), "homes", "homes"),
-                () -> assertWholeSubEntityRejected(SNAKE, Filters.isNotNull("HOMEADDRESS"), "HOMEADDRESS", "homeAddress"),
-                () -> assertWholeSubEntityRejected(SCREAMING, Filters.eq("hq", "x"), "hq", "office"),
+                // the accessor of the advice names the member as the documents have it, since it is sent as written
+                () -> assertWholeSubEntityRejected(SNAKE, Filters.isNotNull("HOMEADDRESS"), "HOMEADDRESS", "homeAddress", "home_address"),
+                () -> assertWholeSubEntityRejected(SCREAMING, Filters.eq("hq", "x"), "hq", "office", "OFFICE"),
                 () -> assertWholeSubEntityRejected(CAMEL, Filters.or(Filters.eq("id", "1"), Filters.not(Filters.isNull("homes"))), "homes", "homes"),
                 () -> assertWholeSubEntityRejected(CAMEL, Filters.between("homeAddress", 1, 2), "homeAddress", "homeAddress"),
                 () -> assertWholeSubEntityRejected(CAMEL, Filters.in("homeAddress", List.of(1, 2)), "homeAddress", "homeAddress"),
@@ -596,9 +655,9 @@ public class CosmosPathMappingTest extends MockitoTestBase {
         final IllegalArgumentException whereError = assertThrows(IllegalArgumentException.class,
                 () -> snakeExecutor.streamItems(Filters.where(Filters.isNull("items")), Shipment.class));
         assertTrue(whereError.getMessage().contains("items"), whereError::getMessage);
-        final Method check = CosmosContainerExecutor.class.getDeclaredMethod("checkNoSubEntityCondition", Class.class, Condition.class);
+        final Method check = CosmosContainerExecutor.class.getDeclaredMethod("checkNoSubEntityCondition", Class.class, Condition.class, NamingPolicy.class);
         check.setAccessible(true);
-        assertNull(check.invoke(null, Shipment.class, Filters.where(Filters.isNull("id"))));
+        assertNull(check.invoke(null, Shipment.class, Filters.where(Filters.isNull("id")), SNAKE));
     }
 
     @Test
@@ -615,8 +674,9 @@ public class CosmosPathMappingTest extends MockitoTestBase {
                 () -> assertSubEntityItemRejected(CAMEL, "flag ? home.city : id", "home"), () -> assertSubEntityItemRejected(CAMEL, "{k: home.city}", "home"),
                 () -> assertSubEntityItemRejected(CAMEL, "id + home.zip", "home"), () -> assertSubEntityItemRejected(CAMEL, "c.home.city", "home"),
                 () -> assertSubEntityItemRejected(CAMEL, "c. home.city", "home"), () -> assertSubEntityItemRejected(CAMEL, "IIF(flag, other.zip, id)", "other"),
-                () -> assertSubEntityItemRejected(SCREAMING, "UPPER(home.city)", "home"), () -> assertSubEntityItemRejected(SNAKE, "c.home.city", "home"),
-                () -> assertSubEntityItemRejected(CAMEL, "Home", "home"), () -> assertSubEntityItemRejected(CAMEL, "h2", "other"),
+                () -> assertSubEntityItemRejected(SCREAMING, "UPPER(home.city)", "home", "HOME"),
+                () -> assertSubEntityItemRejected(SNAKE, "c.home.city", "home"), () -> assertSubEntityItemRejected(CAMEL, "Home", "home"),
+                () -> assertSubEntityItemRejected(CAMEL, "h2", "other"),
                 // @NonColumn sub-entity suggests only bracket accessor
                 () -> assertEquals("Cannot use 'hidden' in a condition: property 'hidden' of NonColumnItem is a bean-typed (sub-entity) property,"
                         + " which the SQL builder expands into the sub-entity class's column list, a condition Cosmos DB rejects. 'hidden' is @NonColumn,"
@@ -1321,17 +1381,18 @@ public class CosmosPathMappingTest extends MockitoTestBase {
         checkSel.invoke(null, Map.class, List.of("id"), CAMEL, nullMapMapping);
         checkSel.invoke(null, String.class, List.of("id"), CAMEL, nullMapMapping);
 
-        final Method checkCond = method(CosmosContainerExecutor.class, "checkNoSubEntityCondition", Class.class, Condition.class);
+        final Method checkCond = method(CosmosContainerExecutor.class, "checkNoSubEntityCondition", Class.class, Condition.class, NamingPolicy.class);
         checkCond.invoke(null, SubEntityHomeItem.class, new Cell(Operator.EXISTS, Filters.subQuery("SELECT 1")) {
-        });
-        assertThrows(InvocationTargetException.class, () -> checkCond.invoke(null, SubEntityHomeItem.class, new Where(Filters.eq("home", "x"))));
-        checkCond.invoke(null, SubEntityHomeItem.class, null);
-        checkCond.invoke(null, Map.class, Filters.eq("home", "x"));
-        checkCond.invoke(null, String.class, Filters.eq("home", "x"));
+        }, CAMEL);
+        assertThrows(InvocationTargetException.class, () -> checkCond.invoke(null, SubEntityHomeItem.class, new Where(Filters.eq("home", "x")), CAMEL));
+        checkCond.invoke(null, SubEntityHomeItem.class, null, CAMEL);
+        checkCond.invoke(null, Map.class, Filters.eq("home", "x"), CAMEL);
+        checkCond.invoke(null, String.class, Filters.eq("home", "x"), CAMEL);
 
-        final Method checkCondProp = method(CosmosContainerExecutor.class, "checkNoSubEntityConditionProperty", Class.class, BeanInfo.class, String.class);
-        checkCondProp.invoke(null, SubEntityHomeItem.class, ParserUtil.getBeanInfo(SubEntityHomeItem.class), "");
-        checkCondProp.invoke(null, SubEntityHomeItem.class, ParserUtil.getBeanInfo(SubEntityHomeItem.class), null);
+        final Method checkCondProp = method(CosmosContainerExecutor.class, "checkNoSubEntityConditionProperty", Class.class, BeanInfo.class, String.class,
+                NamingPolicy.class);
+        checkCondProp.invoke(null, SubEntityHomeItem.class, ParserUtil.getBeanInfo(SubEntityHomeItem.class), "", CAMEL);
+        checkCondProp.invoke(null, SubEntityHomeItem.class, ParserUtil.getBeanInfo(SubEntityHomeItem.class), null, CAMEL);
 
         // cosmosSubEntityRemedy with null propInfo, @NonColumn, regular
         final Method remedy = method(CosmosContainerExecutor.class, "cosmosSubEntityRemedy", PropInfo.class, String.class, String.class, String.class);
@@ -1395,6 +1456,8 @@ public class CosmosPathMappingTest extends MockitoTestBase {
         assertSame(propColMapMethod.invoke(null, Map.class, CAMEL), propColMapMethod.invoke(null, String.class, CAMEL));
         assertNotNull(component(propColMapMethod.invoke(null, PreMappedOnlyNonColumnItem.class, CAMEL), "map"));
         assertNotNull(component(propColMapMethod.invoke(null, RawErasedMarkedColumnLeaf.class, CAMEL), "map"));
+        // abacus-common can resolve the bounded type of ignored, but @Table excludes it from the mapped paths.
+        assertEquals(Map.of("id", new ColumnInfo("id", true)), QueryUtil.propToColumnInfoMap(RawErasedNonColumnLeaf.class, CAMEL));
         assertNull(component(propColMapMethod.invoke(null, RawErasedNonColumnLeaf.class, CAMEL), "map"));
         assertNull(component(propColMapMethod.invoke(null, SameNameColumnItem.class, CAMEL), "map"));
         assertEquals("SELECT * FROM nestedNonColOwner c WHERE c.child.secret = @p0", where(CAMEL, NestedNonColOwner.class, Filters.eq("child.secret", "x")));
@@ -1522,13 +1585,18 @@ public class CosmosPathMappingTest extends MockitoTestBase {
     }
 
     private void assertWholeSubEntityRejected(final NamingPolicy namingPolicy, final Condition condition, final String propName, final String root) {
+        assertWholeSubEntityRejected(namingPolicy, condition, propName, root, root);
+    }
+
+    private void assertWholeSubEntityRejected(final NamingPolicy namingPolicy, final Condition condition, final String propName, final String root,
+            final String storedName) {
         final CosmosContainerExecutor executor = new CosmosContainerExecutor(container, namingPolicy);
         final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> executor.streamItems(condition, WholeSubEntityItem.class));
 
         assertEquals("Cannot use '" + propName + "' in a condition: property '" + root + "' of WholeSubEntityItem is a bean-typed (sub-entity) property,"
                 + " which the SQL builder expands into the sub-entity class's column list, a condition Cosmos DB rejects. Annotate '" + root
                 + "' with @Column (without a name) to map it as an ordinary property, or write the condition with the bracket accessor, for example"
-                + " Filters.expr(\"IS_NULL(c[\\\"" + root + "\\\"])\")", e.getMessage());
+                + " Filters.expr(\"IS_NULL(c[\\\"" + storedName + "\\\"])\")", e.getMessage());
     }
 
     private void assertSubEntityHomeRejected(final String selected, final String... selectPropNames) {
@@ -1543,14 +1611,18 @@ public class CosmosPathMappingTest extends MockitoTestBase {
     }
 
     private void assertSubEntityItemRejected(final NamingPolicy namingPolicy, final String selected, final String root) {
+        assertSubEntityItemRejected(namingPolicy, selected, root, root);
+    }
+
+    private void assertSubEntityItemRejected(final NamingPolicy namingPolicy, final String selected, final String root, final String storedName) {
         final CosmosContainerExecutor executor = new CosmosContainerExecutor(container, namingPolicy);
         final IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
                 () -> executor.streamItems(Arrays.asList("id", selected), null, SubEntityItem.class));
 
         assertEquals("Cannot select '" + selected + "': property '" + root + "' of SubEntityItem is a bean-typed (sub-entity) property, which the SQL"
                 + " builder renders through the sub-entity class's table name, so the projection would silently yield no value. Annotate '" + root
-                + "' with @Column (without a name) to map it as an ordinary property, or select the path with the bracket accessor, for example c[\"" + root
-                + "\"]", e.getMessage());
+                + "' with @Column (without a name) to map it as an ordinary property, or select the path with the bracket accessor, for example c[\""
+                + storedName + "\"]", e.getMessage());
     }
 
     private String selectionRejection(final NamingPolicy namingPolicy, final Class<?> type, final String selection) {
@@ -1764,6 +1836,46 @@ public class CosmosPathMappingTest extends MockitoTestBase {
         public Map<String, Object> $d;
         @Column("ee")
         public Map<String, Object> ñm;
+    }
+
+    public static class DollarNameItem {
+        public String id;
+        public String $refId;
+        @Column("dd")
+        public Map<String, Object> $d;
+        public List<HomeAddress> $homes;
+        public List<String> tags;
+    }
+
+    public static class UnreadableTailItem {
+        public String id;
+        @Column("o'clock")
+        public String clock;
+        public String $refId;
+        @Column("arr")
+        public List<String> array;
+        public List<String> tags;
+    }
+
+    @Test
+    void namesThatCannotBeMappedAfterAnUnreadableColumnNameAreRejected() {
+        final String dollar = rejection(SNAKE, UnreadableTailItem.class, Filters.expr("[o'clock] = tags AND $refId = 1"));
+        final String array = rejection(SNAKE, UnreadableTailItem.class, Filters.expr("[o'clock] = tags AND array[0] = 1"));
+        assertAll(() -> assertTrue(dollar.startsWith("Cannot map '$refId' in '$refId': the SQL builder copies this name as written"), dollar),
+                () -> assertTrue(array.startsWith("Cannot map 'array' in"), array));
+    }
+
+    @Test
+    void aSubscriptedDollarNameIsMappedWithItsMembers() {
+        assertEquals("SELECT * FROM DOLLAR_NAME_ITEM c WHERE c.dd[0].FOO_BAR = 1", where(SCREAMING, DollarNameItem.class, Filters.expr("$d[0].fooBar = 1")));
+    }
+
+    public static class ArrayNameItem {
+        public String id;
+        public String firstName;
+        @Column("arr")
+        public List<String> array;
+        public List<String> tags;
     }
 
     public static class SpacedItem {

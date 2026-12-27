@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 
 import org.junit.jupiter.api.Test;
@@ -27,10 +28,75 @@ import com.google.cloud.bigquery.FieldList;
 import com.google.cloud.bigquery.FieldValue;
 import com.google.cloud.bigquery.FieldValueList;
 import com.google.cloud.bigquery.StandardSQLTypeName;
+import com.landawn.abacus.annotation.Entity;
+import com.landawn.abacus.util.N;
 
 public class BigQueryInheritedContainerTest extends BigQueryExecutorTestSupport {
     private static final String LITERAL = "9007199254740993.12345678901234567890";
     private static final BigDecimal AMOUNT = new BigDecimal(LITERAL);
+
+    @Test
+    void wholeRowsHonorInheritedCollectionAndMapTypes() throws Exception {
+        final FieldList fields = FieldList.of(Field.of("7", StandardSQLTypeName.BIGNUMERIC), Field.of("8", StandardSQLTypeName.BIGNUMERIC));
+        final FieldValueList row = FieldValueList.of(List.of(verifyCell(LITERAL), verifyCell(null)), fields);
+        fixBqStubResult(fields, row);
+
+        assertEquals(Arrays.asList(AMOUNT, null), BigQueryExecutor.toList(mockTableResult, Amounts.class).getFirst());
+        assertEquals(Arrays.asList(AMOUNT, null), N.convert(row, Amounts.class));
+        assertEquals(LITERAL, executor.stream(Labels.class, "SELECT * FROM t").toList().getFirst().get(7L));
+        assertEquals(LITERAL, N.convert(row, Labels.class).get(7L));
+        assertEquals(Arrays.asList(LITERAL, null), BigQueryExecutor.toList(mockTableResult, List.class).getFirst());
+        assertEquals(LITERAL, BigQueryExecutor.toList(mockTableResult, Map.class).getFirst().get("7"));
+
+        final FieldList conflicting = FieldList.of(Field.of("7", StandardSQLTypeName.STRING), Field.of("07", StandardSQLTypeName.STRING));
+        fixBqStubResult(conflicting, FieldValueList.of(List.of(verifyCell("first"), verifyCell("second")), conflicting));
+        assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toList(mockTableResult, Labels.class));
+    }
+
+    public static class Texts extends ArrayList<String> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public static class SortedLongs extends TreeSet<Long> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    @Test
+    void aRowOfTextsHoldsTheJsonOfItsNestedCells() throws Exception {
+        final FieldList fields = FieldList.of(Field.of("record", StandardSQLTypeName.STRUCT, Field.of("n", StandardSQLTypeName.INT64)),
+                fixBqRepeatedField("names", StandardSQLTypeName.STRING));
+        final FieldValueList row = FieldValueList.of(List.of(fixBqRecord(verifyCell("4")), fixBqRepeated(verifyCell("x"))), fields);
+        fixBqStubResult(fields, row);
+        final Texts texts = BigQueryExecutor.toList(mockTableResult, Texts.class).getFirst();
+        assertEquals(2, texts.size());
+        assertEquals(List.of("x"), N.fromJson(texts.get(1), List.class));
+        assertTrue(texts.get(0).contains("4"), texts.get(0));
+    }
+
+    @Test
+    void aRejectedCellOfATypedRowIsReportedForTheRow() throws Exception {
+        final FieldList fields = FieldList.of(Field.of("n", StandardSQLTypeName.INT64));
+        fixBqStubResult(fields, FieldValueList.of(List.of(verifyCell(null)), fields));
+        final var failure = assertThrows(IllegalArgumentException.class, () -> BigQueryExecutor.toList(mockTableResult, SortedLongs.class));
+        assertTrue(failure.getMessage().contains("not accepted by the row collection"), failure.getMessage());
+    }
+
+    @Entity
+    public static class NumericKeys extends LinkedHashMap<Long, Object> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    @Test
+    void wholeRowsDecodeTypedMapValuesButRetainNestedMapsForObjectValues() throws Exception {
+        final FieldList fields = FieldList.of(fixBqRepeatedField("7", StandardSQLTypeName.BYTES));
+        final FieldValueList row = FieldValueList.of(List.of(fixBqRepeated(verifyCell("AQI="))), fields);
+        fixBqStubResult(fields, row);
+        assertEquals(List.of(ByteBuffer.wrap(new byte[] { 1, 2 })), BigQueryExecutor.toList(mockTableResult, Columns.class).getFirst().get("7"));
+
+        final FieldList nested = FieldList.of(Field.of("7", StandardSQLTypeName.STRUCT, Field.of("n", StandardSQLTypeName.INT64)));
+        final FieldValueList record = FieldValueList.of(List.of(fixBqRecord(verifyCell("42"))), nested);
+        assertEquals(Map.of(7L, Map.of("n", "42")), BigQueryExecutor.toEntity(nested, record, NumericKeys.class));
+    }
 
     @Test
     void fixedAndReorderedBoundsAreRetainedForRepeatedAndStructCells() throws Exception {

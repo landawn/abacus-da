@@ -313,12 +313,29 @@ class CassandraContainersTest {
 
     @Test
     void aChangingGenericMapCanIntroduceBinaryKeysAfterItsFirstRecurrence() {
-        assertTrue(JsonBuffers.holdsByteBufferType(Type.of(Layers.class)));
-        final Layers value = (Layers) CassandraContainers.readDeclaredText(Layers.class, """
-                {"tree":{"root":{"branch":{"QQ==":{},"Qg==":{}}}}}
-                """);
-        final var leaf = value.tree().get("root").get("branch");
-        assertEquals(List.of(ByteBuffer.wrap(new byte[] { 65 }), ByteBuffer.wrap(new byte[] { 66 })), List.copyOf(leaf.keySet()));
+        final String tree = "{\"root\":{\"branch\":{\"QQ==\":{},\"Qg==\":{}}}}";
+        final var expected = List.of(ByteBuffer.wrap(new byte[] { 65 }), ByteBuffer.wrap(new byte[] { 66 }));
+        assertTrue(JsonBuffers.holdsByteBufferType(Type.of(Shift.class)));
+        final Shift<?, ?> raw = (Shift<?, ?>) CassandraContainers.readDeclaredText(Shift.class, tree);
+        assertEquals(expected, List.copyOf(raw.get("root").get("branch").keySet()));
+        // Both written buffers would have zero bytes remaining and compare equal as keys.
+        assertThrows(IllegalArgumentException.class, () -> CassandraContainers.readDeclaredJson(Shift.class, tree));
+
+        final Type<?> named = Type.of(Shift.class.getCanonicalName() + "<String, String>");
+        assertTrue(JsonBuffers.holdsByteBufferType(named));
+        final Shift<?, ?> explicit = (Shift<?, ?>) CassandraContainers.readDeclaredText(named, tree);
+        assertEquals(expected, List.copyOf(explicit.get("root").get("branch").keySet()));
+
+        assertTrue(JsonBuffers.holdsByteBufferType(Type.of(BoundLayers.class)));
+        final BoundLayers value = (BoundLayers) CassandraContainers.readDeclaredText(BoundLayers.class, "{\"tree\":" + tree + "}");
+        assertEquals(expected, List.copyOf(value.tree().get("root").get("branch").keySet()));
+    }
+
+    @Test
+    void recursiveParameterizedPropertyIsRejectedBeforeCassandraCanReadTheRow() {
+        // abacus-common 8.3.7 attempts to expand the reflected declaration while building property metadata.
+        assertThrows(IllegalArgumentException.class, () -> ParserUtil.getBeanInfo(Layers.class));
+        assertThrows(IllegalArgumentException.class, () -> CassandraContainers.readDeclaredText(Layers.class, "{\"tree\":{}}"));
     }
 
     @Test
@@ -463,6 +480,19 @@ class CassandraContainersTest {
         assertEquals(42, CassandraContainers.readDeclaredJson(Number.class, "42"));
         assertSame(CassandraValues.NOT_A_WRAPPER, CassandraContainers.readDeclaredJson(Integer.class, 123));
         assertSame(CassandraValues.NOT_A_WRAPPER, CassandraContainers.readDeclaredJson(String.class, "abc"));
+    }
+
+    @Test
+    void textForTheRawIterableClassIsReadAsForAnIterableProperty() {
+        for (final String text : new String[] { "plain", "12", "a,b", "http://x/y", "", "\"abc\"" }) {
+            assertEquals(List.of(text), CassandraContainers.readDeclaredText(Iterable.class, text), text);
+            assertEquals(CassandraContainers.readDeclaredText(Type.of(Iterable.class), text, false), CassandraContainers.readDeclaredText(Iterable.class, text),
+                    text);
+        }
+
+        assertEquals(List.of(1, 2), CassandraContainers.readDeclaredText(Iterable.class, "[1, 2]"));
+        assertSame(CassandraValues.NOT_A_WRAPPER, CassandraContainers.readDeclaredText(Iterable.class, 12));
+        assertSame(CassandraValues.NOT_A_WRAPPER, CassandraContainers.readDeclaredText(Iterable.class, null));
     }
 
     @Test
@@ -665,6 +695,10 @@ class CassandraContainersTest {
     }
 
     public record Layers(Shift<String, String> tree) {
+    }
+
+    public record BoundLayers(
+            @com.landawn.abacus.annotation.Type(name = "com.landawn.abacus.da.cassandra.CassandraContainersTest.Shift<String, String>") Shift<String, String> tree) {
     }
 
     @SuppressWarnings("serial")

@@ -341,7 +341,8 @@ public class CassandraExecutorTest extends TestBase {
             assertThrows(IllegalArgumentException.class, () -> executor.gett(null, "id-1"));
             assertThrows(IllegalArgumentException.class, () -> executor.exists((Class<?>) null, Filters.eq("id", 1)));
             assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.UDTCodec.create((UserDefinedType) null, (Class<Object>) null));
-            assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.UDTCodec.create((UserDefinedType) null, Map.class));
+            assertEquals("'cqlType' cannot be null",
+                    assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.UDTCodec.create((UserDefinedType) null, Map.class)).getMessage());
             assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.UDTCodec.create((Session) null, "ks", "udt", Map.class));
             assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.UDTCodec.create(session, null, "udt", Map.class));
             assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.UDTCodec.create(session, "ks", null, Map.class));

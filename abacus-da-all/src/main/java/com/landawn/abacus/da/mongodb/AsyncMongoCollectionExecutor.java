@@ -114,9 +114,9 @@ import com.mongodb.client.result.UpdateResult;
  * after cancellation. Cancellation after successful completion returns {@code false} and does not close the delivered
  * stream.</p>
  *
- * <p>These methods also need {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR}, although no work runs on
- * it. Once it has been shut down (for example during JVM shutdown) they throw {@link IllegalStateException} before
- * submitting work.</p>
+ * <p>The configured {@link AsyncExecutor} runs the query and supplies the executor for subsequent asynchronous
+ * stages. Shutting down the configured executor prevents new submissions. An independent executor remains usable
+ * after the library's shared default executor shuts down.</p>
  *
  * <h2>Concurrency</h2>
  * <p>Instances can be shared between threads. Each in-flight synchronous call occupies a thread
@@ -2221,7 +2221,9 @@ public final class AsyncMongoCollectionExecutor {
      *
      * <p>The returned future completes exceptionally if the delegated {@code query} operation fails while converting documents or executing the
      * MongoDB command. This includes an {@link IllegalArgumentException} when {@code rowType} is not a supported row type (such as
-     * {@code String}, {@code MutableInt} or {@code Pair}), and one when {@code rowType} is a single-value class and a returned document
+     * {@code String}, {@code MutableInt} or {@code Pair}), one when {@code rowType} is a Map or {@link Document} class and documents are
+     * returned but none of them holds a field (a projection that excludes {@code _id} leaves an empty document for a match that has none of
+     * the projected fields), and one when {@code rowType} is a single-value class and a returned document
      * holds two or more fields (including {@code _id}) or a field other than the one column's, or documents are returned and none of them
      * holds a field, or a value cannot be converted to it (see {@code rowType}).</p>
      *
@@ -2264,7 +2266,9 @@ public final class AsyncMongoCollectionExecutor {
      *
      * <p>The returned future completes exceptionally if the delegated {@code query} operation fails while converting documents or executing the
      * MongoDB command. This includes an {@link IllegalArgumentException} when {@code rowType} is not a supported row type (such as {@code String},
-     * {@code MutableInt} or {@code Pair}), and one when {@code rowType} is a single-value class and a returned document holds two or more fields
+     * {@code MutableInt} or {@code Pair}), one when {@code rowType} is a Map or {@link Document} class and documents are returned but none of
+     * them holds a field (a projection that excludes {@code _id} leaves an empty document for a match that has none of the projected fields),
+     * and one when {@code rowType} is a single-value class and a returned document holds two or more fields
      * (including {@code _id}) or a field other than the one column's, or documents are returned and none of them holds a field, or a value cannot
      * be converted to it (see {@code rowType}).</p>
      *
@@ -2312,8 +2316,7 @@ public final class AsyncMongoCollectionExecutor {
      * stream.</p>
      *
      * @return a ContinuableFuture that completes with a Stream of Document objects representing all documents in the collection
-     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
-     *         has been shut down before task submission
+     * @throws IllegalStateException if the configured AsyncExecutor has been shut down or returns a null executor
      * @throws RejectedExecutionException if the backing executor refuses the submitted task
      * @see #stream(Class)
      * @see #stream(Bson)
@@ -2344,8 +2347,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param rowType the Class object representing the row type
      * @return a ContinuableFuture that completes with a typed Stream of all documents in the collection
      * @throws IllegalArgumentException if {@code rowType} is null
-     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
-     *         has been shut down before task submission
+     * @throws IllegalStateException if the configured AsyncExecutor has been shut down or returns a null executor
      * @throws RejectedExecutionException if the backing executor refuses the submitted task
      * @see #stream()
      * @see #stream(Bson, Class)
@@ -2375,8 +2377,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param filter the query filter to match documents (must not be null)
      * @return a ContinuableFuture that completes with a Stream of Document objects
      * @throws IllegalArgumentException if {@code filter} is null
-     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
-     *         has been shut down before task submission
+     * @throws IllegalStateException if the configured AsyncExecutor has been shut down or returns a null executor
      * @throws RejectedExecutionException if the backing executor refuses the submitted task
      */
     public ContinuableFuture<Stream<Document>> stream(final Bson filter) throws IllegalArgumentException, IllegalStateException, RejectedExecutionException {
@@ -2407,8 +2408,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param rowType the Class object representing the row type
      * @return a ContinuableFuture that completes with a typed Stream
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
-     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
-     *         has been shut down before task submission
+     * @throws IllegalStateException if the configured AsyncExecutor has been shut down or returns a null executor
      * @throws RejectedExecutionException if the backing executor refuses the submitted task
      */
     public <T> ContinuableFuture<Stream<T>> stream(final Bson filter, final Class<T> rowType)
@@ -2441,8 +2441,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param rowType the Class object representing the row type
      * @return a ContinuableFuture that completes with a paginated typed Stream
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if {@code rowType} is null
-     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
-     *         has been shut down before task submission
+     * @throws IllegalStateException if the configured AsyncExecutor has been shut down or returns a null executor
      * @throws RejectedExecutionException if the backing executor refuses the submitted task
      */
     public <T> ContinuableFuture<Stream<T>> stream(final Bson filter, final int offset, final int count, final Class<T> rowType)
@@ -2479,8 +2478,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param rowType the Class object representing the row type
      * @return a ContinuableFuture that completes with a projected typed Stream
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
-     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
-     *         has been shut down before task submission
+     * @throws IllegalStateException if the configured AsyncExecutor has been shut down or returns a null executor
      * @throws RejectedExecutionException if the backing executor refuses the submitted task
      * @see #stream(Collection, Bson, Bson, Class)
      */
@@ -2519,8 +2517,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param rowType the Class object representing the row type
      * @return a ContinuableFuture that completes with a paginated projected typed Stream
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if {@code rowType} is null
-     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
-     *         has been shut down before task submission
+     * @throws IllegalStateException if the configured AsyncExecutor has been shut down or returns a null executor
      * @throws RejectedExecutionException if the backing executor refuses the submitted task
      * @see #stream(Collection, Bson, Bson, int, int, Class)
      */
@@ -2566,8 +2563,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param rowType the Class object representing the row type
      * @return a ContinuableFuture that completes with a sorted projected typed Stream
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
-     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
-     *         has been shut down before task submission
+     * @throws IllegalStateException if the configured AsyncExecutor has been shut down or returns a null executor
      * @throws RejectedExecutionException if the backing executor refuses the submitted task
      * @see com.mongodb.client.model.Sorts
      */
@@ -2613,8 +2609,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param rowType the Class object representing the row type
      * @return a ContinuableFuture that completes with a fully configured typed Stream
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if {@code rowType} is null
-     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
-     *         has been shut down before task submission
+     * @throws IllegalStateException if the configured AsyncExecutor has been shut down or returns a null executor
      * @throws RejectedExecutionException if the backing executor refuses the submitted task
      */
     public <T> ContinuableFuture<Stream<T>> stream(final Collection<String> selectPropNames, final Bson filter, final Bson sort, final int offset,
@@ -2635,7 +2630,8 @@ public final class AsyncMongoCollectionExecutor {
      *
      * <p>For a single-value {@code rowType}, each document's sole non-{@code _id} field is converted; a document
      * that has only its {@code _id} (for example because it lacks the projected field) has its {@code _id}
-     * converted instead. Use {@link #stream(Collection, Bson, Bson, Class)} to get {@code null} for a missing field.
+     * converted instead. Use {@link #stream(Collection, Bson, Bson, Class)} to get {@code null} (or the default, such as
+     * {@code 0}, for a primitive or holder type) for a missing field.
      * Result types that can directly hold a {@link Document} (such as {@code Object} or {@link Bson}) receive the raw
      * projected documents.</p>
      *
@@ -2657,8 +2653,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param rowType the Class object representing the row type
      * @return a ContinuableFuture that completes with a projected and sorted typed Stream
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code rowType} is null
-     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
-     *         has been shut down before task submission
+     * @throws IllegalStateException if the configured AsyncExecutor has been shut down or returns a null executor
      * @throws RejectedExecutionException if the backing executor refuses the submitted task
      * @see com.mongodb.client.model.Projections
      */
@@ -2678,9 +2673,9 @@ public final class AsyncMongoCollectionExecutor {
      *
      * <p>For a single-value {@code rowType}, each document's sole non-{@code _id} field is converted; a document
      * that has only its {@code _id} (for example because it lacks the projected field) has its {@code _id}
-     * converted instead. Use {@link #stream(Collection, Bson, Bson, int, int, Class)} to get {@code null} for a
-     * missing field. Result types that can directly hold a {@link Document} (such as {@code Object} or {@link Bson})
-     * receive the raw projected documents.</p>
+     * converted instead. Use {@link #stream(Collection, Bson, Bson, int, int, Class)} to get {@code null} (or the
+     * default, such as {@code 0}, for a primitive or holder type) for a missing field. Result types that can directly
+     * hold a {@link Document} (such as {@code Object} or {@link Bson}) receive the raw projected documents.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -2705,8 +2700,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param rowType the Class object representing the row type
      * @return a ContinuableFuture that completes with a fully configured typed Stream
      * @throws IllegalArgumentException if {@code filter} is null, or if {@code offset} is negative, or if {@code count} is negative, or if {@code rowType} is null
-     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
-     *         has been shut down before task submission
+     * @throws IllegalStateException if the configured AsyncExecutor has been shut down or returns a null executor
      * @throws RejectedExecutionException if the backing executor refuses the submitted task
      * @see com.mongodb.client.model.Projections
      */
@@ -4568,8 +4562,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param rowType the class to deserialize the distinct values into
      * @return a ContinuableFuture that completes with a Stream of distinct values
      * @throws IllegalArgumentException if {@code fieldName} is null or empty, or if {@code rowType} is null
-     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
-     *         has been shut down before task submission
+     * @throws IllegalStateException if the configured AsyncExecutor has been shut down or returns a null executor
      * @throws RejectedExecutionException if the backing executor refuses the submitted task
      * @see #distinct(String, Bson, Class)
      */
@@ -4608,8 +4601,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param rowType the class to deserialize the distinct values into
      * @return a ContinuableFuture that completes with a Stream of distinct values
      * @throws IllegalArgumentException if {@code fieldName} is null or empty, or if {@code filter} is null, or if {@code rowType} is null
-     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
-     *         has been shut down before task submission
+     * @throws IllegalStateException if the configured AsyncExecutor has been shut down or returns a null executor
      * @throws RejectedExecutionException if the backing executor refuses the submitted task
      * @see #distinct(String, Class)
      */
@@ -4649,8 +4641,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param pipeline the aggregation pipeline to execute
      * @return a ContinuableFuture that completes with a Stream of result Documents
      * @throws IllegalArgumentException if {@code pipeline} is null
-     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
-     *         has been shut down before task submission
+     * @throws IllegalStateException if the configured AsyncExecutor has been shut down or returns a null executor
      * @throws RejectedExecutionException if the backing executor refuses the submitted task
      * @see #aggregate(List, Class)
      * @see com.mongodb.client.model.Aggregates
@@ -4692,8 +4683,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param rowType the class to deserialize the result documents into
      * @return a ContinuableFuture that completes with a Stream of result objects
      * @throws IllegalArgumentException if {@code pipeline} is null, or if {@code rowType} is null
-     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
-     *         has been shut down before task submission
+     * @throws IllegalStateException if the configured AsyncExecutor has been shut down or returns a null executor
      * @throws RejectedExecutionException if the backing executor refuses the submitted task
      * @see #aggregate(List)
      * @see com.mongodb.client.model.Aggregates
@@ -4727,8 +4717,7 @@ public final class AsyncMongoCollectionExecutor {
      *        by the delegated {@code groupBy} operation and completes the returned future exceptionally
      * @return a ContinuableFuture that completes with a Stream of grouped Documents
      * @throws IllegalArgumentException if {@code fieldName} is null or empty
-     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
-     *         has been shut down before task submission
+     * @throws IllegalStateException if the configured AsyncExecutor has been shut down or returns a null executor
      * @throws RejectedExecutionException if the backing executor refuses the submitted task
      * @see #groupBy(Collection)
      * @see #aggregate(List)
@@ -4777,8 +4766,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param rowType the class to convert results to
      * @return a ContinuableFuture that completes with a Stream of typed grouped results
      * @throws IllegalArgumentException if {@code fieldName} is null or empty, or if {@code rowType} is null
-     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
-     *         has been shut down before task submission
+     * @throws IllegalStateException if the configured AsyncExecutor has been shut down or returns a null executor
      * @throws RejectedExecutionException if the backing executor refuses the submitted task
      * @see #groupBy(String)
      * @see #groupBy(Collection, Class)
@@ -4821,8 +4809,7 @@ public final class AsyncMongoCollectionExecutor {
      *        Invalid or overlapping member paths complete the returned future exceptionally.
      * @return a ContinuableFuture that completes with a Stream of grouped Documents
      * @throws IllegalArgumentException if {@code fieldNames} is null or empty
-     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
-     *         has been shut down before task submission
+     * @throws IllegalStateException if the configured AsyncExecutor has been shut down or returns a null executor
      * @throws RejectedExecutionException if the backing executor refuses the submitted task
      * @see #groupBy(String)
      * @see #aggregate(List)
@@ -4873,8 +4860,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param rowType the class to convert results to
      * @return a ContinuableFuture that completes with a Stream of typed grouped results
      * @throws IllegalArgumentException if {@code fieldNames} is null or empty, or if {@code rowType} is null
-     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
-     *         has been shut down before task submission
+     * @throws IllegalStateException if the configured AsyncExecutor has been shut down or returns a null executor
      * @throws RejectedExecutionException if the backing executor refuses the submitted task
      * @see #groupBy(Collection)
      * @see #groupBy(String, Class)
@@ -4920,8 +4906,7 @@ public final class AsyncMongoCollectionExecutor {
      *        by the delegated {@code groupByAndCount} operation and completes the returned future exceptionally
      * @return a ContinuableFuture that completes with a Stream of Documents containing group keys and counts
      * @throws IllegalArgumentException if {@code fieldName} is null or empty
-     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
-     *         has been shut down before task submission
+     * @throws IllegalStateException if the configured AsyncExecutor has been shut down or returns a null executor
      * @throws RejectedExecutionException if the backing executor refuses the submitted task
      * @see #groupByAndCount(Collection)
      * @see #groupBy(String)
@@ -4967,8 +4952,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param rowType the class to convert results to
      * @return a ContinuableFuture that completes with a Stream of typed results containing group keys and counts
      * @throws IllegalArgumentException if {@code fieldName} is null or empty, or if {@code rowType} is null
-     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
-     *         has been shut down before task submission
+     * @throws IllegalStateException if the configured AsyncExecutor has been shut down or returns a null executor
      * @throws RejectedExecutionException if the backing executor refuses the submitted task
      * @see #groupByAndCount(String)
      * @see #groupByAndCount(Collection, Class)
@@ -5023,8 +5007,7 @@ public final class AsyncMongoCollectionExecutor {
      *        Invalid or overlapping member paths complete the returned future exceptionally.
      * @return a ContinuableFuture that completes with a Stream of Documents containing composite group keys and counts
      * @throws IllegalArgumentException if {@code fieldNames} is null or empty
-     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
-     *         has been shut down before task submission
+     * @throws IllegalStateException if the configured AsyncExecutor has been shut down or returns a null executor
      * @throws RejectedExecutionException if the backing executor refuses the submitted task
      * @see #groupByAndCount(String)
      * @see #groupBy(Collection)
@@ -5076,8 +5059,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param rowType the class to convert results to
      * @return a ContinuableFuture that completes with a Stream of typed results containing composite group keys and counts
      * @throws IllegalArgumentException if {@code fieldNames} is null or empty, or if {@code rowType} is null
-     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
-     *         has been shut down before task submission
+     * @throws IllegalStateException if the configured AsyncExecutor has been shut down or returns a null executor
      * @throws RejectedExecutionException if the backing executor refuses the submitted task
      * @see #groupByAndCount(Collection)
      * @see #groupByAndCount(String, Class)
@@ -5114,8 +5096,7 @@ public final class AsyncMongoCollectionExecutor {
      * @param reduceFunction the JavaScript reduce function
      * @return a ContinuableFuture that completes with a Stream of result Documents
      * @throws IllegalArgumentException if {@code mapFunction} is null or empty, or if {@code reduceFunction} is null or empty
-     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
-     *         has been shut down before task submission
+     * @throws IllegalStateException if the configured AsyncExecutor has been shut down or returns a null executor
      * @throws RejectedExecutionException if the backing executor refuses the submitted task
      * @deprecated Use {@link #aggregate(List)} with aggregation pipeline instead.
      * @see #aggregate(List)
@@ -5152,8 +5133,7 @@ public final class AsyncMongoCollectionExecutor {
      * @return a ContinuableFuture that completes with a Stream of result objects
      * @throws IllegalArgumentException if {@code mapFunction} is null or empty, or if {@code reduceFunction} is null or empty, or if {@code
      *         rowType} is null
-     * @throws IllegalStateException if the backing AsyncExecutor (or {@code abacus-common}'s shared default {@code N.ASYNC_EXECUTOR})
-     *         has been shut down before task submission
+     * @throws IllegalStateException if the configured AsyncExecutor has been shut down or returns a null executor
      * @throws RejectedExecutionException if the backing executor refuses the submitted task
      * @deprecated Use {@link #aggregate(List, Class)} with aggregation pipeline instead.
      * @see #aggregate(List, Class)
@@ -5175,10 +5155,8 @@ public final class AsyncMongoCollectionExecutor {
         N.checkState(executor != null, "Backing AsyncExecutor returned a null Executor");
 
         final CloseOnCancelFuture<T> future = new CloseOnCancelFuture<>();
-        // Wrap before submitting: ContinuableFuture.wrap reads abacus-common's shared default executor, which throws
-        // IllegalStateException once that pool's JVM shutdown hook has run. Thrown after submission, that failure left
-        // the already-running operation (an open cursor, or an aggregate's $out/$merge write) with no future to cancel
-        // it or to deliver and close its stream. wrap only stores the reference; the delegate is read later.
+        // Prepare the wrapper before opening a cursor. The default executor is resolved lazily,
+        // so thenUse below can supply the configured executor for continuations.
         final ContinuableFuture<Stream<T>> wrapped = ContinuableFuture.wrap(future);
 
         try {
@@ -5188,7 +5166,7 @@ public final class AsyncMongoCollectionExecutor {
                 return stream;
             }));
 
-            // thenUse must follow setDelegate: its delay stage asks the wrapped future isDone() when it is created.
+            // thenUse observes isDone() immediately and therefore needs the delegate to be installed.
             return wrapped.thenUse(executor);
         } catch (final Throwable e) {
             // No future will ever be returned to the caller, so cancel the submitted task and close any stream

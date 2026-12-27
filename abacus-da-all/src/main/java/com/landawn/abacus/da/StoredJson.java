@@ -319,6 +319,7 @@ public final class StoredJson {
      *
      * @return a number, boolean, text or null
      * @throws IllegalStateException for an array or object
+     * @throws NumberFormatException if a bare number has an exponent beyond the supported range
      */
     public Object scalar() {
         return inferScalar(false, false);
@@ -331,6 +332,7 @@ public final class StoredJson {
      * @param preserveScale whether decimal scale matters to the identity of this value
      * @return a number, boolean, text or null
      * @throws IllegalStateException for an array or object
+     * @throws NumberFormatException if a bare number has an exponent beyond the supported range
      */
     public Object storedScalar(final boolean preserveScale) {
         return inferScalar(true, preserveScale);

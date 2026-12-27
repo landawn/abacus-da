@@ -441,6 +441,31 @@ class TypedJsonTest {
     }
 
     @Test
+    void versionedUntypedContainersDistinguishBareNonFiniteNumbersFromText() {
+        final List<Object> values = List.of(Double.NaN, "NaN", Double.POSITIVE_INFINITY, 1);
+        final HBaseColumn<List<Object>> column = HBaseColumn.valueOf(values, 5);
+        final HBaseColumn<Map<String, Object>> fields = HBaseColumn.valueOf(Map.of("a", Double.NaN, "b", "NaN"), 6);
+        assertEquals(column, TypedJson.readStored(N.stringOf(column), Type.of("HBaseColumn<List<Object>>")));
+        assertEquals(fields, TypedJson.readStored(N.stringOf(fields), Type.of("HBaseColumn<Map<String, Object>>")));
+        // Inside a document the payload is part of a quoted string.
+        assertEquals(List.of(column), TypedJson.readStored(N.stringOf(List.of(column)), Type.of("List<HBaseColumn<List<Object>>>")));
+        assertEquals(Map.of("k", column), TypedJson.readStored(N.stringOf(Map.of("k", column)), Type.of("Map<String, HBaseColumn<List<Object>>>")));
+        final var versions = new Versions(column, values);
+        assertEquals(versions, TypedJson.readStored(N.stringOf(versions), Type.of(Versions.class)));
+
+        final String loose = Type.of(LooseTopic.class).name();
+        for (final String payload : List.of("List", "Object[]", "Map<String, List<Object>>", "java.util.Optional<List<Object>>", loose)) {
+            assertTrue(TypedJson.requiresTypedRead(Type.of("HBaseColumn<" + payload + ">")), payload);
+        }
+        // A payload without an untyped position keeps the ordinary column codec, and an Object payload is text.
+        final String topic = Type.of(Topic.class).name();
+        for (final String payload : List.of("Object", "java.util.Optional<Object>", "List<Long>", "String[]", "Map<String, List<Double>>", topic)) {
+            assertFalse(TypedJson.requiresTypedRead(Type.of("HBaseColumn<" + payload + ">")), payload);
+        }
+        assertEquals(HBaseColumn.valueOf("NaN", 5), TypedJson.readStored("5:NaN", Type.of("HBaseColumn<Object>")));
+    }
+
+    @Test
     void versionedNullEmptyAndPopulatedWrappersRemainDistinct() {
         final var values = List.of(HBaseColumn.valueOf(null, 2), HBaseColumn.valueOf(Optional.empty(), 3), HBaseColumn.valueOf(Optional.of(DECIMAL), 4));
         final Type<?> type = Type.of("List<HBaseColumn<java.util.Optional<Number>>>");
@@ -452,6 +477,100 @@ class TypedJsonTest {
         final var literal = HBaseColumn.valueOf("\\~abacus-hbase-column:v1~N", 5);
         assertFalse(TypedJson.requiresTypedRead(Type.of("HBaseColumn<String>")));
         assertEquals(literal, TypedJson.readStored(N.stringOf(literal), Type.of("HBaseColumn<String>")));
+    }
+
+    @Test
+    void aClassWithoutATextCodecIsRejectedInsteadOfLeavingItsTextInAWrapperOrContainer() {
+        final Map<String, String> documents = new LinkedHashMap<>();
+        documents.put("java.time.Year", "2024");
+        documents.put("Optional<java.time.Year>", "2024");
+        documents.put("java.util.Optional<Nullable<java.time.Year>>", "2024");
+        documents.put("HBaseColumn<java.time.Year>", "5:2024");
+        documents.put("Set<java.time.Year>", "[\"2024\"]");
+        documents.put("Map<Long, java.time.Year>", "{\"1\":\"2024\"}");
+        documents.put("Map<java.time.Year, String>", "{\"2024\":\"a\"}");
+
+        // read and readStored leave these to the standard JSON codec unless something else in the type needs the token reader.
+        final Map<String, String> plainDocuments = new LinkedHashMap<>();
+        plainDocuments.put("List<java.time.Year>", "[\"2024\"]");
+        plainDocuments.put("List<Optional<java.time.Year>>", "[\"2024\"]");
+        plainDocuments.put("Map<String, java.time.Year>", "{\"a\":\"2024\"}");
+        plainDocuments.put("Map<String, List<Holder<java.time.Year>>>", "{\"a\":[\"2024\"]}");
+        plainDocuments.keySet().forEach(declaration -> assertFalse(TypedJson.requiresTypedRead(Type.of(declaration)), declaration));
+
+        final Type<?> years = Type.of("Set<java.time.Year>");
+        READERS.forEach((name, reader) -> {
+            final Map<String, String> rejected = new LinkedHashMap<>(documents);
+            if (name.equals("readExact")) {
+                rejected.putAll(plainDocuments);
+            }
+            rejected.forEach((declaration, text) -> {
+                final var failure = assertThrows(IllegalArgumentException.class, () -> reader.apply(text, Type.of(declaration)), name + " " + declaration);
+                assertEquals("Conversion returned java.lang.String for java.time.Year", failure.getMessage(), name + " " + declaration);
+            });
+            final var number = assertThrows(IllegalArgumentException.class, () -> reader.apply("[2024]", years), name);
+            assertEquals("Conversion returned java.lang.Integer for java.time.Year", number.getMessage(), name);
+            assertEquals(Collections.singleton(null), reader.apply("[null]", years), name);
+            assertEquals(Set.of(), reader.apply("[]", years), name);
+        });
+    }
+
+    @Test
+    void positionsThatCanHoldTextAndNumbersKeepTheInferredValue() {
+        for (final String element : List.of("Object", "java.io.Serializable", "Comparable")) {
+            final Type<?> type = Type.of("List<" + element + ">");
+            assertFalse(TypedJson.requiresTypedRead(type), element);
+            READERS.forEach((name, reader) -> assertEquals(List.of("a", 12, true), reader.apply("[\"a\",12,true]", type), name + " " + element));
+        }
+        final Type<?> links = Type.of("List<java.net.URI>");
+        assertFalse(TypedJson.requiresTypedRead(links));
+        READERS.forEach((name, reader) -> assertEquals(List.of(java.net.URI.create("a")), reader.apply("[\"a\"]", links), name));
+    }
+
+    @Test
+    void aCharSequenceReceivesTheTextOfANumberAndDoesNotRequestATypedRead() {
+        final Type<?> texts = Type.of("Map<Long, CharSequence>");
+        READERS.forEach((name, reader) -> assertEquals(Map.of(1L, "12", 2L, "1.50", 3L, "a"), reader.apply("{\"1\":12,\"2\":1.50,\"3\":\"a\"}", texts), name));
+        final Type<?> optionalTexts = Type.of("Set<java.util.Optional<CharSequence>>");
+        READERS.forEach((name, reader) -> assertEquals(Set.of(Optional.of("12")), reader.apply("[12]", optionalTexts), name));
+
+        // Text is a valid CharSequence. An adapter parses a text column as JSON when this is true, so [draft] would not stay one element.
+        final Type<?> lines = Type.of("List<CharSequence>");
+        assertFalse(TypedJson.requiresTypedRead(lines));
+        READERS.forEach((name, reader) -> assertEquals(Arrays.asList("12", null), reader.apply("[\"12\",null]", lines), name));
+    }
+
+    @Test
+    void aTextPropertyReceivesTheJsonTextOfAnObjectOrArray() {
+        // The Map<Long, String> makes the bean use the token reader. The other properties must not depend on that.
+        assertTrue(TypedJson.requiresTypedRead(Type.of(TextSlots.class)));
+        for (final String text : List.of("{\"a\": 1.5}", "[\"x\", 2]")) {
+            READERS.forEach((name, reader) -> {
+                final var slots = (TextSlots) reader.apply("{\"text\":" + text + ",\"value\":" + text + "}", Type.of(TextSlots.class));
+                assertEquals(text, slots.text, name);
+                assertEquals(text, slots.value, name);
+            });
+        }
+    }
+
+    public static class TextSlots {
+        public Map<Long, String> labels;
+        public CharSequence text;
+        public Comparable<?> value;
+    }
+
+    @Test
+    void aContainerRejectsAnAdapterResultOfAnotherClass() {
+        final Type<?> years = Type.of("List<java.time.Year>");
+        final java.time.Year year = java.time.Year.of(2024);
+        assertEquals(List.of(year), TypedJson.convertContainer(List.of(year), years, false, (value, type) -> value));
+        assertThrows(IllegalArgumentException.class, () -> TypedJson.convertContainer(List.of("2024"), years, false, (value, type) -> value));
+        assertThrows(IllegalArgumentException.class,
+                () -> TypedJson.convertContainer(List.of("2024"), Type.of("java.time.Year[]"), false, (value, type) -> value));
+        assertThrows(IllegalArgumentException.class,
+                () -> TypedJson.convertContainer(Map.of("2024", "a"), Type.of("Map<java.time.Year, String>"), false, (value, type) -> value));
+        assertThrows(IllegalArgumentException.class,
+                () -> TypedJson.convertContainer(Map.of("a", "2024"), Type.of("Map<String, java.time.Year>"), false, (value, type) -> value));
     }
 
     @Test
@@ -1380,7 +1499,12 @@ class TypedJsonTest {
         final java.lang.reflect.Type badOwnerReflect = UnexpressibleOwnerHolder.class.getDeclaredField("child").getGenericType();
         final Type<?> badOwnerChild = (Type<?>) java.lang.reflect.Proxy.newProxyInstance(Type.class.getClassLoader(), new Class<?>[] { Type.class },
                 (proxy, method, args) -> "reflectType".equals(method.getName()) ? badOwnerReflect : null);
-        assertTrue(TypedJson.anyOwnerArgument(badOwnerChild, t -> false));
+        assertFalse(TypedJson.anyOwnerArgument(badOwnerChild, t -> false));
+        assertTrue(TypedJson.anyOwnerArgument(badOwnerChild, t -> ContainerTypes.element(t).javaType() == Long.class));
+        final var expanding = UnexpressibleOwnerHolder.class.getDeclaredField("expanding").getGenericType();
+        final Type<?> recursiveOwner = (Type<?>) java.lang.reflect.Proxy.newProxyInstance(Type.class.getClassLoader(), new Class<?>[] { Type.class },
+                (proxy, method, args) -> "reflectType".equals(method.getName()) ? expanding : null);
+        assertTrue(TypedJson.anyOwnerArgument(recursiveOwner, t -> false));
     }
 
     @Test
@@ -1813,6 +1937,19 @@ class TypedJsonTest {
         public Optional<Double> doubleVal;
     }
 
+    public record Versions(HBaseColumn<List<Object>> column, List<Object> plain) {
+    }
+
+    public static class Topic {
+        public String title;
+        public List<Topic> children;
+        public Map<String, Topic> related;
+    }
+
+    public static class LooseTopic extends Topic {
+        public Object detail;
+    }
+
     public static class SkippedNumberFormatBean {
         @JsonXmlField(direction = JsonXmlField.Direction.SERIALIZE_ONLY, numberFormat = "0%")
         public Number exportOnly;
@@ -1842,6 +1979,7 @@ class TypedJsonTest {
     @SuppressWarnings("unused")
     private static class UnexpressibleOwnerHolder {
         EnclosingOwner<SingleParamMap<Long>>.Child child;
+        EnclosingOwner<Expanding<Long>>.Child expanding;
     }
 
     public static class TokenShapeBean {

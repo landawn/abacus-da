@@ -99,7 +99,9 @@ import com.landawn.abacus.util.stream.Stream;
  * error: item mapping, direct ({@code M}) bean mapping and single-value reads ({@code toValue}/{@code toList} with
  * {@code Boolean.class}) read it as {@code false} for both {@code Boolean} and {@code boolean}, while a bean in JSON
  * context (an element of {@code L}, or an {@code S} attribute holding JSON text) reads it as {@code null} for a
- * {@code Boolean} and {@code false} for a {@code boolean}. A native Java number (a decoded {@code Map} value converted to a
+ * {@code Boolean} and {@code false} for a {@code boolean}. The elements and map values of an item's typed collection or map
+ * ({@code List<Boolean>}, {@code Map<String, Boolean>}) are in JSON context too; those of a directly mapped bean, and the
+ * elements of an item's {@code Boolean[]}, are not. A native Java number (a decoded {@code Map} value converted to a
  * bean) converts only as an {@code Integer}, {@code Short} or {@code Byte} {@code 1} (true), {@code 0} or {@code -1}
  * (false); any other value or {@code Number} class is rejected with {@link IllegalArgumentException}. A JSON number token in
  * the JSON text of an {@code S} attribute follows the same rule: {@code {"flag":1}} reads as {@code true}, {@code {"flag":0}}
@@ -776,6 +778,13 @@ public abstract class DynamoDBExecutorBase {
             }
         }
 
+        // A binary value is one element of an untyped collection or array, but N.convert spreads a byte[] into Byte elements
+        // (and reads it as Base64 text for a ByteBuffer[]).
+        if ((value instanceof ByteBuffer || value instanceof byte[]) && (Collection.class.isAssignableFrom(targetClass) || targetClass == Object[].class
+                || targetClass == ByteBuffer[].class || targetClass == byte[][].class)) {
+            return convertMismatchedValue(value, N.typeOf(targetClass), MappingContext.ITEM);
+        }
+
         // SDK v2 hands out a byte[] for a B attribute. abacus-common's ByteBufferType uses a write-mode convention
         // (content in [0, position)), so N.convert(byte[], ByteBuffer.class) returns a buffer whose position == limit:
         // it reads as EMPTY under the NIO read convention used by the SDK and by toAttributeValue. Wrap the bytes
@@ -840,11 +849,21 @@ public abstract class DynamoDBExecutorBase {
      * (A wrapper declared as a bean property does not come through here for a {@code B} attribute of an item: it keeps the
      * SDK's own value, a {@code ByteBuffer} with SDK v1.)</p>
      *
+     * <p>A decoded list or map ({@code BS}, {@code L} or {@code M}) that is converted through its text, to a scalar or an array, is
+     * copied with every buffer in it, at any depth, replaced by its readable bytes: a {@code String} read from a {@code BS}
+     * attribute became {@code ["", ""]}. A target that can hold the list or map, such as {@code Object[]} or a raw wrapper class,
+     * receives it as is, with the SDK's buffers.</p>
+     *
      * @param value the decoded value
      * @param targetClass the class the value is converted to
-     * @return a copy of the buffer's remaining bytes (the buffer's position is not changed), or {@code value}
+     * @return a copy of the buffer's remaining bytes, a copy of the list or map that holds such copies instead of buffers, or
+     *         {@code value}; no buffer's position is changed
      */
     protected static Object readableBytesOfBuffer(final Object value, final Class<?> targetClass) {
+        if (value instanceof Collection<?> || value instanceof Map<?, ?>) {
+            return isConvertedThroughText(value, targetClass) ? readableBytesOfNestedBuffers(value) : value;
+        }
+
         if (!(value instanceof final ByteBuffer buffer) || targetClass.isInstance(value) || Collection.class.isAssignableFrom(targetClass)
                 || (targetClass.isArray() && targetClass.getComponentType().isAssignableFrom(ByteBuffer.class))) {
             return value;
@@ -853,6 +872,41 @@ public abstract class DynamoDBExecutorBase {
         final byte[] bytes = new byte[buffer.remaining()];
         buffer.get(buffer.position(), bytes);
         return bytes;
+    }
+
+    /**
+     * Returns whether {@code N.convert} reads a decoded list or map as the target class through its text: an array whose elements
+     * cannot be the list or map, or a scalar that cannot hold it.
+     */
+    private static boolean isConvertedThroughText(final Object container, final Class<?> targetClass) {
+        if (targetClass.isArray()) {
+            return !targetClass.getComponentType().isInstance(container);
+        }
+
+        // A raw wrapper such as Optional.class is a scalar type to abacus-common, but it holds the list or map as is.
+        return !targetClass.isInstance(container) && !ValueWrappers.isObjectWrapperClass(targetClass) && isScalarSlot(N.typeOf(targetClass));
+    }
+
+    /**
+     * Copies a decoded list or map, replacing every {@link ByteBuffer} in it by its readable bytes, for a conversion that writes
+     * the value as text. Any other value is returned as is.
+     */
+    private static Object readableBytesOfNestedBuffers(final Object value) {
+        if (value instanceof final Collection<?> values) {
+            final List<Object> result = new ArrayList<>(values.size());
+            for (final Object element : values) {
+                result.add(readableBytesOfNestedBuffers(element));
+            }
+            return result;
+        } else if (value instanceof final Map<?, ?> map) {
+            final Map<Object, Object> result = N.newLinkedHashMap(map.size());
+            for (final Map.Entry<?, ?> entry : map.entrySet()) {
+                result.put(entry.getKey(), readableBytesOfNestedBuffers(entry.getValue()));
+            }
+            return result;
+        }
+
+        return readableBytesOfBuffer(value, byte[].class);
     }
 
     /**
@@ -898,6 +952,22 @@ public abstract class DynamoDBExecutorBase {
      */
     protected static boolean isNonFiniteNumberText(final String text) {
         return NumberText.isNonFiniteLiteral(text);
+    }
+
+    /**
+     * Exposes a key's scalar for validation, including a primitive optional inside another wrapper.
+     * Keep the original value for encoding so existing wrapped numbers retain their string key type.
+     *
+     * @param value a proposed partition or sort key
+     * @return the unwrapped value, or {@code null} for an empty wrapper
+     */
+    protected static Object unwrapKey(final Object value) {
+        final Object content = ValueWrappers.unwrap(value);
+        if (content instanceof String || content instanceof Number) {
+            return content;
+        }
+        final Object primitive = ValueWrappers.primitiveOptionalValue(content);
+        return primitive == ValueWrappers.NOT_A_WRAPPER ? content : primitive;
     }
 
     /**
@@ -2184,8 +2254,10 @@ public abstract class DynamoDBExecutorBase {
      * representations and generic wrappers. Parameterized text uses its declared codec except where the direct
      * bean mapper preserves scalar-to-container conversion (for example a literal String in List&lt;String&gt;).
      * In JSON context, a non-text value that does not fit its declared type is handled by {@code convertMismatchedValue},
-     * as is a binary value for a typed container in a direct bean. Base64 text for a ByteBuffer outside JSON context becomes
-     * a buffer readable from position zero; JSON reads, including wrapper contents, keep the JSON codec's buffer convention.
+     * as are an element of an item's array and, in a direct bean, a binary value for a typed container, a map for a collection
+     * or array, and any value for a collection or map class that fixes its element type. Base64 text for a ByteBuffer outside
+     * JSON context becomes a buffer readable from position zero; JSON reads, including wrapper contents, keep the JSON codec's
+     * buffer convention.
      *
      * <p>A null value produces empty Optional/Nullable wrappers. Holder slots remain null in JSON context and
      * otherwise receive a Holder of the null value for their content type, so a Holder of another wrapper holds that
@@ -2231,20 +2303,28 @@ public abstract class DynamoDBExecutorBase {
             return convertNativeContainer(value, targetType, context);
         } else if (value instanceof String && needsNumberInference(targetType)) {
             return readJsonScalar((String) value, targetType);
-        } else if (context == MappingContext.MAPPED_BEAN && (value instanceof ByteBuffer || value instanceof byte[])
-                && isJsonShapeMismatch(value, targetType)) {
+        } else if (context == MappingContext.MAPPED_BEAN && !(value instanceof String)
+                && (needsNumberInference(targetType) && !(value instanceof Number) || isJsonShapeMismatch(value, targetType) && (value instanceof ByteBuffer
+                        || value instanceof byte[] || value instanceof Map<?, ?> && (targetType.isCollection() || targetType.isObjectArray())
+                        || needsExplicitContainer(targetType)))) {
             // N.convert turns a ByteBuffer into null and a byte array into one-byte arrays or Base64 errors. Apply the binary
-            // rule of item and JSON values to a direct bean's typed containers too.
+            // rule of item and JSON values to a direct bean's typed containers too. A map is their single element, whose own
+            // conversion keeps the bytes of its buffers. N.convert also misses an element type that a subclass fixes: it stored
+            // a Boolean unconverted in a Longs extends ArrayList<Long>. A Number target makes it fail with
+            // UnsupportedOperationException, also for a binary value, instead of the IllegalArgumentException of the other contexts.
             return convertMismatchedValue(value, targetType, context);
         } else if (context == MappingContext.MAPPED_BEAN && !isBinaryConversion(value, targetType.javaType())) {
-            // An SDK v1 buffer converts from its readable bytes, as SDK v2's byte[] does, instead of becoming null or "".
+            // An SDK v1 buffer, also one inside a list or map, converts from its readable bytes, as SDK v2's byte[] does,
+            // instead of becoming null or "".
             return N.convert(readableBytesOfBuffer(value, targetType.javaType()), targetType);
         } else if (value instanceof String && (targetType.isParameterizedType() || targetType.javaType().isEnum() || context == MappingContext.JSON)) {
             return targetType.valueOf((String) value);
-        } else if (context == MappingContext.JSON && isJsonShapeMismatch(value, targetType)) {
+        } else if (context == MappingContext.JSON && isJsonShapeMismatch(value, targetType)
+                || context == MappingContext.ITEM && !(value instanceof String) && isItemShapeMismatch(value, targetType)) {
             // A JSON slot holding a native value of another shape (a boolean, a binary value, or a container that does not
             // match the declared type) is converted or rejected as the JSON reader did. Raw-class conversion would store it
-            // unconverted, e.g. a Boolean inside a List<Long> or a map inside a List<List<Long>>.
+            // unconverted, e.g. a Boolean inside a List<Long> or a map inside a List<List<Long>>. The same holds for an
+            // element of an item's array, such as a Boolean for a List<Long>[].
             return convertMismatchedValue(value, targetType, context);
         }
 
@@ -2295,14 +2375,14 @@ public abstract class DynamoDBExecutorBase {
             TypedJson.checkSingletonTarget(targetType);
             return convertNativeContainer(singletonList(value), targetType, context);
         } else if (needsNumberInference(targetType)) {
-            return readJsonScalar(N.toJson(value), targetType);
+            return readJsonScalar(N.toJson(readableBytesOfNestedBuffers(value)), targetType);
         } else if (value instanceof Number || value instanceof Boolean) {
             // Read the token as JSON does: a type's text codec read 1 as the text "1", an ambiguous date or the character '1'.
             final List<?> result = N.fromJson(N.toJson(singletonList(value)), JsonDeserConfig.create().setElementType(targetType), List.class);
             return result.get(0);
         }
 
-        return targetType.valueOf(N.toJson(value));
+        return targetType.valueOf(N.toJson(readableBytesOfNestedBuffers(value)));
     }
 
     /**

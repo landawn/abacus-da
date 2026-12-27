@@ -75,7 +75,7 @@
 			<dependency>
 				<groupId>com.landawn.abacus</groupId>
 				<artifactId>abacus-common</artifactId>
-		   		<version>8.3.6</version>
+				<version>8.3.7</version>
 				<scope>provided</scope>
 			</dependency>
 
@@ -214,7 +214,7 @@
 				<scope>test</scope>
 			</dependency>
 
-			<!-- abacus-common's XmlUtil (used by CqlMapper.saveTo/load) needs the Jakarta XML Binding API at runtime. -->
+			<!-- Optional XML binding APIs used by tests. CqlMapper uses DOM independently of JAXB. -->
 			<dependency>
 				<groupId>jakarta.xml.bind</groupId>
 				<artifactId>jakarta.xml.bind-api</artifactId>

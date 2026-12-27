@@ -19,6 +19,8 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.math.BigDecimal;
@@ -41,6 +43,7 @@ import java.util.Calendar;
 import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.SequencedCollection;
 import java.util.SequencedSet;
@@ -100,6 +103,40 @@ class CassandraValuesTest {
         assertAll(() -> assertEquals(List.of(blob), new ArrayList<>(sequencedSet)), () -> assertEquals(List.of(blob), new ArrayList<>(sequencedCollection)),
                 () -> assertEquals(List.of(blob), immutableList), () -> assertEquals(List.of(blob), new ArrayList<>(deque)),
                 () -> assertEquals(List.of(blob), iterable), () -> assertEquals(3, blob.remaining()));
+    }
+
+    @Test
+    void blobInspectionRejectsCyclesEvenAfterFindingABlob() {
+        final List<Object> list = new ArrayList<>();
+        list.add(list);
+        assertThrows(IllegalArgumentException.class, () -> CassandraValues.unwrapBlob(Optional.of(list)));
+        final Object[] array = { new byte[] { 1 }, null };
+        final Map<String, Object> map = Map.of("child", array);
+        array[1] = Nullable.of(map);
+        final Optional<?> wrapped = Optional.of(map);
+        assertThrows(IllegalArgumentException.class, () -> CassandraValues.unwrapBlob(wrapped, String.class));
+        assertSame(wrapped, CassandraValues.unwrapBlob(wrapped, Object.class));
+        assertSame(wrapped, CassandraValues.unwrapBlob(wrapped, List.class));
+    }
+
+    @Test
+    void blobInspectionDistinguishesSharedContainersFromCyclesAndBoundsNesting() {
+        final Object[] branch = { "text", Optional.empty() };
+        final List<Object[]> both = List.of(branch, branch);
+        final Optional<?> wrapped = Optional.of(both);
+        assertSame(wrapped, CassandraValues.unwrapBlob(wrapped));
+        branch[1] = Optional.of(Map.of(ByteBuffer.wrap(new byte[] { 1 }), "key"));
+        assertSame(both, CassandraValues.unwrapBlob(wrapped));
+        branch[1] = Map.of("value", Nullable.of(new byte[0]));
+        assertSame(both, CassandraValues.unwrapBlob(wrapped));
+
+        Object nested = new byte[0];
+        for (int i = 0; i < 256; i++) {
+            nested = List.of(nested);
+        }
+        assertSame(nested, CassandraValues.unwrapBlob(Optional.of(nested)));
+        final Object tooDeep = Optional.of(List.of(nested));
+        assertThrows(IllegalArgumentException.class, () -> CassandraValues.unwrapBlob(tooDeep));
     }
 
     // ---- isPropertyScalar ----
@@ -235,6 +272,18 @@ class CassandraValuesTest {
                 () -> assertTrue(CassandraValues.isBuiltinClass(com.sun.management.OperatingSystemMXBean.class)),
                 () -> assertTrue(CassandraValues.isBuiltinClass(CassandraValues.class)),
                 () -> assertFalse(CassandraValues.isBuiltinClass(org.junit.jupiter.api.Test.class)));
+    }
+
+    @Test
+    void floatingEpochMillisComparesTheExactConvertedLongAtThePrecisionAndRangeBoundaries() {
+        final long boundary = 1L << 53;
+        assertFalse(CassandraValues.isLossyEpochMillis(0x1p53, boundary));
+        assertTrue(CassandraValues.isLossyEpochMillis(0x1p53, boundary + 1));
+        assertTrue(CassandraValues.isLossyEpochMillis(-0x1p53, -boundary - 1));
+        assertFalse(CassandraValues.isLossyEpochMillis(-0x1p63, Long.MIN_VALUE));
+        assertTrue(CassandraValues.isLossyEpochMillis(-0x1p63, Long.MIN_VALUE + 1));
+        assertTrue(CassandraValues.isLossyEpochMillis(Math.nextDown(-0x1p63), Long.MIN_VALUE));
+        assertTrue(CassandraValues.isLossyEpochMillis(0x1p63, Long.MAX_VALUE));
     }
 
     @Test

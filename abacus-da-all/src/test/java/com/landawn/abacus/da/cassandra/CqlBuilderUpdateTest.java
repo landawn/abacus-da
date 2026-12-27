@@ -20,9 +20,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
@@ -34,10 +36,13 @@ import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import com.landawn.abacus.annotation.Column;
 import com.landawn.abacus.annotation.Entity;
+import com.landawn.abacus.annotation.Id;
+import com.landawn.abacus.annotation.Table;
 import com.landawn.abacus.da.TestBase;
 import com.landawn.abacus.da.entity.Account;
 import com.landawn.abacus.da.entity.Users;
@@ -179,6 +184,150 @@ public class CqlBuilderUpdateTest extends TestBase {
                 .query();
 
         assertEquals("UPDATE account SET first_name = first_name + 'abc' WHERE first_name = first_name + 'abc'", cql);
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', quoteCharacter = '~', value = { //
+            "tags = tags + ['[INFO]', 'x'], lastName = 'FooBar', root = 'FooBar\\' | tags = tags + ['[INFO]', 'x'], last_name = 'FooBar', root = 'FooBar\\'",
+            "tags = tags + ['a]'], root = 'C:\\' | tags = tags + ['a]'], root = 'C:\\'", //
+            "tags = [$$Foo]Bar$$], lastName = 1 | tags = [$$Foo]Bar$$], last_name = 1", //
+            "tags = [['x'], ['y']], lastName = 1 | tags = [['x'], ['y']], last_name = 1", //
+            "root = 'C:\\', lastName = ? | root = 'C:\\', last_name = ?", //
+            "root = $$it's$$, lastName = ? | root = $$it's$$, last_name = ?" })
+    public void setExpressionKeepsLiteralsAndConvertsLaterNames(final String expression, final String expected) {
+        assertEquals("UPDATE t SET " + expected + " WHERE id = 1", PSC.update("t").set(expression).where("id = 1").build().query());
+        assertEquals("UPDATE t SET a = ?, " + expected + " WHERE id = 1", PSC.update("t").set(List.of("a", expression)).where("id = 1").build().query());
+    }
+
+    @Test
+    public void setExpressionStillRejectsHashAndCommentTokensBesideProtectedLiterals() {
+        for (final String expression : List.of("a = a + 1 # c", "a = 'C:\\' # c", "tags = ['a]'] # c", "tags = ['a]' # c]", "tags = ['a]'] -- c",
+                "tags = ['a]' -- c\n]", "tags = ['a]'] // c", "tags = ['a]'] /* c */", "a = 'C:\\' */ 2")) {
+            final CqlBuilder builder = PSC.update("t").set("b");
+            assertThrows(IllegalArgumentException.class, () -> builder.set(expression), expression);
+            assertEquals("UPDATE t SET b = ?", builder.build().query(), expression);
+        }
+    }
+
+    @Test
+    public void aMyBatisMarkerIsKeptAsAWholeBesideNamesAndLiterals() {
+        // A subscript in a marker, alone and beside a literal that has to be protected from the SQL tokenizer.
+        for (final String marker : List.of("#{p}", "#{p,jdbcType=VARCHAR}", "#{p[0]}", "#{p[q[0]]}", "#{p['k']}", "#{p['a]']}", "#{p[\"}\"]}",
+                "#{p[$$a]$$]}")) {
+            for (final String value : List.of(marker, "[" + marker + "]", "[" + marker + ", 'a]']", "['b]', " + marker + "]")) {
+                final String text = "tags = " + value;
+                assertAll(value,
+                        () -> assertEquals("SELECT a FROM t WHERE " + text + " AND last_name = 1",
+                                PSC.select("a").from("t").where(text + " AND lastName = 1").build().query()),
+                        () -> assertEquals("UPDATE t SET " + text + ", last_name = 1 WHERE id = 1 IF " + text,
+                                PSC.update("t").set(text + ", lastName = 1").where("id = 1").onlyIf(text).build().query()));
+            }
+        }
+
+        assertEquals("SELECT a FROM t WHERE a = [#{x.yZ}, 'a]', #{m['b]']}] AND last_name = 1",
+                PSC.select("a").from("t").where("a = [#{x.yZ}, 'a]', #{m['b]']}] AND lastName = 1").build().query());
+    }
+
+    @Test
+    public void manyUnclosedMarkersAreReadInLinearTime() {
+        final String text = "a = 1 AND " + "#{".repeat(100_000);
+        assertTimeoutPreemptively(Duration.ofSeconds(30), () -> {
+            try {
+                PSC.select("a").from("t").where(text).build();
+            } catch (final IllegalArgumentException e) {
+                // Rejecting such text is fine as well. Only the time matters here.
+            }
+        });
+    }
+
+    @Test
+    public void namesInTheSameListAsAnAmbiguousLiteralAreStillConverted() {
+        for (final String literal : List.of("'x'", "'a]'", "'[a'", "'C:\\'", "$$x$$", "$$a]$$")) {
+            final String element = "m[{street: " + literal + ", zipCode: 1}]";
+            final String rendered = "m[{street: " + literal + ", zip_code: 1}]";
+            final String list = "[m[" + literal + "], firstName, tags[" + literal + "]]";
+            final String renderedList = "[m[" + literal + "], first_name, tg[" + literal + "]]";
+
+            assertAll(literal, () -> assertEquals("UPDATE t SET " + rendered + " = 2", PSC.update("t").set(element + " = 2").build().query()),
+                    () -> assertEquals("DELETE " + rendered + " FROM t", PSC.delete(element).from("t").build().query()),
+                    () -> assertEquals("SELECT a FROM t WHERE " + rendered + " = ?", PSC.select("a").from("t").where(Filters.eq(element, 2)).build().query()),
+                    () -> assertEquals("SELECT a FROM t WHERE " + rendered + " = 2", PSC.select("a").from("t").where(element + " = 2").build().query()),
+                    () -> assertEquals("UPDATE t SET a = ? WHERE id = 1 IF " + rendered + " = 2",
+                            PSC.update("t").set("a").where("id = 1").onlyIf(element + " = 2").build().query()),
+                    () -> assertEquals("SELECT id AS \"id\", " + renderedList + " AS \"" + list + "\" FROM array_row",
+                            PSC.select("id", list).from(ArrayRow.class).build().query()));
+        }
+    }
+
+    @Test
+    public void cqlConstantsInExpressionsAreNotConvertedLikeNames() {
+        final String constants = "a = NaN, b = -Infinity, c = P1Y2M, d = PT5M, e = P3W, f = 1h30m, g = {'k': NaN}";
+
+        assertAll(() -> assertEquals("UPDATE t SET " + constants, PSC.update("t").set(constants).build().query()),
+                () -> assertEquals("UPDATE t SET " + constants, PLC.update("t").set(constants).build().query()),
+                () -> assertEquals("UPDATE t SET a = P0001-02-03T04:05:06", PSC.update("t").set("a = P0001-02-03T04:05:06").build().query()),
+                () -> assertEquals("UPDATE t SET A = P1Y2M + 1h30m", PAC.update("t").set("a = P1Y2M + 1h30m").build().query()),
+                () -> assertEquals("SELECT a FROM t WHERE a = NaN AND b > P1Y2M", PSC.select("a").from("t").where("a = NaN AND b > P1Y2M").build().query()),
+                () -> assertEquals("UPDATE t SET a = NaN", PSC.update("t").set("a", Filters.expr("NaN")).build().query()),
+                () -> assertEquals("SELECT f(NaN, first_name) AS \"f(NaN, firstName)\" FROM t", PSC.select("f(NaN, firstName)").from("t").build().query()));
+
+        // Other words are still names, and so is a constant's word that stands alone as a column or is a property.
+        assertAll(() -> assertEquals("UPDATE t SET infinity_x = na_na", PSC.update("t").set("infinityX = naNa").build().query()),
+                () -> assertEquals("UPDATE t SET na_n = ?", PSC.update("t").set("NaN", 1).build().query()),
+                () -> assertEquals("UPDATE constant_name_row SET a = dur + 1", PSC.update(ConstantNameRow.class).set("a = P1D + 1").build().query()));
+    }
+
+    @Test
+    public void subscriptedPropertyNamedArrayIsMappedLikeAnyOtherProperty() {
+        assertAll(
+                () -> assertEquals("UPDATE array_row SET arr [0] = ? WHERE id = ?",
+                        PSC.update(ArrayRow.class).set("array [0]", "x").where(Filters.eq("id", 1)).build().query()),
+                () -> assertEquals("UPDATE array_row SET arr[0] = ?, tg[0] = ? WHERE ID = ? IF arr[1] = ?",
+                        PAC.update(ArrayRow.class)
+                                .set(List.of("array[0]", "tags[0]"))
+                                .where(Filters.eq("id", 1))
+                                .onlyIf(Filters.eq("array[1]", "x"))
+                                .build()
+                                .query()),
+                () -> assertEquals("UPDATE array_row SET arr = arr + ['a]'], arr[tg] = 'C:\\' WHERE arr['array [0]'] = last_name AND arr [1] = 2",
+                        PSC.update(ArrayRow.class)
+                                .set("array = array + ['a]'], array[tags] = 'C:\\'")
+                                .where("array['array [0]'] = lastName AND array [1] = 2")
+                                .build()
+                                .query()),
+                () -> assertEquals("DELETE arr[0] FROM array_row WHERE id = ?",
+                        PSC.delete("array[0]").from(ArrayRow.class).where(Filters.eq("id", 1)).build().query()),
+                () -> assertEquals("SELECT arr[0] AS \"array[0]\" FROM array_row", PSC.select("array[0]").from(ArrayRow.class).build().query()),
+                () -> assertEquals("UPDATE array_row SET arr[0] = 'x', arrayProperty = 1, arrayproperty = 2, tg = f({'k': arr[0]})",
+                        PLC.update(ArrayRow.class).set("array[0] = 'x', array_property = 1, arrayproperty = 2, tags = f({'k': array[0]})").build().query()),
+                () -> assertEquals("DELETE FROM array_row WHERE id IN (SELECT array[0] FROM u)",
+                        PSC.deleteFrom(ArrayRow.class).where("id IN (SELECT array[0] FROM u)").build().query()));
+
+        // Only the unquoted, unqualified name of the property is mapped. Without a mapping the text stays as written.
+        final String unmapped = "\"array\"[0] = 1 AND x.array[0] = #{array[0]} AND `array[0]` = 2 AND #{x}array [1] = 3 AND id = :array";
+        assertAll(
+                () -> assertEquals("SELECT id AS \"id\" FROM array_row WHERE " + unmapped,
+                        PSC.select("id").from(ArrayRow.class).where(unmapped).build().query()),
+                () -> assertEquals("UPDATE t SET array [0] = ?", PSC.update("t").set("array [0]", "x").build().query()));
+    }
+
+    @Test
+    public void compactMapValuesUseTheSamePropertyMappingAsSpacedValues() {
+        for (final String gap : List.of("", " ")) {
+            final String expression = "f({'k':" + gap + "array[0]})";
+            assertEquals("SELECT f({'k':" + gap + "arr[0]}) AS \"" + expression + "\" FROM array_row",
+                    PSC.select(expression).from(ArrayRow.class).build().query());
+        }
+
+        // Nested UDTs, tuple keys and ordinary subscripts use the same separator rule.
+        assertEquals("UPDATE array_row SET tg = f({k:{'a':arr[0], 'b':tg[1]}, (1, 2):arr [2]})",
+                PSC.update(ArrayRow.class).set("tags = f({k:{'a':array[0], 'b':tags[1]}, (1, 2):array [2]})").build().query());
+        assertEquals("UPDATE array_row SET tg = f({'k':arr, 'text':'k:array[0]'})",
+                PSC.update(ArrayRow.class).set("tags = f({'k':array, 'text':'k:array[0]'})").build().query());
+
+        // A colon at the start of a key, after a separator, or within a function argument can introduce a marker.
+        final String markers = "f({:key::array[0], 'k':g(:array[1]), 'x': :array[2]})";
+        assertEquals("UPDATE array_row SET tg = " + markers, PSC.update(ArrayRow.class).set("tags = " + markers).build().query());
     }
 
     @Test
@@ -483,6 +632,53 @@ public class CqlBuilderUpdateTest extends TestBase {
 
         public void setValue(final String value) {
             this.value = value;
+        }
+    }
+
+    public static class ConstantNameRow {
+        @Column("dur")
+        private String P1D;
+
+        public String getP1D() {
+            return P1D;
+        }
+
+        public void setP1D(final String P1D) {
+            this.P1D = P1D;
+        }
+    }
+
+    @Table("array_row")
+    public static class ArrayRow {
+        @Id
+        private long id;
+        @Column("arr")
+        private List<String> array;
+        @Column("tg")
+        private List<String> tags;
+
+        public long getId() {
+            return id;
+        }
+
+        public void setId(final long id) {
+            this.id = id;
+        }
+
+        public List<String> getArray() {
+            return array;
+        }
+
+        public void setArray(final List<String> array) {
+            this.array = array;
+        }
+
+        public List<String> getTags() {
+            return tags;
+        }
+
+        public void setTags(final List<String> tags) {
+            this.tags = tags;
         }
     }
 

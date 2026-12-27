@@ -19,6 +19,7 @@ import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -34,6 +35,10 @@ import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.Callable;
 
+import org.bson.BsonArray;
+import org.bson.BsonDateTime;
+import org.bson.BsonDocument;
+import org.bson.BsonString;
 import org.bson.Document;
 import org.bson.types.Binary;
 import org.bson.types.Decimal128;
@@ -45,6 +50,13 @@ import com.landawn.abacus.da.BoundedBeanFixtures;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.Holder;
+import com.landawn.abacus.util.ListMultimap;
+import com.landawn.abacus.util.Multiset;
+import com.landawn.abacus.util.Pair;
+import com.landawn.abacus.util.Range;
+import com.landawn.abacus.util.SetMultimap;
+import com.landawn.abacus.util.Triple;
+import com.landawn.abacus.util.Tuple;
 import com.landawn.abacus.util.u;
 
 import lombok.Data;
@@ -515,6 +527,193 @@ class MongoDBBaseGenericTypeMappingTest {
                         () -> MongoDBBase.toEntity(new Document("iterableRows", List.of(List.of("x"))), OwnerIterableBean.class)).getClass()));
     }
 
+    // ---- Pair, Triple, Tuple, Range, Map.Entry & Multiset ----
+
+    @Test
+    void thePartsOfAPairReceiveTheirDeclaredTypesInEveryPosition() {
+        for (final Object right : List.of(7, 7L, 7.0, "7", "007")) {
+            final List<Object> stored = List.of("x", right);
+            final Pair<String, Long> expected = Pair.of("x", 7L);
+            final PartsBean bean = MongoDBBase.toEntity(new Document("pair", stored).append("pairs", List.of(stored))
+                    .append("array", List.of(stored))
+                    .append("byName", new Document("a", stored))
+                    .append("maybe", stored)
+                    .append("box", new Document("value", stored)), PartsBean.class);
+            final PartsRecord record = MongoDBBase.toEntity(new Document("pair", stored), PartsRecord.class);
+            final BuiltParts built = MongoDBBase.toEntity(new Document("pair", stored), BuiltParts.class);
+
+            assertAll("right part " + right, () -> assertEquals(expected, bean.getPair()), () -> assertEquals(List.of(expected), bean.getPairs()),
+                    () -> assertArrayEquals(new Pair[] { expected }, bean.getArray()), () -> assertEquals(Map.of("a", expected), bean.getByName()),
+                    () -> assertEquals(Optional.of(expected), bean.getMaybe()), () -> assertEquals(expected, bean.getBox().getValue()),
+                    () -> assertEquals(expected, record.pair()), () -> assertEquals(expected, built.getPair()));
+        }
+
+        final PartsRecord written = MongoDBBase.toEntity(new Document("pair", "[\"x\", 7]"), PartsRecord.class);
+        final PartsRecord exact = MongoDBBase.toEntity(new Document("pair", List.of(Decimal128.parse("0.10"), 1)), PartsRecord.class);
+
+        assertAll(() -> assertEquals(Pair.of("x", 7L), written.pair()), () -> assertEquals(Pair.of("0.10", 1L), exact.pair()),
+                () -> assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("pair", List.of("a", "b")), PartsRecord.class)));
+    }
+
+    @Test
+    void datesAndBeansInPartsAreReadAsPropertiesInEveryTimeZone() {
+        final TimeZone original = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("America/Los_Angeles"));
+            final LocalDate day = LocalDate.of(1970, 1, 1);
+            final LocalDate next = LocalDate.of(1970, 1, 2);
+            final Date date = new Date(0);
+            final Pair<String, LocalDate> pair = Pair.of("x", day);
+            final List<Object> stored = List.of("x", date);
+            final Document source = new Document("pair", stored).append("triple", List.of(date, 0L, new Date(86_400_000)))
+                    .append("tuple", List.of("x", date, 3))
+                    .append("range", List.of(date, new Date(86_400_000)))
+                    .append("entry", new Document("k", date))
+                    .append("fixedEntry", new Document("k", date))
+                    .append("listMultimap", new Document("a", List.of(date, date)))
+                    .append("setMultimap", new Document("a", List.of(date, date)))
+                    .append("child", List.of("x", new Document("_id", 5).append("day", date)))
+                    .append("pairs", List.of(stored))
+                    .append("byName", new Document("a", stored))
+                    .append("maybe", stored);
+            final DatePartsBean bean = MongoDBBase.toEntity(source, DatePartsBean.class);
+            final DatePartsRecord record = MongoDBBase.toEntity(source, DatePartsRecord.class);
+            final BsonArray nativePair = new BsonArray(List.of(new BsonString("x"), new BsonDateTime(0)));
+
+            assertAll(() -> assertEquals(pair, bean.getPair()), () -> assertEquals(Triple.of(day, day, next), bean.getTriple()),
+                    () -> assertEquals(Tuple.of("x", day, 3L), bean.getTuple()), () -> assertEquals(Range.closed(day, next), bean.getRange()),
+                    () -> assertEquals(Map.entry("k", day), bean.getEntry()), () -> assertEquals(Map.entry("k", day), bean.getFixedEntry()),
+                    () -> assertEquals(List.of(day, day), bean.getListMultimap().get("a")), () -> assertEquals(Set.of(day), bean.getSetMultimap().get("a")),
+                    () -> assertEquals(5L, bean.getChild().right().getId()), () -> assertEquals(day, bean.getChild().right().getDay()),
+                    () -> assertEquals(List.of(pair), bean.getPairs()), () -> assertEquals(Map.of("a", pair), bean.getByName()),
+                    () -> assertEquals(Optional.of(pair), bean.getMaybe()),
+                    () -> assertEquals(pair, MongoDBBase.toEntity(new Document("pair", nativePair), DatePartsBean.class).getPair()));
+
+            // A single value is the one element of its key, beside an array too.
+            final Document mixed = new Document("a", date).append("b", List.of(date, new Date(86_400_000)))
+                    .append("missing", null)
+                    .append("array", new Date[] { date, new Date(86_400_000), date })
+                    .append("epochs", new long[] { 0, 86_400_000 })
+                    .append("nullable", new Date[] { date, null });
+            final DatePartsBean single = MongoDBBase.toEntity(new Document("listMultimap", mixed).append("setMultimap", mixed), DatePartsBean.class);
+            assertAll(() -> assertEquals(List.of(day), single.getListMultimap().get("a")),
+                    () -> assertEquals(List.of(day, next), single.getListMultimap().get("b")), () -> assertNull(single.getListMultimap().get("missing")),
+                    () -> assertNull(single.getSetMultimap().get("missing")),
+                    () -> assertEquals(List.of(day, next, day), single.getListMultimap().get("array")),
+                    () -> assertEquals(Set.of(day, next), single.getSetMultimap().get("array")),
+                    () -> assertEquals(List.of(day, next), single.getListMultimap().get("epochs")),
+                    () -> assertEquals(Arrays.asList(day, null), single.getListMultimap().get("nullable")),
+                    () -> assertEquals(List.of(day), MongoDBBase.toEntity(new Document("listMultimap", mixed), DatePartsRecord.class).listMultimap().get("a")),
+                    () -> assertEquals(Set.of(day), single.getSetMultimap().get("a")));
+            assertAll(() -> assertEquals(pair, record.pair()), () -> assertEquals(Range.closed(day, next), record.range()),
+                    () -> assertEquals(Map.entry("k", day), record.entry()), () -> assertEquals(List.of(day, day), record.listMultimap().get("a")),
+                    () -> assertEquals(day, record.child().right().getDay()), () -> assertEquals(List.of(pair), record.pairs()));
+        } finally {
+            TimeZone.setDefault(original);
+        }
+    }
+
+    @Test
+    void multimapsKeepDistinctDecimalIdentitiesAndRejectConvertedKeyCollisions() {
+        final Document values = new Document("1", List.of("1.0", "1.00", "1.0"));
+        final NumericMultimaps result = MongoDBBase.toEntity(new Document("sets", values).append("lists", values), NumericMultimaps.class);
+        assertEquals(Set.of(1d, new BigDecimal("1.00")), result.sets().get(1));
+        assertEquals(3, result.lists().get(1).size());
+
+        // The first field must reserve its key even when it adds no entries to the multimap.
+        for (final Object first : Arrays.asList(null, List.of(), List.of("1"))) {
+            final Document collision = new Document("1", first).append("01", List.of("2"));
+            for (final String field : List.of("sets", "lists")) {
+                assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document(field, collision), NumericMultimaps.class));
+            }
+        }
+    }
+
+    @Test
+    void hashedPartsRejectCyclicMembersAndAcceptSharedBranches() {
+        final List<Object> cyclic = new ArrayList<>();
+        cyclic.add(cyclic);
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("counts", List.of(cyclic)), HashedParts.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("sets", new Document("k", List.of(cyclic))), HashedParts.class));
+
+        final List<?> child = List.of(1);
+        final List<?> member = List.of(child, child);
+        final List<?> repeated = List.of(member, member);
+        final HashedParts parts = MongoDBBase.toEntity(new Document("counts", repeated).append("sets", new Document("k", repeated)), HashedParts.class);
+        assertEquals(Multiset.of(member, member), parts.counts());
+        assertEquals(Set.of(member), parts.sets().get("k"));
+    }
+
+    @Test
+    void aNullPartStaysNullAndPartsThatDoNotFitAreRejected() {
+        final PartsBean bean = MongoDBBase.toEntity(new Document("pair", Arrays.asList("x", null)), PartsBean.class);
+
+        assertAll(() -> assertEquals(Pair.of("x", null), bean.getPair()),
+                () -> assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("pair", List.of("a", "b")), PartsBean.class)),
+                () -> assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("range", List.of("a", "b")), PartsRecord.class)));
+    }
+
+    @Test
+    void thePartsOfTriplesTuplesRangesEntriesAndMultisetsReceiveTheirDeclaredTypes() {
+        final PartsRecord parts = MongoDBBase.toEntity(new Document("triple", List.of("a", 1, 2.0)).append("tuple", List.of("3", 4))
+                .append("range", List.of(1.0, 2.0))
+                .append("entry", new Document("k", 5))
+                .append("counts", new Document("1", 2)), PartsRecord.class);
+
+        assertAll(() -> assertEquals(Triple.of("a", 1L, 2), parts.triple()), () -> assertEquals(Tuple.of(3L, "4"), parts.tuple()),
+                () -> assertEquals(Integer.valueOf(1), parts.range().lowerEndpoint()), () -> assertEquals(Integer.valueOf(2), parts.range().upperEndpoint()),
+                () -> assertEquals(Map.entry("k", 5L), parts.entry()), () -> assertEquals(Multiset.of(1L, 1L), parts.counts()),
+                () -> assertThrows(IllegalArgumentException.class,
+                        () -> MongoDBBase.toEntity(new Document("counts", new BsonString("007")), PartsRecord.class)));
+    }
+
+    @Test
+    void tuplesOfEverySizeReceiveTheirDeclaredTypes() {
+        final Tuples tuples = MongoDBBase.toEntity(new Document("t1", List.of(1)).append("t4", List.of(1, 2, 3, 4))
+                .append("t5", List.of(1, 2, 3, 4, 5))
+                .append("t6", List.of(1, 2, 3, 4, 5, 6))
+                .append("t7", List.of(1, 2, 3, 4, 5, 6, 7))
+                .append("t8", List.of(1, 2, 3, 4, 5, 6, 7, 8))
+                .append("t9", List.of(1, 2, 3, 4, 5, 6, 7, 8, 9)), Tuples.class);
+
+        assertAll(() -> assertEquals(Tuple.of(1L), tuples.t1()), () -> assertEquals(Tuple.of(1L, "2", 3L, "4"), tuples.t4()),
+                () -> assertEquals(Tuple.of(1L, "2", 3L, "4", 5L), tuples.t5()), () -> assertEquals(Tuple.of(1L, "2", 3L, "4", 5L, "6"), tuples.t6()),
+                () -> assertEquals(Tuple.of(1L, "2", 3L, "4", 5L, "6", 7L), tuples.t7()),
+                () -> assertEquals(Tuple.of(1L, "2", 3L, "4", 5L, "6", 7L, "8"), tuples.t8()),
+                () -> assertEquals(Tuple.of(1L, "2", 3L, "4", 5L, "6", 7L, "8", 9L), tuples.t9()));
+    }
+
+    @Test
+    void anEmptyElementOfASortedComponentIsRejectedAsAConversionFailure() {
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("values", Arrays.asList((Object) null)), SortedRecord.class));
+    }
+
+    @Test
+    void aNativeDocumentStoredForAListOfMapsIsAnOrdinaryMap() {
+        final MapListBean bean = MongoDBBase.toEntity(new Document("maps", new BsonDocument("a", new BsonString("x"))), MapListBean.class);
+        final Map<String, Object> only = bean.getMaps().get(0);
+        only.put("b", 1);
+        assertEquals(Set.of("a", "b"), only.keySet());
+    }
+
+    @Test
+    void partsOfTheWrongNumberOrOrderAreRejected() {
+        for (final Document source : List.of(new Document("pair", List.of("a")), new Document("range", List.of(5, 1)),
+                new Document("entry", new Document("a", 1).append("b", 2)))) {
+            assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(source, PartsRecord.class), source.toString());
+        }
+    }
+
+    @Test
+    void byteArraysAndInstancesOfADeclaredPairAreNotConvertedByTheirType() {
+        final Pair<Object, Object> held = Pair.of(1, 2);
+        final Binary binary = new Binary(new byte[] { 1, 2 });
+        final BlobsRecord blobs = MongoDBBase.toEntity(new Document("data", binary).append("list", List.of(binary)), BlobsRecord.class);
+
+        assertAll(() -> assertSame(held, MongoDBBase.toEntity(new Document("pair", held), PartsRecord.class).pair()),
+                () -> assertArrayEquals(new byte[] { 1, 2 }, blobs.data()), () -> assertArrayEquals(new byte[] { 1, 2 }, blobs.list().getFirst()));
+    }
+
     // ---- Helpers & Fixtures ----
 
     private static Document box(final Object value) {
@@ -738,6 +937,98 @@ class MongoDBBaseGenericTypeMappingTest {
 
         public T getComputed() {
             return null;
+        }
+    }
+
+    @Data
+    public static class PartsBean {
+        private Pair<String, Long> pair;
+        private List<Pair<String, Long>> pairs;
+        private Pair<String, Long>[] array;
+        private Map<String, Pair<String, Long>> byName;
+        private Optional<Pair<String, Long>> maybe;
+        private Box<Pair<String, Long>> box;
+    }
+
+    @Data
+    public static class DatePartsBean {
+        private Pair<String, LocalDate> pair;
+        private Triple<LocalDate, LocalDate, LocalDate> triple;
+        private Tuple.Tuple3<String, LocalDate, Long> tuple;
+        private Range<LocalDate> range;
+        private Map.Entry<String, LocalDate> entry;
+        private AbstractMap.SimpleImmutableEntry<String, LocalDate> fixedEntry;
+        private ListMultimap<String, LocalDate> listMultimap;
+        private SetMultimap<String, LocalDate> setMultimap;
+        private Pair<String, DatedPart> child;
+        private List<Pair<String, LocalDate>> pairs;
+        private Map<String, Pair<String, LocalDate>> byName;
+        private Optional<Pair<String, LocalDate>> maybe;
+    }
+
+    @Data
+    public static class DatedPart {
+        private long id;
+        private LocalDate day;
+    }
+
+    public record DatePartsRecord(Pair<String, LocalDate> pair, Range<LocalDate> range, Map.Entry<String, LocalDate> entry,
+            ListMultimap<String, LocalDate> listMultimap, Pair<String, DatedPart> child, List<Pair<String, LocalDate>> pairs) {
+    }
+
+    public record NumericMultimaps(ListMultimap<Integer, Number> lists, SetMultimap<Integer, Number> sets) {
+    }
+
+    public record HashedParts(Multiset<Object> counts, SetMultimap<String, Object> sets) {
+    }
+
+    public record Tuples(Tuple.Tuple1<Long> t1, Tuple.Tuple4<Long, String, Long, String> t4, Tuple.Tuple5<Long, String, Long, String, Long> t5,
+            Tuple.Tuple6<Long, String, Long, String, Long, String> t6, Tuple.Tuple7<Long, String, Long, String, Long, String, Long> t7,
+            Tuple.Tuple8<Long, String, Long, String, Long, String, Long, String> t8,
+            Tuple.Tuple9<Long, String, Long, String, Long, String, Long, String, Long> t9) {
+    }
+
+    public record SortedRecord(java.util.SortedSet<Long> values) {
+    }
+
+    @Data
+    public static class MapListBean {
+        private List<Map<String, Object>> maps;
+    }
+
+    public record PartsRecord(Pair<String, Long> pair, Triple<String, Long, Integer> triple, Tuple.Tuple2<Long, String> tuple, Range<Integer> range,
+            Map.Entry<String, Long> entry, Multiset<Long> counts) {
+    }
+
+    public record BlobsRecord(byte[] data, List<byte[]> list) {
+    }
+
+    public static final class BuiltParts {
+        private final Pair<String, Long> pair;
+
+        private BuiltParts(final Pair<String, Long> pair) {
+            this.pair = pair;
+        }
+
+        public Pair<String, Long> getPair() {
+            return pair;
+        }
+
+        public static Builder builder() {
+            return new Builder();
+        }
+
+        public static final class Builder {
+            private Pair<String, Long> pair;
+
+            public Builder pair(final Pair<String, Long> pair) {
+                this.pair = pair;
+                return this;
+            }
+
+            public BuiltParts build() {
+                return new BuiltParts(pair);
+            }
         }
     }
 

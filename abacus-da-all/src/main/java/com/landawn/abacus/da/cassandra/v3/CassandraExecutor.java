@@ -21,6 +21,7 @@ import static com.landawn.abacus.da.ValueWrappers.wrapElement;
 import static com.landawn.abacus.da.cassandra.CassandraContainers.appendCqlLiteral;
 import static com.landawn.abacus.da.cassandra.CassandraContainers.asDeclaredContainer;
 import static com.landawn.abacus.da.cassandra.CassandraContainers.checkMapSize;
+import static com.landawn.abacus.da.cassandra.CassandraContainers.checkPrimitiveArrayElements;
 import static com.landawn.abacus.da.cassandra.CassandraContainers.containerElementType;
 import static com.landawn.abacus.da.cassandra.CassandraContainers.convertElements;
 import static com.landawn.abacus.da.cassandra.CassandraContainers.convertEntries;
@@ -34,6 +35,7 @@ import static com.landawn.abacus.da.cassandra.CassandraContainers.readDeclaredJs
 import static com.landawn.abacus.da.cassandra.CassandraContainers.readDeclaredText;
 import static com.landawn.abacus.da.cassandra.CassandraContainers.singleElementType;
 import static com.landawn.abacus.da.cassandra.CassandraValues.NOT_A_WRAPPER;
+import static com.landawn.abacus.da.cassandra.CassandraValues.acceptsAnyContent;
 import static com.landawn.abacus.da.cassandra.CassandraValues.blobText;
 import static com.landawn.abacus.da.cassandra.CassandraValues.cellClasses;
 import static com.landawn.abacus.da.cassandra.CassandraValues.convertBlob;
@@ -42,6 +44,7 @@ import static com.landawn.abacus.da.cassandra.CassandraValues.fromTimeOfDay;
 import static com.landawn.abacus.da.cassandra.CassandraValues.isBlobTextClass;
 import static com.landawn.abacus.da.cassandra.CassandraValues.isBlobTextTarget;
 import static com.landawn.abacus.da.cassandra.CassandraValues.isBuiltinClass;
+import static com.landawn.abacus.da.cassandra.CassandraValues.isConvertedWhole;
 import static com.landawn.abacus.da.cassandra.CassandraValues.isLossyEpochMillis;
 import static com.landawn.abacus.da.cassandra.CassandraValues.isLossyNumberConversion;
 import static com.landawn.abacus.da.cassandra.CassandraValues.isOutOfDateRange;
@@ -49,6 +52,8 @@ import static com.landawn.abacus.da.cassandra.CassandraValues.isPropertyScalar;
 import static com.landawn.abacus.da.cassandra.CassandraValues.isStructTextClass;
 import static com.landawn.abacus.da.cassandra.CassandraValues.isTextTarget;
 import static com.landawn.abacus.da.cassandra.CassandraValues.isTimeOfDayTarget;
+import static com.landawn.abacus.da.cassandra.CassandraValues.toBlob;
+import static com.landawn.abacus.da.cassandra.CassandraValues.unwrapBlob;
 import static com.landawn.abacus.da.cassandra.CassandraValues.unwrappedType;
 
 import java.lang.reflect.Method;
@@ -167,7 +172,8 @@ import lombok.experimental.Accessors;
  * {@link Date} target of the same column receives). The day is taken from the driver value's day count, not its text (which has
  * no four-digit year outside 1000-9999), so a {@code date} column read into a {@code java.time.LocalDate} is that day whatever its
  * year, and one read into a {@code Date}, {@code java.sql.Date}, {@code Timestamp} or {@code Calendar} is the start of that day
- * in the JVM default time zone for the years 1 to 9999 (as the 4.x executor converts a date). A {@code timestamp} column (driver
+ * in the JVM default time zone, including dates before the Gregorian cutover (as the 4.x executor converts a date).
+ * A {@code timestamp} column (driver
  * type {@link Date}) read into an {@code OffsetTime} is that instant's time of day in the JVM default time zone, as for a
  * {@code LocalTime} target, and one read into a text target or property (a {@code String}, {@code CharSequence},
  * {@code StringBuilder} or {@code StringBuffer}, alone, in an {@code Optional}-like wrapper, as an element of a collection of text
@@ -217,7 +223,9 @@ import lombok.experimental.Accessors;
  * {@code byte[]} and {@code ByteBuffer} targets receive the blob's bytes, and a {@code ByteBuffer} bound to a {@code text} column
  * is the base64 text of its remaining bytes, which a {@code text} column read into a {@code ByteBuffer} target or property (alone,
  * in an {@code Optional}-like wrapper or as an element of a collection or array) decodes into a buffer of those bytes, positioned
- * at 0. A {@code blob} read into a target or bean property that a {@code String} is an
+ * at 0. A value of another type, such as a number, a {@code boolean} or a {@code duration}, has no blob form, and reading it into a
+ * {@code ByteBuffer} is rejected with an {@link IllegalArgumentException}.
+ * A {@code blob} read into a target or bean property that a {@code String} is an
  * instance of and the buffer is not ({@code CharSequence}, {@code Serializable}, ...) receives the base64 text, and one read into
  * a {@code StringBuilder} or {@code StringBuffer} receives that text as such; a target the buffer already is ({@code Object},
  * {@code Comparable}) holds the buffer itself. A {@code blob} read into a {@code java.util.Optional}, an abacus {@code Optional} or
@@ -317,7 +325,8 @@ import lombok.experimental.Accessors;
  * A codec-supplied array follows the same rule unless the target can hold that array as one inner array.
  * For example, a {@code String[]} read as {@code String[][]} supplies one inner array. A {@code byte[]} blob
  * read as {@code byte[][]} also supplies one inner array, even for an empty blob. An incompatible element,
- * such as a {@code blob} for a numeric or date array, causes an {@link IllegalArgumentException}.</p>
+ * such as a {@code blob} for a numeric or date array (including a primitive array such as {@code int[]} or {@code byte[]}),
+ * causes an {@link IllegalArgumentException}.</p>
  * <p>A property declared as {@code Iterable<T>} uses its declared element type for native and JSON
  * collections, including inherited bindings. Scalar and array values follow the collection rules.</p>
  * <p>When reading JSON objects and arrays from text, the declared type also governs nested numeric values
@@ -946,8 +955,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                     // UDTs, tuples and generic/row containers need the same declared type as the bean mapper.
                     // A raw-class conversion would lose the element type or fail on raw RowContainers/Iterable targets.
                     if (((value instanceof UDTValue || value instanceof TupleValue) && !columnClass.isInstance(value)) || value instanceof Collection
-                            || value instanceof Map || (type.isObjectArray() && !(value instanceof ByteBuffer))
-                            || (isObjectWrapperClass(columnClass) && !columnClass.isInstance(value))
+                            || value instanceof Map || (type.isObjectArray() && !(value instanceof ByteBuffer)) || isObjectWrapperClass(columnClass)
                             || (value instanceof ByteBuffer && isCollectionTarget(type))
                             || (!type.parameterTypes().isEmpty() && !columnClass.isInstance(value) && !(value instanceof ByteBuffer))) {
                         column.add(toElementValue(type, value, definitions.getType(i)));
@@ -1331,7 +1339,9 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * {@code Type} is a class of the application's own (not one in {@code com.landawn.abacus.type}, which also holds the {@code Type}
      * that {@code TypeFactory.registerType} builds from to/from-string functions), which {@code N.convert} converts with that
      * {@code Type}; text (a {@code String}, {@code StringBuilder} or {@code StringBuffer}) converted to a {@code ByteBuffer} is
-     * base64, decoded into a buffer positioned at 0 ({@code N.convert} leaves the buffer at its limit, with nothing remaining); an
+     * base64, decoded into a buffer positioned at 0 ({@code N.convert} leaves the buffer at its limit, with nothing remaining); any
+     * other value converted to a {@code ByteBuffer} is rejected unless a converter registered for its class supplies the buffer (see
+     * {@link CassandraValues#toBlob(Object)}); an
      * {@link InetAddress} converted to {@code String}, or to another text target (see {@link CassandraValues#isTextTarget(Class, Object)}: a
      * {@code CharSequence} or {@code Comparable}, a {@code StringBuilder} or {@code StringBuffer}), is its
      * {@link InetAddress#getHostAddress() host address}; a CQL {@code timestamp} (a {@link Date} itself, as the driver decodes it)
@@ -1341,12 +1351,13 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * {@code date} (the driver's {@link LocalDate}) converted to a {@code java.time.LocalDateTime} is the start of that day, and to
      * an {@code Instant}, {@code ZonedDateTime} or {@code OffsetDateTime} the start of that day in the JVM default time zone; a CQL
      * {@code date} converted to a {@code java.time.LocalDate} is that day, whatever its year, and to a {@code Date} (including
-     * {@code java.sql.Date} and {@code Timestamp}) or {@code Calendar} is converted from that {@code java.time.LocalDate}, as by the
-     * 4.x executor, which supports the years 1 to 9999 ({@code N.convert} parses the driver value's text, which has no four-digit year
-     * outside 1000-9999); a
+     * {@code java.sql.Date} and {@code Timestamp}) or {@code Calendar} retains the start-of-day instant in the JVM default
+     * zone, including dates before the Gregorian cutover, as by the 4.x executor. A
      * CQL {@code timestamp} (a {@link Date}) converted to an {@code OffsetTime} is that instant's time of day in the JVM default
      * time zone. Every other conversion is delegated to {@code N.convert}.
-     * @throws IllegalArgumentException if {@code value} is a {@code ByteBuffer} and {@code targetClass} has no blob form (see above)
+     * @throws IllegalArgumentException if {@code value} is a {@code ByteBuffer} and {@code targetClass} has no blob form (see
+     *         above), if {@code targetClass} is a primitive array and an element of {@code value} is a {@code ByteBuffer}, or if
+     *         {@code targetClass} is {@code ByteBuffer} and {@code value} has no blob form
      * @throws RuntimeException if {@code value} cannot be converted to {@code targetClass}
      */
     private static <T> T convertValue(final Object value, final Class<T> targetClass) throws IllegalArgumentException, RuntimeException {
@@ -1359,6 +1370,8 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         } else if (targetClass == ByteBuffer.class && value instanceof final CharSequence chars && isBlobTextClass(value.getClass())) {
             // N.convert leaves a decoded buffer at its limit. The driver reads from the current position.
             return targetClass.cast(ByteBuffer.wrap(Strings.base64Decode(chars.toString())));
+        } else if (targetClass == ByteBuffer.class && value != null && !(value instanceof CharSequence)) {
+            return targetClass.cast(toBlob(value));
         } else if (value instanceof final byte[] bytes && isBlobTextTarget(targetClass)) {
             // WHY: a byte[] read here is a blob a registered codec decoded (a custom type's codec, or the elements of a
             // collection codec); N.convert rendered it as its array text ("[65, 66]") for a String, Optional<String> or List<String>
@@ -1405,11 +1418,10 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             // common 0001-01-01 sentinel, "999-03-01") and has no sign for a year after 9999, so a date column outside the years
             // 1000-9999 could not be read into a java.time.LocalDate (DateTimeParseException) or a Date, Timestamp or Calendar
             // (IllegalArgumentException), while the 4.x executor, which decodes a java.time.LocalDate, reads it. The day comes from
-            // the epoch-day count, as above; a Date, Timestamp or Calendar target is then converted from that java.time.LocalDate,
-            // as the 4.x executor converts its date (for the years 1000-9999 the same values N.convert gave).
+            // the epoch-day count, as above. Keep JDBC values on the same proleptic calendar as the driver.
             final java.time.LocalDate day = java.time.LocalDate.ofEpochDay(localDate.getDaysSinceEpoch());
 
-            return targetClass == java.time.LocalDate.class ? targetClass.cast(day) : N.convert(day, targetClass);
+            return CassandraValues.fromDate(day, targetClass);
         } else if (targetClass == java.time.OffsetTime.class && value instanceof final Date date) {
             // WHY: N.convert(Date, OffsetTime.class) fails ("Conversion returned java.lang.String"), so a timestamp column could not be
             // read into an OffsetTime although a LocalTime target receives its time of day in the JVM default zone; use that zone's
@@ -1419,6 +1431,8 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
 
             return targetClass.cast(java.time.OffsetTime.ofInstant(instant, java.time.ZoneId.systemDefault()));
         }
+
+        checkPrimitiveArrayElements(targetClass, value);
 
         return N.convert(value, targetClass);
     }
@@ -1450,11 +1464,13 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * {@code UUID} or {@code Map}, is rejected), a {@code byte[]} (a blob a registered codec decoded) for a text type (see
      * {@link CassandraValues#isBlobTextTarget(Class)}; {@code N.convert} renders its array text, {@code "[65, 66]"}, where it is read as the same
      * blob decoded as a {@code ByteBuffer} is: its base64 text, or a buffer of its bytes for a {@code Comparable} target),
-     * base64 text for a {@code ByteBuffer} ({@code N.convert} leaves the decoded buffer at its limit), an {@code inet} value or a
+     * any other value for a {@code ByteBuffer} ({@code N.convert} decodes its text as base64 and leaves the buffer at its limit), a
+     * registered codec's {@code ByteBuffer[]} or {@code Optional[]} for an array of another type (a blob in it is read as empty), an
+     * {@code inet} value or a
      * {@code timestamp} value (a {@code java.util.Date} itself) for a text type (see {@link CassandraValues#isTextTarget(Class, Object)};
      * {@code N.convert} renders {@code "/127.0.0.1"} and a timestamp without its milliseconds), a {@code date} value for a
      * {@code java.time} date-time, a
-     * {@code java.time.LocalDate}, a {@code Date} or a {@code Calendar} (wrong only outside the years 1000-9999, but routed alike),
+     * {@code java.time.LocalDate}, a {@code Date} or a {@code Calendar} (including dates before the Gregorian cutover),
      * or a {@code timestamp} value for an {@code OffsetTime}.
      */
     private static boolean isMisconvertedDriverValue(final Object value, final Class<?> targetClass) {
@@ -1462,9 +1478,11 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         // position (null, a primitive default or an empty value); convertValue gives its base64 text (as a String, StringBuilder or
         // StringBuffer), a wrapper holding the converted blob, or rejects it.
         return (value instanceof ByteBuffer && !targetClass.isInstance(value) && !Collection.class.isAssignableFrom(targetClass))
-                || (value instanceof byte[] && isBlobTextTarget(targetClass)) || (targetClass == Number.class && value instanceof CharSequence)
-                || (value instanceof CharSequence && targetClass == ByteBuffer.class && isBlobTextClass(value.getClass()))
-                || (value instanceof InetAddress && isTextTarget(targetClass, value)) || (isTimestampValue(value) && isTextTarget(targetClass, value))
+                || (value != null && targetClass == ByteBuffer.class && !(value instanceof ByteBuffer))
+                || (value instanceof byte[] && isBlobTextTarget(targetClass))
+                || (value instanceof Object[] && targetClass.isArray() && !targetClass.isInstance(value))
+                || (targetClass == Number.class && value instanceof CharSequence) || (value instanceof InetAddress && isTextTarget(targetClass, value))
+                || (isTimestampValue(value) && isTextTarget(targetClass, value))
                 || (value instanceof LocalDate && (isStartOfDayTarget(targetClass) || isDateValueTarget(targetClass)))
                 || (value instanceof Date && targetClass == java.time.OffsetTime.class);
     }
@@ -1543,6 +1561,15 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             return value;
         }
 
+        // Reject invalid milliseconds before the general conversion fallback. abacus-common 8.3.7
+        // throws for NaN and overflow, which would otherwise pass the original number to the driver.
+        if ((javaClazz == Date.class || javaClazz == LocalDate.class) && value instanceof final Number number
+                && isLossyEpochMillis(number, number.longValue())) {
+            throw new IllegalArgumentException(
+                    "Cannot bind " + valueClassName(value) + " value " + value + " to " + describeParameter(variables, namedParameters, index) + " of CQL type "
+                            + colType + " without changing it: epoch milliseconds must be a whole number in the long range");
+        }
+
         // N.convert has no conversion to the driver's LocalDate: a value for a date column is converted to a java.time.LocalDate
         // first, except that of an application class, whose registered converter is asked for the column's Java type.
         final Class<?> targetClass = javaClazz == LocalDate.class && isBuiltinClass(value.getClass()) ? java.time.LocalDate.class : javaClazz;
@@ -1575,13 +1602,9 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         }
 
         // N.convert truncates a fractional number for an integer type (1.5 -> 1), turns a finite number beyond the float or double
-        // range into Infinity, and reads a number for a timestamp or date column through longValue() as epoch milliseconds (1.5 as
-        // 1 ms, NaN as the epoch, a number beyond the long range saturated or wrapped). Reject such a number rather than store another
-        // value. Thrown outside the catch above, so the bind fails with this message and not with the driver's
-        // CodecNotFoundException. A timestamp UDT field (setUdtField) rejects the same numbers.
+        // range into Infinity. Also verify that a converter actually preserved the validated timestamp.
         if (isLossyNumberConversion(value, converted)
-                || (javaClazz == Date.class && converted instanceof final Date date && isLossyEpochMillis(value, date.getTime()))
-                || (javaClazz == LocalDate.class && value instanceof final Number number && isLossyEpochMillis(number, number.longValue()))) {
+                || (javaClazz == Date.class && converted instanceof final Date date && isLossyEpochMillis(value, date.getTime()))) {
             throw new IllegalArgumentException(
                     "Cannot bind " + valueClassName(value) + " value " + value + " to " + describeParameter(variables, namedParameters, index) + " of CQL type "
                             + colType + " without changing it: it would be bound as " + converted);
@@ -1700,7 +1723,8 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * than {@code byte[]}: that is converted element by element as a driver collection is (an {@code int[]} into a
      * {@code List<Integer>} is {@code [1, 2]}) unless the property's element type is that array's type (an {@code int[]} into a
      * {@code List<int[]>} is its one element), while a {@code byte[]} is always the one element; any other collection
-     * or map is converted by {@link #toContainerPropValue(PropInfo, Object, DataType, boolean)}, and any other value by
+     * or map is converted by {@link #toContainerPropValue(PropInfo, Object, DataType, boolean)}, a wrapper that a codec put around a
+     * blob as that blob (see {@link CassandraValues#unwrapBlob(Object)}), and any other value by
      * {@code timeOfDayValue} and then {@link #toPropValue(Class, Object)}.
      *
      * @param key whether {@code value} is part of a map key or set element (text numbers then keep their scale)
@@ -1726,7 +1750,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         if (isObjectWrapperClass(propInfo.clazz)) {
             // PropInfo.setPropValue's raw N.convert fails for most driver values here, and reads a time's Long nanoseconds into an
             // Optional<LocalTime> as epoch milliseconds. Same rule as the 4.x executor.
-            return propInfo.clazz.isInstance(value) ? value : toWrapperValue(propInfo.clazz, propInfo.type.elementType(), value, cqlType, key);
+            return toElementValue(propInfo.type, value, cqlType, key);
         }
 
         if (isSingleElementOf(propInfo.type, value) || isArrayContainerOf(propInfo.type, value)) {
@@ -1740,6 +1764,11 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         final Object fromText = readDeclaredText(propInfo.type, value, key);
         if (fromText != NOT_A_WRAPPER) {
             return fromText;
+        }
+
+        final Object content = unwrapBlob(value, propInfo.clazz);
+        if (content != value) {
+            return toPropValue(propInfo, content, cqlType, key);
         }
 
         return value instanceof Collection || value instanceof Map ? toContainerPropValue(propInfo, value, cqlType, key)
@@ -1809,6 +1838,8 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                     entryValue -> toElementValue(valueType, entryValue, valueCqlType, inverseKey));
         }
 
+        checkPrimitiveArrayElements(type.javaType(), value);
+
         return value;
     }
 
@@ -1844,7 +1875,8 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * {@code String[]}, also inside an {@code Optional}-like wrapper) is that container of the one element, the map's text as a
      * text target holds it, and for a collection or array of maps that container of the one element, the map converted to the
      * element type (see {@code isMapAsOneElementOf}). Text converted to a collection or array
-     * {@code type} holding {@code ByteBuffer}s has those buffers, decoded from base64, positioned at 0.
+     * {@code type} holding {@code ByteBuffer}s has those buffers, decoded from base64, positioned at 0. A wrapper that a codec put
+     * around a blob is converted as that blob (see {@link CassandraValues#unwrapBlob(Object)}).
      * @throws RuntimeException if {@code value} cannot be converted to {@code type}
      */
     private static Object toElementValue(final Type<?> type, final Object value, final DataType cqlType) throws RuntimeException {
@@ -1861,7 +1893,9 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         final Class<?> cls = type.javaType();
 
         if (isObjectWrapperClass(cls)) {
-            return cls.isInstance(value) ? value : toWrapperValue(cls, type.elementType(), value, cqlType, key);
+            // A codec's Optional<ByteBuffer> is no Optional<String>: the blob in it is converted as the bare blob is.
+            final Object content = acceptsAnyContent(type) ? value : unwrapBlob(value);
+            return cls.isInstance(content) ? content : toWrapperValue(cls, type.elementType(), content, cqlType, key);
         } else if (key && cls == Number.class && value instanceof final CharSequence text) {
             return NumberText.parseStoredKey(text.toString());
         }
@@ -1950,9 +1984,17 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             return fromText;
         }
 
+        final Object content = unwrapBlob(value, cls);
+        if (content != value) {
+            return toElementValue(type, content, cqlType, key);
+        }
+
         // A time element's Long nanoseconds become a time of day only for a date/time or text element type, as for a top-level
         // column (see timeOfDayValue).
         final Object elementValue = timeOfDayValue(value, cls, cqlType);
+
+        // A primitive array type has a type argument too, its component type.
+        checkPrimitiveArrayElements(cls, value);
 
         // WHY: a scalar for a parameterized collection or map element type (a set<int> column into a List<List<Long>>
         // property) is converted to that full type, as PropInfo.setPropValue's N.convert of the whole container did before; the raw
@@ -2468,7 +2510,10 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * or the map converted. An object array target converts each element of a list or set using its CQL element type
      * and the array component type, and so for an array that a codec supplied, except that an array assignable to the component
      * array type is the one element: a {@code String[]} read as {@code String[][]} gives one inner array, where the {@code List} of the
-     * same strings gives one for each string. Any other value is converted by {@link #convertValue(Object, Class)}.
+     * same strings gives one for each string. Any other single value except text is the one element of an object array target,
+     * converted as for a property of that array type, unless it supplies all elements of the array (see
+     * {@link CassandraValues#isConvertedWhole(Object, Class)}). A wrapper that a codec put around a blob is read as that blob (see
+     * {@link CassandraValues#unwrapBlob(Object, Class)}). Any other value is converted by {@link #convertValue(Object, Class)}.
      * @throws RuntimeException if {@code value} cannot be converted to {@code targetClass}
      */
     private static <T> T decodeValue(final Object value, final Class<T> targetClass, final ColumnDefinitions columnDefinitions, final int index)
@@ -2517,6 +2562,16 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             // its CQL text. Every collection or map for a text class takes the rules of toElementValue (also for the text of its
             // other elements: see textElements). Same rule as the 4.x executor.
             return targetClass.cast(toElementValue(N.typeOf(targetClass), value, columnDefinitions == null ? null : columnDefinitions.getType(index)));
+        } else if (targetClass.isArray() && isSingleElementOf(N.typeOf(targetClass), value) && !isConvertedWhole(value, targetClass.getComponentType())) {
+            // Any other single value for an object array is its one element, by the rules of a property of this type. N.convert reads
+            // a time's nanoseconds as epoch milliseconds for a LocalTime[] and splits a codec's byte[] blob.
+            // Not a codec's byte[] for an Integer[] or its Optional<List>: N.convert reads all elements of the array from them.
+            return targetClass.cast(toElementValue(N.typeOf(targetClass), value, columnDefinitions == null ? null : columnDefinitions.getType(index)));
+        }
+
+        final Object content = unwrapBlob(value, targetClass);
+        if (content != value) {
+            return decodeValue(content, targetClass, columnDefinitions, index);
         }
 
         return convertValue(timeOfDayValue(value, targetClass, columnDefinitions, index), targetClass);
@@ -3686,7 +3741,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * Returns an executable {@link Statement} for a parameterless CQL query.
      *
      * <p>For queries no longer than {@link #POOLABLE_LENGTH} characters, the
-     * {@link PreparedStatement} is cached by resolved CQL text. A fresh {@link BoundStatement}
+     * {@link PreparedStatement} is cached by session keyspace and resolved CQL text. A fresh {@link BoundStatement}
      * is created for every call because Driver 3.x bound statements are mutable and must not
      * be shared between concurrent operations.</p>
      *
@@ -3779,7 +3834,9 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * {@code Map} with a field mapped to {@code null}). A value of the wrong type for its field fails
      * with a {@code CodecNotFoundException}, and text that is not base64 for a {@code blob} field with an
      * {@code IllegalArgumentException}, each naming the parameter and the field by its path from the column's UDT
-     * ({@code inn.street}). The field maps (or times of day) for a {@code list} column (or field) are written as a list of as many
+     * ({@code inn.street}). When no codec is registered, a collection whose first member fits its type but a later one does not
+     * fails instead with the driver's {@code InvalidTypeException}, for a field as for a column.
+     * The field maps (or times of day) for a {@code list} column (or field) are written as a list of as many
      * values, also when given in a {@code Set}; for a {@code set} the values they write are a set (equal ones are one element), and
      * two {@code map} keys written as the same value are rejected with an {@code IllegalArgumentException} naming the parameter, as
      * one entry would be lost. The same rules apply when a registered member codec transforms the value.
@@ -3821,7 +3878,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * outside the range of a CQL {@code date} (-5877641-06-23 to +5881580-07-11) is rejected. If
      * {@code parameters} is empty the call is delegated to {@link #prepareStatement(String)}.
      * For queries no longer than {@link #POOLABLE_LENGTH} characters the underlying
-     * {@link PreparedStatement} is cached by resolved CQL text and reused.</p>
+     * {@link PreparedStatement} is cached by session keyspace and resolved CQL text and reused.</p>
      *
      * @param query the CQL query to prepare; must be non-null
      * @param parameters the parameters to bind, in one of the supported forms
@@ -4394,14 +4451,14 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                 for (final Map.Entry<?, ?> entry : entries.entrySet()) {
                     // A custom key can encode the same bytes as a native key while
                     // comparing unequal in Java. Cassandra would discard one entry.
-                    final ByteBuffer key = encode(member, entry.getKey(), version);
+                    final ByteBuffer key = encode(member, entry.getKey(), version, "Map keys");
                     if (!keys.add(key)) {
                         // UDTValue.toString() uses the default codec, which might
                         // only format a registered domain class. Report the index.
                         throw new UdtFieldValueException("map entry " + i / 2 + " duplicates an encoded key of " + type, null);
                     }
                     buffers[i++] = key;
-                    buffers[i++] = encode(item, entry.getValue(), version);
+                    buffers[i++] = encode(item, entry.getValue(), version, "Map values");
                 }
                 return CodecUtils.pack(buffers, entries.size(), version);
             }
@@ -4411,26 +4468,31 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
                 // Match ordinary Set conversion after applying each custom codec.
                 final Set<ByteBuffer> distinct = java.util.LinkedHashSet.newLinkedHashSet(elements.size());
                 for (final Object element : elements) {
-                    distinct.add(encode(member, element, version));
+                    distinct.add(encode(member, element, version, "Collection elements"));
                 }
                 return CodecUtils.pack(distinct.toArray(ByteBuffer[]::new), distinct.size(), version);
             }
             final ByteBuffer[] buffers = new ByteBuffer[elements.size()];
             int i = 0;
             for (final Object element : elements) {
-                buffers[i++] = encode(member, element, version);
+                buffers[i++] = encode(member, element, version, "Collection elements");
             }
             return CodecUtils.pack(buffers, elements.size(), version);
         }
 
-        private ByteBuffer encode(final DataType type, final Object value, final ProtocolVersion version) {
+        // members: what value is one of, for the messages of the driver's own codecs ("Map keys cannot be null").
+        private ByteBuffer encode(final DataType type, final Object value, final ProtocolVersion version, final String members) {
             if (value == null) {
-                throw new NullPointerException("Collection elements cannot be null");
+                throw new NullPointerException(members + " cannot be null");
             }
 
             TypeCodec<Object> codec = null;
             if (type.isCollection()) {
                 codec = containerCodec(registry, type, value, true);
+                if (codec == null && matchesContainerKind(type, value)) {
+                    // The driver's lookup fails on the first member: with "Parameter value cannot be null" for a null key of a map in a list.
+                    codec = new ElementWiseCodec(registry, type);
+                }
             } else if (registered != null) {
                 // Driver 3 selects built-in scalar codecs first. Compound types
                 // and application classes can have value-specific registrations.
@@ -4447,7 +4509,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             if (bytes == null) {
                 // The driver's collection codec checks the Java value but
                 // packs a null codec result as a forbidden null member.
-                throw new NullPointerException("Collection elements cannot be null after codec conversion");
+                throw new NullPointerException(members + " cannot be null after codec conversion");
             }
             return bytes;
         }
@@ -5393,8 +5455,8 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
      * for a {@code list} field included), then for its driver form, in which the UDT field maps and date/time values among its
      * elements are written as UDTs, {@code time} nanoseconds and driver dates (see {@link #toDriverStructValue}) and a collection of the other
      * kind is copied into the field's kind in its iteration order. If no single codec fits a collection with
-     * application codecs, resolve each member by value. Only the stock registry or an unavailable registry
-     * accessor permits a fallback to the field's own codec.
+     * application codecs, or no codec of the stock registry fits it, each member is resolved by value, which rejects the
+     * member that does not fit. Only an unavailable registry accessor permits a fallback to the field's own codec.
      *
      * @throws IllegalArgumentException if two keys of a map are written as the same value (see {@link #toDriverStructValue}), or
      *         a nested field rejects its value
@@ -5417,7 +5479,13 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
         // a UDTCodec<Map> reads them (field maps, LocalTimes) are written back as driver values.
         final Object driverValue = toDriverStructValue(value, fieldType, registry, false, namePath);
 
-        if ((fieldCodec = containerCodec(registry, fieldType, driverValue, true)) != null) {
+        if ((fieldCodec = containerCodec(registry, fieldType, driverValue, true)) == null && registry != null) {
+            // The stock registry has no codec for a value whose first member has another type (a Long in a list<int>). Its
+            // setList would reject that member with an InvalidTypeException naming neither the field nor the parameter.
+            fieldCodec = new ElementWiseCodec(registry, fieldType);
+        }
+
+        if (fieldCodec != null) {
             udtValue.set(index, driverValue, fieldCodec);
         } else if (fieldType.getName() == DataType.Name.LIST) {
             udtValue.setList(index, (List<?>) driverValue);

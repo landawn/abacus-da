@@ -381,6 +381,19 @@ class MongoDBBaseScalarConversionTest {
         assertEquals(ByteBuffer.wrap(new byte[] { 1, 2 }), read(ByteBuffer[].class, new Document("v", "[\"AQI=\"]")).getFirst()[0]);
     }
 
+    @Test
+    void malformedJsonTextReportsTheConversionAndItsCause() {
+        for (final Class<?> target : List.of(Long[].class, BigDecimal[].class, LocalDate[].class, UUID[].class, Number[].class, LongList.class)) {
+            final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue("[1 2]", target),
+                    target.getSimpleName());
+            assertAll(target.getSimpleName(), () -> assertEquals(IllegalArgumentException.class, failure.getClass()),
+                    () -> assertInstanceOf(ParsingException.class, failure.getCause()),
+                    () -> assertTrue(failure.getMessage().contains("[1 2]"), failure.getMessage()));
+        }
+
+        assertArrayEquals(new Long[] { 1L, 2L }, MongoDBBase.convertBsonValue("[1, 2]", Long[].class));
+    }
+
     // ---- Explicit @Column("_id") / _id and declared @Type codecs ----
 
     @Test
@@ -897,6 +910,40 @@ class MongoDBBaseScalarConversionTest {
     }
 
     @Test
+    void nativeLegacyDocumentsUseTheSameFieldsAsDecodedDocuments() {
+        final BsonDocument script = new BsonDocument("code", new BsonString("f()")).append("scope", new BsonDocument("x", new BsonInt32(7)));
+        final BsonDocument binary = new BsonDocument("type", new BsonInt32(200)).append("data", new BsonBinary(new byte[] { 1, 2 }));
+        final BsonDocument zone = new BsonDocument("rawOffset", new BsonInt32(0)).append("_id", new BsonString("UTC"));
+        final var expected = new CodeWithScope("f()", new Document("x", 7));
+
+        for (final BsonDocument source : List.of(script, RawBsonDocument.parse(script.toJson()))) {
+            assertEquals(expected, MongoDBBase.convertBsonValue(source, Code.class));
+            assertEquals(expected, MongoDBBase.convertBsonValue(source, CodeWithScope.class));
+            assertEquals(expected.getScope(), MongoDBBase.convertBsonValue(source, ValidScope.class).getScope());
+        }
+        for (final BsonDocument source : List.of(binary, RawBsonDocument.parse(binary.toJson()))) {
+            assertEquals(new Binary((byte) 200, new byte[] { 1, 2 }), MongoDBBase.convertBsonValue(source, Binary.class));
+            assertEquals((byte) 200, MongoDBBase.convertBsonValue(source, MyBinary.class).getType());
+        }
+        for (final BsonDocument source : List.of(zone, RawBsonDocument.parse(zone.toJson()))) {
+            assertEquals("UTC", MongoDBBase.convertBsonValue(source, TimeZone.class).getID());
+        }
+    }
+
+    @Test
+    void aScopedScriptScalarNeedsBothFieldsToBeWritable() {
+        for (final Document partial : List.of(new Document("code", "f()"), new Document("scope", new Document()),
+                new Document("code", "f()").append("scope", null), new Document("code", null).append("scope", new Document()))) {
+            assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(partial, CodeWithScope.class));
+            assertThrows(IllegalArgumentException.class, () -> decodeLegacy(partial, CodeWithScope.class));
+        }
+
+        assertEquals(new Code("f()"), MongoDBBase.convertBsonValue(new Document("code", "f()"), Code.class));
+        final var complete = new Document("code", "f()").append("scope", new Document());
+        assertEquals(new CodeWithScope("f()", new Document()), MongoDBBase.convertBsonValue(complete, CodeWithScope.class));
+    }
+
+    @Test
     void legacyScopesAreCheckedBeforeAConstructorCanChangeTheSource() {
         final var scope = new Document("settings", new Document("enabled", true));
         final var legacy = new Document("code", "f()").append("scope", scope);
@@ -1010,9 +1057,12 @@ class MongoDBBaseScalarConversionTest {
         for (final Number n : List.of((short) 1000, (byte) 10, 1000.0f, new AtomicInteger(1000), new AtomicLong(1000L), longAdder, longAcc,
                 com.landawn.abacus.util.MutableLong.of(1000L), com.landawn.abacus.util.MutableInt.of(1000),
                 com.landawn.abacus.util.MutableShort.of((short) 1000), com.landawn.abacus.util.MutableByte.of((byte) 10), doubleAdder, doubleAcc,
-                com.landawn.abacus.util.MutableDouble.of(1000.0), com.landawn.abacus.util.MutableFloat.of(1000.0f), customAt2Pow63)) {
+                com.landawn.abacus.util.MutableDouble.of(1000.0), com.landawn.abacus.util.MutableFloat.of(1000.0f))) {
             assertNotNull(MongoDBBase.convertBsonValue(n, Instant.class));
         }
+        // A custom Number can saturate longValue() even though its floating value is out of range.
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(customAt2Pow63, Instant.class));
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(customAt2Pow63, LocalDate.class));
         assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(9.223372036854775807E18, Instant.class));
         assertThrows(IllegalArgumentException.class, () -> MongoDBBase.convertBsonValue(Double.NEGATIVE_INFINITY, Instant.class));
 
@@ -1170,6 +1220,9 @@ class MongoDBBaseScalarConversionTest {
     }
 
     public record Fields(String[] array, Map<String, Object> map, Address address, List<Address> addresses) {
+    }
+
+    public static class LongList extends ArrayList<Long> {
     }
 
     public static class LongMap extends LinkedHashMap<String, Long> {

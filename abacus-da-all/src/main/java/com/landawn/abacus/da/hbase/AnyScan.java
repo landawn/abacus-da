@@ -1588,7 +1588,7 @@ public final class AnyScan extends AnyQuery<AnyScan> {
      * int pageSize = 10;
      * int pageNumber = 3;
      * AnyScan pageThree = AnyScan.create()
-     *                            .setRowOffsetPerColumnFamily(pageNumber * pageSize)
+     *                            .setRowOffsetPerColumnFamily((pageNumber - 1) * pageSize)   // skips 20 cells
      *                            .setMaxResultsPerColumnFamily(pageSize);
      * }</pre>
      *

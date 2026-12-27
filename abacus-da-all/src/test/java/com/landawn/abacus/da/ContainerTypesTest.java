@@ -15,18 +15,21 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.Serializable;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Proxy;
 import java.lang.reflect.TypeVariable;
 import java.lang.reflect.WildcardType;
+import java.math.BigDecimal;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Calendar;
+import java.util.Collection;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -173,21 +176,91 @@ class ContainerTypesTest {
     }
 
     @Test
-    void recursiveAndGrowingContainersResolveOneLevelAtATime() throws Exception {
-        final Type<?> recursive = N.typeOf(Children.class);
-        assertEquals(recursive, ContainerTypes.element(recursive));
-        assertEquals(List.of(N.typeOf(String.class), N.typeOf(Tree.class)), ContainerTypes.arguments(N.typeOf(Tree.class)));
-        assertEquals(field("next"), ContainerTypes.element(field("growing")));
+    void aWildcardWiderThanTheVariableBoundIsAnOpenPosition() throws Exception {
+        final Type<?> decimal = N.typeOf(BigDecimal.class);
+        final Type<?> number = N.typeOf(Number.class);
+        final Type<?> longType = N.typeOf(Long.class);
+        // Amounts<T extends BigDecimal> holds decimals, whatever a wider wildcard at the use site says.
+        assertEquals(List.of(decimal), ContainerTypes.arguments(field("numberAmounts")));
+        assertEquals(List.of(decimal), ContainerTypes.arguments(field("comparableAmounts")));
+        assertTrue(ContainerTypes.hasAdjustedArguments(field("numberAmounts")));
+        assertEquals(N.typeOf("List<BigDecimal>"), ContainerTypes.element(field("numberScales")));
+        assertEquals(field("longs"), ContainerTypes.element(field("collectionRows")));
+        // The bound of V extends K is the argument supplied for K.
+        assertEquals(List.of(longType, longType), ContainerTypes.arguments(field("widerDependent")));
+        assertEquals(List.of(number, number), ContainerTypes.arguments(field("widerDependents")));
+
+        final var items = Declarations.class.getDeclaredField("numberItems").getGenericType();
+        assertEquals(List.of(items, Long.class), ContainerTypes.ownerArguments(field("widerByItems"), null).declarations());
+        final var prices = Declarations.class.getDeclaredField("numberPrices").getGenericType();
+        assertEquals(List.of(decimal), ContainerTypes.ownerArguments(N.typeOf(Priced.Prices.class), prices).arguments());
     }
 
     @Test
-    void anUnsupportedMapSignatureLeavesTheSurroundingArrayAndListIntact() {
-        // The map codec accepts zero or two arguments. It cannot describe ByName<Long>, even
-        // though Java can express it. Only that inner position should fall back to Object.
+    void aWildcardThatOnlyNamesTheClassOfTheBoundKeepsTheArgumentsOfTheBound() throws Exception {
+        final Type<?> longs = field("longs");
+        // LongRows<T extends List<Long>> holds lists of longs. A List<?> at the use site does not say more.
+        assertEquals(longs, ContainerTypes.element(field("listRows")));
+        assertEquals(longs, ContainerTypes.element(field("rawListRows")));
+        assertEquals(List.of(N.typeOf(Long.class), longs), ContainerTypes.arguments(field("listsByNumber")));
+        final Type<?> listed = field("listListed");
+        READERS.forEach((name, reader) -> assertEquals(List.of(12L, 13L), ((Listed<?>) reader.apply("{\"value\":[\"12\",13]}", listed)).value, name));
+
+        for (final String name : List.of("explicitRows", "narrowerRows", "sameRows", "anyListRows", "recursiveRows")) {
+            final Type<?> type = field(name);
+            assertSame(type.parameterTypes(), ContainerTypes.arguments(type), name);
+        }
+    }
+
+    @Test
+    void nestedWildcardsRespectTheMoreSpecificElementOfADeclaredOrDependentBound() throws Exception {
+        final var longs = field("longs");
+        assertEquals(longs, ContainerTypes.element(field("numberListRows")));
+        // Even when the element type agrees, the bound can require a concrete collection class.
+        assertEquals(N.typeOf("LinkedList<Long>"), ContainerTypes.element(field("linkedRows")));
+        assertEquals(List.of(longs, longs), ContainerTypes.arguments(field("dependentRows")));
+        assertEquals(List.of(longs, longs), ContainerTypes.arguments(field("dependentNumberRows")));
+        final Type<?> listed = field("numberListed");
+        READERS.forEach((name, reader) -> assertEquals(List.of(12L, 13L), ((Listed<?>) reader.apply("{\"value\":[\"12\",13]}", listed)).value, name));
+    }
+
+    @Test
+    void aWildcardThatIsNotWiderThanTheVariableBoundIsKept() throws Exception {
+        for (final String name : List.of("integers", "someIntegers", "someNumbers", "comparables", "narrowerDependent", "collectionsOfLongs")) {
+            final Type<?> type = field(name);
+            assertSame(type.parameterTypes(), ContainerTypes.arguments(type), name);
+            assertFalse(ContainerTypes.hasAdjustedArguments(type), name);
+        }
+        assertEquals(Integer.class, ContainerTypes.element(field("someIntegers")).javaType());
+        // Number does not implement Comparable, so the bound does not imply this wildcard.
+        assertEquals(Comparable.class, ContainerTypes.element(field("comparables")).javaType());
+        // Collection is wider than the List of the bound, but only the wildcard names the element type.
+        assertEquals(Long.class, ContainerTypes.element(ContainerTypes.element(field("collectionsOfLongs"))).javaType());
+    }
+
+    @Test
+    void recursiveContainersRetainTheirShapeWhenAParameterizedHandlerWouldExpandForever() {
+        final Type<?> recursive = N.typeOf(Children.class);
+        assertEquals(recursive, ContainerTypes.element(recursive));
+        assertEquals(List.of(N.typeOf(String.class), N.typeOf(Tree.class)), ContainerTypes.arguments(N.typeOf(Tree.class)));
+        // 8.3.7 rejects the infinitely expanding parameterized declaration before handing it to an adapter.
+        assertThrows(IllegalArgumentException.class, () -> field("growing"));
+        final Type<?> growing = N.typeOf(Growing.class);
+        assertEquals(Growing.class, ContainerTypes.element(growing).javaType());
+        assertEquals(N.typeOf(Growing.class.getName() + "<List<Long>>"), ContainerTypes.element(N.typeOf(Growing.class.getName() + "<Long>")));
+        assertNull(TypedJson.singletonTarget(growing));
+        assertEquals(List.of(List.of()), TypedJson.readStored("[[]]", growing));
+        assertThrows(IllegalArgumentException.class, () -> TypedJson.readStored("1", growing));
+    }
+
+    @Test
+    void aMapWithOneTypeParameterRetainsBothSlotsInsideAnArrayAndList() {
         final Type<?> array = ContainerTypes.element(N.typeOf(ArrayRows.class));
         assertEquals(List[].class, array.javaType());
         assertEquals(List.class, array.elementType().javaType());
-        assertEquals(Object.class, ContainerTypes.element(array.elementType()).javaType());
+        final Type<?> map = ContainerTypes.element(array.elementType());
+        assertEquals(ByName.class, map.javaType());
+        assertEquals(List.of(N.typeOf(String.class), N.typeOf(Long.class)), ContainerTypes.arguments(map));
     }
 
     @Test
@@ -398,6 +471,21 @@ class ContainerTypesTest {
     }
 
     @Test
+    void boundedBeanTypeIgnoresAWildcardWiderThanTheVariableBound() throws Exception {
+        final Type<?> priced = field("numberPriced");
+        final ParameterizedType bounded = assertInstanceOf(ParameterizedType.class, ContainerTypes.boundedBeanType(priced));
+        assertEquals(List.of(BigDecimal.class), List.of(bounded.getActualTypeArguments()));
+        assertEquals(bounded, ContainerTypes.boundedBeanType(field("openPriced")));
+        READERS.forEach((name, reader) -> assertEquals(new BigDecimal("5"), ((Priced<?>) reader.apply("{\"value\":5}", priced)).value, name));
+
+        // A narrower wildcard, or the same bound spelled out, still decides the type.
+        final var narrower = assertInstanceOf(ParameterizedType.class, ContainerTypes.boundedBeanType(field("longIntersection")));
+        assertEquals(List.of(Long.class), List.of(narrower.getActualTypeArguments()));
+        final var same = assertInstanceOf(ParameterizedType.class, ContainerTypes.boundedBeanType(field("numberIntersection")));
+        assertEquals(List.of(Number.class), List.of(same.getActualTypeArguments()));
+    }
+
+    @Test
     void boundedBeanTypeRebuildsTheDeclarationOfATypeThatReportsOnlyItsClass() throws Exception {
         final Type<?> declared = fieldType(Holder.class, "box");
         final Type<?> rawReflect = (Type<?>) Proxy.newProxyInstance(Type.class.getClassLoader(), new Class<?>[] { Type.class }, (proxy, method, args) -> {
@@ -546,13 +634,15 @@ class ContainerTypesTest {
         assertTrue(ContainerTypes.isStoredNullKeyType(N.typeOf(Duration.class)));
         assertFalse(ContainerTypes.isStoredNullKeyType(N.typeOf(String.class)));
 
-        // Unexpressible generic array component (Object[]) and nested unexpressible map (Object).
-        assertEquals(Object[].class, ContainerTypes.element(N.typeOf(DirectUnexpressibleArray.class)).javaType());
-        assertEquals(Object.class, ContainerTypes.element(N.typeOf(NestedUnexpressibleMap.class)).javaType());
-
-        // beanArgument falls back to raw expressible class (ByName.class) for unexpressible parameterized bound.
+        // A one-variable map projects onto both key and value slots, including in arrays and bean bounds.
+        final Type<?> array = ContainerTypes.element(N.typeOf(DirectMapArray.class));
+        assertEquals(ByName[].class, array.javaType());
+        assertEquals(Long.class, ContainerTypes.element(array.elementType()).javaType());
+        final Type<?> nested = ContainerTypes.element(N.typeOf(NestedMap.class));
+        assertEquals(ByName.class, nested.javaType());
+        assertEquals(Long.class, ContainerTypes.element(ContainerTypes.element(nested)).javaType());
         final var byNameBound = assertInstanceOf(ParameterizedType.class, ContainerTypes.boundedBeanType(N.typeOf(BeanWithByNameBound.class)));
-        assertEquals(ByName.class, byNameBound.getActualTypeArguments()[0]);
+        assertEquals(BeanWithByNameBound.class.getTypeParameters()[0].getBounds()[0], byNameBound.getActualTypeArguments()[0]);
 
         // Non-self lower-bounded wildcard in mentionsVariable.
         final var nonSelfLower = ContainerTypes.substituteTypeVariables(NonSelfLower.class.getTypeParameters()[0], Map.of(), true);
@@ -774,11 +864,10 @@ class ContainerTypesTest {
 
     /** A wildcard Type is not the Type of its class either, but names no codec. */
     @Test
-    void aWildcardIsNotANamedCodec() {
+    void aWildcardIsNotANamedCodec() throws Exception {
         assertEquals("List<Number>", ContainerTypes.iterableAsList(N.typeOf("Iterable<? extends Number>")).name());
         assertEquals("List<Set<Number>>", ContainerTypes.listOf(N.typeOf("Set<? extends Number>")).name());
-        assertEquals(List.of(N.typeOf(String.class), N.typeOf(Number.class)),
-                ContainerTypes.arguments(N.typeOf(Flip.class.getCanonicalName() + "<? extends Number, String>")));
+        assertEquals(List.of(N.typeOf(String.class), N.typeOf(Number.class)), ContainerTypes.arguments(field("wildcardFlip")));
     }
 
     @Test
@@ -918,10 +1007,10 @@ class ContainerTypesTest {
     static class MissingBoundBean<T extends Type<?>> {
     }
 
-    static class DirectUnexpressibleArray extends ArrayList<ByName<Long>[]> {
+    static class DirectMapArray extends ArrayList<ByName<Long>[]> {
     }
 
-    static class NestedUnexpressibleMap extends ArrayList<ByName<ByName<Long>>> {
+    static class NestedMap extends ArrayList<ByName<ByName<Long>>> {
     }
 
     static class BeanWithByNameBound<T extends ByName<Long>> {
@@ -1108,6 +1197,41 @@ class ContainerTypesTest {
     static class Numbers<T extends Number> extends ArrayList<T> {
     }
 
+    static class Amounts<T extends BigDecimal> extends ArrayList<T> {
+    }
+
+    static class Scales<T extends BigDecimal> extends ArrayList<List<T>> {
+    }
+
+    static class LongRows<T extends List<Long>> extends ArrayList<T> {
+    }
+
+    static class LinkedRows<T extends java.util.LinkedList<Long>> extends ArrayList<T> {
+    }
+
+    static class AnyRows<T extends List<?>> extends ArrayList<T> {
+    }
+
+    static class DependentRows<K extends List<?>, V extends K> extends LinkedHashMap<K, V> {
+    }
+
+    static class NestedRows<T extends List<T>> extends ArrayList<T> {
+    }
+
+    static class ListsByNumber<K extends Number, V extends List<K>> extends LinkedHashMap<K, V> {
+    }
+
+    public static class Listed<T extends List<Long>> {
+        public T value;
+    }
+
+    public static class Priced<T extends BigDecimal> {
+        public T value;
+
+        class Prices extends ArrayList<T> {
+        }
+    }
+
     static class Pair<K, V extends Number> extends LinkedHashMap<K, List<V>> {
     }
 
@@ -1194,16 +1318,47 @@ class ContainerTypesTest {
         List<Number> numbers;
         Numbers<?> openNumbers;
         Numbers<Integer> integers;
+        Numbers<? extends Integer> someIntegers;
+        Numbers<? extends Number> someNumbers;
+        Flip<? extends Number, String> wildcardFlip;
+        Numbers<? extends Comparable<?>> comparables;
+        Amounts<? extends Number> numberAmounts;
+        Amounts<? extends Comparable<?>> comparableAmounts;
+        Scales<? extends Number> numberScales;
+        LongRows<? extends Collection<?>> collectionRows;
+        AnyRows<? extends Collection<Long>> collectionsOfLongs;
+        LongRows<? extends List<?>> listRows;
+        LongRows<? extends List<? extends Number>> numberListRows;
+        LinkedRows<? extends List<Long>> linkedRows;
+        Listed<? extends List<? extends Number>> numberListed;
+        DependentRows<List<Long>, ? extends List<?>> dependentRows;
+        DependentRows<List<Long>, ? extends List<? extends Number>> dependentNumberRows;
+        LongRows<? extends List> rawListRows;
+        LongRows<List<Long>> explicitRows;
+        LongRows<ArrayList<Long>> narrowerRows;
+        LongRows<? extends List<Long>> sameRows;
+        AnyRows<? extends List<?>> anyListRows;
+        NestedRows<? extends List<?>> recursiveRows;
+        ListsByNumber<Long, ? extends List<?>> listsByNumber;
+        Listed<? extends List<?>> listListed;
+        Priced<? extends Number> numberPriced;
+        Priced<?> openPriced;
+        Priced<? extends Number>.Prices numberPrices;
+        Intersection<? extends Long> longIntersection;
+        Intersection<? extends Number> numberIntersection;
         Pair<String, ?> partlyBound;
         List<?> unbounded;
         Map<?, ? super Number> lower;
         Dependent<Long, ?> dependent;
+        Dependent<Long, ? extends Number> widerDependent;
+        Dependent<? extends Serializable, ? extends Serializable> widerDependents;
+        Dependent<Number, ? extends Integer> narrowerDependent;
+        ByItems<Long, ? extends Number> widerByItems;
         Dependent<Long, ?>.Part part;
         ByItems<Long, ?> byItems;
         Same<String, ?> dependentString;
         Values<Long, ?> dependentList;
         Growing<Long> growing;
-        Growing<List<Long>> next;
         GenericFields<?>.Items openItems;
         BoundToInner<?> openBoundToInner;
         GenericFields<Long>.Rows[] ownerRowsArray;

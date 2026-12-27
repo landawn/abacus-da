@@ -23,6 +23,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.Queue;
@@ -37,7 +38,6 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.Supplier;
 
 import com.landawn.abacus.annotation.Internal;
-import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
 import com.landawn.abacus.type.Type;
@@ -59,12 +59,15 @@ public final class DottedPaths {
     };
 
     // The bean mapper registers each column together with its upper and lower case spellings.
-    // Store only cases where that registration hides a later exact match (e.g. UPC and upc).
+    // Store cases where that registration hides a later exact match (e.g. UPC and upc)
+    // or misses a spelling whose length changes when folded (straße and STRASSE).
     // Names survive metadata eviction without retaining the old, possibly parameterized descriptors.
     private static final ClassValue<Map<String, String>> columnOverrides = new ClassValue<>() {
         @Override
         protected Map<String, String> computeValue(final Class<?> type) {
-            final BeanInfo info = ParserUtil.getBeanInfo(type);
+            // A raw recursive bound such as E extends Enum<E> has no enum codec. Use the same
+            // safe property declarations as the reader even when we only need column names.
+            final BeanInfo info = ContainerTypes.beanInfo(N.typeOf(type));
             Map<String, String> overrides = null;
             for (final PropInfo property : info.propInfoList) {
                 if (property.columnName.isPresent()) {
@@ -75,6 +78,14 @@ public final class DottedPaths {
                             overrides = new HashMap<>();
                         }
                         overrides.putIfAbsent(column, property.name);
+                    }
+                    for (final String alias : List.of(column.toUpperCase(Locale.ROOT), column.toLowerCase(Locale.ROOT))) {
+                        if (!column.equalsIgnoreCase(alias) && info.getPropInfo(alias) == null) {
+                            if (overrides == null) {
+                                overrides = new HashMap<>();
+                            }
+                            overrides.putIfAbsent(alias, property.name);
+                        }
                     }
                 }
             }
@@ -89,7 +100,7 @@ public final class DottedPaths {
     }
 
     /**
-     * Tests whether the regular bean mapper would hide an exact column name behind a case variant.
+     * Tests whether the regular bean mapper would hide a column name or miss a case variant.
      *
      * @param type the bean class
      * @return whether assignment needs the name matching of {@link #property(BeanInfo, String)}
@@ -116,6 +127,16 @@ public final class DottedPaths {
 
         final String exact = columnOverrides.get(owner.clazz).get(name);
         return exact == null ? match : owner.getPropInfo(exact);
+    }
+
+    /** Includes expanded column aliases accepted by stored JSON, such as STRASSE for straße. */
+    static PropInfo storedProperty(final BeanInfo owner, final String name) {
+        final PropInfo property = property(owner, name);
+        if (property != null) {
+            return property;
+        }
+        final String alias = columnOverrides.get(owner.clazz).get(name);
+        return alias == null ? null : owner.getPropInfo(alias);
     }
 
     /**
@@ -398,9 +419,12 @@ public final class DottedPaths {
                         if (undo == null) {
                             undo = new ArrayList<>(4);
                         }
-                    } else if (child != null && i + 1 == last && !detached && pending == null && !needsResolvedPath(chain)) {
+                    } else if (child != null && i + 1 == last && !detached && pending == null && !needsResolvedPath(chain)
+                            && !ContainerTypes.hasRawBoundedParent(entity.getClass())) {
                         // A leading null may require replacing an unmodifiable set on its owner.
                         // Only delegate a direct update when an actual member is already present.
+                        // The regular setter sees the T extends Set<Node> of a raw superclass as a Set<Object>
+                        // and ignores the column, so such an owner is always updated here.
                         return false;
                     }
                 }

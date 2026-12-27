@@ -811,6 +811,7 @@ public class CosmosSubquerySqlTest extends MockitoTestBase {
     void objectLiteralMembersKeepSpellingOfKeysUnderEveryNamingPolicy(final NamingPolicy policy) {
         final String id = policy.convert("id");
         final String name = policy.convert("firstName");
+        final String profile = policy.convert("profile");
         final Map<String, String> expected = new LinkedHashMap<>();
         for (final String dot : List.of(".", " .", ". ", " . ")) {
             expected.put("{\"order\": id}" + dot + "order = 1", "{\"order\": c." + id + "}[\"order\"] = 1");
@@ -818,6 +819,19 @@ public class CosmosSubquerySqlTest extends MockitoTestBase {
             expected.put("{\"a\": {\"firstName\": id}}" + dot + "a" + dot + "firstName = 1",
                     "{\"a\": {\"firstName\": c." + id + "}}" + dot + "a" + dot + "firstName = 1");
             expected.put("[{\"firstName\": id}" + dot + "firstName] = [firstName]", "[{\"firstName\": c." + id + "}" + dot + "firstName] = [c." + name + "]");
+            // a nested literal in parentheses is the same object
+            expected.put("{\"a\": ({\"firstName\": id})}" + dot + "a" + dot + "firstName = 1",
+                    "{\"a\": ({\"firstName\": c." + id + "})}" + dot + "a" + dot + "firstName = 1");
+            expected.put("{\"a\": (({\"firstName\": {\"lastName\": id}} )), \"b\": 1}" + dot + "a" + dot + "firstName" + dot + "lastName = 1",
+                    "{\"a\": (({\"firstName\": {\"lastName\": c." + id + "}} )), \"b\": 1}" + dot + "a" + dot + "firstName" + dot + "lastName = 1");
+            // any other value in parentheses, or a member of a literal, is no literal whose keys the path names
+            expected.put("{\"a\": (profile)}" + dot + "a" + dot + "firstName = 1", "{\"a\": (c." + profile + ")}" + dot + "a" + dot + name + " = 1");
+            expected.put("{\"a\": ({\"b\": profile}.b)}" + dot + "a" + dot + "firstName = 1",
+                    "{\"a\": ({\"b\": c." + profile + "}.b)}" + dot + "a" + dot + name + " = 1");
+            expected.put("{\"a\": {\"b\": profile}.b}" + dot + "a" + dot + "firstName = 1",
+                    "{\"a\": {\"b\": c." + profile + "}.b}" + dot + "a" + dot + name + " = 1");
+            expected.put("{\"a\": (profile ?? {\"firstName\": id})}" + dot + "a" + dot + "firstName = 1",
+                    "{\"a\": (c." + profile + " ?? {\"firstName\": c." + id + "})}" + dot + "a" + dot + name + " = 1");
         }
         expected.put("{\"firstName\": id}\n.\nfirstName = 1", "{\"firstName\": c." + id + "} . firstName = 1");
         expected.put("{\"a\": [id]} . a[0] . firstName = 1", "{\"a\": [c." + id + "]} . a[0] . " + name + " = 1");
@@ -1018,6 +1032,28 @@ public class CosmosSubquerySqlTest extends MockitoTestBase {
         assertTrue(sql.startsWith("SELECT * FROM item c WHERE [ [ ") && sql.endsWith("[ c.first_name"), () -> sql.substring(sql.length() - 40));
     }
 
+    @Test
+    void deeplyNestedNotBeforeBracketsIsReadInLinearTime() {
+        final Condition condition = Filters.expr("x = 1 AND " + "NOT [".repeat(20_000));
+        final CosmosContainerExecutor executor = new CosmosContainerExecutor(container, SNAKE);
+
+        // Scanning each NOT [ to its end took ten seconds.
+        assertTimeoutPreemptively(Duration.ofSeconds(5), () -> executor.streamItems(condition, Item.class).toList());
+    }
+
+    @Test
+    void longRunOfQuestionMarksIsReadInLinearTime() {
+        final Condition condition = Filters.expr("firstName " + "?".repeat(400_000));
+        final CosmosContainerExecutor executor = new CosmosContainerExecutor(container, SNAKE);
+
+        final String sql = assertTimeoutPreemptively(Duration.ofSeconds(30), () -> {
+            executor.streamItems(condition, Item.class).toList();
+            return query.getValue().getQueryText();
+        });
+
+        assertTrue(sql.startsWith("SELECT * FROM item c WHERE c.first_name ???") && sql.endsWith("???"), () -> sql.substring(0, 60));
+    }
+
     // ---- 4. Side-by-side query comparison and fallback safety ----
 
     @Test
@@ -1026,6 +1062,7 @@ public class CosmosSubquerySqlTest extends MockitoTestBase {
                 + " differently from Cosmos DB (it ends an array literal at the first ']', also at one inside a string literal). Supply the string values"
                 + " of this expression through value conditions such as Filters.eq, which send them as parameters, or keep the array literal in a"
                 + " Filters.expr or selection of its own";
+        final String spaces = message.replace("'foo bar'", "'x  y'").replace("'FOO bar'", "'x y'");
         final Condition condition = Filters.expr("['a]b', firstName] = tags AND name = 'foo bar'");
 
         assertAll(() -> assertEquals(message, rejection(SCREAMING, Item.class, condition)),
@@ -1036,6 +1073,15 @@ public class CosmosSubquerySqlTest extends MockitoTestBase {
                                 () -> new CosmosContainerExecutor(container, SCREAMING).streamItems(List.of("id", "['a]b', 'foo bar']"), null, Item.class))
                                         .getMessage()),
                 () -> assertEquals("SELECT * FROM item c WHERE ['a]b', c.first_name] = c.tags AND c.name = 'foo bar'", where(SNAKE, Item.class, condition)),
+                // spaces collapsed or comment-like text removed inside the literal, under a policy that converts no word of it
+                () -> assertEquals(spaces, rejection(CAMEL, Item.class, Filters.expr("['a]b'] = tags AND name = 'x  y'"))),
+                () -> assertEquals(spaces, rejection(SNAKE, Item.class, Filters.expr("['a]b', 'x  y'] = tags"))),
+                () -> assertEquals(spaces.replace("'x  y'", "'x /* n */ y'"),
+                        rejection(SNAKE, Item.class, Filters.expr("['a]b'] = tags AND name = 'x /* n */ y'"))),
+                () -> assertEquals(spaces,
+                        assertThrows(IllegalArgumentException.class, () -> select(SNAKE, Item.class, "id", "['a]b'] = tags || 'x  y'")).getMessage()),
+                () -> assertEquals("SELECT * FROM item c WHERE ['ab', [1]] = c.tags AND c.name = 'x  y' AND ['a]b'] = c.tags",
+                        where(SNAKE, Item.class, Filters.expr("['ab', [1]] = tags AND name = 'x  y' AND ['a]b'] = tags"))),
                 () -> assertEquals("SELECT * FROM ITEM c WHERE (['a]b', c.FIRST_NAME] = c.TAGS) AND (c.NAME = @p0)",
                         where(SCREAMING, Item.class, Filters.and(Filters.expr("['a]b', firstName] = tags"), Filters.eq("name", "foo bar")))),
                 () -> assertEquals("SELECT * FROM ITEM c WHERE (['a]b', c.FIRST_NAME] = c.TAGS) AND (c.NAME = 'foo bar')",
@@ -1052,6 +1098,40 @@ public class CosmosSubquerySqlTest extends MockitoTestBase {
                 () -> assertEquals("SELECT * FROM CLOCK c WHERE [c[\"o'clock\"]] = c.TAGS AND c.ID = 'x'",
                         where(SCREAMING, Clock.class, Filters.expr("[o'clock] = tags AND id = 'x'"))),
                 () -> assertEquals("SELECT * FROM c WHERE [c[\"o'clock\"]] = c.ID", where(SCREAMING, DashItem.class, Filters.expr("[o'clock] = id"))));
+
+        // an apostrophe in a comment inside the array literal does not hide the string literal after it
+        assertAll(() -> assertEquals(spaces, rejection(CAMEL, Item.class, Filters.expr("[flag /* it's */, 'a]b'] = tags AND name = 'x  y'"))),
+                () -> assertEquals(spaces, rejection(SNAKE, Item.class, Filters.expr("[flag -- it's\n, 'a]b'] = tags AND name = 'x  y'"))),
+                () -> assertEquals(spaces,
+                        rejection(CAMEL, Item.class, Filters.expr("EXISTS(SELECT VALUE t FROM t IN c.tags WHERE [t /* it's */, 'a]b'] = [t] AND t = 'x  y')"))),
+                () -> assertEquals("SELECT * FROM item c WHERE [c.flag  , 'a]b'] = c.tags AND c.first_name = 'ab'",
+                        where(SNAKE, Item.class, Filters.expr("[flag /* it's */, 'a]b'] = tags AND firstName = 'ab'"))),
+                () -> assertEquals("SELECT * FROM item c WHERE [c.flag  , 'ab'] = c.tags AND c.first_name = 'x  y'",
+                        where(SNAKE, Item.class, Filters.expr("[flag /* it's */, 'ab'] = tags AND firstName = 'x  y'"))));
+    }
+
+    @Test
+    void changedStringLiteralGluedToKeywordIsRejected() {
+        final String text = "Cannot send the string literal 'x  y': the SQL builder changed it to 'x y', because ";
+        final String word = "Cannot send the string literal 'foo bar': the SQL builder changed it to 'FOO bar', because ";
+
+        assertAll(() -> assertStartsWith(text, rejection(CAMEL, Item.class, Filters.expr("['a]b'] = tags AND name BETWEEN'a'AND'x  y'"))),
+                () -> assertStartsWith(text, rejection(CAMEL, Item.class, Filters.expr("['a]b'] = tags AND name LIKE '%' ESCAPE'!' AND id = 'x  y'"))),
+                () -> assertStartsWith(text,
+                        rejection(CAMEL, Item.class, Filters.expr("['a]b'] = tags AND EXISTS(SELECT VALUE'%' FROM t IN c.tags WHERE t = 'x  y')"))),
+                () -> assertStartsWith(word, rejection(SCREAMING, Item.class, Filters.expr("['a]b'] = tags AND name LIKE'foo bar'"))),
+                () -> assertStartsWith(word,
+                        rejection(SCREAMING, Item.class, Filters.expr("['a]b'] = tags AND EXISTS(SELECT VALUE t FROM t IN c.tags WHERE t LIKE'foo bar')"))),
+                // unchanged literals are sent
+                () -> assertEquals("SELECT * FROM ITEM c WHERE ['a]b'] = c.TAGS AND c.NAME BETWEEN'a'AND'b' AND c.FIRST_NAME LIKE'%'",
+                        where(SCREAMING, Item.class, Filters.expr("['a]b'] = tags AND name BETWEEN'a'AND'b' AND firstName LIKE'%'"))),
+                // a quote glued to any other name is a part of it, as in a column o'clock
+                () -> assertEquals("SELECT * FROM CLOCK c WHERE [c[\"o'clock\"]] = c.TAGS AND c.ID LIKE'x  y'",
+                        where(SCREAMING, Clock.class, Filters.expr("[o'clock] = tags AND id LIKE'x  y'"))));
+    }
+
+    private static void assertStartsWith(final String expected, final String actual) {
+        assertTrue(actual.startsWith(expected), actual);
     }
 
     @Test
@@ -1151,6 +1231,13 @@ public class CosmosSubquerySqlTest extends MockitoTestBase {
         assertNull(render.invoke(null, List.of("id", " "), null));
         assertNull(render.invoke(null, List.of("id = 'unfinished"), Filters.eq("id", 1)));
         assertNull(render.invoke(null, List.of("id"), Filters.expr("id = 'unfinished")));
+
+        // a changed string literal found before the failure is still rejected
+        final InvocationTargetException changed = assertThrows(InvocationTargetException.class,
+                () -> render.invoke(null, List.of("id"), Filters.and(Filters.expr("['a]b'] = tags AND name = 'x  y'"), Filters.expr("id = 'unfinished"))));
+        assertTrue(assertInstanceOf(IllegalArgumentException.class, changed.getCause()).getMessage()
+                .startsWith("Cannot send the string literal 'x  y': the SQL builder changed it to 'x y'"));
+
         final Object result = render.invoke(null, List.of("id"), Filters.eq("name", "Ada"));
         assertEquals("SELECT id FROM t c WHERE name = ?", method(result.getClass(), "query").invoke(result));
         final Method tails = method(result.getClass(), "copiedTails");
@@ -1199,6 +1286,11 @@ public class CosmosSubquerySqlTest extends MockitoTestBase {
                 () -> check.invoke(null, written, 0, written.length(), changed, 0, changed.length(), names, SNAKE));
         final IllegalArgumentException error = assertInstanceOf(IllegalArgumentException.class, thrown.getCause());
         assertTrue(error.getMessage().contains("the string literal 'New York': the SQL builder changed it to 'new_york'"), error::getMessage);
+
+        // a literal glued to a keyword is compared too
+        final InvocationTargetException glued = assertThrows(InvocationTargetException.class,
+                () -> check.invoke(null, "(t LIKE'New York')", 0, 18, "(t LIKE'new_york')", 0, 18, names, SNAKE));
+        assertStartsWith("Cannot send the string literal 'New York': the SQL builder changed it to 'new_york'", glued.getCause().getMessage());
     }
 
     @ParameterizedTest

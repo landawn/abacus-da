@@ -515,6 +515,8 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
     /**
      * Asynchronously inserts the given entity using all of its non-{@code null} insertable properties as
      * column values, primary-key properties too, also when a key value is {@code 0}.
+     * A bean-typed property that is not annotated with {@code @Column} is a sub-entity and is not written (see
+     * <i>Entity-to-CQL mapping</i> in {@link CassandraExecutorBase}).
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -665,8 +667,10 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
     }
 
     /**
-     * Asynchronously updates the row identified by the entity's primary key, setting all
-     * non-key properties of the entity. A {@code null} property value is bound as {@code null}, which clears that
+     * Asynchronously updates the row identified by the entity's primary key, setting every
+     * updatable non-key property of the entity. A property marked {@code @ReadOnly} or {@code @NonUpdatable} is left out, and
+     * so is a sub-entity (a bean-typed property that is not annotated with {@code @Column}; see <i>Entity-to-CQL mapping</i> in
+     * {@link CassandraExecutorBase}). A {@code null} property value is bound as {@code null}, which clears that
      * column (unlike {@link #insert(Object)}, which leaves {@code null} properties out). A {@link Map} entity (an
      * {@code @Entity}-annotated {@code Map} subclass whose class declares the key properties) sets every entry that is
      * not a key.
@@ -842,7 +846,8 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
 
     /**
      * Asynchronously updates a collection of entities as a single CQL batch, using each entity's
-     * primary-key fields in the WHERE clause and all non-key fields as the SET targets; a {@code null} property value is
+     * primary-key fields in the WHERE clause and the properties that {@link #update(Object)} sets as the SET targets; a
+     * {@code null} property value is
      * bound as {@code null}, which clears that column. For {@link Map} entities ({@code @Entity}-annotated {@code Map}
      * subclasses) the updated properties are the first entity's non-key entries, and every entity supplies their values
      * from its own entries.
@@ -1487,9 +1492,9 @@ public abstract class AsyncCassandraExecutorBase<RW, RS extends Iterable<RW>, ST
      * @param targetClass the entity class identifying the target table
      * @param whereClause the WHERE condition to evaluate; pass {@code null} to count all rows in the table
      * @return a future whose payload is the number of matching rows
-     * @throws IllegalArgumentException if {@code targetClass} is {@code null}, the selected properties cannot be mapped,
-     *         the supplied condition contains a relation unsupported by CQL, or a condition value is rejected when converted
-     *         to its column's type (see <i>Bind Value Conversion</i> in {@link CassandraExecutorBase})
+     * @throws IllegalArgumentException if {@code targetClass} is {@code null} or is not a bean class, the supplied condition
+     *         contains a relation unsupported by CQL, or a condition value is rejected when converted to its column's type (see
+     *         <i>Bind Value Conversion</i> in {@link CassandraExecutorBase})
      * @throws RuntimeException if synchronous CQL preparation or parameter binding fails, or the driver rejects request
      *         submission; failures after submission are reported by the returned future
      */

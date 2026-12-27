@@ -86,11 +86,12 @@ import software.amazon.awssdk.services.dynamodb.model.WriteRequest;
  * {@link DynamoDbAsyncClient} dispatches its asynchronous responses on: by default the SDK's
  * future-completion thread pool ({@code sdk-async-response-*} threads), or the executor configured via
  * {@code DynamoDbAsyncClientBuilder.asyncConfiguration(...)}. Auto-paginating {@code list}/{@code query}
- * calls (without an {@code exclusiveStartKey}) instead run their page callbacks and deliver their result
+ * calls (without a non-empty {@code exclusiveStartKey}) instead run their page callbacks and deliver their result
  * on the {@code pageExecutor} supplied to {@link #AsyncDynamoDBExecutor(DynamoDbAsyncClient, Executor)},
  * or by default {@code CompletableFuture}'s default asynchronous executor (the common
- * {@code ForkJoinPool}, or a new thread for every task when the common pool's parallelism is below two,
- * which is the default on a host with one or two available processors). A failed page request of
+ * {@code ForkJoinPool}; on Java 21, a new thread for every task instead when the common pool's parallelism
+ * is below two, which is the default on a host with one or two available processors; Java 25 always uses
+ * the common pool). A failed page request of
  * {@code list}/{@code query} is the exception: it fails the returned future on the SDK's response thread,
  * as for single-item futures. {@code stream} and {@code scan} do no I/O when invoked and return an
  * already-completed future on the calling thread holding a lazy {@link Stream}; its page fetches block
@@ -210,8 +211,9 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      * constant stack space. With an inline executor, the initial call can process all pages before returning.</p>
      *
      * <p>Supplying a dedicated {@code pageExecutor} isolates multi-page decoding and continuation
-     * dispatch from {@link java.util.concurrent.ForkJoinPool#commonPool()} (and avoids per-task thread
-     * creation on 1-2 vCPU hosts). Single-item, batch, and single-page ({@code exclusiveStartKey})
+     * dispatch from {@link java.util.concurrent.ForkJoinPool#commonPool()} (and, on Java 21, avoids the per-task
+     * threads used by default on hosts with one or two available processors). Single-item, batch, and single-page
+     * ({@code exclusiveStartKey})
      * queries still complete on the client's response thread, and {@code stream}/{@code scan} return
      * an already-completed future on the calling thread.</p>
      *
@@ -1299,7 +1301,8 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      * <p>This method modifies an existing item by specifying which attributes to update using
      * AttributeValueUpdate objects. Each update can use different actions (PUT, ADD, DELETE)
      * to modify attributes in various ways. If the item doesn't exist, a new item is created
-     * with the specified attributes (unless a condition expression prevents it).</p>
+     * with the specified attributes; no condition is sent (use {@link #updateItem(UpdateItemRequest)} with a
+     * condition expression to update existing items only).</p>
      *
      * <p><b>Update Actions:</b></p>
      * <ul>
@@ -1605,15 +1608,15 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      * Asynchronously executes a query and returns matching items as a list of Maps.
      *
      * <p>This method performs a Query operation that retrieves items matching the partition key
-     * and any specified filter conditions. When the caller has not set
+     * and any specified filter conditions. When the caller has not set a non-empty
      * {@code exclusiveStartKey} on the request, the method auto-paginates and concatenates every
      * returned page into a single list, which is convenient but may consume significant memory
-     * for large result sets. If {@code exclusiveStartKey} <i>is</i> set, only the single page
+     * for large result sets. If a non-empty {@code exclusiveStartKey} <i>is</i> set, only the single page
      * returned by DynamoDB is materialized.</p>
      *
      * <p><b>Important Notes:</b></p>
      * <ul>
-     * <li>Auto-paginates only when the caller has not set {@code exclusiveStartKey}</li>
+     * <li>Auto-paginates only when the caller has not set a non-empty {@code exclusiveStartKey}</li>
      * <li>A {@code limit} set on the request is only the page size: auto-pagination still reads every matching item</li>
      * <li>May perform multiple API calls for large result sets</li>
      * <li>Results are loaded entirely into memory</li>
@@ -1670,8 +1673,8 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      *
      * <p><b>Pagination Behavior:</b></p>
      * <ul>
-     * <li>Automatically fetches all pages of results when {@code exclusiveStartKey} is NOT set on
-     *     the request; if the caller has set it, only the single page returned is materialized</li>
+     * <li>Automatically fetches all pages of results when a non-empty {@code exclusiveStartKey} is NOT set on
+     *     the request; if the caller has set one, only the single page returned is materialized</li>
      * <li>A {@code limit} set on the request is only the page size, not a cap on the result: auto-pagination still fetches
      *     every matching item (use {@link #stream(QueryRequest, Class)} with {@code Stream.limit(...)} to stop early)</li>
      * <li>Continues until no more items are available</li>
@@ -1832,7 +1835,7 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      * <p>This method performs a Query operation and materializes the rows into a {@code Dataset},
      * which provides rich functionality for data manipulation, filtering, grouping, and aggregation.
      * Like {@link #list(QueryRequest)}, the call auto-paginates and concatenates pages only when
-     * the caller has not set {@code exclusiveStartKey} on the request.</p>
+     * the caller has not set a non-empty {@code exclusiveStartKey} on the request.</p>
      *
      * <p><b>Dataset Features:</b></p>
      * <ul>
@@ -1917,8 +1920,8 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
      *     });
      * }</pre>
      *
-     * <p><b>Automatic pagination:</b> When the caller has not set {@code exclusiveStartKey} on the
-     * request, all pages are fetched and concatenated into the returned Dataset; if it was set,
+     * <p><b>Automatic pagination:</b> When the caller has not set a non-empty {@code exclusiveStartKey} on the
+     * request, all pages are fetched and concatenated into the returned Dataset; if a non-empty one was set,
      * only the single page returned by DynamoDB is materialized. A {@code limit} set on the request is only the page size:
      * auto-pagination still fetches every matching item.</p>
      *
@@ -3307,8 +3310,8 @@ public final class AsyncDynamoDBExecutor extends DynamoDBExecutorBase implements
          * which provides additional functionality for data manipulation and analysis beyond
          * a simple list. Datasets support operations like filtering, mapping, and aggregation.
          * Pagination, and stopping it by completing the returned future early, work as for
-         * {@link AsyncDynamoDBExecutor#query(QueryRequest, Class)}: all pages are materialized when the request has no
-         * {@code exclusiveStartKey}, otherwise only the single returned page. If the request names no table, this mapper's
+         * {@link AsyncDynamoDBExecutor#query(QueryRequest, Class)}: all pages are materialized when the request's
+         * {@code exclusiveStartKey} is missing or empty, otherwise only the single returned page. If the request names no table, this mapper's
          * table is used.</p>
          *
          * <p><b>Usage Examples:</b></p>

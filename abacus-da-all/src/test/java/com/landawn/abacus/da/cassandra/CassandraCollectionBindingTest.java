@@ -52,6 +52,7 @@ import com.datastax.oss.driver.api.core.cql.BoundStatement;
 import com.datastax.oss.driver.api.core.cql.ColumnDefinitions;
 import com.datastax.oss.driver.api.core.cql.PreparedStatement;
 import com.datastax.oss.driver.api.core.data.CqlVector;
+import com.datastax.oss.driver.api.core.data.TupleValue;
 import com.datastax.oss.driver.api.core.data.UdtValue;
 import com.datastax.oss.driver.api.core.detach.AttachmentPoint;
 import com.datastax.oss.driver.api.core.type.DataType;
@@ -1156,6 +1157,29 @@ public class CassandraCollectionBindingTest {
         try (Fixture fixture = Fixture.single(udt)) {
             final UdtValue bound = (UdtValue) fixture.bind(SINGLE_POSITIONAL, Map.of("items", List.of(first, second, first)))[0];
             assertEquals(Set.of(first, second), bound.getObject(0));
+        }
+    }
+
+    @Test
+    public void aSingleUdtOrTupleArgumentIsTheOnlyElementOfAListOrSetColumn() {
+        final UdtValue home = addr("Main", 1);
+        final TupleType pair = DataTypes.tupleOf(DataTypes.INT, DataTypes.TEXT);
+        final TupleValue tuple = pair.newValue(1, "x");
+
+        for (final String cql : List.of(SINGLE_POSITIONAL, SINGLE_NAMED)) {
+            assertSingleBind(DataTypes.listOf(ADDR), cql, home, List.of(home));
+            assertSingleBind(DataTypes.setOf(ADDR), cql, home, Set.of(home));
+            assertSingleBind(DataTypes.listOf(pair), cql, tuple, List.of(tuple));
+            assertSingleBind(DataTypes.setOf(pair), cql, tuple, Set.of(tuple));
+            // For a column of its own type the argument is the column value.
+            assertSingleBind(ADDR, cql, home, home);
+            assertSingleBind(pair, cql, tuple, tuple);
+        }
+    }
+
+    private static void assertSingleBind(final DataType type, final String cql, final Object argument, final Object expected) {
+        try (Fixture fixture = Fixture.single(type)) {
+            assertEquals(expected, fixture.bind(cql, argument)[0], () -> type + " " + cql);
         }
     }
 

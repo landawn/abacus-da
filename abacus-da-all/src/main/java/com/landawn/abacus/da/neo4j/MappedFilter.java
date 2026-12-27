@@ -80,6 +80,14 @@ final class MappedFilter extends Filter {
         return narrowedEndpoint;
     }
 
+    /**
+     * Whether requiring the label of the type named by this direct filter keeps other mapped types of the endpoint field out
+     * of the result.
+     */
+    boolean excludesOtherEndpointTypes(final MetaData metadata) {
+        return !typesWithoutLabel(metadata.classInfo(getNestedPropertyType().getName()), lastField, metadata).isEmpty();
+    }
+
     boolean hasRelationship() {
         return lastField != null;
     }
@@ -116,6 +124,11 @@ final class MappedFilter extends Filter {
                 }
                 final ClassInfo source = leaf;
                 leaf = nestedTarget(metadata, step.getPropertyName(), step.getPropertyType());
+                // OGM writes a missing label of an inner step as (:`null`), which matches nothing. It drops the first step
+                // of a path on a relationship entity instead, see Neo4jFilters.checkNarrowedEndpoints.
+                if (i < path.size() - 1 && (i > 0 || !target.isRelationshipEntity()) && entityLabel(leaf, metadata) == null) {
+                    throw new UnsupportedOperationException("Use explicit Cypher to filter through an unlabelled type: " + leaf.name());
+                }
                 if (i == 1 && target.isRelationshipEntity()) {
                     narrowedEndpoint = isNarrower(source, previous, lastField, leaf, metadata);
                 }
@@ -140,6 +153,10 @@ final class MappedFilter extends Filter {
         if (hasRelationship()) {
             relationshipLeaf = leaf.isRelationshipEntity();
             leafLabel = entityLabel(leaf, metadata);
+            // OGM groups nested filters by this label and fails on null with a bare NullPointerException.
+            if (leafLabel == null) {
+                throw new UnsupportedOperationException("Use explicit Cypher to filter on an unlabelled type: " + leaf.name());
+            }
             // A deep path repeats the relationship alias in a second MATCH. Both
             // occurrences must require the same type for any result to be possible.
             if (relationshipLeaf && isDeepNested() && !leafLabel.equals(lastField.relationship())) {
@@ -276,17 +293,34 @@ final class MappedFilter extends Filter {
      * the subclass is mapped with that relationship.
      */
     private static boolean isNarrower(final ClassInfo step, final FieldInfo field, final FieldInfo next, final ClassInfo target, final MetaData metadata) {
+        final List<Class<?>> others = typesWithoutLabel(step, field, metadata);
+        if (others.isEmpty()) {
+            return false;
+        }
+
+        final String targetLabel = entityLabel(target, metadata);
+        final List<Class<?>> targets = new ArrayList<>();
+        for (final ClassInfo entity : metadata.persistentEntities()) {
+            // A field can name a relationship entity instead of the node behind it, and so can the step.
+            if (entity.isRelationshipEntity() || target.isRelationshipEntity() || entity.staticLabels().contains(targetLabel)) {
+                targets.add(entity.getUnderlyingClass());
+            }
+        }
+
+        return canJoin(others, targets, next, metadata);
+    }
+
+    /** The concrete mapped types that {@code field} can hold and that lack the label of {@code step}, if the step names a narrower type. */
+    private static List<Class<?>> typesWithoutLabel(final ClassInfo step, final FieldInfo field, final MetaData metadata) {
         final Class<?> declared = declaredType(field, metadata);
         final Class<?> narrowed = step.getUnderlyingClass();
         // OGM reports Object for a type it cannot determine.
         if (declared == null || declared == Object.class || narrowed.isAssignableFrom(declared)) {
-            return false;
+            return List.of();
         }
 
         final String label = entityLabel(step, metadata);
-        final String targetLabel = entityLabel(target, metadata);
         final List<Class<?>> others = new ArrayList<>();
-        final List<Class<?>> targets = new ArrayList<>();
         for (final ClassInfo entity : metadata.persistentEntities()) {
             final Class<?> type = entity.getUnderlyingClass();
             // Subclasses of the step belong to it even if it is an abstract class without a label.
@@ -294,13 +328,8 @@ final class MappedFilter extends Filter {
                     && !entity.staticLabels().contains(label)) {
                 others.add(type);
             }
-            // A field can name a relationship entity instead of the node behind it, and so can the step.
-            if (entity.isRelationshipEntity() || target.isRelationshipEntity() || entity.staticLabels().contains(targetLabel)) {
-                targets.add(type);
-            }
         }
-
-        return !others.isEmpty() && canJoin(others, targets, next, metadata);
+        return others;
     }
 
     /** Whether the mapping lets one of {@code sources} have the relationship of {@code step}, in its direction, to one of {@code targets}. */

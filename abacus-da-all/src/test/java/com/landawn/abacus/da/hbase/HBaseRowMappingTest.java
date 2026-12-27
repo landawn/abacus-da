@@ -5,6 +5,7 @@
 package com.landawn.abacus.da.hbase;
 
 import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -15,14 +16,20 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.math.BigDecimal;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.SortedMap;
+import java.util.TreeMap;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
 import org.apache.hadoop.hbase.Cell;
 import org.apache.hadoop.hbase.CellComparator;
@@ -31,6 +38,7 @@ import org.apache.hadoop.hbase.KeyValue;
 import org.apache.hadoop.hbase.client.Put;
 import org.apache.hadoop.hbase.client.Result;
 import org.apache.hadoop.hbase.util.Bytes;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 import org.mockito.Mockito;
@@ -40,13 +48,26 @@ import com.landawn.abacus.annotation.Column;
 import com.landawn.abacus.annotation.Entity;
 import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.annotation.JsonXmlField;
+import com.landawn.abacus.annotation.Type;
 import com.landawn.abacus.da.BoundedBeanFixtures.Box;
 import com.landawn.abacus.da.TestBase;
+import com.landawn.abacus.da.hbase.HBaseTestFixtures.HexLongType;
 import com.landawn.abacus.da.hbase.annotation.ColumnFamily;
+import com.landawn.abacus.type.AbstractType;
+import com.landawn.abacus.type.TypeFactory;
+import com.landawn.abacus.util.EnumType;
 import com.landawn.abacus.util.HBaseColumn;
 import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.ImmutableList;
+import com.landawn.abacus.util.ListMultimap;
+import com.landawn.abacus.util.Multiset;
+import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.NamingPolicy;
+import com.landawn.abacus.util.SetMultimap;
+import com.landawn.abacus.util.Triple;
+import com.landawn.abacus.util.Tuple;
+import com.landawn.abacus.util.Tuple.Tuple2;
+import com.landawn.abacus.util.u.Nullable;
 
 import lombok.AllArgsConstructor;
 import lombok.Data;
@@ -148,6 +169,15 @@ public class HBaseRowMappingTest extends TestBase {
         assertEquals(1, fixedPut.size());
         assertEquals(fixedRow.fixedHistory, HBaseExecutor.toEntity(Result.create(cellsOf(fixedPut)), ContainerRow.class).fixedHistory);
         assertEquals(fixedRow.fixedHistory, HBaseExecutor.toEntity(containerCell("fixedHistory", "[\"5:9\", \"3:8\"]"), ContainerRow.class).fixedHistory);
+
+        // A map that inherits both type arguments also uses a single JSON cell. Its keys are data, not timestamps.
+        final ContainerRow fixedMapRow = new ContainerRow();
+        fixedMapRow.fixedMap = new HistoryMap();
+        fixedMapRow.fixedMap.put("new", HBaseColumn.valueOf(9, 5));
+        fixedMapRow.fixedMap.put("old", HBaseColumn.valueOf(8, 3));
+        final List<Cell> fixedMapCells = cellsOf(AnyPut.create(fixedMapRow));
+        assertEquals(List.of("f:fixedMap={\"new\": \"5:9\", \"old\": \"3:8\"}"), cellTexts(fixedMapCells));
+        assertEquals(fixedMapRow.fixedMap, HBaseExecutor.toEntity(Result.create(fixedMapCells), ContainerRow.class).fixedMap);
 
         assertThrows(IllegalArgumentException.class, () -> HBaseExecutor.registerRowKeyProperty(InvalidHistoryKey.class, "history"));
 
@@ -566,7 +596,415 @@ public class HBaseRowMappingTest extends TestBase {
         assertEquals("Rome", entity.getPrivateAddr().getCity());
     }
 
+    // --- Property codecs ---
+
+    private static final String NAMED_CODEC = "HBaseRowMappingTestHexLong";
+
+    private static final String NAMED_ARRAY_CODEC = "HBaseRowMappingTestHexArray";
+
+    private static final String NAMED_NUMBER_CODEC = "HBaseRowMappingTestHexNumber";
+
+    @BeforeAll
+    static void registerNamedCodecs() {
+        TypeFactory.registerType(new HexLongType(NAMED_CODEC));
+        TypeFactory.registerType(new HexArrayType());
+        TypeFactory.registerType(new HexNumberType());
+    }
+
+    @Test
+    void propertyCodecWritesTheTextThatItReads() {
+        final CodecRow row = new CodecRow();
+        row.setId("row");
+        row.setCount(255L);
+        row.setPrimitive(16L);
+        row.setWrapped(Optional.of(255L));
+        row.setElements(Arrays.asList(255L, null));
+        row.setXml(Map.of("a", 1L));
+        row.setNested(new CodecNested());
+        row.getNested().setCount(255L);
+
+        final List<Cell> cells = cellsOf(AnyPut.create(row));
+        assertEquals(List.of("f:count=ff", "f:elements=[\"ff\", null]", "f:primitive=10", "f:wrapped=ff", "f:xml=<map><a>1</a></map>", "nested:count=ff"),
+                cellTexts(cells));
+        assertEquals(row, HBaseExecutor.toEntity(Result.create(cells), CodecRow.class));
+    }
+
+    @Test
+    void booleanCodecsWriteTheirTextAndStillReadTheDefaultText() {
+        final BooleanCodecRow row = new BooleanCodecRow();
+        row.setId("row");
+        row.setNumber(true);
+        row.setLetter(false);
+        row.setElements(Arrays.asList(true, null));
+        row.setWrapped(Optional.of(true));
+        row.setVersion(HBaseColumn.valueOf(true, 7L));
+
+        final List<Cell> cells = cellsOf(AnyPut.create(row));
+        assertEquals("f:letter=N", cellTexts(cells).get(1));
+        assertEquals(List.of("f:number=1", "f:version=Y", "f:wrapped=1"), cellTexts(cells).subList(2, 5));
+        assertEquals(row, HBaseExecutor.toEntity(Result.create(cells), BooleanCodecRow.class));
+
+        // Cells written before the codec was used.
+        final var put = new org.apache.hadoop.hbase.client.Put(Bytes.toBytes("row"))
+                .addColumn(Bytes.toBytes("f"), Bytes.toBytes("elements"), 7L, Bytes.toBytes("[true, null]"))
+                .addColumn(Bytes.toBytes("f"), Bytes.toBytes("letter"), 7L, Bytes.toBytes("false"))
+                .addColumn(Bytes.toBytes("f"), Bytes.toBytes("number"), 7L, Bytes.toBytes("true"))
+                .addColumn(Bytes.toBytes("f"), Bytes.toBytes("version"), 7L, Bytes.toBytes("true"))
+                .addColumn(Bytes.toBytes("f"), Bytes.toBytes("wrapped"), 7L, Bytes.toBytes("true"));
+        final List<Cell> old = new ArrayList<>(put.getFamilyCellMap().firstEntry().getValue());
+        assertEquals(row, HBaseExecutor.toEntity(Result.create(old), BooleanCodecRow.class));
+    }
+
+    @Test
+    void aNullBesideABooleanCodecIsNotStoredAsFalse() {
+        final BooleanPartsRow row = new BooleanPartsRow();
+        row.setId("row");
+        row.setPair(com.landawn.abacus.util.Pair.of(null, "s"));
+        row.setTriple(Triple.of(null, null, "s"));
+        row.setLetters(List.of(Optional.empty(), Optional.of(true)));
+        row.setNumbers(List.of(Nullable.empty(), Nullable.of(false)));
+
+        final List<Cell> cells = cellsOf(AnyPut.create(row));
+        assertEquals(List.of("f:letters=[null, true]", "f:numbers=[null, false]", "f:pair=[null, \"s\"]", "f:triple=[null, null, \"s\"]"), cellTexts(cells));
+        assertEquals(row, HBaseExecutor.toEntity(Result.create(cells), BooleanPartsRow.class));
+
+        row.setPair(com.landawn.abacus.util.Pair.of(true, "s"));
+        assertEquals(row, HBaseExecutor.toEntity(Result.create(cellsOf(AnyPut.create(row))), BooleanPartsRow.class));
+    }
+
+    @Data
+    @ColumnFamily("f")
+    public static class BooleanCodecRow {
+        @Id
+        private String id;
+        @Type(name = "BooleanInt")
+        private Boolean number;
+        @Type(name = "BooleanChar")
+        private Boolean letter;
+        @Type(name = "List<BooleanInt>")
+        private List<Boolean> elements;
+        @Type(name = "java.util.Optional<BooleanInt>")
+        private Optional<Boolean> wrapped;
+        @Type(name = "HBaseColumn<BooleanChar>")
+        private HBaseColumn<Boolean> version;
+    }
+
+    @Test
+    void nullSensitiveBooleansKeepSiblingCodecs() {
+        final MixedCodecRow row = new MixedCodecRow();
+        row.setId("row");
+        row.setPair(com.landawn.abacus.util.Pair.of(true, 16L));
+        row.setTriples(List.of(Triple.of(16L, null, 255L), Triple.of(255L, false, null)));
+        final List<Cell> cells = cellsOf(AnyPut.create(row));
+        assertEquals(List.of("f:pair=[true, \"10\"]", "f:triples=[[\"10\", null, \"ff\"], [\"ff\", false, null]]"), cellTexts(cells));
+        assertEquals(row, HBaseExecutor.toEntity(Result.create(cells), MixedCodecRow.class));
+
+        row.setPair(com.landawn.abacus.util.Pair.of(null, 255L));
+        assertEquals(row, HBaseExecutor.toEntity(Result.create(cellsOf(AnyPut.create(row))), MixedCodecRow.class));
+    }
+
+    @Test
+    void iterableUsesElementCodecsForScalarsAndNestedMaps() {
+        final MixedCodecRow row = new MixedCodecRow();
+        row.setId("row");
+        final List<Long> expected = Arrays.asList(16L, null, 255L);
+        // Exercise an Iterable without size() or a repeatable iterator.
+        final var iterator = expected.iterator();
+        row.setElements(() -> iterator);
+        row.setMaps(List.of(Map.of("a", 16L)));
+        final List<Cell> cells = cellsOf(AnyPut.create(row));
+        assertEquals(List.of("f:elements=[\"10\", null, \"ff\"]", "f:maps=[{\"a\": \"10\"}]"), cellTexts(cells));
+        final MixedCodecRow read = HBaseExecutor.toEntity(Result.create(cells), MixedCodecRow.class);
+        assertEquals(expected, read.getElements());
+        assertEquals(row.getMaps(), read.getMaps());
+    }
+
+    @Data
+    @ColumnFamily("f")
+    public static class MixedCodecRow {
+        @Id
+        private String id;
+        @Type(name = "com.landawn.abacus.util.Pair<BooleanInt, " + NAMED_CODEC + ">")
+        private com.landawn.abacus.util.Pair<Boolean, Long> pair;
+        @Type(name = "List<com.landawn.abacus.util.Triple<" + NAMED_CODEC + ", BooleanChar, " + NAMED_CODEC + ">>")
+        private List<Triple<Long, Boolean, Long>> triples;
+        @Type(name = "java.lang.Iterable<" + NAMED_CODEC + ">")
+        private Iterable<Long> elements;
+        @Type(name = "java.lang.Iterable<Map<String, " + NAMED_CODEC + ">>")
+        private Iterable<Map<String, Long>> maps;
+    }
+
+    @Test
+    void mapCodecRejectsKeysThatWouldOverwriteEachOther() {
+        final EncodedKeysRow row = new EncodedKeysRow();
+        row.setId("row");
+        row.setKeys(new LinkedHashMap<>());
+        row.getKeys().put(new byte[] { 1 }, null);
+        row.getKeys().put(new byte[] { 1 }, "second");
+        assertThrows(IllegalArgumentException.class, () -> AnyPut.create(row));
+
+        row.getKeys().clear();
+        row.getKeys().put(new byte[] { 1 }, "first");
+        row.getKeys().put(new byte[] { 2 }, "second");
+        assertEquals(List.of("f:keys={\"AQ==\": \"first\", \"Ag==\": \"second\"}"), cellTexts(cellsOf(AnyPut.create(row))));
+        row.getKeys().put(new byte[] { 1 }, "third");
+        assertThrows(IllegalArgumentException.class, () -> AnyPut.create(row));
+
+        // Even when only the values have codecs, conversion to a regular map can collapse identity keys.
+        final MapPartsRow identity = new MapPartsRow();
+        identity.setId("row");
+        identity.setEmpty(new IdentityHashMap<>());
+        identity.getEmpty().put(new String("a"), 16L);
+        identity.getEmpty().put(new String("a"), 255L);
+        assertThrows(IllegalArgumentException.class, () -> AnyPut.create(identity));
+    }
+
+    @Data
+    @ColumnFamily("f")
+    public static class EncodedKeysRow {
+        @Id
+        private String id;
+        @Type(name = "Map<Base64Encoded, String>")
+        private Map<byte[], String> keys;
+    }
+
+    /** The library writes maps, multimaps, multisets and entries without the codecs of their contents, but reads them with these. */
+    @Test
+    void codecsOfMapContentsWriteTheTextThatTheyRead() {
+        final MapCodecRow row = new MapCodecRow();
+        row.setId("row");
+        row.setBoth(Map.of(16L, 255L));
+        row.setElements(Map.of("a", List.of(16L, 255L)));
+        row.setEntry(Map.entry(16L, 255L));
+        row.setListed(List.of(Map.of("a", 16L)));
+        row.setMultimap(N.newListMultimap());
+        row.getMultimap().put(16L, 255L);
+        row.getMultimap().put(16L, 17L);
+        row.setMultiset(Multiset.of(16L, 16L));
+        row.setPair(com.landawn.abacus.util.Pair.of("a", Map.of("b", 16L)));
+        row.setSetMultimap(N.newSetMultimap());
+        row.getSetMultimap().put("a", 16L);
+        row.setSorted(new TreeMap<>(Map.of(255L, "x", 16L, "y\"z")));
+        row.setTuple(Tuple.of(Map.of("a", 16L), 16L));
+        row.setVersion(HBaseColumn.valueOf(Map.of("a", 16L), 5));
+        row.setWrapped(Optional.of(Map.of("a", 16L)));
+
+        final List<Cell> cells = cellsOf(AnyPut.create(row));
+        assertEquals(List.of("f:both={\"10\": \"ff\"}", "f:elements={\"a\": [\"10\", \"ff\"]}", "f:entry={\"10\": \"ff\"}", "f:listed=[{\"a\": \"10\"}]",
+                "f:multimap={\"10\": [\"ff\", \"11\"]}", "f:multiset={\"10\": 2}", "f:pair=[\"a\", {\"b\": \"10\"}]", "f:setMultimap={\"a\": [\"10\"]}",
+                "f:sorted={\"10\": \"y\\\"z\", \"ff\": \"x\"}", "f:tuple=[{\"a\": \"10\"}, \"10\"]", "f:version={\"a\": \"10\"}", "f:wrapped={\"a\": \"10\"}"),
+                cellTexts(cells));
+        assertEquals(row, HBaseExecutor.toEntity(Result.create(cells), MapCodecRow.class));
+    }
+
+    @Test
+    void nullsAndOtherContentsBesideACodecInAMapAreKept() {
+        final MapPartsRow row = new MapPartsRow();
+        row.setId("row");
+        row.setBooleans(new LinkedHashMap<>());
+        row.getBooleans().put(16L, null);
+        row.getBooleans().put(255L, true);
+        row.setBinary(Map.of("a", new byte[] { 1, 2 }));
+        row.setEmpty(Map.of());
+        row.setPairs(Map.of("a", com.landawn.abacus.util.Pair.of(null, 16L)));
+        row.setUnits(Map.of(16L, TimeUnit.DAYS));
+        row.setWrappers(new LinkedHashMap<>());
+        row.getWrappers().put("a", Optional.of(16L));
+        row.getWrappers().put("b", Optional.empty());
+        row.setArrays(Map.of("a", new Long[] { 16L, null }));
+
+        final List<Cell> cells = cellsOf(AnyPut.create(row));
+        assertEquals(List.of("f:arrays={\"a\": [\"10\", null]}", "f:binary={\"a\": \"AQI=\"}", "f:booleans={\"10\": null, \"ff\": \"1\"}", "f:empty={}",
+                "f:pairs={\"a\": [null, \"10\"]}", "f:units={\"10\": \"DAYS\"}", "f:wrappers={\"a\": \"10\", \"b\": null}"), cellTexts(cells));
+
+        final MapPartsRow read = HBaseExecutor.toEntity(Result.create(cells), MapPartsRow.class);
+        assertEquals(row.getBooleans(), read.getBooleans());
+        assertArrayEquals(row.getBinary().get("a"), read.getBinary().get("a"));
+        assertEquals(row.getEmpty(), read.getEmpty());
+        assertEquals(row.getPairs(), read.getPairs());
+        assertEquals(row.getUnits(), read.getUnits());
+        assertEquals(row.getWrappers(), read.getWrappers());
+        assertArrayEquals(row.getArrays().get("a"), read.getArrays().get("a"));
+    }
+
+    @Data
+    @ColumnFamily("f")
+    public static class MapCodecRow {
+        @Id
+        private String id;
+        @Type(name = "Map<" + NAMED_CODEC + ", " + NAMED_CODEC + ">")
+        private Map<Long, Long> both;
+        @Type(name = "Map<String, List<" + NAMED_CODEC + ">>")
+        private Map<String, List<Long>> elements;
+        @Type(name = "Map.Entry<" + NAMED_CODEC + ", " + NAMED_CODEC + ">")
+        private Map.Entry<Long, Long> entry;
+        @Type(name = "List<Map<String, " + NAMED_CODEC + ">>")
+        private List<Map<String, Long>> listed;
+        @Type(name = "ListMultimap<" + NAMED_CODEC + ", " + NAMED_CODEC + ">")
+        private ListMultimap<Long, Long> multimap;
+        @Type(name = "Multiset<" + NAMED_CODEC + ">")
+        private Multiset<Long> multiset;
+        @Type(name = "com.landawn.abacus.util.Pair<String, Map<String, " + NAMED_CODEC + ">>")
+        private com.landawn.abacus.util.Pair<String, Map<String, Long>> pair;
+        @Type(name = "SetMultimap<String, " + NAMED_CODEC + ">")
+        private SetMultimap<String, Long> setMultimap;
+        @Type(name = "SortedMap<" + NAMED_CODEC + ", String>")
+        private SortedMap<Long, String> sorted;
+        @Type(name = "com.landawn.abacus.util.Tuple.Tuple2<Map<String, " + NAMED_CODEC + ">, " + NAMED_CODEC + ">")
+        private Tuple2<Map<String, Long>, Long> tuple;
+        @Type(name = "HBaseColumn<Map<String, " + NAMED_CODEC + ">>")
+        private HBaseColumn<Map<String, Long>> version;
+        @Type(name = "java.util.Optional<Map<String, " + NAMED_CODEC + ">>")
+        private Optional<Map<String, Long>> wrapped;
+    }
+
+    @Data
+    @ColumnFamily("f")
+    public static class MapPartsRow {
+        @Id
+        private String id;
+        @Type(name = "Map<" + NAMED_CODEC + ", BooleanInt>")
+        private Map<Long, Boolean> booleans;
+        @Type(name = "Map<String, Base64Encoded>")
+        private Map<String, byte[]> binary;
+        @Type(name = "Map<String, " + NAMED_CODEC + ">")
+        private Map<String, Long> empty;
+        @Type(name = "Map<String, com.landawn.abacus.util.Pair<BooleanInt, " + NAMED_CODEC + ">>")
+        private Map<String, com.landawn.abacus.util.Pair<Boolean, Long>> pairs;
+        @Type(name = "Map<" + NAMED_CODEC + ", java.util.concurrent.TimeUnit>")
+        private Map<Long, TimeUnit> units;
+        @Type(name = "Map<String, java.util.Optional<" + NAMED_CODEC + ">>")
+        private Map<String, Optional<Long>> wrappers;
+        @Type(name = "Map<String, " + NAMED_CODEC + "[]>")
+        private Map<String, Long[]> arrays;
+    }
+
+    @Data
+    @ColumnFamily("f")
+    public static class BooleanPartsRow {
+        @Id
+        private String id;
+        @Type(name = "com.landawn.abacus.util.Pair<BooleanInt, String>")
+        private com.landawn.abacus.util.Pair<Boolean, String> pair;
+        @Type(name = "com.landawn.abacus.util.Triple<BooleanInt, BooleanChar, String>")
+        private Triple<Boolean, Boolean, String> triple;
+        @Type(name = "List<java.util.Optional<BooleanChar>>")
+        private List<Optional<Boolean>> letters;
+        @Type(name = "List<com.landawn.abacus.util.u.Nullable<BooleanInt>>")
+        private List<Nullable<Boolean>> numbers;
+    }
+
+    @Test
+    void propertyCodecAppliesToEachVersion() {
+        final CodecVersions row = new CodecVersions();
+        row.setId("row");
+        row.setLatest(HBaseColumn.valueOf(255L, 7L));
+        row.setHistory(List.of(HBaseColumn.valueOf(255L, 8L), HBaseColumn.valueOf(16L, 6L), HBaseColumn.<Long> valueOf(null, 5L)));
+
+        final List<Cell> cells = cellsOf(AnyPut.create(row));
+        assertEquals(List.of("f:history=ff", "f:history=10", "f:history=", "f:latest=ff"), cellTexts(cells));
+        assertEquals(List.of(8L, 6L, 5L, 7L), cells.stream().map(Cell::getTimestamp).toList());
+        assertEquals(row, HBaseExecutor.toEntity(Result.create(cells), CodecVersions.class));
+    }
+
+    @Test
+    void jsonTypeKeepsTheDefaultTextThatItReads() {
+        final JsonTypeRow row = new JsonTypeRow();
+        row.setId("row");
+        row.setElements(List.of(TimeUnit.MINUTES));
+        row.setLists(List.of(List.of(1L)));
+        row.setRenamed(Renamed.ONE);
+        row.setUnit(TimeUnit.MINUTES);
+        row.setVersion(HBaseColumn.valueOf(TimeUnit.MINUTES, 7L));
+        row.setWithCodec(Tuple.of(TimeUnit.MINUTES, 255L));
+        row.setWrapped(Optional.of(TimeUnit.MINUTES));
+
+        final List<Cell> cells = cellsOf(AnyPut.create(row));
+        assertEquals(List.of("f:elements=[\"MINUTES\"]", "f:lists=[[1]]", "f:renamed=ONE", "f:unit=MINUTES", "f:version=MINUTES",
+                "f:withCodec=[\"MINUTES\", \"ff\"]", "f:wrapped=MINUTES"), cellTexts(cells));
+        assertEquals(row, HBaseExecutor.toEntity(Result.create(cells), JsonTypeRow.class));
+    }
+
+    @Test
+    void codecOfAPrimitiveArrayWritesTheTextThatItReads() {
+        final VectorRow row = new VectorRow();
+        row.setId("row");
+        row.setCounts(new int[] { 255, 16 });
+        row.setWeights(new float[] { 1.5f, 2f });
+        row.setVersion(HBaseColumn.valueOf(new int[] { 16 }, 7L));
+
+        final List<Cell> cells = cellsOf(AnyPut.create(row));
+        assertEquals(List.of("f:counts=ff;10", "f:version=10", "f:weights=1.5;2.0"), cellTexts(cells));
+
+        final VectorRow read = HBaseExecutor.toEntity(Result.create(cells), VectorRow.class);
+        assertArrayEquals(row.getCounts(), read.getCounts());
+        assertArrayEquals(row.getWeights(), read.getWeights());
+        assertArrayEquals(new int[] { 16 }, read.getVersion().value());
+        assertEquals(7L, read.getVersion().version());
+    }
+
+    @Test
+    void xmlTypeOfElementsWithACodecIsNotReadAsOtherValues() {
+        final XmlCodecRow row = new XmlCodecRow();
+        row.setId("row");
+        row.setElements(List.of(255L));
+
+        // As XML, <list>[255]</list> would be read as 0x255.
+        final List<Cell> cells = cellsOf(AnyPut.create(row));
+        assertEquals(List.of("f:elements=[255]"), cellTexts(cells));
+        assertThrows(RuntimeException.class, () -> HBaseExecutor.toEntity(Result.create(cells), XmlCodecRow.class));
+    }
+
+    @Test
+    void numberCodecInAContainerKeepsTheDefaultTextThatItsReadExpects() {
+        final NumberCodecRow row = new NumberCodecRow();
+        row.setId("row");
+        row.setElements(List.of(16, 255));
+        row.setWithCodec(Tuple.of(16, 255L));
+        row.setWrapped(Optional.of(16));
+
+        final List<Cell> cells = cellsOf(AnyPut.create(row));
+        assertEquals(List.of("f:elements=[16, 255]", "f:withCodec=[16, \"ff\"]", "f:wrapped=16"), cellTexts(cells));
+        assertEquals(row, HBaseExecutor.toEntity(Result.create(cells), NumberCodecRow.class));
+    }
+
+    @Test
+    void xmlTypeOfElementsWithACodecNextToAnotherCodecIsNotReadAsOtherValues() {
+        final XmlNextToCodecRow row = new XmlNextToCodecRow();
+        row.setId("row");
+        row.setPair(Tuple.of(List.of(255L, 16L), 255L));
+
+        final List<Cell> cells = cellsOf(AnyPut.create(row));
+        assertEquals(List.of("f:pair=[[255, 16], \"ff\"]"), cellTexts(cells));
+        assertThrows(RuntimeException.class, () -> HBaseExecutor.toEntity(Result.create(cells), XmlNextToCodecRow.class));
+    }
+
+    @Test
+    void propertyWithoutItsOwnCodecKeepsTheStoredText() {
+        final PlainTextRow row = new PlainTextRow();
+        row.setId("row");
+        row.setBase64(new byte[] { 0, (byte) 0xFF });
+        row.setElements(List.of(1L, 2L));
+        row.setOrdinal(TimeUnit.MINUTES);
+        row.setTime(Instant.ofEpochMilli(5123L));
+        row.setVersion(HBaseColumn.valueOf(255L, 7L));
+
+        final List<Cell> cells = cellsOf(AnyPut.create(row));
+        assertEquals(List.of("f:elements=[1, 2]", "f:ordinal=MINUTES", "f:time=1970-01-01T00:00:05.123Z", "f:version=255"),
+                cellTexts(cells.subList(1, cells.size())));
+        assertEquals("base64", Bytes.toString(CellUtil.cloneQualifier(cells.get(0))));
+        assertArrayEquals(row.getBase64(), CellUtil.cloneValue(cells.get(0)));
+        assertEquals(row, HBaseExecutor.toEntity(Result.create(cells), PlainTextRow.class));
+    }
+
     // --- Helpers ---
+
+    private static List<String> cellTexts(final List<Cell> cells) {
+        return cells.stream()
+                .map(cell -> Bytes.toString(CellUtil.cloneFamily(cell)) + ':' + Bytes.toString(CellUtil.cloneQualifier(cell)) + '='
+                        + Bytes.toString(CellUtil.cloneValue(cell)))
+                .toList();
+    }
 
     private static void assertLongLists(final Box<?, ?> box) {
         assertAll(() -> assertEquals(List.of(11L), box.key), () -> assertEquals(List.of(12L), box.value));
@@ -635,6 +1073,189 @@ public class HBaseRowMappingTest extends TestBase {
     }
 
     // --- Fixtures ---
+
+    @Data
+    @ColumnFamily("f")
+    public static class CodecRow {
+        @Id
+        private String id;
+        @Type(clazz = HexLongType.class)
+        private Long count;
+        @Type(clazz = HexLongType.class)
+        private long primitive;
+        @Type(name = "java.util.Optional<" + NAMED_CODEC + ">")
+        private Optional<Long> wrapped;
+        @Type(name = "List<" + NAMED_CODEC + ">")
+        private List<Long> elements;
+        @Type(name = "XML<Map<String, Long>>")
+        private Map<String, Long> xml;
+        @ColumnFamily("nested")
+        private CodecNested nested;
+    }
+
+    public enum Renamed {
+        @JsonXmlField(name = "one")
+        ONE
+    }
+
+    @Data
+    @ColumnFamily("f")
+    public static class JsonTypeRow {
+        @Id
+        private String id;
+        @Type(name = "JSON<java.util.concurrent.TimeUnit>")
+        private TimeUnit unit;
+        @Type(name = "JSON<com.landawn.abacus.da.hbase.HBaseRowMappingTest.Renamed>")
+        private Renamed renamed;
+        @Type(name = "java.util.Optional<JSON<java.util.concurrent.TimeUnit>>")
+        private Optional<TimeUnit> wrapped;
+        @Type(name = "List<JSON<java.util.concurrent.TimeUnit>>")
+        private List<TimeUnit> elements;
+        @Type(name = "List<JSON<List<Long>>>")
+        private List<List<Long>> lists;
+        @Type(name = "HBaseColumn<JSON<java.util.concurrent.TimeUnit>>")
+        private HBaseColumn<TimeUnit> version;
+        @Type(name = "Tuple2<JSON<java.util.concurrent.TimeUnit>, " + NAMED_CODEC + ">")
+        private Tuple2<TimeUnit, Long> withCodec;
+    }
+
+    @Data
+    @ColumnFamily("f")
+    public static class XmlCodecRow {
+        @Id
+        private String id;
+        @Type(name = "XML<List<" + NAMED_CODEC + ">>")
+        private List<Long> elements;
+    }
+
+    @Data
+    @ColumnFamily("f")
+    public static class XmlNextToCodecRow {
+        @Id
+        private String id;
+        @Type(name = "Tuple2<XML<List<" + NAMED_CODEC + ">>, " + NAMED_CODEC + ">")
+        private Tuple2<List<Long>, Long> pair;
+    }
+
+    @Data
+    @ColumnFamily("f")
+    public static class NumberCodecRow {
+        @Id
+        private String id;
+        @Type(name = "List<" + NAMED_NUMBER_CODEC + ">")
+        private List<Number> elements;
+        @Type(name = "Tuple2<" + NAMED_NUMBER_CODEC + ", " + NAMED_CODEC + ">")
+        private Tuple2<Number, Long> withCodec;
+        @Type(name = "java.util.Optional<" + NAMED_NUMBER_CODEC + ">")
+        private Optional<Number> wrapped;
+    }
+
+    @Data
+    @ColumnFamily("f")
+    public static class VectorRow {
+        @Id
+        private String id;
+        @Type(name = NAMED_ARRAY_CODEC)
+        private int[] counts;
+        @Type(clazz = FloatArrayType.class)
+        private float[] weights;
+        @Type(name = "HBaseColumn<" + NAMED_ARRAY_CODEC + ">")
+        private HBaseColumn<int[]> version;
+    }
+
+    static class HexNumberType extends AbstractType<Number> {
+        HexNumberType() {
+            super(NAMED_NUMBER_CODEC);
+        }
+
+        @Override
+        public Class<Number> javaType() {
+            return Number.class;
+        }
+
+        @Override
+        public String stringOf(final Number value) {
+            return value == null ? null : Long.toHexString(value.longValue());
+        }
+
+        @Override
+        public Number valueOf(final String text) {
+            return text == null ? null : Long.valueOf(text, 16);
+        }
+    }
+
+    static class HexArrayType extends AbstractType<int[]> {
+        HexArrayType() {
+            super(NAMED_ARRAY_CODEC);
+        }
+
+        @Override
+        public Class<int[]> javaType() {
+            return int[].class;
+        }
+
+        @Override
+        public String stringOf(final int[] value) {
+            return value == null ? null : Arrays.stream(value).mapToObj(Integer::toHexString).collect(Collectors.joining(";"));
+        }
+
+        @Override
+        public int[] valueOf(final String text) {
+            return text == null ? null : Arrays.stream(text.split(";")).mapToInt(hex -> Integer.parseInt(hex, 16)).toArray();
+        }
+    }
+
+    public static class FloatArrayType extends AbstractType<float[]> {
+        public FloatArrayType() {
+            super("HBaseRowMappingTestFloatArray");
+        }
+
+        @Override
+        public Class<float[]> javaType() {
+            return float[].class;
+        }
+
+        @Override
+        public String stringOf(final float[] value) {
+            return value == null ? null : value[0] + ";" + value[1];
+        }
+
+        @Override
+        public float[] valueOf(final String text) {
+            return text == null ? null : new float[] { Float.parseFloat(text.split(";")[0]), Float.parseFloat(text.split(";")[1]) };
+        }
+    }
+
+    @Data
+    public static class CodecNested {
+        @Type(clazz = HexLongType.class)
+        private Long count;
+    }
+
+    @Data
+    @ColumnFamily("f")
+    public static class CodecVersions {
+        @Id
+        private String id;
+        @Type(name = "HBaseColumn<" + NAMED_CODEC + ">")
+        private HBaseColumn<Long> latest;
+        @Type(name = "List<HBaseColumn<" + NAMED_CODEC + ">>")
+        private List<HBaseColumn<Long>> history;
+    }
+
+    @Data
+    @ColumnFamily("f")
+    public static class PlainTextRow {
+        @Id
+        private String id;
+        @Type(name = "Base64Encoded")
+        private byte[] base64;
+        private List<Long> elements;
+        @Type(enumerated = EnumType.ORDINAL)
+        private TimeUnit ordinal;
+        private Instant time;
+        private HBaseColumn<Long> version;
+    }
 
     @Data
     public static class BoundedBoxHolder {
@@ -713,6 +1334,7 @@ public class HBaseRowMappingTest extends TestBase {
         public Reordered<Number, Long> reordered;
         public TextKeys<Long, HBaseColumn<Integer>> history;
         public History fixedHistory;
+        public HistoryMap fixedMap;
         public Groups<HBaseColumn<Integer>> grouped;
 
         public String getId() {
@@ -746,6 +1368,10 @@ public class HBaseRowMappingTest extends TestBase {
     }
 
     public static class History extends ArrayList<HBaseColumn<Integer>> {
+        private static final long serialVersionUID = 1L;
+    }
+
+    public static class HistoryMap extends LinkedHashMap<String, HBaseColumn<Integer>> {
         private static final long serialVersionUID = 1L;
     }
 

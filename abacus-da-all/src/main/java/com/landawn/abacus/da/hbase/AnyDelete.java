@@ -144,7 +144,7 @@ import com.landawn.abacus.util.N;
  * <ul>
  * <li><strong>Tombstones</strong>: Deletes create tombstone markers, actual cleanup happens during compaction</li>
  * <li><strong>Version Ordering</strong>: Newer versions mask older versions during reads</li>
- * <li><strong>TTL Integration</strong>: Works with Time-To-Live settings for automatic cleanup</li>
+ * <li><strong>TTL</strong>: A delete cannot carry its own TTL; {@link #setTTL(long)} always throws {@link UnsupportedOperationException}</li>
  * <li><strong>Consistency</strong>: Deletes are immediately consistent within a single row</li>
  * </ul>
  *

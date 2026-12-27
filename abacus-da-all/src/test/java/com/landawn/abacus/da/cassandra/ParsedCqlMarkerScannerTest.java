@@ -549,6 +549,18 @@ public class ParsedCqlMarkerScannerTest extends TestBase {
     // ---- MyBatis markers inside literals, glued keys/values, subscripts & metadata ----
 
     @Test
+    public void unclosedMyBatisMarkerCannotConsumeTheNextPredicate() {
+        assertThrows(IllegalArgumentException.class, () -> ParsedCql.parse("DELETE FROM t WHERE pk = #{pk,jdbcType=BIGINT AND ck = #{ck}"));
+        assertThrows(IllegalArgumentException.class, () -> ParsedCql.parse("UPDATE t SET v = #{v WHERE id = #{id}"));
+        assertThrows(IllegalArgumentException.class, () -> ParsedCql.parse("SELECT * FROM t WHERE k = #{map[#{key}]}"));
+
+        assertParsed("SELECT * FROM t WHERE k=#{map['#{key}']} AND v=#{v, /* #{ignored} */ jdbcType=TEXT}", "SELECT * FROM t WHERE k=? AND v=?",
+                "map['#{key}']", "v");
+        assertParsed("SELECT * FROM t WHERE k=#{map[\"#{key}\"]} AND v=#{map[$$#{key}$$]}", "SELECT * FROM t WHERE k=? AND v=?", "map[\"#{key}\"]",
+                "map[$$#{key}$$]");
+    }
+
+    @Test
     public void myBatisPropertyKeysKeepSubscriptsQuotedCommasAndClosingBraces() {
         assertParsed("SELECT * FROM t WHERE id = #{ids[0]} AND l = [#{x}] AND n = #{a[1].name}", "SELECT * FROM t WHERE id = ? AND l = [?] AND n = ?", "ids[0]",
                 "x", "a[1].name");

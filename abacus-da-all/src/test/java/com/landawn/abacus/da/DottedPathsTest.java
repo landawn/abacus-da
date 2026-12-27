@@ -1067,6 +1067,28 @@ class DottedPathsTest {
     }
 
     @Test
+    void everyColumnReachesTheOnlyMemberOfACollectionBoundedByARawSuperclass() {
+        for (final BoundedItems<?> owner : List.of(new RawItemSet(), new RawItemQueue())) {
+            final var info = ParserUtil.getBeanInfo(owner.getClass());
+            assertTrue(DottedPaths.set(owner, DottedPaths.resolve(info, "value.text"), "a", null));
+            // The regular setter knows the property only as a collection of Object and would ignore this column.
+            assertTrue(DottedPaths.set(owner, DottedPaths.resolve(info, "value.num"), 2, null));
+
+            assertEquals(1, owner.value.size());
+            final Item item = owner.value.iterator().next();
+            assertEquals("a", item.text);
+            assertEquals(2, item.num);
+            assertTrue(owner.value.contains(item));
+        }
+
+        // A superclass with an explicit argument is still updated by the regular setter.
+        final var typed = new TypedItemSet();
+        final var info = ParserUtil.getBeanInfo(TypedItemSet.class);
+        assertTrue(DottedPaths.set(typed, DottedPaths.resolve(info, "value.text"), "a", null));
+        assertFalse(DottedPaths.set(typed, DottedPaths.resolve(info, "value.num"), 2, null));
+    }
+
+    @Test
     void plainBeanPathsMatchTheRegularBeanMapperAndKeepSetsIndexed() {
         final var info = ParserUtil.getBeanInfo(Item.class);
         final String[] segments = { "child", "children", "members", "queue" };
@@ -1249,6 +1271,27 @@ class DottedPathsTest {
 
     public static class RawBoundedParentHolder {
         public RawBoundedChild rawChild;
+    }
+
+    public static class BoundedItems<T extends Collection<Item>> {
+        public T value;
+    }
+
+    public static class BoundedItemSet<T extends Set<Item>> extends BoundedItems<T> {
+    }
+
+    @SuppressWarnings("rawtypes")
+    public static class RawItemSet extends BoundedItemSet {
+    }
+
+    public static class TypedItemSet extends BoundedItemSet<Set<Item>> {
+    }
+
+    public static class BoundedItemQueue<T extends ArrayDeque<Item>> extends BoundedItems<T> {
+    }
+
+    @SuppressWarnings("rawtypes")
+    public static class RawItemQueue extends BoundedItemQueue {
     }
 
     public static class RefreshableBean {

@@ -607,9 +607,10 @@ public final class AnyGet extends AnyQuery<AnyGet> implements Row {
     /**
      * Configures this Get operation to only check for row existence without retrieving data.
      *
-     * <p>When set to true, this operation becomes highly efficient for existence checks as it
-     * avoids transferring any actual data from the server to the client. The operation will
-     * return quickly with just a boolean result indicating whether the specified row exists.</p>
+     * <p>When set to true, the server returns no cells, which makes existence checks cheap. Use
+     * {@link HBaseExecutor#exists(String, AnyGet)} to get the answer as a boolean; it sets this flag itself.
+     * A {@code get} with this flag returns an {@linkplain org.apache.hadoop.hbase.client.Result#isEmpty() empty}
+     * {@code Result} even when the row exists; only {@code Result.getExists()} holds the answer.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code

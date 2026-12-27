@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertIterableEquals;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -62,7 +63,9 @@ import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.PriorityBlockingQueue;
 
 import org.bson.BsonArray;
+import org.bson.BsonBinary;
 import org.bson.BsonDateTime;
+import org.bson.BsonDecimal128;
 import org.bson.BsonDocument;
 import org.bson.BsonDocumentReader;
 import org.bson.BsonInt32;
@@ -94,12 +97,15 @@ import com.landawn.abacus.util.ImmutableList;
 import com.landawn.abacus.util.ImmutableMap;
 import com.landawn.abacus.util.ImmutableSet;
 import com.landawn.abacus.util.ImmutableSortedMap;
+import com.landawn.abacus.util.Multiset;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.stream.Stream;
 import com.landawn.abacus.util.u;
 import com.mongodb.BasicDBObject;
 import com.mongodb.client.MongoCursor;
 import com.mongodb.client.MongoIterable;
+
+import lombok.Data;
 
 /**
  * Unit tests for container, collection, map, array, and row-container mapping in {@link MongoDBBase},
@@ -783,6 +789,130 @@ class MongoDBBaseContainerMappingTest {
         assertTrue(bulkFailSource.containsKey("city"));
     }
 
+    // ---- Driver containers kept by a typed container & Multiset ----
+
+    @Test
+    void anEmptyDriverDocumentForAMapWithOtherKeysAcceptsEntriesOfTheDeclaredTypes() {
+        for (final Map<String, ?> empty : List.of(new Document(), new BasicDBObject(), new BsonDocument())) {
+            final GrowingMaps bean = MongoDBBase
+                    .toEntity(new Document("names", empty).append("colors", empty).append("nested", List.of(empty)).append("maybe", empty), GrowingMaps.class);
+            final GrowingRecord record = MongoDBBase.toEntity(new Document("names", empty), GrowingRecord.class);
+
+            bean.getNames().put(1, "one");
+            bean.getColors().put(Color.RED, 1);
+            bean.getNested().getFirst().put(2L, 3L);
+            bean.getMaybe().orElseThrow().put(4, "four");
+            record.names().put(5, "five");
+
+            assertAll(empty.getClass().getSimpleName(), () -> assertEquals(Map.of(1, "one"), bean.getNames()),
+                    () -> assertEquals(Map.of(Color.RED, 1), bean.getColors()), () -> assertEquals(List.of(Map.of(2L, 3L)), bean.getNested()),
+                    () -> assertEquals(Map.of(4, "four"), bean.getMaybe().orElseThrow()), () -> assertEquals(Map.of(5, "five"), record.names()),
+                    () -> assertTrue(empty.isEmpty()));
+        }
+    }
+
+    @Test
+    void anEmptyNativeContainerForTypedValuesAcceptsValuesOfTheDeclaredTypes() {
+        final BsonArray array = new BsonArray();
+        final BsonDocument document = new BsonDocument();
+        final ContainerEntity bean = MongoDBBase.toEntity(new Document("longs", array).append("countByName", document), ContainerEntity.class);
+        final Values record = MongoDBBase.toEntity(new Document("counts", document), Values.class);
+        final List<?> row = MongoDBBase.readRow(new Document("longs", array).append("countByName", document), ContainerEntity.class).getLongs();
+
+        bean.getLongs().add(5L);
+        bean.getCountByName().put("a", 5L);
+        record.counts().put(1L, 5L);
+
+        assertAll(() -> assertEquals(List.of(5L), bean.getLongs()), () -> assertEquals(Map.of("a", 5L), bean.getCountByName()),
+                () -> assertEquals(Map.of(1L, 5L), record.counts()), () -> assertNotSame(array, row), () -> assertTrue(array.isEmpty()),
+                () -> assertTrue(document.isEmpty()));
+    }
+
+    @Test
+    void containersThatCanHoldTheDriversValuesAreKept() {
+        final Document strings = new Document();
+        final BsonArray array = new BsonArray();
+        final BsonDocument document = new BsonDocument();
+        final KeptContainers kept = MongoDBBase.toEntity(
+                new Document("counts", strings).append("values", array).append("objects", array).append("fields", document).append("anything", document),
+                KeptContainers.class);
+
+        assertAll(() -> assertSame(strings, kept.getCounts()), () -> assertSame(array, kept.getValues()), () -> assertSame(array, kept.getObjects()),
+                () -> assertSame(document, kept.getFields()), () -> assertSame(document, kept.getAnything()));
+    }
+
+    @Test
+    void aSingleNativeValueBecomesTheElementOfASortedContainer() {
+        final SortedDecimals decimals = MongoDBBase.toEntity(
+                new Document("set", new BsonDecimal128(Decimal128.parse("1.50"))).append("queue", new BsonDecimal128(Decimal128.parse("2"))),
+                SortedDecimals.class);
+        final SortedContainerEntity longs = MongoDBBase.toEntity(new Document("sortedLongs", new BsonDecimal128(Decimal128.parse("5"))),
+                SortedContainerEntity.class);
+
+        assertAll(() -> assertEquals(List.of(new BigDecimal("1.50")), List.copyOf(decimals.getSet())),
+                () -> assertEquals(List.of(new BigDecimal("2")), List.copyOf(decimals.getQueue())),
+                () -> assertEquals(List.of(5L), List.copyOf(longs.getSortedLongs())), () -> assertThrows(IllegalArgumentException.class,
+                        () -> MongoDBBase.toEntity(new Document("sortedLongs", new BsonBinary(new byte[] { 1 })), SortedContainerEntity.class)));
+    }
+
+    @Test
+    void aSingleDocumentOrBinaryForASortedContainerIsItsElementOrRejected() {
+        final Document document = new Document("x", 7);
+        final SortedTexts texts = MongoDBBase.toEntity(new Document("set", document).append("queue", document), SortedTexts.class);
+
+        assertAll(() -> assertEquals(1, texts.getSet().size()), () -> assertEquals(document, Document.parse(texts.getSet().first())),
+                () -> assertEquals(document, Document.parse(texts.getQueue().peek())));
+
+        for (final Object stored : List.of(document, new Document(), new Binary(new byte[] { 1 }), BsonDocument.parse("{x: 7}"),
+                new BsonBinary(new byte[] { 1 }))) {
+            assertAll(stored.toString(),
+                    () -> assertThrows(IllegalArgumentException.class,
+                            () -> MongoDBBase.toEntity(new Document("sortedLongs", stored), SortedContainerEntity.class)),
+                    () -> assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("raw", stored), SortedTexts.class)),
+                    () -> assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("objects", stored), SortedTexts.class)),
+                    () -> assertThrows(IllegalArgumentException.class,
+                            () -> MongoDBBase.toEntity(new Document("objects", List.of(stored)), SortedTexts.class)));
+        }
+    }
+
+    @Test
+    void aNativeValueForAMultisetIsReadLikeItsDecodedValue() {
+        final Multiset<Long> counts = Multiset.of(1L, 1L, 2L);
+
+        for (final BsonValue stored : List.of(new BsonArray(List.of(new BsonInt32(1), new BsonInt64(1), new BsonString("2"))),
+                new BsonDocument("1", new BsonInt32(2)).append("2", new BsonInt32(1)))) {
+            final Document source = new Document("counts", stored).append("groups", new BsonArray(List.of(stored)));
+            final MultisetBean bean = MongoDBBase.toEntity(source, MultisetBean.class);
+            final MultisetRecord record = MongoDBBase.toEntity(source, MultisetRecord.class);
+
+            assertAll(stored.toString(), () -> assertEquals(counts, bean.getCounts()), () -> assertEquals(List.of(counts), bean.getGroups()),
+                    () -> assertEquals(counts, record.counts()), () -> assertEquals(List.of(counts), record.groups()));
+        }
+
+        assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("counts", new BsonInt32(7)), MultisetRecord.class));
+    }
+
+    @Test
+    void aMultisetReadsTheArrayTheDriverWritesForIt() {
+        final Multiset<Long> counts = Multiset.of(1L, 1L, 2L);
+        final BsonDocument stored = new Document("counts", counts).append("groups", List.of(counts)).toBsonDocument(Document.class, MongoDBBase.codecRegistry);
+        final Document decoded = MongoDBBase.codecRegistry.get(Document.class).decode(new BsonDocumentReader(stored), DecoderContext.builder().build());
+
+        assertEquals(List.of(1L, 1L, 2L), decoded.get("counts"));
+
+        for (final Document source : List.of(decoded, new Document("counts", List.of(1, "1", 2.0)).append("groups", List.of(List.of(1, 1, 2))))) {
+            final MultisetBean bean = MongoDBBase.toEntity(source, MultisetBean.class);
+            final MultisetRecord record = MongoDBBase.toEntity(source, MultisetRecord.class);
+
+            assertAll(() -> assertEquals(counts, bean.getCounts()), () -> assertEquals(List.of(counts), bean.getGroups()),
+                    () -> assertEquals(counts, record.counts()), () -> assertEquals(List.of(counts), record.groups()));
+        }
+
+        assertAll(() -> assertEquals(counts, MongoDBBase.toEntity(new Document("counts", new Document("1", 2).append("2", 1)), MultisetBean.class).getCounts()),
+                () -> assertSame(counts, MongoDBBase.toEntity(new Document("counts", counts), MultisetBean.class).getCounts()),
+                () -> assertThrows(IllegalArgumentException.class, () -> MongoDBBase.toEntity(new Document("counts", List.of("x")), MultisetBean.class)));
+    }
+
     // ---- Helpers & Fixtures ----
 
     private static Iterable<Object> once(final Object... items) {
@@ -899,6 +1029,50 @@ class MongoDBBaseContainerMappingTest {
         public void setNames(final Map<Integer, String> names) {
             this.names = names;
         }
+    }
+
+    @Data
+    public static class GrowingMaps {
+        private Map<Integer, String> names;
+        private Map<Color, Integer> colors;
+        private List<Map<Long, Long>> nested;
+        private Optional<Map<Integer, String>> maybe;
+    }
+
+    public record GrowingRecord(Map<Integer, String> names) {
+    }
+
+    @Data
+    public static class KeptContainers {
+        private Map<String, Long> counts;
+        private List<BsonValue> values;
+        private List<Object> objects;
+        private Map<String, BsonValue> fields;
+        private Map<String, Object> anything;
+    }
+
+    @Data
+    public static class SortedDecimals {
+        private SortedSet<BigDecimal> set;
+        private PriorityQueue<BigDecimal> queue;
+    }
+
+    @Data
+    @SuppressWarnings("rawtypes")
+    public static class SortedTexts {
+        private SortedSet<String> set;
+        private PriorityQueue<String> queue;
+        private SortedSet raw;
+        private SortedSet<Object> objects;
+    }
+
+    @Data
+    public static class MultisetBean {
+        private Multiset<Long> counts;
+        private List<Multiset<Long>> groups;
+    }
+
+    public record MultisetRecord(Multiset<Long> counts, List<Multiset<Long>> groups) {
     }
 
     public static class BufferMapBean {

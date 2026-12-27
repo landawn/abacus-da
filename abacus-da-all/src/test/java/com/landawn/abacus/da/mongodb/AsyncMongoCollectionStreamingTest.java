@@ -990,7 +990,17 @@ public class AsyncMongoCollectionStreamingTest extends AsyncMongoCollectionExecu
     }
 
     @Test
-    public void testSharedDefaultExecutorShutdownFailsStreamCallBeforeTheQueryIsSubmitted(@TempDir final Path tempDir) throws Exception {
+    public void testConfiguredExecutorShutdownFailsStreamCallBeforeTheQueryIsSubmitted() {
+        final AsyncExecutor configured = new AsyncExecutor(Runnable::run);
+        final AsyncMongoCollectionExecutor async = new AsyncMongoCollectionExecutor(mockCollExecutor, configured);
+        configured.shutdown();
+
+        assertThrows(IllegalStateException.class, () -> async.stream(new Document()));
+        verifyNoInteractions(mockCollExecutor);
+    }
+
+    @Test
+    public void testConfiguredExecutorRemainsUsableAfterSharedDefaultExecutorShutdown(@TempDir final Path tempDir) throws Exception {
         final Path output = tempDir.resolve("shared-executor-probe.txt");
         final Path arguments = tempDir.resolve("shared-executor-probe.args");
         final String executable = Path.of(System.getProperty("java.home"), "bin", "java").toString();
@@ -1074,12 +1084,19 @@ public class AsyncMongoCollectionStreamingTest extends AsyncMongoCollectionExecu
             final AtomicInteger findCalls = new AtomicInteger();
             final MongoCollection<Document> collection = driverProxy(MongoCollection.class, findCalls);
             final AsyncMongoCollectionExecutor async = new MongoCollectionExecutor(collection, new AsyncExecutor(Runnable::run)).async();
-            final Field sharedExecutor = N.class.getDeclaredField("ASYNC_EXECUTOR");
+            // Only the fork may shut down this process-wide pool. In 8.3.7 the default is resolved
+            // lazily, so neither wrapping the Mongo future nor using its configured executor needs it.
+            final Field sharedExecutor = Class.forName(N.class.getName() + "$Async").getDeclaredField("EXECUTOR");
             sharedExecutor.setAccessible(true);
             ((AsyncExecutor) sharedExecutor.get(null)).shutdown();
+            assertThrows(IllegalStateException.class, () -> ContinuableFuture.run(() -> {
+            }));
 
-            assertThrows(IllegalStateException.class, () -> async.stream(new Document()));
-            assertEquals(0, findCalls.get(), "the query ran although the stream call failed");
+            final ContinuableFuture<Stream<Document>> future = async.stream(new Document());
+            try (Stream<Document> stream = future.get(5, TimeUnit.SECONDS)) {
+                assertSame(stream, future.thenCallAsync(result -> result).get(5, TimeUnit.SECONDS));
+                assertEquals(1, findCalls.get());
+            }
         }
 
         @SuppressWarnings("unchecked")

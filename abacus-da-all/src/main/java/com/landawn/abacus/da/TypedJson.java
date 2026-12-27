@@ -51,7 +51,6 @@ import com.landawn.abacus.parser.JsonDeserConfig;
 import com.landawn.abacus.parser.ParserUtil;
 import com.landawn.abacus.parser.ParserUtil.BeanInfo;
 import com.landawn.abacus.parser.ParserUtil.PropInfo;
-import com.landawn.abacus.query.QueryUtil;
 import com.landawn.abacus.type.Type;
 import com.landawn.abacus.util.BiMap;
 import com.landawn.abacus.util.ClassUtil;
@@ -321,7 +320,7 @@ public final class TypedJson {
      * @param value stored key text
      * @param targetType declared key type, including any nested type arguments
      * @return the decoded key
-     * @throws IllegalArgumentException if converted keys collide or a destination rejects an entry
+     * @throws IllegalArgumentException if converted keys collide, a destination rejects an entry, or a value has a class without a text codec
      */
     public static Object readExact(final String value, final Type<?> targetType) {
         return KEY.readValue(value, targetType, null);
@@ -348,7 +347,7 @@ public final class TypedJson {
      * @param value stored text, possibly {@code null}
      * @param targetType declared type, including any nested type arguments
      * @return the decoded value
-     * @throws IllegalArgumentException if converted keys collide or the destination rejects an entry
+     * @throws IllegalArgumentException if converted keys collide, the destination rejects an entry, or a value has a class without a text codec
      */
     public static Object readStored(final String value, final Type<?> targetType) {
         return STORED.readValue(value, targetType, null);
@@ -377,10 +376,13 @@ public final class TypedJson {
     /**
      * Reads a stored token, container or bean with the full generic type supplied by the adapter.
      *
+     * <p>A value of a class without a text codec, such as {@code Year}, is rejected. A plain list or string-keyed map of such a
+     * class ({@code List<Year>}) is read by the standard JSON codec, which leaves the text in it.</p>
+     *
      * @param value stored text, possibly {@code null}
      * @param targetType declared destination type
      * @return the decoded value
-     * @throws IllegalArgumentException if different map keys have the same converted value
+     * @throws IllegalArgumentException if different map keys have the same converted value, or a value has a class without a text codec such as {@code Year}
      */
     public static Object read(final String value, final Type<?> targetType) {
         return read(value, targetType, null);
@@ -395,7 +397,7 @@ public final class TypedJson {
      * @param elementFieldName resolves a collection index to its source field, or {@code null} for ordinary diagnostics.
      *        Maps use the original field name before key conversion.
      * @return the decoded value
-     * @throws IllegalArgumentException if converted keys collide or the destination rejects a decoded entry
+     * @throws IllegalArgumentException if converted keys collide, the destination rejects a decoded entry, or a value has a class without a text codec
      */
     public static Object read(final String value, final Type<?> targetType, final IntFunction<String> elementFieldName) {
         return STANDARD.readValue(value, targetType, elementFieldName);
@@ -458,7 +460,7 @@ public final class TypedJson {
                     return readStructure(StoredJson.parse("{" + text + "}"), targetType, elementFieldName);
                 }
             }
-            return custom ? adapter.readScalar(value, targetType, preserveKeyText) : targetType.valueOf(value);
+            return custom ? adapter.readScalar(value, targetType, preserveKeyText) : checkDecoded(targetType.valueOf(value), targetType);
         }
         if (custom) {
             return readStructure(StoredJson.parse(text), targetType, elementFieldName);
@@ -471,7 +473,7 @@ public final class TypedJson {
             if (scalar != Object.class && hasDynamicTokens(targetType, text)) {
                 return readStructure(StoredJson.parse(text), targetType, elementFieldName);
             }
-            return targetType.valueOf(value);
+            return checkDecoded(targetType.valueOf(value), targetType);
         }
 
         if (isGenericWrapper(targetType)) {
@@ -494,7 +496,7 @@ public final class TypedJson {
                     final Map<String, String> fragments = N.fromJson(text, STRING_MAP_VALUE_DESER_CONFIG, LinkedHashMap.class);
                     return convertMap(fragments, targetType, true, numberDecoder, elementFieldName != null);
                 }
-                if (!readsTokens(valueType) && !hasDynamicTokens(valueType, text)) {
+                if (!readsTokens(valueType) && !lacksTextCodec(valueType) && !hasDynamicTokens(valueType, text)) {
                     final JsonDeserConfig config = JsonDeserConfig.create().setMapKeyType(String.class).setMapValueType(valueType);
                     final Map<String, Object> values = N.fromJson(text, config, LinkedHashMap.class);
                     return convertMap(values, targetType, true, (item, type) -> item, elementFieldName != null);
@@ -506,7 +508,7 @@ public final class TypedJson {
                 final List<String> fragments = N.fromJson(text, STRING_ELEMENT_DESER_CONFIG, List.class);
                 return convertElements(fragments, targetType, true, numberDecoder, elementFieldName, null);
             }
-            if (!readsTokens(elementType) && !hasDynamicTokens(elementType, text)) {
+            if (!readsTokens(elementType) && !lacksTextCodec(elementType) && !hasDynamicTokens(elementType, text)) {
                 final List<?> values = N.fromJson(text, JsonDeserConfig.create().setElementType(elementType), List.class);
                 return convertElements(values, targetType, true, (item, type) -> item, elementFieldName, null);
             }
@@ -558,7 +560,29 @@ public final class TypedJson {
         }
 
         // A shape mismatch belongs to the type's own codec, including its error handling.
-        return adapted(target) ? adapter.readScalar(input.source(), target, preserveKeyText) : target.valueOf(input.source());
+        return adapted(target) ? adapter.readScalar(input.source(), target, preserveKeyText) : checkDecoded(target.valueOf(input.source()), target);
+    }
+
+    /**
+     * Tells whether a type is, or wraps, a class such as {@code Year} or {@code CharSequence}, whose {@link Type} returns the text or the
+     * inferred number itself instead of an instance. {@code Object}, {@code Comparable} and {@code Serializable} can hold either value.
+     */
+    private static boolean lacksTextCodec(final Type<?> type) {
+        return isGenericWrapper(type) ? lacksTextCodec(type.parameterTypes().getFirst()) : type.isObject() && !type.javaType().isAssignableFrom(Integer.class);
+    }
+
+    // Unchecked, an Optional<Year> or a Set<Year> would hold the String that its Type returned for Year, and fail with a
+    // ClassCastException wherever that value is used.
+    private static Object checkDecoded(final Object value, final Type<?> type) {
+        final Class<?> expected = type.javaType();
+        if (value == null || expected.isPrimitive()) {
+            return value;
+        } else if (!expected.isInstance(value)) {
+            throw new IllegalArgumentException("Conversion returned " + value.getClass().getName() + " for " + expected.getTypeName());
+        } else if (isGenericWrapper(type)) {
+            checkDecoded(ValueWrappers.contentOf(value), type.parameterTypes().getFirst());
+        }
+        return value;
     }
 
     private Object mapName(final StoredJson key, final boolean untyped) {
@@ -618,7 +642,6 @@ public final class TypedJson {
         }
         // WHY not the declaration itself: it types the B of a Box<List<Long>, ?> (Box<A, B extends A>) Object, see ContainerTypes.
         final BeanInfo info = ContainerTypes.beanInfo(targetType);
-        final Map<String, String> columns = QueryUtil.columnToPropNameMap(targetType.javaType());
         final Object bean = info.createBeanResult();
 
         // Duplicate wire names and aliases for one property must be applied in source order.
@@ -628,7 +651,7 @@ public final class TypedJson {
                 continue;
             }
             final String key = name.text();
-            final PropInfo prop = writableProperty(info, columns, key);
+            final PropInfo prop = writableProperty(info, key);
             if (prop == null) {
                 continue;
             }
@@ -652,14 +675,10 @@ public final class TypedJson {
         return info.finishBeanResult(bean);
     }
 
-    private static PropInfo writableProperty(final BeanInfo info, final Map<String, String> columns, final String key) {
-        PropInfo prop = DottedPaths.property(info, key);
-        if (prop == null) {
-            final String propName = columns.get(key);
-            if (propName != null) {
-                prop = info.getPropInfo(propName);
-            }
-        }
+    private static PropInfo writableProperty(final BeanInfo info, final String key) {
+        // BeanInfo already registers column aliases. A second lookup by raw class would rebuild
+        // unresolved properties (including Enum<E>) even for a missing or unrelated field.
+        final PropInfo prop = DottedPaths.storedProperty(info, key);
         return prop == null || prop.isSkippedOnWrite() || prop.jsonXmlExpose == JsonXmlField.Direction.SERIALIZE_ONLY ? null
                 : ContainerTypes.boundedProperty(info, prop);
     }
@@ -677,13 +696,12 @@ public final class TypedJson {
      */
     public Object convertObject(final Map<?, ?> fields, final Type<?> type, final BiFunction<Object, Type<?>, Object> decode) {
         final BeanInfo info = ContainerTypes.beanInfo(type);
-        final Map<String, String> columns = QueryUtil.columnToPropNameMap(type.javaType());
         final Object bean = info.createBeanResult();
         for (final var entry : fields.entrySet()) {
             if (!(entry.getKey() instanceof final String name)) {
                 throw new IllegalArgumentException("Expected a JSON field name for " + type.name());
             }
-            final PropInfo prop = writableProperty(info, columns, name);
+            final PropInfo prop = writableProperty(info, name);
             if (prop == null) {
                 continue;
             }
@@ -721,7 +739,7 @@ public final class TypedJson {
         // Unless the adapter claims the type, none of the checks below can apply to the values that fill most properties.
         final boolean leaf = !structured && isLeaf(type);
         if (!leaf || adapted(type)) {
-            if (!token.isNull() && isGenericWrapper(type) && unwrappedClass(type) == Object.class) {
+            if (!token.isNull() && isGenericWrapper(type) && (unwrappedClass(type) == Object.class || lacksTextCodec(type))) {
                 // Wrapping the token's source string erases the difference between 1 and "1"
                 // or a list and text beginning with a bracket.
                 return ValueWrappers.wrapElement(type.javaType(), readToken(token, type.parameterTypes().getFirst()));
@@ -731,9 +749,14 @@ public final class TypedJson {
                 // even when an untyped array or map occurs inside a key.
                 if (structured) {
                     final Type<?> shape = token.isObject() ? N.typeOf(Map.class) : N.typeOf(List.class);
-                    return storedNumbers || preserveKeyText ? readStructure(token, shape, null) : shape.valueOf(token.source());
+                    final Object decoded = storedNumbers || preserveKeyText ? readStructure(token, shape, null) : shape.valueOf(token.source());
+                    // A CharSequence or Comparable holds the JSON text, as it does if the regular codec reads the bean.
+                    return !target.isInstance(decoded) && target.isAssignableFrom(String.class) ? N.toJson(decoded) : checkDecoded(decoded, type);
                 }
-                return token.inferScalar(storedNumbers, preserveKeyText);
+                if (target == CharSequence.class && !token.isNull()) {
+                    return token.text();
+                }
+                return checkDecoded(token.inferScalar(storedNumbers, preserveKeyText), type);
             }
 
             if (!structured && !token.isNull()) {
@@ -782,7 +805,7 @@ public final class TypedJson {
         // Array slots preserve JSON semantics. For instance, a bare number can be an
         // epoch or a character code point, whereas its quoted counterpart is text.
         final List<?> result = N.fromJson("[" + token.source() + "]", JsonDeserConfig.create().setElementType(type), List.class);
-        return result.get(0);
+        return checkDecoded(result.get(0), type);
     }
 
     private static boolean isLeaf(final Type<?> type) {
@@ -939,6 +962,7 @@ public final class TypedJson {
     /**
      * Determines whether the default codec could lose an element type, numeric precision, formats or distinct map keys.
      * This includes bean bounds resolved from the raw class or from arguments supplied separately by a custom {@link Type}.
+     * It also includes an {@link HBaseColumn} of a container or bean with an {@code Object} position, whose text can hide a bare {@code NaN}.
      *
      * @param type declared type, including generic arguments
      * @return whether a JSON object or array needs token-preserving conversion
@@ -995,7 +1019,14 @@ public final class TypedJson {
         if (type.isObjectArray()) {
             return needsFormattedJsonRead(type.elementType(), visiting, examined);
         }
-        if (type.isCollection() || type.isMap() || type.javaType() == HBaseColumn.class || isGenericWrapper(type)) {
+        if (type.javaType() == HBaseColumn.class && !type.parameterTypes().isEmpty()) {
+            // Inside a document the payload is a quoted string, e.g. ["5:[NaN]"]. The search for dynamic tokens skips it,
+            // so the declaration has to request the token reader for the Object positions of the payload.
+            final Type<?> payload = type.parameterTypes().getFirst();
+            return needsFormattedJsonRead(payload, visiting, examined)
+                    || unwrappedClass(payload) != Object.class && holdsUntypedPosition(payload, new HashSet<>());
+        }
+        if (type.isCollection() || type.isMap() || isGenericWrapper(type)) {
             return !type.parameterTypes().isEmpty() && needsFormattedJsonRead(type.parameterTypes().getLast(), visiting, examined);
         } else if (!type.isBean() || examined.contains(type)) {
             return false;
@@ -1050,6 +1081,50 @@ public final class TypedJson {
     }
 
     /**
+     * Tells whether a type is {@code Object} or has an {@code Object} element, key, value or writable property at any depth.
+     * Such a position keeps a bare {@code NaN} or {@code 1} apart from its quoted text. Inspects the properties of a class once
+     * and the type arguments of each occurrence, so a recursive generic bean cannot expand forever.
+     */
+    private static boolean holdsUntypedPosition(final Type<?> type, final Set<Class<?>> visited) {
+        if (type.isObject()) {
+            return true;
+        } else if (type.isObjectArray()) {
+            return holdsUntypedPosition(type.elementType(), visited);
+        }
+
+        final boolean container = type.isCollection() || type.isMap();
+        if (!container && !type.isBean() && !isGenericWrapper(type)) {
+            return false;
+        }
+
+        final List<Type<?>> arguments = type.parameterTypes();
+        if (container && arguments.isEmpty()) {
+            return true;
+        }
+        for (final Type<?> argument : arguments) {
+            if (holdsUntypedPosition(argument, visited)) {
+                return true;
+            }
+        }
+        if (!type.isBean()) {
+            return false;
+        }
+        if (anyOwnerArgument(type, argument -> holdsUntypedPosition(argument, visited))) {
+            return true;
+        }
+
+        if (visited.add(type.javaType())) {
+            for (final PropInfo property : ContainerTypes.beanInfo(type).propInfoList) {
+                if (!property.isSkippedOnWrite() && property.jsonXmlExpose != JsonXmlField.Direction.SERIALIZE_ONLY
+                        && holdsUntypedPosition(property.jsonXmlType, visited)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
      * Conservatively finds field number formats that a changing generic cycle could make relevant. Inspect raw bean
      * declarations only once to keep the graph finite, but always inspect type arguments: a formatted bean may be
      * introduced by a recursive declaration or become a property only after several rotations. Any field format
@@ -1085,7 +1160,7 @@ public final class TypedJson {
         if (DottedPaths.hasColumnOverrides(type.javaType())) {
             return true;
         }
-        for (final PropInfo property : ParserUtil.getBeanInfo(type.javaType()).propInfoList) {
+        for (final PropInfo property : ContainerTypes.beanInfo(type).propInfoList) {
             if (property.isSkippedOnWrite() || property.jsonXmlExpose == JsonXmlField.Direction.SERIALIZE_ONLY) {
                 continue;
             }
@@ -1114,7 +1189,7 @@ public final class TypedJson {
                 try {
                     argumentType = Type.of(argument);
                 } catch (final RuntimeException e) {
-                    // For example a Map subclass with a single type parameter.
+                    // An expanding recursive owner argument cannot be represented by a finite handler.
                     return true;
                 }
                 if (test.test(argumentType)) {
@@ -1402,7 +1477,7 @@ public final class TypedJson {
      * @param json whether other keys and container factories should follow JSON rules
      * @param decode converts an element and its declared type to the stored value
      * @return the finished container
-     * @throws IllegalArgumentException if converted keys collide or the target rejects an entry
+     * @throws IllegalArgumentException if converted keys collide, the target rejects an entry, or {@code decode} returns a value of another class
      */
     public static Object convertContainer(final Object value, final Type<?> targetType, final boolean json, final BiFunction<Object, Type<?>, Object> decode) {
         final Type<?> target = containerType(targetType);
@@ -1484,7 +1559,8 @@ public final class TypedJson {
             } else {
                 key = original == null ? (json && keyType.isOptionalOrNullable() ? keyType.defaultValue() : null) : decode.apply(original, keyType);
             }
-            final Object convertedValue = decode.apply(entry.getValue(), valueType);
+            checkDecoded(key, keyType);
+            final Object convertedValue = checkDecoded(decode.apply(entry.getValue(), valueType), valueType);
 
             try {
                 result.put(key, convertedValue);
@@ -1530,7 +1606,7 @@ public final class TypedJson {
             int index = 0;
 
             for (final Object element : values) {
-                result[index++] = decode.apply(element, elementType);
+                result[index++] = checkDecoded(decode.apply(element, elementType), elementType);
             }
 
             return result;
@@ -1555,7 +1631,7 @@ public final class TypedJson {
         int index = 0;
         BitSet omitted = null;
         for (final Object element : values) {
-            final Object converted = decode.apply(element, elementType);
+            final Object converted = checkDecoded(decode.apply(element, elementType), elementType);
             try {
                 if (!result.add(converted) && setSource != null) {
                     // Two identical fragments can produce distinct objects. A final size check

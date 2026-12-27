@@ -39,6 +39,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.function.Consumer;
 import java.util.function.IntFunction;
 
 import com.landawn.abacus.annotation.Internal;
@@ -67,44 +68,69 @@ public final class RowContainers {
     /**
      * Checks a prospective map key or set member before hashing can recurse through its contents.
      * Identity comparisons distinguish a cycle from a value shared by independent branches.
+     * Each path may contain at most 256 containers and object wrappers combined.
      *
      * @param value the key or member, possibly wrapped
-     * @throws IllegalArgumentException if a container or wrapper is cyclic or a container exceeds 256 levels
+     * @throws IllegalArgumentException if a path contains a cycle or exceeds 256 levels
      */
     public static void checkHashable(final Object value) {
-        checkHashable(value, null, 0);
+        visit(value, null, 0, null);
     }
 
-    private static void checkHashable(final Object value, final IdentityHashMap<Object, Boolean> seen, final int depth) {
-        final Object content = ValueWrappers.unwrap(value);
-        if (!(content instanceof Collection || content instanceof Map || content instanceof Object[])) {
-            return;
-        }
+    /**
+     * Inspects leaves in collection elements, map keys and values, object arrays and object wrappers.
+     * Shared containers and wrappers are traversed once by identity. A leaf can be null, including
+     * the content of an empty wrapper. Primitive arrays are leaves.
+     *
+     * @param value the value to inspect
+     * @param action receives each leaf and must not mutate the graph
+     * @throws IllegalArgumentException if the action is null, a path contains a cycle or it exceeds 256 containers and wrappers
+     */
+    public static void forEachLeaf(final Object value, final Consumer<Object> action) {
+        N.checkArgNotNull(action, "action");
+        visit(value, null, 0, action);
+    }
 
-        // Allocate only for structured keys. FALSE marks the current path and TRUE a completed subtree.
-        final IdentityHashMap<Object, Boolean> visited = seen == null ? new IdentityHashMap<>() : seen;
-        final Boolean complete = visited.putIfAbsent(content, Boolean.FALSE);
-        if (complete != null) {
-            N.checkArgument(complete, "Cyclic container in map key or set member");
-            return;
-        }
-        N.checkArgument(depth < 256, "Map key or set member exceeds 256 levels of nesting");
-
-        if (content instanceof final Map<?, ?> map) {
-            for (final Map.Entry<?, ?> entry : map.entrySet()) {
-                checkHashable(entry.getKey(), visited, depth + 1);
-                checkHashable(entry.getValue(), visited, depth + 1);
+    private static int visit(final Object value, final IdentityHashMap<Object, Integer> seen, final int depth, final Consumer<Object> action) {
+        if (!(value instanceof Collection || value instanceof Map || value instanceof Object[] || ValueWrappers.isObjectWrapper(value))) {
+            if (action != null) {
+                action.accept(value);
             }
-        } else if (content instanceof final Collection<?> collection) {
+            return 0;
+        }
+
+        // Zero marks an active visit. Cache the height of completed branches because the same
+        // object may occur again deeper in the graph, with less of the nesting budget left.
+        final IdentityHashMap<Object, Integer> visited = seen == null ? new IdentityHashMap<>() : seen;
+        final Integer height = visited.putIfAbsent(value, 0);
+        if (height != null) {
+            N.checkArgument(height > 0, action == null ? "Cyclic container or wrapper in map key or set member" : "Cyclic container or wrapper in row value");
+            N.checkArgument(depth + height <= 256,
+                    action == null ? "Map key or set member exceeds 256 levels of nesting" : "Row value exceeds 256 levels of nesting");
+            return height;
+        }
+        N.checkArgument(depth < 256, action == null ? "Map key or set member exceeds 256 levels of nesting" : "Row value exceeds 256 levels of nesting");
+
+        int tallest = 0;
+        if (value instanceof final Map<?, ?> map) {
+            for (final Map.Entry<?, ?> entry : map.entrySet()) {
+                tallest = Math.max(tallest, visit(entry.getKey(), visited, depth + 1, action));
+                tallest = Math.max(tallest, visit(entry.getValue(), visited, depth + 1, action));
+            }
+        } else if (value instanceof final Collection<?> collection) {
             for (final Object member : collection) {
-                checkHashable(member, visited, depth + 1);
+                tallest = Math.max(tallest, visit(member, visited, depth + 1, action));
+            }
+        } else if (value instanceof final Object[] array) {
+            for (final Object member : array) {
+                tallest = Math.max(tallest, visit(member, visited, depth + 1, action));
             }
         } else {
-            for (final Object member : (Object[]) content) {
-                checkHashable(member, visited, depth + 1);
-            }
+            // Optional and similar wrappers call their content's hashCode recursively.
+            tallest = visit(ValueWrappers.contentOf(value), visited, depth + 1, action);
         }
-        visited.put(content, Boolean.TRUE);
+        visited.put(value, tallest + 1);
+        return tallest + 1;
     }
 
     /**

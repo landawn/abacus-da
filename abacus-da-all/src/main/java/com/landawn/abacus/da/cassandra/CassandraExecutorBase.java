@@ -2319,8 +2319,9 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      *
      * <p>This method generates an UPDATE statement based on the entity's non-key properties
      * and executes it. The primary key fields are used in the WHERE clause to identify
-     * the record to update. By default, all non-key properties are updated, except a sub-entity (a bean-typed property that is
-     * not annotated with {@code @Column}; see <i>Entity-to-CQL mapping</i> in the class documentation). A {@code null} property
+     * the record to update. By default, every updatable non-key property is set. A property marked {@code @ReadOnly} or
+     * {@code @NonUpdatable} is left out, and so is a sub-entity (a bean-typed property that is not annotated with
+     * {@code @Column}; see <i>Entity-to-CQL mapping</i> in the class documentation). A {@code null} property
      * value is bound as {@code null}, which clears that column (unlike {@link #insert(Object)}, which leaves {@code null}
      * properties out). A {@link Map} entity (an {@code @Entity}-annotated {@code Map} subclass whose class declares the key
      * properties) sets every entry that is not a key.</p>
@@ -2549,8 +2550,8 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * Performs a batch update of multiple entities.
      *
      * <p>This method creates a batch UPDATE statement for all provided entities
-     * and executes them together. By default, all non-key
-     * properties are updated; a {@code null} property value is bound as {@code null}, which clears that column. For
+     * and executes them together. By default, the properties that {@link #update(Object)}
+     * sets are updated; a {@code null} property value is bound as {@code null}, which clears that column. For
      * {@link Map} entities ({@code @Entity}-annotated {@code Map} subclasses) the updated properties are the first
      * entity's non-key entries, and every entity supplies their values from its own entries.</p>
      *
@@ -3073,9 +3074,9 @@ public abstract class CassandraExecutorBase<RW, RS extends Iterable<RW>, ST, PS,
      * @param targetClass the entity class whose table is queried
      * @param whereClause the WHERE condition; pass {@code null} to count all rows in the table
      * @return the count of records matching the condition, or {@code 0} if no rows match
-     * @throws IllegalArgumentException if {@code targetClass} is {@code null}, the selected properties cannot be mapped,
-     *         the supplied condition contains a relation unsupported by CQL, or a condition value is rejected when converted
-     *         to its column's type (see <i>Bind Value Conversion</i> in the class documentation)
+     * @throws IllegalArgumentException if {@code targetClass} is {@code null} or is not a bean class, the supplied condition
+     *         contains a relation unsupported by CQL, or a condition value is rejected when converted to its column's type (see
+     *         <i>Bind Value Conversion</i> in the class documentation)
      * @throws RuntimeException if the driver rejects CQL or a bound value, the session is closed, or preparing,
      *         executing, or fetching the query fails
      */

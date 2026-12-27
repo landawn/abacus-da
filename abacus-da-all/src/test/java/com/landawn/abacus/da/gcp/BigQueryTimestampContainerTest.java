@@ -446,6 +446,46 @@ class BigQueryTimestampContainerTest extends BigQueryExecutorTestSupport {
         assertThrows(IllegalArgumentException.class, () -> read(SCALAR, verifyCell("12:34:56"), UnsupportedFormat.class));
     }
 
+    public record ClientArray(Timestamp[] values) {
+    }
+
+    public record NestedClientValues(List<List<Timestamp>> values) {
+    }
+
+    public record ClientByName(Map<String, Timestamp> values) {
+    }
+
+    public record ClientsByName(Map<String, List<Timestamp>> values) {
+    }
+
+    @Test
+    void clientTimestampContainersNeverHoldTheCellTextOrABareNumber() {
+        final String iso = "2024-01-02T03:04:05.678Z";
+        final Timestamp when = Timestamp.parseTimestamp(iso);
+        final long millis = Instant.parse(iso).toEpochMilli();
+        for (final String text : List.of(iso, "\"" + iso + "\"", "[\"" + iso + "\"]", "[" + millis + "]")) {
+            final FieldValue cell = verifyCell(text);
+            assertEquals(List.of(when), read(SCALAR, cell, ClientValues.class).values(), text);
+            assertArrayEquals(new Timestamp[] { when }, read(SCALAR, cell, ClientArray.class).values(), text);
+            assertEquals(List.of(List.of(when)), read(SCALAR, cell, NestedClientValues.class).values(), text);
+            assertEquals(Map.of("event", List.of(when)), read(STRUCT, fixBqRecord(cell), ClientsByName.class).values(), text);
+        }
+        for (final String member : List.of("\"" + iso + "\"", Long.toString(millis))) {
+            assertEquals(Map.of("event", when), read(STRUCT, verifyCell("{\"event\":" + member + "}"), ClientByName.class).values(), member);
+            assertEquals(Map.of("event", List.of(when)), read(STRUCT, verifyCell("{\"event\":" + member + "}"), ClientsByName.class).values(), member);
+            assertEquals(List.of(when), read(STRUCT, verifyCell("[" + member + "]"), ClientValues.class).values(), member);
+        }
+        assertEquals(List.of(List.of(when)), read(REPEATED, verifyRaw(List.of(List.of(iso))), NestedClientValues.class).values());
+        // Decimal text keeps the cell's own units.
+        assertEquals(List.of(when), read(SCALAR, verifyCell("1704164645.678"), ClientValues.class).values());
+        assertEquals(Collections.singletonMap("event", null), read(STRUCT, verifyCell("{\"event\":\"\"}"), ClientByName.class).values());
+
+        for (final String invalid : List.of("noon", "\"noon\"", "[\"noon\"]", "[1.5]", "[true]")) {
+            assertThrows(RuntimeException.class, () -> read(SCALAR, verifyCell(invalid), ClientValues.class), invalid);
+        }
+        assertThrows(IllegalArgumentException.class, () -> read(SCALAR, verifyCell("noon"), ClientValues.class));
+    }
+
     @Test
     void invalidFormattedTimestampReportsTheRepeatedElementIndexAndCause() {
         final FieldValue cells = fixBqRepeated(verifyCell("2024-01-02 00:00:00"), verifyCell("bad-date"));

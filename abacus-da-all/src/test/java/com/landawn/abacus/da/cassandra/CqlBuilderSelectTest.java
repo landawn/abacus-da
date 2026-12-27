@@ -164,9 +164,65 @@ public class CqlBuilderSelectTest extends TestBase {
         final CqlBuilder selectBuilder = PSC.select("firstName").from("account");
         assertThrows(IllegalStateException.class, () -> selectBuilder.from("account2"));
 
-        final IllegalStateException allExcluded = assertThrows(IllegalStateException.class,
-                () -> PSC.select(SingleFieldNote.class, Set.of("body")).from("notes"));
-        assertEquals("Column names must be set by select() before calling from()", allExcluded.getMessage());
+        final String message = "No selectable property remains after exclusions for: " + SingleFieldNote.class.getName();
+        final Set<String> all = Set.of("body");
+        assertAll(() -> assertEquals(message, assertThrows(IllegalArgumentException.class, () -> PSC.select(SingleFieldNote.class, all)).getMessage()),
+                () -> assertEquals(message, assertThrows(IllegalArgumentException.class, () -> PSC.select(SingleFieldNote.class, true, all)).getMessage()),
+                () -> assertEquals(message, assertThrows(IllegalArgumentException.class, () -> PSC.selectFrom(SingleFieldNote.class, all)).getMessage()),
+                () -> assertEquals(message, assertThrows(IllegalArgumentException.class, () -> PSC.selectFrom(SingleFieldNote.class, true, all)).getMessage()),
+                () -> assertEquals("SELECT body AS \"body\" FROM single_field_note", PSC.selectFrom(SingleFieldNote.class, Set.of("x")).build().query()));
+    }
+
+    @Test
+    public void columnExpressionsKeepLiteralsAndConvertLaterNames() {
+        final String expression = "myFunc(['a]'], 'FooBar\\', lastName)";
+        final String rendered = "myFunc(['a]'], 'FooBar\\', last_name)";
+
+        assertAll(() -> assertEquals("SELECT " + rendered + " AS \"" + expression + "\" FROM t", PSC.select(expression).from("t").build().query()),
+                () -> assertEquals("SELECT a FROM t ORDER BY " + rendered, PSC.select("a").from("t").orderBy(expression).build().query()),
+                () -> assertEquals("SELECT a FROM t ORDER BY " + rendered + " DESC",
+                        PSC.select("a").from("t").orderBy(expression, SortDirection.DESC).build().query()),
+                () -> assertEquals("SELECT a FROM t GROUP BY " + rendered, PSC.select("a").from("t").groupBy(expression).build().query()),
+                () -> assertEquals("SELECT a FROM t WHERE " + rendered + " = ?", PSC.select("a").from("t").where(Filters.eq(expression, 1)).build().query()),
+                () -> assertEquals("DELETE m[$$Foo]Bar$$] FROM t", PSC.delete("m[$$Foo]Bar$$]").from("t").build().query()),
+                () -> assertEquals("SELECT myFunc($$it's$$, first_name) AS \"x\" FROM t",
+                        PSC.select(Map.of("myFunc($$it's$$, firstName)", "x")).from("t").build().query()),
+                () -> assertEquals("SELECT m[$$Foo -- Bar$$] FROM t", PSC.select("m[$$Foo -- Bar$$]").from("t").build().query()));
+
+        for (final String rejected : List.of("f(['a]'] # c)", "m[$$a]$$ # c]", "f('C:\\' # c)", "f(['a]'] -- c)", "m[$$a]$$ // c]", "f($$a$$ /* c */)")) {
+            assertThrows(IllegalArgumentException.class, () -> PSC.select(rejected).from("t"), rejected);
+            assertThrows(IllegalArgumentException.class, () -> PSC.delete(rejected).from("t"), rejected);
+        }
+    }
+
+    @Test
+    public void inlineAliasIsKeptBesideALiteralWithABracketInsideAList() {
+        assertAll(() -> assertEquals("SELECT f(['a]'], first_name) AS fooBar FROM t", PSC.select("f(['a]'], firstName) AS fooBar").from("t").build().query()),
+                () -> assertEquals("SELECT id, ['a]'] AS fooBar FROM t", PSC.select(List.of("id", "['a]'] AS fooBar")).from("t").build().query()),
+                () -> assertEquals("SELECT [firstName, 'a]'] AS foo FROM t", PAC.select("[firstName, 'a]'] AS foo").from("t").build().query()),
+                () -> assertEquals("SELECT f(['a]'], first_name) AS \"fooBar\" FROM t",
+                        PSC.select("f(['a]'], firstName) as \"fooBar\"").from("t").build().query()),
+                () -> assertEquals("SELECT first_name, ['a]'] AS foo, lastName AS lN FROM t",
+                        PSC.select("firstName, ['a]'] AS foo, lastName AS lN").from("t").build().query()),
+                () -> assertEquals("SELECT CAST(first_name AS text), ['a]'] AS foo FROM t",
+                        PSC.select("CAST(firstName AS text), ['a]'] AS foo").from("t").build().query()),
+                // The parent loses the alias after a literal with a backslash too, also without a list.
+                () -> assertEquals("SELECT f('C:\\', '#tag') AS fooBar FROM t", PSC.select("f('C:\\', '#tag') AS fooBar").from("t").build().query()),
+                () -> assertEquals("SELECT 'C:\\' AS fooBar FROM t", PSC.select("'C:\\' AS fooBar").from("t").build().query()));
+
+        // A column or marker named "as" after an operator is no alias.
+        assertAll(() -> assertEquals("SELECT ['a]'] + as FROM t", PSC.select("['a]'] + as").from("t").build().query()),
+                () -> assertEquals("SELECT ['a]'] + :as FROM t", PSC.select("['a]'] + :as").from("t").build().query()),
+                () -> assertEquals("SELECT f(['a]']) + as AS foo FROM t", PSC.select("f(['a]']) + as AS foo").from("t").build().query()));
+
+        // Without a top-level AS the item still gets its own text as the label, and a second alias is rejected as for any other item.
+        assertAll(
+                () -> assertEquals("SELECT f(['a]'], CAST(first_name AS text)) AS \"f(['a]'], CAST(firstName AS text))\" FROM t",
+                        PSC.select("f(['a]'], CAST(firstName AS text))").from("t").build().query()),
+                () -> assertEquals("SELECT ['a]'] AS \"foo\" FROM t", PSC.select(Map.of("['a]']", "foo")).from("t").build().query()),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.select(Map.of("['a]'] AS fooBar", "foo")).from("t")),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.select(Map.of("f('C:\\', '#tag') AS fooBar", "foo")).from("t")),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.select("['a]'] AS").from("t")));
     }
 
     @Test
@@ -414,9 +470,31 @@ public class CqlBuilderSelectTest extends TestBase {
         final IllegalArgumentException subEntityError = assertThrows(IllegalArgumentException.class,
                 () -> PSC.selectFrom(SubEntityPerson.class, null, true, null));
         assertEquals("Cassandra CQL does not support the multi-table FROM clause required by nested entity properties", subEntityError.getMessage());
+
+        final String withoutHome = "SELECT id AS \"id\", first_name AS \"firstName\" FROM sub_entity_person";
+        assertAll(() -> assertEquals(withoutHome, PSC.selectFrom(SubEntityPerson.class, true, Set.of("home")).build().query()),
+                () -> assertEquals(withoutHome, PSC.selectFrom(SubEntityPerson.class, true, Set.of("home.street", "home.city")).build().query()),
+                () -> assertEquals(withoutHome, PSC.selectFrom(SubEntityPerson.class, null, true, homeAnyCase).build().query()),
+                () -> assertEquals(subEntityError.getMessage(),
+                        assertThrows(IllegalArgumentException.class, () -> PSC.selectFrom(SubEntityPerson.class, true, Set.of("home.city"))).getMessage()));
+    }
+
+    @Test
+    public void selectFromLeavesOutASubEntityOfTheClassItselfAsSelectDoes() {
+        final String expected = "SELECT id AS \"id\", first_name AS \"firstName\" FROM tree_node";
+        assertEquals(expected, PSC.select(TreeNode.class, true).from("tree_node").build().query());
+        assertEquals(expected, PSC.selectFrom(TreeNode.class, true).build().query());
+        assertEquals("SELECT id AS \"id\" FROM tree_node", PSC.selectFrom(TreeNode.class, true, Set.of("firstName")).build().query());
     }
 
     // ---- Helpers & fixtures ----
+
+    public static class TreeNode {
+        public int id;
+        public String firstName;
+        public TreeNode parent;
+        public List<TreeNode> children;
+    }
 
     static Stream<Arguments> allDsls() {
         return Stream.of(Arguments.of("NSB", NSB, "firstName", "lastName", "createdTime", "id = :id"),

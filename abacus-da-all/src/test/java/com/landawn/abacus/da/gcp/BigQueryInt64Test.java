@@ -119,6 +119,128 @@ class BigQueryInt64Test extends BigQueryExecutorTestSupport {
         }
     }
 
+    public record WholeNumbers(List<Long> longs, Set<Integer> integers, Optional<List<Optional<Short>>> shorts, List<List<BigInteger>> nested,
+            Map<String, List<Long>> named) {
+    }
+
+    @Test
+    void aCollectionOfIntegersRejectsTheFractionOfAnyScalarCell() {
+        for (final StandardSQLTypeName type : List.of(StandardSQLTypeName.FLOAT64, StandardSQLTypeName.NUMERIC, StandardSQLTypeName.BIGNUMERIC,
+                StandardSQLTypeName.STRING, StandardSQLTypeName.TIMESTAMP)) {
+            final var fields = FieldList.of(Field.of("longs", type), Field.of("integers", type), Field.of("shorts", type), Field.of("nested", type),
+                    Field.of("named", StandardSQLTypeName.STRUCT, Field.of("n", type)));
+            for (final var sample : Map.of("2.0", 2, "-7", -7, "1e3", 1000, "0.0", 0).entrySet()) {
+                final int number = sample.getValue();
+                final var cell = cell(sample.getKey());
+                final var expected = new WholeNumbers(List.of((long) number), Set.of(number), Optional.of(List.of(Optional.of((short) number))),
+                        List.of(List.of(BigInteger.valueOf(number))), Map.of("n", List.of((long) number)));
+                assertEquals(expected, BigQueryExecutor.toEntity(fields, row(cell, cell, cell, cell, fixBqRecord(cell)), WholeNumbers.class), type.name());
+            }
+            for (final String text : List.of("1.5", "-0.5", "1704164645.123456")) {
+                for (final Field field : fields) {
+                    final var input = row(field.getSubFields() == null ? cell(text) : fixBqRecord(cell(text)));
+                    assertThrows(NumberFormatException.class, () -> BigQueryExecutor.toEntity(FieldList.of(field), input, WholeNumbers.class),
+                            () -> type + " " + field.getName() + " " + text);
+                }
+            }
+        }
+
+        // Several numbers in one text cell, and values beyond a long.
+        final var text = FieldList.of(Field.of("longs", StandardSQLTypeName.STRING));
+        for (final String numbers : List.of("[2.0,3]", "2.0, 3")) {
+            assertEquals(List.of(2L, 3L), BigQueryExecutor.toEntity(text, row(cell(numbers)), WholeNumbers.class).longs());
+        }
+        for (final String numbers : List.of("[1.5,2]", "1.5, 2", " 1.5")) {
+            assertThrows(NumberFormatException.class, () -> BigQueryExecutor.toEntity(text, row(cell(numbers)), WholeNumbers.class), numbers);
+        }
+        final var nested = FieldList.of(Field.of("nested", StandardSQLTypeName.STRING));
+        final String wide = "99999999999999999999";
+        assertEquals(List.of(List.of(new BigInteger(wide))), BigQueryExecutor.toEntity(nested, row(cell(wide)), WholeNumbers.class).nested());
+        assertThrows(ArithmeticException.class, () -> BigQueryExecutor.toEntity(nested, row(cell("1e999999999")), WholeNumbers.class));
+        // A JSON column keeps the rules of the JSON reader.
+        final var json = FieldList.of(Field.of("longs", StandardSQLTypeName.JSON));
+        assertEquals(List.of(1L), BigQueryExecutor.toEntity(json, row(cell("[1.5]")), WholeNumbers.class).longs());
+    }
+
+    public record NestedWholeNumbers(List<Long>[] array, List<List<Long>> lists, Optional<List<Long>>[] wrapped, Long[] longs) {
+    }
+
+    public record GroupedNumbers(@JsonXmlField(numberFormat = "#,##0") List<Long> numbers) {
+    }
+
+    @Test
+    void exponentNotationIsConvertedAtEachIntegerSlotBeforeTheJsonRoundTrip() {
+        for (final StandardSQLTypeName source : List.of(StandardSQLTypeName.NUMERIC, StandardSQLTypeName.STRING, StandardSQLTypeName.FLOAT64)) {
+            final var fields = FieldList.of(Field.of("array", source), fixBqRepeatedField("lists", source), fixBqRepeatedField("wrapped", source),
+                    fixBqRepeatedField("longs", source));
+            final var result = BigQueryExecutor.toEntity(fields, row(cell("[[1e3,20e-1],[3.0]]"), fixBqRepeated(cell("1e3"), cell("[2E3,4]")),
+                    fixBqRepeated(cell("[-2e+3]"), cell(null)), fixBqRepeated(cell("2e3"), cell("3.0"))), NestedWholeNumbers.class);
+            assertArrayEquals(new List<?>[] { List.of(1000L, 2L), List.of(3L) }, result.array());
+            assertEquals(List.of(List.of(1000L), List.of(2000L, 4L)), result.lists());
+            assertArrayEquals(new Optional<?>[] { Optional.of(List.of(-2000L)), Optional.empty() }, result.wrapped());
+            assertArrayEquals(new Long[] { 2000L, 3L }, result.longs());
+        }
+        final var text = FieldList.of(Field.of("longs", StandardSQLTypeName.STRING));
+        for (final String input : List.of("[2e3,4]", "2e3,4", "[\"2e3\",4]")) {
+            assertEquals(List.of(2000L, 4L), BigQueryExecutor.toEntity(text, row(cell(input)), WholeNumbers.class).longs());
+        }
+        for (final String input : List.of("[15e-1,2]", "15e-1,2", "[2,\"15e-1\"]")) {
+            assertThrows(NumberFormatException.class, () -> BigQueryExecutor.toEntity(text, row(cell(input)), WholeNumbers.class));
+        }
+        assertEquals(List.of(0L), BigQueryExecutor.toEntity(text, row(cell("[0e401]")), WholeNumbers.class).longs());
+        assertThrows(ArithmeticException.class, () -> BigQueryExecutor.toEntity(text, row(cell("[1e19]")), WholeNumbers.class));
+        final var wide = FieldList.of(Field.of("nested", StandardSQLTypeName.STRING));
+        assertEquals(List.of(List.of(BigInteger.TEN.pow(30))), BigQueryExecutor.toEntity(wide, row(cell("[[1e30]]")), WholeNumbers.class).nested());
+        assertThrows(ArithmeticException.class, () -> BigQueryExecutor.toEntity(wide, row(cell("[[1e999999999]]")), WholeNumbers.class));
+    }
+
+    @Test
+    void listsOfIntegersInsideAnArrayOrRepeatedColumnRejectAFraction() {
+        for (final StandardSQLTypeName type : List.of(StandardSQLTypeName.FLOAT64, StandardSQLTypeName.NUMERIC, StandardSQLTypeName.STRING)) {
+            final var fields = FieldList.of(Field.of("array", type), fixBqRepeatedField("lists", type), fixBqRepeatedField("wrapped", type),
+                    Field.of("longs", type));
+            final var whole = cell("2.0");
+            final var result = BigQueryExecutor.toEntity(fields, row(whole, fixBqRepeated(whole, cell("3")), fixBqRepeated(whole), cell("2")),
+                    NestedWholeNumbers.class);
+            assertArrayEquals(new List<?>[] { List.of(2L) }, result.array());
+            assertEquals(List.of(List.of(2L), List.of(3L)), result.lists());
+            assertArrayEquals(new Optional<?>[] { Optional.of(List.of(2L)) }, result.wrapped());
+            assertArrayEquals(new Long[] { 2L }, result.longs());
+
+            for (final String text : List.of("1.5", "15e-1")) {
+                for (final Field field : fields) {
+                    final var input = row(field.getMode() == Field.Mode.REPEATED ? fixBqRepeated(cell("1"), cell(text)) : cell(text));
+                    assertThrows(NumberFormatException.class, () -> BigQueryExecutor.toEntity(FieldList.of(field), input, NestedWholeNumbers.class),
+                            () -> type + " " + field.getName() + " " + text);
+                }
+            }
+        }
+        final var text = FieldList.of(Field.of("array", StandardSQLTypeName.STRING), fixBqRepeatedField("lists", StandardSQLTypeName.STRING));
+        final var encoded = BigQueryExecutor.toEntity(text, row(cell("[[1,2],[3]]"), fixBqRepeated(cell("[1,2.0]"), cell(null))), NestedWholeNumbers.class);
+        assertArrayEquals(new List<?>[] { List.of(1L, 2L), List.of(3L) }, encoded.array());
+        assertEquals(java.util.Arrays.asList(List.of(1L, 2L), null), encoded.lists());
+        assertThrows(NumberFormatException.class,
+                () -> BigQueryExecutor.toEntity(text, row(cell("[[1,2],[3]]"), fixBqRepeated(cell("[1,2.5]"))), NestedWholeNumbers.class));
+    }
+
+    @Test
+    void aFormattedNumericCellIsReadWithItsNumberFormat() {
+        final var fields = FieldList.of(Field.of("numbers", StandardSQLTypeName.NUMERIC));
+        assertEquals(List.of(1234L), BigQueryExecutor.toEntity(fields, row(cell("1,234")), GroupedNumbers.class).numbers());
+    }
+
+    public record IterableNumbers(Iterable<Long> numbers) {
+    }
+
+    @Test
+    void anIterableOfIntegersRejectsTheFractionOfAScalarCell() {
+        for (final StandardSQLTypeName type : List.of(StandardSQLTypeName.NUMERIC, StandardSQLTypeName.STRING)) {
+            final var fields = FieldList.of(Field.of("numbers", type));
+            assertEquals(List.of(2L, 3L), BigQueryExecutor.toEntity(fields, row(cell("[2.0,3]")), IterableNumbers.class).numbers());
+            assertThrows(NumberFormatException.class, () -> BigQueryExecutor.toEntity(fields, row(cell("[1.5,2]")), IterableNumbers.class));
+        }
+    }
+
     @Test
     void repeatedCellsRetainTheirValuesInsideAndOutsideWrappers() {
         final var fields = FieldList.of(fixBqRepeatedField("items", StandardSQLTypeName.INT64));

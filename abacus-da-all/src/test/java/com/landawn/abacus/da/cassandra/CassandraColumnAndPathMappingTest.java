@@ -647,8 +647,13 @@ class CassandraColumnAndPathMappingTest {
                 .serialize(value, com.datastax.driver.core.ProtocolVersion.V4));
 
         final var reversed = new ReversedNames("family", "given");
-        assertThrows(IllegalArgumentException.class, () -> dsl.insert(reversed).into("items").build());
+        final IllegalArgumentException missingField = assertThrows(IllegalArgumentException.class, () -> dsl.insert(reversed).into("items").build());
+        assertTrue(missingField.getMessage().contains("firstName"), missingField.getMessage());
         assertThrows(IllegalArgumentException.class, () -> CassandraExecutor.toEntity(v4Row(names, "a", "b"), ReversedNames.class));
+        assertThrows(IllegalArgumentException.class,
+                () -> com.landawn.abacus.da.cassandra.v3.CassandraExecutor.toList(v3Result(v3Row(names, "a", "b")), ReversedNames.class));
+        assertThrows(IllegalArgumentException.class,
+                () -> CassandraExecutorBase.namedParameterValues(reversed, 2, true, List.of("FirstName", "firstName")::get));
         assertThrows(IllegalArgumentException.class, () -> dsl.insert(new SimilarFlags(true, false)).into("items").build());
 
         for (final var row : mapBothDrivers(ComputedField.class, new String[] { "name" }, "ok")) {

@@ -144,8 +144,8 @@ The BigQuery adapter uses Guava's `AtomicDouble` in numeric conversions.
 Keep the driver's Guava dependency on your classpath. This build uses
 `com.google.guava:guava:33.7.2-jre`.
 
-`CqlMapper` XML persistence also needs Jakarta XML Binding at runtime; the build
-uses `jakarta.xml.bind:jakarta.xml.bind-api:4.0.5` in its tests. Consult the
+`CqlMapper` reads and writes XML through the JDK's DOM APIs with abacus-common
+8.3.7. Jakarta XML Binding is optional for these operations. Consult the
 [parent POM](./pom.xml) and module POMs for complete dependency/scope definitions.
 
 ## Core API conventions

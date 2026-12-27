@@ -442,7 +442,7 @@ public class DynamoDBMappingFormatAndScalarTest {
             final UnsupportedOperationException nativeFailure = assertThrows(UnsupportedOperationException.class,
                     () -> DynamoDBExecutor.toEntity(Map.of("leaves", nestedLeaf(values)), FormatPrecedenceRoot.class));
 
-            assertTrue(jsonFailure.getMessage().contains("DateFormat"));
+            assertTrue(jsonFailure.getMessage().contains("date format") && jsonFailure.getMessage().contains("." + property), jsonFailure.getMessage());
             assertEquals(jsonFailure.getMessage(), nativeFailure.getMessage());
         }
     }
