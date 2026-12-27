@@ -1747,13 +1747,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
             return toElementValue(propInfo.type, value, null, key);
         }
 
-        if (isObjectWrapperClass(propInfo.clazz)) {
-            // PropInfo.setPropValue's raw N.convert fails for most driver values here, and reads a time's Long nanoseconds into an
-            // Optional<LocalTime> as epoch milliseconds. Same rule as the 4.x executor.
-            return toElementValue(propInfo.type, value, cqlType, key);
-        }
-
-        if (isSingleElementOf(propInfo.type, value) || isArrayContainerOf(propInfo.type, value)) {
+        if (isObjectWrapperClass(propInfo.clazz) || isSingleElementOf(propInfo.type, value) || isArrayContainerOf(propInfo.type, value)) {
             // PropInfo.setPropValue's N.convert reads a time's Long nanoseconds into a LocalTime[] as epoch milliseconds and fails for
             // a timestamp's Date into a LocalDateTime[]. The one element gets the conversion a scalar property of the element type
             // gets, as on the Dataset path. An array (not byte[]) is converted as the collection of its elements (see
@@ -5912,6 +5906,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
          * @throws IllegalArgumentException if {@code userType} or {@code javaClazz} is {@code null}, or
          *         {@code javaClazz} is a primitive type, which the driver codec contract does not support
          */
+        @Deprecated
         protected UDTCodec(final UserType userType, final Class<T> javaClazz) throws IllegalArgumentException {
             super(N.checkArgNotNull(userType, cs.userType), N.checkArgNotNull(javaClazz, cs.javaClazz));
             this.userType = userType;
@@ -6041,6 +6036,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
          * @throws IllegalArgumentException if {@code userType} or {@code javaClazz} is {@code null}, or {@code javaClazz}
          *         is a primitive type, which the driver codec contract does not support
          */
+        @Deprecated
         public static <T> UDTCodec<T> create(final UserType userType, final Class<T> javaClazz) throws IllegalArgumentException {
             return new UDTCodec<>(userType, javaClazz) {
                 /**
@@ -6187,6 +6183,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
          *         a {@link NoHostAvailableException} when no host can be reached), or the cluster was closed or failed to
          *         initialize earlier (an {@link IllegalStateException})
          */
+        @Deprecated
         public static <T> UDTCodec<T> create(final Cluster cluster, final String keySpace, final String userTypeName, final Class<T> javaClazz)
                 throws IllegalArgumentException, NoSuchElementException {
             N.checkArgNotNull(cluster, cs.cluster);
@@ -6245,6 +6242,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
          * @throws RuntimeException if mapping the non-null value invokes a failing bean accessor, cannot create the target Java object, or a
          *         field codec rejects a value
          */
+        @Deprecated
         @Override
         public ByteBuffer serialize(final T value, final ProtocolVersion protocolVersion)
                 throws IllegalArgumentException, CodecNotFoundException, InvalidTypeException, RuntimeException {
@@ -6279,6 +6277,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
          * @throws RuntimeException if mapping the non-null value invokes a failing bean accessor, cannot create the target Java object, or a
          *         field codec rejects a value
          */
+        @Deprecated
         @Override
         public T deserialize(final ByteBuffer bytes, final ProtocolVersion protocolVersion)
                 throws InvalidTypeException, IllegalArgumentException, RuntimeException {
@@ -6309,6 +6308,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
          * @throws RuntimeException if mapping the non-null value invokes a failing bean accessor, cannot create the target Java object, or a
          *         field codec rejects a value
          */
+        @Deprecated
         @Override
         public T parse(final String value) throws InvalidTypeException, IllegalArgumentException, RuntimeException {
             return Strings.isEmpty(value) || NULL_STR.equalsIgnoreCase(value) ? null : deserialize(udtValueTypeCodec.parse(value));
@@ -6342,6 +6342,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
          * @throws RuntimeException if mapping the non-null value invokes a failing bean accessor, cannot create the target Java object, or a
          *         field codec rejects a value
          */
+        @Deprecated
         @Override
         public String format(final T value) throws IllegalArgumentException, CodecNotFoundException, InvalidTypeException, RuntimeException {
             if (value == null) {
@@ -6362,6 +6363,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
          *
          * @return a freshly allocated UDT value
          */
+        @Deprecated
         protected UDTValue newUDTValue() {
             return userType.newValue();
         }
@@ -6374,6 +6376,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
          * @throws RuntimeException if the value cannot be mapped between the configured Java type and the UDT, a field codec rejects a value, or
          *         a bean accessor fails
          */
+        @Deprecated
         protected abstract UDTValue serialize(T value) throws RuntimeException;
 
         /**
@@ -6384,6 +6387,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
          * @throws RuntimeException if the value cannot be mapped between the configured Java type and the UDT, a field codec rejects a value, or
          *         a bean accessor fails
          */
+        @Deprecated
         protected abstract T deserialize(UDTValue udtValue) throws RuntimeException;
     }
 
@@ -6433,6 +6437,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
          * @param javaClazz the Java class this codec serializes/deserializes
          * @throws IllegalArgumentException if {@code javaClazz} is null or a primitive type
          */
+        @Deprecated
         protected StringCodec(final Class<T> javaClazz) throws IllegalArgumentException {
             super(DataType.varchar(), N.checkArgNotNull(javaClazz, cs.javaClazz));
             this.javaClazz = javaClazz;
@@ -6448,6 +6453,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
          * @throws ParsingException if JSON serialization rejects the value, including unsupported or cyclic content
          * @throws UncheckedIOException if a value serializer cannot read an underlying stream or reader
          */
+        @Deprecated
         @Override
         public ByteBuffer serialize(final T value, final ProtocolVersion protocolVersion) throws ParsingException, UncheckedIOException {
             return stringTypeCodec.serialize(serialize(value), protocolVersion);
@@ -6464,6 +6470,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
          * @throws ParsingException if the decoded JSON syntax or structure cannot be read as {@code T}
          * @throws UncheckedIOException if a JSON value reader or converter reports an I/O failure while materializing {@code T}
          */
+        @Deprecated
         @Override
         public T deserialize(final ByteBuffer bytes, final ProtocolVersion protocolVersion)
                 throws IllegalArgumentException, ParsingException, UncheckedIOException {
@@ -6484,6 +6491,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
          * @throws ParsingException if the decoded JSON syntax or structure cannot be read as {@code T}
          * @throws UncheckedIOException if a JSON value reader or converter reports an I/O failure while materializing {@code T}
          */
+        @Deprecated
         @Override
         public T parse(final String value) throws InvalidTypeException, IllegalArgumentException, ParsingException, UncheckedIOException {
             return Strings.isEmpty(value) || NULL_STR.equalsIgnoreCase(value) ? null : deserialize(stringTypeCodec.parse(value));
@@ -6500,6 +6508,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
          * @throws ParsingException if JSON serialization rejects the value, including unsupported or cyclic content
          * @throws UncheckedIOException if a value serializer cannot read an underlying stream or reader
          */
+        @Deprecated
         @Override
         public String format(final T value) throws ParsingException, UncheckedIOException {
             return value == null ? NULL_STR : stringTypeCodec.format(serialize(value));
@@ -6514,6 +6523,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
          * @throws ParsingException if JSON serialization rejects the value, including unsupported or cyclic content
          * @throws UncheckedIOException if a value serializer cannot read an underlying stream or reader
          */
+        @Deprecated
         protected String serialize(final T value) throws ParsingException, UncheckedIOException {
             return value == null ? null : N.toJson(value);
         }
@@ -6527,6 +6537,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
          * @throws ParsingException if the decoded JSON syntax or structure cannot be read as {@code T}
          * @throws UncheckedIOException if a JSON value reader or converter reports an I/O failure while materializing {@code T}
          */
+        @Deprecated
         protected T deserialize(final String value) throws IllegalArgumentException, ParsingException, UncheckedIOException {
             if (value == null) {
                 return null;
@@ -6588,6 +6599,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
          * }</pre>
          *
          */
+        @Deprecated
         public StatementSettings() {
         }
 
@@ -6619,6 +6631,7 @@ public final class CassandraExecutor extends CassandraExecutorBase<Row, ResultSe
          * @param readTimeoutMillis the read timeout in milliseconds, or {@code null} for driver default
          * @param traceQuery whether to enable query tracing ({@code true}/{@code false}), or {@code null} for driver default
          */
+        @Deprecated
         public StatementSettings(final ConsistencyLevel consistency, final ConsistencyLevel serialConsistency, final RetryPolicy retryPolicy,
                 final Integer fetchSize, final Integer readTimeoutMillis, final Boolean traceQuery) {
             this.consistency = consistency;

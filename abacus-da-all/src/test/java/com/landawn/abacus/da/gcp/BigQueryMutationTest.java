@@ -54,7 +54,6 @@ import com.landawn.abacus.annotation.NonUpdatable;
 import com.landawn.abacus.annotation.ReadOnly;
 import com.landawn.abacus.annotation.Table;
 import com.landawn.abacus.query.Filters;
-import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.NamingPolicy;
 

@@ -61,8 +61,8 @@ import com.landawn.abacus.util.ImmutableSet;
 import com.landawn.abacus.util.ImmutableSortedMap;
 import com.landawn.abacus.util.N;
 import com.landawn.abacus.util.NamingPolicy;
-import com.landawn.abacus.util.stream.Stream;
 import com.landawn.abacus.util.u.Nullable;
+import com.landawn.abacus.util.stream.Stream;
 
 /**
  * Query execution, SQL rendering, single-value reads, list/stream row mapping, and raw execution contracts for {@link BigQueryExecutor}.

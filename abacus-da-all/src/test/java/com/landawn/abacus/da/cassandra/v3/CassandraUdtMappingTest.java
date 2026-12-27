@@ -2115,7 +2115,7 @@ public class CassandraUdtMappingTest extends TestBase {
 
     @Test
     void frozenUdtFieldCodecNotFoundExceptionStripsFrozenWrapper() {
-        final UserType frozenAddr = (UserType) ADDR.copy(true);
+        final UserType frozenAddr = ADDR.copy(true);
         try (Fixture fixture = Fixture.of(REGISTRY, DataType.list(frozenAddr))) {
             final CodecNotFoundException e = assertThrows(CodecNotFoundException.class,
                     () -> fixture.bind(POSITIONAL, List.of(mapOf("street", new Object())), 1));
@@ -2310,7 +2310,7 @@ public class CassandraUdtMappingTest extends TestBase {
         final CodecRegistry tupleReg = new CodecRegistry();
         final TupleType expectedTuple = TupleType.of(ProtocolVersion.V4, tupleReg, DataType.cint(), DataType.text());
         final TupleType shortTuple = TupleType.of(ProtocolVersion.V4, tupleReg, DataType.cint());
-        tupleReg.register(new TypeCodec<TupleValue>(expectedTuple, TupleValue.class) {
+        tupleReg.register(new TypeCodec<>(expectedTuple, TupleValue.class) {
             @Override
             public ByteBuffer serialize(final TupleValue value, final ProtocolVersion protocolVersion) {
                 return TypeCodec.tuple(expectedTuple).serialize(expectedTuple.newValue(value.getInt(0), "reg"), protocolVersion);

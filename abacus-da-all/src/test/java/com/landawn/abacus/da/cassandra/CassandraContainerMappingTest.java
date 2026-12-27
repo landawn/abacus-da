@@ -83,9 +83,9 @@ import com.datastax.oss.driver.internal.core.type.codec.registry.DefaultCodecReg
 import com.datastax.oss.protocol.internal.ProtocolConstants;
 import com.datastax.oss.protocol.internal.response.result.ColumnSpec;
 import com.datastax.oss.protocol.internal.response.result.RawType;
+import com.landawn.abacus.da.ValueWrappers;
 import com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.Fixture;
 import com.landawn.abacus.parser.ParserUtil;
-import com.landawn.abacus.da.ValueWrappers;
 import com.landawn.abacus.util.Dataset;
 import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.N;
@@ -349,7 +349,7 @@ class CassandraContainerMappingTest {
                 CassandraExecutor.toList(result(row(new String[] { "c" }, new UUID(1, 2))), UUID[][][].class).getFirst()[0]);
 
         // A codec's byte[] is one blob, not one element per byte.
-        final Row blob = row(new String[] { "c" }, (Object) AB);
+        final Row blob = row(new String[] { "c" }, AB);
         assertArrayEquals(new ByteBuffer[] { ByteBuffer.wrap(AB) }, CassandraExecutor.toList(result(blob), ByteBuffer[][].class).getFirst()[0]);
         assertArrayEquals(new String[] { "QUI=" }, CassandraExecutor.toList(result(blob), String[][].class).getFirst()[0]);
 
@@ -515,7 +515,7 @@ class CassandraContainerMappingTest {
     @Test
     void codecSuppliedBlobAndComponentArrayPreserveArrayDimension() {
         for (final byte[] bytes : List.of(new byte[] { 65, 66 }, new byte[0])) {
-            final Row r = row(new String[] { "blob" }, (Object) bytes);
+            final Row r = row(new String[] { "blob" }, bytes);
             assertArrayEquals(new byte[][] { bytes }, CassandraExecutor.toList(result(r), byte[][][].class).getFirst()[0]);
         }
 

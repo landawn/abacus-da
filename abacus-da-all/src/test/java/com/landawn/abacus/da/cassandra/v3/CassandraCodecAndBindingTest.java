@@ -35,7 +35,6 @@ import java.lang.reflect.Method;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.net.InetAddress;
-import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
 import java.sql.Timestamp;
@@ -144,7 +143,7 @@ class CassandraCodecAndBindingTest {
         final Object alternate = new StringBuilder("41");
         when(codec.accepts(alternate)).thenReturn(true);
         final NullPointerException failure = new NullPointerException("broken scalar codec");
-        when(codec.accepts((Object) "42")).thenThrow(failure);
+        when(codec.accepts("42")).thenThrow(failure);
         try (CassandraTestFixture driver = new CassandraTestFixture(registry)) {
             driver.columns(DataType.cint(), "c");
             driver.executor.prepareStatement(SINGLE_POSITIONAL, alternate);

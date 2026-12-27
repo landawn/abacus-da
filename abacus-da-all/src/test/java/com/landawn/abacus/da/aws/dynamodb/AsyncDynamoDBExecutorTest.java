@@ -25,7 +25,6 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 
 import com.amazonaws.services.dynamodbv2.AmazonDynamoDBClient;
-
 import com.amazonaws.services.dynamodbv2.model.AttributeValue;
 import com.amazonaws.services.dynamodbv2.model.AttributeValueUpdate;
 import com.amazonaws.services.dynamodbv2.model.BatchGetItemRequest;

@@ -10,7 +10,6 @@
 package com.landawn.abacus.da.cassandra;
 
 import static com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.ADDR;
-import static com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.NAMED;
 import static com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.POSITIONAL;
 import static com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.SINGLE_POSITIONAL;
 import static com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.addr;
@@ -51,7 +50,6 @@ import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Date;
 import java.util.GregorianCalendar;
-import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -248,7 +246,7 @@ public class CassandraCodecAndBindingTest {
         final Object alternate = new StringBuilder("41");
         when(codec.accepts(alternate)).thenReturn(true);
         final NullPointerException failure = new NullPointerException("broken scalar codec");
-        when(codec.accepts((Object) "42")).thenThrow(failure);
+        when(codec.accepts("42")).thenThrow(failure);
         try (var fixture = capture(registry, DataTypes.INT)) {
             assertSame(alternate, fixture.bind(SINGLE_POSITIONAL, alternate)[0]);
             assertSame(failure, assertThrows(NullPointerException.class, () -> fixture.bind(SINGLE_POSITIONAL, "42")));
@@ -459,7 +457,7 @@ public class CassandraCodecAndBindingTest {
         }
 
         // L1617, L1638, L1641: checkDateRange with Object[] of LocalDate (empty & out-of-range) and Map<LocalDate, Text> / Map<Text, LocalDate>
-        final LocalDate outOfRange = LocalDate.ofEpochDay((long) Integer.MAX_VALUE + 1L);
+        final LocalDate outOfRange = LocalDate.ofEpochDay(Integer.MAX_VALUE + 1L);
         final DefaultCodecRegistry arrayDateRegistry = new DefaultCodecRegistry("date-array");
         arrayDateRegistry.register(com.datastax.oss.driver.api.core.type.codec.ExtraTypeCodecs.listToArrayOf(TypeCodecs.DATE));
         try (Fixture fListDate = new Fixture(arrayDateRegistry, false, new String[] { "v", "id" }, DataTypes.listOf(DataTypes.DATE), DataTypes.INT);

@@ -2051,7 +2051,7 @@ public class CassandraCollectionBindingTest {
 
         // Also register an AbstractCollectionCodec directly to hit inferredContainer L4149 (!registered.contains(codec) == false).
         final CodecRegistry directCollectionReg = new CodecRegistry();
-        final TypeCodec<List<Integer>> directCollCodec = new TypeCodec.AbstractCollectionCodec<Integer, List<Integer>>((DataType.CollectionType) listInt,
+        final TypeCodec<List<Integer>> directCollCodec = new TypeCodec.AbstractCollectionCodec<>((DataType.CollectionType) listInt,
                 new TypeToken<List<Integer>>() {
                 }, TypeCodec.cint()) {
             @Override
@@ -2091,8 +2091,8 @@ public class CassandraCollectionBindingTest {
         // Sampled non-native scalar classes for TIME, UserType, and TupleType cover memberCheck L4250, L4265, L4278.
         for (final DataType memberType : List.of(DataType.time(), ADDR, INT_TEXT)) {
             final DataType listOfMember = DataType.list(memberType);
-            final TypeCodec<Object> stringElemListCodec = (TypeCodec) new TypeCodec.AbstractCollectionCodec<String, List<String>>(
-                    (DataType.CollectionType) listOfMember, new TypeToken<List<String>>() {
+            final TypeCodec<Object> stringElemListCodec = (TypeCodec) new TypeCodec.AbstractCollectionCodec<>((DataType.CollectionType) listOfMember,
+                    new TypeToken<List<String>>() {
                     }, TypeCodec.varchar()) {
                 @Override
                 protected List<String> newInstance(final int size) {
@@ -2179,7 +2179,7 @@ public class CassandraCollectionBindingTest {
         }
 
         // CustomType with custom codec and non-ByteBuffer second element hits memberCheck L4287 scalar.isInstance false.
-        final DataType.CustomType customType = (DataType.CustomType) DataType.custom("org.example.MixedBin");
+        final DataType.CustomType customType = DataType.custom("org.example.MixedBin");
         final CodecRegistry customReg = new CodecRegistry();
         customReg.register(
                 new MappedCodec<>(Street.class, TypeCodec.custom(customType), s -> ByteBuffer.wrap(s.street().getBytes()), buf -> new Street("decoded")));

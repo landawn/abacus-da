@@ -18,7 +18,6 @@ import static com.landawn.abacus.da.cassandra.CqlBuilder.Dsl.SCCB;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -579,8 +578,8 @@ public class CqlBuilderUpdateTest extends TestBase {
         assertAll(() -> assertThrows(IllegalStateException.class, () -> PSC.select("id").from("t").set(simple, Set.of())),
                 () -> assertThrows(IllegalArgumentException.class, () -> PSC.update("t").set((Object) null, Set.of())),
                 () -> assertThrows(IllegalArgumentException.class, () -> PSC.update("t").set((Object) List.of("a"), Set.of())),
-                () -> assertThrows(IllegalArgumentException.class, () -> PSC.update("t").set((Object) new String[] { "a" }, Set.of())),
-                () -> assertThrows(IllegalArgumentException.class, () -> PSC.update("t").set((Object) 42, Set.of())),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.update("t").set(new String[] { "a" }, Set.of())),
+                () -> assertThrows(IllegalArgumentException.class, () -> PSC.update("t").set(42, Set.of())),
                 () -> assertThrows(IllegalArgumentException.class, () -> PSC.update("t").set((String) null)),
                 () -> assertThrows(IllegalArgumentException.class, () -> PSC.update("t").set((String) null, 1)),
                 () -> assertThrows(IllegalStateException.class, () -> PSC.select("id").from("t").set("a")),

@@ -528,7 +528,7 @@ class CassandraContainersTest {
 
         // Collection subclass that does not forward declared arguments (e.g. two type parameters)
         final var taggedList = ExtraCodecTypes.class.getDeclaredField("taggedList").getGenericType();
-        assertTrue(CassandraContainers.membersMatch(taggedList, new TaggedList<Integer, String>()));
+        assertTrue(CassandraContainers.membersMatch(taggedList, new TaggedList<>()));
 
         // Map subclass forwarding declared arguments (LinkedHashMap<String, Integer>)
         final var linkedMap = ExtraCodecTypes.class.getDeclaredField("linkedMap").getGenericType();
@@ -541,7 +541,7 @@ class CassandraContainersTest {
 
         // Map subclass NOT forwarding declared arguments (Flip<V, K>)
         final var flipMap = ExtraCodecTypes.class.getDeclaredField("flipMap").getGenericType();
-        assertTrue(CassandraContainers.membersMatch(flipMap, new Flip<Integer, String>()));
+        assertTrue(CassandraContainers.membersMatch(flipMap, new Flip<>()));
 
         // Map<Object, String>, Map<String, Object>, and single-arg Map subclass
         final var objKeyMap = ExtraCodecTypes.class.getDeclaredField("objKeyMap").getGenericType();
@@ -553,12 +553,12 @@ class CassandraContainersTest {
         assertFalse(CassandraContainers.membersMatch(objValMap, Map.of(1, "v")));
 
         final var stringKeyMap = ExtraCodecTypes.class.getDeclaredField("stringKeyMap").getGenericType();
-        assertTrue(CassandraContainers.membersMatch(stringKeyMap, new StringKeyMap<Integer>()));
+        assertTrue(CassandraContainers.membersMatch(stringKeyMap, new StringKeyMap<>()));
 
         // Collection and Map values tested against a non-Collection/non-Map generic interface (L325, L334)
         final var boxed = ExtraCodecTypes.class.getDeclaredField("boxed").getGenericType();
-        assertTrue(CassandraContainers.membersMatch(boxed, new BoxedList<String>()));
-        assertTrue(CassandraContainers.membersMatch(boxed, new BoxedMap<String, Integer>()));
+        assertTrue(CassandraContainers.membersMatch(boxed, new BoxedList<>()));
+        assertTrue(CassandraContainers.membersMatch(boxed, new BoxedMap<>()));
     }
 
     // ---- convertElements, convertEntries, checkMapSize ----

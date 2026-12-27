@@ -1047,7 +1047,7 @@ class ContainerTypesTest {
     @SuppressWarnings("rawtypes")
     public static class RawBoundedGetterAddedChild extends BoundedFieldBase {
         public List getValue() {
-            return (List) value;
+            return value;
         }
     }
 

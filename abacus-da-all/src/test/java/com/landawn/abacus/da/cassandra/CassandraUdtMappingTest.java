@@ -13,7 +13,6 @@ import static com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.ADDR;
 import static com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.HOLDER;
 import static com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.INNER;
 import static com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.addr;
-import static com.landawn.abacus.da.cassandra.CassandraBindingTestSupport.definitions;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -493,7 +492,7 @@ public class CassandraUdtMappingTest {
         final UserDefinedType vecUdt = new UserDefinedTypeBuilder(CqlIdentifier.fromInternal("ks"), CqlIdentifier.fromInternal("vec_udt"))
                 .withField(CqlIdentifier.fromInternal("v"), DataTypes.vectorOf(DataTypes.INT, 2))
                 .build();
-        assertThrows(ArithmeticException.class, () -> invokeSetUdtField(vecUdt, vecUdt.newValue(), 0, List.of((long) Integer.MAX_VALUE + 1L, 2L)));
+        assertThrows(ArithmeticException.class, () -> invokeSetUdtField(vecUdt, vecUdt.newValue(), 0, List.of(Integer.MAX_VALUE + 1L, 2L)));
         assertThrows(IllegalArgumentException.class, () -> invokeSetUdtField(vecUdt, vecUdt.newValue(), 0, List.of(1.5, 2.0)));
 
         // L2345, L2358, L2359: cqlLiteral with mocked UdtValue / TupleValue whose codecRegistry() returns null

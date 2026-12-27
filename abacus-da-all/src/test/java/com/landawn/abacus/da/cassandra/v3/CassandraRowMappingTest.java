@@ -1190,7 +1190,7 @@ class CassandraRowMappingTest {
     @Test
     void aCodecSuppliedBlobKeepsItsArrayDimensionEvenWhenEmpty() {
         for (final byte[] bytes : List.of(new byte[] { 65, 66 }, new byte[0])) {
-            final Row row = row(new String[] { "blob" }, (Object) bytes);
+            final Row row = row(new String[] { "blob" }, bytes);
             assertArrayEquals(new byte[][] { bytes }, CassandraExecutor.toList(result(row), byte[][][].class).getFirst()[0]);
         }
     }

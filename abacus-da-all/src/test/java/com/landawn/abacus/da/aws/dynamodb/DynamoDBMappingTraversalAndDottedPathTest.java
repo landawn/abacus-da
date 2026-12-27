@@ -4,17 +4,6 @@
 
 package com.landawn.abacus.da.aws.dynamodb;
 
-import static com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.Box;
-import static com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.Built;
-import static com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.BuiltBox;
-import static com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.CollHolder;
-import static com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.CollWrap;
-import static com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.Imm;
-import static com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.LiveHolder;
-import static com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.NullHolder;
-import static com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.Outer;
-import static com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.Rec;
-import static com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.RecWithBeanHelper;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -64,6 +53,17 @@ import com.fasterxml.jackson.annotation.JsonFormat;
 import com.google.common.collect.HashMultiset;
 import com.landawn.abacus.annotation.Id;
 import com.landawn.abacus.annotation.JsonXmlField;
+import com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.Box;
+import com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.Built;
+import com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.BuiltBox;
+import com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.CollHolder;
+import com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.CollWrap;
+import com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.Imm;
+import com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.LiveHolder;
+import com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.NullHolder;
+import com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.Outer;
+import com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.Rec;
+import com.landawn.abacus.da.aws.dynamodb.DynamoDBMappingFixtures.RecWithBeanHelper;
 import com.landawn.abacus.exception.ParsingException;
 import com.landawn.abacus.util.Holder;
 import com.landawn.abacus.util.Multiset;

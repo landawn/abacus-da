@@ -106,15 +106,15 @@ import com.landawn.abacus.pool.PoolableAdapter;
 import com.landawn.abacus.query.AbstractQueryBuilder.SP;
 import com.landawn.abacus.query.Filters;
 import com.landawn.abacus.query.SqlDialect;
-import com.landawn.abacus.query.condition.SqlExpression;
 import com.landawn.abacus.query.condition.Condition;
 import com.landawn.abacus.query.condition.Criteria;
+import com.landawn.abacus.query.condition.SqlExpression;
 import com.landawn.abacus.util.Beans;
 import com.landawn.abacus.util.ImmutableMap;
 import com.landawn.abacus.util.NamingPolicy;
 import com.landawn.abacus.util.Throwables;
-import com.landawn.abacus.util.stream.Stream;
 import com.landawn.abacus.util.u.Nullable;
+import com.landawn.abacus.util.stream.Stream;
 
 /**
  * Unit tests for driver 4 {@link CassandraExecutor} covering construction, session/pool lifecycle,
